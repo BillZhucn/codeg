@@ -59,7 +59,10 @@ function clampDrawerWidth(width: number): number {
           MIN_ASK_DRAWER_WIDTH,
           Math.min(MAX_ASK_DRAWER_WIDTH, window.innerWidth - 32)
         )
-  return Math.min(viewportCap, Math.max(MIN_ASK_DRAWER_WIDTH, Math.round(width)))
+  return Math.min(
+    viewportCap,
+    Math.max(MIN_ASK_DRAWER_WIDTH, Math.round(width))
+  )
 }
 
 function loadStoredDrawerWidth(): number {

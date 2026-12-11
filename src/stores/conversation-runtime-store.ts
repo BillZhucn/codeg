@@ -4408,9 +4408,7 @@ function filterDuplicateBackgroundTurns(
       sig: assistantTextSignature(entry.turn),
       ts: Date.parse(entry.turn.timestamp) || 0,
     }))
-    .filter(
-      (entry): entry is { sig: string; ts: number } => entry.sig !== null
-    )
+    .filter((entry): entry is { sig: string; ts: number } => entry.sig !== null)
   if (localAssistants.length === 0) return background
   return background.filter((entry) => {
     const sig = assistantTextSignature(entry.turn)
@@ -4419,7 +4417,9 @@ function filterDuplicateBackgroundTurns(
     return !localAssistants.some((localEntry) => {
       if (localEntry.sig !== sig) return false
       if (bgTs === 0 || localEntry.ts === 0) return true
-      return Math.abs(bgTs - localEntry.ts) <= DUPLICATE_ASSISTANT_TEXT_WINDOW_MS
+      return (
+        Math.abs(bgTs - localEntry.ts) <= DUPLICATE_ASSISTANT_TEXT_WINDOW_MS
+      )
     })
   })
 }

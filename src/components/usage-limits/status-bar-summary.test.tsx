@@ -245,9 +245,7 @@ describe("UsageLimitsStatusSummary", () => {
     renderSummary()
     const summary = await screen.findByTestId("usage-limits-status-summary")
     await waitFor(() =>
-      expect(screen.getAllByTestId("usage-limits-summary-item")).toHaveLength(
-        4
-      )
+      expect(screen.getAllByTestId("usage-limits-summary-item")).toHaveLength(4)
     )
     expect(summary).toHaveTextContent("AGY")
 
@@ -255,9 +253,13 @@ describe("UsageLimitsStatusSummary", () => {
     const accounts = screen.getAllByTestId("usage-limits-summary-account")
     expect(accounts[3]).toHaveTextContent("1 reset credit available")
     expect(accounts[3]).toHaveTextContent("Credits 55,437")
-    expect(accounts[3].querySelectorAll('[data-testid="usage-window"]')).toHaveLength(4)
+    expect(
+      accounts[3].querySelectorAll('[data-testid="usage-window"]')
+    ).toHaveLength(4)
 
-    await userEvent.click(screen.getByTestId("usage-limits-summary-readout-toggle"))
+    await userEvent.click(
+      screen.getByTestId("usage-limits-summary-readout-toggle")
+    )
     expect(useUsageViewPrefs.getState().readout).toBe("left")
 
     await userEvent.click(screen.getByTestId("usage-limits-summary-refresh"))

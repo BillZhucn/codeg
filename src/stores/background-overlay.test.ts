@@ -803,7 +803,9 @@ describe("APPLY_BACKGROUND_TASK_PROGRESS", () => {
     actions().completeTurn(7, {
       id: "msg-live-1",
       role: "assistant",
-      content: [{ type: "text", text: "Same assistant answer\n\nSecond paragraph." }],
+      content: [
+        { type: "text", text: "Same assistant answer\n\nSecond paragraph." },
+      ],
       startedAt: Date.parse("2026-07-07T03:47:05.000Z"),
     })
     actions().applyBackgroundActivity(

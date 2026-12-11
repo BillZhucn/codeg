@@ -248,63 +248,69 @@ export function UsageLimitsStatusSummary() {
             // As many accounts as the bar has room for: one that does not
             // fit wraps onto a second line, which the fixed height hides.
             <span className="flex h-4 min-w-0 flex-wrap items-center gap-x-2 overflow-hidden">
-              {tight.map(({ report, label, text, barPct, tone, stale }, index) => {
-                const indicatorTone =
-                  tone === "ok" ? "bg-emerald-500" : TONE_BAR[tone]
-                return (
-                  <span
-                    key={report.id}
-                    data-testid="usage-limits-summary-item"
-                    // Shrinks only when alone on its row and still too
-                    // wide: the figure then ends in "…", not mid-number.
-                    className={cn(
-                      "flex h-4 min-w-0 items-center gap-1.5",
-                      stale && "opacity-70"
-                    )}
-                  >
-                    {index > 0 ? (
-                      <span className="shrink-0 opacity-40" aria-hidden="true">
-                        ·
-                      </span>
-                    ) : null}
-                    <span className="flex min-w-0 items-center gap-1">
-                      <span
-                        className={cn(
-                          "size-1.5 shrink-0 rounded-full",
-                          indicatorTone
-                        )}
-                        aria-hidden="true"
-                      />
-                      <UsageReportIcon report={report} className="size-3" />
-                      <span className="hidden shrink-0 text-[0.6875rem] font-medium text-foreground/85 sm:inline">
-                        {label}
-                      </span>
-                      {barPct != null ? (
+              {tight.map(
+                ({ report, label, text, barPct, tone, stale }, index) => {
+                  const indicatorTone =
+                    tone === "ok" ? "bg-emerald-500" : TONE_BAR[tone]
+                  return (
+                    <span
+                      key={report.id}
+                      data-testid="usage-limits-summary-item"
+                      // Shrinks only when alone on its row and still too
+                      // wide: the figure then ends in "…", not mid-number.
+                      className={cn(
+                        "flex h-4 min-w-0 items-center gap-1.5",
+                        stale && "opacity-70"
+                      )}
+                    >
+                      {index > 0 ? (
                         <span
-                          className="h-1 w-6 shrink-0 overflow-hidden rounded-full bg-muted"
+                          className="shrink-0 opacity-40"
                           aria-hidden="true"
                         >
-                          <span
-                            className={cn(
-                              "block h-full rounded-full transition-[width]",
-                              indicatorTone
-                            )}
-                            style={{ width: `${barPct}%` }}
-                          />
+                          ·
                         </span>
                       ) : null}
-                      <span
-                        className={cn(
-                          "truncate font-medium tabular-nums",
-                          tone !== "ok" && cn("font-semibold", TONE_TEXT[tone])
-                        )}
-                      >
-                        {text}
+                      <span className="flex min-w-0 items-center gap-1">
+                        <span
+                          className={cn(
+                            "size-1.5 shrink-0 rounded-full",
+                            indicatorTone
+                          )}
+                          aria-hidden="true"
+                        />
+                        <UsageReportIcon report={report} className="size-3" />
+                        <span className="hidden shrink-0 text-[0.6875rem] font-medium text-foreground/85 sm:inline">
+                          {label}
+                        </span>
+                        {barPct != null ? (
+                          <span
+                            className="h-1 w-6 shrink-0 overflow-hidden rounded-full bg-muted"
+                            aria-hidden="true"
+                          >
+                            <span
+                              className={cn(
+                                "block h-full rounded-full transition-[width]",
+                                indicatorTone
+                              )}
+                              style={{ width: `${barPct}%` }}
+                            />
+                          </span>
+                        ) : null}
+                        <span
+                          className={cn(
+                            "truncate font-medium tabular-nums",
+                            tone !== "ok" &&
+                              cn("font-semibold", TONE_TEXT[tone])
+                          )}
+                        >
+                          {text}
+                        </span>
                       </span>
                     </span>
-                  </span>
-                )
-              })}
+                  )
+                }
+              )}
             </span>
           )}
         </button>
@@ -327,9 +333,7 @@ export function UsageLimitsStatusSummary() {
               data-testid="usage-limits-summary-readout-toggle"
               aria-label={t("readoutLabel")}
               title={t("readoutLabel")}
-              onClick={() =>
-                setReadout(readout === "used" ? "left" : "used")
-              }
+              onClick={() => setReadout(readout === "used" ? "left" : "used")}
               className="rounded border border-border px-1.5 py-0.5 text-[0.6875rem] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
             >
               {readout === "used" ? t("readoutUsed") : t("readoutLeft")}

@@ -226,15 +226,17 @@ export function useSubsessionSync(params: {
     const offReconnect = onTransportReconnect(() => {
       setChildrenByParent((prev) => (prev.size === 0 ? prev : new Map()))
     })
-    const offReattach = subscribeAskReattached(({ conversationId, parentId }) => {
-      rootIdsRef.current.delete(conversationId)
-      setChildrenByParent((prev) => {
-        if (!prev.has(parentId)) return prev
-        const next = new Map(prev)
-        next.delete(parentId)
-        return next
-      })
-    })
+    const offReattach = subscribeAskReattached(
+      ({ conversationId, parentId }) => {
+        rootIdsRef.current.delete(conversationId)
+        setChildrenByParent((prev) => {
+          if (!prev.has(parentId)) return prev
+          const next = new Map(prev)
+          next.delete(parentId)
+          return next
+        })
+      }
+    )
 
     return () => {
       disposed = true
