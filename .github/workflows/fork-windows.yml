@@ -1,6 +1,9 @@
 name: Build Fork Windows x64
 
 on:
+  push:
+    branches:
+      - fork/personal
   workflow_dispatch:
 
 env:
