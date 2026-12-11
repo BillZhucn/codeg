@@ -2561,7 +2561,15 @@
       "drawerDescription": "Una conversación aparte con una pregunta sobre esta conversación",
       "pendingFirstMessage": "Tu pregunta espera a que el agente esté listo. Vuelve a hacerlo para descartarla.",
       "askThis": "Preguntar sobre esta sesión…",
-      "askThisPlaceholder": "Pregunta sobre esta sesión…"
+      "askThisPlaceholder": "Pregunta sobre esta sesión…",
+      "expandDrawer": "Ampliar panel",
+      "restoreDrawer": "Restaurar ancho del panel",
+      "resizeDrawer": "Ajustar ancho del panel",
+      "openInSplitTab": "Abrir en pestaña dividida (mantener vínculo)",
+      "relinkToParent": "Volver a vincular a la conversación original",
+      "linkToCurrentSession": "Vincular a la conversación actual",
+      "relinked": "Vinculada a la conversación actual",
+      "relinkFailed": "No se pudo vincular la conversación"
     },
     "checkConversations": {
       "title": "Conversaciones de comprobación",

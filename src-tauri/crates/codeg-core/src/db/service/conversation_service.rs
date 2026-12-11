@@ -2320,6 +2320,73 @@ pub struct DetachedAsk {
     pub former_parent_id: Option<i32>,
 }
 
+/// What [`attach_ask`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachedAsk {
+    /// The root conversation the ask is now linked under.
+    pub parent_id: i32,
+}
+
+/// Re-link a previously unlinked (regular or chat) root conversation back under
+/// `parent_conversation_id` as an ask conversation. Returns `Ok(None)` if the
+/// target or parent is missing/deleted, if `conversation_id ==
+/// parent_conversation_id`, or if the target is already linked under a parent.
+#[codeg_macros::boxed_async]
+pub async fn attach_ask(
+    conn: &DatabaseConnection,
+    conversation_id: i32,
+    parent_conversation_id: i32,
+) -> Result<Option<AttachedAsk>, DbError> {
+    use sea_orm::sea_query::Expr;
+    if conversation_id == parent_conversation_id {
+        return Ok(None);
+    }
+    let Some(row) = conversation::Entity::find_by_id(conversation_id)
+        .filter(
+            conversation::Column::Kind.is_in([ConversationKind::Regular, ConversationKind::Chat]),
+        )
+        .filter(conversation::Column::ParentId.is_null())
+        .filter(conversation::Column::DeletedAt.is_null())
+        .one(conn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(parent) = conversation::Entity::find_by_id(parent_conversation_id)
+        .filter(conversation::Column::DeletedAt.is_null())
+        .one(conn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let mut root_id = parent.id;
+    if parent.kind == ConversationKind::Ask {
+        if let Some(main_id) = parent.parent_id {
+            let main_live = conversation::Entity::find_by_id(main_id)
+                .filter(conversation::Column::DeletedAt.is_null())
+                .one(conn)
+                .await?
+                .is_some();
+            if main_live {
+                root_id = main_id;
+            }
+        }
+    }
+    if root_id == conversation_id {
+        return Ok(None);
+    }
+    let res = conversation::Entity::update_many()
+        .col_expr(conversation::Column::ParentId, Expr::value(Some(root_id)))
+        .col_expr(conversation::Column::Kind, Expr::value(ConversationKind::Ask))
+        .filter(conversation::Column::Id.eq(conversation_id))
+        .filter(conversation::Column::Kind.eq(row.kind.clone()))
+        .filter(conversation::Column::ParentId.is_null())
+        .filter(conversation::Column::DeletedAt.is_null())
+        .exec(conn)
+        .await?;
+    Ok((res.rows_affected > 0).then_some(AttachedAsk { parent_id: root_id }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2576,6 +2643,39 @@ mod tests {
             (moved.kind, moved.parent_id),
             (ConversationKind::Regular, None)
         );
+    }
+
+    #[tokio::test]
+    async fn attach_ask_relinks_a_detached_conversation_and_refuses_invalid_targets() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-ask-reattach").await;
+        let main = create(&db.conn, folder, AgentType::ClaudeCode, None, None)
+            .await
+            .expect("main");
+        let ask = create_ask(&db.conn, main.id, folder, AgentType::ClaudeCode, None, None)
+            .await
+            .expect("ask");
+        // Cannot re-link while still attached or to itself.
+        assert_eq!(
+            attach_ask(&db.conn, ask.id, main.id)
+                .await
+                .expect("already linked"),
+            None
+        );
+        assert_eq!(
+            attach_ask(&db.conn, main.id, main.id)
+                .await
+                .expect("self link"),
+            None
+        );
+
+        detach_ask(&db.conn, ask.id).await.expect("detach");
+        let attached = attach_ask(&db.conn, ask.id, main.id)
+            .await
+            .expect("reattach");
+        assert_eq!(attached, Some(AttachedAsk { parent_id: main.id }));
+        let row = get_by_id(&db.conn, ask.id).await.expect("row");
+        assert_eq!((row.kind, row.parent_id), (ConversationKind::Ask, Some(main.id)));
     }
 
     #[tokio::test]

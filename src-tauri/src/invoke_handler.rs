@@ -162,6 +162,7 @@ mod group_02 {
         crate::commands::conversations::list_ask_conversations,
         crate::commands::conversations::list_check_conversations,
         crate::commands::conversations::detach_ask_conversation,
+        crate::commands::conversations::attach_ask_conversation,
         crate::commands::conversations::create_chat_conversation,
         crate::commands::conversations::create_chat_dir,
         crate::commands::conversations::update_conversation_status,

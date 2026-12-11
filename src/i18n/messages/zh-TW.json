@@ -2561,7 +2561,15 @@
       "drawerDescription": "就此會話發起的提問會話",
       "pendingFirstMessage": "問題正等待智慧體就緒後傳送，再操作一次將放棄它。",
       "askThis": "向此會話提問…",
-      "askThisPlaceholder": "向此會話提問…"
+      "askThisPlaceholder": "向此會話提問…",
+      "expandDrawer": "加寬面板",
+      "restoreDrawer": "恢復面板寬度",
+      "resizeDrawer": "拖曳調整面板寬度",
+      "openInSplitTab": "在右側分割分頁中開啟（保持關聯）",
+      "relinkToParent": "重新關聯至原會話",
+      "linkToCurrentSession": "作為子提問關聯至目前會話",
+      "relinked": "已關聯為目前會話的子提問",
+      "relinkFailed": "重新關聯會話失敗"
     },
     "checkConversations": {
       "title": "核查會話",

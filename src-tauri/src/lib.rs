@@ -26,6 +26,8 @@ pub use codeg_core::app_error;
 mod app_menu;
 pub mod app_state;
 pub use codeg_base::appimage_env;
+#[cfg(feature = "tauri-runtime")]
+pub mod auto_sync;
 pub mod automation;
 pub mod backgrounds;
 /// Built-in browser. Only its wire types and its grant rules compile in server
@@ -1553,6 +1555,14 @@ mod tauri_app {
                     tauri::async_runtime::spawn(crate::office_watch::office_watch_idle_sweep_task(
                         idle_timeout,
                         std::time::Duration::from_secs(crate::office_watch::SWEEP_INTERVAL_SECS),
+                    ));
+                }
+
+                if let Some(sync_interval) = crate::auto_sync::auto_sync_interval_from_env() {
+                    let sync_handle = app.handle().clone();
+                    tauri::async_runtime::spawn(crate::auto_sync::auto_sync_task(
+                        sync_handle,
+                        sync_interval,
                     ));
                 }
 

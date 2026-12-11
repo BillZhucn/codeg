@@ -2045,6 +2045,52 @@ pub async fn detach_ask_conversation(
     detach_ask_conversation_core(&EventEmitter::from_app(&app), &db.conn, conversation_id).await
 }
 
+/// Re-link a previously unlinked root conversation back under `parent_conversation_id`
+/// as an ask conversation. Calling on an invalid target returns `Ok(None)`.
+pub async fn attach_ask_conversation_core(
+    emitter: &EventEmitter,
+    conn: &sea_orm::DatabaseConnection,
+    conversation_id: i32,
+    parent_conversation_id: i32,
+) -> Result<Option<i32>, AppCommandError> {
+    let attached =
+        conversation_service::attach_ask(conn, conversation_id, parent_conversation_id)
+            .await
+            .map_err(AppCommandError::from)?;
+    if let Some(attached) = attached {
+        emit_conversation_upsert(emitter, conn, conversation_id).await;
+        emit_conversation_upsert(emitter, conn, attached.parent_id).await;
+        emit_event(
+            emitter,
+            CONVERSATIONS_BULK_CHANGED_EVENT,
+            ConversationsBulkChanged {
+                imported: 0,
+                updated: 1,
+                folder_ids: vec![],
+            },
+        );
+        return Ok(Some(attached.parent_id));
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn attach_ask_conversation(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, AppDatabase>,
+    conversation_id: i32,
+    parent_conversation_id: i32,
+) -> Result<Option<i32>, AppCommandError> {
+    attach_ask_conversation_core(
+        &EventEmitter::from_app(&app),
+        &db.conn,
+        conversation_id,
+        parent_conversation_id,
+    )
+    .await
+}
+
 /// Result of [`create_chat_dir`]: the freshly created scratch directory path.
 /// Handed to the frontend so a chat draft can point its ACP connection at a real
 /// cwd *before* any conversation row exists.

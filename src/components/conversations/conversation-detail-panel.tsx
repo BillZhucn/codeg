@@ -2053,13 +2053,13 @@ const ConversationTabView = memo(function ConversationTabView({
         })
         return false
       }
-      const target = getTimelineTurns(effectiveConversationId)
-        .map((entry) => entry.turn)
-        .find((turn) => turn.id === turnId)
-      // The agent's own id for the message: the parser's, or the one the
-      // post-turn reparse put on a message this session sent.
-      const agentMessageId = target?.agent_message_id
-      if (!target || target.role !== "user" || !agentMessageId) return false
+      if (!conn.supportsRewind && !conn.supportsFork) return false
+      const timelineTurns = getTimelineTurns(effectiveConversationId).map(
+        (entry) => entry.turn
+      )
+      const targetIndex = timelineTurns.findIndex((turn) => turn.id === turnId)
+      const target = targetIndex >= 0 ? timelineTurns[targetIndex] : undefined
+      if (!target || target.role !== "user") return false
       const originalText = target.blocks
         .flatMap((block) => (block.type === "text" ? [block.text] : []))
         .join("\n")
@@ -2087,87 +2087,192 @@ const ConversationTabView = memo(function ConversationTabView({
         outcome: "sent" | "refused" | "busy" | "failed"
         reason: string
       } = { outcome: "sent", reason: "other" }
-      editInFlightRef.current = true
-      setEditInFlight(true)
-      try {
-        // One request: the backend cuts the agent's session back to just
-        // before the message and admits the edited prompt in the same step,
-        // under the prompt lock every other prompt, fork and rewind takes —
-        // nothing can come between the cut and the edited message.
-        const sending = handleSend(
-          { blocks: [{ type: "text", text }, ...images], displayText: text },
-          selectedModeIdRef.current,
-          {
-            fromEdit: true,
-            noScroll: true,
-            // Not behind anything typed while this was on its way.
-            fromQueueFlush: true,
-            clientMessageId,
-            rewind: { agentMessageId, text: originalText },
-            onRewindRefused: (reason) => {
-              result.outcome = "refused"
-              result.reason = reason
-            },
-            onTurnInProgress: () => {
-              result.outcome = "busy"
-            },
-            // The lifecycle has toasted the failure; the editor keeps the text.
-            onSendFailed: () => {
-              result.outcome = "failed"
-            },
+
+      if (conn.supportsRewind) {
+        // The agent's own id for the message: the parser's, or the one the
+        // post-turn reparse put on a message this session sent.
+        const agentMessageId = target.agent_message_id
+        if (!agentMessageId) return false
+        editInFlightRef.current = true
+        setEditInFlight(true)
+        try {
+          // One request: the backend cuts the agent's session back to just
+          // before the message and admits the edited prompt in the same step,
+          // under the prompt lock every other prompt, fork and rewind takes —
+          // nothing can come between the cut and the edited message.
+          const sending = handleSend(
+            { blocks: [{ type: "text", text }, ...images], displayText: text },
+            selectedModeIdRef.current,
+            {
+              fromEdit: true,
+              noScroll: true,
+              // Not behind anything typed while this was on its way.
+              fromQueueFlush: true,
+              clientMessageId,
+              rewind: { agentMessageId, text: originalText },
+              onRewindRefused: (reason) => {
+                result.outcome = "refused"
+                result.reason = reason
+              },
+              onTurnInProgress: () => {
+                result.outcome = "busy"
+              },
+              // The lifecycle has toasted the failure; the editor keeps the text.
+              onSendFailed: () => {
+                result.outcome = "failed"
+              },
+            }
+          )
+          // No send started at all (a gate in `handleSend` turned it away).
+          if (!sending) return false
+          await sending
+          if (result.outcome === "refused") {
+            notify({
+              level: "warning",
+              key: `edit-message-refused:${connectionId}`,
+              title: t("editMessageRefused", { reason: result.reason }),
+            })
+            return false
           }
-        )
-        // No send started at all (a gate in `handleSend` turned it away).
-        if (!sending) return false
-        await sending
-        if (result.outcome === "refused") {
+          if (result.outcome === "busy") {
+            notify({
+              level: "warning",
+              key: `edit-message-busy:${connectionId}`,
+              title: t("editMessageBusy"),
+            })
+            return false
+          }
+          if (result.outcome === "failed") return false
+          // Sent: the agent's session is cut and the edited message is its turn.
+          // Cut the view the same way, keeping the new prompt, and anchor the
+          // new batch on what is left (the reparse that names its reply — "fork
+          // from here" — pairs from there). Should a reload have renamed the
+          // message out from under us, the history comes back from the
+          // transcript instead and the batch re-anchors on it.
+          const cut = truncateAtTurn(effectiveConversationId, {
+            turnId,
+            agentMessageId,
+            keepFromTurnId: clientMessageId,
+            staleLiveTurnIds,
+          })
+          if (!cut) {
+            // The store drops the stale live turns and re-anchors the batch on
+            // whichever load lands next; this one makes sure there is one.
+            void refetchDetail(effectiveConversationId, { preserveLive: true })
+          }
+          // Now the edited message is where the conversation goes on.
+          setSendSignal((prev) => prev + 1)
+          return true
+        } finally {
+          editInFlightRef.current = false
+          setEditInFlight(false)
+        }
+      } else {
+        // Edit-via-fork fallback for agents like Antigravity that support
+        // session/fork without native _session/rewind: fork from the nearest
+        // preceding assistant turn, reload the forked session timeline, and
+        // resend the edited prompt there.
+        let prevAssistant: MessageTurn | undefined
+        for (let i = targetIndex - 1; i >= 0; i -= 1) {
+          if (timelineTurns[i].role === "assistant") {
+            prevAssistant = timelineTurns[i]
+            break
+          }
+        }
+        const forkTurnId = prevAssistant
+          ? (prevAssistant.source_turn_id ?? prevAssistant.id)
+          : null
+        if (!forkTurnId) {
           notify({
             level: "warning",
             key: `edit-message-refused:${connectionId}`,
-            title: t("editMessageRefused", { reason: result.reason }),
+            title: t("editMessageRefused", {
+              reason: "No earlier assistant turn to fork from",
+            }),
           })
           return false
         }
-        if (result.outcome === "busy") {
-          notify({
-            level: "warning",
-            key: `edit-message-busy:${connectionId}`,
-            title: t("editMessageBusy"),
-          })
-          return false
+        editInFlightRef.current = true
+        setEditInFlight(true)
+        try {
+          try {
+            const { forkedSessionId } = await acpFork(
+              connectionId,
+              dbConvIdRef.current,
+              folderId,
+              forkTurnId
+            )
+            sessionIdRef.current = forkedSessionId
+            setExternalId(effectiveConversationId, forkedSessionId)
+            refreshConversations()
+            await refetchDetail(effectiveConversationId, {
+              preserveLive: true,
+              dropLiveTurnIds: staleLiveTurnIds,
+            })
+          } catch (err) {
+            notify({
+              level: "error",
+              key: `fork-failed:${connectionId}`,
+              title:
+                err instanceof TurnBusyError
+                  ? t("forkSessionBusy")
+                  : t("forkSessionFailed", {
+                      error:
+                        err instanceof Error
+                          ? err.message
+                          : typeof err === "object" && err !== null
+                            ? JSON.stringify(err)
+                            : String(err),
+                    }),
+            })
+            return false
+          }
+          const sending = handleSend(
+            { blocks: [{ type: "text", text }, ...images], displayText: text },
+            selectedModeIdRef.current,
+            {
+              fromEdit: true,
+              noScroll: true,
+              fromQueueFlush: true,
+              clientMessageId,
+              onTurnInProgress: () => {
+                result.outcome = "busy"
+              },
+              onSendFailed: () => {
+                result.outcome = "failed"
+              },
+            }
+          )
+          if (!sending) return false
+          await sending
+          if (result.outcome === "busy") {
+            notify({
+              level: "warning",
+              key: `edit-message-busy:${connectionId}`,
+              title: t("editMessageBusy"),
+            })
+            return false
+          }
+          if (result.outcome === "failed") return false
+          setSendSignal((prev) => prev + 1)
+          return true
+        } finally {
+          editInFlightRef.current = false
+          setEditInFlight(false)
         }
-        if (result.outcome === "failed") return false
-        // Sent: the agent's session is cut and the edited message is its turn.
-        // Cut the view the same way, keeping the new prompt, and anchor the
-        // new batch on what is left (the reparse that names its reply — "fork
-        // from here" — pairs from there). Should a reload have renamed the
-        // message out from under us, the history comes back from the
-        // transcript instead and the batch re-anchors on it.
-        const cut = truncateAtTurn(effectiveConversationId, {
-          turnId,
-          agentMessageId,
-          keepFromTurnId: clientMessageId,
-          staleLiveTurnIds,
-        })
-        if (!cut) {
-          // The store drops the stale live turns and re-anchors the batch on
-          // whichever load lands next; this one makes sure there is one.
-          void refetchDetail(effectiveConversationId, { preserveLive: true })
-        }
-        // Now the edited message is where the conversation goes on.
-        setSendSignal((prev) => prev + 1)
-        return true
-      } finally {
-        editInFlightRef.current = false
-        setEditInFlight(false)
       }
     },
     [
       conn.connectionId,
+      conn.supportsRewind,
+      conn.supportsFork,
       effectiveConversationId,
+      folderId,
       handleSend,
       mqGetQueueLength,
       refetchDetail,
+      refreshConversations,
+      setExternalId,
       truncateAtTurn,
       t,
     ]
@@ -3006,11 +3111,12 @@ const ConversationTabView = memo(function ConversationTabView({
           onEditUserTurn={
             (connStatus === "connected" || connStatus === "prompting") &&
             hasPersistedConversation &&
-            conn.supportsRewind &&
+            (conn.supportsRewind || conn.supportsFork) &&
             !conn.isViewer
               ? handleEditUserTurn
               : undefined
           }
+          editFallbackViaFork={!conn.supportsRewind && conn.supportsFork}
         />
       </ActivityLiveProvider>
     </GoalControlProvider>

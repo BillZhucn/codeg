@@ -419,7 +419,7 @@ async fn discover_agent(
                     (
                         location.report_id(),
                         Target::Antigravity(location),
-                        RefreshMode::Manual,
+                        RefreshMode::Auto,
                     )
                 }
                 UsageSource::Kimi => {
@@ -535,7 +535,7 @@ async fn disk_facts(agent: AgentType, env: &EffectiveEnv) -> DiskFacts {
 
 fn interval(settings: &UsageLimitsSettings, target: &Target) -> Duration {
     let mins = settings.interval_mins.max(5);
-    let mins = if target.is_claude() {
+    let mins = if target.is_claude() || matches!(target, Target::Antigravity(_)) {
         mins.max(CLAUDE_MIN_AUTO_INTERVAL_MINS)
     } else {
         mins

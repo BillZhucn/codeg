@@ -2561,7 +2561,15 @@
       "drawerDescription": "A side conversation asking about this conversation",
       "pendingFirstMessage": "Your question is waiting for the agent to be ready. Do that again to discard it.",
       "askThis": "Ask about this session…",
-      "askThisPlaceholder": "Ask about this session…"
+      "askThisPlaceholder": "Ask about this session…",
+      "expandDrawer": "Expand panel",
+      "restoreDrawer": "Restore panel width",
+      "resizeDrawer": "Resize ask panel",
+      "openInSplitTab": "Open in split tab (keep linked)",
+      "relinkToParent": "Re-link to parent conversation",
+      "linkToCurrentSession": "Link under current conversation",
+      "relinked": "Linked under current conversation",
+      "relinkFailed": "Couldn't link conversation"
     },
     "checkConversations": {
       "title": "Check conversations",

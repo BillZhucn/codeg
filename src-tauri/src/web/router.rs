@@ -312,6 +312,10 @@ pub fn build_router_with_srn(
             post(handlers::conversations::detach_ask_conversation),
         )
         .route(
+            "/attach_ask_conversation",
+            post(handlers::conversations::attach_ask_conversation),
+        )
+        .route(
             "/create_chat_conversation",
             post(handlers::conversations::create_chat_conversation),
         )

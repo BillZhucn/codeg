@@ -1,9 +1,16 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+} from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import { Unlink } from "lucide-react"
+import { Columns2, Link2, Maximize2, Minimize2, Unlink } from "lucide-react"
 import { AgentIcon } from "@/components/agent-icon"
 import { CanvasConversationSurface } from "@/components/canvas/canvas-conversation-surface"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
@@ -33,10 +40,41 @@ import {
   type AskConversationDrawerTarget,
 } from "@/stores/ask-conversation-drawer-store"
 import { useDetachAskConversation } from "./use-detach-ask-conversation"
+import { useAttachAskConversation } from "./use-attach-ask-conversation"
 
 /** Where the drawer's surfaces register their connection key, so the idle
  *  sweep leaves the agent of the ask on show alone. */
 const LIVE_SURFACE_SOURCE = "ask-drawer"
+
+const ASK_DRAWER_WIDTH_KEY = "codeg.askDrawer.width"
+const DEFAULT_ASK_DRAWER_WIDTH = 720
+const MIN_ASK_DRAWER_WIDTH = 420
+const MAX_ASK_DRAWER_WIDTH = 1280
+
+function clampDrawerWidth(width: number): number {
+  const viewportCap =
+    typeof window === "undefined"
+      ? MAX_ASK_DRAWER_WIDTH
+      : Math.max(
+          MIN_ASK_DRAWER_WIDTH,
+          Math.min(MAX_ASK_DRAWER_WIDTH, window.innerWidth - 32)
+        )
+  return Math.min(viewportCap, Math.max(MIN_ASK_DRAWER_WIDTH, Math.round(width)))
+}
+
+function loadStoredDrawerWidth(): number {
+  if (typeof window === "undefined") return DEFAULT_ASK_DRAWER_WIDTH
+  try {
+    const raw = window.localStorage.getItem(ASK_DRAWER_WIDTH_KEY)
+    if (!raw) return clampDrawerWidth(DEFAULT_ASK_DRAWER_WIDTH)
+    const parsed = Number(raw)
+    return Number.isFinite(parsed)
+      ? clampDrawerWidth(parsed)
+      : clampDrawerWidth(DEFAULT_ASK_DRAWER_WIDTH)
+  } catch {
+    return clampDrawerWidth(DEFAULT_ASK_DRAWER_WIDTH)
+  }
+}
 
 /**
  * The ask conversation side drawer: an ask conversation ("ask about this
@@ -109,12 +147,51 @@ export function AskConversationDrawer() {
     }
   }, [conversationId])
 
+  const [drawerWidth, setDrawerWidth] = useState(loadStoredDrawerWidth)
+  const [expanded, setExpanded] = useState(false)
+  const [resizing, setResizing] = useState(false)
+
   const handleOpenChange = useCallback(
     (open: boolean) => {
       if (!open && !close()) toast.warning(t("pendingFirstMessage"))
     },
     [close, t]
   )
+
+  const startResize = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0 || expanded) return
+      event.stopPropagation()
+      event.preventDefault()
+      const startX = event.clientX
+      const startWidth = drawerWidth
+      let latest = startWidth
+      setResizing(true)
+      const onMove = (moveEvent: PointerEvent) => {
+        latest = clampDrawerWidth(startWidth + (startX - moveEvent.clientX))
+        setDrawerWidth(latest)
+      }
+      const onEnd = () => {
+        window.removeEventListener("pointermove", onMove)
+        window.removeEventListener("pointerup", onEnd)
+        window.removeEventListener("pointercancel", onEnd)
+        setResizing(false)
+        try {
+          window.localStorage.setItem(ASK_DRAWER_WIDTH_KEY, String(latest))
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+      window.addEventListener("pointermove", onMove)
+      window.addEventListener("pointerup", onEnd)
+      window.addEventListener("pointercancel", onEnd)
+    },
+    [drawerWidth, expanded]
+  )
+
+  const drawerWidthValue = expanded
+    ? "min(1200px, calc(100vw - 1.5rem))"
+    : `min(${drawerWidth}px, calc(100vw - 1rem))`
 
   return (
     <Drawer
@@ -124,10 +201,38 @@ export function AskConversationDrawer() {
     >
       <DrawerContent
         closeButtonClassName="top-2.5 right-3"
-        className={SIDE_PANEL_CONTENT_CLASS}
+        className={cn(
+          SIDE_PANEL_CONTENT_CLASS,
+          "relative sm:max-w-none",
+          resizing && "transition-none"
+        )}
+        style={
+          {
+            "--drawer-content-width": drawerWidthValue,
+            width: drawerWidthValue,
+          } as CSSProperties
+        }
       >
+        {!expanded && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t("resizeDrawer")}
+            data-testid="ask-drawer-resize-handle"
+            onPointerDown={startResize}
+            onTouchStart={(e) => e.stopPropagation()}
+            className="group/resize absolute inset-y-0 left-0 z-20 flex w-2 touch-none cursor-col-resize items-center justify-center select-none"
+          >
+            <span className="h-10 w-0.5 rounded-full bg-border/60 opacity-0 transition-opacity group-hover/resize:opacity-100" />
+          </div>
+        )}
         {target ? (
-          <AskDrawerBody key={target.contextKey} target={target} />
+          <AskDrawerBody
+            key={target.contextKey}
+            target={target}
+            expanded={expanded}
+            onToggleExpand={() => setExpanded((prev) => !prev)}
+          />
         ) : (
           // The drawer animates out after `target` is gone; keep its
           // accessible name through that.
@@ -143,7 +248,15 @@ export function AskConversationDrawer() {
   )
 }
 
-function AskDrawerBody({ target }: { target: AskConversationDrawerTarget }) {
+function AskDrawerBody({
+  target,
+  expanded,
+  onToggleExpand,
+}: {
+  target: AskConversationDrawerTarget
+  expanded: boolean
+  onToggleExpand: () => void
+}) {
   const t = useTranslations("Folder.askConversations")
   const tCheck = useTranslations("Folder.checkConversations")
   const setCreated = useAskConversationDrawerStore((s) => s.setCreated)
@@ -183,8 +296,19 @@ function AskDrawerBody({ target }: { target: AskConversationDrawerTarget }) {
   const status = summary?.status as ConversationStatus | undefined
   const title = summary?.title ? formatConversationTitle(summary.title) : ""
   const detach = useDetachAskConversation()
+  const attach = useAttachAskConversation()
 
   const runFolderId = summary?.folder_id ?? folderId
+  const handleOpenSplitTab = useCallback(() => {
+    if (conversationId == null) return
+    const { openTab, splitTab } = useTabStore.getState()
+    openTab(runFolderId, conversationId, agentType, true, title || undefined)
+    const openedTabId = useTabStore.getState().activeTabId
+    if (openedTabId) {
+      splitTab(openedTabId, "right", { move: true })
+    }
+    useAskConversationDrawerStore.getState().close()
+  }, [agentType, conversationId, runFolderId, title])
   // The ask runs in its folder (a new one in the main conversation's, which is
   // where the backend creates it); `draftTarget` is also how the surface finds
   // that folder for a row the workspace list doesn't carry.
@@ -246,9 +370,9 @@ function AskDrawerBody({ target }: { target: AskConversationDrawerTarget }) {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* `pr-12` clears the close button; the unlink action sits just inside
-          it, so the two read as one cluster. */}
-      <div className="flex items-center gap-2 border-b border-border px-4 py-2.5 pr-12">
+      {/* `pr-12` clears the close button; drawer actions sit just inside it,
+          so the cluster reads cleanly. */}
+      <div className="flex items-center gap-1.5 border-b border-border px-4 py-2.5 pr-12">
         <AgentIcon agentType={agentType} className="size-4 shrink-0" />
         {status && (
           <ConversationStatusDot
@@ -267,6 +391,17 @@ function AskDrawerBody({ target }: { target: AskConversationDrawerTarget }) {
             ? tCheck("drawerDescription")
             : t("drawerDescription")}
         </DrawerDescription>
+        {conversationId != null && (
+          <button
+            type="button"
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
+            aria-label={t("openInSplitTab")}
+            title={t("openInSplitTab")}
+            onClick={handleOpenSplitTab}
+          >
+            <Columns2 className="size-4" />
+          </button>
+        )}
         {listed && (
           <button
             type="button"
@@ -278,6 +413,34 @@ function AskDrawerBody({ target }: { target: AskConversationDrawerTarget }) {
             <Unlink className="size-4" />
           </button>
         )}
+        {!listed &&
+          unlinked &&
+          conversationId != null &&
+          parentConversationId != null &&
+          kind === "ask" && (
+            <button
+              type="button"
+              className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
+              aria-label={t("relinkToParent")}
+              title={t("relinkToParent")}
+              onClick={() => void attach(conversationId, parentConversationId)}
+            >
+              <Link2 className="size-4" />
+            </button>
+          )}
+        <button
+          type="button"
+          className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
+          aria-label={expanded ? t("restoreDrawer") : t("expandDrawer")}
+          title={expanded ? t("restoreDrawer") : t("expandDrawer")}
+          onClick={onToggleExpand}
+        >
+          {expanded ? (
+            <Minimize2 className="size-4" />
+          ) : (
+            <Maximize2 className="size-4" />
+          )}
+        </button>
       </div>
       <CanvasConversationSurface
         contextKey={contextKey}

@@ -2561,7 +2561,15 @@
       "drawerDescription": "この会話について質問する会話",
       "pendingFirstMessage": "質問はエージェントの準備ができ次第送信されます。もう一度操作すると破棄されます。",
       "askThis": "このセッションについて質問…",
-      "askThisPlaceholder": "このセッションについて質問…"
+      "askThisPlaceholder": "このセッションについて質問…",
+      "expandDrawer": "パネルを広げる",
+      "restoreDrawer": "パネル幅を戻す",
+      "resizeDrawer": "パネル幅を調整",
+      "openInSplitTab": "分割タブで開く（リンク維持）",
+      "relinkToParent": "元の会話に再リンク",
+      "linkToCurrentSession": "現在の会話にリンク",
+      "relinked": "現在の会話にリンクしました",
+      "relinkFailed": "会話のリンクに失敗しました"
     },
     "checkConversations": {
       "title": "確認会話",

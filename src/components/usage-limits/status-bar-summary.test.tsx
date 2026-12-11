@@ -203,4 +203,64 @@ describe("UsageLimitsStatusSummary", () => {
     ).not.toBeInTheDocument()
     expect(h.refresh).not.toHaveBeenCalled()
   })
+
+  it("keeps stale figures, shows 4 windows, and toggles readout/refresh", async () => {
+    const base = snapshotWith(true)
+    const agyReport: UsageReport = {
+      ...report("antigravity:1", "antigravity", [
+        { ...win("w1", 29), kind: "weekly", label: "Gemini 4 · Weekly" },
+        { ...win("w2", 2), kind: "session", label: "Gemini 4 · 5-hour" },
+        { ...win("w3", 10), kind: "weekly", label: "Claude · Weekly" },
+        { ...win("w4", 0), kind: "session", label: "Claude · 5-hour" },
+      ]),
+      state: {
+        kind: "unavailable",
+        problem: { kind: "rate_limited", until: "2099-01-01T00:00:00Z" },
+        last: {
+          windows: [
+            { ...win("w1", 29), kind: "weekly", label: "Gemini 4 · Weekly" },
+            { ...win("w2", 2), kind: "session", label: "Gemini 4 · 5-hour" },
+            { ...win("w3", 10), kind: "weekly", label: "Claude · Weekly" },
+            { ...win("w4", 0), kind: "session", label: "Claude · 5-hour" },
+          ],
+          balances: [
+            {
+              id: "credits",
+              label: "Credits",
+              unit: { kind: "credits" },
+              used: null,
+              remaining: 55437,
+              limit: null,
+              topped_up: null,
+              granted: null,
+            },
+          ],
+          reset_credits: 1,
+        },
+      },
+    }
+    const snap = { ...base, reports: [...base.reports, agyReport] }
+    h.snapshot.mockResolvedValue(snap)
+    h.refresh.mockResolvedValue(snap)
+    renderSummary()
+    const summary = await screen.findByTestId("usage-limits-status-summary")
+    await waitFor(() =>
+      expect(screen.getAllByTestId("usage-limits-summary-item")).toHaveLength(
+        4
+      )
+    )
+    expect(summary).toHaveTextContent("AGY")
+
+    await userEvent.click(summary)
+    const accounts = screen.getAllByTestId("usage-limits-summary-account")
+    expect(accounts[3]).toHaveTextContent("1 reset credit available")
+    expect(accounts[3]).toHaveTextContent("Credits 55,437")
+    expect(accounts[3].querySelectorAll('[data-testid="usage-window"]')).toHaveLength(4)
+
+    await userEvent.click(screen.getByTestId("usage-limits-summary-readout-toggle"))
+    expect(useUsageViewPrefs.getState().readout).toBe("left")
+
+    await userEvent.click(screen.getByTestId("usage-limits-summary-refresh"))
+    expect(h.refresh).toHaveBeenCalledWith({ manual: true })
+  })
 })

@@ -2561,7 +2561,15 @@
       "drawerDescription": "이 대화에 대해 질문하는 대화",
       "pendingFirstMessage": "질문이 에이전트가 준비되면 전송됩니다. 한 번 더 하면 질문이 삭제됩니다.",
       "askThis": "이 세션에 대해 질문…",
-      "askThisPlaceholder": "이 세션에 대해 질문…"
+      "askThisPlaceholder": "이 세션에 대해 질문…",
+      "expandDrawer": "패널 넓히기",
+      "restoreDrawer": "패널 너비 복원",
+      "resizeDrawer": "패널 너비 조절",
+      "openInSplitTab": "분할 탭에서 열기(연결 유지)",
+      "relinkToParent": "원래 대화에 다시 연결",
+      "linkToCurrentSession": "현재 대화 아래에 연결",
+      "relinked": "현재 대화에 연결되었습니다",
+      "relinkFailed": "대화 연결에 실패했습니다"
     },
     "checkConversations": {
       "title": "확인 대화",

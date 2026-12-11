@@ -458,7 +458,13 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     // New rows prepend (most-recent-first); existing rows replace in place to
     // keep their position.
     applyConversationUpsert: (summary) => {
-      if (summary.parent_id != null) return
+      if (summary.parent_id != null) {
+        const prev = get().conversations
+        if (prev.some((c) => c.id === summary.id)) {
+          set(withConversations(prev.filter((c) => c.id !== summary.id)))
+        }
+        return
+      }
       // The personal agent's own sessions live on its page, never in the
       // sidebar (the backend's list leaves them out too).
       if (summary.kind === "personal") return

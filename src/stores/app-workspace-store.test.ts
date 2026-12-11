@@ -91,6 +91,14 @@ describe("applyConversationUpsert — rows the sidebar doesn't list", () => {
     expect(
       useAppWorkspaceStore.getState().conversations.map((c) => c.id)
     ).toEqual([2, 1])
+
+    // Re-linking broadcasts the row with `parent_id` set again; it leaves the root list.
+    store.applyConversationUpsert(
+      makeSummary({ id: 2, kind: "ask", parent_id: 1 })
+    )
+    expect(
+      useAppWorkspaceStore.getState().conversations.map((c) => c.id)
+    ).toEqual([1])
   })
 })
 

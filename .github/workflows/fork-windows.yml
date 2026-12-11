@@ -1,0 +1,173 @@
+name: Build Fork Windows x64
+
+on:
+  workflow_dispatch:
+
+env:
+  RUST_BACKTRACE: short
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+concurrency:
+  group: fork-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Frontend & Rust checks (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: "pnpm"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint .
+
+      - name: Unit tests (vitest)
+        run: pnpm test
+
+      - name: Static export build
+        run: pnpm build
+
+      - name: Enlarge swap on the Linux runner
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile /swapfile
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h /
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          shared-key: fork-check-linux
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - name: Workspace crate boundaries and tracing targets
+        working-directory: src-tauri
+        run: |
+          bash scripts/check-crate-boundaries.sh
+          python3 scripts/check_tracing_targets.py
+
+      - name: Web handlers must route through commands/*_core
+        working-directory: src-tauri
+        run: |
+          if grep -nE 'folder_service::|conversation_service::|tab_service::|import_service::' \
+             src/web/handlers/folders.rs \
+             src/web/handlers/conversations.rs; then
+            echo "::error::Web handlers must call commands/*_core, not services directly."
+            exit 1
+          fi
+
+      - name: Targeted Rust unit tests
+        working-directory: src-tauri
+        run: |
+          cargo test -p codeg-core --lib conversation_service
+          cargo test -p codeg-acp --lib usage_limits
+          cargo test -p codeg --lib auto_sync
+
+      - name: Rust clippy (desktop + server)
+        working-directory: src-tauri
+        run: |
+          cargo clippy -p codeg -p codeg-core -p codeg-acp --lib --bins -- -D warnings
+          cargo clippy -p codeg --no-default-features --features server-bin --lib --bins -- -D warnings
+
+  build-windows:
+    name: Build Windows x64 NSIS
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enlarge the pagefile on the Windows runner
+        uses: al-cheb/configure-pagefile-action@v1.5
+        with:
+          minimum-size: 16GB
+          disk-root: "C:"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: "pnpm"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          shared-key: fork-build-windows
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Stage sidecars for Tauri bundle
+        shell: bash
+        run: pnpm tauri:prepare-sidecars --target x86_64-pc-windows-msvc
+
+      - name: Verify sidecars landed
+        shell: bash
+        run: |
+          for bin in codeg-mcp codeg-computer-helper codeg-cli; do
+            file="src-tauri/binaries/${bin}-x86_64-pc-windows-msvc.exe"
+            if [ ! -s "$file" ]; then
+              echo "FATAL: sidecar $file missing or empty after prepare-sidecars"
+              exit 1
+            fi
+            ls -la "$file"
+          done
+
+      - name: Build NSIS installer
+        shell: bash
+        env:
+          CODEG_SKIP_SIDECAR: "1"
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis
+
+      - name: Upload NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeg-fork-windows-x64-nsis
+          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          retention-days: 7
+          if-no-files-found: error

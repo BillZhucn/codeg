@@ -2561,7 +2561,15 @@
       "drawerDescription": "Uma conversa paralela com uma pergunta sobre esta conversa",
       "pendingFirstMessage": "Sua pergunta está aguardando o agente ficar pronto. Faça isso de novo para descartá-la.",
       "askThis": "Perguntar sobre esta sessão…",
-      "askThisPlaceholder": "Pergunte sobre esta sessão…"
+      "askThisPlaceholder": "Pergunte sobre esta sessão…",
+      "expandDrawer": "Expandir painel",
+      "restoreDrawer": "Restaurar largura do painel",
+      "resizeDrawer": "Redimensionar painel",
+      "openInSplitTab": "Abrir em aba dividida (manter vínculo)",
+      "relinkToParent": "Vincular novamente à conversa original",
+      "linkToCurrentSession": "Vincular à conversa atual",
+      "relinked": "Vinculada à conversa atual",
+      "relinkFailed": "Não foi possível vincular a conversa"
     },
     "checkConversations": {
       "title": "Conversas de verificação",

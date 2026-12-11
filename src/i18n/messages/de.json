@@ -2561,7 +2561,15 @@
       "drawerDescription": "Eine Nebenunterhaltung mit einer Frage zu dieser Unterhaltung",
       "pendingFirstMessage": "Deine Frage wartet darauf, dass der Agent bereit ist. Wiederhole die Aktion, um sie zu verwerfen.",
       "askThis": "Frage zu dieser Sitzung…",
-      "askThisPlaceholder": "Frage zu dieser Sitzung…"
+      "askThisPlaceholder": "Frage zu dieser Sitzung…",
+      "expandDrawer": "Bereich erweitern",
+      "restoreDrawer": "Breite zurücksetzen",
+      "resizeDrawer": "Panelbreite anpassen",
+      "openInSplitTab": "In geteiltem Tab öffnen (verknüpft bleiben)",
+      "relinkToParent": "Erneut mit Ursprungsunterhaltung verknüpfen",
+      "linkToCurrentSession": "Mit aktueller Unterhaltung verknüpfen",
+      "relinked": "Mit aktueller Unterhaltung verknüpft",
+      "relinkFailed": "Unterhaltung konnte nicht verknüpft werden"
     },
     "checkConversations": {
       "title": "Prüfungsunterhaltungen",

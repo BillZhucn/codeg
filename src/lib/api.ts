@@ -4895,6 +4895,18 @@ export async function detachAskConversation(
   return getTransport().call("detach_ask_conversation", { conversationId })
 }
 
+/** Re-link a previously unlinked conversation back under `parentConversationId`
+ *  as an ask conversation. Returns the resolved parent conversation id or null. */
+export async function attachAskConversation(
+  conversationId: number,
+  parentConversationId: number
+): Promise<number | null> {
+  return getTransport().call("attach_ask_conversation", {
+    conversationId,
+    parentConversationId,
+  })
+}
+
 /**
  * Create a folderless "chat mode" conversation. The backend lazily creates a
  * dated per-conversation scratch dir and a dedicated hidden chat folder

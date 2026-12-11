@@ -376,6 +376,27 @@ pub async fn detach_ask_conversation(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AttachAskConversationParams {
+    pub conversation_id: i32,
+    pub parent_conversation_id: i32,
+}
+
+pub async fn attach_ask_conversation(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AttachAskConversationParams>,
+) -> Result<Json<Option<i32>>, AppCommandError> {
+    let parent_id = conv_commands::attach_ask_conversation_core(
+        &state.emitter,
+        &state.db.conn,
+        params.conversation_id,
+        params.parent_conversation_id,
+    )
+    .await?;
+    Ok(Json(parent_id))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateChatConversationParams {
     pub agent_type: AgentType,
     pub title: Option<String>,

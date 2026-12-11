@@ -86,9 +86,8 @@ pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
 
 pub async fn fetch(location: &AntigravityLocation) -> Attempt {
     Attempt {
-        // agy reads its own login (often from the keyring): nothing ties old
-        // figures to it, so a failure shows none.
-        fingerprint: None,
+        // Key cached figures to this home directory so transient errors preserve last known data.
+        fingerprint: Some(location.report_id()),
         result: read(location).await.map_err(|failure| failure.redacted("")),
     }
 }

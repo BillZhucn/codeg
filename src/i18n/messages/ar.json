@@ -2561,7 +2561,15 @@
       "drawerDescription": "محادثة جانبية لطرح سؤال حول هذه المحادثة",
       "pendingFirstMessage": "سؤالك بانتظار جاهزية الوكيل. كرّر الإجراء لتجاهله.",
       "askThis": "اسأل عن هذه الجلسة…",
-      "askThisPlaceholder": "اسأل عن هذه الجلسة…"
+      "askThisPlaceholder": "اسأل عن هذه الجلسة…",
+      "expandDrawer": "توسيع اللوحة",
+      "restoreDrawer": "استعادة عرض اللوحة",
+      "resizeDrawer": "تغيير عرض لوحة الأسئلة",
+      "openInSplitTab": "فتح في تبويب مقسم (مع الإبقاء على الربط)",
+      "relinkToParent": "إعادة الربط بالمحادثة الأصلية",
+      "linkToCurrentSession": "ربط تحت المحادثة الحالية",
+      "relinked": "تم الربط تحت المحادثة الحالية",
+      "relinkFailed": "تعذر ربط المحادثة"
     },
     "checkConversations": {
       "title": "محادثات التحقق",

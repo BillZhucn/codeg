@@ -4381,6 +4381,49 @@ export function sessionHoldsActiveTurns(
  * used both as a `useConversationRuntimeStore` selector body
  * (`selectTimelineTurns`) and via `getState()` in callbacks (`getTimelineTurns`).
  */
+const DUPLICATE_ASSISTANT_TEXT_WINDOW_MS = 120_000
+
+function assistantTextSignature(turn: MessageTurn): string | null {
+  if (turn.role !== "assistant") return null
+  const text = turn.blocks
+    .flatMap((block) => (block.type === "text" ? [block.text] : []))
+    .join("\n")
+    .trim()
+    .replace(/\s+/g, " ")
+  return text.length > 0 ? text : null
+}
+
+/**
+ * Guard against double-rendering an assistant reply present in both live
+ * `localTurns` and watcher `backgroundTurns` (different turn ids, same prose
+ * within a tight window). Empty/tool-only turns return `null` and never drop.
+ */
+function filterDuplicateBackgroundTurns(
+  local: ConversationTimelineTurn[],
+  background: ConversationTimelineTurn[]
+): ConversationTimelineTurn[] {
+  if (local.length === 0 || background.length === 0) return background
+  const localAssistants = local
+    .map((entry) => ({
+      sig: assistantTextSignature(entry.turn),
+      ts: Date.parse(entry.turn.timestamp) || 0,
+    }))
+    .filter(
+      (entry): entry is { sig: string; ts: number } => entry.sig !== null
+    )
+  if (localAssistants.length === 0) return background
+  return background.filter((entry) => {
+    const sig = assistantTextSignature(entry.turn)
+    if (!sig) return true
+    const bgTs = Date.parse(entry.turn.timestamp) || 0
+    return !localAssistants.some((localEntry) => {
+      if (localEntry.sig !== sig) return false
+      if (bgTs === 0 || localEntry.ts === 0) return true
+      return Math.abs(bgTs - localEntry.ts) <= DUPLICATE_ASSISTANT_TEXT_WINDOW_MS
+    })
+  })
+}
+
 /**
  * Stable two-list merge by turn timestamp (both inputs are already in
  * chronological order within themselves). Ties keep the LEFT list's entry
@@ -4828,10 +4871,11 @@ function computeTimelinePrefix(
       phase: "persisted" as const,
     })
   )
+  const dedupedBackground = filterDuplicateBackgroundTurns(local, background)
   const localAndBackground =
-    background.length === 0
+    dedupedBackground.length === 0
       ? local
-      : mergeTimelineByTimestamp(local, background)
+      : mergeTimelineByTimestamp(local, dedupedBackground)
 
   // Phase 3: Optimistic turns (pending user messages)
   const optimistic: ConversationTimelineTurn[] = session.optimisticTurns.map(

@@ -277,6 +277,12 @@ interface MessageListViewProps {
    */
   onEditUserTurn?: (turnId: string, text: string) => Promise<boolean>
   /**
+   * When the agent has no native `_session/rewind` capability but supports
+   * `session/fork` (e.g. Antigravity), user turns after the first can still
+   * be edited via fork-from-prior-assistant-turn even without `agent_message_id`.
+   */
+  editFallbackViaFork?: boolean
+  /**
    * The connection's work that can outlive a turn, for the "N running" chip
    * on the live activity row above the composer (see `LiveRunsChip`). Every
    * surface with a connection passes it — the conversation page, a canvas
@@ -1329,11 +1335,12 @@ export function markThreadTail(items: ThreadRenderItem[]): void {
  */
 export function isEditableUserTurn(
   turn: MessageTurn | null | undefined,
-  firstUserTurnId: string | null
+  firstUserTurnId: string | null,
+  allowForkFallback = false
 ): boolean {
   if (!turn || turn.role !== "user") return false
   if (turn.id === firstUserTurnId) return false
-  return !!turn.agent_message_id
+  return allowForkFallback || !!turn.agent_message_id
 }
 
 const UserMessageEditButton = memo(function UserMessageEditButton({
@@ -1777,6 +1784,7 @@ export function MessageListView({
   onSaveNoteSelection,
   onForkFromTurn,
   onEditUserTurn,
+  editFallbackViaFork = false,
   liveRuns = null,
 }: MessageListViewProps) {
   const t = useTranslations("Folder.chat.messageList")
@@ -2225,7 +2233,11 @@ export function MessageListView({
                 onEditUserTurn={onEditUserTurn}
                 editable={
                   item.group.role === "user" &&
-                  isEditableUserTurn(item.sourceTurns?.[0], firstUserTurnId)
+                  isEditableUserTurn(
+                    item.sourceTurns?.[0],
+                    firstUserTurnId,
+                    editFallbackViaFork
+                  )
                 }
                 editDisabled={forkBusy}
               />
@@ -2271,6 +2283,7 @@ export function MessageListView({
       forkBusy,
       onEditUserTurn,
       firstUserTurnId,
+      editFallbackViaFork,
     ]
   )
 

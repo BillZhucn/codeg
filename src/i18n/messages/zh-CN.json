@@ -2561,7 +2561,15 @@
       "drawerDescription": "就此会话发起的提问会话",
       "pendingFirstMessage": "问题正等待智能体就绪后发送，再操作一次将放弃它。",
       "askThis": "向此会话提问…",
-      "askThisPlaceholder": "向此会话提问…"
+      "askThisPlaceholder": "向此会话提问…",
+      "expandDrawer": "加宽面板",
+      "restoreDrawer": "恢复面板宽度",
+      "resizeDrawer": "拖拽调整面板宽度",
+      "openInSplitTab": "在右侧分屏中打开（保持关联）",
+      "relinkToParent": "重新关联到原会话",
+      "linkToCurrentSession": "作为子提问关联到当前会话",
+      "relinked": "已关联为当前会话的子提问",
+      "relinkFailed": "重新关联会话失败"
     },
     "checkConversations": {
       "title": "核查会话",

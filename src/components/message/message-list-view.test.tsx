@@ -958,8 +958,10 @@ describe("isEditableUserTurn", () => {
     expect(isEditableUserTurn(userTurn("turn-0", "u1"), "turn-0")).toBe(false)
   })
 
-  it("withholds a parsed message the agent has no id for", () => {
+  it("withholds a parsed message the agent has no id for unless fork fallback is allowed", () => {
     expect(isEditableUserTurn(userTurn("turn-2"), "turn-0")).toBe(false)
+    expect(isEditableUserTurn(userTurn("turn-2"), "turn-0", true)).toBe(true)
+    expect(isEditableUserTurn(userTurn("turn-0"), "turn-0", true)).toBe(false)
   })
 
   it("withholds assistant turns", () => {
