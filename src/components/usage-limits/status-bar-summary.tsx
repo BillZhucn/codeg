@@ -83,6 +83,15 @@ function compactCreditsText(figures: UsageFigures): string | null {
   return `${Math.round(amount)} cr`
 }
 
+interface PillItem {
+  report: UsageReport
+  label: string
+  text: string
+  barPct: number | null
+  tone: "ok" | "warn" | "danger"
+  stale: boolean
+}
+
 /**
  * A status-bar entry's look: a capsule on hover, or while its bubble is open,
  * as the SRN entry at the bar's leading end is.
@@ -150,7 +159,7 @@ export function UsageLimitsStatusSummary() {
   // Each account with figures (including cached stale figures on transient errors)
   // renders a compact Orca-style capsule: status dot, agent icon, short name,
   // mini progress bar, and percentage (or credits when remaining hits 0%).
-  const tight = reports.flatMap((report) => {
+  const tight = reports.flatMap<PillItem>((report) => {
     const figures = figuresOf(report.state)
     if (!figures) return []
     const stale = report.state.kind === "unavailable"
@@ -176,8 +185,8 @@ export function UsageLimitsStatusSummary() {
             report,
             label,
             text: balance,
-            barPct: null as number | null,
-            tone: "ok" as const,
+            barPct: null,
+            tone: "ok",
             stale,
           },
         ]
