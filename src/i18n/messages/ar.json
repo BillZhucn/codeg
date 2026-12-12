@@ -2419,6 +2419,8 @@
       "noChats": "لا توجد محادثات",
       "noRecent": "لا توجد محادثات حديثة",
       "showMoreRecent": "عرض المزيد ({count})",
+      "showMoreFolder": "عرض المزيد ({count})",
+      "showLessFolder": "عرض أقل",
       "resetRecentLimit": "إعادة التعيين إلى أول {count}",
       "noFolders": "لا توجد مجلدات مفتوحة",
       "newChatAction": "محادثة جديدة",
@@ -2811,7 +2813,15 @@
       "more": "المزيد",
       "maximize": "تكبير",
       "restore": "استعادة",
-      "emptyDirectory": "مجلد فارغ"
+      "emptyDirectory": "مجلد فارغ",
+      "closeAllFileTabs": "إغلاق جميع الملفات",
+      "openFilesBySession": "الملفات المفتوحة ({count})",
+      "currentSessionBadge": "الحالية",
+      "ungroupedFiles": "ملفات أخرى",
+      "closeSessionGroup": "إغلاق ملفات هذه الجلسة",
+      "keepCurrentSessionFiles": "إبقاء الجلسة الحالية فقط",
+      "closeSessionFilesMenu": "إغلاق ملفات هذه الجلسة ({count})",
+      "closeOtherSessionFilesMenu": "إغلاق ملفات الجلسات الأخرى ({count})"
     },
     "terminal": {
       "rename": "إعادة تسمية",
@@ -13689,7 +13699,11 @@
       "interval": "الفترة الحالية",
       "weekly": "أسبوعي",
       "monthly": "شهري",
-      "monthlySpend": "الاستخدام الإضافي هذا الشهر"
+      "monthlySpend": "الاستخدام الإضافي هذا الشهر",
+      "badgeSession": "5h",
+      "badgeWeekly": "أسبوعي",
+      "badgeWeeklyShort": "7d",
+      "badgeMonthly": "30d"
     },
     "percentUsed": "مستخدم {pct}%",
     "percentLeft": "متبقٍ {pct}%",

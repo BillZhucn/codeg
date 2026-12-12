@@ -195,6 +195,12 @@ interface FileWorkspaceTabBase {
   // workspace watcher while the tab was inactive or otherwise not yet
   // resolved against disk. Cleared by any successful content reload.
   stale?: boolean
+  // Which conversation tab opened/activated this file or diff tab, so the
+  // file strip can group open files by session for quick batch closing.
+  openedByTabId?: string | null
+  openedByConversationId?: number | null
+  openedByAgentType?: string | null
+  openedBySessionTitle?: string | null
 }
 
 /** A file, a unified diff, or a rich (side-by-side) diff. */
@@ -231,6 +237,7 @@ export interface WorkspaceActionsValue {
   closeFileTab: (tabId: string, options?: { allScopes?: boolean }) => void
   closeOtherFileTabs: (tabId: string) => void
   closeAllFileTabs: () => void
+  closeFileTabsByIds?: (tabIds: readonly string[]) => void
   reorderFileTabs: (tabs: FileWorkspaceTab[]) => void
   // Open a file tab. Accepts absolute paths, `~/` paths (expanded via the
   // backend home dir), and paths relative to a folder root. `folderId` is
@@ -535,6 +542,46 @@ function pickScopeSelection(
 
 function isDirtyFileTab(tab: FileWorkspaceTab): boolean {
   return tab.kind === "file" && Boolean(tab.isDirty)
+}
+
+interface FileTabSessionOrigin {
+  openedByTabId: string | null
+  openedByConversationId: number | null
+  openedByAgentType: string | null
+  openedBySessionTitle: string | null
+}
+
+function captureActiveSessionOrigin(
+  background = false
+): FileTabSessionOrigin {
+  if (background) {
+    return {
+      openedByTabId: null,
+      openedByConversationId: null,
+      openedByAgentType: null,
+      openedBySessionTitle: null,
+    }
+  }
+  const { tabs, rawTabs, activeTabId } = useTabStore.getState()
+  const active = activeTabId
+    ? (tabs.find((t) => t.id === activeTabId) ??
+      rawTabs.find((t) => t.id === activeTabId) ??
+      null)
+    : null
+  if (!active) {
+    return {
+      openedByTabId: null,
+      openedByConversationId: null,
+      openedByAgentType: null,
+      openedBySessionTitle: null,
+    }
+  }
+  return {
+    openedByTabId: active.id,
+    openedByConversationId: active.conversationId ?? null,
+    openedByAgentType: active.agentType ?? null,
+    openedBySessionTitle: active.title || null,
+  }
 }
 
 // Share one string instance when the git base equals the working copy —
@@ -1237,6 +1284,23 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         setActiveFileTabId((prev) => prev ?? tabId)
         return
       }
+      const origin = captureActiveSessionOrigin(false)
+      if (origin.openedByTabId != null) {
+        setFileTabs((prev) => {
+          const idx = prev.findIndex((t) => t.id === tabId)
+          if (idx < 0) return prev
+          const cur = prev[idx]
+          if (
+            cur.openedByTabId === origin.openedByTabId &&
+            cur.openedByConversationId === origin.openedByConversationId
+          ) {
+            return prev
+          }
+          const updated = [...prev]
+          updated[idx] = { ...cur, ...origin }
+          return updated
+        })
+      }
       setActiveFileTabId(tabId)
       activateFilePane()
     },
@@ -1254,14 +1318,19 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       requestedScope?: TabScope
     ) => {
       const scope = requestedScope ?? openingScope(nextTab.folderId)
-      useFolderTabsStore.getState().addFile(nextTab.id, scope, !background)
+      const origin = captureActiveSessionOrigin(background)
+      const tabToInsert =
+        nextTab.openedByTabId !== undefined
+          ? nextTab
+          : { ...nextTab, ...origin }
+      useFolderTabsStore.getState().addFile(tabToInsert.id, scope, !background)
       setFileTabs((prev) => {
-        if (prev.some((tab) => tab.id === nextTab.id)) return prev
+        if (prev.some((tab) => tab.id === tabToInsert.id)) return prev
         const at =
           index == null
             ? prev.length
             : Math.max(0, Math.min(index, prev.length))
-        return [...prev.slice(0, at), nextTab, ...prev.slice(at)]
+        return [...prev.slice(0, at), tabToInsert, ...prev.slice(at)]
       })
       if (
         background ||
@@ -1427,16 +1496,28 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         } else activateTab(existing.id, activate === false, targetScope)
         return existing.id
       }
-      const record = browserTabRecord(
-        randomUUID(),
-        url,
-        typeof targetScope === "number" ? targetScope : null,
-        opener?.id ?? null,
-        profile,
-        null,
-        remote,
-        options?.device
-      )
+      const origin =
+        opener?.openedByTabId !== undefined
+          ? {
+              openedByTabId: opener.openedByTabId,
+              openedByConversationId: opener.openedByConversationId ?? null,
+              openedByAgentType: opener.openedByAgentType ?? null,
+              openedBySessionTitle: opener.openedBySessionTitle ?? null,
+            }
+          : captureActiveSessionOrigin(activate === false)
+      const record: FileWorkspaceTab = {
+        ...browserTabRecord(
+          randomUUID(),
+          url,
+          typeof targetScope === "number" ? targetScope : null,
+          opener?.id ?? null,
+          profile,
+          null,
+          remote,
+          options?.device
+        ),
+        ...origin,
+      }
       useFolderTabsStore
         .getState()
         .addFile(record.id, targetScope, activate !== false)
@@ -1503,21 +1584,33 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       // A popup shares its opener's data store on the backend whatever is
       // said here; the record says the same so the toolbar shows it. The
       // backend's word comes first — the opener record may be gone by now.
-      const record = browserTabRecord(
-        params.backendTabId,
-        params.url,
-        typeof targetScope === "number" ? targetScope : null,
-        openerId,
-        params.profile ??
-          (opener?.kind === "browser"
-            ? opener.browser.profile
-            : getBrowserPrefs().newTabProfile),
-        null,
-        // A popup lives where its opener's traffic goes — which the profile
-        // the backend built it in says too, when the opener's record is gone.
-        (opener?.kind === "browser" && opener.browser.remote === true) ||
-          remoteConnectionOfProfile(params.profile) !== null
-      )
+      const origin =
+        opener?.openedByTabId !== undefined
+          ? {
+              openedByTabId: opener.openedByTabId,
+              openedByConversationId: opener.openedByConversationId ?? null,
+              openedByAgentType: opener.openedByAgentType ?? null,
+              openedBySessionTitle: opener.openedBySessionTitle ?? null,
+            }
+          : captureActiveSessionOrigin(false)
+      const record: FileWorkspaceTab = {
+        ...browserTabRecord(
+          params.backendTabId,
+          params.url,
+          typeof targetScope === "number" ? targetScope : null,
+          openerId,
+          params.profile ??
+            (opener?.kind === "browser"
+              ? opener.browser.profile
+              : getBrowserPrefs().newTabProfile),
+          null,
+          // A popup lives where its opener's traffic goes — which the profile
+          // the backend built it in says too, when the opener's record is gone.
+          (opener?.kind === "browser" && opener.browser.remote === true) ||
+            remoteConnectionOfProfile(params.profile) !== null
+        ),
+        ...origin,
+      }
       setFileTabs((prev) => {
         if (prev.some((tab) => tab.id === record.id)) return prev
         const idx = prev.findIndex((tab) => tab.id === openerId)
@@ -1812,17 +1905,22 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   // the final content.
   const replaceTabContent = useCallback(
     (nextTab: FileWorkspaceTab) => {
+      const origin = captureActiveSessionOrigin(false)
+      const tabToStore =
+        nextTab.openedByTabId !== undefined
+          ? nextTab
+          : { ...nextTab, ...origin }
       useFolderTabsStore
         .getState()
-        .addFile(nextTab.id, openingScope(nextTab.folderId))
+        .addFile(tabToStore.id, openingScope(tabToStore.folderId))
       setFileTabs((prev) => {
-        const idx = prev.findIndex((tab) => tab.id === nextTab.id)
-        if (idx < 0) return [...prev, nextTab]
+        const idx = prev.findIndex((tab) => tab.id === tabToStore.id)
+        if (idx < 0) return [...prev, tabToStore]
         const updated = [...prev]
-        updated[idx] = nextTab
+        updated[idx] = tabToStore
         return updated
       })
-      setActiveFileTabId(nextTab.id)
+      setActiveFileTabId(tabToStore.id)
       activateFilePane()
     },
     [setActiveFileTabId, activateFilePane]
@@ -3787,6 +3885,115 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     })
   }, [setActiveFileTabId, activateConversationPane, closeScopeFileTabs, t])
 
+  const closeFileTabsByIds = useCallback(
+    (tabIds: readonly string[]) => {
+      const targetSet = new Set(tabIds)
+      if (targetSet.size === 0) return
+
+      const folderTabs = useFolderTabsStore.getState()
+      if (folderTabs.enabled) {
+        const scope = folderTabs.scope
+        const scopeRefs = folderTabs.fileRefs[scope] ?? []
+        const ids = scopeRefs.filter((id) => targetSet.has(id))
+        if (ids.length === 0) return
+        const elsewhere = (id: string) =>
+          Object.entries(folderTabs.fileRefs).some(
+            ([other, refs]) => other !== String(scope) && refs.includes(id)
+          )
+        const closing = new Set(ids.filter((id) => !elsewhere(id)))
+        if (
+          fileTabsRef.current.some(
+            (tab) => closing.has(tab.id) && isDirtyFileTab(tab)
+          ) &&
+          !window.confirm(t("confirmCloseAllDirtyTabs"))
+        ) {
+          return
+        }
+        const survivors = scopeRefs.filter((id) => !targetSet.has(id))
+        for (const id of ids) {
+          if (!closing.has(id)) folderTabs.removeFile(id, scope)
+        }
+        if (survivors.length === 0) {
+          activateConversationPane()
+        } else {
+          const selected = folderTabs.fileSelection[scope]
+          if (selected == null || targetSet.has(selected)) {
+            folderTabs.selectFile(survivors[survivors.length - 1])
+          }
+        }
+        if (closing.size === 0) return
+        for (const id of closing) pendingForgetRef.current.add(id)
+        setFileTabs((prev) => {
+          if (!prev.some((tab) => closing.has(tab.id))) return prev
+          for (const [tab, slot] of batchCloseSlots(prev, (tab) =>
+            closing.has(tab.id)
+          )) {
+            const closed = snapshotFileTab(tab, slot)
+            if (closed) pushClosedTab(closed)
+            if (tab.kind === "browser") {
+              pushClosedTab(closedBrowserTab(tab, slot))
+              releaseBrowserTab(tab.id)
+            }
+            inFlightLoadsRef.current.delete(tab.id)
+          }
+          return prev.filter((tab) => !closing.has(tab.id))
+        })
+        setPreviewFileTabIds((prev) => {
+          if (![...closing].some((id) => prev.has(id))) return prev
+          const updated = new Set(prev)
+          for (const id of closing) updated.delete(id)
+          return updated
+        })
+        return
+      }
+
+      setFileTabs((prev) => {
+        const closingTabs = prev.filter((tab) => targetSet.has(tab.id))
+        if (closingTabs.length === 0) return prev
+        if (
+          closingTabs.some(isDirtyFileTab) &&
+          !window.confirm(t("confirmCloseAllDirtyTabs"))
+        ) {
+          return prev
+        }
+
+        const slots = batchCloseSlots(prev, (tab) => targetSet.has(tab.id))
+        for (const [closing, slot] of slots) {
+          const closed = snapshotFileTab(closing, slot)
+          if (closed) pushClosedTab(closed)
+          if (closing.kind === "browser") {
+            pushClosedTab(closedBrowserTab(closing, slot))
+            releaseBrowserTab(closing.id)
+          }
+          pendingForgetRef.current.add(closing.id)
+          inFlightLoadsRef.current.delete(closing.id)
+        }
+
+        const remaining = prev.filter((tab) => !targetSet.has(tab.id))
+        if (remaining.length === 0) {
+          setActiveFileTabId(null)
+          setPreviewFileTabIds(new Set())
+          activateConversationPane()
+          return []
+        }
+
+        setActiveFileTabId((current) =>
+          current != null && !targetSet.has(current)
+            ? current
+            : remaining[remaining.length - 1].id
+        )
+        setPreviewFileTabIds((prevIds) => {
+          if (![...targetSet].some((id) => prevIds.has(id))) return prevIds
+          const updated = new Set(prevIds)
+          for (const id of targetSet) updated.delete(id)
+          return updated
+        })
+        return remaining
+      })
+    },
+    [setActiveFileTabId, activateConversationPane, t]
+  )
+
   const reorderFileTabs = useCallback((tabs: FileWorkspaceTab[]) => {
     const folderTabs = useFolderTabsStore.getState()
     if (folderTabs.enabled) {
@@ -3934,6 +4141,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       closeFileTab,
       closeOtherFileTabs,
       closeAllFileTabs,
+      closeFileTabsByIds,
       reorderFileTabs,
       openFilePreview,
       reloadOpenFileBackground,
@@ -3971,6 +4179,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       closeFileTab,
       closeOtherFileTabs,
       closeAllFileTabs,
+      closeFileTabsByIds,
       reorderFileTabs,
       openFilePreview,
       reloadOpenFileBackground,

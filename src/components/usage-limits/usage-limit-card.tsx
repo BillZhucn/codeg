@@ -225,6 +225,35 @@ export function useResetText() {
   }
 }
 
+function useWindowPeriodBadge() {
+  const t = useTranslations("UsageLimits")
+  return (
+    window: UsageWindow
+  ): { text: string; className: string } | null => {
+    if (window.kind === "session" && window.duration_mins === 300) {
+      return {
+        text: t("window.badgeSession"),
+        className: "bg-sky-500/12 text-sky-600 dark:text-sky-400",
+      }
+    }
+    if (window.kind === "weekly") {
+      return {
+        text: window.scope_label
+          ? t("window.badgeWeeklyShort")
+          : t("window.badgeWeekly"),
+        className: "bg-violet-500/12 text-violet-600 dark:text-violet-400",
+      }
+    }
+    if (window.kind === "monthly") {
+      return {
+        text: t("window.badgeMonthly"),
+        className: "bg-amber-500/12 text-amber-600 dark:text-amber-400",
+      }
+    }
+    return null
+  }
+}
+
 export function WindowBar({
   window,
   readout,
@@ -239,6 +268,7 @@ export function WindowBar({
 }) {
   const t = useTranslations("UsageLimits")
   const label = useWindowLabel()
+  const periodBadge = useWindowPeriodBadge()(window)
   const resetText = useResetText()
   const tone = usageTone(window.used_percent)
   const pct = shownPercent(window.used_percent, readout)
@@ -246,8 +276,21 @@ export function WindowBar({
   return (
     <div data-testid="usage-window">
       <div className="flex items-baseline justify-between gap-2 text-xs">
-        <span className="min-w-0 truncate text-muted-foreground">
-          {label(window)}
+        <span className="flex min-w-0 items-center gap-1.5">
+          {periodBadge ? (
+            <span
+              className={cn(
+                "shrink-0 rounded px-1 py-px",
+                "text-[0.625rem] leading-tight font-semibold",
+                periodBadge.className
+              )}
+            >
+              {periodBadge.text}
+            </span>
+          ) : null}
+          <span className="min-w-0 truncate text-muted-foreground">
+            {label(window)}
+          </span>
         </span>
         <span className="shrink-0 tabular-nums text-muted-foreground">
           <span className={cn("font-medium", TONE_TEXT[tone])}>

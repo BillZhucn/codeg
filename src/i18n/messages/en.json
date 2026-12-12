@@ -2419,6 +2419,8 @@
       "noChats": "No chats",
       "noRecent": "No recent conversations",
       "showMoreRecent": "Show more ({count})",
+      "showMoreFolder": "Show more ({count})",
+      "showLessFolder": "Show less",
       "resetRecentLimit": "Reset to the first {count}",
       "noFolders": "No folders open",
       "newChatAction": "New chat",
@@ -2811,7 +2813,15 @@
       "more": "More",
       "maximize": "Maximize",
       "restore": "Restore",
-      "emptyDirectory": "Empty folder"
+      "emptyDirectory": "Empty folder",
+      "closeAllFileTabs": "Close all files",
+      "openFilesBySession": "Open files ({count})",
+      "currentSessionBadge": "Current",
+      "ungroupedFiles": "Other files",
+      "closeSessionGroup": "Close this session's files",
+      "keepCurrentSessionFiles": "Keep current session",
+      "closeSessionFilesMenu": "Close session files ({count})",
+      "closeOtherSessionFilesMenu": "Close other sessions' files ({count})"
     },
     "terminal": {
       "rename": "Rename",
@@ -13689,7 +13699,11 @@
       "interval": "Current interval",
       "weekly": "Weekly",
       "monthly": "Monthly",
-      "monthlySpend": "Extra usage this month"
+      "monthlySpend": "Extra usage this month",
+      "badgeSession": "5h",
+      "badgeWeekly": "All week",
+      "badgeWeeklyShort": "7d",
+      "badgeMonthly": "30d"
     },
     "percentUsed": "{pct}% used",
     "percentLeft": "{pct}% left",

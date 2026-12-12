@@ -7,11 +7,15 @@ import enMessages from "@/i18n/messages/en.json"
 import type { FileWorkspaceTab } from "@/contexts/workspace-context"
 import type { DetectedService } from "@/lib/browser/types"
 
+import { useTabStore, type TabItem } from "@/stores/tab-store"
+
 const mocks = vi.hoisted(() => ({
   openBrowserTab: vi.fn(() => "browser:new"),
   openFilePreview: vi.fn(() => Promise.resolve("/abs/path")),
   openFileDialog: vi.fn(() => Promise.resolve<string | string[] | null>(null)),
   browserListServices: vi.fn(() => Promise.resolve<DetectedService[]>([])),
+  closeAllFileTabs: vi.fn(),
+  closeFileTabsByIds: vi.fn(),
   fileTabs: [] as FileWorkspaceTab[],
   previewFileTabIds: new Set<string>(),
   browserState: null as { url: string; title: string } | null,
@@ -54,11 +58,15 @@ vi.mock("motion/react", () => {
   }
 })
 
-vi.mock("@/lib/transport", () => ({
+vi.mock("@/lib/transport", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/transport")>()),
   isDesktop: () => desktop,
   isRemoteDesktopMode: () => remoteDesktop,
 }))
-vi.mock("@/lib/platform", () => ({ openFileDialog: mocks.openFileDialog }))
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/platform")>()),
+  openFileDialog: mocks.openFileDialog,
+}))
 vi.mock("@/lib/browser/browser-api", () => ({
   browserListServices: mocks.browserListServices,
 }))
@@ -82,7 +90,8 @@ vi.mock("@/contexts/workspace-context", () => ({
     switchFileTab: vi.fn(),
     closeFileTab: vi.fn(),
     closeOtherFileTabs: vi.fn(),
-    closeAllFileTabs: vi.fn(),
+    closeAllFileTabs: mocks.closeAllFileTabs,
+    closeFileTabsByIds: mocks.closeFileTabsByIds,
     reorderFileTabs: vi.fn(),
     toggleFilesMaximized: vi.fn(),
     openFilePreview: mocks.openFilePreview,
@@ -388,5 +397,94 @@ describe("FileWorkspaceTabBar — browser tab hover", () => {
     expect(screen.getByRole("tab").title).toBe(
       "A page title far too long for the tab\nhttps://example.com/docs"
     )
+  })
+})
+
+describe("FileWorkspaceTabBar — session groups & quick close", () => {
+  beforeEach(() => {
+    useTabStore.setState({ tabs: [], rawTabs: [], activeTabId: null })
+  })
+
+  it("closes all files in one click from the strip button", async () => {
+    mocks.fileTabs = [fileTab("/repo/a.ts"), fileTab("/repo/b.ts")]
+    renderStrip()
+    await act(async () => {
+      screen.getByTestId("file-tabs-close-all").click()
+    })
+    expect(mocks.closeAllFileTabs).toHaveBeenCalledTimes(1)
+  })
+
+  it("groups open files by session and batch-closes a session group", async () => {
+    const convA: TabItem = {
+      id: "tab-a",
+      conversationId: 101,
+      agentType: "codex",
+      folderId: 1,
+      title: "Fix auth",
+      isPinned: true,
+    }
+    const convB: TabItem = {
+      id: "tab-b",
+      conversationId: 102,
+      agentType: "claude_code",
+      folderId: 1,
+      title: "Refactor UI",
+      isPinned: true,
+    }
+    useTabStore.setState({
+      tabs: [convA, convB],
+      rawTabs: [convA, convB],
+      activeTabId: "tab-a",
+    })
+    mocks.fileTabs = [
+      {
+        ...fileTab("/repo/a1.ts"),
+        openedByTabId: "tab-a",
+        openedByConversationId: 101,
+        openedByAgentType: "codex",
+        openedBySessionTitle: "Fix auth",
+      },
+      {
+        ...fileTab("/repo/b1.ts"),
+        openedByTabId: "tab-b",
+        openedByConversationId: 102,
+        openedByAgentType: "claude_code",
+        openedBySessionTitle: "Refactor UI",
+      },
+      {
+        ...fileTab("/repo/b2.ts"),
+        openedByTabId: "tab-b",
+        openedByConversationId: 102,
+        openedByAgentType: "claude_code",
+        openedBySessionTitle: "Refactor UI",
+      },
+    ]
+    renderStrip()
+
+    await act(async () => {
+      screen.getByTestId("file-tabs-group-trigger").click()
+    })
+    const groups = screen.getAllByTestId("file-session-group")
+    expect(groups).toHaveLength(2)
+    expect(groups[0]).toHaveTextContent("Fix auth")
+    expect(groups[0]).toHaveTextContent("Current")
+    expect(groups[1]).toHaveTextContent("Refactor UI")
+
+    const closeGroupButtons = screen.getAllByTestId("close-file-session-group")
+    await act(async () => {
+      closeGroupButtons[1].click()
+    })
+    expect(mocks.closeFileTabsByIds).toHaveBeenCalledWith([
+      "file:/repo/b1.ts",
+      "file:/repo/b2.ts",
+    ])
+
+    await act(async () => {
+      screen.getByTestId("file-tabs-keep-current").click()
+    })
+    expect(mocks.closeFileTabsByIds).toHaveBeenLastCalledWith([
+      "file:/repo/b1.ts",
+      "file:/repo/b2.ts",
+    ])
   })
 })

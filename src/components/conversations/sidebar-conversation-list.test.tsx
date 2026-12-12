@@ -2541,3 +2541,39 @@ describe("SidebarConversationList — Recent time grouping", () => {
     expect(groups()).toEqual(["yesterday"])
   })
 })
+
+describe("SidebarConversationList — folder session preview & expand", () => {
+  beforeEach(() => {
+    localStorage.clear()
+    probes.card = 0
+    const folders = [folder(1, "Folder 1")]
+    useAppWorkspaceStore.setState({
+      folders,
+      allFolders: folders,
+      conversations: Array.from({ length: 7 }, (_, i) => conv(101 + i, 1)),
+    })
+  })
+
+  it("caps a folder to 5 recent sessions and toggles expand/collapse", () => {
+    const visibleCards = () =>
+      document.querySelectorAll("[data-conversation-id]")
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent={false} />
+      </NextIntlClientProvider>
+    )
+    expect(visibleCards()).toHaveLength(5)
+    const toggleBtn = screen.getByTestId("folder-more-1")
+    expect(toggleBtn).toHaveTextContent("Show more (2)")
+
+    fireEvent.click(toggleBtn)
+    expect(visibleCards()).toHaveLength(7)
+    expect(screen.getByTestId("folder-more-1")).toHaveTextContent("Show less")
+
+    fireEvent.click(screen.getByTestId("folder-more-1"))
+    expect(visibleCards()).toHaveLength(5)
+    expect(screen.getByTestId("folder-more-1")).toHaveTextContent(
+      "Show more (2)"
+    )
+  })
+})

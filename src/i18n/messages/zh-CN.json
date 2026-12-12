@@ -2419,6 +2419,8 @@
       "noChats": "没有聊天",
       "noRecent": "暂无最近会话",
       "showMoreRecent": "显示更多（{count}）",
+      "showMoreFolder": "展开更多（{count}）",
+      "showLessFolder": "收起",
       "resetRecentLimit": "重置为前 {count} 条",
       "noFolders": "没有打开的文件夹",
       "newChatAction": "新建聊天",
@@ -2811,7 +2813,15 @@
       "more": "更多",
       "maximize": "最大化",
       "restore": "还原",
-      "emptyDirectory": "空目录"
+      "emptyDirectory": "空目录",
+      "closeAllFileTabs": "关闭全部文件",
+      "openFilesBySession": "已打开文件（{count}）",
+      "currentSessionBadge": "当前",
+      "ungroupedFiles": "其它文件",
+      "closeSessionGroup": "关闭此会话的文件",
+      "keepCurrentSessionFiles": "仅保留当前会话",
+      "closeSessionFilesMenu": "关闭同会话文件（{count}）",
+      "closeOtherSessionFilesMenu": "关闭其它会话文件（{count}）"
     },
     "terminal": {
       "rename": "重命名",
@@ -13689,7 +13699,11 @@
       "interval": "当前区间",
       "weekly": "每周",
       "monthly": "每月",
-      "monthlySpend": "额外用量（本月）"
+      "monthlySpend": "额外用量（本月）",
+      "badgeSession": "5h",
+      "badgeWeekly": "全周",
+      "badgeWeeklyShort": "周",
+      "badgeMonthly": "30天"
     },
     "percentUsed": "已用 {pct}%",
     "percentLeft": "剩余 {pct}%",

@@ -8,6 +8,29 @@
 
 ---
 
+## v0.54.2 (2026-12-11)
+
+Base: `v0.54.1` (`33139c8`).
+
+### Changes
+1. **Codex Subscription Usage Fix (`ownership.rs`)**
+   - Updated `codex_ownership` in `src-tauri/crates/codeg-acp/src/usage_limits/ownership.rs` so `model_provider = "custom"` (written by OpenAI Codex Desktop) with `[model_providers.custom]` `requires_openai_auth = true`, no `env_key`, and a default/OpenAI `base_url` resolves to `Ownership::Subscription(UsageSource::Codex)` instead of `NotApplicable::ApiKey`.
+   - Added unit tests covering `requires_openai_auth = true` custom provider lookup and rejection when custom proxy `base_url` or `env_key` is configured.
+2. **Clear `5h` vs `All week` (`7d`) Quota Window Distinction**
+   - Updated bottom status bar capsules (`status-bar-summary.tsx`) to display both the 5-hour session window (`5h`) and weekly window (`7d` / `周`) with distinct color-coded period badges instead of collapsing to a single unlabeled percentage.
+   - Added distinct `5h` / `All week` (`全周`) / `30d` period badges on `WindowBar` rows inside the usage popover and Limits page (`usage-limit-card.tsx`), plus full 10-locale translations and unit test coverage.
+3. **File Workspace Session Grouping & Quick-Close (`file-workspace-tab-bar.tsx`, `workspace-context.tsx`)**
+   - Attributed opened files, diffs, and browser tabs to the conversation session (`openedByTabId`, `openedByConversationId`, `openedByAgentType`, `openedBySessionTitle`) that opened or activated them.
+   - Added batch-close `closeFileTabsByIds` (supporting both global and per-folder tab scopes with single dirty confirmation and reopen history).
+   - Added a session-grouped Open Files (`Layers [N]`) popover in `FileWorkspaceTabBar` to close all files from a specific session or keep only the current session's files, a one-click Close All (`X`) button on the strip, and context menu actions ("Close session files" / "Close other sessions' files").
+4. **Codex-Style Folder Session Preview (`sidebar-conversation-grouping.ts`, `sidebar-conversation-list.tsx`)**
+   - Capped expanded folders in the sidebar to `FOLDER_PREVIEW_SIZE = 5` most recent conversations by default (while keeping any active tail conversation visible).
+   - Added a virtualized `"Show more (N)"` / `"Show less"` row (`kind: "folder-more"`) per capped folder, automatic reveal in `scrollToActive`, reset in `collapseAll`, 10-locale translations, and unit tests.
+5. **Legacy Overlay Removal**
+   - Stopped and removed the standalone `CodegQuotaBar` overlay (`C:\Users\billz\.codeg-quota-bar` and `HKCU\...\Run\CodegQuotaBar`) now that quota pills and auto-sync are native to Codeg.
+
+---
+
 ## v0.54.1 (2026-12-11) — First Personal Fork Release
 
 Base: upstream `spacering-net/codeg` `v0.54.0` (`83bce04`).

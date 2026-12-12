@@ -22,6 +22,10 @@ import {
 // first page from an expanded one.
 export const RECENT_PAGE_SIZE = 10
 
+// How many recent conversations an expanded folder shows by default before its
+// Codex-style "Show more (N)" row. Active/selected tail sessions remain visible.
+export const FOLDER_PREVIEW_SIZE = 5
+
 export function parseTimestamp(value: string): number {
   const timestamp = Date.parse(value)
   return Number.isNaN(timestamp) ? 0 : timestamp
@@ -1099,6 +1103,17 @@ export interface RecentMoreRow {
 }
 
 /**
+ * Per-folder preview toggle footer: caps large folders to the most recent
+ * conversations by default and offers "Show more (N)" / "Show less".
+ */
+export interface FolderMoreRow {
+  kind: "folder-more"
+  folderId: number
+  depth: number
+  remaining: number
+}
+
+/**
  * A collapsible section heading. Four exist: "pinned" (always on top, shown only
  * when there are pinned conversations) plus the three user-reorderable ones —
  * "folders" (wraps the whole folder list), "chats" (a flat list of folderless
@@ -1195,6 +1210,7 @@ export type SidebarRow =
   | RecentEmptyRow
   | RecentTimeGroupRow
   | RecentMoreRow
+  | FolderMoreRow
   | SubsessionLoadingRow
 
 const MAX_RENDER_DEPTH = 32
@@ -1376,6 +1392,12 @@ export function buildRows(args: {
    *  footer row carries `canReset` once it is past the first page so the list
    *  can be folded back to {@link RECENT_PAGE_SIZE}. */
   recentLimit?: number
+  /** Per-folder preview cap (Codex-style): omitted means show every session. */
+  folderPreviewLimit?: number
+  /** Folder ids currently expanded past `folderPreviewLimit`. Optional. */
+  folderShowAll?: ReadonlySet<number>
+  /** Active conversation so a tail session stays visible inside capped folders. */
+  activeConversation?: { id: number; agentType: string } | null
   /** Vertical order of the Folders / Chat / Recent sections. The Pinned section
    *  (when present) always stays on top regardless. Normalized defensively, so
    *  a partial or repeated list still renders each section exactly once.
@@ -1454,6 +1476,9 @@ export function buildRows(args: {
     recentExpanded = true,
     showRecent = false,
     recentLimit,
+    folderPreviewLimit,
+    folderShowAll = EMPTY_EXPANDED,
+    activeConversation = null,
     sectionOrder = DEFAULT_SECTION_ORDER,
     conversationExpanded = EMPTY_EXPANDED,
     childrenByParent = EMPTY_CHILDREN,
@@ -1517,7 +1542,27 @@ export function buildRows(args: {
       })
       return
     }
-    for (const conv of convs) {
+    const expandedAll = folderShowAll.has(folderId)
+    const shouldCap =
+      folderPreviewLimit != null &&
+      folderPreviewLimit > 0 &&
+      convs.length > folderPreviewLimit
+    let shown = convs
+    if (shouldCap && !expandedAll) {
+      const head = convs.slice(0, folderPreviewLimit)
+      const activeInTail =
+        activeConversation == null
+          ? undefined
+          : convs
+              .slice(folderPreviewLimit)
+              .find(
+                (conv) =>
+                  conv.id === activeConversation.id &&
+                  conv.agent_type === activeConversation.agentType
+              )
+      shown = activeInTail ? [...head, activeInTail] : head
+    }
+    for (const conv of shown) {
       pushConversationRow(
         rows,
         conv,
@@ -1526,6 +1571,17 @@ export function buildRows(args: {
         childrenByParent,
         childrenLoading
       )
+    }
+    if (shouldCap) {
+      const remaining = convs.length - shown.length
+      if (remaining > 0 || expandedAll) {
+        rows.push({
+          kind: "folder-more",
+          folderId,
+          depth: baseDepth,
+          remaining,
+        })
+      }
     }
   }
 

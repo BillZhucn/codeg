@@ -2419,6 +2419,8 @@
       "noChats": "沒有聊天",
       "noRecent": "暫無最近對話",
       "showMoreRecent": "顯示更多（{count}）",
+      "showMoreFolder": "展開更多（{count}）",
+      "showLessFolder": "收起",
       "resetRecentLimit": "重設為前 {count} 筆",
       "noFolders": "沒有開啟的資料夾",
       "newChatAction": "新增聊天",
@@ -2811,7 +2813,15 @@
       "more": "更多",
       "maximize": "最大化",
       "restore": "還原",
-      "emptyDirectory": "空目錄"
+      "emptyDirectory": "空目錄",
+      "closeAllFileTabs": "關閉全部檔案",
+      "openFilesBySession": "已開啟檔案（{count}）",
+      "currentSessionBadge": "目前",
+      "ungroupedFiles": "其他檔案",
+      "closeSessionGroup": "關閉此工作階段的檔案",
+      "keepCurrentSessionFiles": "僅保留目前工作階段",
+      "closeSessionFilesMenu": "關閉同工作階段檔案（{count}）",
+      "closeOtherSessionFilesMenu": "關閉其他工作階段檔案（{count}）"
     },
     "terminal": {
       "rename": "重新命名",
@@ -13689,7 +13699,11 @@
       "interval": "目前區間",
       "weekly": "每週",
       "monthly": "每月",
-      "monthlySpend": "額外用量（本月）"
+      "monthlySpend": "額外用量（本月）",
+      "badgeSession": "5h",
+      "badgeWeekly": "全週",
+      "badgeWeeklyShort": "週",
+      "badgeMonthly": "30天"
     },
     "percentUsed": "已用 {pct}%",
     "percentLeft": "剩餘 {pct}%",

@@ -2419,6 +2419,8 @@
       "noChats": "Keine Chats",
       "noRecent": "Keine kürzlichen Konversationen",
       "showMoreRecent": "Mehr anzeigen ({count})",
+      "showMoreFolder": "Mehr anzeigen ({count})",
+      "showLessFolder": "Weniger anzeigen",
       "resetRecentLimit": "Auf die ersten {count} zurücksetzen",
       "noFolders": "Keine Ordner geöffnet",
       "newChatAction": "Neuer Chat",
@@ -2811,7 +2813,15 @@
       "more": "Mehr",
       "maximize": "Maximieren",
       "restore": "Wiederherstellen",
-      "emptyDirectory": "Leerer Ordner"
+      "emptyDirectory": "Leerer Ordner",
+      "closeAllFileTabs": "Alle Dateien schließen",
+      "openFilesBySession": "Geöffnete Dateien ({count})",
+      "currentSessionBadge": "Aktuell",
+      "ungroupedFiles": "Andere Dateien",
+      "closeSessionGroup": "Dateien dieser Sitzung schließen",
+      "keepCurrentSessionFiles": "Nur aktuelle Sitzung behalten",
+      "closeSessionFilesMenu": "Sitzungsdateien schließen ({count})",
+      "closeOtherSessionFilesMenu": "Dateien anderer Sitzungen schließen ({count})"
     },
     "terminal": {
       "rename": "Umbenennen",
@@ -13689,7 +13699,11 @@
       "interval": "Aktuelles Intervall",
       "weekly": "Wöchentlich",
       "monthly": "Monatlich",
-      "monthlySpend": "Zusatznutzung diesen Monat"
+      "monthlySpend": "Zusatznutzung diesen Monat",
+      "badgeSession": "5h",
+      "badgeWeekly": "Woche",
+      "badgeWeeklyShort": "7d",
+      "badgeMonthly": "30d"
     },
     "percentUsed": "{pct} % verbraucht",
     "percentLeft": "{pct} % übrig",

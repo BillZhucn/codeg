@@ -265,4 +265,37 @@ describe("UsageLimitsStatusSummary", () => {
     await userEvent.click(screen.getByTestId("usage-limits-summary-refresh"))
     expect(h.refresh).toHaveBeenCalledWith({ manual: true })
   })
+
+  it("distinguishes 5h and 7d (all-week) windows in both bar and popover", async () => {
+    const dualSnap: UsageLimitsSnapshot = {
+      ...snapshotWith(true),
+      reports: [
+        report("codex:1", "codex", [
+          win("five_hour", 12),
+          {
+            ...win("weekly", 41),
+            kind: "weekly",
+            label: "Weekly",
+            duration_mins: 10080,
+          },
+        ]),
+      ],
+    }
+    h.snapshot.mockResolvedValue(dualSnap)
+    h.refresh.mockResolvedValue(dualSnap)
+    renderSummary()
+
+    const summary = await screen.findByTestId("usage-limits-status-summary")
+    const items = await screen.findAllByTestId("usage-limits-summary-item")
+    expect(items).toHaveLength(1)
+    expect(items[0]).toHaveTextContent("5h")
+    expect(items[0]).toHaveTextContent("12%")
+    expect(items[0]).toHaveTextContent("7d")
+    expect(items[0]).toHaveTextContent("41%")
+
+    await userEvent.click(summary)
+    const account = screen.getByTestId("usage-limits-summary-account")
+    expect(account).toHaveTextContent("5h")
+    expect(account).toHaveTextContent("All week")
+  })
 })

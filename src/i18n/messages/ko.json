@@ -2419,6 +2419,8 @@
       "noChats": "채팅 없음",
       "noRecent": "최근 대화 없음",
       "showMoreRecent": "더 보기 ({count})",
+      "showMoreFolder": "더 보기 ({count})",
+      "showLessFolder": "접기",
       "resetRecentLimit": "처음 {count}개로 되돌리기",
       "noFolders": "열린 폴더 없음",
       "newChatAction": "새 채팅",
@@ -2811,7 +2813,15 @@
       "more": "더 보기",
       "maximize": "최대화",
       "restore": "복원",
-      "emptyDirectory": "빈 폴더"
+      "emptyDirectory": "빈 폴더",
+      "closeAllFileTabs": "모든 파일 닫기",
+      "openFilesBySession": "열린 파일 ({count})",
+      "currentSessionBadge": "현재",
+      "ungroupedFiles": "기타 파일",
+      "closeSessionGroup": "이 세션의 파일 닫기",
+      "keepCurrentSessionFiles": "현재 세션만 유지",
+      "closeSessionFilesMenu": "이 세션의 파일 닫기 ({count})",
+      "closeOtherSessionFilesMenu": "다른 세션의 파일 닫기 ({count})"
     },
     "terminal": {
       "rename": "이름 변경",
@@ -13689,7 +13699,11 @@
       "interval": "현재 구간",
       "weekly": "주간",
       "monthly": "월간",
-      "monthlySpend": "이번 달 추가 사용량"
+      "monthlySpend": "이번 달 추가 사용량",
+      "badgeSession": "5h",
+      "badgeWeekly": "주간",
+      "badgeWeeklyShort": "7d",
+      "badgeMonthly": "30d"
     },
     "percentUsed": "{pct}% 사용",
     "percentLeft": "{pct}% 남음",

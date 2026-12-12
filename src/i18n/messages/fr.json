@@ -2419,6 +2419,8 @@
       "noChats": "Aucune discussion",
       "noRecent": "Aucune conversation récente",
       "showMoreRecent": "Afficher plus ({count})",
+      "showMoreFolder": "Afficher plus ({count})",
+      "showLessFolder": "Afficher moins",
       "resetRecentLimit": "Revenir aux {count} premières",
       "noFolders": "Aucun dossier ouvert",
       "newChatAction": "Nouvelle discussion",
@@ -2811,7 +2813,15 @@
       "more": "Plus",
       "maximize": "Agrandir",
       "restore": "Restaurer",
-      "emptyDirectory": "Dossier vide"
+      "emptyDirectory": "Dossier vide",
+      "closeAllFileTabs": "Fermer tous les fichiers",
+      "openFilesBySession": "Fichiers ouverts ({count})",
+      "currentSessionBadge": "Actuelle",
+      "ungroupedFiles": "Autres fichiers",
+      "closeSessionGroup": "Fermer les fichiers de cette session",
+      "keepCurrentSessionFiles": "Garder uniquement cette session",
+      "closeSessionFilesMenu": "Fermer les fichiers de la session ({count})",
+      "closeOtherSessionFilesMenu": "Fermer les fichiers des autres sessions ({count})"
     },
     "terminal": {
       "rename": "Renommer",
@@ -13689,7 +13699,11 @@
       "interval": "Intervalle actuel",
       "weekly": "Hebdomadaire",
       "monthly": "Mensuel",
-      "monthlySpend": "Usage supplémentaire ce mois-ci"
+      "monthlySpend": "Usage supplémentaire ce mois-ci",
+      "badgeSession": "5h",
+      "badgeWeekly": "Semaine",
+      "badgeWeeklyShort": "7j",
+      "badgeMonthly": "30j"
     },
     "percentUsed": "{pct} % utilisé",
     "percentLeft": "{pct} % restant",

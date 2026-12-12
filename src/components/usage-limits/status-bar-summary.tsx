@@ -19,6 +19,7 @@ import {
   type UsageFigures,
   type UsageReport,
   type UsageSource,
+  type UsageWindow,
 } from "@/lib/types"
 import {
   figuresOf,
@@ -83,13 +84,56 @@ function compactCreditsText(figures: UsageFigures): string | null {
   return `${Math.round(amount)} cr`
 }
 
+interface PillWindowMetric {
+  key: string
+  tag: string | null
+  tagKind: "session" | "weekly" | "monthly" | "other"
+  text: string
+  barPct: number
+  tone: "ok" | "warn" | "danger"
+}
+
 interface PillItem {
   report: UsageReport
   label: string
-  text: string
-  barPct: number | null
+  metrics: PillWindowMetric[]
+  balanceText: string | null
+  extraCredits: string | null
   tone: "ok" | "warn" | "danger"
   stale: boolean
+}
+
+const TAG_TONES: Record<PillWindowMetric["tagKind"], string> = {
+  session: "bg-sky-500/15 text-sky-600 dark:text-sky-400",
+  weekly: "bg-violet-500/15 text-violet-600 dark:text-violet-400",
+  monthly: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
+  other: "bg-muted text-muted-foreground",
+}
+
+function worstTone(
+  tones: readonly ("ok" | "warn" | "danger")[]
+): "ok" | "warn" | "danger" {
+  if (tones.includes("danger")) return "danger"
+  if (tones.includes("warn")) return "warn"
+  return "ok"
+}
+
+function pickSummaryWindows(windows: readonly UsageWindow[]): UsageWindow[] {
+  if (windows.length === 0) return []
+  const byUsedDesc = (a: UsageWindow, b: UsageWindow) =>
+    b.used_percent - a.used_percent
+  const session = windows
+    .filter((w) => w.kind === "session")
+    .sort(byUsedDesc)[0]
+  const weeklyPool = windows.filter((w) => w.kind === "weekly")
+  const unscopedWeekly = weeklyPool.filter((w) => w.scope_label == null)
+  const weekly = (unscopedWeekly.length > 0 ? unscopedWeekly : weeklyPool).sort(
+    byUsedDesc
+  )[0]
+  if (session || weekly) {
+    return [session, weekly].filter((w): w is UsageWindow => w != null)
+  }
+  return [[...windows].sort(byUsedDesc)[0]]
 }
 
 /**
@@ -157,26 +201,57 @@ export function UsageLimitsStatusSummary() {
   if (!on) return null
 
   // Each account with figures (including cached stale figures on transient errors)
-  // renders a compact Orca-style capsule: status dot, agent icon, short name,
-  // mini progress bar, and percentage (or credits when remaining hits 0%).
+  // renders a compact Orca-style capsule distinguishing 5h session vs weekly
+  // limits clearly so neither window hides the other.
   const tight = reports.flatMap<PillItem>((report) => {
     const figures = figuresOf(report.state)
     if (!figures) return []
     const stale = report.state.kind === "unavailable"
     const label = shortPillLabel(report, reportTitle(report))
-    const window =
-      figures.windows.length > 0
-        ? [...figures.windows].sort(
-            (a, b) => b.used_percent - a.used_percent
-          )[0]
-        : null
-    if (window) {
-      const pct = shownPercent(window.used_percent, readout)
-      const tone = usageTone(window.used_percent)
+    const picked = pickSummaryWindows(figures.windows)
+    if (picked.length > 0) {
       const credits = compactCreditsText(figures)
-      const text =
-        readout === "left" && pct === 0 && credits ? credits : `${pct}%`
-      return [{ report, label, text, barPct: pct, tone, stale }]
+      const metrics: PillWindowMetric[] = picked.map((w) => {
+        const pct = shownPercent(w.used_percent, readout)
+        const tone = usageTone(w.used_percent)
+        const tag =
+          w.kind === "session"
+            ? t("window.badgeSession")
+            : w.kind === "weekly"
+              ? t("window.badgeWeeklyShort")
+              : w.kind === "monthly"
+                ? t("window.badgeMonthly")
+                : null
+        const tagKind: PillWindowMetric["tagKind"] =
+          w.kind === "session" ||
+          w.kind === "weekly" ||
+          w.kind === "monthly"
+            ? w.kind
+            : "other"
+        const text =
+          picked.length === 1 && readout === "left" && pct === 0 && credits
+            ? credits
+            : `${pct}%`
+        return { key: w.id, tag, tagKind, text, barPct: pct, tone }
+      })
+      const extraCredits =
+        picked.length > 1 &&
+        readout === "left" &&
+        credits &&
+        metrics.some((m) => m.barPct === 0)
+          ? credits
+          : null
+      return [
+        {
+          report,
+          label,
+          metrics,
+          balanceText: null,
+          extraCredits,
+          tone: worstTone(metrics.map((m) => m.tone)),
+          stale,
+        },
+      ]
     }
     const balance = headlineBalance(figures)
     return balance
@@ -184,8 +259,9 @@ export function UsageLimitsStatusSummary() {
           {
             report,
             label,
-            text: balance,
-            barPct: null,
+            metrics: [],
+            balanceText: balance,
+            extraCredits: null,
             tone: "ok",
             stale,
           },
@@ -258,7 +334,18 @@ export function UsageLimitsStatusSummary() {
             // fit wraps onto a second line, which the fixed height hides.
             <span className="flex h-4 min-w-0 flex-wrap items-center gap-x-2 overflow-hidden">
               {tight.map(
-                ({ report, label, text, barPct, tone, stale }, index) => {
+                (
+                  {
+                    report,
+                    label,
+                    metrics,
+                    balanceText,
+                    extraCredits,
+                    tone,
+                    stale,
+                  },
+                  index
+                ) => {
                   const indicatorTone =
                     tone === "ok" ? "bg-emerald-500" : TONE_BAR[tone]
                   return (
@@ -292,29 +379,66 @@ export function UsageLimitsStatusSummary() {
                         <span className="hidden shrink-0 text-[0.6875rem] font-medium text-foreground/85 sm:inline">
                           {label}
                         </span>
-                        {barPct != null ? (
-                          <span
-                            className="h-1 w-6 shrink-0 overflow-hidden rounded-full bg-muted"
-                            aria-hidden="true"
-                          >
+                        {metrics.map((metric) => {
+                          const metricTone =
+                            metric.tone === "ok"
+                              ? "bg-emerald-500"
+                              : TONE_BAR[metric.tone]
+                          return (
                             <span
-                              className={cn(
-                                "block h-full rounded-full transition-[width]",
-                                indicatorTone
-                              )}
-                              style={{ width: `${barPct}%` }}
-                            />
+                              key={metric.key}
+                              className="flex shrink-0 items-center gap-1"
+                            >
+                              {metric.tag ? (
+                                <span
+                                  className={cn(
+                                    "shrink-0 rounded px-1",
+                                    "text-[0.625rem] leading-3.5",
+                                    "font-semibold",
+                                    TAG_TONES[metric.tagKind]
+                                  )}
+                                >
+                                  {metric.tag}
+                                </span>
+                              ) : null}
+                              <span
+                                className="h-1 w-5 shrink-0 overflow-hidden rounded-full bg-muted"
+                                aria-hidden="true"
+                              >
+                                <span
+                                  className={cn(
+                                    "block h-full rounded-full",
+                                    "transition-[width]",
+                                    metricTone
+                                  )}
+                                  style={{ width: `${metric.barPct}%` }}
+                                />
+                              </span>
+                              <span
+                                className={cn(
+                                  "truncate font-medium tabular-nums",
+                                  metric.tone !== "ok" &&
+                                    cn(
+                                      "font-semibold",
+                                      TONE_TEXT[metric.tone]
+                                    )
+                                )}
+                              >
+                                {metric.text}
+                              </span>
+                            </span>
+                          )
+                        })}
+                        {extraCredits ? (
+                          <span className="shrink-0 font-medium text-sky-600 dark:text-sky-400 tabular-nums">
+                            {extraCredits}
                           </span>
                         ) : null}
-                        <span
-                          className={cn(
-                            "truncate font-medium tabular-nums",
-                            tone !== "ok" &&
-                              cn("font-semibold", TONE_TEXT[tone])
-                          )}
-                        >
-                          {text}
-                        </span>
+                        {metrics.length === 0 && balanceText ? (
+                          <span className="truncate font-medium tabular-nums">
+                            {balanceText}
+                          </span>
+                        ) : null}
                       </span>
                     </span>
                   )

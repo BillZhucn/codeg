@@ -134,6 +134,7 @@ import {
   conversationRowTimestamp,
   flatIndexOfConversation,
   folderHeaderFlatIndices,
+  FOLDER_PREVIEW_SIZE,
   groupByFolderWithReuse,
   headerIndexForFolder,
   localDayStart,
@@ -1228,6 +1229,18 @@ export function SidebarConversationList({
     () => setRecentLimit((n) => n + RECENT_PAGE_SIZE),
     []
   )
+  // Folder ids expanded beyond `FOLDER_PREVIEW_SIZE` (Codex-style "Show more").
+  const [folderShowAll, setFolderShowAll] = useState<Set<number>>(
+    () => new Set()
+  )
+  const toggleFolderShowAll = useCallback((folderId: number) => {
+    setFolderShowAll((prev) => {
+      const next = new Set(prev)
+      if (next.has(folderId)) next.delete(folderId)
+      else next.add(folderId)
+      return next
+    })
+  }, [])
   // The Recent footer's own button, so the reset can hand focus to it.
   const recentMoreButtonRef = useRef<HTMLButtonElement>(null)
   // The way back out. `recentLimit` only ever grew before, so a list expanded a
@@ -1827,6 +1840,9 @@ export function SidebarConversationList({
         recentExpanded,
         showRecent,
         recentLimit,
+        folderPreviewLimit: tagFilterActive ? undefined : FOLDER_PREVIEW_SIZE,
+        folderShowAll,
+        activeConversation: selectedConversation,
         sectionOrder,
         conversationExpanded,
         childrenByParent,
@@ -1856,6 +1872,8 @@ export function SidebarConversationList({
       recentExpanded,
       showRecent,
       recentLimit,
+      folderShowAll,
+      selectedConversation,
       recentGroupingMode,
       recentDayStart,
       sectionOrder,
@@ -1954,6 +1972,7 @@ export function SidebarConversationList({
       })
       setAllGroupsCollapsed(true)
       setAllSectionsCollapsed(true)
+      setFolderShowAll((prev) => (prev.size === 0 ? prev : new Set()))
     },
   }))
 
@@ -2061,6 +2080,19 @@ export function SidebarConversationList({
           pendingScrollRef.current = true
           return
         }
+        if (
+          !tagFilterActive &&
+          !folderShowAll.has(conv.folder_id) &&
+          flatIndexOfConversation(rowsRef.current, targetId, targetAgent) < 0
+        ) {
+          setFolderShowAll((prev) => {
+            const next = new Set(prev)
+            next.add(conv.folder_id)
+            return next
+          })
+          pendingScrollRef.current = true
+          return
+        }
       }
       // Off-screen virtualized rows are not in the DOM, so resolve the flat row
       // index and let virtua scroll to it.
@@ -2092,6 +2124,8 @@ export function SidebarConversationList({
     pinnedExpanded,
     foldersExpanded,
     chatsExpanded,
+    folderShowAll,
+    tagFilterActive,
   ])
 
   const toggleFolder = useCallback((folderId: number) => {
@@ -3640,6 +3674,49 @@ export function SidebarConversationList({
         </div>
       )
     }
+    if (row.kind === "folder-more") {
+      const showMore = row.remaining > 0
+      const railAxis =
+        row.depth > 0
+          ? `calc(0.875rem + ${row.depth} * ${CONV_RAIL_DEPTH_STEP})`
+          : "var(--conv-rail-axis, 0.875rem)"
+      return (
+        <div className="group/folder-more relative h-[2rem]">
+          <SubsessionAncestorRails depth={row.depth} fullHeight />
+          <button
+            type="button"
+            data-testid={`folder-more-${row.folderId}`}
+            onClick={() => toggleFolderShowAll(row.folderId)}
+            className="relative flex h-[1.9375rem] w-full items-center rounded-full pr-[0.5rem] text-left text-[0.75rem] text-muted-foreground/80 outline-none transition-colors duration-[120ms] group-hover/folder-more:bg-[color-mix(in_oklab,var(--sidebar-accent),var(--sidebar-foreground)_2%)] group-hover/folder-more:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+            style={{
+              paddingLeft: `calc(${railAxis} + 0.875rem)`,
+            }}
+          >
+            <span
+              aria-hidden
+              className="pointer-events-none absolute top-1/2 flex items-center justify-center"
+              style={{
+                left: railAxis,
+                width: "0.875rem",
+                height: "0.875rem",
+                transform: "translate(-50%, -50%)",
+              }}
+            >
+              {showMore ? (
+                <ChevronDown className="h-[0.75rem] w-[0.75rem]" />
+              ) : (
+                <ChevronsUp className="h-[0.75rem] w-[0.75rem]" />
+              )}
+            </span>
+            <span className="truncate">
+              {showMore
+                ? t("showMoreFolder", { count: row.remaining })
+                : t("showLessFolder")}
+            </span>
+          </button>
+        </div>
+      )
+    }
     if (row.kind === "subsession-loading") {
       // Transient spinner at the child indent while children are fetched. The
       // left inset matches a depth-`row.depth` card's text start: rail axis
@@ -3714,6 +3791,7 @@ export function SidebarConversationList({
     if (row.kind === "folders-empty") return "folders-empty"
     if (row.kind === "recent-empty") return "recent-empty"
     if (row.kind === "recent-more") return "recent-more"
+    if (row.kind === "folder-more") return `folder-more-${row.folderId}`
     if (row.kind === "recent-time-group") return `recent-group-${row.groupId}`
     const prefix = row.recent ? "recent-" : ""
     if (row.kind === "subsession-loading") {

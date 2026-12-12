@@ -254,6 +254,68 @@ fn claude_ownership(env: &EffectiveEnv) -> Ownership {
     Ownership::Subscription(UsageSource::Claude)
 }
 
+fn is_default_openai_provider_base_url(raw: Option<&str>) -> bool {
+    let Some(url) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    matches!(
+        url.trim_end_matches('/').to_ascii_lowercase().as_str(),
+        "https://api.openai.com"
+            | "https://api.openai.com/v1"
+            | "https://chatgpt.com/backend-api"
+            | "https://chatgpt.com/backend-api/codex"
+    )
+}
+
+fn is_openai_oauth_custom_provider(
+    provider: &str,
+    codex_config: Option<&serde_json::Value>,
+    toml_table: Option<&toml::Table>,
+) -> bool {
+    let key = provider.trim();
+    if key.is_empty() {
+        return false;
+    }
+    if let Some(entry) = codex_config
+        .and_then(|config| config.get("model_providers"))
+        .and_then(|providers| providers.get(key))
+        .and_then(serde_json::Value::as_object)
+    {
+        let requires_openai_auth = entry
+            .get("requires_openai_auth")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let no_env_key = entry
+            .get("env_key")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|value| value.trim().is_empty());
+        let base_ok = is_default_openai_provider_base_url(
+            entry.get("base_url").and_then(serde_json::Value::as_str),
+        );
+        return requires_openai_auth && no_env_key && base_ok;
+    }
+    if let Some(entry) = toml_table
+        .and_then(|table| table.get("model_providers"))
+        .and_then(toml::Value::as_table)
+        .and_then(|providers| providers.get(key))
+        .and_then(toml::Value::as_table)
+    {
+        let requires_openai_auth = entry
+            .get("requires_openai_auth")
+            .and_then(toml::Value::as_bool)
+            == Some(true);
+        let no_env_key = entry
+            .get("env_key")
+            .and_then(toml::Value::as_str)
+            .is_none_or(|value| value.trim().is_empty());
+        let base_ok = is_default_openai_provider_base_url(
+            entry.get("base_url").and_then(toml::Value::as_str),
+        );
+        return requires_openai_auth && no_env_key && base_ok;
+    }
+    false
+}
+
 /// paseo `codex-usage-source` 187-225 and t3code `CodexProvider.ts:132-137`;
 /// the provider is chosen the way codex-acp chooses it at launch: env
 /// `MODEL_PROVIDER`, then `CODEX_CONFIG`'s `model_provider`, then the
@@ -265,7 +327,19 @@ fn codex_ownership(env: &EffectiveEnv, config_toml: Option<&str>) -> Ownership {
             return api_key(var);
         }
     }
-    let is_openai = |provider: &str| provider.trim().eq_ignore_ascii_case("openai");
+    let codex_config_ok = env
+        .get("CODEX_CONFIG")
+        .filter(|v| !v.trim().is_empty())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let toml_ok = config_toml.and_then(|toml| toml.parse::<toml::Table>().ok());
+    let is_openai = |provider: &str| {
+        provider.trim().eq_ignore_ascii_case("openai")
+            || is_openai_oauth_custom_provider(
+                provider,
+                codex_config_ok.as_ref(),
+                toml_ok.as_ref(),
+            )
+    };
     if let Some(provider) = env.get("MODEL_PROVIDER").filter(|v| !v.trim().is_empty()) {
         return if is_openai(provider) {
             codex_config_base_url(env, config_toml)
@@ -517,6 +591,38 @@ mod tests {
                 &toml("model_provider = \"gw\"\n")
             ),
             Ownership::Subscription(UsageSource::Codex)
+        );
+        // Codex Desktop writes `model_provider = "custom"` with an OpenAI
+        // OAuth provider table (`requires_openai_auth = true`).
+        assert_eq!(
+            sub(
+                AgentType::Codex,
+                &env(&[], &[]),
+                &toml(
+                    "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"OpenAI\"\nrequires_openai_auth = true\nwire_api = \"responses\"\n"
+                )
+            ),
+            Ownership::Subscription(UsageSource::Codex)
+        );
+        assert_eq!(
+            sub(
+                AgentType::Codex,
+                &env(&[], &[]),
+                &toml(
+                    "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"Proxy\"\nbase_url = \"https://gw.example.com/v1\"\nrequires_openai_auth = true\n"
+                )
+            ),
+            api_key("config.toml")
+        );
+        assert_eq!(
+            sub(
+                AgentType::Codex,
+                &env(&[], &[]),
+                &toml(
+                    "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"CustomKey\"\nenv_key = \"CUSTOM_OPENAI_KEY\"\nrequires_openai_auth = true\n"
+                )
+            ),
+            api_key("config.toml")
         );
     }
 
