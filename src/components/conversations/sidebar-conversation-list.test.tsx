@@ -23,6 +23,7 @@ import {
   SidebarConversationList,
   type SidebarConversationListHandle,
 } from "./sidebar-conversation-list"
+import { FOLDER_PREVIEW_SIZE } from "./sidebar-conversation-grouping"
 import type { DbConversationSummary, FolderDetail } from "@/lib/types"
 import type { SidebarSectionOrder } from "@/lib/sidebar-view-mode-storage"
 import type { TagFilter } from "@/lib/conversation-tags"
@@ -1429,11 +1430,11 @@ describe("SidebarConversationList — Recent section", () => {
     const PAGE = 10
     const TOTAL = PAGE + 4
 
-    // Recent duplicates every canonical row, so total cards = canonical + recent
-    // slice. Counting the Recent slice alone keeps the assertions readable.
+    // Recent duplicates canonical rows while expanded folders cap their
+    // default preview at FOLDER_PREVIEW_SIZE.
     const recentRowCount = () =>
       Array.from(document.querySelectorAll("[data-conversation-id]")).length -
-      TOTAL
+      Math.min(TOTAL, FOLDER_PREVIEW_SIZE)
 
     const buttonWithText = (text: string) =>
       Array.from(document.querySelectorAll("button")).find((b) =>
@@ -1498,7 +1499,7 @@ describe("SidebarConversationList — Recent section", () => {
       })
       const recentRows = () =>
         Array.from(document.querySelectorAll("[data-conversation-id]")).length -
-        conversations.length
+        Math.min(conversations.length, FOLDER_PREVIEW_SIZE)
       expect(recentRows()).toBe(PAGE * 2)
       // Still more to reveal…
       expect(buttonWithText(showMoreLabel(PAGE))).toBeDefined()
