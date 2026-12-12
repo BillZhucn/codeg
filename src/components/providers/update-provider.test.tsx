@@ -278,6 +278,12 @@ function AvailabilityProbe() {
   return (
     <div>
       <div data-testid="available">{u?.available?.version ?? "none"}</div>
+      <div data-testid="upstream">
+        {u?.upstreamAvailable?.version ?? "none"}
+      </div>
+      <div data-testid="upstream-dismissed">
+        {u?.dismissedUpstreamVersion ?? "none"}
+      </div>
       <div data-testid="lifecycle">{u?.state.status}</div>
       <div data-testid="checking">{String(u?.checking)}</div>
       <div data-testid="dismissed">{u?.dismissedVersion ?? "none"}</div>
@@ -640,6 +646,61 @@ describe("UpdateProvider — availability", () => {
       await ctx!.checkNow()
     })
     expect(screen.getByTestId("dismissed").textContent).toBe("0.21.9")
+  })
+
+  it("tracks upstream releases, supports dismissal, and disables in-place swap for GitHub releases", async () => {
+    checkResult = () => ({
+      currentVersion: "0.54.2",
+      update: {
+        version: "0.54.3",
+        body: "fork notes",
+        date: null,
+        downloadUrl: "https://github.com/BillZhucn/codeg/releases/x64.exe",
+        htmlUrl: "https://github.com/BillZhucn/codeg/releases/tag/v0.54.3",
+      },
+      upstreamUpdate: {
+        version: "0.55.0",
+        baseVersion: "0.54.0",
+        body: "upstream notes",
+        date: "2026-12-12",
+        htmlUrl: "https://github.com/spacering-net/codeg/releases/tag/v0.55.0",
+      },
+      selfUpdateSupported: true,
+      liveProgress: true,
+      runtime: "standalone",
+      rollbackAvailable: false,
+    })
+    render(availabilityTree())
+    await waitFor(() => expect(ctx).not.toBeNull())
+
+    await act(async () => {
+      await ctx!.checkNow()
+    })
+    expect(screen.getByTestId("available").textContent).toBe("0.54.3")
+    expect(screen.getByTestId("upstream").textContent).toBe("0.55.0")
+    expect(screen.getByTestId("in-place").textContent).toBe("false")
+
+    await act(async () => {
+      ctx!.dismissUpstreamAvailable()
+    })
+    expect(screen.getByTestId("upstream-dismissed").textContent).toBe("0.55.0")
+
+    checkResult = () => ({
+      currentVersion: "0.54.2",
+      update: null,
+      upstreamUpdate: {
+        version: "0.55.1",
+        baseVersion: "0.54.0",
+        body: "hotfix",
+        date: "2026-12-13",
+        htmlUrl: "https://github.com/spacering-net/codeg/releases/tag/v0.55.1",
+      },
+    })
+    await act(async () => {
+      await ctx!.checkNow()
+    })
+    expect(screen.getByTestId("upstream").textContent).toBe("0.55.1")
+    expect(screen.getByTestId("upstream-dismissed").textContent).toBe("none")
   })
 })
 

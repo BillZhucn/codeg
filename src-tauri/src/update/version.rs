@@ -9,7 +9,7 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::app_error::AppCommandError;
 
@@ -22,6 +22,17 @@ pub const UPDATE_MANIFEST_URL: &str =
 /// `.sig` detached signatures). Same channel as the manifest.
 pub const RELEASE_DOWNLOAD_BASE: &str =
     "https://github.com/spacering-net/codeg/releases/latest/download";
+
+/// Synced upstream `spacering-net/codeg` release tag (without `v`).
+/// Comparing upstream's latest release against this base catches both upstream
+/// hotfixes (e.g. `v0.54.1`) and new minor/major versions (e.g. `v0.55.0`).
+pub const FORK_UPSTREAM_BASE_VERSION: &str = "0.54.0";
+
+pub const FORK_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/BillZhucn/codeg/releases/latest";
+
+pub const UPSTREAM_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/spacering-net/codeg/releases/latest";
 
 /// Short-timeout client for the small manifest fetch. Proxy env vars are
 /// sampled at build time, so `init_proxy_from_db` must run before the first
@@ -108,9 +119,278 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GitHubReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GitHubRelease {
+    pub tag_name: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub html_url: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub assets: Vec<GitHubReleaseAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkReleaseOffer {
+    pub version: String,
+    pub body: String,
+    pub date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamReleaseNotice {
+    pub version: String,
+    pub base_version: String,
+    pub body: String,
+    pub date: Option<String>,
+    pub html_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DualReleaseCheckOutcome {
+    pub update: Option<ForkReleaseOffer>,
+    pub upstream_update: Option<UpstreamReleaseNotice>,
+}
+
+fn is_installer_candidate(name_lower: &str) -> bool {
+    !name_lower.ends_with(".sig")
+        && !name_lower.ends_with(".sha256")
+        && !name_lower.ends_with(".txt")
+        && !name_lower.contains("codeg-server")
+}
+
+pub fn select_platform_installer_asset(
+    assets: &[GitHubReleaseAsset],
+    os: &str,
+    arch: &str,
+) -> Option<String> {
+    let find_matching = |predicate: &dyn Fn(&str) -> bool| -> Option<String> {
+        assets.iter().find_map(|asset| {
+            let lower = asset.name.to_ascii_lowercase();
+            if is_installer_candidate(&lower) && predicate(&lower) {
+                Some(asset.browser_download_url.clone())
+            } else {
+                None
+            }
+        })
+    };
+
+    match (os, arch) {
+        ("windows", "x86_64") => find_matching(&|n| {
+            (n.contains("x64") || n.contains("x86_64")) && n.ends_with("-setup.exe")
+        })
+        .or_else(|| {
+            find_matching(&|n| {
+                (n.contains("x64") || n.contains("x86_64"))
+                    && !n.contains("arm64")
+                    && n.ends_with(".exe")
+            })
+        })
+        .or_else(|| {
+            find_matching(&|n| {
+                (n.contains("x64") || n.contains("x86_64"))
+                    && !n.contains("arm64")
+                    && n.ends_with(".msi")
+            })
+        }),
+        ("windows", "aarch64") => {
+            find_matching(&|n| n.contains("arm64") && n.ends_with("-setup.exe"))
+                .or_else(|| find_matching(&|n| n.contains("arm64") && n.ends_with(".exe")))
+                .or_else(|| find_matching(&|n| n.contains("arm64") && n.ends_with(".msi")))
+        }
+        ("macos", "aarch64") => {
+            find_matching(&|n| n.contains("aarch64") && n.ends_with(".dmg"))
+                .or_else(|| find_matching(&|n| n.contains("arm64") && n.ends_with(".dmg")))
+        }
+        ("macos", "x86_64") => find_matching(&|n| {
+            (n.contains("x64") || n.contains("x86_64")) && n.ends_with(".dmg")
+        }),
+        ("linux", "x86_64") => find_matching(&|n| {
+            (n.contains("amd64") || n.contains("x86_64")) && n.ends_with(".appimage")
+        })
+        .or_else(|| {
+            find_matching(&|n| {
+                (n.contains("amd64") || n.contains("x86_64")) && n.ends_with(".deb")
+            })
+        }),
+        ("linux", "aarch64") => find_matching(&|n| {
+            (n.contains("arm64") || n.contains("aarch64")) && n.ends_with(".appimage")
+        })
+        .or_else(|| {
+            find_matching(&|n| {
+                (n.contains("arm64") || n.contains("aarch64")) && n.ends_with(".deb")
+            })
+        }),
+        _ => None,
+    }
+}
+
+pub fn evaluate_fork_release(
+    release: &GitHubRelease,
+    current_version: &str,
+    os: &str,
+    arch: &str,
+) -> Option<ForkReleaseOffer> {
+    if release.draft || release.prerelease {
+        return None;
+    }
+    if !is_newer(&release.tag_name, current_version) {
+        return None;
+    }
+    let version = trim_v_prefix(&release.tag_name).to_string();
+    let download_url = select_platform_installer_asset(&release.assets, os, arch);
+    let html_url = release
+        .html_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            Some(format!(
+                "https://github.com/BillZhucn/codeg/releases/tag/{}",
+                release.tag_name
+            ))
+        });
+    Some(ForkReleaseOffer {
+        version,
+        body: release.body.clone().unwrap_or_default(),
+        date: release.published_at.clone(),
+        download_url,
+        html_url,
+    })
+}
+
+pub fn evaluate_upstream_release(
+    release: &GitHubRelease,
+    upstream_base_version: &str,
+) -> Option<UpstreamReleaseNotice> {
+    if release.draft || release.prerelease {
+        return None;
+    }
+    if !is_newer(&release.tag_name, upstream_base_version) {
+        return None;
+    }
+    let version = trim_v_prefix(&release.tag_name).to_string();
+    let html_url = release
+        .html_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "https://github.com/spacering-net/codeg/releases/tag/{}",
+                release.tag_name
+            )
+        });
+    Some(UpstreamReleaseNotice {
+        version,
+        base_version: trim_v_prefix(upstream_base_version).to_string(),
+        body: release.body.clone().unwrap_or_default(),
+        date: release.published_at.clone(),
+        html_url,
+    })
+}
+
+async fn fetch_latest_github_release(
+    url: &str,
+) -> Result<Option<GitHubRelease>, AppCommandError> {
+    let client = manifest_client()?;
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| {
+            AppCommandError::network("Failed to fetch GitHub release metadata")
+                .with_detail(e.to_string())
+        })?;
+
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+
+    if !response.status().is_success() {
+        return Err(AppCommandError::network(format!(
+            "GitHub release API returned status {}",
+            response.status()
+        )));
+    }
+
+    let release = response.json::<GitHubRelease>().await.map_err(|e| {
+        AppCommandError::network("Failed to parse GitHub release metadata")
+            .with_detail(e.to_string())
+    })?;
+    Ok(Some(release))
+}
+
+pub async fn check_fork_and_upstream_releases(
+    current_version: &str,
+    upstream_base_version: &str,
+) -> Result<DualReleaseCheckOutcome, AppCommandError> {
+    let (fork_res, upstream_res) = tokio::join!(
+        fetch_latest_github_release(FORK_RELEASES_API_URL),
+        fetch_latest_github_release(UPSTREAM_RELEASES_API_URL),
+    );
+
+    let fork_release = fork_res?;
+    let update = fork_release.as_ref().and_then(|release| {
+        evaluate_fork_release(
+            release,
+            current_version,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )
+    });
+
+    let upstream_update = match upstream_res {
+        Ok(Some(release)) => evaluate_upstream_release(&release, upstream_base_version),
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!("[update] upstream release check failed: {:?}", err);
+            None
+        }
+    };
+
+    Ok(DualReleaseCheckOutcome {
+        update,
+        upstream_update,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_release(tag: &str, assets: Vec<GitHubReleaseAsset>) -> GitHubRelease {
+        GitHubRelease {
+            tag_name: tag.to_string(),
+            body: Some("## Changes\n- Fixed bug".to_string()),
+            published_at: Some("2026-12-12T00:00:00Z".to_string()),
+            html_url: None,
+            draft: false,
+            prerelease: false,
+            assets,
+        }
+    }
 
     #[test]
     fn newer_by_semver() {
@@ -136,5 +416,70 @@ mod tests {
     fn non_semver_falls_back_to_inequality() {
         assert!(is_newer("nightly-2", "nightly-1"));
         assert!(!is_newer("same", "same"));
+    }
+
+    #[test]
+    fn selects_windows_x64_nsis_installer_over_checksums_and_other_arches() {
+        let assets = vec![
+            GitHubReleaseAsset {
+                name: "SHA256SUMS.txt".to_string(),
+                browser_download_url: "https://example.com/SHA256SUMS.txt".to_string(),
+            },
+            GitHubReleaseAsset {
+                name: "codeg_0.54.3_arm64-setup.exe".to_string(),
+                browser_download_url: "https://example.com/arm64.exe".to_string(),
+            },
+            GitHubReleaseAsset {
+                name: "codeg_0.54.3_x64-setup.exe".to_string(),
+                browser_download_url: "https://example.com/x64.exe".to_string(),
+            },
+        ];
+
+        assert_eq!(
+            select_platform_installer_asset(&assets, "windows", "x86_64").as_deref(),
+            Some("https://example.com/x64.exe")
+        );
+    }
+
+    #[test]
+    fn evaluate_fork_release_offers_newer_version_with_download_and_html_urls() {
+        let release = sample_release(
+            "v0.54.3",
+            vec![GitHubReleaseAsset {
+                name: "codeg_0.54.3_x64-setup.exe".to_string(),
+                browser_download_url: "https://github.com/BillZhucn/codeg/releases/download/v0.54.3/codeg_0.54.3_x64-setup.exe".to_string(),
+            }],
+        );
+
+        let offer = evaluate_fork_release(&release, "0.54.2", "windows", "x86_64")
+            .expect("expected fork update offer");
+        assert_eq!(offer.version, "0.54.3");
+        assert_eq!(
+            offer.download_url.as_deref(),
+            Some("https://github.com/BillZhucn/codeg/releases/download/v0.54.3/codeg_0.54.3_x64-setup.exe")
+        );
+        assert_eq!(
+            offer.html_url.as_deref(),
+            Some("https://github.com/BillZhucn/codeg/releases/tag/v0.54.3")
+        );
+        assert!(evaluate_fork_release(&release, "0.54.3", "windows", "x86_64").is_none());
+    }
+
+    #[test]
+    fn evaluate_upstream_release_catches_hotfix_and_minor_against_base() {
+        let hotfix = sample_release("v0.54.1", vec![]);
+        let minor = sample_release("v0.55.0", vec![]);
+        let same = sample_release("v0.54.0", vec![]);
+
+        let hotfix_notice = evaluate_upstream_release(&hotfix, "0.54.0")
+            .expect("upstream 0.54.1 should be noticed against 0.54.0 base");
+        assert_eq!(hotfix_notice.version, "0.54.1");
+        assert_eq!(hotfix_notice.base_version, "0.54.0");
+
+        let minor_notice = evaluate_upstream_release(&minor, "0.54.0")
+            .expect("upstream 0.55.0 should be noticed against 0.54.0 base");
+        assert_eq!(minor_notice.version, "0.55.0");
+
+        assert!(evaluate_upstream_release(&same, "0.54.0").is_none());
     }
 }

@@ -346,7 +346,17 @@
       "downloadFailed": "فشل تنزيل حزمة التحديث. يرجى المحاولة مرة أخرى لاحقًا.",
       "installFailed": "فشل تثبيت التحديث. يرجى إغلاق التطبيق ثم إعادة المحاولة.",
       "unknown": "فشل التحديث. يرجى المحاولة مرة أخرى لاحقًا."
-    }
+    },
+    "forkUpdateBadge": "تحديث v{version}",
+    "forkUpdateAvailableTitle": "تحديث الفرع جاهز للتنزيل",
+    "downloadFromGithub": "تنزيل v{version} من GitHub",
+    "viewOnGithub": "إصدار GitHub",
+    "upstreamBaseVersion": "قاعدة المنبع المتزامنة: v{version}",
+    "upstreamUpdateBadge": "تحديث المنبع v{version}",
+    "upstreamUpdateTitle": "يتوفر إصدار جديد من Codeg الأصلي",
+    "upstreamUpdateFound": "تم إصدار v{version} في المستودع الأصلي (القاعدة الحالية: v{base})",
+    "upstreamUpdateHint": "هذا إصدار من المستودع الأصلي spacering-net/codeg. ادمجه في fork/personal قبل البناء للحفاظ على ميزاتك المخصصة.",
+    "viewUpstreamRelease": "عرض إصدار المنبع v{version}"
   },
   "VersionControlSettings": {
     "loading": "جارٍ التحميل...",

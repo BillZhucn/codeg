@@ -1,7 +1,7 @@
 "use client"
 
 import { getActiveRemoteConnectionId } from "@/lib/transport"
-import type { AppUpdateInfo } from "@/lib/updater"
+import type { AppUpdateInfo, UpstreamUpdateInfo } from "@/lib/updater"
 
 /**
  * Persistence for the *availability* half of the update flow (is a newer
@@ -27,6 +27,8 @@ import type { AppUpdateInfo } from "@/lib/updater"
 
 const LAST_CHECK_KEY = "codeg.updateCheck.last"
 const DISMISSED_VERSION_KEY = "codeg.updateCheck.dismissedVersion"
+const DISMISSED_UPSTREAM_VERSION_KEY =
+  "codeg.updateCheck.dismissedUpstreamVersion"
 
 export interface CachedUpdateCheck {
   /** Epoch ms when the check completed. */
@@ -34,6 +36,8 @@ export interface CachedUpdateCheck {
   currentVersion: string
   /** The newer release found, or null if already up to date. */
   info: AppUpdateInfo | null
+  /** Newer upstream release relative to our fork base, if any. */
+  upstreamInfo?: UpstreamUpdateInfo | null
 }
 
 function scoped(key: string): string {
@@ -64,18 +68,44 @@ export function readLastCheck(): CachedUpdateCheck | null {
       c.info && typeof c.info === "object"
         ? (c.info as Record<string, unknown>)
         : null
+    const upstreamRaw =
+      c.upstreamInfo && typeof c.upstreamInfo === "object"
+        ? (c.upstreamInfo as Record<string, unknown>)
+        : null
+    const parsedInfo: AppUpdateInfo | null =
+      info && typeof info.version === "string"
+        ? {
+            version: info.version,
+            body: typeof info.body === "string" ? info.body : "",
+            date: typeof info.date === "string" ? info.date : null,
+            ...(typeof info.downloadUrl === "string"
+              ? { downloadUrl: info.downloadUrl }
+              : {}),
+            ...(typeof info.htmlUrl === "string"
+              ? { htmlUrl: info.htmlUrl }
+              : {}),
+          }
+        : null
+    const parsedUpstream: UpstreamUpdateInfo | null =
+      upstreamRaw &&
+      typeof upstreamRaw.version === "string" &&
+      typeof upstreamRaw.baseVersion === "string" &&
+      typeof upstreamRaw.htmlUrl === "string"
+        ? {
+            version: upstreamRaw.version,
+            baseVersion: upstreamRaw.baseVersion,
+            body: typeof upstreamRaw.body === "string" ? upstreamRaw.body : "",
+            date:
+              typeof upstreamRaw.date === "string" ? upstreamRaw.date : null,
+            htmlUrl: upstreamRaw.htmlUrl,
+          }
+        : null
     return {
       at: c.at,
       currentVersion:
         typeof c.currentVersion === "string" ? c.currentVersion : "",
-      info:
-        info && typeof info.version === "string"
-          ? {
-              version: info.version,
-              body: typeof info.body === "string" ? info.body : "",
-              date: typeof info.date === "string" ? info.date : null,
-            }
-          : null,
+      info: parsedInfo,
+      ...(parsedUpstream ? { upstreamInfo: parsedUpstream } : {}),
     }
   } catch {
     return null
@@ -130,6 +160,32 @@ export function writeDismissedVersion(version: string | null): void {
   if (typeof window === "undefined") return
   try {
     const key = scoped(DISMISSED_VERSION_KEY)
+    if (version) localStorage.setItem(key, version)
+    else localStorage.removeItem(key)
+  } catch {
+    /* ignore */
+  }
+}
+
+export function dismissedUpstreamVersionStorageKey(): string {
+  return scoped(DISMISSED_UPSTREAM_VERSION_KEY)
+}
+
+/** The upstream version the user dismissed the notice for, if any. */
+export function readDismissedUpstreamVersion(): string | null {
+  if (typeof window === "undefined") return null
+  try {
+    return localStorage.getItem(scoped(DISMISSED_UPSTREAM_VERSION_KEY)) || null
+  } catch {
+    return null
+  }
+}
+
+/** Pass null to clear when a newer upstream release lands. */
+export function writeDismissedUpstreamVersion(version: string | null): void {
+  if (typeof window === "undefined") return
+  try {
+    const key = scoped(DISMISSED_UPSTREAM_VERSION_KEY)
     if (version) localStorage.setItem(key, version)
     else localStorage.removeItem(key)
   } catch {

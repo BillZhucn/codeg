@@ -1,24 +1,31 @@
-name: Build Fork Windows x64
+name: Fork CI
 
 on:
+  push:
+    branches:
+      - fork/personal
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  pull_request:
+    branches:
+      - fork/personal
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   workflow_dispatch:
-    inputs:
-      build_windows:
-        description: "Build Windows x64 NSIS installer (uncheck for fast Linux-only checks)"
-        required: false
-        default: true
-        type: boolean
 
 env:
   RUST_BACKTRACE: short
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 concurrency:
-  group: fork-windows-${{ github.ref }}
+  group: fork-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   check-frontend:
+    if: github.repository != 'spacering-net/codeg'
     name: Frontend checks (Linux)
     runs-on: ubuntu-22.04
     timeout-minutes: 35
@@ -35,6 +42,9 @@ jobs:
         with:
           node-version: 24
           cache: "pnpm"
+
+      - name: Verify fork metadata and 10-locale parity
+        run: node scripts/verify-fork-metadata.mjs
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -54,16 +64,8 @@ jobs:
       - name: Static export build
         run: pnpm build
 
-      - name: Upload prebuilt frontend dist
-        if: inputs.build_windows != false
-        uses: actions/upload-artifact@v4
-        with:
-          name: codeg-fork-frontend-out
-          path: out/
-          retention-days: 1
-          if-no-files-found: error
-
   check-rust:
+    if: github.repository != 'spacering-net/codeg'
     name: Rust checks (Linux)
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -129,88 +131,10 @@ jobs:
           cargo test -p codeg-core --lib conversation_service
           cargo test -p codeg-acp --lib usage_limits
           cargo test -p codeg --lib auto_sync
+          cargo test -p codeg --lib update::version
 
       - name: Rust clippy (desktop + server)
         working-directory: src-tauri
         run: |
           cargo clippy -p codeg -p codeg-core -p codeg-acp --lib --bins -- -D warnings
           cargo clippy -p codeg --no-default-features --features server-bin --lib --bins -- -D warnings
-
-  build-windows:
-    name: Build Windows x64 NSIS
-    if: inputs.build_windows != false
-    needs: [check-frontend, check-rust]
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          run_install: false
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: "pnpm"
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "./src-tauri -> target"
-          shared-key: fork-build-windows
-
-      - name: Download prebuilt frontend dist from Linux check job
-        uses: actions/download-artifact@v4
-        with:
-          name: codeg-fork-frontend-out
-          path: out
-
-      - name: Verify prebuilt frontend dist
-        shell: bash
-        run: |
-          if [ ! -s "out/index.html" ]; then
-            echo "FATAL: out/index.html missing after artifact download"
-            exit 1
-          fi
-          ls -la out | head -n 20
-
-      - name: Install frontend CLI dependencies (skip postinstall copies)
-        run: pnpm install --frozen-lockfile --ignore-scripts
-
-      - name: Stage sidecars for Tauri bundle
-        shell: bash
-        run: node src-tauri/scripts/prepare-sidecars.mjs --target x86_64-pc-windows-msvc
-
-      - name: Verify sidecars landed
-        shell: bash
-        run: |
-          for bin in codeg-mcp codeg-computer-helper codeg-cli; do
-            file="src-tauri/binaries/${bin}-x86_64-pc-windows-msvc.exe"
-            if [ ! -s "$file" ]; then
-              echo "FATAL: sidecar $file missing or empty after prepare-sidecars"
-              exit 1
-            fi
-            ls -la "$file"
-          done
-
-      - name: Build NSIS installer
-        shell: bash
-        env:
-          CODEG_SKIP_SIDECAR: "1"
-        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"build":{"beforeBuildCommand":""}}'
-
-      - name: Upload NSIS installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: codeg-fork-windows-x64-nsis
-          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-          retention-days: 7
-          if-no-files-found: error

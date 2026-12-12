@@ -28,6 +28,10 @@ Base: `v0.54.1` (`33139c8`).
    - Added a virtualized `"Show more (N)"` / `"Show less"` row (`kind: "folder-more"`) per capped folder, automatic reveal in `scrollToActive`, reset in `collapseAll`, 10-locale translations, and unit tests.
 5. **Legacy Overlay Removal**
    - Stopped and removed the standalone `CodegQuotaBar` overlay (`C:\Users\billz\.codeg-quota-bar` and `HKCU\...\Run\CodegQuotaBar`) now that quota pills and auto-sync are native to Codeg.
+6. **Fork CI/CD Workflow (`fork/*` -> `fork/personal` + Tag Releases) & Dual GitHub Update Notifier**
+   - Added `.github/workflows/fork-test.yml` to run Linux frontend/Rust CI automatically on pushes and PRs from feature branches into `fork/personal`.
+   - Replaced `fork-windows.yml` with tag-triggered `.github/workflows/fork-release.yml` (`push` tags `v*.*.*` plus `workflow_dispatch`) that extracts changelog release notes, builds Windows x64 NSIS (`codeg_<ver>_x64-setup.exe`), generates `SHA256SUMS.txt`, and publishes directly to `BillZhucn/codeg` Releases.
+   - Replaced signed `latest.json` polling with dual GitHub Releases checks (`check_fork_updates` / `check_app_update` in `src-tauri/src/update/version.rs`): notifies when `spacering-net/codeg` publishes an upstream release newer than the synced fork base (`0.54.0`) with full changelog notes, and offers direct GitHub `.exe` download links when `BillZhucn/codeg` publishes a newer fork release.
 
 ---
 

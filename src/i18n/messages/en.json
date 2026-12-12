@@ -346,7 +346,17 @@
       "downloadFailed": "Failed to download update package. Please try again later.",
       "installFailed": "Failed to install update. Please close the app and try again.",
       "unknown": "Update failed. Please try again later."
-    }
+    },
+    "forkUpdateBadge": "Update v{version}",
+    "forkUpdateAvailableTitle": "Fork update ready to download",
+    "downloadFromGithub": "Download v{version} from GitHub",
+    "viewOnGithub": "GitHub Release",
+    "upstreamBaseVersion": "Synced upstream base: v{version}",
+    "upstreamUpdateBadge": "Upstream v{version}",
+    "upstreamUpdateTitle": "Upstream Codeg release available",
+    "upstreamUpdateFound": "Upstream v{version} released (current fork base: v{base})",
+    "upstreamUpdateHint": "This is an upstream spacering-net/codeg release. Merge it into fork/personal before building to keep your fork features.",
+    "viewUpstreamRelease": "View upstream v{version}"
   },
   "VersionControlSettings": {
     "loading": "Loading...",

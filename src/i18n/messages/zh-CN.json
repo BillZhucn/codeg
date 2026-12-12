@@ -346,7 +346,17 @@
       "downloadFailed": "下载更新包失败，请稍后重试。",
       "installFailed": "安装更新失败，请关闭应用后重试。",
       "unknown": "更新失败，请稍后重试。"
-    }
+    },
+    "forkUpdateBadge": "可更新 v{version}",
+    "forkUpdateAvailableTitle": "发现新版本可从 GitHub 下载",
+    "downloadFromGithub": "从 GitHub 下载 v{version}",
+    "viewOnGithub": "GitHub 发布页",
+    "upstreamBaseVersion": "已同步上游基线：v{version}",
+    "upstreamUpdateBadge": "上游更新 v{version}",
+    "upstreamUpdateTitle": "上游 Codeg 发布新版本",
+    "upstreamUpdateFound": "上游已发布 v{version}（当前分支基于 v{base}）",
+    "upstreamUpdateHint": "这是上游 spacering-net/codeg 的新版本，请先同步合并到 fork/personal 并构建发布，以免覆盖当前定制功能。",
+    "viewUpstreamRelease": "查看上游 v{version}"
   },
   "VersionControlSettings": {
     "loading": "加载中...",
