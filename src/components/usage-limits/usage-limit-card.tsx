@@ -227,9 +227,7 @@ export function useResetText() {
 
 function useWindowPeriodBadge() {
   const t = useTranslations("UsageLimits")
-  return (
-    window: UsageWindow
-  ): { text: string; className: string } | null => {
+  return (window: UsageWindow): { text: string; className: string } | null => {
     if (window.kind === "session" && window.duration_mins === 300) {
       return {
         text: t("window.badgeSession"),

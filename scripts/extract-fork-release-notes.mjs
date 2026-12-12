@@ -14,9 +14,7 @@ if (outIndex !== -1) {
 
 const rawTag = args[0]
 if (!rawTag) {
-  console.error(
-    "Usage: extract-fork-release-notes.mjs <vX.Y.Z> [--out <path>]"
-  )
+  console.error("Usage: extract-fork-release-notes.mjs <vX.Y.Z> [--out <path>]")
   process.exit(1)
 }
 

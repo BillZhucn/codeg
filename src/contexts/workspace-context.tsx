@@ -551,9 +551,7 @@ interface FileTabSessionOrigin {
   openedBySessionTitle: string | null
 }
 
-function captureActiveSessionOrigin(
-  background = false
-): FileTabSessionOrigin {
+function captureActiveSessionOrigin(background = false): FileTabSessionOrigin {
   if (background) {
     return {
       openedByTabId: null,

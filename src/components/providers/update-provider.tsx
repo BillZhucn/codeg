@@ -270,8 +270,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       if (
         cached.at === appliedAtRef.current &&
         (cached.info?.version ?? null) === appliedOfferRef.current &&
-        (cached.upstreamInfo?.version ?? null) ===
-          appliedUpstreamRef.current &&
+        (cached.upstreamInfo?.version ?? null) === appliedUpstreamRef.current &&
         (!cached.currentVersion ||
           cached.currentVersion === appliedBaselineRef.current)
       ) {

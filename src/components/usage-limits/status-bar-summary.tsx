@@ -223,9 +223,7 @@ export function UsageLimitsStatusSummary() {
                 ? t("window.badgeMonthly")
                 : null
         const tagKind: PillWindowMetric["tagKind"] =
-          w.kind === "session" ||
-          w.kind === "weekly" ||
-          w.kind === "monthly"
+          w.kind === "session" || w.kind === "weekly" || w.kind === "monthly"
             ? w.kind
             : "other"
         const text =
@@ -418,10 +416,7 @@ export function UsageLimitsStatusSummary() {
                                 className={cn(
                                   "truncate font-medium tabular-nums",
                                   metric.tone !== "ok" &&
-                                    cn(
-                                      "font-semibold",
-                                      TONE_TEXT[metric.tone]
-                                    )
+                                    cn("font-semibold", TONE_TEXT[metric.tone])
                                 )}
                               >
                                 {metric.text}

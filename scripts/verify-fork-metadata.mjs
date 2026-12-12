@@ -118,10 +118,7 @@ assert(
 const msgDir = path.join(ROOT, "src/i18n/messages")
 const entries = fs.readdirSync(msgDir)
 const locales = entries.filter((f) => f.endsWith(".json")).sort()
-assert(
-  locales.length === 10,
-  `Expected 10 locale files, got ${locales.length}`
-)
+assert(locales.length === 10, `Expected 10 locale files, got ${locales.length}`)
 
 let enKeys = null
 const localeKeys = new Map()
