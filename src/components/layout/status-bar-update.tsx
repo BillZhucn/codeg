@@ -2,7 +2,14 @@
 
 import { type ReactNode, useState } from "react"
 import dynamic from "next/dynamic"
-import { ArrowUpCircle, Check, Sparkles } from "lucide-react"
+import {
+  ArrowUpCircle,
+  Check,
+  Download,
+  ExternalLink,
+  GitBranch,
+  Sparkles,
+} from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 import { useAppUpdate } from "@/components/providers/update-provider"
 import { Button } from "@/components/ui/button"
@@ -11,8 +18,19 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover"
+import {
+  FORK_RELEASES_LATEST_URL,
+  UPSTREAM_RELEASES_LATEST_URL,
+} from "@/lib/fork-metadata"
 import { openUrl } from "@/lib/platform"
-import { describeAppUpdateError, usesTauriUpdater } from "@/lib/updater"
+import {
+  describeAppUpdateError,
+  getExternalReleaseDownloadUrl,
+  getSeparateExternalReleasePageUrl,
+  isExternalGitHubRelease,
+  usesTauriUpdater,
+  type UpstreamUpdateInfo,
+} from "@/lib/updater"
 import { cn } from "@/lib/utils"
 
 // The markdown stack is a settings-side dependency; keep it out of the
@@ -24,8 +42,6 @@ const ReleaseNotes = dynamic(
   },
   { ssr: false }
 )
-
-const RELEASES_URL = "https://github.com/spacering-net/codeg/releases/latest"
 
 function Spinner({ className }: { className?: string }) {
   return (
@@ -39,6 +55,16 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function formatReleaseDate(
+  date: string | null | undefined,
+  locale: string
+): string | null {
+  if (!date) return null
+  const parsed = new Date(date)
+  if (Number.isNaN(parsed.getTime())) return date
+  return new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(parsed)
 }
 
 /** Which stage of the install the lifecycle is in, for the step rail. */
@@ -101,16 +127,92 @@ function StepRail({ current }: { current: Step }) {
   )
 }
 
+function UpstreamUpdatePill({
+  upstream,
+  dismissedVersion,
+  onDismiss,
+}: {
+  upstream: UpstreamUpdateInfo
+  dismissedVersion: string | null
+  onDismiss: () => void
+}) {
+  const t = useTranslations("SystemSettings")
+  const locale = useLocale()
+  const [open, setOpen] = useState(false)
+
+  const muted = upstream.version === dismissedVersion
+  const badge = t("upstreamUpdateBadge", { version: upstream.version })
+  const formattedDate = formatReleaseDate(upstream.date, locale)
+  const releaseUrl = upstream.htmlUrl || UPSTREAM_RELEASES_LATEST_URL
+
+  const handleLater = () => {
+    onDismiss()
+    setOpen(false)
+  }
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          aria-label={muted ? badge : undefined}
+          title={muted ? badge : undefined}
+          className={cn(
+            "flex items-center gap-1.5 transition-colors",
+            muted
+              ? "hover:text-foreground"
+              : "text-amber-500 hover:text-amber-400"
+          )}
+        >
+          <GitBranch className="h-3.5 w-3.5" />
+          {!muted && <span>{badge}</span>}
+        </button>
+      </PopoverTrigger>
+      <PopoverContent side="top" align="end" className="w-80 gap-3 p-3">
+        <div className="space-y-1">
+          <div className="text-xs font-medium">{t("upstreamUpdateTitle")}</div>
+          <div className="flex items-center justify-between gap-2 text-2xs text-muted-foreground">
+            <span className="font-mono">
+              v{upstream.baseVersion} → v{upstream.version}
+            </span>
+            {formattedDate && <span>{formattedDate}</span>}
+          </div>
+        </div>
+
+        <p className="text-2xs leading-5 text-muted-foreground">
+          {t("upstreamUpdateHint")}
+        </p>
+
+        <div className="space-y-1.5">
+          <div className="text-2xs font-medium text-muted-foreground">
+            {t("releaseNotesTitle")}
+          </div>
+          <ReleaseNotes
+            notes={upstream.body}
+            emptyLabel={t("none")}
+            className="max-h-48 overflow-auto rounded-md border bg-background/70 px-2.5 py-2 text-xs"
+          />
+        </div>
+
+        <div className="flex items-center justify-end gap-2">
+          {!muted && (
+            <Button size="sm" variant="ghost" onClick={handleLater}>
+              {t("remindLater")}
+            </Button>
+          )}
+          <Button size="sm" onClick={() => void openUrl(releaseUrl)}>
+            <ExternalLink className="h-3.5 w-3.5" />
+            {t("viewUpstreamRelease", { version: upstream.version })}
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
+  )
+}
+
 /**
- * App-wide update indicator in the status bar. Both halves of the flow live in
- * the {@link useAppUpdate} provider — the periodic availability check and the
- * backend-owned download/install lifecycle — so this stays in sync no matter
- * which surface started it, and a new release surfaces here even when the
- * settings page was never opened (the same pattern as VS Code / JetBrains).
- *
- * Every state is a popover trigger: the compact pill says what is happening,
- * and clicking it reveals the release details plus the one action that makes
- * sense right now. Renders nothing when idle with no update on offer.
+ * App-wide update indicator in the status bar. Surfaces both our personal fork
+ * updates (downloadable from GitHub) and upstream (`spacering-net/codeg`)
+ * release notices when a newer upstream base tag lands.
  */
 export function StatusBarUpdate() {
   const t = useTranslations("SystemSettings")
@@ -129,11 +231,14 @@ export function StatusBarUpdate() {
     available,
     currentVersion,
     dismissedVersion,
+    upstreamAvailable,
+    dismissedUpstreamVersion,
     canInstallInPlace,
     runtime,
     selfUpdateSupported,
     selfUpdateBlocker,
     dismissAvailable,
+    dismissUpstreamAvailable,
     startUpdate,
     restart,
   } = update
@@ -147,15 +252,24 @@ export function StatusBarUpdate() {
   // A release the user could act on right now. An update they already started
   // outranks it, so this only holds while the lifecycle is settled.
   const offering = !!available && !restarting && !ready && !isUpdating
+  const hasAppPill = restarting || ready || isUpdating || offering
+  if (!hasAppPill && !upstreamAvailable) return null
+
+  const upstreamPill = upstreamAvailable ? (
+    <UpstreamUpdatePill
+      upstream={upstreamAvailable}
+      dismissedVersion={dismissedUpstreamVersion}
+      onDismiss={dismissUpstreamAvailable}
+    />
+  ) : null
+
+  if (!hasAppPill) return upstreamPill
+
   // Dismissed: keep it reachable but strip the badge to a muted icon — no
-  // accent colour, no label. It stops asking for attention without becoming
-  // undiscoverable, which full hiding would (the settings page would be the
-  // only way back to a release the user waved away by mistake).
+  // accent colour, no label.
   const muted = offering && available!.version === dismissedVersion
   const showAvailable = offering && !muted
-  // A failure with nothing on offer has no actionable follow-up here; the
-  // settings page reports it in full.
-  if (!restarting && !ready && !isUpdating && !offering) return null
+  const isForkGithubDownload = offering && isExternalGitHubRelease(available)
 
   // ─── Trigger ─────────────────────────────────────────────────────────────
 
@@ -188,7 +302,9 @@ export function StatusBarUpdate() {
         : t("updating")
   } else {
     // `offering` is true here, so `available` is non-null.
-    const badge = t("newVersionBadge", { version: available!.version })
+    const badge = isForkGithubDownload
+      ? t("forkUpdateBadge", { version: available!.version })
+      : t("newVersionBadge", { version: available!.version })
     triggerIcon = muted ? (
       <ArrowUpCircle className="h-3.5 w-3.5" />
     ) : (
@@ -204,14 +320,7 @@ export function StatusBarUpdate() {
   // ─── Popover body ────────────────────────────────────────────────────────
 
   const targetVersion = available?.version ?? state.version
-  const formattedDate = (() => {
-    if (!available?.date) return null
-    const parsed = new Date(available.date)
-    if (Number.isNaN(parsed.getTime())) return available.date
-    return new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(
-      parsed
-    )
-  })()
+  const formattedDate = formatReleaseDate(available?.date, locale)
 
   const activeStep: Step =
     state.status === "downloading"
@@ -244,167 +353,200 @@ export function StatusBarUpdate() {
     setOpen(false)
   }
 
+  const downloadTarget = getExternalReleaseDownloadUrl(
+    available,
+    FORK_RELEASES_LATEST_URL
+  )
+  const releasePageUrl = getSeparateExternalReleasePageUrl(available)
+
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <button
-          aria-label={triggerLabel ? undefined : triggerTitle}
-          title={triggerTitle}
-          className={cn(
-            "flex items-center gap-1.5 transition-colors",
-            accented
-              ? "text-primary hover:text-primary/80"
-              : "hover:text-foreground"
-          )}
-        >
-          {triggerIcon}
-          {triggerLabel && <span>{triggerLabel}</span>}
-        </button>
-      </PopoverTrigger>
-      <PopoverContent side="top" align="end" className="w-80 gap-3 p-3">
-        <div className="space-y-1">
-          <div className="text-xs font-medium">
-            {/* A relaunch can also be a rollback, which has no release on
-                offer — don't announce one. */}
-            {ready
-              ? t("updateReadyHint")
-              : offering
-                ? t("updateAvailableTitle")
-                : t("updateTitle")}
-          </div>
-          <div className="flex items-center justify-between gap-2 text-2xs text-muted-foreground">
-            <span className="font-mono">
-              {currentVersion ? `v${currentVersion}` : "—"}
-              {targetVersion ? ` → v${targetVersion}` : ""}
-            </span>
-            {formattedDate && <span>{formattedDate}</span>}
-          </div>
-        </div>
-
-        {showRail && (
-          <div className="space-y-2">
-            <StepRail current={activeStep} />
-            {state.status === "downloading" && (
-              <>
-                <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-                  {downloadPercent !== null ? (
-                    <div
-                      className="h-full rounded-full bg-primary transition-all duration-300"
-                      style={{ width: `${downloadPercent}%` }}
-                    />
-                  ) : (
-                    <div className="h-full w-1/3 rounded-full bg-primary animate-pulse" />
-                  )}
-                </div>
-                <div className="text-2xs text-muted-foreground">
-                  {formatBytes(state.downloaded ?? 0)}
-                  {state.total ? ` / ${formatBytes(state.total)}` : ""}
-                </div>
-              </>
+    <>
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger asChild>
+          <button
+            aria-label={triggerLabel ? undefined : triggerTitle}
+            title={triggerTitle}
+            className={cn(
+              "flex items-center gap-1.5 transition-colors",
+              accented
+                ? "text-primary hover:text-primary/80"
+                : "hover:text-foreground"
             )}
-            {state.status === "installing" && (
-              <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-                <div className="h-full w-1/3 rounded-full bg-primary animate-pulse" />
-              </div>
-            )}
-            {restarting && (
-              <div className="flex items-center gap-2 text-2xs text-muted-foreground">
-                <Spinner className="h-3 w-3" />
-                {restartCountdown !== null && restartCountdown > 0
-                  ? t("restartingIn", { seconds: restartCountdown })
-                  : // The desktop app has no server to wait for: it relaunches
-                    // itself, on Windows through the installer.
-                    usesTauriUpdater()
-                    ? t("restarting")
-                    : t("waitingForServer")}
-              </div>
-            )}
-            {ready && (
-              <div className="flex items-center gap-1.5 text-2xs text-muted-foreground">
-                <Check className="h-3 w-3 text-primary" />
-                {t("updateReadyHint")}
-              </div>
-            )}
-          </div>
-        )}
-
-        {errorMessage && (
-          <div className="rounded-md border border-red-500/30 bg-red-500/5 px-2 py-1.5 text-2xs text-red-400">
-            {t("updateError", { message: errorMessage })}
-          </div>
-        )}
-
-        {available && (
-          <div className="space-y-1.5">
-            <div className="text-2xs font-medium text-muted-foreground">
-              {t("releaseNotesTitle")}
+          >
+            {triggerIcon}
+            {triggerLabel && <span>{triggerLabel}</span>}
+          </button>
+        </PopoverTrigger>
+        <PopoverContent side="top" align="end" className="w-80 gap-3 p-3">
+          <div className="space-y-1">
+            <div className="text-xs font-medium">
+              {/* A relaunch can also be a rollback, which has no release on
+                  offer — don't announce one. */}
+              {ready
+                ? t("updateReadyHint")
+                : offering
+                  ? isForkGithubDownload
+                    ? t("forkUpdateAvailableTitle")
+                    : t("updateAvailableTitle")
+                  : t("updateTitle")}
             </div>
-            <ReleaseNotes
-              notes={available.body}
-              emptyLabel={t("none")}
-              className="max-h-48 overflow-auto rounded-md border bg-background/70 px-2.5 py-2 text-xs"
-            />
+            <div className="flex items-center justify-between gap-2 text-2xs text-muted-foreground">
+              <span className="font-mono">
+                {currentVersion ? `v${currentVersion}` : "—"}
+                {targetVersion ? ` → v${targetVersion}` : ""}
+              </span>
+              {formattedDate && <span>{formattedDate}</span>}
+            </div>
           </div>
-        )}
 
-        {blockerHint && (
-          <p className="text-2xs leading-5 text-amber-500">{blockerHint}</p>
-        )}
-
-        {/* Docker upgrades only live as long as the container does. */}
-        {available &&
-          selfUpdateSupported &&
-          !selfUpdateBlocker &&
-          runtime === "docker" && (
-            <p className="text-2xs leading-5 text-muted-foreground/80">
-              {t("dockerUpgradeHint")}
-            </p>
+          {showRail && (
+            <div className="space-y-2">
+              <StepRail current={activeStep} />
+              {state.status === "downloading" && (
+                <>
+                  <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+                    {downloadPercent !== null ? (
+                      <div
+                        className="h-full rounded-full bg-primary transition-all duration-300"
+                        style={{ width: `${downloadPercent}%` }}
+                      />
+                    ) : (
+                      <div className="h-full w-1/3 rounded-full bg-primary animate-pulse" />
+                    )}
+                  </div>
+                  <div className="text-2xs text-muted-foreground">
+                    {formatBytes(state.downloaded ?? 0)}
+                    {state.total ? ` / ${formatBytes(state.total)}` : ""}
+                  </div>
+                </>
+              )}
+              {state.status === "installing" && (
+                <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+                  <div className="h-full w-1/3 rounded-full bg-primary animate-pulse" />
+                </div>
+              )}
+              {restarting && (
+                <div className="flex items-center gap-2 text-2xs text-muted-foreground">
+                  <Spinner className="h-3 w-3" />
+                  {restartCountdown !== null && restartCountdown > 0
+                    ? t("restartingIn", { seconds: restartCountdown })
+                    : // The desktop app has no server to wait for: it
+                      // relaunches itself, on Windows through the installer.
+                      usesTauriUpdater()
+                      ? t("restarting")
+                      : t("waitingForServer")}
+                </div>
+              )}
+              {ready && (
+                <div className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+                  <Check className="h-3 w-3 text-primary" />
+                  {t("updateReadyHint")}
+                </div>
+              )}
+            </div>
           )}
 
-        <div className="flex items-center justify-end gap-2">
-          {showAvailable && (
-            <Button size="sm" variant="ghost" onClick={handleLater}>
-              {t("remindLater")}
-            </Button>
+          {errorMessage && (
+            <div className="rounded-md border border-red-500/30 bg-red-500/5 px-2 py-1.5 text-2xs text-red-400">
+              {t("updateError", { message: errorMessage })}
+            </div>
           )}
-          {ready ? (
-            <Button size="sm" onClick={() => void restart()} disabled={isBusy}>
-              <ArrowUpCircle className="h-3.5 w-3.5" />
-              {t("restartToUpdate")}
-            </Button>
-          ) : failed && canInstallInPlace ? (
-            // Only while retrying can work: once the server reports what is
-            // in the way, the manual route below replaces it.
-            <Button
-              size="sm"
-              onClick={() => void startUpdate()}
-              disabled={isBusy}
-            >
-              {t("retry")}
-            </Button>
-          ) : offering ? (
-            // Still offered after a dismissal — hiding the badge must not take
-            // the action away with it.
-            // In-place install only where this client can drive it; an older
-            // remote server falls back to the release page.
-            canInstallInPlace ? (
+
+          {available && (
+            <div className="space-y-1.5">
+              <div className="text-2xs font-medium text-muted-foreground">
+                {t("releaseNotesTitle")}
+              </div>
+              <ReleaseNotes
+                notes={available.body}
+                emptyLabel={t("none")}
+                className="max-h-48 overflow-auto rounded-md border bg-background/70 px-2.5 py-2 text-xs"
+              />
+            </div>
+          )}
+
+          {blockerHint && (
+            <p className="text-2xs leading-5 text-amber-500">{blockerHint}</p>
+          )}
+
+          {/* Docker upgrades only live as long as the container does. */}
+          {available &&
+            selfUpdateSupported &&
+            !selfUpdateBlocker &&
+            runtime === "docker" && (
+              <p className="text-2xs leading-5 text-muted-foreground/80">
+                {t("dockerUpgradeHint")}
+              </p>
+            )}
+
+          <div className="flex items-center justify-end gap-2">
+            {showAvailable && (
+              <Button size="sm" variant="ghost" onClick={handleLater}>
+                {t("remindLater")}
+              </Button>
+            )}
+            {ready ? (
+              <Button
+                size="sm"
+                onClick={() => void restart()}
+                disabled={isBusy}
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5" />
+                {t("restartToUpdate")}
+              </Button>
+            ) : failed && canInstallInPlace ? (
+              // Only while retrying can work: once the server reports what is
+              // in the way, the manual route below replaces it.
               <Button
                 size="sm"
                 onClick={() => void startUpdate()}
                 disabled={isBusy}
               >
-                <ArrowUpCircle className="h-3.5 w-3.5" />
-                {t("upgradeTo", { version: available!.version })}
+                {t("retry")}
               </Button>
-            ) : (
-              <Button size="sm" onClick={() => void openUrl(RELEASES_URL)}>
-                <ArrowUpCircle className="h-3.5 w-3.5" />
-                {t("viewRelease", { version: available!.version })}
-              </Button>
-            )
-          ) : null}
-        </div>
-      </PopoverContent>
-    </Popover>
+            ) : offering ? (
+              canInstallInPlace ? (
+                <Button
+                  size="sm"
+                  onClick={() => void startUpdate()}
+                  disabled={isBusy}
+                >
+                  <ArrowUpCircle className="h-3.5 w-3.5" />
+                  {t("upgradeTo", { version: available!.version })}
+                </Button>
+              ) : isForkGithubDownload ? (
+                <>
+                  {releasePageUrl && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void openUrl(releasePageUrl)}
+                    >
+                      {t("viewOnGithub")}
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    onClick={() => void openUrl(downloadTarget)}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    {t("downloadFromGithub", { version: available!.version })}
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  size="sm"
+                  onClick={() => void openUrl(FORK_RELEASES_LATEST_URL)}
+                >
+                  <ArrowUpCircle className="h-3.5 w-3.5" />
+                  {t("viewRelease", { version: available!.version })}
+                </Button>
+              )
+            ) : null}
+          </div>
+        </PopoverContent>
+      </Popover>
+      {upstreamPill}
+    </>
   )
 }

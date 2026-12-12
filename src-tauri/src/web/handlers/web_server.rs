@@ -102,6 +102,10 @@ pub struct AppUpdateInfo {
     pub version: String,
     pub body: String,
     pub date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -109,6 +113,8 @@ pub struct AppUpdateInfo {
 pub struct AppUpdateCheckResult {
     pub current_version: String,
     pub update: Option<AppUpdateInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_update: Option<crate::update::version::UpstreamReleaseNotice>,
     /// Whether *this* process can apply the update in place. True for the
     /// standalone server build on a supported platform; false on desktop
     /// (which updates via Tauri's own updater) and on unknown platforms.
@@ -177,21 +183,24 @@ pub async fn check_app_update() -> Result<Json<AppUpdateCheckResult>, AppCommand
     use crate::update::{runtime, version};
 
     let current_version = env!("CARGO_PKG_VERSION").to_string();
-    let manifest = version::fetch_latest_manifest().await?;
+    let outcome = version::check_fork_and_upstream_releases(
+        &current_version,
+        version::FORK_UPSTREAM_BASE_VERSION,
+    )
+    .await?;
 
-    let update = if version::is_newer(&manifest.version, &current_version) {
-        Some(AppUpdateInfo {
-            version: version::trim_v_prefix(&manifest.version).to_string(),
-            body: manifest.notes.unwrap_or_default(),
-            date: manifest.pub_date,
-        })
-    } else {
-        None
-    };
+    let update = outcome.update.map(|u| AppUpdateInfo {
+        version: u.version,
+        body: u.body,
+        date: u.date,
+        download_url: u.download_url,
+        html_url: u.html_url,
+    });
 
     Ok(Json(AppUpdateCheckResult {
         current_version,
         update,
+        upstream_update: outcome.upstream_update,
         self_update_supported: server_self_update_supported(),
         capability: runtime::capability(),
         runtime: runtime::runtime_label().to_string(),

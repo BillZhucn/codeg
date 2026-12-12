@@ -39,6 +39,7 @@ import enMessages from "@/i18n/messages/en.json"
 const startUpdate = vi.fn(async () => {})
 const restart = vi.fn(async () => {})
 const dismissAvailable = vi.fn()
+const dismissUpstreamAvailable = vi.fn()
 
 function makeCtx(overrides: Partial<UpdateContextValue>): UpdateContextValue {
   const state: AppUpdateState = overrides.state ?? { seq: 1, status: "idle" }
@@ -62,8 +63,11 @@ function makeCtx(overrides: Partial<UpdateContextValue>): UpdateContextValue {
     selfUpdateBlocker: null,
     canInstallInPlace: true,
     dismissedVersion: null,
+    upstreamAvailable: null,
+    dismissedUpstreamVersion: null,
     checkNow: vi.fn(async () => {}),
     dismissAvailable,
+    dismissUpstreamAvailable,
     refreshLocalStatus: vi.fn(async () => {}),
     startUpdate,
     restart,
@@ -97,6 +101,7 @@ beforeEach(() => {
   startUpdate.mockClear()
   restart.mockClear()
   dismissAvailable.mockClear()
+  dismissUpstreamAvailable.mockClear()
   openUrl.mockClear()
 })
 
@@ -200,9 +205,94 @@ describe("StatusBarUpdate — popover", () => {
     })
     fireEvent.click(link)
     expect(openUrl).toHaveBeenCalledWith(
-      "https://github.com/spacering-net/codeg/releases/latest"
+      "https://github.com/BillZhucn/codeg/releases/latest"
     )
     expect(startUpdate).not.toHaveBeenCalled()
+  })
+
+  it("offers direct GitHub download and release link for fork releases", async () => {
+    renderWith({
+      currentVersion: "0.54.2",
+      available: {
+        version: "0.54.3",
+        body: "## Fork changelog",
+        date: "2026-12-12",
+        downloadUrl:
+          "https://github.com/BillZhucn/codeg/releases/download/v0.54.3/codeg_0.54.3_x64-setup.exe",
+        htmlUrl: "https://github.com/BillZhucn/codeg/releases/tag/v0.54.3",
+      },
+      canInstallInPlace: false,
+    })
+    fireEvent.click(screen.getByRole("button", { name: /Update v0\.54\.3/ }))
+
+    expect(
+      await screen.findByText("Fork update ready to download")
+    ).toBeVisible()
+    fireEvent.click(
+      screen.getByRole("button", { name: /Download v0\.54\.3 from GitHub/ })
+    )
+    expect(openUrl).toHaveBeenCalledWith(
+      "https://github.com/BillZhucn/codeg/releases/download/v0.54.3/codeg_0.54.3_x64-setup.exe"
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "GitHub Release" }))
+    expect(openUrl).toHaveBeenCalledWith(
+      "https://github.com/BillZhucn/codeg/releases/tag/v0.54.3"
+    )
+    expect(startUpdate).not.toHaveBeenCalled()
+  })
+
+  it("renders upstream release notice pill with changelog and dismiss", async () => {
+    renderWith({
+      upstreamAvailable: {
+        version: "0.55.0",
+        baseVersion: "0.54.0",
+        body: "## Upstream notes",
+        date: "2026-12-12",
+        htmlUrl: "https://github.com/spacering-net/codeg/releases/tag/v0.55.0",
+      },
+    })
+
+    const upstreamTrigger = screen.getByRole("button", {
+      name: /Upstream v0\.55\.0/,
+    })
+    expect(upstreamTrigger).toBeVisible()
+    fireEvent.click(upstreamTrigger)
+
+    expect(
+      await screen.findByText("Upstream Codeg release available")
+    ).toBeVisible()
+    expect(screen.getByText("v0.54.0 → v0.55.0")).toBeVisible()
+    await waitFor(() =>
+      expect(screen.getByTestId("notes").textContent).toBe("## Upstream notes")
+    )
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /View upstream v0\.55\.0/ })
+    )
+    expect(openUrl).toHaveBeenCalledWith(
+      "https://github.com/spacering-net/codeg/releases/tag/v0.55.0"
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "Later" }))
+    expect(dismissUpstreamAvailable).toHaveBeenCalledTimes(1)
+  })
+
+  it("mutes a dismissed upstream notice while keeping the popover accessible", () => {
+    renderWith({
+      upstreamAvailable: {
+        version: "0.55.0",
+        baseVersion: "0.54.0",
+        body: "notes",
+        date: null,
+        htmlUrl: "https://github.com/spacering-net/codeg/releases/tag/v0.55.0",
+      },
+      dismissedUpstreamVersion: "0.55.0",
+    })
+
+    const trigger = screen.getByRole("button", { name: /Upstream v0\.55\.0/ })
+    expect(trigger).toBeVisible()
+    expect(trigger.textContent).toBe("")
   })
 
   it("relaunches from the staged-update prompt", async () => {

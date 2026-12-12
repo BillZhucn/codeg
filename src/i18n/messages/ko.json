@@ -346,7 +346,17 @@
       "downloadFailed": "업데이트 패키지 다운로드에 실패했습니다. 잠시 후 다시 시도하세요.",
       "installFailed": "업데이트 설치에 실패했습니다. 앱을 종료한 뒤 다시 시도하세요.",
       "unknown": "업데이트에 실패했습니다. 잠시 후 다시 시도하세요."
-    }
+    },
+    "forkUpdateBadge": "업데이트 v{version}",
+    "forkUpdateAvailableTitle": "포크 새 버전 다운로드 가능",
+    "downloadFromGithub": "GitHub에서 v{version} 다운로드",
+    "viewOnGithub": "GitHub 릴리스",
+    "upstreamBaseVersion": "동기화된 업스트림 기준: v{version}",
+    "upstreamUpdateBadge": "상류 업데이트 v{version}",
+    "upstreamUpdateTitle": "업스트림 Codeg 새 릴리스",
+    "upstreamUpdateFound": "업스트림 v{version} 출시됨(현재 포크 기준: v{base})",
+    "upstreamUpdateHint": "업스트림 spacering-net/codeg의 새 릴리스입니다. 포크 기능을 유지하려면 빌드 전에 fork/personal에 병합하세요.",
+    "viewUpstreamRelease": "업스트림 v{version} 보기"
   },
   "VersionControlSettings": {
     "loading": "로딩 중...",

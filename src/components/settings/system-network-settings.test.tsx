@@ -122,6 +122,7 @@ import {
   updateSystemAutostartSettings,
   updateSystemProxySettings,
 } from "@/lib/api"
+import { openUrl } from "@/lib/platform"
 
 const mockGetProxy = vi.mocked(getSystemProxySettings)
 const mockSetProxy = vi.mocked(updateSystemProxySettings)
@@ -816,4 +817,77 @@ describe("SystemNetworkSettings — proxy bypass hint in every locale", () => {
       expect(hint.split("localhost")).toHaveLength(2)
     }
   )
+})
+
+describe("SystemNetworkSettings — fork download and upstream notice", () => {
+  it("shows GitHub fork download action and upstream release notes", async () => {
+    const mockOpenUrl = vi.mocked(openUrl)
+    mockOpenUrl.mockClear()
+    mockGetProxy.mockResolvedValue({ enabled: false, proxy_url: null })
+    call.mockImplementation(async (endpoint: string) => {
+      if (endpoint === "check_app_update") {
+        return {
+          currentVersion: "0.54.2",
+          update: {
+            version: "0.54.3",
+            body: "## Fork release",
+            date: "2026-12-12T00:00:00Z",
+            downloadUrl:
+              "https://github.com/BillZhucn/codeg/releases/download/v0.54.3/codeg_0.54.3_x64-setup.exe",
+            htmlUrl: "https://github.com/BillZhucn/codeg/releases/tag/v0.54.3",
+          },
+          upstreamUpdate: {
+            version: "0.55.0",
+            baseVersion: "0.54.0",
+            body: "## Upstream notes",
+            date: "2026-12-12T00:00:00Z",
+            htmlUrl:
+              "https://github.com/spacering-net/codeg/releases/tag/v0.55.0",
+          },
+          selfUpdateSupported: false,
+          capability: "reexec",
+          runtime: "standalone",
+          restartDelayMs: 2000,
+          rollbackAvailable: false,
+          liveProgress: false,
+        }
+      }
+      if (endpoint === "app_update_status") {
+        return {
+          currentVersion: "0.54.2",
+          selfUpdateSupported: false,
+          capability: "reexec",
+          runtime: "standalone",
+          restartDelayMs: 2000,
+          rollbackAvailable: false,
+          liveProgress: false,
+        }
+      }
+      if (endpoint === "health") return { version: "0.54.2" }
+      if (endpoint === "app_update_state") return { seq: 0, status: "idle" }
+      throw new Error(`unexpected endpoint: ${endpoint}`)
+    })
+
+    renderWithIntl()
+
+    const downloadBtn = await screen.findByRole("button", {
+      name: "Download v0.54.3 from GitHub",
+    })
+    fireEvent.click(downloadBtn)
+    expect(mockOpenUrl).toHaveBeenCalledWith(
+      "https://github.com/BillZhucn/codeg/releases/download/v0.54.3/codeg_0.54.3_x64-setup.exe"
+    )
+
+    expect(
+      await screen.findByText(
+        "Upstream v0.55.0 released (current fork base: v0.54.0)"
+      )
+    ).toBeVisible()
+    fireEvent.click(
+      screen.getByRole("button", { name: "View upstream v0.55.0" })
+    )
+    expect(mockOpenUrl).toHaveBeenCalledWith(
+      "https://github.com/spacering-net/codeg/releases/tag/v0.55.0"
+    )
+  })
 })

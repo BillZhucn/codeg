@@ -346,7 +346,17 @@
       "downloadFailed": "Das Update-Paket konnte nicht heruntergeladen werden. Bitte später erneut versuchen.",
       "installFailed": "Das Update konnte nicht installiert werden. Bitte App schließen und erneut versuchen.",
       "unknown": "Update fehlgeschlagen. Bitte später erneut versuchen."
-    }
+    },
+    "forkUpdateBadge": "Update v{version}",
+    "forkUpdateAvailableTitle": "Fork-Update zum Download bereit",
+    "downloadFromGithub": "v{version} von GitHub herunterladen",
+    "viewOnGithub": "GitHub-Release",
+    "upstreamBaseVersion": "Synchronisierte Upstream-Basis: v{version}",
+    "upstreamUpdateBadge": "Upstream v{version}",
+    "upstreamUpdateTitle": "Neues Upstream-Release von Codeg",
+    "upstreamUpdateFound": "Upstream v{version} veröffentlicht (aktuelle Fork-Basis: v{base})",
+    "upstreamUpdateHint": "Dies ist ein Release von spacering-net/codeg. Führen Sie es vor dem Build in fork/personal zusammen, um Ihre Fork-Funktionen zu behalten.",
+    "viewUpstreamRelease": "Upstream v{version} ansehen"
   },
   "VersionControlSettings": {
     "loading": "Laden...",

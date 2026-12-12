@@ -1,0 +1,324 @@
+name: Fork Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish GitHub Release on BillZhucn/codeg (uncheck for artifact-only rehearsal)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  RUST_BACKTRACE: short
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+concurrency:
+  group: fork-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-and-frontend:
+    if: github.repository != 'spacering-net/codeg'
+    name: Prepare metadata & build frontend (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      publish: ${{ steps.meta.outputs.publish }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: "pnpm"
+
+      - id: meta
+        name: Verify version metadata and resolve release target
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            DEFAULT_BRANCH="${{ github.event.repository.default_branch }}"
+            git fetch origin "${DEFAULT_BRANCH}"
+            TAG="${GITHUB_REF_NAME}"
+            TAG_COMMIT=$(git rev-list -n 1 "${TAG}")
+            if ! git merge-base --is-ancestor "${TAG_COMMIT}" "origin/${DEFAULT_BRANCH}"; then
+              echo "::error::Tag ${TAG} is not reachable from ${DEFAULT_BRANCH}"
+              exit 1
+            fi
+            node scripts/verify-fork-metadata.mjs --tag "${TAG}"
+            PUBLISH="true"
+          else
+            node scripts/verify-fork-metadata.mjs
+            TAG="v$(node -p "require('./package.json').version")"
+            if [[ "${{ inputs.publish_release }}" == "true" ]]; then
+              PUBLISH="true"
+            else
+              PUBLISH="false"
+            fi
+          fi
+          VERSION="${TAG#v}"
+          PRERELEASE="false"
+          if [[ "${TAG}" == *"-rc"* ]]; then
+            PRERELEASE="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p .release-meta
+          node scripts/extract-fork-release-notes.mjs "${TAG}" --out .release-meta/release-notes.md
+          cat .release-meta/release-notes.md
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint .
+
+      - name: Browser agent bundle check
+        run: pnpm browser:agent:check
+
+      - name: Browser agent typecheck
+        run: pnpm browser:agent:types
+
+      - name: Unit tests (vitest)
+        run: pnpm test
+
+      - name: Static export build
+        run: pnpm build
+
+      - name: Upload prebuilt frontend dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeg-fork-frontend-out
+          path: out/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload extracted release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeg-fork-release-notes
+          path: .release-meta/release-notes.md
+          retention-days: 1
+          if-no-files-found: error
+
+  check-rust:
+    if: github.repository != 'spacering-net/codeg'
+    name: Rust checks (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enlarge swap on the Linux runner
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile /swapfile
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h /
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          shared-key: fork-check-linux
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - name: Prepare Tauri frontendDist placeholder
+        shell: bash
+        run: |
+          mkdir -p out
+          printf '<!doctype html><html><body></body></html>\n' > out/index.html
+
+      - name: Workspace crate boundaries and tracing targets
+        working-directory: src-tauri
+        run: |
+          bash scripts/check-crate-boundaries.sh
+          python3 scripts/check_tracing_targets.py
+
+      - name: Web handlers must route through commands/*_core
+        working-directory: src-tauri
+        run: |
+          if grep -nE 'folder_service::|conversation_service::|tab_service::|import_service::' \
+             src/web/handlers/folders.rs \
+             src/web/handlers/conversations.rs; then
+            echo "::error::Web handlers must call commands/*_core, not services directly."
+            exit 1
+          fi
+
+      - name: Targeted Rust unit tests
+        working-directory: src-tauri
+        run: |
+          cargo test -p codeg-core --lib conversation_service
+          cargo test -p codeg-acp --lib usage_limits
+          cargo test -p codeg --lib auto_sync
+          cargo test -p codeg --lib update::version
+
+      - name: Rust clippy (desktop + server)
+        working-directory: src-tauri
+        run: |
+          cargo clippy -p codeg -p codeg-core -p codeg-acp --lib --bins -- -D warnings
+          cargo clippy -p codeg --no-default-features --features server-bin --lib --bins -- -D warnings
+
+  build-and-publish-windows:
+    if: github.repository != 'spacering-net/codeg'
+    name: Build & publish Windows x64 NSIS
+    needs: [prepare-and-frontend, check-rust]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: "pnpm"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          shared-key: fork-build-windows
+
+      - name: Download prebuilt frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: codeg-fork-frontend-out
+          path: out
+
+      - name: Download extracted release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: codeg-fork-release-notes
+          path: .release-meta
+
+      - name: Verify prebuilt frontend dist
+        shell: bash
+        run: |
+          if [ ! -s "out/index.html" ]; then
+            echo "FATAL: out/index.html missing after artifact download"
+            exit 1
+          fi
+
+      - name: Install frontend CLI dependencies (skip postinstall copies)
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Stage sidecars for Tauri bundle
+        shell: bash
+        run: node src-tauri/scripts/prepare-sidecars.mjs --target x86_64-pc-windows-msvc
+
+      - name: Verify sidecars landed
+        shell: bash
+        run: |
+          for bin in codeg-mcp codeg-computer-helper codeg-cli; do
+            file="src-tauri/binaries/${bin}-x86_64-pc-windows-msvc.exe"
+            if [ ! -s "$file" ]; then
+              echo "FATAL: sidecar $file missing or empty after prepare-sidecars"
+              exit 1
+            fi
+          done
+
+      - name: Build NSIS installer
+        shell: bash
+        env:
+          CODEG_SKIP_SIDECAR: "1"
+        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"build":{"beforeBuildCommand":""}}'
+
+      - name: Collect assets & generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+          cp src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe release-assets/
+          (
+            cd release-assets
+            sha256sum *.exe > SHA256SUMS.txt
+          )
+          ls -la release-assets
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeg-fork-windows-x64-nsis
+          path: release-assets/*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.prepare-and-frontend.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-and-frontend.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare-and-frontend.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          TITLE="codeg ${TAG} (Personal Fork)"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+            gh release edit "${TAG}" \
+              --title "${TITLE}" \
+              --notes-file .release-meta/release-notes.md
+          elif [[ "${PRERELEASE}" == "true" ]]; then
+            gh release create "${TAG}" release-assets/* \
+              --title "${TITLE}" \
+              --notes-file .release-meta/release-notes.md \
+              --target "${GITHUB_SHA}" \
+              --prerelease
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "${TITLE}" \
+              --notes-file .release-meta/release-notes.md \
+              --target "${GITHUB_SHA}"
+          fi

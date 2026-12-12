@@ -13,12 +13,8 @@ vi.mock("@/lib/transport", () => ({
 }))
 
 const tauriGetVersion = vi.fn(async () => "0.21.8")
-const tauriCheck = vi.fn()
 vi.mock("@tauri-apps/api/app", () => ({
   getVersion: () => tauriGetVersion(),
-}))
-vi.mock("@tauri-apps/plugin-updater", () => ({
-  check: (options?: { timeout?: number }) => tauriCheck(options),
 }))
 
 import {
@@ -28,14 +24,18 @@ import {
   confirmRollbackVersion,
   describeAppUpdateError,
   getCurrentAppVersion,
+  getExternalReleaseDownloadUrl,
   getRunningServerVersion,
+  getSeparateExternalReleasePageUrl,
   getServerUpdateStatus,
+  isExternalGitHubRelease,
   isOwnServerRestartRunning,
   normalizeAppUpdateError,
   readServerVersionStrict,
   subscribeOwnServerRestart,
   waitForServerHealthy,
 } from "@/lib/updater"
+import { FORK_UPSTREAM_BASE_VERSION } from "@/lib/fork-metadata"
 
 describe("beginOwnServerRestart", () => {
   it("marks the page's own restart until every one of them has ended", () => {
@@ -242,11 +242,23 @@ describe("waitForServerHealthy", () => {
   })
 })
 
+describe("getCurrentAppVersion (desktop mode)", () => {
+  beforeEach(() => {
+    call.mockReset()
+    tauriGetVersion.mockClear()
+    desktop = true
+  })
+
+  it("reads the version via Tauri app API on local desktop", async () => {
+    await expect(getCurrentAppVersion()).resolves.toBe("0.21.8")
+    expect(tauriGetVersion).toHaveBeenCalledTimes(1)
+    expect(call).not.toHaveBeenCalled()
+  })
+})
+
 describe("checkAppUpdateInfo", () => {
   beforeEach(() => {
     call.mockReset()
-    tauriCheck.mockReset()
-    tauriGetVersion.mockClear()
     desktop = false
   })
 
@@ -273,69 +285,75 @@ describe("checkAppUpdateInfo", () => {
     expect(result.liveProgress).toBe(true)
   })
 
-  it("copies the desktop release fields and releases the updater handle", async () => {
-    // The Tauri `Update` is a resource handle. Since the download is driven in
-    // Rust (which re-checks on its own), holding it would leak an entry in the
-    // resource table on every periodic check.
+  it("queries check_fork_updates with upstream base version on desktop", async () => {
     desktop = true
-    const close = vi.fn(async () => {})
-    tauriCheck.mockResolvedValueOnce({
-      version: "0.21.9",
-      body: "fixes",
-      date: "2026-07-24",
-      close,
-    })
-
-    const result = await checkAppUpdateInfo()
-    expect(result).toEqual({
-      currentVersion: "0.21.8",
-      update: { version: "0.21.9", body: "fixes", date: "2026-07-24" },
-    })
-    expect(close).toHaveBeenCalledTimes(1)
-    // Never reaches the server endpoint in desktop mode.
-    expect(call).not.toHaveBeenCalled()
-  })
-
-  it("reports no update (and closes nothing) when desktop is up to date", async () => {
-    desktop = true
-    tauriCheck.mockResolvedValueOnce(null)
-
-    const result = await checkAppUpdateInfo()
-    expect(result).toEqual({ currentVersion: "0.21.8", update: null })
-  })
-
-  it("still releases the handle when reading its fields throws", async () => {
-    desktop = true
-    const close = vi.fn(async () => {})
-    tauriCheck.mockResolvedValueOnce({
-      get version(): string {
-        throw new Error("resource gone")
+    call.mockResolvedValueOnce({
+      currentVersion: "0.54.2",
+      update: {
+        version: "0.54.3",
+        body: "## Fork Fixes",
+        date: "2026-12-12T00:00:00Z",
+        downloadUrl:
+          "https://github.com/BillZhucn/codeg/releases/download/v0.54.3/codeg_0.54.3_x64-setup.exe",
+        htmlUrl: "https://github.com/BillZhucn/codeg/releases/tag/v0.54.3",
       },
-      close,
+      upstreamUpdate: {
+        version: "0.55.0",
+        baseVersion: FORK_UPSTREAM_BASE_VERSION,
+        body: "## Upstream Features",
+        date: "2026-12-12T00:00:00Z",
+        htmlUrl: "https://github.com/spacering-net/codeg/releases/tag/v0.55.0",
+      },
     })
 
-    await expect(checkAppUpdateInfo()).rejects.toThrow("resource gone")
-    expect(close).toHaveBeenCalledTimes(1)
-  })
-
-  it("bounds the desktop manifest fetch so a black-holed network can't hang it", async () => {
-    // tauri-plugin-updater applies no timeout of its own; without an explicit
-    // one a dropped-packet network leaves check() pending forever, and with it
-    // the provider's in-flight guard — killing checks for the whole session.
-    desktop = true
-    tauriCheck.mockResolvedValueOnce(null)
-
-    await checkAppUpdateInfo()
-
-    const opts = tauriCheck.mock.calls[0]?.[0] as { timeout?: number }
-    expect(opts?.timeout).toBeGreaterThan(0)
+    const result = await checkAppUpdateInfo()
+    expect(call).toHaveBeenCalledWith("check_fork_updates", {
+      upstreamBaseVersion: FORK_UPSTREAM_BASE_VERSION,
+    })
+    expect(result.update?.version).toBe("0.54.3")
+    expect(result.upstreamUpdate?.version).toBe("0.55.0")
   })
 
   it("propagates a failed check so the caller can classify it", async () => {
     desktop = true
-    tauriCheck.mockRejectedValueOnce(new Error("error sending request for url"))
+    call.mockRejectedValueOnce(new Error("error sending request for url"))
 
     await expect(checkAppUpdateInfo()).rejects.toThrow()
+  })
+})
+
+describe("external GitHub release helpers", () => {
+  it("detects GitHub release links and resolves download/page targets", () => {
+    expect(
+      isExternalGitHubRelease({ version: "0.21.8", body: "", date: null })
+    ).toBe(false)
+
+    const release = {
+      version: "0.54.3",
+      body: "",
+      date: null,
+      downloadUrl: "https://github.com/BillZhucn/codeg/releases/x64.exe",
+      htmlUrl: "https://github.com/BillZhucn/codeg/releases/tag/v0.54.3",
+    }
+    expect(isExternalGitHubRelease(release)).toBe(true)
+    expect(
+      getExternalReleaseDownloadUrl(
+        release,
+        "https://github.com/BillZhucn/codeg/releases/latest"
+      )
+    ).toBe("https://github.com/BillZhucn/codeg/releases/x64.exe")
+    expect(getSeparateExternalReleasePageUrl(release)).toBe(
+      "https://github.com/BillZhucn/codeg/releases/tag/v0.54.3"
+    )
+    expect(
+      getSeparateExternalReleasePageUrl({
+        version: "0.54.3",
+        body: "",
+        date: null,
+        downloadUrl: "https://example.com/same",
+        htmlUrl: "https://example.com/same",
+      })
+    ).toBeNull()
   })
 })
 
