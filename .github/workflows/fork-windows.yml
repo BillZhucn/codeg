@@ -1,10 +1,13 @@
 name: Build Fork Windows x64
 
 on:
-  push:
-    branches:
-      - fork/personal
   workflow_dispatch:
+    inputs:
+      build_windows:
+        description: "Build Windows x64 NSIS installer (uncheck for fast Linux-only checks)"
+        required: false
+        default: true
+        type: boolean
 
 env:
   RUST_BACKTRACE: short
@@ -39,11 +42,26 @@ jobs:
       - name: Lint
         run: pnpm lint .
 
+      - name: Browser agent bundle check
+        run: pnpm browser:agent:check
+
+      - name: Browser agent typecheck
+        run: pnpm browser:agent:types
+
       - name: Unit tests (vitest)
         run: pnpm test
 
       - name: Static export build
         run: pnpm build
+
+      - name: Upload prebuilt frontend dist
+        if: inputs.build_windows != false
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeg-fork-frontend-out
+          path: out/
+          retention-days: 1
+          if-no-files-found: error
 
   check-rust:
     name: Rust checks (Linux)
@@ -120,17 +138,12 @@ jobs:
 
   build-windows:
     name: Build Windows x64 NSIS
+    if: inputs.build_windows != false
     needs: [check-frontend, check-rust]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-
-      - name: Enlarge the pagefile on the Windows runner
-        uses: al-cheb/configure-pagefile-action@v1.5
-        with:
-          minimum-size: 16GB
-          disk-root: "C:"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -154,12 +167,27 @@ jobs:
           workspaces: "./src-tauri -> target"
           shared-key: fork-build-windows
 
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Download prebuilt frontend dist from Linux check job
+        uses: actions/download-artifact@v4
+        with:
+          name: codeg-fork-frontend-out
+          path: out
+
+      - name: Verify prebuilt frontend dist
+        shell: bash
+        run: |
+          if [ ! -s "out/index.html" ]; then
+            echo "FATAL: out/index.html missing after artifact download"
+            exit 1
+          fi
+          ls -la out | head -n 20
+
+      - name: Install frontend CLI dependencies (skip postinstall copies)
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Stage sidecars for Tauri bundle
         shell: bash
-        run: pnpm tauri:prepare-sidecars --target x86_64-pc-windows-msvc
+        run: node src-tauri/scripts/prepare-sidecars.mjs --target x86_64-pc-windows-msvc
 
       - name: Verify sidecars landed
         shell: bash
@@ -177,8 +205,7 @@ jobs:
         shell: bash
         env:
           CODEG_SKIP_SIDECAR: "1"
-          NODE_OPTIONS: --max-old-space-size=4096
-        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis
+        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"build":{"beforeBuildCommand":""}}'
 
       - name: Upload NSIS installer artifact
         uses: actions/upload-artifact@v4
