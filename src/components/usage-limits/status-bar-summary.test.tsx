@@ -398,4 +398,40 @@ describe("UsageLimitsStatusSummary", () => {
     expect(items[0]).toHaveTextContent("5h")
     expect(items[0]).toHaveTextContent("9%")
   })
+
+  it("prefers the newer live_at over an older succeeded_at on rate-limited Claude reports", async () => {
+    const now = Date.now()
+    const olderSucceeded = new Date(now - 20 * 60_000).toISOString()
+    const newerLive = new Date(now - 2 * 60_000).toISOString()
+    const claudeReport: UsageReport = {
+      ...report("claude:1", "claude", []),
+      succeeded_at: olderSucceeded,
+      live_at: newerLive,
+      state: {
+        kind: "unavailable",
+        problem: {
+          kind: "rate_limited",
+          until: new Date(now + 15 * 60_000).toISOString(),
+        },
+        last: {
+          windows: [win("five_hour", 65)],
+          balances: [],
+          reset_credits: null,
+        },
+      },
+    }
+    const snap: UsageLimitsSnapshot = {
+      ...snapshotWith(true),
+      reports: [claudeReport],
+    }
+    h.snapshot.mockResolvedValue(snap)
+    h.refresh.mockResolvedValue(snap)
+    renderSummary()
+
+    const summary = await screen.findByTestId("usage-limits-status-summary")
+    await userEvent.click(summary)
+    const account = screen.getByTestId("usage-limits-summary-account")
+    expect(account).toHaveTextContent("Showing figures from 2 minutes ago.")
+    expect(account).not.toHaveTextContent("20 minutes ago")
+  })
 })

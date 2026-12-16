@@ -47,7 +47,7 @@ const OAUTH_BETA: &str = "oauth-2025-04-20";
 /// `claude-code/*` user agents with HTTP 429 (`rate_limit_error`), whereas
 /// Claude Code CLI's native `claude-cli/... (external, cli)` user agent passes
 /// both token refresh and `/api/oauth/usage`.
-const USER_AGENT: &str = "claude-cli/2.1.339 (external, cli)";
+const USER_AGENT: &str = "claude-cli/2.1.341 (external, cli)";
 const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 const KEYCHAIN_FALLBACK_ACCOUNT: &str = "claude-code-user";
 #[cfg(target_os = "macos")]
@@ -909,17 +909,28 @@ pub(crate) async fn query_usage(token: &str, now: DateTime<Utc>) -> Result<Usage
         ("Authorization", format!("Bearer {token}")),
         ("anthropic-beta", OAUTH_BETA.to_string()),
         ("Accept", "application/json".to_string()),
+        ("Content-Type", "application/json".to_string()),
         ("User-Agent", USER_AGENT.to_string()),
     ];
     let answer = http::get(USAGE_URL, HOSTS, &headers, token, REQUEST_TIMEOUT)
         .await
         .map_err(Failure::new)?;
     if answer.status == 429 {
+        let retry_after_secs = http::retry_after_secs(answer.retry_after.as_deref(), now);
+        let body_excerpt = http::excerpt(&http::redact(&answer.body, token));
+        tracing::warn!(
+            target: "codeg_lib::usage_limits::sources::claude",
+            status = answer.status,
+            retry_after = ?answer.retry_after,
+            retry_after_secs,
+            body_excerpt = ?body_excerpt,
+            "Claude OAuth usage endpoint returned 429"
+        );
         return Err(Failure {
             problem: UsageProblem::Failed {
                 message: "rate limited".into(),
             },
-            retry_after_secs: http::retry_after_secs(answer.retry_after.as_deref(), now),
+            retry_after_secs,
             claude_rate_limited: true,
         });
     }

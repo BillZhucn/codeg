@@ -6,10 +6,10 @@
 use chrono::{DateTime, Duration, Utc};
 
 /// Claude's OAuth usage endpoint answers 429 readily and often with
-/// `Retry-After: 0` or nothing: each 429 in a row waits longer (paseo
-/// `rate-limit.ts`).
-const CLAUDE_429_FLOOR_MINS: [i64; 4] = [5, 15, 30, 60];
-const CLAUDE_429_MAX_MINS: i64 = 60;
+/// `Retry-After: 0` or nothing: each 429 in a row waits 15 / 30 / 60 / 120
+/// minutes (capped at 2 hours) so automatic retries do not prolong the block.
+const CLAUDE_429_FLOOR_MINS: [i64; 4] = [15, 30, 60, 120];
+const CLAUDE_429_MAX_MINS: i64 = 120;
 const FIRST_FAILURE_WAIT_SECS: i64 = 30;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -89,9 +89,9 @@ impl Gate {
         until
     }
 
-    /// Claude's usage endpoint said 429: 5 / 15 / 30 / 60 minutes for the
+    /// Claude's usage endpoint said 429: 15 / 30 / 60 / 120 minutes for the
     /// first / second / third / later one in a row, or `Retry-After` when that
-    /// is longer, capped at an hour.
+    /// is longer, capped at 2 hours.
     pub fn claude_rate_limited(
         &mut self,
         now: DateTime<Utc>,
@@ -108,6 +108,33 @@ impl Gate {
         let until = now + Duration::seconds(wait);
         self.retry_at = Some(until);
         until
+    }
+
+    pub fn claude_429_strikes(&self) -> u32 {
+        self.claude_429_strikes
+    }
+
+    /// Restore persisted Claude gate timing and 429 strike count across
+    /// restarts without resetting an active endpoint cooldown.
+    pub fn restore_claude_gate(
+        &mut self,
+        last_attempt: Option<DateTime<Utc>>,
+        retry_at: Option<DateTime<Utc>>,
+        claude_429_strikes: u32,
+    ) {
+        self.last_attempt = last_attempt;
+        self.retry_at = retry_at;
+        self.claude_429_strikes = claude_429_strikes;
+        self.last_failure_local = false;
+    }
+
+    /// Enforce an endpoint-wide cooldown without escalating the target's own
+    /// 429 strike counter.
+    pub fn enforce_retry_at(&mut self, until: DateTime<Utc>) {
+        if self.last_failure_local || self.retry_at.is_none_or(|cur| cur < until) {
+            self.retry_at = Some(until);
+            self.last_failure_local = false;
+        }
     }
 }
 
@@ -149,20 +176,20 @@ mod tests {
     #[test]
     fn claude_429s_climb_the_ladder_and_reset_on_success() {
         let mut gate = Gate::default();
-        assert_eq!(gate.claude_rate_limited(at(0), 0), at(5 * 60));
-        assert!(!gate.may_attempt(at(299), Duration::zero()));
-        assert!(gate.may_attempt(at(300), Duration::zero()));
         assert_eq!(gate.claude_rate_limited(at(0), 0), at(15 * 60));
+        assert!(!gate.may_attempt(at(15 * 60 - 1), Duration::zero()));
+        assert!(gate.may_attempt(at(15 * 60), Duration::zero()));
         assert_eq!(gate.claude_rate_limited(at(0), 0), at(30 * 60));
         assert_eq!(gate.claude_rate_limited(at(0), 0), at(60 * 60));
-        assert_eq!(gate.claude_rate_limited(at(0), 0), at(60 * 60));
-        // Retry-After: 0 changes nothing; a long one is capped at the hour.
-        assert_eq!(gate.claude_rate_limited(at(0), 7200), at(60 * 60));
+        assert_eq!(gate.claude_rate_limited(at(0), 0), at(120 * 60));
+        assert_eq!(gate.claude_rate_limited(at(0), 0), at(120 * 60));
+        // Retry-After: 0 changes nothing; a long one is capped at 2 hours.
+        assert_eq!(gate.claude_rate_limited(at(0), 10800), at(120 * 60));
         gate.succeeded();
-        assert_eq!(gate.claude_rate_limited(at(0), 0), at(5 * 60));
+        assert_eq!(gate.claude_rate_limited(at(0), 0), at(15 * 60));
         // A Retry-After above the floor wins below the cap.
         gate.succeeded();
-        assert_eq!(gate.claude_rate_limited(at(0), 600), at(600));
+        assert_eq!(gate.claude_rate_limited(at(0), 1800), at(1800));
     }
 
     #[test]
@@ -175,7 +202,33 @@ mod tests {
         assert!(gate.may_attempt_after_local_failure(at(5), min_interval));
 
         gate.started(at(5));
-        assert_eq!(gate.claude_rate_limited(at(5), 0), at(5 + 5 * 60));
+        assert_eq!(gate.claude_rate_limited(at(5), 0), at(5 + 15 * 60));
         assert!(!gate.may_attempt_after_local_failure(at(60), min_interval));
+    }
+
+    #[test]
+    fn restore_claude_gate_and_enforce_retry_at_preserve_cooldowns() {
+        let mut gate = Gate::default();
+        gate.restore_claude_gate(Some(at(100)), Some(at(1000)), 2);
+        assert_eq!(gate.last_attempt, Some(at(100)));
+        assert_eq!(gate.retry_at, Some(at(1000)));
+        assert_eq!(gate.claude_429_strikes(), 2);
+        assert!(!gate.may_attempt(at(999), Duration::minutes(5)));
+        assert!(gate.may_attempt(at(1000), Duration::minutes(5)));
+
+        // enforce_retry_at advances shorter retry_at without incrementing strikes.
+        gate.enforce_retry_at(at(1500));
+        assert_eq!(gate.retry_at, Some(at(1500)));
+        assert_eq!(gate.claude_429_strikes(), 2);
+        // Does not shrink a longer existing remote retry_at.
+        gate.enforce_retry_at(at(1200));
+        assert_eq!(gate.retry_at, Some(at(1500)));
+
+        // Replaces a local-failure-only wait even if its local timer was longer.
+        let mut local_gate = Gate::default();
+        local_gate.local_failed(at(0), Duration::minutes(30));
+        local_gate.enforce_retry_at(at(900));
+        assert_eq!(local_gate.retry_at, Some(at(900)));
+        assert!(!local_gate.may_attempt_after_local_failure(at(899), Duration::zero()));
     }
 }

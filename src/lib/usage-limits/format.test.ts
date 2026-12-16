@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import type { UsageReport, UsageState } from "@/lib/types"
 import {
+  latestTimestamp,
   maskAccount,
   orderWindows,
   resetPhrase,
@@ -194,5 +195,18 @@ describe("readings", () => {
     expect(ordered.map((w) => w.id)).toEqual(["five_hour", "weekly"])
     expect(maskAccount("alice@example.com")).toBe("a•••@example.com")
     expect(maskAccount("Team")).toBe("Team")
+  })
+
+  it("picks the latest valid ISO timestamp between succeeded_at and live_at", () => {
+    expect(
+      latestTimestamp("2026-12-16T04:32:00Z", "2026-12-16T04:50:00Z")
+    ).toBe("2026-12-16T04:50:00Z")
+    expect(
+      latestTimestamp("2026-12-16T04:55:00Z", "2026-12-16T04:50:00Z")
+    ).toBe("2026-12-16T04:55:00Z")
+    expect(latestTimestamp(null, "not-a-date", "2026-12-16T04:50:00Z")).toBe(
+      "2026-12-16T04:50:00Z"
+    )
+    expect(latestTimestamp(null, undefined, "invalid")).toBeNull()
   })
 })
