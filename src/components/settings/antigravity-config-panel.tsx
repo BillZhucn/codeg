@@ -29,6 +29,16 @@ import {
   AgentPanelGroup,
   AgentPanelSaveBar,
 } from "@/components/settings/agent-panel-layout"
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
 import { BrowserLink } from "@/components/ui/browser-link"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -1292,30 +1302,47 @@ export function AntigravityConfigPanel({
   const markWorkspacesDirty = () => {
     workspacesDirty.current = true
   }
+  // Why the stored project policy could not be read, or null. While set, the
+  // guard switch and workspace editor are replaced by an error with Retry /
+  // Reset, so nothing is edited (and later saved) on top of a policy that was
+  // never loaded.
+  const [policyLoadError, setPolicyLoadError] = useState<string | null>(null)
+  const [policyRecovering, setPolicyRecovering] = useState(false)
+  const [policyResetOpen, setPolicyResetOpen] = useState(false)
+  const applyLoadedPolicy = useCallback((policy: AntigravityCodegPolicy) => {
+    seededPolicyRef.current = policy
+    if (!highRiskGuardDirty.current) {
+      setHighRiskGuard(policy.high_risk_guard)
+    }
+    if (!workspacesDirty.current) {
+      setWorkspaces(policy.workspaces)
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
-    const policyPromise =
+    const policyPromise: Promise<{
+      policy: AntigravityCodegPolicy | null
+      error: string | null
+    }> =
       typeof acpAntigravityGetPolicy === "function"
-        ? acpAntigravityGetPolicy().catch(() => null)
-        : Promise.resolve(null)
+        ? acpAntigravityGetPolicy().then(
+            (policy) => ({ policy, error: null }),
+            (e: unknown) => ({ policy: null, error: toErrorMessage(e) })
+          )
+        : Promise.resolve({ policy: null, error: null })
     const foldersPromise =
       typeof listFolders === "function"
         ? listFolders().catch(() => [])
         : Promise.resolve([])
 
     void Promise.all([policyPromise, foldersPromise]).then(
-      ([policy, folders]) => {
+      ([loaded, folders]) => {
         if (cancelled) return
-        if (policy) {
-          seededPolicyRef.current = policy
-          if (!highRiskGuardDirty.current) {
-            setHighRiskGuard(policy.high_risk_guard)
-          }
-          if (!workspacesDirty.current) {
-            setWorkspaces(policy.workspaces)
-          }
+        if (loaded.policy) {
+          applyLoadedPolicy(loaded.policy)
         }
+        setPolicyLoadError(loaded.error)
         if (Array.isArray(folders)) {
           setKnownFolders(folders)
         }
@@ -1324,7 +1351,7 @@ export function AntigravityConfigPanel({
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [applyLoadedPolicy])
 
   const mountedRef = useRef(true)
   useEffect(() => {
@@ -1333,6 +1360,46 @@ export function AntigravityConfigPanel({
       mountedRef.current = false
     }
   }, [])
+
+  const retryPolicyLoad = useCallback(async () => {
+    setPolicyRecovering(true)
+    try {
+      const policy = await acpAntigravityGetPolicy()
+      if (!mountedRef.current) return
+      applyLoadedPolicy(policy)
+      setPolicyLoadError(null)
+    } catch (e) {
+      if (mountedRef.current) setPolicyLoadError(toErrorMessage(e))
+    } finally {
+      if (mountedRef.current) setPolicyRecovering(false)
+    }
+  }, [applyLoadedPolicy])
+
+  // Explicit recovery from an unreadable stored policy: replace it with an
+  // empty rule set (guard on). The backend only skips reading the stored
+  // value for this `replace` patch.
+  const resetStoredPolicy = useCallback(async () => {
+    setPolicyRecovering(true)
+    try {
+      const policy = await acpAntigravityUpdatePolicy({
+        high_risk_guard: true,
+        workspaces: [],
+        replace: true,
+      })
+      highRiskGuardDirty.current = false
+      workspacesDirty.current = false
+      if (!mountedRef.current) return
+      applyLoadedPolicy(policy)
+      setPolicyLoadError(null)
+      toast.success(t("antigravity.policyResetDone"))
+    } catch (e) {
+      toast.error(
+        `${t("toasts.saveAntigravityConfigFailed")}: ${toErrorMessage(e)}`
+      )
+    } finally {
+      if (mountedRef.current) setPolicyRecovering(false)
+    }
+  }, [applyLoadedPolicy, t])
 
   // Re-seed when the persisted row changes UNDER the panel (the settings page
   // refetches after every save, and another window can rewrite it). Edits in
@@ -1614,9 +1681,11 @@ export function AntigravityConfigPanel({
             patch.high_risk_guard = submittedPolicy.highRiskGuard
           }
           if (shouldSaveWorkspaces) {
+            // A failed read aborts the save: merging into rules we could not
+            // read would drop other workspaces' entries.
             const latestPolicy =
               typeof acpAntigravityGetPolicy === "function"
-                ? await acpAntigravityGetPolicy().catch(() => null)
+                ? await acpAntigravityGetPolicy()
                 : null
             patch.workspaces =
               latestPolicy && Array.isArray(latestPolicy.workspaces)
@@ -2341,193 +2410,253 @@ export function AntigravityConfigPanel({
         icon={ShieldAlert}
         title={t("antigravity.runtimePermissionsTitle")}
       >
-        <label className="flex cursor-pointer items-start justify-between gap-2">
-          <span className="min-w-0">
-            <span className="block text-xs font-medium">
-              {t("antigravity.highRiskGuardLabel")}
-            </span>
-            <span className="mt-0.5 block text-2xs text-muted-foreground">
-              {t("antigravity.highRiskGuardHint")}
-            </span>
-          </span>
-          <Switch
-            aria-label={t("antigravity.highRiskGuardLabel")}
-            checked={highRiskGuard}
-            disabled={busy}
-            onCheckedChange={(checked) => {
-              markHighRiskGuardDirty()
-              setHighRiskGuard(checked)
-            }}
-          />
-        </label>
-
-        <div className="space-y-2 border-t pt-3">
-          <div className="space-y-0.5">
-            <p className="text-xs font-medium">
-              {t("antigravity.workspaceOverridesTitle")}
+        {policyLoadError !== null ? (
+          <div
+            className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-2.5"
+            role="alert"
+          >
+            <p className="text-xs text-destructive">
+              {t("antigravity.policyLoadFailed", { error: policyLoadError })}
             </p>
-            <p className="text-2xs text-muted-foreground">
-              {t("antigravity.workspaceOverridesHint")}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            {availableFolders.length > 0 ? (
-              <Select
-                disabled={busy}
-                onValueChange={(value) => addWorkspaceOverride(value)}
-                value=""
-              >
-                <SelectTrigger
-                  aria-label={t("antigravity.pickWorkspacePlaceholder")}
-                  className="h-7 min-w-44 flex-1 text-xs"
-                >
-                  <SelectValue
-                    placeholder={t("antigravity.pickWorkspacePlaceholder")}
-                  />
-                </SelectTrigger>
-                <SelectContent align="start">
-                  {availableFolders.map((folder) => (
-                    <SelectItem key={folder.path} value={folder.path}>
-                      {folder.name} ({folder.path})
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            ) : null}
-            <div className="flex min-w-52 flex-1 items-center gap-1.5">
-              <Input
-                aria-label={t("antigravity.customWorkspacePlaceholder")}
-                className="h-7 flex-1 font-mono text-xs"
-                disabled={busy}
-                onChange={(e) => setNewWorkspaceInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault()
-                    addWorkspaceOverride(newWorkspaceInput)
-                  }
-                }}
-                placeholder={t("antigravity.customWorkspacePlaceholder")}
-                value={newWorkspaceInput}
-              />
+            <div className="flex flex-wrap gap-1.5">
               <Button
-                className="h-7 gap-1 px-2 text-xs"
-                disabled={busy || !newWorkspaceInput.trim()}
-                onClick={() => addWorkspaceOverride(newWorkspaceInput)}
+                className="h-7 px-2 text-xs"
+                disabled={busy || policyRecovering}
+                onClick={() => void retryPolicyLoad()}
                 size="sm"
                 type="button"
                 variant="outline"
               >
-                <Plus className="h-3.5 w-3.5" />
-                {t("antigravity.addWorkspaceOverride")}
+                {t("antigravity.policyRetry")}
+              </Button>
+              <Button
+                className="h-7 px-2 text-xs"
+                disabled={busy || policyRecovering}
+                onClick={() => setPolicyResetOpen(true)}
+                size="sm"
+                type="button"
+                variant="destructive"
+              >
+                {t("antigravity.policyReset")}
               </Button>
             </div>
           </div>
+        ) : (
+          <>
+            <label className="flex cursor-pointer items-start justify-between gap-2">
+              <span className="min-w-0">
+                <span className="block text-xs font-medium">
+                  {t("antigravity.highRiskGuardLabel")}
+                </span>
+                <span className="mt-0.5 block text-2xs text-muted-foreground">
+                  {t("antigravity.highRiskGuardHint")}
+                </span>
+              </span>
+              <Switch
+                aria-label={t("antigravity.highRiskGuardLabel")}
+                checked={highRiskGuard}
+                disabled={busy}
+                onCheckedChange={(checked) => {
+                  markHighRiskGuardDirty()
+                  setHighRiskGuard(checked)
+                }}
+              />
+            </label>
 
-          {workspaces.length === 0 ? (
-            <p className="text-2xs text-muted-foreground">
-              {t("antigravity.workspaceOverridesEmpty")}
-            </p>
-          ) : (
-            <div className="space-y-3">
-              {workspaces.map((ws, wsIndex) => (
-                <div
-                  className="space-y-2.5 rounded-lg border border-border/70 bg-muted/20 p-2.5"
-                  key={normalizeWorkspaceCompareKey(ws.workspace) || wsIndex}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
-                      {ws.workspace}
-                    </code>
-                    <Button
-                      aria-label={t("antigravity.removeWorkspaceAria")}
-                      className="h-6 w-6 shrink-0 text-muted-foreground hover:text-destructive"
-                      disabled={busy}
-                      onClick={() => {
-                        markWorkspacesDirty()
-                        setWorkspaces((prev) =>
-                          prev.filter((_, idx) => idx !== wsIndex)
-                        )
-                      }}
-                      size="icon"
-                      type="button"
-                      variant="ghost"
+            <div className="space-y-2 border-t pt-3">
+              <div className="space-y-0.5">
+                <p className="text-xs font-medium">
+                  {t("antigravity.workspaceOverridesTitle")}
+                </p>
+                <p className="text-2xs text-muted-foreground">
+                  {t("antigravity.workspaceOverridesHint")}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {availableFolders.length > 0 ? (
+                  <Select
+                    disabled={busy}
+                    onValueChange={(value) => addWorkspaceOverride(value)}
+                    value=""
+                  >
+                    <SelectTrigger
+                      aria-label={t("antigravity.pickWorkspacePlaceholder")}
+                      className="h-7 min-w-44 flex-1 text-xs"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <p className="text-2xs font-medium text-muted-foreground">
-                      {t("antigravity.allowRulesLabel")}
-                    </p>
-                    <RuleListEditor
-                      addLabel={t("antigravity.addAllowRule")}
-                      disabled={busy}
-                      onChange={(next) => {
-                        markWorkspacesDirty()
-                        setWorkspaces((prev) =>
-                          prev.map((item, idx) =>
-                            idx === wsIndex ? { ...item, allow: next } : item
-                          )
-                        )
-                      }}
-                      placeholder={t("antigravity.allowRulesPlaceholder")}
-                      removeLabel={t("antigravity.removeRuleAria")}
-                      rules={ws.allow}
-                      tone="allow"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <p className="text-2xs font-medium text-muted-foreground">
-                      {t("antigravity.askRulesLabel")}
-                    </p>
-                    <RuleListEditor
-                      addLabel={t("antigravity.addAskRule")}
-                      disabled={busy}
-                      onChange={(next) => {
-                        markWorkspacesDirty()
-                        setWorkspaces((prev) =>
-                          prev.map((item, idx) =>
-                            idx === wsIndex ? { ...item, ask: next } : item
-                          )
-                        )
-                      }}
-                      placeholder={t("antigravity.askRulesPlaceholder")}
-                      removeLabel={t("antigravity.removeRuleAria")}
-                      rules={ws.ask}
-                      tone="ask"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <p className="text-2xs font-medium text-muted-foreground">
-                      {t("antigravity.denyRulesLabel")}
-                    </p>
-                    <RuleListEditor
-                      addLabel={t("antigravity.addDenyRule")}
-                      disabled={busy}
-                      onChange={(next) => {
-                        markWorkspacesDirty()
-                        setWorkspaces((prev) =>
-                          prev.map((item, idx) =>
-                            idx === wsIndex ? { ...item, deny: next } : item
-                          )
-                        )
-                      }}
-                      placeholder={t("antigravity.denyRulesPlaceholder")}
-                      removeLabel={t("antigravity.removeRuleAria")}
-                      rules={ws.deny}
-                      tone="deny"
-                    />
-                  </div>
+                      <SelectValue
+                        placeholder={t("antigravity.pickWorkspacePlaceholder")}
+                      />
+                    </SelectTrigger>
+                    <SelectContent align="start">
+                      {availableFolders.map((folder) => (
+                        <SelectItem key={folder.path} value={folder.path}>
+                          {folder.name} ({folder.path})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                ) : null}
+                <div className="flex min-w-52 flex-1 items-center gap-1.5">
+                  <Input
+                    aria-label={t("antigravity.customWorkspacePlaceholder")}
+                    className="h-7 flex-1 font-mono text-xs"
+                    disabled={busy}
+                    onChange={(e) => setNewWorkspaceInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault()
+                        addWorkspaceOverride(newWorkspaceInput)
+                      }
+                    }}
+                    placeholder={t("antigravity.customWorkspacePlaceholder")}
+                    value={newWorkspaceInput}
+                  />
+                  <Button
+                    className="h-7 gap-1 px-2 text-xs"
+                    disabled={busy || !newWorkspaceInput.trim()}
+                    onClick={() => addWorkspaceOverride(newWorkspaceInput)}
+                    size="sm"
+                    type="button"
+                    variant="outline"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {t("antigravity.addWorkspaceOverride")}
+                  </Button>
                 </div>
-              ))}
+              </div>
+
+              {workspaces.length === 0 ? (
+                <p className="text-2xs text-muted-foreground">
+                  {t("antigravity.workspaceOverridesEmpty")}
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {workspaces.map((ws, wsIndex) => (
+                    <div
+                      className="space-y-2.5 rounded-lg border border-border/70 bg-muted/20 p-2.5"
+                      key={
+                        normalizeWorkspaceCompareKey(ws.workspace) || wsIndex
+                      }
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
+                          {ws.workspace}
+                        </code>
+                        <Button
+                          aria-label={t("antigravity.removeWorkspaceAria")}
+                          className="h-6 w-6 shrink-0 text-muted-foreground hover:text-destructive"
+                          disabled={busy}
+                          onClick={() => {
+                            markWorkspacesDirty()
+                            setWorkspaces((prev) =>
+                              prev.filter((_, idx) => idx !== wsIndex)
+                            )
+                          }}
+                          size="icon"
+                          type="button"
+                          variant="ghost"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <p className="text-2xs font-medium text-muted-foreground">
+                          {t("antigravity.allowRulesLabel")}
+                        </p>
+                        <RuleListEditor
+                          addLabel={t("antigravity.addAllowRule")}
+                          disabled={busy}
+                          onChange={(next) => {
+                            markWorkspacesDirty()
+                            setWorkspaces((prev) =>
+                              prev.map((item, idx) =>
+                                idx === wsIndex
+                                  ? { ...item, allow: next }
+                                  : item
+                              )
+                            )
+                          }}
+                          placeholder={t("antigravity.allowRulesPlaceholder")}
+                          removeLabel={t("antigravity.removeRuleAria")}
+                          rules={ws.allow}
+                          tone="allow"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <p className="text-2xs font-medium text-muted-foreground">
+                          {t("antigravity.askRulesLabel")}
+                        </p>
+                        <RuleListEditor
+                          addLabel={t("antigravity.addAskRule")}
+                          disabled={busy}
+                          onChange={(next) => {
+                            markWorkspacesDirty()
+                            setWorkspaces((prev) =>
+                              prev.map((item, idx) =>
+                                idx === wsIndex ? { ...item, ask: next } : item
+                              )
+                            )
+                          }}
+                          placeholder={t("antigravity.askRulesPlaceholder")}
+                          removeLabel={t("antigravity.removeRuleAria")}
+                          rules={ws.ask}
+                          tone="ask"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <p className="text-2xs font-medium text-muted-foreground">
+                          {t("antigravity.denyRulesLabel")}
+                        </p>
+                        <RuleListEditor
+                          addLabel={t("antigravity.addDenyRule")}
+                          disabled={busy}
+                          onChange={(next) => {
+                            markWorkspacesDirty()
+                            setWorkspaces((prev) =>
+                              prev.map((item, idx) =>
+                                idx === wsIndex ? { ...item, deny: next } : item
+                              )
+                            )
+                          }}
+                          placeholder={t("antigravity.denyRulesPlaceholder")}
+                          removeLabel={t("antigravity.removeRuleAria")}
+                          rules={ws.deny}
+                          tone="deny"
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          </>
+        )}
       </AgentPanelCard>
+
+      <AlertDialog onOpenChange={setPolicyResetOpen} open={policyResetOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("antigravity.policyResetConfirmTitle")}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("antigravity.policyResetConfirmBody")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>
+              {t("antigravity.policyResetCancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction onClick={() => void resetStoredPolicy()}>
+              {t("antigravity.policyResetConfirmAction")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AgentPanelCard
         title={t("antigravity.telemetryTitle")}

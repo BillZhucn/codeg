@@ -1578,9 +1578,29 @@ const SUBCOMMAND_CLIS = new Set([
   "rustup",
   "pip",
   "uv",
-  "python",
-  "python3",
-  "agy",
+])
+
+/**
+ * Sub-commands that run arbitrary code or programs (`uv run <script>`,
+ * `docker run <image>`): a `command(<cli> <sub>)` prefix would allow anything,
+ * so only the exact command is suggested for them.
+ */
+const BROAD_SUBCOMMANDS = new Set([
+  "uv run",
+  "uv tool",
+  "npm exec",
+  "npm x",
+  "pnpm exec",
+  "pnpm dlx",
+  "yarn dlx",
+  "yarn exec",
+  "docker run",
+  "docker exec",
+  "kubectl exec",
+  "kubectl run",
+  "go run",
+  "cargo run",
+  "gh extension",
 ])
 
 function sanitizeRuleArg(value: string): string | null {
@@ -1633,6 +1653,29 @@ const BROAD_EXECUTABLES = new Set([
   "pnpx",
   "bunx",
   "uvx",
+  "ash",
+  "mksh",
+  "eval",
+  "exec",
+  "iex",
+  "invoke-expression",
+  "invoke-command",
+  "start-process",
+  "command",
+  "nohup",
+  "setsid",
+  "timeout",
+  "watch",
+  "doas",
+  "su",
+  "runas",
+  "pythonw",
+  "tsx",
+  "ts-node",
+  "agy",
+  "codex",
+  "claude",
+  "gemini",
 ])
 
 /**
@@ -1642,7 +1685,9 @@ const BROAD_EXECUTABLES = new Set([
  * keeps its path (forward slashes, quoted when it contains spaces).
  */
 function ruleExecutable(token: string): string | null {
-  if (!/[\\/]/.test(token)) return commandBaseName(token)
+  if (!/[\\/]/.test(token)) {
+    return /["'`$()]/.test(token) ? null : commandBaseName(token)
+  }
   const slashed = token.replace(/\\/g, "/")
   if (/["'`$()]/.test(slashed)) return null
   return /\s/.test(slashed) ? `"${slashed}"` : slashed
@@ -1813,7 +1858,8 @@ function hasUnquotedShellMetachars(command: string): boolean {
       i += 1
     }
   }
-  return false
+  // An unclosed quote is unsafe: shells disagree on where it ends.
+  return inSingle || inDouble
 }
 
 function unwrapSingleShellWrapper(command: string): string | null {
@@ -1981,6 +2027,7 @@ export function suggestAntigravityPermissionRules(
       if (
         SUBCOMMAND_CLIS.has(baseName) &&
         second &&
+        !BROAD_SUBCOMMANDS.has(`${baseName} ${second.toLowerCase()}`) &&
         !secondQuoted &&
         !second.startsWith("-") &&
         /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(second)
@@ -2000,7 +2047,12 @@ export function suggestAntigravityPermissionRules(
       }
       // The whole executable with any arguments: broadest, so last, and never
       // for a shell or interpreter.
-      if (!BROAD_EXECUTABLES.has(baseName)) {
+      // A CLI with a code-running sub-command (`uv run`, `docker run`) is as
+      // broad as an interpreter when allowed whole.
+      const runsArbitraryCode =
+        BROAD_EXECUTABLES.has(baseName) ||
+        [...BROAD_SUBCOMMANDS].some((sub) => sub.startsWith(`${baseName} `))
+      if (!runsArbitraryCode) {
         pushUniqueSuggestion(out, seen, `command(${first})`, "command")
       }
       return out

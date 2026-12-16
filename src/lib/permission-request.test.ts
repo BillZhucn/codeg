@@ -707,6 +707,36 @@ describe("suggestAntigravityPermissionRule", () => {
     ])
   })
 
+  it("keeps code-running CLIs and malformed words out of broad rules", () => {
+    const rules = (CommandLine: string) =>
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine },
+      }).map((s) => s.rule)
+
+    // python has no sub-commands: only the exact command.
+    expect(rules("python3 build.py --fast")).toEqual([
+      "command(python3 build.py --fast)",
+    ])
+    // Launchers and agent CLIs are never allowed whole.
+    expect(rules("timeout 30 git status")).toEqual([
+      "command(timeout 30 git status)",
+    ])
+    expect(rules("agy -p hello")).toEqual(["command(agy -p hello)"])
+    // `uv run` runs anything: no `command(uv run)` or `command(uv)`.
+    expect(rules("uv run pytest -q")).toEqual(["command(uv run pytest -q)"])
+    expect(rules("uv sync --frozen")).toEqual([
+      "command(uv sync)",
+      "command(uv sync --frozen)",
+    ])
+    expect(rules("docker run --rm alpine")).toEqual([
+      "command(docker run --rm alpine)",
+    ])
+    // Unclosed quotes and quoted bare names never become rules.
+    expect(rules('foo"bar baz')).toEqual([])
+    expect(rules("git log --format='%h")).toEqual([])
+  })
+
   it("suggests nothing for a command with typographic quotes", () => {
     expect(
       suggestAntigravityPermissionRules({
