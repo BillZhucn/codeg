@@ -4018,7 +4018,7 @@
         "ruleGranularityLabel": "دقة القاعدة",
         "ruleKind": {
           "subcommand": "بادئة أمر فرعي",
-          "command": "بادئة أمر",
+          "command": "الأمر كاملًا بأي وسائط (واسع)",
           "exact": "الأمر الدقيق",
           "mcp_tool": "أداة MCP واحدة",
           "mcp_server": "خادم MCP بالكامل",

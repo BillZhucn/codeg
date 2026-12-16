@@ -4018,7 +4018,7 @@
         "ruleGranularityLabel": "ルールの粒度",
         "ruleKind": {
           "subcommand": "サブコマンド接頭辞",
-          "command": "コマンド接頭辞",
+          "command": "コマンド全体（任意の引数・広範囲）",
           "exact": "完全一致コマンド",
           "mcp_tool": "単一 MCP ツール",
           "mcp_server": "MCP サーバー全体",

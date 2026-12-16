@@ -4018,7 +4018,7 @@
         "ruleGranularityLabel": "規則粒度",
         "ruleKind": {
           "subcommand": "子命令前綴",
-          "command": "命令前綴",
+          "command": "整個命令（任意參數，範圍寬）",
           "exact": "精確命令",
           "mcp_tool": "單一 MCP 工具",
           "mcp_server": "整個 MCP 服務",

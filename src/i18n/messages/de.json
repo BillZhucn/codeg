@@ -4018,7 +4018,7 @@
         "ruleGranularityLabel": "Regel-Granularität",
         "ruleKind": {
           "subcommand": "Unterbefehls-Präfix",
-          "command": "Befehls-Präfix",
+          "command": "Ganzer Befehl, beliebige Argumente (weit gefasst)",
           "exact": "Exakter Befehl",
           "mcp_tool": "Einzelnes MCP-Tool",
           "mcp_server": "Gesamter MCP-Server",

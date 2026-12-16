@@ -4018,7 +4018,7 @@
         "ruleGranularityLabel": "Rule granularity",
         "ruleKind": {
           "subcommand": "Subcommand prefix",
-          "command": "Command prefix",
+          "command": "Whole command, any arguments (broad)",
           "exact": "Exact command",
           "mcp_tool": "Single MCP tool",
           "mcp_server": "Entire MCP server",

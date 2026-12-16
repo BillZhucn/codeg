@@ -1602,6 +1602,57 @@ function commandBaseName(token: string): string {
   return base.replace(/\.(exe|cmd|bat)$/i, "")
 }
 
+/**
+ * Shells, interpreters and launchers. `command(<one of these>)` would allow
+ * any script or nested command they are given, so it is never suggested.
+ */
+const BROAD_EXECUTABLES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "fish",
+  "pwsh",
+  "powershell",
+  "cmd",
+  "wsl",
+  "env",
+  "sudo",
+  "xargs",
+  "python",
+  "python3",
+  "py",
+  "node",
+  "deno",
+  "bun",
+  "ruby",
+  "perl",
+  "php",
+  "npx",
+  "pnpx",
+  "bunx",
+  "uvx",
+])
+
+/**
+ * The executable as a rule must name it. Codeg's allow matching compares the
+ * executable word itself: a bare `git` only matches a bare `git`, and
+ * `C:\Tools\git.exe` only matches that path. So a path-qualified executable
+ * keeps its path (forward slashes, quoted when it contains spaces).
+ */
+function ruleExecutable(token: string): string | null {
+  if (!/[\\/]/.test(token)) return commandBaseName(token)
+  const slashed = token.replace(/\\/g, "/")
+  if (/["'`$()]/.test(slashed)) return null
+  return /\s/.test(slashed) ? `"${slashed}"` : slashed
+}
+
+/** PowerShell treats U+2018–U+201E as quotes; POSIX shells do not. */
+function hasTypographicQuote(command: string): boolean {
+  return /[\u2018-\u201e]/.test(command)
+}
+
 function extractMcpRuleTarget(
   toolCallObj: ObjectLike | null,
   rawInputObj: ObjectLike | null,
@@ -1673,15 +1724,17 @@ function extractMcpRuleTarget(
 function tokenizeShellWords(command: string): {
   tokens: string[]
   quoted: boolean[]
+  /** Offset in `command` just past each token, including a closing quote. */
+  ends: number[]
 } {
   const tokens: string[] = []
   const quoted: boolean[] = []
+  const ends: number[] = []
   let i = 0
   while (i < command.length) {
     while (i < command.length && /\s/.test(command[i])) i += 1
     if (i >= command.length) break
     const quote = command[i] === '"' || command[i] === "'" ? command[i] : null
-    quoted.push(quote !== null)
     let token = ""
     if (quote) {
       i += 1
@@ -1709,9 +1762,13 @@ function tokenizeShellWords(command: string): {
         i += 1
       }
     }
-    if (token) tokens.push(token)
+    if (token) {
+      tokens.push(token)
+      quoted.push(quote !== null)
+      ends.push(i)
+    }
   }
-  return { tokens, quoted }
+  return { tokens, quoted, ends }
 }
 
 function hasUnquotedShellMetachars(command: string): boolean {
@@ -1896,7 +1953,13 @@ export function suggestAntigravityPermissionRules(
 
   if (resolved.command) {
     const rawTrimmed = resolved.command.trim()
-    if (!rawTrimmed || hasUnquotedShellMetachars(rawTrimmed)) {
+    // Codeg never auto-allows a command with typographic quotes, so a rule
+    // suggested for one would never apply.
+    if (
+      !rawTrimmed ||
+      hasUnquotedShellMetachars(rawTrimmed) ||
+      hasTypographicQuote(rawTrimmed)
+    ) {
       return out
     }
     const effective = unwrapCommandForSuggestion(rawTrimmed)
@@ -1908,17 +1971,15 @@ export function suggestAntigravityPermissionRules(
     ) {
       return out
     }
-    const { tokens, quoted } = tokenizeShellWords(effective)
-    const first = tokens[0] ? commandBaseName(tokens[0]) : ""
-    if (
-      first &&
-      !/[;|&><$`"'()]/.test(first) &&
-      sanitizeRuleArg(first) !== null
-    ) {
+    const { tokens, quoted, ends } = tokenizeShellWords(effective)
+    const first = tokens[0] ? ruleExecutable(tokens[0]) : null
+    if (first && !/[;|&><$`'()]/.test(first) && sanitizeRuleArg(first)) {
+      const baseName = commandBaseName(tokens[0]).toLowerCase()
       const second = tokens[1]
       const secondQuoted = quoted[1] ?? false
+      // Most specific first: the dialog pre-fills the first suggestion.
       if (
-        SUBCOMMAND_CLIS.has(first.toLowerCase()) &&
+        SUBCOMMAND_CLIS.has(baseName) &&
         second &&
         !secondQuoted &&
         !second.startsWith("-") &&
@@ -1931,12 +1992,16 @@ export function suggestAntigravityPermissionRules(
           "subcommand"
         )
       }
-      pushUniqueSuggestion(out, seen, `command(${first})`, "command")
-      const rest = effective.slice(tokens[0].length).trim()
-      const normalizedExact = rest ? `${first} ${rest}` : first
-      const safeExact = sanitizeRuleArg(normalizedExact)
-      if (safeExact && tokens.length > 1) {
+      // `ends[0]` skips the raw first word, including any quotes around it.
+      const rest = effective.slice(ends[0]).trim()
+      const safeExact = rest ? sanitizeRuleArg(`${first} ${rest}`) : null
+      if (safeExact) {
         pushUniqueSuggestion(out, seen, `command(${safeExact})`, "exact")
+      }
+      // The whole executable with any arguments: broadest, so last, and never
+      // for a shell or interpreter.
+      if (!BROAD_EXECUTABLES.has(baseName)) {
+        pushUniqueSuggestion(out, seen, `command(${first})`, "command")
       }
       return out
     }

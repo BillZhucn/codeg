@@ -4018,7 +4018,7 @@
         "ruleGranularityLabel": "Granularidad de regla",
         "ruleKind": {
           "subcommand": "Prefijo de subcomando",
-          "command": "Prefijo de comando",
+          "command": "Comando completo, cualquier argumento (amplio)",
           "exact": "Comando exacto",
           "mcp_tool": "Herramienta MCP única",
           "mcp_server": "Todo el servidor MCP",

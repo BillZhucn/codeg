@@ -4018,7 +4018,7 @@
         "ruleGranularityLabel": "규칙 세분화",
         "ruleKind": {
           "subcommand": "하위 명령 접두사",
-          "command": "명령 접두사",
+          "command": "전체 명령 (모든 인수, 광범위)",
           "exact": "정확한 명령",
           "mcp_tool": "단일 MCP 도구",
           "mcp_server": "전체 MCP 서버",

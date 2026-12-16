@@ -631,7 +631,91 @@ describe("suggestAntigravityPermissionRule", () => {
           command: '"C:\\Program Files\\Git\\cmd\\git.exe" -C /repo log',
         },
       })
-    ).toBe("command(git)")
+      // Allow rules compare the executable word itself, so a path-qualified
+      // binary keeps its path (a bare `git` rule would never match it).
+    ).toBe('command("C:/Program Files/Git/cmd/git.exe" -C /repo log)')
+  })
+
+  it("puts the most specific rule first and never suggests a whole shell or interpreter", () => {
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "python3 -c \"import os; os.remove('x')\"" },
+      })
+      // The exact rule would contain `)`, which rule syntax cannot hold, and
+      // `command(python3)` would allow any script: nothing is suggested.
+    ).toEqual([])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "python3 scripts/build.py --fast" },
+      })
+    ).toEqual([
+      { rule: "command(python3 scripts/build.py --fast)", labelKind: "exact" },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "pwsh -NoProfile -File build.ps1" },
+      })
+    ).toEqual([
+      { rule: "command(pwsh -NoProfile -File build.ps1)", labelKind: "exact" },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: {
+          CommandLine: "wsl -d Ubuntu -- codeg-docker-test D:/Git/codeg all",
+        },
+      })
+    ).toEqual([
+      {
+        rule: "command(wsl -d Ubuntu -- codeg-docker-test D:/Git/codeg all)",
+        labelKind: "exact",
+      },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "bash" },
+      })
+    ).toEqual([])
+
+    // A non-interpreter tool still offers the whole-command rule, last.
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "rg --files src" },
+      })
+    ).toEqual([
+      { rule: "command(rg --files src)", labelKind: "exact" },
+      { rule: "command(rg)", labelKind: "command" },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "./git status" },
+      })
+    ).toEqual([
+      { rule: "command(./git status)", labelKind: "subcommand" },
+      { rule: "command(./git)", labelKind: "command" },
+    ])
+  })
+
+  it("suggests nothing for a command with typographic quotes", () => {
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: {
+          CommandLine: 'git status "a\u201c; Remove-Item C:\\x; \u201c"',
+        },
+      })
+    ).toEqual([])
   })
 
   it("suggests mcp rules for lazy call_mcp_tool, eager agy mcp_* and colon/hyphen shapes", () => {
@@ -706,8 +790,8 @@ describe("suggestAntigravityPermissionRule", () => {
       })
     ).toEqual([
       { rule: "command(git status)", labelKind: "subcommand" },
-      { rule: "command(git)", labelKind: "command" },
       { rule: "command(git status -sb)", labelKind: "exact" },
+      { rule: "command(git)", labelKind: "command" },
     ])
 
     expect(
