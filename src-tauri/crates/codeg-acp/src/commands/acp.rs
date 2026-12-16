@@ -13701,9 +13701,13 @@ pub async fn spawn_and_bind_conversation_selection(
         Some(folder_id) => Some(folder_id),
         None => draft_folder_id(db, working_dir.as_deref()).await,
     };
-    if agent_type == AgentType::Antigravity && !manager.antigravity_permissions().is_db_hydrated() {
-        let policy = antigravity_permissions::load_policy_from_db(db).await;
-        manager.antigravity_permissions().apply_policy(policy);
+    if agent_type == AgentType::Antigravity {
+        antigravity_permissions::hydrate_runtime_from_db(
+            db,
+            &manager.antigravity_permissions(),
+            false,
+        )
+        .await;
     }
     let outcome = manager
         .spawn_agent_for_conversation_outcome(
@@ -15786,9 +15790,12 @@ pub async fn hydrate_antigravity_permission_runtime(
     db: &AppDatabase,
     manager: &ConnectionManager,
 ) {
-    let _policy_guard = manager.antigravity_permissions().lock_policy_io().await;
-    let policy = antigravity_permissions::load_policy_from_db(&db.conn).await;
-    manager.antigravity_permissions().apply_policy(policy);
+    antigravity_permissions::hydrate_runtime_from_db(
+        &db.conn,
+        &manager.antigravity_permissions(),
+        true,
+    )
+    .await;
 }
 
 /// Append one rule into Antigravity's session memory, project DB policy, or
@@ -15850,7 +15857,7 @@ pub async fn acp_antigravity_add_permission_rule_core(
                 })?;
             let (added, display_ws) = {
                 let _policy_guard = manager.antigravity_permissions().lock_policy_io().await;
-                let current = antigravity_permissions::load_policy_from_db(&db.conn).await;
+                let current = antigravity_permissions::load_policy_from_db(&db.conn).await?;
                 let (next_policy, added, display_ws) =
                     antigravity_permissions::append_workspace_rule(&current, ws, bucket, &trimmed)?;
                 if added {
@@ -15943,7 +15950,7 @@ pub async fn acp_antigravity_get_policy_core(
     manager: &ConnectionManager,
 ) -> Result<AntigravityCodegPolicy, AcpError> {
     let _policy_guard = manager.antigravity_permissions().lock_policy_io().await;
-    let policy = antigravity_permissions::load_policy_from_db(&db.conn).await;
+    let policy = antigravity_permissions::load_policy_from_db(&db.conn).await?;
     manager
         .antigravity_permissions()
         .apply_policy(policy.clone());
@@ -15968,13 +15975,25 @@ pub async fn acp_antigravity_update_policy_core(
 ) -> Result<AntigravityCodegPolicy, AcpError> {
     let saved = {
         let _policy_guard = manager.antigravity_permissions().lock_policy_io().await;
-        let mut next = antigravity_permissions::load_policy_from_db(&db.conn).await;
-        if let Some(guard) = patch.high_risk_guard {
-            next.high_risk_guard = guard;
-        }
-        if let Some(workspaces) = patch.workspaces {
-            next.workspaces = workspaces;
-        }
+        // A patch that sets both fields replaces the whole policy, so it does
+        // not need (and is not blocked by) an unreadable stored value; that is
+        // the way to recover from corrupt policy JSON.
+        let next = match (patch.high_risk_guard, patch.workspaces) {
+            (Some(high_risk_guard), Some(workspaces)) => AntigravityCodegPolicy {
+                high_risk_guard,
+                workspaces,
+            },
+            (guard, workspaces) => {
+                let mut current = antigravity_permissions::load_policy_from_db(&db.conn).await?;
+                if let Some(guard) = guard {
+                    current.high_risk_guard = guard;
+                }
+                if let Some(workspaces) = workspaces {
+                    current.workspaces = workspaces;
+                }
+                current
+            }
+        };
         let saved = antigravity_permissions::save_policy_to_db(&db.conn, &next).await?;
         manager
             .antigravity_permissions()

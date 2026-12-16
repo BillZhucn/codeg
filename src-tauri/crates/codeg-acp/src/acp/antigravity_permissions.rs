@@ -149,33 +149,57 @@ pub fn normalize_policy(policy: AntigravityCodegPolicy) -> AntigravityCodegPolic
     }
 }
 
-/// Load [`AntigravityCodegPolicy`] from SQLite `app_metadata` (fail-safe to
-/// defaults on missing or invalid data).
-pub async fn load_policy_from_db(conn: &DatabaseConnection) -> AntigravityCodegPolicy {
-    let raw = match app_metadata_service::get_value(conn, POLICY_METADATA_KEY).await {
-        Ok(Some(raw)) => raw,
-        Ok(None) => return AntigravityCodegPolicy::default(),
-        Err(error) => {
-            tracing::warn!(
-                target: "codeg_lib::acp::antigravity_permissions",
-                "[ACP][Antigravity] failed to read permission policy from DB: {error}"
-            );
-            return AntigravityCodegPolicy::default();
-        }
+/// Load [`AntigravityCodegPolicy`] from SQLite `app_metadata`.
+///
+/// A missing or empty value is the default policy (nothing saved yet). A
+/// failed read or unparseable JSON is an error, never "no rules": callers
+/// that treated it as the default used to drop every deny/ask rule from the
+/// running sessions and, on the next load-modify-save, overwrite the stored
+/// rules of every workspace.
+pub async fn load_policy_from_db(
+    conn: &DatabaseConnection,
+) -> Result<AntigravityCodegPolicy, AcpError> {
+    let raw = app_metadata_service::get_value(conn, POLICY_METADATA_KEY)
+        .await
+        .map_err(|e| AcpError::protocol(format!("read antigravity policy failed: {e}")))?;
+    let Some(raw) = raw else {
+        return Ok(AntigravityCodegPolicy::default());
     };
+    parse_stored_policy(&raw)
+}
+
+fn parse_stored_policy(raw: &str) -> Result<AntigravityCodegPolicy, AcpError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return AntigravityCodegPolicy::default();
+        return Ok(AntigravityCodegPolicy::default());
     }
-    match serde_json::from_str::<AntigravityCodegPolicy>(trimmed) {
-        Ok(policy) => normalize_policy(policy),
-        Err(error) => {
-            tracing::warn!(
-                target: "codeg_lib::acp::antigravity_permissions",
-                "[ACP][Antigravity] invalid permission policy JSON in DB, falling back to default: {error}"
-            );
-            AntigravityCodegPolicy::default()
-        }
+    serde_json::from_str::<AntigravityCodegPolicy>(trimmed)
+        .map(normalize_policy)
+        .map_err(|e| {
+            AcpError::protocol(format!(
+                "stored antigravity policy (`{POLICY_METADATA_KEY}`) is not valid JSON: {e}"
+            ))
+        })
+}
+
+/// Load the stored policy into `runtime` unless it has already been hydrated.
+/// On a read error the runtime stays un-hydrated (its built-in defaults keep
+/// the high-risk guard on), so the next connection retries the load.
+pub async fn hydrate_runtime_from_db(
+    conn: &DatabaseConnection,
+    runtime: &AntigravityPermissionRuntime,
+    force: bool,
+) {
+    let _policy_guard = runtime.lock_policy_io().await;
+    if !force && runtime.is_db_hydrated() {
+        return;
+    }
+    match load_policy_from_db(conn).await {
+        Ok(policy) => runtime.apply_policy(policy),
+        Err(error) => tracing::warn!(
+            target: "codeg_lib::acp::antigravity_permissions",
+            "[ACP][Antigravity] permission policy not loaded; will retry on next connect: {error}"
+        ),
     }
 }
 
@@ -4484,6 +4508,21 @@ mod tests {
             ),
             default_options(),
         )
+    }
+
+    #[test]
+    fn stored_policy_parse_errors_are_not_treated_as_an_empty_policy() {
+        assert_eq!(parse_stored_policy("").unwrap(), AntigravityCodegPolicy::default());
+        assert_eq!(parse_stored_policy("  ").unwrap(), AntigravityCodegPolicy::default());
+        let parsed = parse_stored_policy(
+            r#"{"high_risk_guard":true,"workspaces":[{"workspace":"D:/Git/codeg","allow":["command(git status)"],"ask":[],"deny":["command(git push)"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.workspaces.len(), 1);
+        assert_eq!(parsed.workspaces[0].deny, vec!["command(git push)".to_string()]);
+        // Corrupt JSON must surface as an error so callers neither drop the
+        // running deny rules nor save over the stored ones.
+        assert!(parse_stored_policy("{\"high_risk_guard\": tru").is_err());
     }
 
     #[test]
