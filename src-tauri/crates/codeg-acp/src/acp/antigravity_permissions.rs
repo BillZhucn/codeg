@@ -1051,7 +1051,6 @@ pub fn split_shell_segments(cmd: &str) -> Vec<String> {
 #[derive(Debug, Clone)]
 struct SpanToken {
     raw_start: usize,
-    raw_end: usize,
     quote: Option<u8>,
     value: String,
 }
@@ -1120,7 +1119,6 @@ fn tokenize_command_with_spans(cmd: &str) -> Vec<SpanToken> {
 
         tokens.push(SpanToken {
             raw_start,
-            raw_end: i,
             quote,
             value,
         });
@@ -1914,6 +1912,42 @@ fn unwrap_command_launcher_mode(cmd: &str, mode: ShellWordMode) -> Option<Unwrap
             unwrap_joined_words(&words, idx)
         }
         "env" => unwrap_env_launcher(trimmed, &words),
+        // `wsl [options] [-e | --exec] <cmd …>` or `wsl [options] [--] <cmd …>`.
+        // Without `-e` the words go to the distro's default shell, which parses
+        // them again, so the inner command is the words joined with their
+        // quotes removed: `wsl "rm -rf /x"` and `wsl -- tool "a; rm -rf /x"`
+        // expose `rm` and `;`. With `-e` the words are an argv and the raw
+        // tail is kept. `--name=value` and unknown options are stepped over as
+        // flags so the rest is still inspected; a management call (`--list`,
+        // `--shutdown`, …) leaves no command and unwraps to nothing. The Linux
+        // `--cd` directory is not a Windows cwd and is ignored.
+        "wsl" => {
+            let mut idx = 1usize;
+            while idx < words.len() {
+                let arg = words[idx].value.as_str();
+                if matches!(arg, "-e" | "--exec") {
+                    return slice_from_word(trimmed, &words, idx + 1)
+                        .map(|inner_cmd| UnwrappedLauncher { inner_cmd, chdir: None });
+                }
+                if arg == "--" {
+                    return unwrap_joined_words(&words, idx + 1);
+                }
+                if matches!(
+                    arg,
+                    "-d" | "--distribution" | "-u" | "--user" | "--cd" | "--shell-type"
+                        | "--distribution-id"
+                ) {
+                    idx += 2;
+                    continue;
+                }
+                if arg == "~" || arg.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+                return unwrap_joined_words(&words, idx);
+            }
+            None
+        }
         "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "mksh" | "fish" => {
             let mut idx = 1usize;
             while idx < words.len() {
@@ -2173,7 +2207,10 @@ fn strict_allow_launcher_chain_unsafe(cmd: &str) -> bool {
             return true;
         }
         seen.insert(item.clone());
-        if has_unquoted_shell_metachars(&item) {
+        // Typographic quotes delimit strings in PowerShell but not in POSIX
+        // shells, so the two parsers can disagree about chaining; never
+        // auto-allow such a command.
+        if item.chars().any(is_typographic_quote) || has_unquoted_shell_metachars(&item) {
             return true;
         }
         let encoded = [ShellWordMode::Posix, ShellWordMode::PowerShell]
@@ -2197,53 +2234,280 @@ fn strict_allow_launcher_chain_unsafe(cmd: &str) -> bool {
     false
 }
 
-fn normalize_leading_command_for_match(cmd: &str) -> String {
-    let tokens = tokenize_command_with_spans(cmd.trim());
-    let Some(first) = tokens.first() else {
-        return String::new();
-    };
-    let normalized_first = command_executable_basename(&first.value);
-    let tail = cmd.trim()[first.raw_end..].trim_start();
-    if tail.is_empty() {
-        normalized_first
+/// PowerShell treats typographic quotes as string delimiters: U+2018–U+201B
+/// act as `'` and U+201C–U+201E act as `"`. POSIX shells treat them as plain
+/// text, so a command containing them can split differently per shell.
+fn is_typographic_quote(c: char) -> bool {
+    matches!(c, '\u{2018}'..='\u{201E}')
+}
+
+/// The command with typographic quotes replaced by their ASCII equivalents,
+/// or `None` when it has none. Deny and high-risk scanning inspect this
+/// variant too, so `git status "a“; Remove-Item …; “"` exposes the
+/// `Remove-Item` segment PowerShell would actually run.
+fn ascii_typographic_quotes(cmd: &str) -> Option<String> {
+    cmd.chars().any(is_typographic_quote).then(|| {
+        cmd.chars()
+            .map(|c| match c {
+                '\u{2018}'..='\u{201B}' => '\'',
+                '\u{201C}'..='\u{201E}' => '"',
+                other => other,
+            })
+            .collect()
+    })
+}
+
+/// Normalise an executable word for rule comparison: forward slashes, ASCII
+/// lowercase, and no trailing `.exe` / `.cmd` / `.bat`.
+fn normalize_executable_for_match(word: &str) -> String {
+    let lower = word.replace('\\', "/").to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat"] {
+        if let Some(stripped) = lower.strip_suffix(ext) {
+            return stripped.to_string();
+        }
+    }
+    lower
+}
+
+fn executable_has_dir(word: &str) -> bool {
+    word.contains('/') || word.contains('\\')
+}
+
+/// The shell `agy` runs commands with on this host: PowerShell on Windows, a
+/// POSIX shell elsewhere. Strict allow matching splits words the way that
+/// shell does, so `C:\Tools\git.exe status` keeps its backslashes on Windows;
+/// the chaining and injection checks still look at both splittings.
+fn host_shell_mode() -> ShellWordMode {
+    if cfg!(windows) {
+        ShellWordMode::PowerShell
     } else {
-        format!("{normalized_first} {tail}")
+        ShellWordMode::Posix
     }
 }
 
-fn prefix_matches_single_command(candidate: &str, pattern: &str) -> bool {
-    let norm_cand = normalize_leading_command_for_match(candidate);
-    let norm_pat = normalize_leading_command_for_match(pattern);
-    if norm_cand.is_empty() || norm_pat.is_empty() {
-        return false;
+/// A `command(...)` rule argument (other than `*` / `regex:`) split into argv
+/// words with [`host_shell_mode`]; quotes group words.
+#[derive(Debug)]
+struct CommandRulePattern {
+    /// Normalised executable as written in the rule (may include a directory).
+    exe: String,
+    /// Normalised executable basename, used by the broad deny/ask matcher.
+    exe_base: String,
+    /// The rule pins a concrete binary path (`/usr/bin/git`), not a bare name.
+    exe_has_dir: bool,
+    /// Argument words that follow the executable in the rule.
+    args: Vec<String>,
+}
+
+impl CommandRulePattern {
+    fn parse(pattern: &str) -> Option<Self> {
+        let mut words = tokenize_shell_words(pattern, host_shell_mode()).into_iter();
+        let first = words.next()?;
+        let exe = normalize_executable_for_match(&first);
+        if exe.is_empty() {
+            return None;
+        }
+        Some(Self {
+            exe_base: normalize_executable_for_match(&command_executable_basename(&first)),
+            exe_has_dir: executable_has_dir(&first),
+            exe,
+            args: words.collect(),
+        })
     }
-    let Some((cand_exe, cand_rest)) = split_first_word(&norm_cand) else {
-        return false;
-    };
-    let Some((pat_exe, pat_rest)) = split_first_word(&norm_pat) else {
-        return false;
-    };
-    if !cand_exe.eq_ignore_ascii_case(pat_exe) {
-        return false;
-    }
-    if pat_rest.is_empty() {
+}
+
+fn is_option_word(word: &str) -> bool {
+    word.len() > 1 && word.starts_with('-')
+}
+
+/// An option word without its `=value` part: `--access=public` -> `--access`.
+fn option_name(word: &str) -> &str {
+    word.split_once('=').map_or(word, |(name, _)| name)
+}
+
+/// Whether the rule option `rule_opt` occurs among `args`, for deny/ask
+/// (fail-closed, so it errs towards matching):
+/// - the same option ignoring ASCII case (PowerShell parameters) and any
+///   `=value` (`--access` matches `--access=public`);
+/// - POSIX short-option clusters: `-rf` matches `-fr`, `-r -f` and `-rfv`;
+/// - PowerShell abbreviations of a long parameter: `-rec` matches `-Recurse`.
+fn broad_option_present(rule_opt: &str, args: &[String]) -> bool {
+    let rule_name = option_name(rule_opt);
+    if args
+        .iter()
+        .any(|arg| is_option_word(arg) && option_name(arg).eq_ignore_ascii_case(rule_name))
+    {
         return true;
     }
-    cand_rest == pat_rest
-        || cand_rest
-            .strip_prefix(pat_rest)
-            .is_some_and(|after| after.starts_with(char::is_whitespace))
+    let Some(letters) = rule_name
+        .strip_prefix('-')
+        .filter(|l| !l.starts_with('-') && l.len() > 1 && l.chars().all(|c| c.is_ascii_alphanumeric()))
+    else {
+        return false;
+    };
+    let short_flags: HashSet<char> = args
+        .iter()
+        .filter(|arg| is_option_word(arg) && !arg.starts_with("--"))
+        .flat_map(|arg| option_name(arg)[1..].chars())
+        .collect();
+    if letters.chars().all(|c| short_flags.contains(&c)) {
+        return true;
+    }
+    let rule_lower = rule_name.to_ascii_lowercase();
+    letters.len() >= 3
+        && args.iter().any(|arg| {
+            let name = option_name(arg);
+            name.len() >= 3
+                && is_option_word(name)
+                && !name.starts_with("--")
+                && rule_lower.starts_with(&name.to_ascii_lowercase())
+        })
 }
 
-fn split_first_word(s: &str) -> Option<(&str, &str)> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return None;
+/// Deny/Ask matcher (fail-closed). The executable basename must match, and
+/// every rule word must occur after it: positional words in order (ignoring
+/// ASCII case), option words anywhere (see [`broad_option_present`]). Options
+/// placed before a sub-command (`git -C . push`), flags moved to the end
+/// (`git push origin --force`) and path-qualified executables (`/tmp/x/git`)
+/// therefore still match.
+fn command_words_match_broad(words: &[String], pat: &CommandRulePattern) -> bool {
+    let Some((first, rest)) = words.split_first() else {
+        return false;
+    };
+    if normalize_executable_for_match(&command_executable_basename(first)) != pat.exe_base {
+        return false;
     }
-    match trimmed.find(char::is_whitespace) {
-        Some(idx) => Some((&trimmed[..idx], trimmed[idx..].trim_start())),
-        None => Some((trimmed, "")),
+    let mut cursor = 0usize;
+    for arg in &pat.args {
+        if is_option_word(arg) {
+            if !broad_option_present(arg, rest) {
+                return false;
+            }
+            continue;
+        }
+        match rest[cursor..].iter().position(|word| word.eq_ignore_ascii_case(arg)) {
+            Some(offset) => cursor += offset + 1,
+            None => return false,
+        }
     }
+    true
+}
+
+/// Git global options that run code or redirect git to another repository
+/// (whose config and hooks then run). They only act before the sub-command:
+/// after it `-c` / `-C` mean other things (`git log -c`, `git grep -C 3`).
+const GIT_GLOBAL_INJECTION_OPTIONS: &[&str] =
+    &["-c", "--config-env", "--exec-path", "-C", "--git-dir", "--work-tree"];
+
+/// Git global options that take the next word as their value.
+const GIT_GLOBAL_VALUE_OPTIONS: &[&str] =
+    &["-c", "-C", "--config-env", "--git-dir", "--work-tree", "--namespace", "--super-prefix"];
+
+/// Whether `words[from..]` of a `git ...` argv contain an option or
+/// sub-command form that runs another program or loads arbitrary config.
+fn git_has_exec_injection(words: &[String], from: usize) -> bool {
+    let mut idx = 1usize;
+    while idx < words.len() && is_option_word(&words[idx]) {
+        let name = option_name(&words[idx]);
+        if idx >= from && GIT_GLOBAL_INJECTION_OPTIONS.contains(&name) {
+            return true;
+        }
+        let takes_next = GIT_GLOBAL_VALUE_OPTIONS.contains(&name) && !words[idx].contains('=');
+        idx += if takes_next { 2 } else { 1 };
+    }
+    let Some(sub) = words.get(idx) else {
+        return false;
+    };
+    let tail = &words[(idx + 1).max(from)..];
+    let has_option = |names: &[&str]| tail.iter().any(|w| names.contains(&option_name(w)));
+    match sub.as_str() {
+        // For fetch/pull `-u` is `--update-head-ok`; only ls-remote and clone
+        // use it for the upload-pack program.
+        "fetch" | "pull" => has_option(&["--upload-pack"]),
+        "ls-remote" => has_option(&["--upload-pack", "-u"]),
+        "clone" => has_option(&["--upload-pack", "-u", "-c", "--config", "--template"]),
+        "push" => has_option(&["--receive-pack", "--exec"]),
+        "archive" => has_option(&["--exec"]),
+        "rebase" => has_option(&["-x", "--exec"]),
+        "difftool" | "mergetool" => has_option(&["-x", "--extcmd"]),
+        "submodule" => tail.iter().any(|w| w == "foreach"),
+        "bisect" => tail.iter().any(|w| w == "run"),
+        "filter-branch" => tail.iter().any(|w| is_option_word(w) && option_name(w).ends_with("-filter")),
+        _ => false,
+    }
+}
+
+/// Whether `words[from..]` (an argv whose `words[0]` is the executable) hold
+/// an option that makes the tool run another program or load arbitrary
+/// configuration. An allow rule never grants these implicitly through its
+/// trailing arguments; such a request goes to the card instead. Best effort
+/// for common tools: a rule that names only an executable stays broad.
+fn has_exec_injection(exe_base: &str, words: &[String], from: usize) -> bool {
+    let tail = || words.iter().skip(from.max(1)).map(|w| option_name(w));
+    match exe_base {
+        "git" => git_has_exec_injection(words, from),
+        "cargo" => tail().any(|n| matches!(n, "--config" | "--manifest-path" | "-C")),
+        "npm" | "npx" | "pnpm" | "pnpx" | "yarn" => tail().any(|n| {
+            matches!(
+                n,
+                "-c" | "--call"
+                    | "--script-shell"
+                    | "--node-options"
+                    | "--userconfig"
+                    | "--globalconfig"
+                    | "--prefix"
+                    | "--dir"
+                    | "-C"
+            ) || n.starts_with("--config.")
+        }),
+        _ => false,
+    }
+}
+
+/// Allow matcher (strict) on one word splitting. The executable must be the
+/// same word as in the rule — a bare name only matches a bare name, so `./git`
+/// or `C:\tmp\git.exe` never satisfy `command(git)` — and the rule's words
+/// must be exactly the words right after it (`git --no-pager status` does not
+/// satisfy `command(git status)`). Extra trailing arguments are accepted
+/// unless [`has_exec_injection`] flags them.
+fn command_words_match_strict(words: &[String], pat: &CommandRulePattern) -> bool {
+    let Some((first, rest)) = words.split_first() else {
+        return false;
+    };
+    if executable_has_dir(first) != pat.exe_has_dir
+        || normalize_executable_for_match(first) != pat.exe
+        || !rest.starts_with(&pat.args)
+    {
+        return false;
+    }
+    !has_exec_injection(&pat.exe_base, words, 1 + pat.args.len())
+}
+
+/// Strict allow: the words as the host shell splits them must match, and the
+/// other splitting must not reveal an injection option either (from where the
+/// rule words end when they line up there, otherwise anywhere).
+fn command_matches_strict(cmd: &str, pat: &CommandRulePattern) -> bool {
+    if !command_words_match_strict(&tokenize_shell_words(cmd, host_shell_mode()), pat) {
+        return false;
+    }
+    [ShellWordMode::Posix, ShellWordMode::PowerShell]
+        .into_iter()
+        .all(|mode| {
+            let words = tokenize_shell_words(cmd, mode);
+            let from = if words.get(1..).is_some_and(|rest| rest.starts_with(&pat.args)) {
+                1 + pat.args.len()
+            } else {
+                1
+            };
+            !has_exec_injection(&pat.exe_base, &words, from)
+        })
+}
+
+/// Deny/Ask matching succeeds when either word splitting matches.
+fn command_matches_broad(cmd: &str, pat: &CommandRulePattern) -> bool {
+    [ShellWordMode::Posix, ShellWordMode::PowerShell]
+        .into_iter()
+        .any(|mode| command_words_match_broad(&tokenize_shell_words(cmd, mode), pat))
 }
 
 fn command_matches(cmd: &str, pattern: &str, strict_single: bool) -> bool {
@@ -2286,22 +2550,21 @@ fn command_matches(cmd: &str, pattern: &str, strict_single: bool) -> bool {
         });
     }
 
+    let Some(rule) = CommandRulePattern::parse(pat) else {
+        return false;
+    };
+
     if strict_single {
         if strict_allow_launcher_chain_unsafe(trimmed_cmd) {
             return false;
         }
         let unwrapped = unwrap_recursively(trimmed_cmd);
-        return prefix_matches_single_command(trimmed_cmd, pat)
-            || (unwrapped != trimmed_cmd && prefix_matches_single_command(&unwrapped, pat));
+        return command_matches_strict(trimmed_cmd, &rule)
+            || (unwrapped != trimmed_cmd && command_matches_strict(&unwrapped, &rule));
     }
 
     let (forms, _) = collect_command_forms(trimmed_cmd);
-    forms.iter().any(|form| {
-        prefix_matches_single_command(form, pat)
-            || decoded_command_forms(form)
-                .iter()
-                .any(|decoded| prefix_matches_single_command(decoded, pat))
-    })
+    forms.iter().any(|form| command_matches_broad(form, &rule))
 }
 
 const MAX_COMMAND_FORMS: usize = 64;
@@ -2543,6 +2806,11 @@ fn collect_command_forms(cmd: &str) -> (Vec<String>, bool) {
         }
         seen.insert(item.clone());
         forms.push(item.clone());
+        // Also inspect the PowerShell reading of typographic quotes, at every
+        // nesting level (after unwrapping and segment splitting too).
+        if let Some(ascii) = ascii_typographic_quotes(&item) {
+            queue.push_back(ascii);
+        }
         if let Some(inner) = unwrap_shell_wrapper(&item) {
             queue.push_back(inner);
         }
@@ -2655,6 +2923,9 @@ fn collect_command_forms_with_cwd(
         }
         seen.insert(key);
         forms.push((item.clone(), item_cwd.clone()));
+        if let Some(ascii) = ascii_typographic_quotes(&item) {
+            queue.push_back((ascii, item_cwd.clone()));
+        }
         if let Some(inner) = unwrap_shell_wrapper(&item) {
             queue.push_back((inner, item_cwd.clone()));
         }
@@ -4592,6 +4863,338 @@ mod tests {
                 rule: "command(git push --force)".to_string(),
                 scope: AntigravityPermissionScope::Project,
             }
+        );
+    }
+
+    fn runtime_with_rules(
+        guard: bool,
+        allow: &[&str],
+        ask: &[&str],
+        deny: &[&str],
+    ) -> AntigravityPermissionRuntime {
+        let to_vec = |rules: &[&str]| rules.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        let runtime = AntigravityPermissionRuntime::new();
+        runtime.apply_policy(AntigravityCodegPolicy {
+            high_risk_guard: guard,
+            workspaces: vec![AntigravityWorkspacePolicy {
+                workspace: "/repo".to_string(),
+                allow: to_vec(allow),
+                ask: to_vec(ask),
+                deny: to_vec(deny),
+            }],
+        });
+        runtime
+    }
+
+    fn rule_of(decision: &AntigravityEvalDecision) -> Option<(&'static str, &str)> {
+        match decision {
+            AntigravityEvalDecision::AutoAllow { rule, .. } => Some(("allow", rule)),
+            AntigravityEvalDecision::AutoReject { rule, .. } => Some(("deny", rule)),
+            AntigravityEvalDecision::Ask { rule, .. } => Some(("ask", rule)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn deny_and_ask_match_rule_words_anywhere_after_the_executable() {
+        // Guard off so only the user rules decide.
+        let runtime = runtime_with_rules(
+            false,
+            &["command(git)", "command(npm)"],
+            &["command(git push)"],
+            &["command(npm publish)", "command(git push --force)"],
+        );
+        let cases = [
+            // Options before the sub-command used to slip past ask/deny into `command(git)`.
+            ("git -C . push origin main", ("ask", "command(git push)")),
+            ("git --no-pager push origin main", ("ask", "command(git push)")),
+            ("npm --registry=https://r.example publish", ("deny", "command(npm publish)")),
+            // A flag moved to the end still matches the deny rule.
+            ("git push origin main --force", ("deny", "command(git push --force)")),
+            ("git push  --force origin main", ("deny", "command(git push --force)")),
+            // A path-qualified binary is still that tool for deny purposes.
+            ("/usr/local/bin/npm publish", ("deny", "command(npm publish)")),
+            (r"C:\nodejs\npm.cmd publish", ("deny", "command(npm publish)")),
+            // Plain cases keep working.
+            ("git push origin main", ("ask", "command(git push)")),
+            ("npm publish", ("deny", "command(npm publish)")),
+        ];
+        for (cmd, expected) in cases {
+            let decision = runtime.evaluate("c1", "/repo", &cmd_req(cmd));
+            assert_eq!(rule_of(&decision), Some(expected), "{cmd}: {decision:?}");
+        }
+        // Positional words must keep their order.
+        let decision = runtime.evaluate("c1", "/repo", &cmd_req("npm run lint"));
+        assert_eq!(rule_of(&decision), Some(("allow", "command(npm)")));
+    }
+
+    #[test]
+    fn allow_requires_the_exact_executable_and_leading_rule_words() {
+        let runtime = runtime_with_rules(
+            false,
+            &["command(git status)", "command(cargo test)", "command(npm)"],
+            &[],
+            &[],
+        );
+        for cmd in [
+            "git status",
+            "git status -sb",
+            "git.exe status --porcelain",
+            "cargo test -p codeg-acp --lib",
+            "npm run lint",
+        ] {
+            let decision = runtime.evaluate("c1", "/repo", &cmd_req(cmd));
+            assert!(
+                matches!(decision, AntigravityEvalDecision::AutoAllow { .. }),
+                "{cmd} should auto-allow: {decision:?}"
+            );
+        }
+        for cmd in [
+            // A binary at some other path is not the `git` the rule names.
+            "./git status",
+            "/tmp/attacker/git status",
+            r"C:\Users\x\AppData\Local\Temp\git.exe status",
+            // Options in front of the rule words change what runs.
+            "git --no-pager status",
+            "git -C /elsewhere status",
+            // Exec/config-injection options never ride along on trailing args.
+            "cargo test --config build.rustc-wrapper=/tmp/evil",
+            "cargo test --config=build.rustc-wrapper=/tmp/evil",
+            "npm run build --script-shell=/tmp/evil",
+            "npm exec -c 'touch /tmp/pwned'",
+        ] {
+            let decision = runtime.evaluate("c1", "/repo", &cmd_req(cmd));
+            assert_eq!(decision, AntigravityEvalDecision::Unmatched, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn wsl_inner_commands_are_inspected_by_high_risk_and_deny() {
+        // A broad `command(wsl)` allow must not hide what runs inside the distro.
+        let runtime = runtime_with_rules(true, &["command(wsl)"], &[], &[]);
+        for cmd in [
+            "wsl -d Ubuntu -- rm -rf /mnt/d/Git",
+            "wsl -e rm -rf /mnt/d/Git",
+            "wsl -u root rm -rf /mnt/d/Git",
+            "wsl.exe --cd /tmp -- git push --force origin main",
+        ] {
+            let decision = runtime.evaluate("c1", "/repo", &cmd_req(cmd));
+            assert!(
+                matches!(decision, AntigravityEvalDecision::ForceAskHighRisk { .. }),
+                "{cmd}: {decision:?}"
+            );
+        }
+        assert!(matches!(
+            runtime.evaluate("c1", "/repo", &cmd_req("wsl -d Ubuntu -- codeg-docker-test D:/Git/codeg all")),
+            AntigravityEvalDecision::AutoAllow { .. }
+        ));
+
+        let runtime = runtime_with_rules(false, &["command(wsl)"], &[], &["command(git push)"]);
+        let decision =
+            runtime.evaluate("c1", "/repo", &cmd_req("wsl -d Ubuntu -- git push origin main"));
+        assert_eq!(rule_of(&decision), Some(("deny", "command(git push)")));
+
+        // A narrow rule pins the distro and the tool.
+        let runtime = runtime_with_rules(
+            false,
+            &["command(wsl -d Ubuntu -- codeg-docker-test)"],
+            &[],
+            &[],
+        );
+        assert!(matches!(
+            runtime.evaluate("c1", "/repo", &cmd_req("wsl -d Ubuntu -- codeg-docker-test D:/Git/codeg all")),
+            AntigravityEvalDecision::AutoAllow { .. }
+        ));
+        assert_eq!(
+            runtime.evaluate("c1", "/repo", &cmd_req("wsl -d Ubuntu -- bash -lc id")),
+            AntigravityEvalDecision::Unmatched
+        );
+    }
+
+    #[test]
+    fn exec_injection_options_are_recognised_per_subcommand() {
+        let allowed = |rules: &[&str], cmd: &str| {
+            matches!(
+                runtime_with_rules(false, rules, &[], &[]).evaluate("c1", "/repo", &cmd_req(cmd)),
+                AntigravityEvalDecision::AutoAllow { .. }
+            )
+        };
+        // After the sub-command `-c` / `-C` are ordinary options.
+        assert!(allowed(&["command(git log)"], "git log -c -n 3"));
+        assert!(allowed(&["command(git grep)"], "git grep -C 3 -n needle"));
+        // Before it they load config or switch repository.
+        for cmd in [
+            "git -c core.fsmonitor=evil status",
+            "git -C /elsewhere status",
+            "git --git-dir=/elsewhere/.git status",
+            "git --exec-path=/tmp/evil status",
+        ] {
+            assert!(!allowed(&["command(git)"], cmd), "{cmd}");
+        }
+        for (rule, cmd) in [
+            ("command(git rebase)", "git rebase -x 'touch /tmp/p' main"),
+            ("command(git rebase)", "git rebase --exec=id main"),
+            ("command(git fetch)", "git fetch --upload-pack=/tmp/evil origin"),
+            ("command(git ls-remote)", "git ls-remote -u /tmp/evil origin"),
+            ("command(git clone)", "git clone --template=/tmp/hooks https://example.com/r.git"),
+            ("command(git push)", "git push --receive-pack=/tmp/evil origin"),
+            ("command(git submodule)", "git submodule foreach 'rm -rf .'"),
+            ("command(git bisect)", "git bisect run ./probe.sh"),
+            ("command(git difftool)", "git difftool -x /tmp/evil HEAD~1"),
+            ("command(cargo test)", "cargo test --manifest-path /tmp/evil/Cargo.toml"),
+            ("command(pnpm test)", "pnpm test --config.script-shell=/tmp/evil"),
+            ("command(npm run)", "npm run build --prefix /tmp/evil"),
+        ] {
+            assert!(!allowed(&[rule], cmd), "{rule} must not allow {cmd}");
+        }
+        // Plain uses of the same sub-commands still auto-allow.
+        assert!(allowed(&["command(git push)"], "git push -u origin fork/x"));
+        assert!(allowed(&["command(git fetch)"], "git fetch -u origin"));
+        assert!(allowed(&["command(cargo test)"], "cargo test -p codeg-acp --lib"));
+    }
+
+    #[test]
+    fn deny_options_match_clusters_values_case_and_abbreviations() {
+        let runtime = runtime_with_rules(
+            false,
+            &["command(rm)", "command(npm)", "command(Remove-Item)"],
+            &[],
+            &[
+                "command(rm -rf)",
+                "command(npm publish --access)",
+                "command(Remove-Item -Recurse)",
+            ],
+        );
+        for (cmd, rule) in [
+            ("rm -rf build", "command(rm -rf)"),
+            ("rm -fr build", "command(rm -rf)"),
+            ("rm -r -f build", "command(rm -rf)"),
+            ("rm -rfv build", "command(rm -rf)"),
+            ("npm publish --access=public", "command(npm publish --access)"),
+            ("Remove-Item -recurse build", "command(Remove-Item -Recurse)"),
+            ("remove-item build -Rec", "command(Remove-Item -Recurse)"),
+        ] {
+            let decision = runtime.evaluate("c1", "/repo", &cmd_req(cmd));
+            assert_eq!(rule_of(&decision), Some(("deny", rule)), "{cmd}: {decision:?}");
+        }
+        // A plain `rm -r` is not `rm -rf`.
+        let decision = runtime.evaluate("c1", "/repo", &cmd_req("rm -r build"));
+        assert_eq!(rule_of(&decision), Some(("allow", "command(rm)")), "{decision:?}");
+    }
+
+    #[test]
+    fn wsl_reparsed_words_and_option_spellings_cannot_hide_the_inner_command() {
+        let guarded = runtime_with_rules(true, &["command(wsl)"], &[], &[]);
+        for cmd in [
+            // Quoted words are re-parsed by the distro's shell.
+            r#"wsl -d Ubuntu "rm -rf /mnt/d/Git""#,
+            r#"wsl -- "rm -rf /mnt/d/Git""#,
+            // `--name=value`, unknown and value-less options are stepped over.
+            "wsl --distribution=Ubuntu -- rm -rf /mnt/d/Git",
+            "wsl --user=root rm -rf /mnt/d/Git",
+            "wsl --system rm -rf /mnt/d/Git",
+        ] {
+            let decision = guarded.evaluate("c1", "/repo", &cmd_req(cmd));
+            assert!(
+                matches!(decision, AntigravityEvalDecision::ForceAskHighRisk { .. }),
+                "{cmd}: {decision:?}"
+            );
+        }
+        // A `;` inside quotes reaches the Linux shell: never auto-allowed,
+        // even with the guard off.
+        let narrow = runtime_with_rules(
+            false,
+            &["command(wsl -d Ubuntu -- codeg-docker-test)"],
+            &[],
+            &["command(rm)"],
+        );
+        let decision = narrow.evaluate(
+            "c1",
+            "/repo",
+            &cmd_req(r#"wsl -d Ubuntu -- codeg-docker-test "foo; rm -rf /mnt/d/Git""#),
+        );
+        assert_eq!(rule_of(&decision), Some(("deny", "command(rm)")), "{decision:?}");
+        // With `-e` the words are an argv, run without a shell.
+        assert!(matches!(
+            narrow.evaluate("c1", "/repo", &cmd_req("wsl -d Ubuntu -- codeg-docker-test D:/Git/codeg all")),
+            AntigravityEvalDecision::AutoAllow { .. }
+        ));
+    }
+
+    #[test]
+    fn strict_allow_splits_words_like_the_host_shell() {
+        if cfg!(windows) {
+            // PowerShell keeps backslashes: Windows paths in the executable or
+            // the arguments match the rules the permission dialog suggests.
+            for (rule, cmd) in [
+                ("command(C:/Tools/git.exe status)", r"C:\Tools\git.exe status -sb"),
+                (r"command(python3 scripts\build.py --fast)", r"python3 scripts\build.py --fast"),
+                (r"command(pwsh -NoProfile -File .\build.ps1)", r"pwsh -NoProfile -File .\build.ps1"),
+                (
+                    r#"command("C:/Program Files/Git/cmd/git.exe" -C /repo log)"#,
+                    r#""C:\Program Files\Git\cmd\git.exe" -C /repo log"#,
+                ),
+            ] {
+                let decision = runtime_with_rules(false, &[rule], &[], &[])
+                    .evaluate("c1", "/repo", &cmd_req(cmd));
+                assert!(
+                    matches!(decision, AntigravityEvalDecision::AutoAllow { .. }),
+                    "{rule} should allow {cmd}: {decision:?}"
+                );
+            }
+        } else {
+            // Rule text and command are split the same POSIX way.
+            assert!(matches!(
+                runtime_with_rules(false, &["command(python3 scripts/build.py)"], &[], &[])
+                    .evaluate("c1", "/repo", &cmd_req("python3 scripts/build.py --fast")),
+                AntigravityEvalDecision::AutoAllow { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn allow_rule_pinned_to_a_binary_path_only_matches_that_path() {
+        let runtime = runtime_with_rules(false, &["command(/usr/bin/git status)"], &[], &[]);
+        assert!(matches!(
+            runtime.evaluate("c1", "/repo", &cmd_req("/usr/bin/git status -sb")),
+            AntigravityEvalDecision::AutoAllow { .. }
+        ));
+        assert_eq!(
+            runtime.evaluate("c1", "/repo", &cmd_req("git status")),
+            AntigravityEvalDecision::Unmatched
+        );
+        assert_eq!(
+            runtime.evaluate("c1", "/repo", &cmd_req("/tmp/git status")),
+            AntigravityEvalDecision::Unmatched
+        );
+    }
+
+    #[test]
+    fn typographic_quotes_never_auto_allow_and_expose_hidden_segments() {
+        // PowerShell closes `"…“` at the typographic quote, so the middle runs.
+        let smuggled = "git status \"a\u{201c}; Remove-Item -Recurse C:\\x; \u{201c}\"";
+        let runtime = runtime_with_rules(false, &["command(git status)"], &[], &[]);
+        assert_eq!(
+            runtime.evaluate("c1", "/repo", &cmd_req(smuggled)),
+            AntigravityEvalDecision::Unmatched
+        );
+
+        let runtime = runtime_with_rules(false, &["command(git)"], &[], &["command(Remove-Item)"]);
+        let decision = runtime.evaluate("c1", "/repo", &cmd_req(smuggled));
+        assert_eq!(rule_of(&decision), Some(("deny", "command(Remove-Item)")));
+
+        let runtime = runtime_with_rules(true, &["command(git)"], &[], &[]);
+        let decision = runtime.evaluate(
+            "c1",
+            "/repo",
+            &cmd_req("git status \"a\u{201d}; rm -rf /tmp/x; \u{201d}\""),
+        );
+        assert!(
+            matches!(
+                decision,
+                AntigravityEvalDecision::ForceAskHighRisk { code: "destructive_delete", .. }
+            ),
+            "{decision:?}"
         );
     }
 
