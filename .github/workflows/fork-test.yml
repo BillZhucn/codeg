@@ -75,9 +75,7 @@ jobs:
           cache: ${{ steps.scope.outputs.run_frontend == 'true' && 'pnpm' || '' }}
 
       - name: Verify fork helper script tests
-        run: |
-          node --test scripts/generate-fork-updater-manifest.test.mjs
-          node --test scripts/with-fork-gh.test.mjs
+        run: node --test scripts/with-fork-gh.test.mjs
 
       - name: Install frontend dependencies
         if: steps.scope.outputs.run_frontend == 'true'
@@ -250,9 +248,9 @@ jobs:
         if: matrix.os == 'ubuntu-22.04' && matrix.mode == 'desktop'
         run: bash scripts/test-superpowers-skill-layouts.sh
 
-  # Preserves the exact Ruleset check name ("Rust checks (Linux)") and the
-  # fork-release.yml deduplication step ("Rust clippy (desktop + server)")
-  # while gating on all 6 Linux + Windows Rust matrix cells above.
+  # Preserves the exact Ruleset check name ("Rust checks (Linux)") and
+  # deduplication step ("Rust clippy (desktop + server)") while gating
+  # on all 6 Linux + Windows Rust matrix cells above.
   check-rust:
     needs: [rust-scope, check-rust-matrix]
     if: always() && github.repository != 'spacering-net/codeg'
