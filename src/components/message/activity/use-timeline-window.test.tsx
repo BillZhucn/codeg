@@ -340,4 +340,195 @@ describe("useTimelineWindow", () => {
     report()
     expect(port.scrollTop).toBe(500)
   })
+
+  it("does not adjust scrollTop via anchor when resting at bottom or inside a held parent row", async () => {
+    const setupCase = async ({
+      scrollTop,
+      scrollHeight,
+      withHeldParent,
+      prefix,
+    }: {
+      scrollTop: number
+      scrollHeight: number
+      withHeldParent: boolean
+      prefix: string
+    }) => {
+      const rows = rowsOf(prefix, 200)
+      vi.spyOn(
+        HTMLElement.prototype,
+        "getBoundingClientRect"
+      ).mockImplementation(function (this: HTMLElement) {
+        if (this.dataset.testid === "port") return rect(0, 500)
+        if (this.dataset.testid === "thread-row") return rect(0, 450)
+        if (this.dataset.testid === "list") {
+          return rect(-9_300, 200 * (ROW_PX + GAP_PX))
+        }
+        if (this.dataset.stepKey === `${prefix}160`) {
+          const moved = document.querySelector(`[data-step-key="${prefix}155"]`)
+          return rect(moved ? 140 : 100, ROW_PX)
+        }
+        if (this.dataset.stepKey !== undefined) return rect(0, ROW_PX)
+        return rect(0, 0)
+      })
+
+      const view = render(
+        <div data-testid="port" style={{ overflowY: "auto" }} />
+      )
+      const port = view.getByTestId("port")
+      Object.defineProperty(port, "scrollHeight", {
+        configurable: true,
+        value: scrollHeight,
+      })
+      Object.defineProperty(port, "clientHeight", {
+        configurable: true,
+        value: 500,
+      })
+      port.scrollTop = scrollTop
+
+      const listEl = <List testId="list" scope={prefix} rows={rows} follow />
+      view.rerender(
+        <div data-testid="port" style={{ overflowY: "auto" }}>
+          {withHeldParent ? (
+            <div data-testid="thread-row" data-thread-row="">
+              {listEl}
+            </div>
+          ) : (
+            listEl
+          )}
+        </div>
+      )
+      await act(() => new Promise((resolve) => requestAnimationFrame(resolve)))
+      const finalScrollTop = port.scrollTop
+      view.unmount()
+      vi.restoreAllMocks()
+      return finalScrollTop
+    }
+
+    // At the bottom of the scroll port, stick-to-bottom owns scroll position.
+    expect(
+      await setupCase({
+        scrollTop: 11_100,
+        scrollHeight: 11_600,
+        withHeldParent: false,
+        prefix: "atbot-",
+      })
+    ).toBe(11_100)
+
+    // Inside a virtualized thread row ending inside/above view, virtua owns it.
+    expect(
+      await setupCase({
+        scrollTop: 8_000,
+        scrollHeight: 20_000,
+        withHeldParent: true,
+        prefix: "held-",
+      })
+    ).toBe(8_000)
+
+    // Mid-list with no enclosing held parent, anchor adjusts scrollTop cleanly.
+    expect(
+      await setupCase({
+        scrollTop: 8_000,
+        scrollHeight: 20_000,
+        withHeldParent: false,
+        prefix: "free-",
+      })
+    ).toBe(8_040)
+  })
+
+  it("synchronously caches drawn row heights before shrinking the window", async () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      }
+    )
+    const rows = rowsOf("cache-", 200)
+    let scrollTop = 0
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        if (this.dataset.testid === "port") return rect(0, 500)
+        if (this.dataset.testid === "list") {
+          return rect(-scrollTop, 200 * (90 + GAP_PX))
+        }
+        if (this.dataset.stepKey !== undefined) return rect(10, 90)
+        return rect(0, 0)
+      }
+    )
+
+    const view = render(
+      <div data-testid="port" style={{ overflowY: "auto" }}>
+        <List testId="list" scope="cache" rows={rows} />
+      </div>
+    )
+    const port = view.getByTestId("port")
+    await act(() => new Promise((resolve) => requestAnimationFrame(resolve)))
+
+    // Jump past row 40 so initial drawn rows retire into the `before` spacer.
+    scrollTop = 4_500
+    port.scrollTop = scrollTop
+    act(() => {
+      port.dispatchEvent(new Event("scroll"))
+    })
+    await waitFor(() =>
+      expect(
+        view.container.querySelector('li[data-side="before"]')
+      ).toBeTruthy()
+    )
+
+    const before = view.container.querySelector<HTMLElement>(
+      'li[data-side="before"]'
+    )!
+    const drawnIndices = Array.from(
+      view.container.querySelectorAll<HTMLElement>("[data-step-key]")
+    ).map((el) => Number(el.dataset.stepKey!.replace("cache-", "")))
+    const retiredCount = drawnIndices[0]!
+    const estimateOnlyHeight =
+      retiredCount * ROW_PX + (retiredCount - 1) * GAP_PX
+    expect(Number.parseFloat(before.style.height)).toBeGreaterThan(
+      estimateOnlyHeight
+    )
+  })
+
+  it("holds boundary rows across small scroll wobble within hysteresis", async () => {
+    const rows = rowsOf("hyst-", 200)
+    let scrollTop = 2_320
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        if (this.dataset.testid === "port") return rect(0, 500)
+        if (this.dataset.testid === "list") {
+          return rect(-scrollTop, 200 * (ROW_PX + GAP_PX))
+        }
+        if (this.dataset.stepKey !== undefined) return rect(0, ROW_PX)
+        return rect(0, 0)
+      }
+    )
+
+    const view = render(
+      <div data-testid="port" style={{ overflowY: "auto" }}>
+        <List testId="list" scope="hyst" rows={rows} />
+      </div>
+    )
+    const port = view.getByTestId("port")
+    await waitFor(() => expect(view.getByText("hyst-33")).toBeTruthy())
+
+    // Small downward wobble (+60px) crosses raw overscan for row 33, but
+    // remains well inside shrink hysteresis so row 33 stays mounted.
+    scrollTop = 2_380
+    port.scrollTop = scrollTop
+    act(() => {
+      port.dispatchEvent(new Event("scroll"))
+    })
+    await act(() => new Promise((resolve) => requestAnimationFrame(resolve)))
+    expect(view.getByText("hyst-33")).toBeTruthy()
+
+    // Scrolling clearly away retires the distant row as expected.
+    scrollTop = 2_900
+    port.scrollTop = scrollTop
+    act(() => {
+      port.dispatchEvent(new Event("scroll"))
+    })
+    await waitFor(() => expect(view.queryByText("hyst-33")).toBeNull())
+  })
 })

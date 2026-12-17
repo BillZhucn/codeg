@@ -10,7 +10,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
@@ -86,11 +87,59 @@ pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
 
 pub async fn fetch(location: &AntigravityLocation) -> Attempt {
     Attempt {
-        // agy reads its own login (often from the keyring): nothing ties old
-        // figures to it, so a failure shows none.
-        fingerprint: None,
+        // Key cached figures to this home directory so transient errors preserve last known data.
+        fingerprint: Some(location.report_id()),
         result: read(location).await.map_err(|failure| failure.redacted("")),
     }
+}
+
+static VERSION_CACHE: LazyLock<Mutex<Option<CachedVersion>>> = LazyLock::new(|| Mutex::new(None));
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VersionCacheKey {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl VersionCacheKey {
+    fn from_path(path: &std::path::Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedVersion {
+    key: VersionCacheKey,
+    version: (u64, u64, u64),
+}
+
+fn cached_version_for(
+    cache: Option<&CachedVersion>,
+    key: &VersionCacheKey,
+) -> Option<(u64, u64, u64)> {
+    cache
+        .filter(|entry| &entry.key == key)
+        .map(|entry| entry.version)
+}
+
+fn lookup_cached_version(key: &VersionCacheKey) -> Option<(u64, u64, u64)> {
+    let guard = VERSION_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cached_version_for(guard.as_ref(), key)
+}
+
+fn store_cached_version(key: VersionCacheKey, version: (u64, u64, u64)) {
+    let mut guard = VERSION_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(CachedVersion { key, version });
 }
 
 async fn read(location: &AntigravityLocation) -> Result<Fetched, Failure> {
@@ -101,12 +150,22 @@ async fn read(location: &AntigravityLocation) -> Result<Fetched, Failure> {
             min_version: format!("{}.{}.{}", MIN_VERSION.0, MIN_VERSION.1, MIN_VERSION.2),
         })
     };
-    let mut version = command(&binary, location);
-    version.arg("--version");
-    if let Ok(Ok(output)) = tokio::time::timeout(VERSION_TIMEOUT, version.output()).await {
-        if let Some(found) = parse_version(&String::from_utf8_lossy(&output.stdout)) {
-            if found < MIN_VERSION {
-                return Err(outdated());
+    let version_key = VersionCacheKey::from_path(&binary);
+    if let Some(found) = version_key.as_ref().and_then(lookup_cached_version) {
+        if found < MIN_VERSION {
+            return Err(outdated());
+        }
+    } else {
+        let mut version = command(&binary, location);
+        version.arg("--version");
+        if let Ok(Ok(output)) = tokio::time::timeout(VERSION_TIMEOUT, version.output()).await {
+            if let Some(found) = parse_version(&String::from_utf8_lossy(&output.stdout)) {
+                if let Some(key) = version_key {
+                    store_cached_version(key, found);
+                }
+                if found < MIN_VERSION {
+                    return Err(outdated());
+                }
             }
         }
     }
@@ -325,5 +384,39 @@ mod tests {
         assert!(parse_version("1.5.21").unwrap() < MIN_VERSION);
         assert!(parse_version("1.6.0").unwrap() >= MIN_VERSION);
         assert_eq!(parse_version("dev"), None);
+    }
+
+    #[test]
+    fn version_cache_hits_for_same_binary_metadata_and_misses_on_change() {
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        let key1 = VersionCacheKey {
+            path: PathBuf::from("/usr/local/bin/agy"),
+            modified: Some(t1),
+            len: 42_000,
+        };
+        let entry = Some(CachedVersion {
+            key: key1.clone(),
+            version: (1, 5, 30),
+        });
+        assert_eq!(cached_version_for(entry.as_ref(), &key1), Some((1, 5, 30)));
+
+        let changed_mtime = VersionCacheKey {
+            modified: Some(t2),
+            ..key1.clone()
+        };
+        assert_eq!(cached_version_for(entry.as_ref(), &changed_mtime), None);
+
+        let changed_len = VersionCacheKey {
+            len: 42_001,
+            ..key1.clone()
+        };
+        assert_eq!(cached_version_for(entry.as_ref(), &changed_len), None);
+
+        let changed_path = VersionCacheKey {
+            path: PathBuf::from("/opt/agy/bin/agy"),
+            ..key1
+        };
+        assert_eq!(cached_version_for(entry.as_ref(), &changed_path), None);
     }
 }

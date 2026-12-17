@@ -1,9 +1,12 @@
 "use client"
 
-import { useMemo } from "react"
+import { useMemo, useState } from "react"
 import { useTranslations } from "next-intl"
 import {
+  ChevronRight,
   ShieldAlert,
+  ShieldPlus,
+  Sparkles,
   Terminal,
   ListTodo,
   Compass,
@@ -12,21 +15,39 @@ import {
   GlobeLock,
   Search,
   KeyRound,
+  Loader2,
 } from "lucide-react"
+import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
+import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { CodeBlock } from "@/components/ai-elements/code-block"
 import { UnifiedDiffPreview } from "@/components/diff/unified-diff-preview"
 import { MessageResponse } from "@/components/ai-elements/message"
 import type { PendingPermission } from "@/contexts/acp-connections-context"
+import { acpAntigravityAddPermissionRule } from "@/lib/api"
+import { toErrorMessage } from "@/lib/app-error"
 import {
   parsePermissionOptionChanges,
   parsePermissionToolCall,
+  suggestAntigravityPermissionRules,
   type PermissionChangeScope,
+  type PermissionInputField,
   type PermissionOptionChange,
 } from "@/lib/permission-request"
 import { useAgentVocabulary } from "@/hooks/use-agent-vocabulary"
-import type { AgentType } from "@/lib/types"
+import type {
+  AgentType,
+  AntigravityPermissionBucket,
+  AntigravityPermissionScope,
+} from "@/lib/types"
 
 interface PermissionDialogProps {
   permission: PendingPermission | null
@@ -38,6 +59,8 @@ interface PermissionDialogProps {
    * rendering.
    */
   agentType?: AgentType | null
+  connectionId?: string | null
+  workspacePath?: string | null
 }
 
 function formatKindLabel(kind: string, fallbackLabel: string): string {
@@ -59,10 +82,51 @@ const CHANGE_SCOPE_LABEL_KEYS = {
   persistent: "changeScopePersistent",
 } as const satisfies Record<PermissionChangeScope, string>
 
+function PermissionInputFieldList({
+  fields,
+}: {
+  fields: PermissionInputField[]
+}) {
+  return (
+    <dl className="space-y-1.5">
+      {fields.map((field) => (
+        <div
+          key={JSON.stringify(field.path)}
+          className={field.multiline ? "space-y-0.5" : "flex items-start gap-2"}
+        >
+          <dt className="shrink-0 font-mono text-muted-foreground" dir="ltr">
+            {field.path.map((name, index) => (
+              <span key={index}>
+                {index > 0 && (
+                  <span aria-hidden className="px-0.5 opacity-60">
+                    ›
+                  </span>
+                )}
+                {name}
+              </span>
+            ))}
+          </dt>
+          <dd
+            className={
+              field.multiline
+                ? "whitespace-pre-wrap break-words rounded bg-muted/40 p-1.5 text-foreground/90"
+                : "min-w-0 whitespace-pre-wrap break-words text-foreground/90"
+            }
+          >
+            {field.value}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
 export function PermissionDialog({
   permission,
   onRespond,
   agentType,
+  connectionId,
+  workspacePath,
 }: PermissionDialogProps) {
   const t = useTranslations("Folder.chat.permissionDialog")
   const vocabulary = useAgentVocabulary(agentType)
@@ -91,7 +155,156 @@ export function PermissionDialog({
     }
     return out
   }, [permission?.options])
+
+  const suggestions = useMemo(
+    () =>
+      agentType === "antigravity" && permission?.tool_call
+        ? suggestAntigravityPermissionRules(permission.tool_call, parsed)
+        : [],
+    [agentType, parsed, permission]
+  )
+  const suggestedRule = suggestions[0]?.rule ?? ""
+
+  const defaultScope: AntigravityPermissionScope = connectionId
+    ? "session"
+    : workspacePath
+      ? "project"
+      : "global"
+  const highRiskGuard = parsed.highRiskGuard
+  const defaultBucket: AntigravityPermissionBucket = highRiskGuard
+    ? "deny"
+    : "allow"
+
+  const [ruleState, setRuleState] = useState<{
+    requestId: string
+    open: boolean
+    scope: AntigravityPermissionScope
+    bucket: AntigravityPermissionBucket
+    draft: string
+    edited: boolean
+  }>({
+    requestId: "",
+    open: false,
+    scope: "global",
+    bucket: "allow",
+    draft: "",
+    edited: false,
+  })
+  const [savingRule, setSavingRule] = useState(false)
+  const [jsonOpenRequestId, setJsonOpenRequestId] = useState<string | null>(
+    null
+  )
+
   if (!permission) return null
+
+  const currentRequestId = permission.request_id
+  const jsonExpanded = jsonOpenRequestId === currentRequestId
+  const isCurrentRuleState = ruleState.requestId === currentRequestId
+  const ruleDrawerOpen = isCurrentRuleState ? ruleState.open : false
+  const rawScope: AntigravityPermissionScope = isCurrentRuleState
+    ? ruleState.scope
+    : defaultScope
+  const ruleScope: AntigravityPermissionScope =
+    rawScope === "session" && !connectionId
+      ? defaultScope
+      : rawScope === "project" && !workspacePath
+        ? defaultScope
+        : rawScope
+  const ruleBucket: AntigravityPermissionBucket = isCurrentRuleState
+    ? ruleState.bucket
+    : defaultBucket
+  const ruleDraft =
+    isCurrentRuleState && ruleState.edited ? ruleState.draft : suggestedRule
+
+  const canSaveAntigravityRule = agentType === "antigravity"
+  const allowOption =
+    options.find((opt) => opt.kind === "allow_once") ??
+    options.find((opt) => opt.kind === "allow_always") ??
+    null
+  const rejectOption =
+    options.find((opt) => opt.kind === "reject_once") ??
+    options.find((opt) => opt.kind === "reject_always") ??
+    null
+  const primarySettleOption =
+    ruleBucket === "allow"
+      ? allowOption
+      : ruleBucket === "deny"
+        ? rejectOption
+        : null
+  const primarySettleLabel =
+    ruleBucket === "allow"
+      ? t("saveRuleAndAllow")
+      : ruleBucket === "deny"
+        ? t("saveRuleAndReject")
+        : null
+
+  const autoReview =
+    parsed.autoReview && parsed.autoReview.decision !== "approved"
+      ? parsed.autoReview
+      : null
+  const autoReviewModeLabel = autoReview
+    ? autoReview.mode === "auto"
+      ? t("autoReviewModeAuto")
+      : autoReview.mode === "accept-edits" || autoReview.mode === "accept_edits"
+        ? t("autoReviewModeAcceptEdits")
+        : (autoReview.mode ?? t("autoReviewModeAuto"))
+    : ""
+  const autoReviewTriggerText = autoReview?.trigger
+    ? autoReview.trigger.replace(/[_-]+/g, " ").trim()
+    : null
+
+  const handleSaveRule = async (
+    settleOptionId?: string,
+    override?: {
+      bucket?: AntigravityPermissionBucket
+      scope?: AntigravityPermissionScope
+      rule?: string
+    }
+  ) => {
+    const targetBucket = override?.bucket ?? ruleBucket
+    const targetScope = override?.scope ?? ruleScope
+    const trimmed = (override?.rule ?? ruleDraft).trim()
+    if (!trimmed || savingRule) return
+    if (targetScope === "session" && !connectionId) return
+    if (targetScope === "project" && !workspacePath) return
+    setSavingRule(true)
+    try {
+      const res =
+        targetScope === "global"
+          ? await acpAntigravityAddPermissionRule(targetBucket, trimmed)
+          : await acpAntigravityAddPermissionRule(targetBucket, trimmed, {
+              scope: targetScope,
+              connectionId,
+              workspace: workspacePath,
+            })
+      const successMsg =
+        targetScope === "session"
+          ? t("saveRuleSuccessSession")
+          : targetScope === "project"
+            ? t("saveRuleSuccessProject")
+            : res.affected_sessions > 0
+              ? t("saveRuleSuccessWithRestart", {
+                  count: res.affected_sessions,
+                })
+              : t("saveRuleSuccess")
+      toast.success(res.added ? successMsg : t("saveRuleDuplicate"))
+      setRuleState({
+        requestId: currentRequestId,
+        open: false,
+        scope: targetScope,
+        bucket: targetBucket,
+        draft: trimmed,
+        edited: true,
+      })
+      if (settleOptionId) {
+        onRespond(permission.request_id, settleOptionId)
+      }
+    } catch (error) {
+      toast.error(`${t("saveRuleFailed")}: ${toErrorMessage(error)}`)
+    } finally {
+      setSavingRule(false)
+    }
+  }
 
   // Approvals are surfaced one at a time (backend FIFO), so the count of the
   // ones still behind this card has to be visible or they read as a hang.
@@ -117,15 +330,33 @@ export function PermissionDialog({
     hasAllowedPrompts ||
     Boolean(parsed.modeTarget) ||
     hasWeb
-  // Agent-provided description (ACP `content` text). Shown only when no richer
-  // structured view exists, so it replaces the raw-JSON fallback for agents
-  // like Kimi Code that carry the request text in `content` rather than
-  // `rawInput`, while leaving command/diff/plan dialogs untouched.
+  // Agent-provided description (ACP `content` text). Shown when no richer
+  // structured view exists, or alongside structured sections when it adds new
+  // context rather than restating the heading/command/reason.
   const hasContentText = Boolean(parsed.contentText)
   const hasStructured = hasOtherStructured || hasContentText
+  const displayedTitle = networkHost
+    ? t("networkRequest")
+    : (parsed.description ?? parsed.title)
+  const trimmedInputNote = parsed.inputNote?.trim() || null
+  const distinctInputNote =
+    trimmedInputNote &&
+    trimmedInputNote !== displayedTitle &&
+    trimmedInputNote !== parsed.reason?.trim() &&
+    trimmedInputNote !== parsed.command?.trim()
+      ? trimmedInputNote
+      : null
+  const trimmedContentText = parsed.contentText?.trim() || null
+  const shouldShowContentText =
+    Boolean(trimmedContentText) &&
+    (!hasOtherStructured ||
+      (trimmedContentText !== displayedTitle &&
+        trimmedContentText !== parsed.command?.trim() &&
+        trimmedContentText !== parsed.reason?.trim() &&
+        trimmedContentText !== trimmedInputNote))
 
   return (
-    <div className="mx-4 mb-3 rounded-xl border border-border/70 bg-card/95 p-3 shadow-sm">
+    <div className="w-full min-w-0 rounded-xl border border-border/70 bg-card/95 p-3 shadow-sm">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 space-y-1">
           <div className="flex items-center gap-1.5 text-sm font-medium">
@@ -137,11 +368,7 @@ export function PermissionDialog({
                 shell command, which the command block below already shows).
                 `parsePermissionToolCall` also drops a description that IS that
                 command, which is what claude-agent-acp ≥0.79.0 puts there. */}
-            <span className="truncate">
-              {networkHost
-                ? t("networkRequest")
-                : (parsed.description ?? parsed.title)}
-            </span>
+            <span className="truncate">{displayedTitle}</span>
           </div>
           {/* The agent's own reason for asking, when it gave one — strictly
               more informative than the boilerplate subtitle it replaces, and
@@ -149,8 +376,37 @@ export function PermissionDialog({
               than truncating: this is the sentence the decision rests on. */}
           <p className="text-xs text-muted-foreground">
             {parsed.reason ??
-              (networkHost ? t("networkQuestion") : t("subtitle"))}
+              (networkHost
+                ? t("networkQuestion")
+                : (distinctInputNote ?? t("subtitle")))}
           </p>
+          {(parsed.reason || networkHost) && distinctInputNote && (
+            <p className="text-xs text-muted-foreground">{distinctInputNote}</p>
+          )}
+          {autoReview && (
+            <div className="flex items-center gap-1.5 text-2xs text-amber-600 dark:text-amber-400">
+              <Sparkles className="h-3 w-3 shrink-0" />
+              <span>
+                {autoReviewTriggerText
+                  ? t("autoReviewEscalated", {
+                      mode: autoReviewModeLabel,
+                      trigger: autoReviewTriggerText,
+                    })
+                  : t("autoReviewEscalatedGeneric", {
+                      mode: autoReviewModeLabel,
+                    })}
+              </span>
+            </div>
+          )}
+          {highRiskGuard && (
+            <div className="mt-1.5 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-destructive">
+              <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-medium">{t("highRiskGuardTitle")}</p>
+                <p className="text-2xs opacity-90">{highRiskGuard.reason}</p>
+              </div>
+            </div>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {/* Only one card shows at a time, so without this the remaining
@@ -196,6 +452,29 @@ export function PermissionDialog({
 
         {hasFileChanges && parsed.diffPreview && (
           <UnifiedDiffPreview diffText={parsed.diffPreview} />
+        )}
+
+        {hasFileChanges && !parsed.diffPreview && (
+          <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
+            <div className="flex items-center gap-1 text-muted-foreground">
+              <FileText className="h-3.5 w-3.5" />
+              <span>
+                {t("filesSummary", { count: parsed.fileChanges.length })}
+              </span>
+            </div>
+            <ul className="space-y-1 rounded-md bg-muted/40 p-2 font-mono text-foreground/90">
+              {parsed.fileChanges.slice(0, 5).map((change) => (
+                <li key={change.path} className="break-all" dir="ltr">
+                  {change.path}
+                </li>
+              ))}
+              {parsed.fileChanges.length > 5 && (
+                <li className="font-sans text-muted-foreground">
+                  {t("moreFiles", { count: parsed.fileChanges.length - 5 })}
+                </li>
+              )}
+            </ul>
+          </div>
         )}
 
         {hasPlan && (
@@ -297,6 +576,71 @@ export function PermissionDialog({
           </div>
         )}
 
+        {shouldShowContentText && (
+          <div className="rounded-md border border-border/60 bg-muted/20 p-2 text-xs text-foreground/90">
+            <MessageResponse>{parsed.contentText!}</MessageResponse>
+          </div>
+        )}
+
+        {hasStructured && parsed.extraInputFields.length > 0 && (
+          <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
+            <PermissionInputFieldList fields={parsed.extraInputFields} />
+          </div>
+        )}
+
+        {hasStructured && !networkHost && permission.tool_call != null && (
+          <div className="text-xs">
+            <button
+              aria-expanded={jsonExpanded}
+              className="inline-flex cursor-pointer items-center gap-1 text-muted-foreground hover:text-foreground"
+              onClick={() =>
+                setJsonOpenRequestId(jsonExpanded ? null : currentRequestId)
+              }
+              type="button"
+            >
+              <ChevronRight
+                className={`h-3.5 w-3.5 transition-transform ${
+                  jsonExpanded ? "rotate-90" : ""
+                }`}
+              />
+              <span>JSON</span>
+            </button>
+            {jsonExpanded && (
+              <pre
+                className="mt-1 whitespace-pre-wrap break-all rounded-md border border-border/60 bg-muted/20 p-2 text-foreground/90"
+                data-testid="permission-json-preview"
+              >
+                {parsed.jsonPreview}
+              </pre>
+            )}
+          </div>
+        )}
+
+        {/* Nothing above applies (an MCP tool's call, say): its parameters
+            one by one, a long text with its line breaks — not the whole call
+            as escaped JSON. Every input field is listed, a nested one under
+            its parent's name; the whole request's JSON (what lies outside the
+            input too) stays one click away below. */}
+        {!hasStructured && parsed.inputFields.length > 0 && (
+          <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
+            <PermissionInputFieldList fields={parsed.inputFields} />
+            <details>
+              <summary className="cursor-pointer text-muted-foreground">
+                JSON
+              </summary>
+              <pre className="mt-1 whitespace-pre-wrap break-all text-foreground/90">
+                {parsed.jsonPreview}
+              </pre>
+            </details>
+          </div>
+        )}
+
+        {!hasStructured && parsed.inputFields.length === 0 && (
+          <pre className="rounded-md border border-border/60 bg-muted/20 p-2 text-xs whitespace-pre-wrap break-all text-foreground/90">
+            {parsed.jsonPreview}
+          </pre>
+        )}
+
         {/* What the buttons below would actually grant (codex-acp ≥1.1.8 /
             claude-agent-acp ≥0.64.1 `_meta.permission.changes`). Kept OUT of the
             buttons: a grant list inside a filled button turns every option into
@@ -350,75 +694,169 @@ export function PermissionDialog({
             </div>
           </div>
         )}
-
-        {!hasOtherStructured && parsed.contentText && (
-          <div className="rounded-md border border-border/60 bg-muted/20 p-2 text-xs text-foreground/90">
-            <MessageResponse>{parsed.contentText}</MessageResponse>
-          </div>
-        )}
-
-        {/* Nothing above applies (an MCP tool's call, say): its parameters
-            one by one, a long text with its line breaks — not the whole call
-            as escaped JSON. Every input field is listed, a nested one under
-            its parent's name; the whole request's JSON (what lies outside the
-            input too) stays one click away below. */}
-        {!hasStructured && parsed.inputFields.length > 0 && (
-          <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
-            {parsed.inputNote && (
-              <p className="text-muted-foreground">{parsed.inputNote}</p>
-            )}
-            <dl className="space-y-1.5">
-              {parsed.inputFields.map((field) => (
-                <div
-                  key={JSON.stringify(field.path)}
-                  className={
-                    field.multiline ? "space-y-0.5" : "flex items-start gap-2"
-                  }
-                >
-                  <dt
-                    className="shrink-0 font-mono text-muted-foreground"
-                    dir="ltr"
-                  >
-                    {field.path.map((name, index) => (
-                      <span key={index}>
-                        {index > 0 && (
-                          <span aria-hidden className="px-0.5 opacity-60">
-                            ›
-                          </span>
-                        )}
-                        {name}
-                      </span>
-                    ))}
-                  </dt>
-                  <dd
-                    className={
-                      field.multiline
-                        ? "whitespace-pre-wrap break-words rounded bg-muted/40 p-1.5 text-foreground/90"
-                        : "min-w-0 whitespace-pre-wrap break-words text-foreground/90"
-                    }
-                  >
-                    {field.value}
-                  </dd>
-                </div>
-              ))}
-            </dl>
-            <details>
-              <summary className="cursor-pointer text-muted-foreground">
-                JSON
-              </summary>
-              <pre className="mt-1 whitespace-pre-wrap break-all text-foreground/90">
-                {parsed.jsonPreview}
-              </pre>
-            </details>
-          </div>
-        )}
-
-        {!hasStructured && parsed.inputFields.length === 0 && (
-          <pre className="rounded-md border border-border/60 bg-muted/20 p-2 text-xs whitespace-pre-wrap break-all text-foreground/90">
-            {parsed.jsonPreview}
-          </pre>
-        )}
       </div>
+
+      {canSaveAntigravityRule && ruleDrawerOpen && (
+        <div className="mt-3 space-y-2 rounded-lg border border-border/70 bg-muted/30 p-2.5">
+          {suggestions.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-2xs text-muted-foreground">
+                {t("ruleGranularityLabel")}
+              </span>
+              {suggestions.map((item) => {
+                const active = ruleDraft.trim() === item.rule
+                return (
+                  <Button
+                    key={item.rule}
+                    className="h-6 max-w-full px-2 font-mono text-3xs"
+                    disabled={savingRule}
+                    onClick={() =>
+                      setRuleState({
+                        requestId: currentRequestId,
+                        open: true,
+                        scope: ruleScope,
+                        bucket: ruleBucket,
+                        draft: item.rule,
+                        edited: true,
+                      })
+                    }
+                    size="sm"
+                    title={t(`ruleKind.${item.labelKind}`)}
+                    type="button"
+                    variant={active ? "secondary" : "outline"}
+                  >
+                    <span className="truncate">{item.rule}</span>
+                  </Button>
+                )
+              })}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Select
+              disabled={savingRule}
+              onValueChange={(value) => {
+                if (
+                  value !== "session" &&
+                  value !== "project" &&
+                  value !== "global"
+                ) {
+                  return
+                }
+                setRuleState({
+                  requestId: currentRequestId,
+                  open: true,
+                  scope: value,
+                  bucket: ruleBucket,
+                  draft: ruleDraft,
+                  edited: isCurrentRuleState ? ruleState.edited : false,
+                })
+              }}
+              value={ruleScope}
+            >
+              <SelectTrigger
+                aria-label={t("saveRuleScopeLabel")}
+                className="h-7 w-28 text-xs"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent align="start">
+                {connectionId ? (
+                  <SelectItem value="session">
+                    {t("saveRuleScopeSession")}
+                  </SelectItem>
+                ) : null}
+                {workspacePath ? (
+                  <SelectItem value="project">
+                    {t("saveRuleScopeProject")}
+                  </SelectItem>
+                ) : null}
+                <SelectItem value="global">
+                  {t("saveRuleScopeGlobal")}
+                </SelectItem>
+              </SelectContent>
+            </Select>
+            <Select
+              disabled={savingRule}
+              onValueChange={(value) => {
+                if (value !== "allow" && value !== "ask" && value !== "deny") {
+                  return
+                }
+                setRuleState({
+                  requestId: currentRequestId,
+                  open: true,
+                  scope: ruleScope,
+                  bucket: value,
+                  draft: ruleDraft,
+                  edited: isCurrentRuleState ? ruleState.edited : false,
+                })
+              }}
+              value={ruleBucket}
+            >
+              <SelectTrigger
+                aria-label={t("saveRuleBucketLabel")}
+                className="h-7 w-24 text-xs"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent align="start">
+                <SelectItem value="allow">
+                  {t("saveRuleBucketAllow")}
+                </SelectItem>
+                <SelectItem value="ask">{t("saveRuleBucketAsk")}</SelectItem>
+                <SelectItem value="deny">{t("saveRuleBucketDeny")}</SelectItem>
+              </SelectContent>
+            </Select>
+            <Input
+              aria-label={t("saveRulePlaceholder")}
+              className="h-7 min-w-44 flex-1 font-mono text-xs"
+              disabled={savingRule}
+              onChange={(e) =>
+                setRuleState({
+                  requestId: currentRequestId,
+                  open: true,
+                  scope: ruleScope,
+                  bucket: ruleBucket,
+                  draft: e.target.value,
+                  edited: true,
+                })
+              }
+              placeholder={t("saveRulePlaceholder")}
+              value={ruleDraft}
+            />
+            {primarySettleOption && primarySettleLabel && (
+              <Button
+                className="h-7 px-2.5 text-xs"
+                disabled={savingRule || !ruleDraft.trim()}
+                onClick={() => handleSaveRule(primarySettleOption.option_id)}
+                size="sm"
+                type="button"
+              >
+                {savingRule ? (
+                  <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                ) : null}
+                {primarySettleLabel}
+              </Button>
+            )}
+            <Button
+              className="h-7 px-2.5 text-xs"
+              disabled={savingRule || !ruleDraft.trim()}
+              onClick={() => handleSaveRule()}
+              size="sm"
+              type="button"
+              variant="outline"
+            >
+              {t("saveRuleOnly")}
+            </Button>
+          </div>
+          <p className="text-2xs text-muted-foreground">
+            {ruleScope === "session"
+              ? t("saveRuleSessionNote")
+              : ruleScope === "project"
+                ? t("saveRuleProjectNote")
+                : t("saveRuleRestartNote")}
+          </p>
+        </div>
+      )}
 
       {/* `_meta.permission.defaultToNo` (claude-agent-acp ≥0.77.0) marks an ask
           that "must not be approvable by a stray keystroke". codeg pre-selects
@@ -429,7 +867,8 @@ export function PermissionDialog({
       <div className="mt-3 flex flex-wrap gap-2">
         {options.map((opt) => {
           const isReject = opt.kind.startsWith("reject")
-          const emphasized = parsed.defaultToNo ? isReject : !isReject
+          const preferReject = parsed.defaultToNo || Boolean(highRiskGuard)
+          const emphasized = preferReject ? isReject : !isReject
           return (
             <Button
               key={opt.option_id}
@@ -441,6 +880,69 @@ export function PermissionDialog({
             </Button>
           )
         })}
+        {canSaveAntigravityRule &&
+          !highRiskGuard &&
+          allowOption &&
+          suggestedRule && (
+            <>
+              {connectionId ? (
+                <Button
+                  className="h-auto min-h-9"
+                  disabled={savingRule}
+                  onClick={() =>
+                    handleSaveRule(allowOption.option_id, {
+                      bucket: "allow",
+                      scope: "session",
+                      rule: suggestedRule,
+                    })
+                  }
+                  title={suggestedRule}
+                  type="button"
+                  variant="outline"
+                >
+                  {t("allowForSession")}
+                </Button>
+              ) : null}
+              {workspacePath ? (
+                <Button
+                  className="h-auto min-h-9"
+                  disabled={savingRule}
+                  onClick={() =>
+                    handleSaveRule(allowOption.option_id, {
+                      bucket: "allow",
+                      scope: "project",
+                      rule: suggestedRule,
+                    })
+                  }
+                  title={suggestedRule}
+                  type="button"
+                  variant="outline"
+                >
+                  {t("allowForProject")}
+                </Button>
+              ) : null}
+            </>
+          )}
+        {canSaveAntigravityRule && (
+          <Button
+            className="h-auto min-h-9 gap-1.5"
+            onClick={() =>
+              setRuleState({
+                requestId: currentRequestId,
+                open: !ruleDrawerOpen,
+                scope: ruleScope,
+                bucket: ruleBucket,
+                draft: ruleDraft,
+                edited: isCurrentRuleState ? ruleState.edited : false,
+              })
+            }
+            type="button"
+            variant="outline"
+          >
+            <ShieldPlus className="h-3.5 w-3.5" />
+            {t("saveRuleToggle")}
+          </Button>
+        )}
       </div>
     </div>
   )

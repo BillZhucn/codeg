@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest"
 import {
   parsePermissionOptionChanges,
   parsePermissionToolCall,
+  suggestAntigravityPermissionRule,
+  suggestAntigravityPermissionRules,
 } from "./permission-request"
 
 function metaWith(changes: unknown[]): Record<string, unknown> {
@@ -542,5 +544,369 @@ describe("parsePermissionToolCall — several diff blocks for one file", () => {
     expect(parsed.diffPreview?.match(/^@@ /gm)).toHaveLength(2)
     expect(parsed.additions).toBe(2)
     expect(parsed.deletions).toBe(2)
+  })
+})
+
+describe("parsePermissionToolCall — Antigravity autoReview and CommandLine", () => {
+  it("extracts _meta.antigravity.autoReview and PascalCase CommandLine/Cwd", () => {
+    const parsed = parsePermissionToolCall({
+      toolCallId: "agy-1",
+      kind: "execute",
+      title: "git push origin HEAD",
+      rawInput: {
+        CommandLine: "git push origin HEAD",
+        Cwd: "C:\\work\\demo-repo",
+      },
+      _meta: {
+        antigravity: {
+          autoReview: {
+            decision: "escalated",
+            mode: "auto",
+            trigger: "unsandboxed_command",
+          },
+        },
+      },
+    })
+    expect(parsed.command).toBe("git push origin HEAD")
+    expect(parsed.cwd).toBe("C:\\work\\demo-repo")
+    expect(parsed.autoReview).toEqual({
+      decision: "escalated",
+      mode: "auto",
+      trigger: "unsandboxed_command",
+    })
+  })
+
+  it("falls back to reason inside autoReview and returns null when absent", () => {
+    expect(
+      parsePermissionToolCall({ toolCallId: "plain" }).autoReview
+    ).toBeNull()
+    expect(
+      parsePermissionToolCall({
+        toolCallId: "r",
+        _meta: {
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "accept-edits",
+              reason: "x".repeat(250),
+            },
+          },
+        },
+      }).autoReview
+    ).toEqual({
+      decision: "escalated",
+      mode: "accept-edits",
+      trigger: "x".repeat(200),
+    })
+  })
+})
+
+describe("suggestAntigravityPermissionRule", () => {
+  it("suggests command rules with subcommand for developer CLIs and binary for others", () => {
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "execute",
+        rawInput: { CommandLine: "git status -sb" },
+      })
+    ).toBe("command(git status)")
+
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "execute",
+        rawInput: { command: "cargo test -p codeg-acp" },
+      })
+    ).toBe("command(cargo test)")
+
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "execute",
+        rawInput: { CommandLine: 'pwsh -NoLogo -Command "git diff"' },
+      })
+    ).toBe("command(git diff)")
+
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "execute",
+        rawInput: {
+          command: '"C:\\Program Files\\Git\\cmd\\git.exe" -C /repo log',
+        },
+      })
+    ).toBe("command(git)")
+  })
+
+  it("suggests mcp rules for lazy call_mcp_tool, eager agy mcp_* and colon/hyphen shapes", () => {
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "execute",
+        title: "MCP Tool check_user_feedback",
+        rawInput: { ServerName: "codeg-mcp", ToolName: "check_user_feedback" },
+      })
+    ).toBe("mcp(codeg-mcp/check_user_feedback)")
+
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "other",
+        title: "Run mcp_codeg-mcp_delegate_to_agent",
+        rawInput: { task: "analyze" },
+      })
+    ).toBe("mcp(codeg-mcp/delegate_to_agent)")
+
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "other",
+        title: "mcp_codeg-mcp_check_user_feedback",
+        rawInput: {},
+      })
+    ).toBe("mcp(codeg-mcp/check_user_feedback)")
+
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "other",
+        title: "context7: query-docs",
+        rawInput: { query: "react" },
+      })
+    ).toBe("mcp(context7/query-docs)")
+  })
+
+  it("suggests normalized file and url rules and null when unsupported", () => {
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "read",
+        rawInput: { Path: "C:\\work\\demo-repo\\.env" },
+      })
+    ).toBe("read_file(C:/work/demo-repo/.env)")
+
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "edit",
+        locations: [{ path: "C:\\work\\demo-repo\\src\\app.ts" }],
+      })
+    ).toBe("write_file(C:/work/demo-repo/src/app.ts)")
+
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "fetch",
+        rawInput: { url: "https://antigravity.google/docs/permissions.md" },
+      })
+    ).toBe("read_url(https://antigravity.google/docs/permissions.md)")
+
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "switch_mode",
+        rawInput: { modeId: "auto" },
+      })
+    ).toBeNull()
+  })
+
+  it("returns multi-granularity chips, refuses chained commands, and parses highRiskGuard", () => {
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "git status -sb" },
+      })
+    ).toEqual([
+      { rule: "command(git status)", labelKind: "subcommand" },
+      { rule: "command(git)", labelKind: "command" },
+      { rule: "command(git status -sb)", labelKind: "exact" },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "git status && rm -rf /tmp/x" },
+      })
+    ).toEqual([])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "other",
+        title: "Run mcp_codeg-mcp_overview",
+        rawInput: {},
+      })
+    ).toEqual([
+      { rule: "mcp(codeg-mcp/overview)", labelKind: "mcp_tool" },
+      { rule: "mcp(codeg-mcp/*)", labelKind: "mcp_server" },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "edit",
+        locations: [{ path: "C:\\work\\demo-repo\\src\\app.ts" }],
+      })
+    ).toEqual([
+      { rule: "write_file(C:/work/demo-repo/src/app.ts)", labelKind: "file" },
+      { rule: "write_file(C:/work/demo-repo/src/)", labelKind: "directory" },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "fetch",
+        rawInput: { url: "https://antigravity.google/docs/permissions.md" },
+      })
+    ).toEqual([
+      {
+        rule: "read_url(https://antigravity.google/docs/permissions.md)",
+        labelKind: "url",
+      },
+      { rule: "read_url(antigravity.google)", labelKind: "url_host" },
+    ])
+
+    const parsedGuard = parsePermissionToolCall({
+      toolCallId: "hr-1",
+      kind: "execute",
+      _meta: {
+        codeg: {
+          highRiskGuard: {
+            code: "destructive_git",
+            reason: "Force push affects remote history.",
+          },
+        },
+      },
+    })
+    expect(parsedGuard.highRiskGuard).toEqual({
+      code: "destructive_git",
+      reason: "Force push affects remote history.",
+    })
+  })
+})
+
+describe("parsePermissionToolCall — extraInputFields and Antigravity toolSummary", () => {
+  it("promotes Antigravity toolSummary when title repeats CommandLine and keeps non-duplicate flags", () => {
+    const command =
+      'gh release download v0.54.7 --repo BillZhucn/codeg -p "codeg_0.54.7_x64-setup.exe" --dir C:\\work\\demo-repo\\dist --clobber'
+    const parsed = parsePermissionToolCall({
+      toolCallId: "agy-run-1",
+      kind: "execute",
+      title: command,
+      rawInput: {
+        CommandLine: command,
+        BypassSandbox: true,
+        WaitMsBeforeAsync: 5000,
+        NotificationTimeoutSeconds: 60,
+        toolSummary: "Download release installer",
+      },
+    })
+
+    expect(parsed.description).toBe("Download release installer")
+    expect(parsed.command).toBe(command)
+    expect(parsed.extraInputFields).toEqual([
+      { path: ["BypassSandbox"], value: "true", multiline: false },
+      { path: ["WaitMsBeforeAsync"], value: "5000", multiline: false },
+      { path: ["NotificationTimeoutSeconds"], value: "60", multiline: false },
+    ])
+  })
+
+  it("keeps args when command already supplied the command block", () => {
+    const parsed = parsePermissionToolCall({
+      toolCallId: "cmd-args",
+      kind: "execute",
+      title: "Run git",
+      rawInput: {
+        command: "git",
+        args: ["push", "origin", "HEAD"],
+      },
+    })
+
+    expect(parsed.command).toBe("git")
+    expect(parsed.extraInputFields).toEqual([
+      {
+        path: ["args"],
+        value: '[\n  "push",\n  "origin",\n  "HEAD"\n]',
+        multiline: true,
+      },
+    ])
+  })
+
+  it("deduplicates Path on file reads while keeping StartLine and EndLine", () => {
+    const parsed = parsePermissionToolCall({
+      toolCallId: "agy-read",
+      kind: "read",
+      title: "Read .env",
+      locations: [{ path: "C:\\work\\demo-repo\\.env" }],
+      rawInput: {
+        Path: "C:\\work\\demo-repo\\.env",
+        StartLine: 1,
+        EndLine: 40,
+      },
+    })
+
+    expect(parsed.fileChanges).toHaveLength(1)
+    expect(parsed.diffPreview).toBeNull()
+    expect(parsed.extraInputFields).toEqual([
+      { path: ["StartLine"], value: "1", multiline: false },
+      { path: ["EndLine"], value: "40", multiline: false },
+    ])
+  })
+
+  it("deduplicates rendered diff fields on file edits/writes while keeping extra flags", () => {
+    const claudeEdit = parsePermissionToolCall({
+      toolCallId: "claude-edit",
+      kind: "edit",
+      title: "Edit src/a.ts",
+      rawInput: {
+        file_path: "src/a.ts",
+        old_string: "const a = 1",
+        new_string: "const a = 2",
+        _start_line: 10,
+        replace_all: true,
+      },
+    })
+    expect(claudeEdit.diffPreview).toContain("-const a = 1")
+    expect(claudeEdit.extraInputFields).toEqual([
+      { path: ["replace_all"], value: "true", multiline: false },
+    ])
+
+    const agyWrite = parsePermissionToolCall({
+      toolCallId: "agy-write",
+      kind: "edit",
+      title: "Write src/b.ts",
+      locations: [{ path: "src/b.ts" }],
+      rawInput: {
+        Path: "src/b.ts",
+        Content: "export const b = 1\n",
+        Overwrite: true,
+      },
+      content: [
+        {
+          type: "diff",
+          path: "src/b.ts",
+          oldText: "",
+          newText: "export const b = 1\n",
+        },
+      ],
+    })
+    expect(agyWrite.diffPreview).toContain("+export const b = 1")
+    expect(agyWrite.extraInputFields).toEqual([
+      { path: ["Overwrite"], value: "true", multiline: false },
+    ])
+  })
+
+  it("leaves extraInputFields empty for Claude Bash when only command and heading description exist", () => {
+    const parsed = parsePermissionToolCall({
+      toolCallId: "req-desc",
+      kind: "execute",
+      title: "git diff",
+      rawInput: { command: "git diff", description: "Show current diff" },
+      _meta: { claudeCode: { toolName: "Bash", title: "Show current diff" } },
+    })
+
+    expect(parsed.description).toBe("Show current diff")
+    expect(parsed.extraInputFields).toEqual([])
+  })
+
+  it("skips a heading candidate equal to command and promotes later toolSummary", () => {
+    const parsed = parsePermissionToolCall({
+      toolCallId: "agy-fallback-label",
+      kind: "execute",
+      title: "ls -la",
+      rawInput: {
+        CommandLine: "ls -la",
+        description: "ls -la",
+        toolSummary: "List files",
+      },
+    })
+
+    expect(parsed.description).toBe("List files")
+    expect(parsed.extraInputFields).toEqual([])
   })
 })

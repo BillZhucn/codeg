@@ -210,7 +210,7 @@ export type AdaptedContentPart =
    * The turn FAILED, in the agent's own words (`turn_error` block) — drawn as
    * one muted line closing the round, never as a reply.
    */
-  | { type: "turn-error"; message: string }
+  | { type: "turn-error"; message: string; details?: string | null }
 
 export interface UserResourceDisplay {
   name: string
@@ -1583,8 +1583,14 @@ function adaptContentBlock(
         isStreaming,
       }
 
-    case "turn_error":
-      return { type: "turn-error", message: block.message }
+    case "turn_error": {
+      const details = block.details?.trim()
+      return {
+        type: "turn-error",
+        message: block.message,
+        ...(details ? { details } : {}),
+      }
+    }
 
     default:
       return null

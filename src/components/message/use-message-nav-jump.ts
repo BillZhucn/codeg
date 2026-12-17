@@ -53,10 +53,15 @@ export function useMessageNavJump({
   held = false,
 }: MessageNavJumpOptions): {
   select: (entry: MessageNavEntry) => void
+  revealTurn: (turnId: string, turnIndex: number | null) => void
   revealingTurnId: string | null
 } {
   const [reveal, setReveal] = useState<PendingReveal | null>(null)
   const lastToken = useRef(0)
+  const threadIndexByTurnIdRef = useRef(threadIndexByTurnId)
+  useEffect(() => {
+    threadIndexByTurnIdRef.current = threadIndexByTurnId
+  }, [threadIndexByTurnId])
   // A reveal belongs to the conversation it was started in.
   const active =
     reveal != null && reveal.conversationId === conversationId ? reveal : null
@@ -91,35 +96,49 @@ export function useMessageNavJump({
     return () => cancelAnimationFrame(frame)
   }, [held, active, targetIndex, scrollApiRef])
 
-  const select = useCallback(
-    (entry: MessageNavEntry) => {
-      if (entry.threadIndex != null) {
+  const jumpOrReveal = useCallback(
+    (turnId: string, threadIndex: number | null, turnIndex: number | null) => {
+      const loadedIndex =
+        threadIndex ?? threadIndexByTurnIdRef.current.get(turnId) ?? null
+      if (loadedIndex != null) {
         setReveal(null)
-        scrollApiRef.current?.scrollToIndex(entry.threadIndex, {
+        scrollApiRef.current?.scrollToIndex(loadedIndex, {
           align: "start",
           smooth,
         })
         return
       }
-      if (entry.turnIndex == null) return
+      if (turnIndex == null) return
       const token = ++lastToken.current
       setReveal({
         token,
         conversationId,
-        turnId: entry.turnId,
+        turnId,
         settled: false,
       })
-      void loadOlderTurnsThrough(conversationId, entry.turnIndex).then(
-        (reached) => {
-          setReveal((current) => {
-            if (current?.token !== token) return current
-            return reached ? { ...current, settled: true } : null
-          })
-        }
-      )
+      void loadOlderTurnsThrough(conversationId, turnIndex).then((reached) => {
+        setReveal((current) => {
+          if (current?.token !== token) return current
+          return reached ? { ...current, settled: true } : null
+        })
+      })
     },
     [conversationId, loadOlderTurnsThrough, scrollApiRef, smooth]
   )
 
-  return { select, revealingTurnId: active?.turnId ?? null }
+  const select = useCallback(
+    (entry: MessageNavEntry) => {
+      jumpOrReveal(entry.turnId, entry.threadIndex, entry.turnIndex)
+    },
+    [jumpOrReveal]
+  )
+
+  const revealTurn = useCallback(
+    (turnId: string, turnIndex: number | null) => {
+      jumpOrReveal(turnId, null, turnIndex)
+    },
+    [jumpOrReveal]
+  )
+
+  return { select, revealTurn, revealingTurnId: active?.turnId ?? null }
 }

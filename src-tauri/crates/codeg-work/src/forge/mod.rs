@@ -1805,6 +1805,96 @@ pub struct ForgeChangedFileList {
     pub has_next: bool,
 }
 
+/// What a review concluded, normalized across GitHub, GitLab and Gitea.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeReviewVerdict {
+    Approved,
+    ChangesRequested,
+    Commented,
+    Dismissed,
+}
+
+/// One comment inside a pull/merge request code-review thread.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForgeReviewComment {
+    pub id: String,
+    pub author: Option<String>,
+    pub author_avatar: Option<String>,
+    pub body: String,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub html_url: Option<String>,
+    pub review_id: Option<String>,
+    pub diff_hunk: Option<String>,
+}
+
+/// One line-anchored code-review discussion thread on a pull/merge request.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForgeReviewThread {
+    pub id: String,
+    pub path: String,
+    pub line: Option<i64>,
+    pub start_line: Option<i64>,
+    pub original_line: Option<i64>,
+    pub side: Option<String>,
+    pub is_resolved: bool,
+    pub resolved_by: Option<String>,
+    pub is_outdated: bool,
+    pub diff_hunk: Option<String>,
+    pub review_id: Option<String>,
+    pub comments: Vec<ForgeReviewComment>,
+}
+
+/// One submitted pull/merge request review (verdict + optional summary).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForgeReview {
+    pub id: String,
+    pub author: Option<String>,
+    pub author_avatar: Option<String>,
+    pub verdict: ForgeReviewVerdict,
+    pub body: String,
+    pub submitted_at: Option<String>,
+    pub html_url: Option<String>,
+}
+
+/// Reviews and line-anchored review threads for a pull/merge request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForgeReviewActivity {
+    pub reviews: Vec<ForgeReview>,
+    pub threads: Vec<ForgeReviewThread>,
+    pub partial: bool,
+}
+
+const REVIEW_HUNK_LINE_CAP: usize = 16;
+const REVIEW_HUNK_CHAR_CAP: usize = 4_000;
+
+/// Keep a bounded context slice of a review `diff_hunk`: preserves the leading
+/// `@@` header when present and keeps the trailing lines around the commented
+/// line, capped safely at UTF-8 char boundaries.
+pub fn cap_diff_hunk(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() <= REVIEW_HUNK_LINE_CAP {
+        return truncate_chars(trimmed, REVIEW_HUNK_CHAR_CAP);
+    }
+    let keep_tail = if lines[0].starts_with("@@") {
+        REVIEW_HUNK_LINE_CAP - 1
+    } else {
+        REVIEW_HUNK_LINE_CAP
+    };
+    let tail_start = lines.len().saturating_sub(keep_tail);
+    let mut kept = Vec::with_capacity(REVIEW_HUNK_LINE_CAP);
+    if lines[0].starts_with("@@") && tail_start > 0 {
+        kept.push(lines[0]);
+    }
+    kept.extend_from_slice(&lines[tail_start..]);
+    truncate_chars(&kept.join("\n"), REVIEW_HUNK_CHAR_CAP)
+}
+
 /// `(additions, deletions)` counted off a unified diff hunk.
 ///
 /// GitLab ships the diff TEXT and no counters, so the only way to put a
@@ -2648,5 +2738,25 @@ mod tests {
             .map(|(fp, _)| fp.clone())
             .expect("cached");
         assert_eq!(cached_fp, proxy_fingerprint());
+    }
+
+    #[test]
+    fn cap_diff_hunk_preserves_header_and_trailing_context() {
+        assert_eq!(cap_diff_hunk(""), "");
+        assert_eq!(cap_diff_hunk("  \n"), "");
+        assert_eq!(cap_diff_hunk(" \t\r\n"), "");
+        let short = "@@ -1,2 +1,3 @@\n line1\n+line2";
+        assert_eq!(cap_diff_hunk(short), short);
+
+        let mut lines = vec!["@@ -1,25 +1,25 @@".to_string()];
+        for i in 1..=25 {
+            lines.push(format!(" line-{i}"));
+        }
+        let capped = cap_diff_hunk(&lines.join("\n"));
+        let out_lines: Vec<&str> = capped.lines().collect();
+        assert_eq!(out_lines.len(), REVIEW_HUNK_LINE_CAP);
+        assert_eq!(out_lines[0], "@@ -1,25 +1,25 @@");
+        assert_eq!(out_lines[1], " line-11");
+        assert_eq!(out_lines[REVIEW_HUNK_LINE_CAP - 1], " line-25");
     }
 }

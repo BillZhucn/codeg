@@ -134,6 +134,12 @@ pub struct SessionFailureRecord {
     /// (`SessionState::apply_event`) and in the frontend reducer alike.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub echoed_in_reply: bool,
+    /// codeg's own (never on an adapter's wire): exact streamed reply text
+    /// to cut out of the live message when `echoed_in_reply` is true and the
+    /// raw streamed chunk differs from `title` (e.g. new Go `agy acp` emits
+    /// `⚠ <raw>` while `title` carries the `Agent execution error: ` prefix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echoed_reply_text: Option<String>,
 }
 
 /// Cumulative cost of one async task, as the adapter last reported it
@@ -691,6 +697,10 @@ pub enum AcpEvent {
         /// are unchanged.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         echoed_in_reply: bool,
+        /// Exact streamed reply text to cut out of the live message when
+        /// `echoed_in_reply` is true and the chunk differs from `message`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        echoed_reply_text: Option<String>,
     },
     /// A JetBrains AIR typed session failure upsert (see
     /// [`SessionFailureRecord`]). Emitted verbatim for every VALID record the
@@ -1697,6 +1707,11 @@ pub struct AcpAgentInfo {
     /// permission mode is a launch flag, not a config key). Only populated
     /// for `AgentType::Cursor`. Derived from `cursor_cli_config_json`.
     pub cursor_settings: Option<CursorSettings>,
+    /// Parsed scalar settings from `<gemini_home>/antigravity-cli/settings.json`
+    /// backing the Antigravity panel's structured permission controls. Only
+    /// populated for `AgentType::Antigravity`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub antigravity_settings: Option<AntigravitySettings>,
     /// The `/model` picker ids codeg adds for codeg's Claude sessions when no
     /// model provider is bound (`acp::claude_model_picker`). Only populated
     /// for `AgentType::ClaudeCode`.
@@ -1977,6 +1992,131 @@ pub struct CursorStructuredConfig {
     pub sandbox_mode: Option<String>,
     pub permissions_allow: Option<Vec<String>>,
     pub permissions_deny: Option<Vec<String>>,
+}
+
+/// The subset of `<gemini_home>/antigravity-cli/settings.json` surfaced as
+/// structured controls in the Antigravity settings panel. Unmanaged CLI keys
+/// (such as `modelProvider`, `orchestrator`, `colorScheme`) are preserved
+/// verbatim on write.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravitySettings {
+    /// `permissions.allow` rules, e.g. `command(git status)` / `mcp(codeg-mcp/*)`.
+    pub permissions_allow: Vec<String>,
+    /// `permissions.ask` rules.
+    pub permissions_ask: Vec<String>,
+    /// `permissions.deny` rules.
+    pub permissions_deny: Vec<String>,
+    /// `toolPermission` baseline policy (`request-review`, `proceed-in-sandbox`, etc.).
+    pub tool_permission: Option<String>,
+    /// `allowNonWorkspaceAccess` boolean flag.
+    pub allow_non_workspace_access: Option<bool>,
+}
+
+/// Structured permission patch the Antigravity settings panel sends on save.
+/// `None` fields leave the corresponding key untouched; `Some` fields replace
+/// it (rule lists are replaced wholesale). Merged onto the current on-disk
+/// `settings.json` so unmanaged keys are preserved.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityStructuredConfig {
+    pub permissions_allow: Option<Vec<String>>,
+    pub permissions_ask: Option<Vec<String>>,
+    pub permissions_deny: Option<Vec<String>>,
+    pub tool_permission: Option<String>,
+    pub allow_non_workspace_access: Option<bool>,
+}
+
+/// Which rule list in Antigravity's `permissions` object a rule belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AntigravityPermissionBucket {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// Scope at which an Antigravity permission rule applies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AntigravityPermissionScope {
+    Session,
+    Project,
+    #[default]
+    Global,
+}
+
+/// A set of `allow` / `ask` / `deny` Antigravity permission rules.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityRuleSet {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub ask: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+/// Workspace-scoped Antigravity permission overrides, persisted in Codeg's
+/// `app_metadata` without modifying the repository on disk.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityWorkspacePolicy {
+    pub workspace: String,
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub ask: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+fn default_high_risk_guard() -> bool {
+    true
+}
+
+/// Codeg-managed Antigravity runtime permission policy persisted in SQLite.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityCodegPolicy {
+    #[serde(default = "default_high_risk_guard", alias = "highRiskGuard")]
+    pub high_risk_guard: bool,
+    #[serde(default)]
+    pub workspaces: Vec<AntigravityWorkspacePolicy>,
+}
+
+impl Default for AntigravityCodegPolicy {
+    fn default() -> Self {
+        Self {
+            high_risk_guard: true,
+            workspaces: Vec::new(),
+        }
+    }
+}
+
+/// Partial update patch for [`AntigravityCodegPolicy`].
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AntigravityCodegPolicyPatch {
+    #[serde(default, alias = "highRiskGuard")]
+    pub high_risk_guard: Option<bool>,
+    #[serde(default)]
+    pub workspaces: Option<Vec<AntigravityWorkspacePolicy>>,
+}
+
+/// Snapshot of in-memory Antigravity permission rules for one live connection.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravitySessionRulesSnapshot {
+    pub connection_id: String,
+    pub rules: AntigravityRuleSet,
+}
+
+/// Outcome of appending one rule to Antigravity's runtime/project/global store.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AddAntigravityPermissionRuleResult {
+    pub added: bool,
+    pub rule: String,
+    pub bucket: AntigravityPermissionBucket,
+    #[serde(default)]
+    pub scope: AntigravityPermissionScope,
+    pub settings_path: String,
+    pub affected_sessions: usize,
 }
 
 /// Result of probing `cursor-agent status --format json` for the Cursor

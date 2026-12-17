@@ -3,8 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import {
   loadSessionDetailsDiffView,
+  loadSessionDetailsMessageNavFilesOpen,
+  loadSessionDetailsMessageNavOrder,
   loadSessionDetailsSectionOpen,
   useSessionDetailsDiffView,
+  useSessionDetailsMessageNavFilesOpen,
+  useSessionDetailsMessageNavOrder,
   useSessionDetailsSectionOpen,
 } from "./session-details-prefs"
 
@@ -139,6 +143,64 @@ describe("session details prefs", () => {
     it("reads an unknown stored value as inline", () => {
       localStorage.setItem(DIFF_VIEW_KEY, "sideways")
       expect(loadSessionDetailsDiffView()).toBe("unified")
+    })
+  })
+
+  describe("message nav order", () => {
+    const ORDER_KEY = "workspace:session-details:message-nav-order"
+
+    it("lists newest messages first by default", () => {
+      expect(loadSessionDetailsMessageNavOrder()).toBe("desc")
+    })
+
+    it("stores a switch, and every mounted reader follows it", () => {
+      const first = renderHook(() => useSessionDetailsMessageNavOrder())
+      const second = renderHook(() => useSessionDetailsMessageNavOrder())
+      act(() => first.result.current[1]("asc"))
+      expect(first.result.current[0]).toBe("asc")
+      expect(second.result.current[0]).toBe("asc")
+      expect(localStorage.getItem(ORDER_KEY)).toBe("asc")
+    })
+
+    it("follows another window's switch", () => {
+      const { result } = renderHook(() => useSessionDetailsMessageNavOrder())
+      act(() => storedElsewhere(ORDER_KEY, "asc"))
+      expect(result.current[0]).toBe("asc")
+    })
+
+    it("reads an unknown stored value as newest first", () => {
+      localStorage.setItem(ORDER_KEY, "random")
+      expect(loadSessionDetailsMessageNavOrder()).toBe("desc")
+    })
+  })
+
+  describe("message nav files open", () => {
+    const FILES_OPEN_KEY = "workspace:session-details:message-nav-files-open"
+
+    it("expands changed files by default", () => {
+      expect(loadSessionDetailsMessageNavFilesOpen()).toBe(true)
+    })
+
+    it("stores a collapse toggle, and every mounted reader follows it", () => {
+      const first = renderHook(() => useSessionDetailsMessageNavFilesOpen())
+      const second = renderHook(() => useSessionDetailsMessageNavFilesOpen())
+      act(() => first.result.current[1](false))
+      expect(first.result.current[0]).toBe(false)
+      expect(second.result.current[0]).toBe(false)
+      expect(localStorage.getItem(FILES_OPEN_KEY)).toBe("closed")
+    })
+
+    it("follows another window's change", () => {
+      const { result } = renderHook(() =>
+        useSessionDetailsMessageNavFilesOpen()
+      )
+      act(() => storedElsewhere(FILES_OPEN_KEY, "closed"))
+      expect(result.current[0]).toBe(false)
+    })
+
+    it("reads an unknown stored value as expanded", () => {
+      localStorage.setItem(FILES_OPEN_KEY, "invalid")
+      expect(loadSessionDetailsMessageNavFilesOpen()).toBe(true)
     })
   })
 })

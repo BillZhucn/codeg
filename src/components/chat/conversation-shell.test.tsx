@@ -39,7 +39,7 @@ vi.mock("@/components/chat/permission-dialog", async () => {
   }
 })
 vi.mock("@/components/chat/question-dialog", () => ({
-  QuestionDialog: () => null,
+  QuestionDialog: () => <div data-testid="question" />,
 }))
 vi.mock("@/components/chat/ask-question-card", () => ({
   AskQuestionCard: () => null,
@@ -163,6 +163,7 @@ describe("ConversationShell cards below the transcript", () => {
     // them: a plan or a permission request names images as a reply does.
     renderShell({
       defaultPath: "/repo",
+      pendingPermission: { request_id: "p1" } as never,
       pendingPlanApproval: { approval_id: "a1" } as never,
     })
     expect(screen.getByTestId("permission")).toHaveAttribute(
@@ -172,6 +173,41 @@ describe("ConversationShell cards below the transcript", () => {
     expect(screen.getByTestId("plan-approval")).toHaveAttribute(
       "data-root",
       "/repo"
+    )
+  })
+
+  it("omits permission and question wrappers when neither prompt is pending", () => {
+    const { container } = renderShell()
+    expect(screen.queryByTestId("permission")).toBeNull()
+    expect(screen.queryByTestId("question")).toBeNull()
+    expect(container.querySelector(".chat-content-w.px-4.pb-3")).toBeNull()
+  })
+
+  it("aligns PermissionDialog with the chat content column", () => {
+    renderShell({
+      pendingPermission: { request_id: "p1" } as never,
+    })
+    const wrapper = screen.getByTestId("permission").parentElement
+    expect(wrapper).toHaveClass(
+      "mx-auto",
+      "w-full",
+      "chat-content-w",
+      "px-4",
+      "pb-3"
+    )
+  })
+
+  it("aligns QuestionDialog with the chat content column", () => {
+    renderShell({
+      pendingQuestion: { tool_call_id: "q1", question: "Continue?" } as never,
+    })
+    const wrapper = screen.getByTestId("question").parentElement
+    expect(wrapper).toHaveClass(
+      "mx-auto",
+      "w-full",
+      "chat-content-w",
+      "px-4",
+      "pb-3"
     )
   })
 })

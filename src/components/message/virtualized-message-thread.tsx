@@ -45,6 +45,9 @@ const LOAD_OLDER_ROW = Symbol("load-older-row")
  *  `revealFromAbove` brings into view, so it does not land on the edge. */
 const REVEAL_ROOM_REM = 1
 
+/** Hysteresis band (px) before releasing rows kept mounted near the end. */
+const KEEP_MOUNTED_HYSTERESIS_PX = 160
+
 /**
  * The rows `keepMounted` holds near the end of the list: from the first one
  * within the buffer above the viewport to the last — or none, while the end is
@@ -66,9 +69,25 @@ export function rowsKeptNearEnd(view: {
   scrollSize: number
   bufferSize: number
   findItemIndex: (offset: number) => number
+  currentRow?: number | null
+  hysteresisPx?: number
 }): number | null {
-  if (view.offset + view.viewportSize * 2 < view.scrollSize) return null
-  return view.findItemIndex(Math.max(0, view.offset - view.bufferSize))
+  if (view.viewportSize <= 0 || view.scrollSize <= 0) return null
+  const hysteresis =
+    view.currentRow != null
+      ? (view.hysteresisPx ?? KEEP_MOUNTED_HYSTERESIS_PX)
+      : 0
+  if (view.offset + view.viewportSize * 2 + hysteresis < view.scrollSize) {
+    return null
+  }
+  const desired = view.findItemIndex(Math.max(0, view.offset - view.bufferSize))
+  if (view.currentRow == null || desired <= view.currentRow) {
+    return desired
+  }
+  const keepStart = view.findItemIndex(
+    Math.max(0, view.offset - view.bufferSize - hysteresis)
+  )
+  return Math.min(desired, Math.max(view.currentRow, keepStart))
 }
 
 /**
@@ -398,6 +417,7 @@ function VirtualizedMessageThreadImpl<T>({
   // index would point elsewhere once history is paged in above it, or another
   // conversation's items replace these. With `keepLastMounted`, the last
   // item is held too (the rows kept near the end include it already).
+  const keepFromKeyRef = useRef<string | null>(null)
   const [keepFromKey, setKeepFromKey] = useState<string | null>(null)
   const keepMounted = useMemo(() => {
     const last =
@@ -419,17 +439,28 @@ function VirtualizedMessageThreadImpl<T>({
     (offset: number) => {
       const handle = virtualizerHandleRef.current
       if (!handle) return
+      const { items, getItemKey } = itemsRef.current
+      let currentRow: number | null = null
+      if (keepFromKeyRef.current !== null) {
+        for (let i = items.length - 1; i >= 0; i--) {
+          if (getItemKey(items[i]!, i) === keepFromKeyRef.current) {
+            currentRow = i + rowOffsetRef.current
+            break
+          }
+        }
+      }
       const row = rowsKeptNearEnd({
         offset,
         viewportSize: handle.viewportSize,
         scrollSize: handle.scrollSize,
         bufferSize,
         findItemIndex: (at) => handle.findItemIndex(at),
+        currentRow,
       })
-      const { items, getItemKey } = itemsRef.current
       const index = row === null ? -1 : Math.max(0, row - rowOffsetRef.current)
       const item = items[index]
       const key = item === undefined ? null : getItemKey(item, index)
+      keepFromKeyRef.current = key
       setKeepFromKey((current) => (current === key ? current : key))
     },
     [bufferSize]
@@ -462,6 +493,9 @@ function VirtualizedMessageThreadImpl<T>({
     },
     [scheduleViewportTop, updateKeptRows]
   )
+  const handleScrollEnd = useCallback(() => {
+    updateKeptRows(virtualizerHandleRef.current?.scrollOffset ?? 0)
+  }, [updateKeptRows])
 
   // Make the scroll viewport focusable so the browser's native keyboard
   // scrolling (Arrow keys, PageUp/PageDown, Home/End, Space) works — matching
@@ -629,6 +663,7 @@ function VirtualizedMessageThreadImpl<T>({
             shift={shift}
             keepMounted={keepMounted}
             onScroll={handleScroll}
+            onScrollEnd={handleScrollEnd}
             data={rows}
           >
             {renderRow}

@@ -26,6 +26,8 @@ pub use codeg_core::app_error;
 mod app_menu;
 pub mod app_state;
 pub use codeg_base::appimage_env;
+#[cfg(feature = "tauri-runtime")]
+pub mod auto_sync;
 pub mod automation;
 pub mod backgrounds;
 /// Built-in browser. Only its wire types and its grant rules compile in server
@@ -1051,12 +1053,19 @@ mod tauri_app {
                 // one. "Seeded before anything can connect" covers both, and
                 // matches server startup, which seeds before it binds.
                 {
-                    let db_for_shell = app.state::<db::AppDatabase>().conn.clone();
-                    let shell_config = app.state::<ConnectionManager>().terminal_shell_config();
-                    tauri::async_runtime::block_on(async move {
+                    let db_state = app.state::<db::AppDatabase>();
+                    let db_for_shell = db_state.conn.clone();
+                    let manager_state = app.state::<ConnectionManager>();
+                    let shell_config = manager_state.terminal_shell_config();
+                    tauri::async_runtime::block_on(async {
                         crate::commands::system_settings::apply_persisted_terminal_settings(
                             &db_for_shell,
                             &shell_config,
+                        )
+                        .await;
+                        crate::commands::acp::hydrate_antigravity_permission_runtime(
+                            &db_state,
+                            &manager_state,
                         )
                         .await;
                     });
@@ -1122,9 +1131,9 @@ mod tauri_app {
                     tauri::async_runtime::spawn(crate::harness::updates::run(checker));
                 }
 
-                // The SRN account: read the sign-in from the keychain, then
-                // check it online. Background, non-blocking; desktop only.
-                crate::srn::desktop::start(app.handle());
+                // Fork customization: SpaceRing (SRN) account sign-in is disabled
+                // from the desktop UI, so skip keychain reads and online polling
+                // at startup while keeping upstream SRN modules intact.
 
                 // Label worktree folders registered before aliases were seeded at
                 // creation with the branch they have checked out, so the sidebar
@@ -1531,6 +1540,20 @@ mod tauri_app {
                     ));
                 }
 
+                tauri::async_runtime::spawn(
+                    crate::auto_sync::reconcile_codex_activity_startup_task(
+                        app.handle().clone(),
+                    ),
+                );
+
+                if let Some(sync_interval) = crate::auto_sync::auto_sync_interval_from_env() {
+                    let sync_handle = app.handle().clone();
+                    tauri::async_runtime::spawn(crate::auto_sync::auto_sync_task(
+                        sync_handle,
+                        sync_interval,
+                    ));
+                }
+
                 // Automation engine: drives manual + scheduled fires, settles
                 // runs off the event bus, reconciles, and recovers on boot. One
                 // per process; mirrored in `bin/codeg_server.rs`.
@@ -1774,11 +1797,7 @@ mod tauri_app {
                 // reopen.
                 workspace_windows::on_window_event(window, event);
 
-                // The app back in front: the SRN account's online check, if
-                // one is due (at most hourly).
-                if matches!(event, tauri::WindowEvent::Focused(true)) {
-                    crate::srn::desktop::window_focused(window.app_handle());
-                }
+                // Fork customization: skip background SRN online checks on focus.
 
                 // A window's browser tabs die with it: child webviews are
                 // destroyed by the platform, owned windows are closed here.

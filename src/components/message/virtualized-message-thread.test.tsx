@@ -1,5 +1,5 @@
 import type { ReactNode, Ref, RefObject } from "react"
-import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { MessageScrollContextValue } from "@/components/message/message-scroll-context"
 
@@ -395,6 +395,67 @@ describe("VirtualizedMessageThread near the end", () => {
     expect(rowsKeptNearEnd({ ...view, offset: 3_900 })).toBeNull()
     expect(rowsKeptNearEnd({ ...view, offset: 4_000 })).toBe(32)
     expect(rowsKeptNearEnd({ ...view, offset: 400, scrollSize: 900 })).toBe(0)
+  })
+
+  it("applies hysteresis before advancing or dropping kept rows and guards unmeasured sizes", () => {
+    const findItemIndex = vi.fn((offset: number) => Math.floor(offset / 100))
+    const view = {
+      viewportSize: 500,
+      scrollSize: 5_000,
+      bufferSize: 800,
+      findItemIndex,
+    }
+
+    // Unmeasured viewport/scroll dimensions return null without probing items.
+    expect(
+      rowsKeptNearEnd({ ...view, viewportSize: 0, offset: 4_500 })
+    ).toBeNull()
+    expect(
+      rowsKeptNearEnd({ ...view, scrollSize: 0, offset: 4_500 })
+    ).toBeNull()
+    expect(findItemIndex).not.toHaveBeenCalled()
+
+    // Small forward jitter (+110px -> raw index 38) stays anchored on row 37.
+    expect(rowsKeptNearEnd({ ...view, offset: 4_610, currentRow: 37 })).toBe(37)
+    // Advancing past the 160px hysteresis band advances to keepStart (37 -> 38 at +260px).
+    expect(rowsKeptNearEnd({ ...view, offset: 4_760, currentRow: 37 })).toBe(38)
+
+    // Small upward wobble (-100px past 4_000) keeps rows held; >160px lets go.
+    expect(rowsKeptNearEnd({ ...view, offset: 3_900, currentRow: 32 })).toBe(31)
+    expect(
+      rowsKeptNearEnd({ ...view, offset: 3_800, currentRow: 32 })
+    ).toBeNull()
+  })
+
+  it("keeps boundary rows mounted across small scroll jitter near the bottom", async () => {
+    const view = render(<VirtualizedMessageThread items={items} {...props} />)
+    expect(testState.keepMounted).toBeUndefined()
+
+    await act(async () => {
+      testState.scrollOffset = 4_550
+      testState.onScroll?.(4_550)
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+    })
+    expect(testState.keepMounted?.[0]).toBe(37)
+
+    // Small jitter across row 37/38 boundary stays on row 37.
+    await act(async () => {
+      testState.scrollOffset = 4_610
+      testState.onScroll?.(4_610)
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+    })
+    expect(testState.keepMounted).toEqual(
+      Array.from({ length: 13 }, (_, i) => 37 + i)
+    )
+
+    // Leaving the bottom releases kept rows cleanly.
+    await act(async () => {
+      testState.scrollOffset = 1_000
+      testState.onScroll?.(1_000)
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+    })
+    expect(testState.keepMounted).toBeUndefined()
+    view.unmount()
   })
 })
 

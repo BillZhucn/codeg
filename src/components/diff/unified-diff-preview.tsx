@@ -1,6 +1,13 @@
 "use client"
 
-import { Fragment, useMemo, useState } from "react"
+import {
+  Fragment,
+  useEffect,
+  useMemo,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react"
 import { useTranslations } from "next-intl"
 import { Columns2, Rows3 } from "lucide-react"
 import { useActiveFolder } from "@/contexts/active-folder-context"
@@ -660,33 +667,50 @@ const STICKY_RAIL = "sticky left-0 flex shrink-0 bg-background"
  */
 const STICKY_RAIL_TINT = "flex pr-1"
 
-function HunkLines({ rows }: { rows: ParsedDiffRow[] }) {
+function HunkLines({
+  rows,
+  renderLineAfter,
+}: {
+  rows: ParsedDiffRow[]
+  renderLineAfter?: (row: ParsedDiffRow) => ReactNode
+}) {
   return (
     <div className="font-mono text-xs leading-[1.25rem]">
       {rows.map((row, i) => {
         const tint = ROW_CLASS[rowMarker(row)]
+        const extra = renderLineAfter?.(row)
         return (
-          <div key={i} className={cn("flex", tint)}>
-            <span className={STICKY_RAIL}>
-              <span className={cn(STICKY_RAIL_TINT, tint)}>
-                <span className="w-[3.5rem] select-none pr-1 text-right text-muted-foreground/40">
-                  {row.oldLine ?? ""}
-                </span>
-                <span className="w-[3.5rem] select-none pr-1 text-right text-muted-foreground/40">
-                  {row.newLine ?? ""}
-                </span>
-                <span
-                  className={cn(
-                    "w-4 select-none text-center",
-                    SIGN_CLASS[row.sign] ?? ""
-                  )}
-                >
-                  {row.sign === " " ? "" : row.sign}
+          <Fragment key={i}>
+            <div className={cn("flex", tint)}>
+              <span className={STICKY_RAIL}>
+                <span className={cn(STICKY_RAIL_TINT, tint)}>
+                  <span className="w-[3.5rem] select-none pr-1 text-right text-muted-foreground/40">
+                    {row.oldLine ?? ""}
+                  </span>
+                  <span className="w-[3.5rem] select-none pr-1 text-right text-muted-foreground/40">
+                    {row.newLine ?? ""}
+                  </span>
+                  <span
+                    className={cn(
+                      "w-4 select-none text-center",
+                      SIGN_CLASS[row.sign] ?? ""
+                    )}
+                  >
+                    {row.sign === " " ? "" : row.sign}
+                  </span>
                 </span>
               </span>
-            </span>
-            <span className="flex-1 whitespace-pre pr-3">{row.text}</span>
-          </div>
+              <span className="flex-1 whitespace-pre pr-3">{row.text}</span>
+            </div>
+            {extra ? (
+              <div
+                dir="auto"
+                className="sticky left-0 w-[var(--diff-viewport-w,100%)] max-w-full whitespace-normal border-y border-border/60 bg-background/95 px-3 py-2 font-sans text-foreground"
+              >
+                {extra}
+              </div>
+            ) : null}
+          </Fragment>
         )
       })}
     </div>
@@ -694,21 +718,40 @@ function HunkLines({ rows }: { rows: ParsedDiffRow[] }) {
 }
 
 /** Clean file content view for new files (no diff signs, green highlight as added) */
-function NewFileLines({ rows }: { rows: ParsedDiffRow[] }) {
+function NewFileLines({
+  rows,
+  renderLineAfter,
+}: {
+  rows: ParsedDiffRow[]
+  renderLineAfter?: (row: ParsedDiffRow) => ReactNode
+}) {
   return (
     <div className="font-mono text-xs leading-[1.25rem]">
-      {rows.map((row, i) => (
-        <div key={i} className={cn("flex", ROW_CLASS.added)}>
-          <span className={STICKY_RAIL}>
-            <span className={cn(STICKY_RAIL_TINT, ROW_CLASS.added)}>
-              <span className="w-[3.5rem] select-none pr-1 text-right text-muted-foreground/40">
-                {row.newLine ?? i + 1}
+      {rows.map((row, i) => {
+        const extra = renderLineAfter?.(row)
+        return (
+          <Fragment key={i}>
+            <div className={cn("flex", ROW_CLASS.added)}>
+              <span className={STICKY_RAIL}>
+                <span className={cn(STICKY_RAIL_TINT, ROW_CLASS.added)}>
+                  <span className="w-[3.5rem] select-none pr-1 text-right text-muted-foreground/40">
+                    {row.newLine ?? i + 1}
+                  </span>
+                </span>
               </span>
-            </span>
-          </span>
-          <span className="flex-1 whitespace-pre pr-3">{row.text}</span>
-        </div>
-      ))}
+              <span className="flex-1 whitespace-pre pr-3">{row.text}</span>
+            </div>
+            {extra ? (
+              <div
+                dir="auto"
+                className="sticky left-0 w-[var(--diff-viewport-w,100%)] max-w-full whitespace-normal border-y border-border/60 bg-background/95 px-3 py-2 font-sans text-foreground"
+              >
+                {extra}
+              </div>
+            ) : null}
+          </Fragment>
+        )
+      })}
     </div>
   )
 }
@@ -927,6 +970,8 @@ function DiffFileSection({
   clickableFilePath,
   folderPath,
   unbounded,
+  renderLineAfter,
+  forceExpanded = false,
 }: {
   file: ParsedDiffFile
   view: DiffViewMode
@@ -935,9 +980,13 @@ function DiffFileSection({
   clickableFilePath: boolean
   folderPath: string | null
   unbounded: boolean
+  renderLineAfter?: (row: ParsedDiffRow) => ReactNode
+  forceExpanded?: boolean
 }) {
   const t = useTranslations("Folder.diffPreview")
   const [expanded, setExpanded] = useState(false)
+  const [viewportEl, setViewportEl] = useState<HTMLElement | null>(null)
+  const [viewportWidth, setViewportWidth] = useState<number | null>(null)
 
   // Reset the reveal when a new diff reparses to a fresh `file` object at this
   // position: sections are keyed positionally (`file-1`, …), so React reuses
@@ -955,6 +1004,22 @@ function DiffFileSection({
   }
 
   const newFile = isNewFileOnly(file)
+  const needsViewportMeasure = renderLineAfter != null && view !== "split"
+
+  useEffect(() => {
+    if (!needsViewportMeasure || viewportEl == null) return
+    const update = () => {
+      const next = viewportEl.clientWidth
+      if (next > 0) {
+        setViewportWidth((prev) => (prev === next ? prev : next))
+      }
+    }
+    update()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(update)
+    observer.observe(viewportEl)
+    return () => observer.disconnect()
+  }, [needsViewportMeasure, viewportEl])
 
   const totalRows = useMemo(
     () => file.hunks.reduce((sum, hunk) => sum + hunk.rows.length, 0),
@@ -962,7 +1027,7 @@ function DiffFileSection({
   )
   // A large file is capped until the user opts to render the rest. Small files
   // (the common case) keep rendering exactly as before.
-  const capped = !expanded && totalRows > MAX_PREVIEW_ROWS
+  const capped = !expanded && !forceExpanded && totalRows > MAX_PREVIEW_ROWS
   const hunks = useMemo(
     () => (capped ? capHunks(file.hunks, MAX_PREVIEW_ROWS) : file.hunks),
     [capped, file.hunks]
@@ -1036,16 +1101,37 @@ function DiffFileSection({
         // `dir="ltr"` for the same reason the split panes force it: the rows
         // are code, and under `dir="rtl"` the sticky rail would pin itself to
         // the edge the numbers are no longer on.
-        <ScrollArea dir="ltr" x="scroll" y={unbounded ? "hidden" : "scroll"}>
-          <div className="inline-block min-w-full">
+        <ScrollArea
+          dir="ltr"
+          x="scroll"
+          y={unbounded ? "hidden" : "scroll"}
+          onViewportRef={needsViewportMeasure ? setViewportEl : undefined}
+        >
+          <div
+            className="inline-block min-w-full"
+            style={
+              viewportWidth != null && needsViewportMeasure
+                ? ({
+                    "--diff-viewport-w": `${viewportWidth}px`,
+                  } as CSSProperties)
+                : undefined
+            }
+          >
             {newFile
               ? hunks.map((hunk) => (
-                  <NewFileLines key={hunk.key} rows={hunk.rows} />
+                  <NewFileLines
+                    key={hunk.key}
+                    rows={hunk.rows}
+                    renderLineAfter={renderLineAfter}
+                  />
                 ))
               : hunks.map((hunk, hunkIdx) => (
                   <div key={hunk.key}>
                     {hunkIdx > 0 && <HunkSeparator hunk={hunk} />}
-                    <HunkLines rows={hunk.rows} />
+                    <HunkLines
+                      rows={hunk.rows}
+                      renderLineAfter={renderLineAfter}
+                    />
                   </div>
                 ))}
           </div>
@@ -1075,6 +1161,8 @@ export function UnifiedDiffPreview({
   embedded = false,
   unbounded = false,
   hideViewToggle = false,
+  renderLineAfter,
+  forceExpanded = false,
 }: {
   diffText: string
   /** @deprecated No longer used — kept for API compat */
@@ -1108,6 +1196,12 @@ export function UnifiedDiffPreview({
    * together through the same broadcast.
    */
   hideViewToggle?: boolean
+  /** Render an inline annotation (such as a PR review thread) directly after
+   *  the matching unified diff row. */
+  renderLineAfter?: (row: ParsedDiffRow) => ReactNode
+  /** Expand past `MAX_PREVIEW_ROWS` (e.g. when jumping to a review thread deep
+   *  in a long file). */
+  forceExpanded?: boolean
 }) {
   const t = useTranslations("Folder.diffPreview")
   const { activeFolder: folder } = useActiveFolder()
@@ -1170,6 +1264,8 @@ export function UnifiedDiffPreview({
             clickableFilePath={clickableFilePath}
             folderPath={folder?.path ?? null}
             unbounded={unbounded}
+            renderLineAfter={renderLineAfter}
+            forceExpanded={forceExpanded}
           />
         ))}
       </div>

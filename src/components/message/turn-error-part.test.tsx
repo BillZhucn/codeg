@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react"
+import { render, screen, fireEvent } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { describe, expect, it } from "vitest"
 
@@ -45,6 +45,37 @@ describe("a failed turn's line", () => {
     ])
   })
 
+  it("preserves optional turn_error details when present", () => {
+    const adapted = adaptMessageTurn(
+      {
+        id: "turn-3d",
+        role: "system",
+        blocks: [
+          {
+            type: "turn_error",
+            message: "Agent execution error: Output retries exhausted",
+            details:
+              "Model: gemini-flash-worker-agy\nStop reason: STOP_REASON_ERROR (13)",
+          },
+        ],
+        timestamp: "2026-10-10T00:00:00Z",
+      },
+      {
+        attachedResources: "Attached resources",
+        toolCallFailed: "Tool failed",
+        pageHandoffName: () => "",
+      }
+    )
+    expect(adapted.content).toEqual([
+      {
+        type: "turn-error",
+        message: "Agent execution error: Output retries exhausted",
+        details:
+          "Model: gemini-flash-worker-agy\nStop reason: STOP_REASON_ERROR (13)",
+      },
+    ])
+  })
+
   it("renders as a note carrying the agent's words", () => {
     render(
       <NextIntlClientProvider locale="en" messages={enMessages}>
@@ -61,6 +92,39 @@ describe("a failed turn's line", () => {
     )
     expect(screen.getByRole("note")).toHaveTextContent(
       "Turn failed: stream disconnected before completion"
+    )
+  })
+
+  it("keeps diagnostic details collapsed by default and expands on toggle", () => {
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <ContentPartsRenderer
+          parts={[
+            {
+              type: "turn-error",
+              message: "Agent execution error: Output retries exhausted",
+              details:
+                "Model: gemini-flash-worker-agy\nStop reason: STOP_REASON_ERROR (13)",
+            },
+          ]}
+          role="system"
+        />
+      </NextIntlClientProvider>
+    )
+    expect(screen.getByRole("note")).toHaveTextContent(
+      "Turn failed: Agent execution error: Output retries exhausted"
+    )
+    const toggle = screen.getByRole("button", { name: "Diagnostic details" })
+    expect(toggle).toHaveAttribute("aria-expanded", "false")
+    expect(screen.queryByTestId("turn-error-details")).toBeNull()
+
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute("aria-expanded", "true")
+    expect(screen.getByTestId("turn-error-details")).toHaveTextContent(
+      "Model: gemini-flash-worker-agy"
+    )
+    expect(screen.getByTestId("turn-error-details")).toHaveTextContent(
+      "Stop reason: STOP_REASON_ERROR (13)"
     )
   })
 

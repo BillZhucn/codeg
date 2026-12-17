@@ -38,7 +38,8 @@ mod tests {
     #[test]
     fn log_emitter_sends_records_on_the_append_channel() {
         let broadcaster = Arc::new(WebEventBroadcaster::new());
-        let mut rx = broadcaster.subscribe();
+        let mut state_rx = broadcaster.subscribe();
+        let mut log_rx = broadcaster.subscribe_logs();
         let emit = log_emit_fn(EventEmitter::test_web_only(broadcaster.clone()));
         emit(&hub::LogRecord {
             seq: 1,
@@ -49,10 +50,14 @@ mod tests {
             fields: Default::default(),
             spans: Vec::new(),
         });
-        let evt = rx.try_recv().expect("append event delivered");
+        let evt = log_rx.try_recv().expect("append event delivered");
         assert_eq!(evt.channel, LOG_APPENDED_EVENT);
         let payload = &*evt.payload;
         assert_eq!(payload["message"], "boom");
         assert_eq!(payload["level"], "ERROR");
+        assert!(
+            state_rx.try_recv().is_err(),
+            "diagnostic log events must not enter the state broadcast ring"
+        );
     }
 }

@@ -7,7 +7,15 @@ import {
   vi,
   type Mock,
 } from "vitest"
-import { WebTransport } from "./web-transport"
+import { WebTransport as RawWebTransport } from "./web-transport"
+
+const createdTransports: RawWebTransport[] = []
+class WebTransport extends RawWebTransport {
+  constructor(baseUrl: string) {
+    super(baseUrl)
+    createdTransports.push(this)
+  }
+}
 
 // Minimal controllable WebSocket stand-in: records instances and lets the test
 // drive the lifecycle (open / __ready__ frame / drop) deterministically. The
@@ -69,6 +77,9 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  while (createdTransports.length > 0) {
+    createdTransports.pop()?.destroy()
+  }
   vi.unstubAllGlobals()
   vi.useRealTimers()
   localStorage.clear()
@@ -536,5 +547,163 @@ describe("WebTransport opened without any credential", () => {
     t.destroy()
     await vi.advanceTimersByTimeAsync(60_000)
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("WebTransport keepalive, lag resync, wakeup, and proxy auth", () => {
+  it("sends ping every 20s and stays connected while pong frames arrive", async () => {
+    const { t, ws } = connectReady()
+
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(ws.sent).toContain(JSON.stringify({ action: "ping" }))
+    ws.onmessage?.({ data: JSON.stringify({ type: "pong" }) })
+
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(
+      ws.sent.filter((f) => f === JSON.stringify({ action: "ping" }))
+    ).toHaveLength(2)
+    ws.onmessage?.({ data: JSON.stringify({ type: "pong" }) })
+
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(t.getConnectionSnapshot()).toBe("connected")
+    expect(fetchMock).not.toHaveBeenCalled()
+    t.destroy()
+  })
+
+  it("tears down a silent socket at 55s and probes /api/health to reconnect", async () => {
+    const { t, ws } = connectReady()
+    const onReconnect = vi.fn()
+    t.onReconnect(onReconnect)
+    fetchMock.mockResolvedValue(ok200())
+
+    await vi.advanceTimersByTimeAsync(55_000)
+
+    expect(ws.readyState).toBe(MockWebSocket.CLOSED)
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://localhost/api/health",
+      expect.objectContaining({ method: "POST", redirect: "manual" })
+    )
+    const ws2 = lastWs()
+    expect(ws2).not.toBe(ws)
+    ws2.open()
+    ws2.ready()
+    expect(t.getConnectionSnapshot()).toBe("connected")
+    expect(onReconnect).toHaveBeenCalledTimes(1)
+    t.destroy()
+  })
+
+  it("fires reconnect callbacks on __lagged__ without dropping the socket", () => {
+    const { t, ws } = connectReady()
+    const onReconnect = vi.fn()
+    t.onReconnect(onReconnect)
+
+    ws.onmessage?.({
+      data: JSON.stringify({ channel: "__lagged__", payload: null }),
+    })
+
+    expect(onReconnect).toHaveBeenCalledTimes(1)
+    expect(t.getConnectionSnapshot()).toBe("connected")
+    expect(ws.readyState).toBe(MockWebSocket.OPEN)
+    t.destroy()
+  })
+
+  it("bypasses long backoff immediately on online / visibility wakeup while reconnecting", async () => {
+    const { t, ws } = connectReady()
+    fetchMock.mockRejectedValue(new TypeError("offline"))
+
+    ws.drop()
+    await vi.advanceTimersByTimeAsync(1_000) // fail 1 -> schedules 2s
+    await vi.advanceTimersByTimeAsync(2_000) // fail 2 -> schedules 4s
+    await vi.advanceTimersByTimeAsync(4_000) // fail 3 -> schedules 8s
+    expect(t.getConnectionSnapshot()).toBe("reconnecting")
+    const callsBeforeWake = fetchMock.mock.calls.length
+
+    fetchMock.mockResolvedValue(ok200())
+    window.dispatchEvent(new Event("online"))
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(fetchMock.mock.calls.length).toBe(callsBeforeWake + 1)
+    const ws2 = lastWs()
+    ws2.open()
+    ws2.ready()
+    expect(t.getConnectionSnapshot()).toBe("connected")
+    t.destroy()
+  })
+
+  it("probes an OPEN socket quiet >10s on visibilitychange and tears down if no frame arrives in 5s", async () => {
+    const { t, ws } = connectReady()
+    fetchMock.mockResolvedValue(ok200())
+
+    await vi.advanceTimersByTimeAsync(15_000)
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    })
+    document.dispatchEvent(new Event("visibilitychange"))
+
+    expect(ws.sent).toContain(JSON.stringify({ action: "ping" }))
+    // No pong arrives within 5s (half-open Tailscale / mobile socket).
+    await vi.advanceTimersByTimeAsync(5_000)
+
+    expect(ws.readyState).toBe(MockWebSocket.CLOSED)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const ws2 = lastWs()
+    expect(ws2).not.toBe(ws)
+    ws2.open()
+    ws2.ready()
+    expect(t.getConnectionSnapshot()).toBe("connected")
+    t.destroy()
+  })
+
+  it("keeps an OPEN socket alive on visibilitychange when pong arrives within 5s", async () => {
+    const { t, ws } = connectReady()
+
+    await vi.advanceTimersByTimeAsync(15_000)
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    })
+    document.dispatchEvent(new Event("visibilitychange"))
+    expect(ws.sent).toContain(JSON.stringify({ action: "ping" }))
+
+    await vi.advanceTimersByTimeAsync(2_000)
+    ws.onmessage?.({ data: JSON.stringify({ type: "pong" }) })
+    await vi.advanceTimersByTimeAsync(5_000)
+
+    expect(ws.readyState).toBe(MockWebSocket.OPEN)
+    expect(t.getConnectionSnapshot()).toBe("connected")
+    expect(fetchMock).not.toHaveBeenCalled()
+    t.destroy()
+  })
+
+  it("marks proxyUnauthorized on HTTP 403 when proxy-authenticated or on opaqueredirect", async () => {
+    localStorage.removeItem("codeg_token")
+    localStorage.setItem("codeg_proxy_auth", "1")
+    const { t, ws } = connectReady()
+    fetchMock.mockResolvedValue({
+      status: 403,
+      ok: false,
+      headers: new Headers(),
+      json: async () => ({}),
+    })
+
+    ws.drop()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(t.getConnectionSnapshot()).toBe("proxyUnauthorized")
+    t.destroy()
+
+    localStorage.setItem("codeg_token", "tok")
+    const { t: t2, ws: ws2 } = connectReady()
+    fetchMock.mockResolvedValue({
+      type: "opaqueredirect",
+      status: 0,
+      ok: false,
+      headers: new Headers(),
+      json: async () => ({}),
+    })
+    ws2.drop()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(t2.getConnectionSnapshot()).toBe("proxyUnauthorized")
+    t2.destroy()
   })
 })

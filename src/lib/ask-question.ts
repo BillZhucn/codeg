@@ -594,9 +594,45 @@ function parseOutcomeJson(output: string): AskQuestionOutcome | null {
  * the fallback, selections are split on ", " (lossy for a label containing a
  * comma — the structured envelope keeps such a label intact as one array entry).
  */
-export function parseAskQuestionOutcome(
+function extractWrappedOutcomeText(output: string): string | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(output)
+  } catch {
+    return null
+  }
+  const top = asRecord(parsed)
+  if (!top) return null
+  const result = asRecord(top.result)
+  const resultOk = result ? (asRecord(result.Ok) ?? asRecord(result.ok)) : null
+  for (const record of [top, result, resultOk]) {
+    if (!record) continue
+    if (typeof record.output === "string" && record.output.trim()) {
+      return record.output
+    }
+    if (Array.isArray(record.content)) {
+      const text = record.content
+        .map((block) => {
+          const item = asRecord(block)
+          if (!item || item.type !== "text" || typeof item.text !== "string") {
+            return null
+          }
+          return item.text
+        })
+        .filter(
+          (part): part is string => part != null && part.trim().length > 0
+        )
+        .join("\n")
+      if (text) return text
+    }
+  }
+  return null
+}
+
+function parseAskQuestionOutcomeInner(
   output: string | null | undefined,
-  questions?: readonly AskQuestion[]
+  questions: readonly AskQuestion[] | undefined,
+  depth: number
 ): AskQuestionOutcome | null {
   if (!output || !output.trim()) return null
 
@@ -606,6 +642,13 @@ export function parseAskQuestionOutcome(
 
   const fromJson = parseOutcomeJson(body)
   if (fromJson) return fromJson
+
+  if (depth < 2) {
+    const unwrapped = extractWrappedOutcomeText(body)
+    if (unwrapped) {
+      return parseAskQuestionOutcomeInner(unwrapped, questions, depth + 1)
+    }
+  }
 
   // qodercli / claude-code's native AskUserQuestion sentences (see
   // `parseAnsweredSentence`) — before the line-based fallback, whose
@@ -646,6 +689,13 @@ export function parseAskQuestionOutcome(
     }
   }
   return { declined: false, answers }
+}
+
+export function parseAskQuestionOutcome(
+  output: string | null | undefined,
+  questions?: readonly AskQuestion[]
+): AskQuestionOutcome | null {
+  return parseAskQuestionOutcomeInner(output, questions, 0)
 }
 
 /**

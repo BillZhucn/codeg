@@ -33,6 +33,38 @@ pub fn app_update_state(state: tauri::State<'_, AppUpdateStateHandle>) -> AppUpd
     update_state::snapshot(state.inner())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopUpdateCheckResult {
+    pub current_version: String,
+    pub update: Option<crate::update::version::ForkReleaseOffer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_update: Option<crate::update::version::UpstreamReleaseNotice>,
+}
+
+/// Check the personal fork (`BillZhucn/codeg`) for downloadable releases and
+/// the upstream repository (`spacering-net/codeg`) for new upstream releases.
+#[tauri::command]
+pub async fn check_fork_updates(
+    upstream_base_version: Option<String>,
+) -> Result<DesktopUpdateCheckResult, AppCommandError> {
+    use crate::update::version;
+
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let base = upstream_base_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(version::FORK_UPSTREAM_BASE_VERSION);
+
+    let outcome = version::check_fork_and_upstream_releases(&current_version, base).await?;
+    Ok(DesktopUpdateCheckResult {
+        current_version,
+        update: outcome.update,
+        upstream_update: outcome.upstream_update,
+    })
+}
+
 /// Begin (or attach to) a download+install of the available update. Returns
 /// immediately with the current snapshot; the work runs detached and reports
 /// progress via the `app_update_state` event.

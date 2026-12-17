@@ -178,6 +178,11 @@ export const ChatInput = memo(function ChatInput({
   // and is bounded: `selectors_ready` fires on every establishment path whether
   // or not the agent has any commands, so this can never hang on a spinner.
   const commandsLoading = isConnecting || selectorsLoading
+  // Connected, but the session behind it is still being set up (the backend
+  // reports `connected` before `session/*` answers — a long resume can take a
+  // minute). The composer is disabled meanwhile, so it must not invite a send
+  // with "Send a message" and then ignore Enter: it reads as still connecting.
+  const sessionInitializing = isConnected && selectorsLoading
 
   // Active/historical conversations dock the composer at the very bottom of the
   // message list. The attached folder/branch selector row now sits at the
@@ -261,7 +266,7 @@ export const ChatInput = memo(function ChatInput({
         onInjectConsumed={onInjectConsumed}
         conversationId={conversationId}
         placeholder={
-          isConnecting
+          isConnecting || (sessionInitializing && !allowOfflineCompose)
             ? t("connecting")
             : isPrompting
               ? t("agentResponding", { agent: agentName ?? "Agent" })

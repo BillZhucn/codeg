@@ -40,12 +40,14 @@ use serde::Deserialize;
 use super::auth::ResolvedAuth;
 use super::deliver::{ForgePr, NewPullRequest};
 use super::{
-    sanitize_web_url, scan_timestamp, truncate_chars, urlencode_query, validate_state_filter,
-    ForgeChangeDetail, ForgeChangedFile, ForgeChangedFileList, ForgeCheck, ForgeCheckList,
-    ForgeCheckState, ForgeCheckSummary, ForgeCheckSummaryList, ForgeComment, ForgeCommentList, ForgeError, ForgeFileStatus, ForgeIssueList,
-    ForgeIssueRow, ForgeItemKind, ForgeLabel, ForgeLabelList, ForgeMergeMethod, ForgeMergeOptions,
-    ForgeMergeStrategy, ForgeStateAction, ForgeTab, ListIssuesRequest, OpenItemsScan,
-    ResolvedNewIssue, ScanCursor, BODY_CAP, LABEL_PAGE_SIZE, SCAN_MAX_PAGES,
+    cap_diff_hunk, sanitize_web_url, scan_timestamp, truncate_chars, urlencode_query,
+    validate_state_filter, ForgeChangeDetail, ForgeChangedFile, ForgeChangedFileList, ForgeCheck,
+    ForgeCheckList, ForgeCheckState, ForgeCheckSummary, ForgeCheckSummaryList, ForgeComment,
+    ForgeCommentList, ForgeError, ForgeFileStatus, ForgeIssueList, ForgeIssueRow, ForgeItemKind,
+    ForgeLabel, ForgeLabelList, ForgeMergeMethod, ForgeMergeOptions, ForgeMergeStrategy,
+    ForgeReview, ForgeReviewActivity, ForgeReviewComment, ForgeReviewThread, ForgeReviewVerdict,
+    ForgeStateAction, ForgeTab, ListIssuesRequest, OpenItemsScan, ResolvedNewIssue, ScanCursor,
+    BODY_CAP, LABEL_PAGE_SIZE, SCAN_MAX_PAGES,
 };
 
 // ── reads ───────────────────────────────────────────────────────────────────
@@ -504,6 +506,219 @@ pub async fn change_detail(
         // this panel can act on.
         workflow_approval: None,
         review,
+    })
+}
+
+const MAX_GITEA_REVIEW_COMMENTS_FETCH: usize = 20;
+
+#[derive(Debug, Deserialize)]
+struct RawGtUser {
+    #[serde(default)]
+    login: String,
+    #[serde(default)]
+    avatar_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGtReview {
+    id: i64,
+    #[serde(default)]
+    user: Option<RawGtUser>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    dismissed: bool,
+    #[serde(default)]
+    submitted_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    comments_count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGtReviewComment {
+    id: i64,
+    #[serde(default)]
+    user: Option<RawGtUser>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    diff_hunk: Option<String>,
+    #[serde(default)]
+    position: Option<i64>,
+    #[serde(default)]
+    original_position: Option<i64>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    resolver: Option<RawGtUser>,
+}
+
+fn gt_review_verdict(state: &str, dismissed: bool) -> Option<ForgeReviewVerdict> {
+    if dismissed {
+        return Some(ForgeReviewVerdict::Dismissed);
+    }
+    match state {
+        "APPROVED" => Some(ForgeReviewVerdict::Approved),
+        "REQUEST_CHANGES" => Some(ForgeReviewVerdict::ChangesRequested),
+        "COMMENT" => Some(ForgeReviewVerdict::Commented),
+        _ => None,
+    }
+}
+
+/// Pull request reviews and per-review line comments for Gitea/Forgejo.
+pub async fn change_reviews(
+    auth: &ResolvedAuth,
+    owner_repo: &str,
+    number: i64,
+) -> Result<ForgeReviewActivity, ForgeError> {
+    let repo = repo_ref(owner_repo)?;
+    require_number(number)?;
+    let url = format!(
+        "{}/repos/{repo}/pulls/{number}/reviews?limit=50&page=1",
+        auth.api_base
+    );
+    let resp = api_get(auth, &url).await?;
+    let mut partial = has_next_link(resp.headers());
+    let raw_reviews: Vec<RawGtReview> = resp
+        .json()
+        .await
+        .map_err(|e| ForgeError::Network(format!("bad reviews payload: {e}")))?;
+
+    let mut reviews = Vec::new();
+    let mut threads = Vec::new();
+    let mut fetched_comment_reviews = 0usize;
+
+    for r in raw_reviews {
+        let Some(verdict) = gt_review_verdict(&r.state, r.dismissed) else {
+            continue;
+        };
+        let review_id = r.id.to_string();
+        let (author, author_avatar) = match r.user {
+            Some(user) => (
+                ForgeComment::author_name(Some(user.login)),
+                user.avatar_url.as_deref().and_then(sanitize_web_url),
+            ),
+            None => (None, None),
+        };
+        reviews.push(ForgeReview {
+            id: review_id.clone(),
+            author,
+            author_avatar,
+            verdict,
+            body: truncate_chars(r.body.as_deref().unwrap_or_default(), BODY_CAP),
+            submitted_at: r.submitted_at,
+            html_url: r.html_url.as_deref().and_then(sanitize_web_url),
+        });
+
+        if r.comments_count > 0 {
+            if fetched_comment_reviews >= MAX_GITEA_REVIEW_COMMENTS_FETCH {
+                partial = true;
+                continue;
+            }
+            fetched_comment_reviews += 1;
+            let comments_url = format!(
+                "{}/repos/{repo}/pulls/{number}/reviews/{}/comments",
+                auth.api_base, r.id
+            );
+            match api_get(auth, &comments_url).await {
+                Ok(c_resp) => {
+                    let list: Vec<RawGtReviewComment> = c_resp.json().await.map_err(|e| {
+                        ForgeError::Network(format!("bad review comments payload: {e}"))
+                    })?;
+                    for c in list {
+                        let Some(path) = c.path.filter(|p| !p.trim().is_empty()) else {
+                            continue;
+                        };
+                        let (c_author, c_avatar) = match c.user {
+                            Some(user) => (
+                                ForgeComment::author_name(Some(user.login)),
+                                user.avatar_url.as_deref().and_then(sanitize_web_url),
+                            ),
+                            None => (None, None),
+                        };
+                        let resolved_by = c
+                            .resolver
+                            .and_then(|u| ForgeComment::author_name(Some(u.login)));
+                        let is_resolved = resolved_by.is_some();
+                        // Gitea sets `position` for right-side (new) lines and
+                        // leaves `position == 0` while putting deleted-line
+                        // numbers in `original_position`. Treat <= 0 as absent.
+                        let pos = c.position.filter(|&p| p > 0);
+                        let orig_pos = c.original_position.filter(|&p| p > 0);
+                        let (line, side, is_outdated) = if let Some(new_line) = pos {
+                            (Some(new_line), Some("right".to_string()), false)
+                        } else if let Some(old_line) = orig_pos {
+                            (Some(old_line), Some("left".to_string()), false)
+                        } else {
+                            (None, None, true)
+                        };
+                        let diff_hunk = c
+                            .diff_hunk
+                            .as_deref()
+                            .map(cap_diff_hunk)
+                            .filter(|s| !s.is_empty());
+                        let comment_id = c.id.to_string();
+                        threads.push(ForgeReviewThread {
+                            id: format!("gt-thread-{}", c.id),
+                            path,
+                            line,
+                            start_line: None,
+                            original_line: orig_pos,
+                            side,
+                            is_resolved,
+                            resolved_by,
+                            is_outdated,
+                            diff_hunk: diff_hunk.clone(),
+                            review_id: Some(review_id.clone()),
+                            comments: vec![ForgeReviewComment {
+                                id: comment_id,
+                                author: c_author,
+                                author_avatar: c_avatar,
+                                body: truncate_chars(
+                                    c.body.as_deref().unwrap_or_default(),
+                                    BODY_CAP,
+                                ),
+                                updated_at: ForgeComment::edited_at(
+                                    c.created_at.as_deref(),
+                                    c.updated_at,
+                                ),
+                                created_at: c.created_at,
+                                html_url: c.html_url.as_deref().and_then(sanitize_web_url),
+                                review_id: Some(review_id.clone()),
+                                diff_hunk,
+                            }],
+                        });
+                    }
+                }
+                Err(
+                    ForgeError::Auth(_)
+                    | ForgeError::NotFound
+                    | ForgeError::Api {
+                        status: 400..=499,
+                        ..
+                    },
+                ) => {
+                    partial = true;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    Ok(ForgeReviewActivity {
+        reviews,
+        threads,
+        partial,
     })
 }
 
@@ -2992,5 +3207,125 @@ mod check_summary_tests {
         assert_eq!(list.items[0].verdict, None, "no statuses: present and empty");
 
         assert!(!check_summaries(&auth, "acme/app", &[3, 4]).await.available, "nothing readable");
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use axum::routing::get;
+    use axum::Json;
+
+    use super::*;
+
+    fn auth_for(api_base: String) -> ResolvedAuth {
+        ResolvedAuth {
+            provider: super::super::ForgeProvider::Gitea,
+            server_host: "gitea.test".into(),
+            api_base,
+            account_id: "acc-test".into(),
+            username: "alice".into(),
+            avatar_url: None,
+            token: "tok-test".into(),
+            scopes: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_gitea_reviews_and_review_comments() {
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/repos/acme/app/pulls/4/reviews",
+                get(|| async {
+                    Json(serde_json::json!([
+                        {
+                            "id": 31,
+                            "user": { "login": "bob", "avatar_url": "https://gitea.test/bob.png" },
+                            "body": "Check bounds",
+                            "state": "REQUEST_CHANGES",
+                            "dismissed": false,
+                            "submitted_at": "2026-12-10T10:00:00Z",
+                            "html_url": "https://gitea.test/acme/app/pulls/4#pullrequestreview-31",
+                            "comments_count": 1
+                        },
+                        {
+                            "id": 32,
+                            "user": { "login": "carol" },
+                            "body": "",
+                            "state": "PENDING",
+                            "dismissed": false,
+                            "comments_count": 0
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/api/v1/repos/acme/app/pulls/4/reviews/31/comments",
+                get(|| async {
+                    Json(serde_json::json!([
+                        {
+                            "id": 401,
+                            "user": { "login": "bob" },
+                            "body": "Avoid panic here",
+                            "path": "src/lib.rs",
+                            "diff_hunk": "@@ -1,2 +1,2 @@\n+unwrap()",
+                            "position": 12,
+                            "original_position": 10,
+                            "created_at": "2026-12-10T09:58:00Z",
+                            "updated_at": "2026-12-10T09:58:00Z",
+                            "html_url": "https://gitea.test/acme/app/pulls/4#issuecomment-401",
+                            "resolver": { "login": "alice" }
+                        },
+                        {
+                            "id": 402,
+                            "user": { "login": "bob" },
+                            "body": "Old deleted line note",
+                            "path": "src/lib.rs",
+                            "diff_hunk": "@@ -22,3 +22,2 @@\n-removed",
+                            "position": 0,
+                            "original_position": 24,
+                            "created_at": "2026-12-10T09:59:00Z",
+                            "updated_at": "2026-12-10T09:59:00Z"
+                        },
+                        {
+                            "id": 403,
+                            "user": { "login": "bob" },
+                            "body": "Outdated note without position",
+                            "path": "src/lib.rs",
+                            "diff_hunk": "@@ -1,2 +1,2 @@\n-gone",
+                            "position": 0,
+                            "original_position": 0,
+                            "created_at": "2026-12-10T10:00:00Z",
+                            "updated_at": "2026-12-10T10:00:00Z"
+                        }
+                    ]))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let auth = auth_for(format!("http://{addr}/api/v1"));
+
+        let activity = change_reviews(&auth, "acme/app", 4).await.expect("reviews");
+        assert!(!activity.partial);
+        assert_eq!(activity.reviews.len(), 1);
+        assert_eq!(activity.reviews[0].verdict, ForgeReviewVerdict::ChangesRequested);
+        assert_eq!(activity.threads.len(), 3);
+        assert_eq!(activity.threads[0].path, "src/lib.rs");
+        assert_eq!(activity.threads[0].line, Some(12));
+        assert_eq!(activity.threads[0].original_line, Some(10));
+        assert_eq!(activity.threads[0].side.as_deref(), Some("right"));
+        assert!(!activity.threads[0].is_outdated);
+        assert!(activity.threads[0].is_resolved);
+        assert_eq!(activity.threads[0].resolved_by.as_deref(), Some("alice"));
+
+        assert_eq!(activity.threads[1].line, Some(24));
+        assert_eq!(activity.threads[1].original_line, Some(24));
+        assert_eq!(activity.threads[1].side.as_deref(), Some("left"));
+        assert!(!activity.threads[1].is_outdated);
+
+        assert_eq!(activity.threads[2].line, None);
+        assert_eq!(activity.threads[2].original_line, None);
+        assert_eq!(activity.threads[2].side, None);
+        assert!(activity.threads[2].is_outdated);
     }
 }

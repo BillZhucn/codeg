@@ -43,6 +43,10 @@ pub struct LiveMessage {
     /// instead of meeting a block kind it cannot decode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_error: Option<String>,
+    /// Optional collapsible diagnostic lines attached to `turn_error` (e.g.
+    /// failure model and `stop_reason` extracted from Antigravity trajectories).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_error_details: Option<String>,
 }
 
 /// 流式 turn 的内容块。事件按到达顺序追加。
@@ -276,6 +280,10 @@ pub struct SessionState {
     /// the elicitation handler before it replies, taken by the update that
     /// settles the call; per-turn, like `active_tool_calls`.
     pub qoder_ask_replies: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// Answers resolved via `elicitation/create` for an Antigravity `ask_question`
+    /// call whose stream `tool_call_update` omits `rawOutput`. Popped when the
+    /// call reaches a terminal status so live cards render the chosen answer.
+    pub antigravity_ask_outcomes: BTreeMap<String, String>,
     /// The tool calls codeg matched a permission card to itself, because the
     /// agent's request named its own id instead of the call's (MiniMax Code,
     /// see `connection::minimax_gated_tool_call_id`). An agent asks about a
@@ -500,6 +508,10 @@ pub struct SessionState {
     /// launch; `None` for any other agent, or one that runs on a key, a
     /// gateway or another provider.
     pub usage_limits_binding: Option<crate::usage_limits::PassiveBinding>,
+    /// Antigravity CLI home/overrides resolved at session startup so completed
+    /// Antigravity turns can trigger a debounced `agy usage --json` refresh.
+    pub antigravity_usage_location:
+        Option<crate::usage_limits::sources::antigravity::AntigravityLocation>,
     /// Pi's native `enabledModels` scope for this launch. The ACP adapter
     /// advertises every authenticated model, so the connection layer applies
     /// this Pi-only preference before publishing the model selector.
@@ -623,6 +635,11 @@ pub struct SessionState {
     /// Exposed on `to_snapshot()` so clients that reconnect after missing the
     /// live `AcpEvent::Error` can still surface the latest agent failure.
     pub last_error: Option<SessionLastError>,
+
+    /// Backend-only reason captured when a session handshake aborts cleanly
+    /// (`Ok(())`) without emitting `SessionStarted` or populating `last_error`
+    /// (e.g. `SessionLoadFailed` or `"Authentication required"`).
+    pub handshake_abort_reason: Option<String>,
 
     /// Single-fire signal that fires when `SessionStarted` applies (i.e.
     /// `external_id` transitioned from None → Some). `ConnectionManager::
@@ -838,14 +855,21 @@ pub struct SessionState {
     pub last_turn_progress: Option<DelegationProgress>,
 
     /// The just-completed turn's failure, in the agent's words: the
-    /// `LiveMessage::turn_error` a terminal `SessionFailure` set while it ran,
-    /// captured at TurnComplete beside `last_assistant_text`. An adapter that
-    /// reports a failed turn this way still ends it `end_turn` (claude-agent-acp
-    /// for a used-up window, an overloaded API, and from 0.117.1 a 403), so the
-    /// lifecycle subscriber reads this to resolve a delegation child as failed
-    /// rather than as an empty success. Backend-internal, like
-    /// `last_assistant_text`.
+    /// `LiveMessage::turn_error` (or fallback summary when `title` is empty)
+    /// a terminal `SessionFailure` set while it ran, captured at TurnComplete
+    /// beside `last_assistant_text`. An adapter that reports a failed turn this
+    /// way still ends it `end_turn` (claude-agent-acp for a used-up window, an
+    /// overloaded API, and from 0.117.1 a 403), so the lifecycle subscriber
+    /// reads this to resolve a delegation child as failed rather than as an
+    /// empty success. Backend-internal, like `last_assistant_text`.
     pub last_turn_error: Option<String>,
+
+    /// Terminal `SessionFailure` reason observed during the currently running
+    /// turn (`severity == "error"` while `turn_in_flight`), cleared on turn start
+    /// and moved into [`Self::last_turn_error`] at `TurnComplete` so even a
+    /// blank-title terminal failure cannot be swallowed as an empty success.
+    /// Backend-internal; not serialized.
+    pub current_turn_failure: Option<String>,
 
     /// The in-flight user prompt for the current turn, captured from
     /// `AcpEvent::UserMessage` and cleared on `TurnComplete` (alongside
@@ -1079,6 +1103,7 @@ impl SessionState {
             live_message: None,
             active_tool_calls: BTreeMap::new(),
             qoder_ask_replies: BTreeMap::new(),
+            antigravity_ask_outcomes: BTreeMap::new(),
             permission_matched_calls: BTreeSet::new(),
             pending_permission: None,
             pending_question: None,
@@ -1105,6 +1130,7 @@ impl SessionState {
             trae_pat_sign_in: false,
             antigravity_auth_method: None,
             usage_limits_binding: None,
+            antigravity_usage_location: None,
             pi_enabled_model_patterns: None,
             prompt_capabilities: None,
             fork_supported: false,
@@ -1128,6 +1154,7 @@ impl SessionState {
             composer_mode_touched: false,
             selection_finalized: false,
             last_error: None,
+            handshake_abort_reason: None,
             session_started_tx: None,
             event_seq: 0,
             last_activity_at: Utc::now(),
@@ -1156,6 +1183,7 @@ impl SessionState {
             last_turn_completed_at: None,
             last_turn_progress: None,
             last_turn_error: None,
+            current_turn_failure: None,
             pending_user_message: None,
             pending_user_message_started_at: None,
             turn_in_flight: false,
@@ -1440,6 +1468,8 @@ impl SessionState {
                     // new error scope, so stale recoverable errors must not be
                     // resurrected by a later snapshot attach.
                     self.last_error = None;
+                    self.current_turn_failure = None;
+                    self.last_turn_error = None;
                     // ...and a new turn starts from an empty live message, as
                     // the reducer's does here. Anything in it now arrived
                     // between turns, which no client rendered: left in place it
@@ -1810,8 +1840,10 @@ impl SessionState {
                 if self.turn_in_flight || self.live_message.is_some() {
                     self.last_assistant_text = None;
                     self.last_turn_progress = self.turn_progress();
-                    self.last_turn_error =
-                        self.live_message.as_ref().and_then(|live| live.turn_error.clone());
+                    self.last_turn_error = self
+                        .current_turn_failure
+                        .take()
+                        .or_else(|| self.live_message.as_ref().and_then(|live| live.turn_error.clone()));
                     self.last_turn_completed_at = Some(Utc::now());
                 }
                 if let Some(live) = self.live_message.as_ref() {
@@ -1844,6 +1876,7 @@ impl SessionState {
                 self.live_message = None;
                 self.active_tool_calls.clear();
                 self.qoder_ask_replies.clear();
+                self.antigravity_ask_outcomes.clear();
                 self.permission_matched_calls.clear();
                 // The turn's user prompt is no longer "in flight" — the
                 // assistant reply is done and the transcript is the source of
@@ -1937,6 +1970,8 @@ impl SessionState {
                 for failure in self.session_failures.values_mut() {
                     failure.resolved = true;
                 }
+                self.current_turn_failure = None;
+                self.last_turn_error = None;
             }
             AcpEvent::ConversationLinked {
                 conversation_id,
@@ -2157,7 +2192,11 @@ impl SessionState {
                     // the same way for the clients already watching).
                     if record.echoed_in_reply && record.severity == "error" {
                         if let Some(live) = self.live_message.as_mut() {
-                            drop_echoed_failure_text(&mut live.content, &record.title, false);
+                            let echoed = record
+                                .echoed_reply_text
+                                .as_deref()
+                                .unwrap_or(&record.title);
+                            drop_echoed_failure_text(&mut live.content, echoed, false);
                         }
                     }
                     // A terminal record told during the turn closes it: the
@@ -2166,8 +2205,29 @@ impl SessionState {
                     // does not lose it. A blank title is left to the clients,
                     // which word it from the category.
                     let title = record.title.trim();
-                    if record.severity == "error" && self.turn_in_flight && !title.is_empty() {
-                        self.ensure_live_message().turn_error = Some(title.to_string());
+                    if record.severity == "error" && self.turn_in_flight {
+                        let details = record
+                            .details
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let category = record.category.trim();
+                        let failure_reason = if !title.is_empty() {
+                            title.to_string()
+                        } else if let Some(detail_text) = details.as_deref() {
+                            detail_text.to_string()
+                        } else if !category.is_empty() {
+                            format!("Agent turn failed ({category})")
+                        } else {
+                            "Agent turn failed".to_string()
+                        };
+                        self.current_turn_failure = Some(failure_reason);
+                        if !title.is_empty() {
+                            let live = self.ensure_live_message();
+                            live.turn_error = Some(title.to_string());
+                            live.turn_error_details = details;
+                        }
                     }
                     self.session_failures
                         .insert(record.id.clone(), record.clone());
@@ -2220,6 +2280,7 @@ impl SessionState {
             AcpEvent::TurnRetrying {
                 message,
                 echoed_in_reply: true,
+                echoed_reply_text,
                 ..
             } => {
                 // The banner itself stays out of the snapshot (below), but the
@@ -2227,12 +2288,15 @@ impl SessionState {
                 // way as a terminal record's echo, and as the frontend reducer
                 // does for the clients already watching.
                 if let Some(live) = self.live_message.as_mut() {
-                    drop_echoed_failure_text(&mut live.content, message, true);
+                    let echoed = echoed_reply_text.as_deref().unwrap_or(message);
+                    drop_echoed_failure_text(&mut live.content, echoed, true);
                 }
+            }
+            AcpEvent::SessionLoadFailed { message, .. } => {
+                self.handshake_abort_reason = Some(message.clone());
             }
             AcpEvent::ClaudeSdkMessage { .. }
             | AcpEvent::ConfigOptionRejected { .. }
-            | AcpEvent::SessionLoadFailed { .. }
             | AcpEvent::TurnRetrying { .. }
             | AcpEvent::NativeSessionTitle { .. }
             | AcpEvent::TranscriptRolledOver { .. }
@@ -2387,7 +2451,10 @@ impl SessionState {
         self.live_message = None;
         self.active_tool_calls.clear();
         self.qoder_ask_replies.clear();
+        self.antigravity_ask_outcomes.clear();
         self.permission_matched_calls.clear();
+        self.current_turn_failure = None;
+        self.last_turn_error = None;
         true
     }
 
@@ -2620,6 +2687,7 @@ impl SessionState {
                 content: Vec::new(),
                 started_at: Utc::now(),
                 turn_error: None,
+                turn_error_details: None,
             });
         }
         self.live_message
@@ -3567,6 +3635,7 @@ mod tests {
                     actions: vec!["retry".into()],
                     resolved: false,
                     echoed_in_reply: false,
+                    echoed_reply_text: None,
                 },
             }
         }
@@ -3993,6 +4062,7 @@ mod tests {
                 actions: Vec::new(),
                 resolved: false,
                 echoed_in_reply: echoed,
+                echoed_reply_text: None,
             },
         };
         let texts = |s: &SessionState| -> Vec<String> {
@@ -4049,6 +4119,62 @@ mod tests {
         assert_eq!(texts(&s), vec!["Let me look.\n\nSources: x".to_string()]);
     }
 
+    #[test]
+    fn echoed_warning_glyph_chunk_leaves_reply_and_preserves_details() {
+        let mut s = fresh_state();
+        s.apply_event(&AcpEvent::StatusChanged {
+            status: ConnectionStatus::Prompting,
+        });
+        s.turn_in_flight = true;
+        s.apply_event(&AcpEvent::ContentDelta {
+            text: "\n⚠ agent executor error: generating and executing: Output retries exhausted\n"
+                .into(),
+            parent_tool_use_id: None,
+        });
+        s.apply_event(&AcpEvent::SessionFailure {
+            record: SessionFailureRecord {
+                id: "antigravity:s:5".into(),
+                revision: 1,
+                category: "unknown".into(),
+                severity: "error".into(),
+                title: "Agent execution error: agent executor error: generating and executing: Output retries exhausted".into(),
+                details: Some(
+                    "Model: gemini-flash-worker-agy\nStop reason: STOP_REASON_ERROR (13)".into(),
+                ),
+                actions: Vec::new(),
+                resolved: false,
+                echoed_in_reply: true,
+                echoed_reply_text: Some(
+                    "⚠ agent executor error: generating and executing: Output retries exhausted"
+                        .into(),
+                ),
+            },
+        });
+        let texts: Vec<String> = s
+            .live_message
+            .as_ref()
+            .map(|live| {
+                live.content
+                    .iter()
+                    .filter_map(|block| match block {
+                        LiveContentBlock::Text { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(texts.is_empty(), "expected warning glyph chunk stripped, got {texts:?}");
+        let snap = s.to_snapshot().live_message.expect("live_message snapshot");
+        assert!(snap
+            .turn_error
+            .as_deref()
+            .is_some_and(|t| t.starts_with("Agent execution error:")));
+        assert_eq!(
+            snap.turn_error_details.as_deref(),
+            Some("Model: gemini-flash-worker-agy\nStop reason: STOP_REASON_ERROR (13)")
+        );
+    }
+
     /// The failure a terminal record told during the turn outlives its
     /// `TurnComplete` beside the turn's answer, for the lifecycle subscriber
     /// to resolve a delegation child as failed (claude-agent-acp ends such a
@@ -4066,6 +4192,7 @@ mod tests {
                 actions: vec!["retry".into()],
                 resolved: false,
                 echoed_in_reply: false,
+                echoed_reply_text: None,
             },
         };
         let turn_complete = || AcpEvent::TurnComplete {
@@ -4095,6 +4222,77 @@ mod tests {
         assert_eq!(s.last_assistant_text.as_deref(), Some("fine"));
     }
 
+    #[test]
+    fn blank_title_terminal_failure_records_category_fallback_and_resets_next_turn() {
+        let mut s = fresh_state();
+        s.apply_event(&AcpEvent::UserMessage {
+            message_id: "u-1".into(),
+            blocks: Vec::new(),
+            origin: None,
+        });
+        s.turn_in_flight = true;
+        s.apply_event(&AcpEvent::SessionFailure {
+            record: SessionFailureRecord {
+                id: "blank:1".into(),
+                revision: 1,
+                category: "limit".into(),
+                severity: "error".into(),
+                title: "   ".into(),
+                details: None,
+                actions: vec!["retry".into()],
+                resolved: false,
+                echoed_in_reply: false,
+                echoed_reply_text: None,
+            },
+        });
+        s.apply_event(&AcpEvent::TurnComplete {
+            origin: Default::default(),
+            session_id: "s".into(),
+            stop_reason: "end_turn".into(),
+            agent_type: "claude_code".into(),
+        });
+        assert_eq!(
+            s.last_turn_error.as_deref(),
+            Some("Agent turn failed (limit)")
+        );
+
+        // Next turn starts cleanly, gets a transient warning, and finishes ok:
+        // prior failure must never leak.
+        s.apply_event(&AcpEvent::UserMessage {
+            message_id: "u-2".into(),
+            blocks: Vec::new(),
+            origin: None,
+        });
+        assert_eq!(s.last_turn_error, None);
+        s.turn_in_flight = true;
+        s.apply_event(&AcpEvent::SessionFailure {
+            record: SessionFailureRecord {
+                id: "warn:2".into(),
+                revision: 1,
+                category: "service".into(),
+                severity: "warning".into(),
+                title: "Retrying".into(),
+                details: None,
+                actions: Vec::new(),
+                resolved: false,
+                echoed_in_reply: false,
+                echoed_reply_text: None,
+            },
+        });
+        s.apply_event(&AcpEvent::ContentDelta {
+            text: "recovered".into(),
+            parent_tool_use_id: None,
+        });
+        s.apply_event(&AcpEvent::TurnComplete {
+            origin: Default::default(),
+            session_id: "s".into(),
+            stop_reason: "end_turn".into(),
+            agent_type: "claude_code".into(),
+        });
+        assert_eq!(s.last_turn_error, None);
+        assert_eq!(s.last_assistant_text.as_deref(), Some("recovered"));
+    }
+
     /// A transient failure Antigravity is about to be asked to continue past
     /// (`TurnRetrying::echoed_in_reply`): its words leave the reply, which
     /// ends a paragraph for the continued run to stream on into, past a
@@ -4112,6 +4310,7 @@ mod tests {
             max_retries: Some(3),
             retry_delay_ms: Some(2_000),
             echoed_in_reply: echoed,
+            echoed_reply_text: None,
         };
         let texts = |s: &SessionState| -> Vec<String> {
             s.live_message
@@ -4168,6 +4367,7 @@ mod tests {
                     actions: vec!["new_session".into()],
                     resolved: false,
                     echoed_in_reply: false,
+                    echoed_reply_text: None,
                 },
             }
         }
@@ -4230,6 +4430,7 @@ mod tests {
                     actions: vec![],
                     resolved: false,
                     echoed_in_reply: false,
+                    echoed_reply_text: None,
                 },
             }
         }
@@ -6133,6 +6334,7 @@ mod tests {
             ],
             started_at: Utc::now(),
             turn_error: None,
+            turn_error_details: None,
         });
         s.apply_event(&AcpEvent::TurnComplete {
             origin: Default::default(),
@@ -6162,6 +6364,7 @@ mod tests {
             ],
             started_at: Utc::now(),
             turn_error: None,
+            turn_error_details: None,
         });
         s.apply_event(&AcpEvent::TurnComplete {
             origin: Default::default(),
@@ -6191,6 +6394,7 @@ mod tests {
             ],
             started_at: Utc::now(),
             turn_error: None,
+            turn_error_details: None,
         });
         s.apply_event(&AcpEvent::TurnComplete {
             origin: Default::default(),
@@ -6228,6 +6432,7 @@ mod tests {
             ],
             started_at: Utc::now(),
             turn_error: None,
+            turn_error_details: None,
         });
         s.apply_event(&AcpEvent::TurnComplete {
             origin: Default::default(),
@@ -6258,6 +6463,7 @@ mod tests {
             ],
             started_at: Utc::now(),
             turn_error: None,
+            turn_error_details: None,
         });
         s.apply_event(&AcpEvent::TurnComplete {
             origin: Default::default(),
@@ -6283,6 +6489,7 @@ mod tests {
             }],
             started_at: Utc::now(),
             turn_error: None,
+            turn_error_details: None,
         });
         let complete = AcpEvent::TurnComplete {
             origin: Default::default(),
@@ -6340,6 +6547,7 @@ mod tests {
             }],
             started_at: Utc::now(),
             turn_error: None,
+            turn_error_details: None,
         });
         let complete = AcpEvent::TurnComplete {
             origin: Default::default(),

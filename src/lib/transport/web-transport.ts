@@ -1,6 +1,6 @@
 import { WS_READY_CHANNEL } from "./constants"
 import type { AttachTransportHost } from "./web-event-stream"
-import { WebEventStream } from "./web-event-stream"
+import { WS_CLIENT_PING_FRAME, WebEventStream } from "./web-event-stream"
 import type {
   CallOptions,
   EventStream,
@@ -13,6 +13,7 @@ import {
   codegAuthHeaders,
   getCodegToken,
   hasCodegCredentials,
+  isProxyAuthenticated,
   probeProxyAuthentication,
   unauthorizedSource,
   type UnauthorizedSource,
@@ -48,6 +49,19 @@ const WS_BACKOFF_MAX_MS = 32_000
 // unreachable (keep retrying). Bounded so a SYN black-hole (dead server still
 // completing the TCP handshake) can't hang the "Reconnect now" button.
 const HEALTH_PROBE_TIMEOUT_MS = 8_000
+// Emitted by `ws.rs` when the global control ring overflows so clients refetch
+// missed state without dropping active session streams.
+const WS_LAGGED_CHANNEL = "__lagged__"
+// Client→server `{ action: "ping" }` cadence and inbound silence ceiling.
+// Keeps NAT / reverse-proxy / Tailscale flows warm (<60s) and tears down
+// half-open sockets when a mobile/laptop network path vanishes without FIN.
+const WS_PING_INTERVAL_MS = 20_000
+const WS_SILENCE_LIMIT_MS = 55_000
+// Foreground / network wakeup thresholds (iOS unlock, Mac lid open over
+// Tailscale): if an OPEN socket has been quiet >10s, send `{ action: "ping" }`
+// immediately and require an inbound frame within 5s or tear down & reconnect.
+const WS_WAKEUP_QUIET_MS = 10_000
+const WS_WAKEUP_ACK_TIMEOUT_MS = 5_000
 
 // Connection health of the web transport, surfaced to React via
 // `subscribeConnection`/`getConnectionSnapshot` so a single global dialog can
@@ -120,6 +134,47 @@ export class WebTransport implements Transport {
   private proxyDiscoveryTimer: ReturnType<typeof setTimeout> | null = null
   private proxyDiscoveryAttempts = 0
   private proxyDiscoveryRefused = false
+  private lastWsRxAt = 0
+  private wsPingTimer: ReturnType<typeof setInterval> | null = null
+  private wsSilenceTimer: ReturnType<typeof setTimeout> | null = null
+  private wakeupAckTimer: ReturnType<typeof setTimeout> | null = null
+  private lifecycleListenersBound = false
+
+  private readonly handleVisibilityChange = () => {
+    if (
+      typeof document !== "undefined" &&
+      document.visibilityState === "visible"
+    ) {
+      this.handleWakeupSignal()
+    }
+  }
+
+  private readonly handleWakeupSignal = () => {
+    if (this.destroyed) return
+    if (this.connState === "reconnecting") {
+      this.reconnectNow()
+      return
+    }
+    if (this.wsOpen && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const quietMs = Date.now() - this.lastWsRxAt
+      if (quietMs > WS_WAKEUP_QUIET_MS) {
+        if (!this.sendWsFrame(WS_CLIENT_PING_FRAME)) {
+          this.handleWsSilenceTimeout()
+          return
+        }
+        if (this.wakeupAckTimer === null) {
+          const baselineRxAt = this.lastWsRxAt
+          this.wakeupAckTimer = setTimeout(() => {
+            this.wakeupAckTimer = null
+            if (this.destroyed || !this.wsOpen) return
+            if (this.lastWsRxAt <= baselineRxAt) {
+              this.handleWsSilenceTimeout()
+            }
+          }, WS_WAKEUP_ACK_TIMEOUT_MS)
+        }
+      }
+    }
+  }
 
   constructor(baseUrl: string) {
     this.baseUrl = baseUrl
@@ -364,6 +419,7 @@ export class WebTransport implements Transport {
       const host: AttachTransportHost = {
         isWsOpen: () => this.wsOpen,
         sendFrame: (frame) => this.sendWsFrame(frame),
+        recordInboundActivity: () => this.recordInboundActivity(),
         onWsReady: (callback) => {
           this.wsReadyCallbacks.add(callback)
           return () => {
@@ -437,11 +493,99 @@ export class WebTransport implements Transport {
     }
   }
 
+  private bindLifecycleListeners() {
+    if (this.lifecycleListenersBound || this.destroyed) return
+    if (typeof window === "undefined") return
+    this.lifecycleListenersBound = true
+    window.addEventListener("online", this.handleWakeupSignal)
+    window.addEventListener("pageshow", this.handleWakeupSignal)
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.handleVisibilityChange)
+    }
+  }
+
+  private unbindLifecycleListeners() {
+    if (!this.lifecycleListenersBound) return
+    this.lifecycleListenersBound = false
+    if (typeof window !== "undefined") {
+      window.removeEventListener("online", this.handleWakeupSignal)
+      window.removeEventListener("pageshow", this.handleWakeupSignal)
+    }
+    if (typeof document !== "undefined") {
+      document.removeEventListener(
+        "visibilitychange",
+        this.handleVisibilityChange
+      )
+    }
+  }
+
+  private clearWsWatchdogTimers() {
+    if (this.wsPingTimer !== null) {
+      clearInterval(this.wsPingTimer)
+      this.wsPingTimer = null
+    }
+    if (this.wsSilenceTimer !== null) {
+      clearTimeout(this.wsSilenceTimer)
+      this.wsSilenceTimer = null
+    }
+    if (this.wakeupAckTimer !== null) {
+      clearTimeout(this.wakeupAckTimer)
+      this.wakeupAckTimer = null
+    }
+  }
+
+  private recordInboundActivity() {
+    this.lastWsRxAt = Date.now()
+    if (this.wakeupAckTimer !== null) {
+      clearTimeout(this.wakeupAckTimer)
+      this.wakeupAckTimer = null
+    }
+    if (this.wsOpen && !this.destroyed) {
+      if (this.wsSilenceTimer !== null) {
+        clearTimeout(this.wsSilenceTimer)
+      }
+      this.wsSilenceTimer = setTimeout(() => {
+        this.wsSilenceTimer = null
+        this.handleWsSilenceTimeout()
+      }, WS_SILENCE_LIMIT_MS)
+    }
+  }
+
+  private startWsKeepalive() {
+    this.clearWsWatchdogTimers()
+    this.recordInboundActivity()
+    this.wsPingTimer = setInterval(() => {
+      if (this.destroyed || !this.wsOpen) return
+      if (!this.sendWsFrame(WS_CLIENT_PING_FRAME)) {
+        this.handleWsSilenceTimeout()
+      }
+    }, WS_PING_INTERVAL_MS)
+  }
+
+  private handleWsSilenceTimeout() {
+    if (this.destroyed || !this.wsOpen) return
+    this.teardownWs()
+    this.resetReady()
+    this.setConnState("reconnecting")
+    void this.probeHealth()
+  }
+
+  private fireReconnectCallbacks() {
+    for (const cb of this.reconnectCallbacks) {
+      try {
+        cb()
+      } catch (err) {
+        console.error("[WebTransport] reconnect callback threw:", err)
+      }
+    }
+  }
+
   // Returns false when there are no credentials to connect with (caller decides how to
   // surface that — probeHealth treats it as unauthorized rather than a silent
   // dead-end). Returns true once a socket has been created.
   private connectWs(): boolean {
     if (!hasCodegCredentials()) return false
+    this.bindLifecycleListeners()
     // Empty when a proxy signed this browser in: the socket then carries only
     // the event protocol, and the proxy's assertion rides on the upgrade.
     const token = getToken()
@@ -456,6 +600,7 @@ export class WebTransport implements Transport {
 
     this.ws.onopen = () => {
       this.wsOpen = true
+      this.startWsKeepalive()
       // NB: connection health is NOT flipped to "connected" here. `onopen`
       // only means the socket is physically up; the application-level
       // "ready" signal is the server's `__ready__` frame (see onmessage),
@@ -478,6 +623,7 @@ export class WebTransport implements Transport {
     }
 
     this.ws.onmessage = (msg) => {
+      this.recordInboundActivity()
       try {
         const parsed = JSON.parse(msg.data) as unknown
         // Attach-protocol frames carry a `type` discriminator; legacy
@@ -511,17 +657,14 @@ export class WebTransport implements Transport {
             // Reconnect path: server-side receiver_count was 0 during the
             // disconnect window, so any event fired in that gap was dropped.
             // Notify consumers to recover state (e.g. refetch snapshots).
-            // Errors in user callbacks must not break sibling callbacks.
-            for (const cb of this.reconnectCallbacks) {
-              try {
-                cb()
-              } catch (err) {
-                console.error("[WebTransport] reconnect callback threw:", err)
-              }
-            }
+            this.fireReconnectCallbacks()
           } else {
             this.hasReadiedOnce = true
           }
+          return
+        }
+        if (event.channel === WS_LAGGED_CHANNEL) {
+          this.fireReconnectCallbacks()
           return
         }
         const handlers = this.handlers.get(event.channel)
@@ -536,6 +679,7 @@ export class WebTransport implements Transport {
     }
 
     this.ws.onclose = () => {
+      this.clearWsWatchdogTimers()
       this.ws = null
       this.wsOpen = false
       // New subscribers (and any concurrent subscribe() calls in flight)
@@ -603,17 +747,30 @@ export class WebTransport implements Transport {
           ...codegAuthHeaders(token),
         },
         body: "{}",
+        redirect: "manual",
         signal: controller.signal,
       })
       // Bail if the machine moved on while awaiting (unauthorized / teardown):
       // a stale completion must not reopen the socket or re-arm the backoff.
       if (this.destroyed || epoch !== this.probeEpoch) return
+      if (res.type === "opaqueredirect") {
+        // An identity-aware proxy answered with a 302 login redirect instead
+        // of 401; reload is required to run its SSO flow.
+        this.markUnauthorized("proxy")
+        return
+      }
       if (res.status === 401) {
         // Server (or the proxy in front of it) rejected the request → the
         // session genuinely expired.
         this.markUnauthorized(
           unauthorizedSource(res.headers.get("www-authenticate"))
         )
+        return
+      }
+      if (res.status === 403 && isProxyAuthenticated()) {
+        // Identity-aware proxies commonly reject expired / revoked sessions
+        // with 403 Forbidden rather than 401; Codeg's `/api/health` never 403s.
+        this.markUnauthorized("proxy")
         return
       }
       if (res.ok) {
@@ -644,6 +801,7 @@ export class WebTransport implements Transport {
   // Shared by connectWs (pre-rebuild), reconnectNow, markUnauthorized, and
   // destroy. Idempotent — a no-op when there's no live socket.
   private teardownWs() {
+    this.clearWsWatchdogTimers()
     if (this.ws) {
       this.ws.onopen = null
       this.ws.onmessage = null
@@ -662,6 +820,7 @@ export class WebTransport implements Transport {
 
   destroy() {
     this.destroyed = true
+    this.unbindLifecycleListeners()
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null

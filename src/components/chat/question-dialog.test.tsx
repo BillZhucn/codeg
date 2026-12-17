@@ -92,4 +92,16 @@ describe("QuestionDialog", () => {
     ) as HTMLTextAreaElement
     expect(refreshed.value).toBe("")
   })
+
+  it("lets parent containers own outer margins and fills container width", () => {
+    const { container } = renderWithIntl(
+      <QuestionDialog
+        question={{ tool_call_id: "q-layout", question: "Proceed?" }}
+        onAnswer={() => {}}
+      />
+    )
+    const root = container.firstElementChild as HTMLElement
+    expect(root).toHaveClass("w-full", "min-w-0")
+    expect(root).not.toHaveClass("mx-4", "mb-3")
+  })
 })

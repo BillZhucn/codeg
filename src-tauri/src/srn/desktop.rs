@@ -36,6 +36,8 @@ pub(crate) fn service(app: &AppHandle) -> Arc<AccountService> {
 }
 
 /// At startup: reads the keychain, then checks online. In the background.
+// Fork customization: desktop startup no longer calls this by default.
+#[allow(dead_code)]
 pub(crate) fn start(app: &AppHandle) {
     let account = service(app);
     tauri::async_runtime::spawn(async move { account.startup().await });
@@ -43,6 +45,8 @@ pub(crate) fn start(app: &AppHandle) {
 
 /// A window came to the front — the app returning to the foreground among
 /// the ways that happens: the online check, if one is due.
+// Fork customization: window focus no longer polls SRN online checks.
+#[allow(dead_code)]
 pub(crate) fn window_focused(app: &AppHandle) {
     let account = service(app);
     tauri::async_runtime::spawn(async move {

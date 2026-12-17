@@ -48,7 +48,22 @@ import {
 } from "@/components/message/activity/activity-row"
 import { StatusFigure } from "@/components/message/activity/step-visuals"
 import { StatusBadge } from "@/components/message/delegation-status-badge"
+import { SessionInfoPreviewPanel } from "@/components/message/session-info-preview-panel"
 import { ShimmerText } from "@/components/ui/shimmer-text"
+
+const POSITIVE_INTEGER_ID = /^[1-9]\d*$/
+const MAX_CONVERSATION_ID = 0x7fff_ffff
+
+function parsePositiveSessionId(raw: string | null): number | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!POSITIVE_INTEGER_ID.test(trimmed)) return null
+  const id = Number(trimmed)
+  if (!Number.isSafeInteger(id) || id <= 0 || id > MAX_CONVERSATION_ID) {
+    return null
+  }
+  return id
+}
 
 interface Props {
   /** Canonical tool name — selects the label, icon and argument to state. */
@@ -85,6 +100,22 @@ function MarkdownBlock({ children }: { children: string }) {
       <div className="prose prose-sm max-w-none break-words text-xs dark:prose-invert [&_ol]:list-inside [&_ul]:list-inside">
         <MessageResponse>{children}</MessageResponse>
       </div>
+    </ScrollArea>
+  )
+}
+
+/** Plain pre-wrapped output for raw `get_session_info` fallback text so
+ *  single newlines and lines like `=` are never interpreted as Markdown. */
+function PlainOutputBlock({ children }: { children: string }) {
+  return (
+    <ScrollArea className="max-h-80">
+      <pre
+        dir="auto"
+        data-testid="plain-tool-output"
+        className="whitespace-pre-wrap break-words rounded-md bg-muted/40 px-2.5 py-2 font-mono text-xs leading-5 text-foreground/90"
+      >
+        {children}
+      </pre>
     </ScrollArea>
   )
 }
@@ -133,6 +164,13 @@ export function CodegMcpToolCard({
     () => parseCodegMcpToolCall({ tool, input, output, errorText, state }),
     [tool, input, output, errorText, state]
   )
+
+  const sessionId = useMemo(
+    () =>
+      tool === "get_session_info" ? parsePositiveSessionId(model.detail) : null,
+    [tool, model.detail]
+  )
+  const showsSessionPreview = sessionId !== null
 
   const label = useMemo(() => {
     switch (tool) {
@@ -189,11 +227,14 @@ export function CodegMcpToolCard({
       ? (model.detail ?? "")
       : ""
   const ack = model.ack
-  // A still-running call has nothing to reveal yet, except what it was sent:
-  // an authoring call's prompt is worth auditing and a work-task report is
-  // worth reading in full, and both arrive with the arguments, long before any
-  // result. Past that, anything that came back is worth a look.
+  // A still-running call has nothing to reveal yet, except what it was sent
+  // (or an inline session preview when `get_session_info` already knows its
+  // numeric session id): an authoring call's prompt is worth auditing and a
+  // work-task report is worth reading in full, and both arrive with the
+  // arguments, long before any result. Past that, anything that came back is
+  // worth a look.
   const expandable =
+    showsSessionPreview ||
     resultText !== "" ||
     prompt !== "" ||
     attachments.length > 0 ||
@@ -247,12 +288,13 @@ export function CodegMcpToolCard({
         </ShimmerText>
       </span>
       <StatusBadge status={model.status} />
-      {expandable &&
-        (expanded ? (
+      {expandable ? (
+        expanded ? (
           <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
         ) : (
           <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        ))}
+        )
+      ) : null}
     </>
   )
 
@@ -275,13 +317,14 @@ export function CodegMcpToolCard({
           onClick={() => setExpanded((v) => !v)}
           aria-expanded={expanded}
           // Only reference the panel while it is mounted — it is kept out of the
-          // collapsed tree so the Markdown renderer isn't paid for unopened rows.
+          // collapsed tree so the Markdown / session preview renderer isn't
+          // paid for unopened rows.
           aria-controls={expanded ? panelId : undefined}
           className={cn(
             "flex w-full text-start",
             timeline
               ? "activity-row-toggle group/row min-w-0 cursor-pointer items-start rounded-sm py-0.5 text-sm leading-6 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              : "items-center gap-2 px-3 py-2 transition-colors hover:bg-muted/50"
+              : "cursor-pointer items-center gap-2 px-3 py-2 transition-colors hover:bg-muted/50"
           )}
         >
           {row}
@@ -302,7 +345,8 @@ export function CodegMcpToolCard({
         <div
           id={panelId}
           className={cn(
-            "flex flex-col gap-2 px-3 py-2",
+            "flex flex-col",
+            showsSessionPreview ? "overflow-hidden p-0" : "gap-2 px-3 py-2",
             timeline
               ? "mt-1 mb-1.5 rounded-[0.625rem] bg-activity-surface ws-msg-card ws-msg-panel"
               : "border-t border-border"
@@ -344,7 +388,20 @@ export function CodegMcpToolCard({
               writes anything else — `code`, bullets, bold. */}
           {report !== "" && <MarkdownBlock>{report}</MarkdownBlock>}
           {ack && <TaskAckLine ack={ack} />}
-          {resultText !== "" && <MarkdownBlock>{resultText}</MarkdownBlock>}
+          {showsSessionPreview ? (
+            <SessionInfoPreviewPanel
+              conversationId={sessionId}
+              rawOutput={resultText || null}
+              isError={isError}
+            />
+          ) : (
+            resultText !== "" &&
+            (tool === "get_session_info" ? (
+              <PlainOutputBlock>{resultText}</PlainOutputBlock>
+            ) : (
+              <MarkdownBlock>{resultText}</MarkdownBlock>
+            ))
+          )}
         </div>
       )}
     </div>

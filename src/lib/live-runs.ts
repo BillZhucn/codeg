@@ -178,6 +178,7 @@ export function collectLiveRuns<B extends LiveRunDelegationBinding>(
 
 /** Whether a tool call starts one of the agent's own sub-agents. */
 function isSubAgentCall(part: AdaptedToolCallPart): boolean {
+  if (part.toolName === "run_workflow") return true
   const kind = toolStepKind(part)
   return kind === "agent" || kind === "collab-agent"
 }

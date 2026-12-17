@@ -387,6 +387,48 @@ pub async fn get_conversation(
     get_conversation_core(&db.conn, agent_type, conversation_id).await
 }
 
+/// Read an Antigravity session's persisted `/swarm` board files read-only.
+pub async fn get_antigravity_swarm_board_core(
+    conn: &sea_orm::DatabaseConnection,
+    session_id: String,
+    posts_limit: Option<usize>,
+) -> Result<Option<crate::parsers::antigravity::AntigravitySwarmBoard>, AppCommandError> {
+    let env = agent_setting_service::load_agent_env(conn, AgentType::Antigravity).await;
+    let limit = posts_limit.unwrap_or(150);
+    tokio::task::spawn_blocking(move || {
+        let cli_dir = crate::parsers::antigravity::resolve_antigravity_cli_dir_for_env(&env);
+        let primary =
+            crate::parsers::antigravity::read_antigravity_swarm_board(&cli_dir, &session_id, limit);
+        if primary.is_some() {
+            return primary;
+        }
+        let default_cli_dir = crate::parsers::antigravity::resolve_antigravity_cli_dir();
+        if default_cli_dir != cli_dir {
+            return crate::parsers::antigravity::read_antigravity_swarm_board(
+                &default_cli_dir,
+                &session_id,
+                limit,
+            );
+        }
+        None
+    })
+    .await
+    .map_err(|e| {
+        AppCommandError::task_execution_failed("Failed to load Antigravity swarm board")
+            .with_detail(e.to_string())
+    })
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn get_antigravity_swarm_board(
+    db: tauri::State<'_, AppDatabase>,
+    session_id: String,
+    posts_limit: Option<usize>,
+) -> Result<Option<crate::parsers::antigravity::AntigravitySwarmBoard>, AppCommandError> {
+    get_antigravity_swarm_board_core(&db.conn, session_id, posts_limit).await
+}
+
 /// Every parsable session on this machine, read in one blocking pass with
 /// each agent's launch environment — shared by the folder/stats/sidebar
 /// aggregates below.
@@ -543,6 +585,11 @@ pub async fn import_local_conversations(
 /// instead of queueing — a second import racing the first is a user mistake to
 /// surface, not work to serialize.
 static IMPORT_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(feature = "tauri-runtime")]
+pub(crate) fn try_lock_import_guard() -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    IMPORT_GUARD.try_lock().ok()
+}
 
 /// The DB's stored string for an [`AgentType`] (its snake_case serde name) —
 /// the same conversion `import_one` uses for the `agent_type` column.
@@ -2043,6 +2090,52 @@ pub async fn detach_ask_conversation(
     conversation_id: i32,
 ) -> Result<(), AppCommandError> {
     detach_ask_conversation_core(&EventEmitter::from_app(&app), &db.conn, conversation_id).await
+}
+
+/// Re-link a previously unlinked root conversation back under `parent_conversation_id`
+/// as an ask conversation. Calling on an invalid target returns `Ok(None)`.
+pub async fn attach_ask_conversation_core(
+    emitter: &EventEmitter,
+    conn: &sea_orm::DatabaseConnection,
+    conversation_id: i32,
+    parent_conversation_id: i32,
+) -> Result<Option<i32>, AppCommandError> {
+    let attached =
+        conversation_service::attach_ask(conn, conversation_id, parent_conversation_id)
+            .await
+            .map_err(AppCommandError::from)?;
+    if let Some(attached) = attached {
+        emit_conversation_upsert(emitter, conn, conversation_id).await;
+        emit_conversation_upsert(emitter, conn, attached.parent_id).await;
+        emit_event(
+            emitter,
+            CONVERSATIONS_BULK_CHANGED_EVENT,
+            ConversationsBulkChanged {
+                imported: 0,
+                updated: 1,
+                folder_ids: vec![],
+            },
+        );
+        return Ok(Some(attached.parent_id));
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn attach_ask_conversation(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, AppDatabase>,
+    conversation_id: i32,
+    parent_conversation_id: i32,
+) -> Result<Option<i32>, AppCommandError> {
+    attach_ask_conversation_core(
+        &EventEmitter::from_app(&app),
+        &db.conn,
+        conversation_id,
+        parent_conversation_id,
+    )
+    .await
 }
 
 /// Result of [`create_chat_dir`]: the freshly created scratch directory path.

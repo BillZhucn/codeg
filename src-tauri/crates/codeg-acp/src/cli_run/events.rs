@@ -264,6 +264,7 @@ mod tests {
             actions: vec![],
             resolved: false,
             echoed_in_reply: false,
+            echoed_reply_text: None,
         };
         assert_eq!(
             error_text(&AcpEvent::SessionFailure {

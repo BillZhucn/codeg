@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest"
 
-import { thoughtBodyWithoutTitle, thoughtTitle } from "./thought"
+import {
+  collapseRepeatedThoughtParagraphs,
+  thoughtBodyWithoutTitle,
+  thoughtTitle,
+} from "./thought"
 
 const SUMMARY = [
   "**Summarizing log status**",
@@ -56,6 +60,24 @@ describe("thoughtBodyWithoutTitle", () => {
     const content = "Plain reasoning text."
     expect(thoughtBodyWithoutTitle(content, "Plain reasoning text")).toBe(
       content
+    )
+  })
+})
+
+describe("collapseRepeatedThoughtParagraphs", () => {
+  it("collapses consecutive identical non-fenced paragraphs with a repeat badge", () => {
+    const p =
+      "Malformed input syntax disrupts parsing. Treating the punctuation sequence as literal text."
+    const repeated = [p, p, p, p, p].join("\n\n")
+    expect(collapseRepeatedThoughtParagraphs(repeated)).toBe(`${p} (×5)`)
+  })
+
+  it("preserves non-consecutive repetitions and fenced code blocks", () => {
+    const p = "Checking state again."
+    const fenced = "```\nfoo\n```"
+    const content = [p, p, "Different step.", p, fenced, fenced].join("\n\n")
+    expect(collapseRepeatedThoughtParagraphs(content)).toBe(
+      [`${p} (×2)`, "Different step.", p, fenced, fenced].join("\n\n")
     )
   })
 })

@@ -14,7 +14,8 @@
 import { createContext, useContext } from "react"
 
 import type { DelegationCardSource } from "@/hooks/use-delegation-card-model"
-import type { AgentType } from "@/lib/types"
+import type { AdaptedToolCallPart } from "@/lib/adapters/ai-elements-adapter"
+import type { AgentType, DbConversationSummary } from "@/lib/types"
 
 /** A sub-agent delegated with `delegate_to_agent`, viewed through its child
  *  conversation. Carries the card's raw SOURCE rather than the resolved ids —
@@ -43,6 +44,9 @@ export interface AgentSessionRequest {
    * user closes the drawer, which is a no-op parse of a file that stopped
    * changing. The delegation branch has no equivalent problem.
    */
+  /** Optional owning Antigravity swarm session id; when provided, keeps
+   *  `live` synced with the member's live status in the swarm board. */
+  swarmSessionId?: string
   live: boolean
 }
 
@@ -79,9 +83,37 @@ export interface BrowserRequest {
   remote?: boolean
 }
 
+/** A persisted child conversation row (`parent_id` linked in Codeg's DB, e.g.
+ *  legacy or re-parented sub-agent conversations), viewed via
+ *  `SubAgentSessionDialog`. */
+export interface ChildConversationRequest {
+  kind: "childConversation"
+  conversation: DbConversationSummary
+}
+
+/** An inline sub-agent tool call (e.g. Claude Code `Agent` / `Task`) whose
+ *  activity and report live on the parent transcript's tool-call part. */
+export interface InlineAgentRequest {
+  kind: "inlineAgent"
+  part: AdaptedToolCallPart
+  agentType: AgentType
+  /** Optional runtime conversation id to subscribe to live updates of `part`. */
+  conversationId?: number | null
+}
+
+export interface SwarmBoardRequest {
+  kind: "swarmBoard"
+  sessionId: string
+  /** True while the owning conversation appears active, enabling polling. */
+  liveHint?: boolean
+}
+
 export type SessionViewerRequest =
   | DelegationRequest
   | AgentSessionRequest
+  | ChildConversationRequest
+  | InlineAgentRequest
+  | SwarmBoardRequest
   | FileRequest
   | BrowserRequest
 

@@ -1,6 +1,12 @@
 "use client"
 
-import { useMemo, useRef, useState } from "react"
+import {
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type TextareaHTMLAttributes,
+} from "react"
 import { useTranslations } from "next-intl"
 import {
   Check,
@@ -83,6 +89,51 @@ function isAnswered(s: QState | undefined): boolean {
   return s.chosen.length > 0 || hasOther
 }
 
+function AutoGrowTextarea({
+  autoFocus,
+  className,
+  value,
+  ...props
+}: TextareaHTMLAttributes<HTMLTextAreaElement>) {
+  const ref = useRef<HTMLTextAreaElement>(null)
+
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el) return
+    // Prefer CSS `field-sizing: content` so wrapping adapts on window resize
+    // without locking an inline height; keep JS sizing for engines lacking it.
+    if (
+      typeof CSS !== "undefined" &&
+      CSS.supports?.("field-sizing", "content")
+    ) {
+      return
+    }
+    el.style.height = "auto"
+    if (el.scrollHeight > 0) {
+      el.style.height = `${el.scrollHeight}px`
+    }
+  }, [value])
+
+  useLayoutEffect(() => {
+    if (!autoFocus) return
+    ref.current?.scrollIntoView?.({ block: "nearest" })
+  }, [autoFocus])
+
+  return (
+    <textarea
+      ref={ref}
+      rows={1}
+      autoFocus={autoFocus}
+      value={value}
+      className={cn(
+        "block w-full min-w-0 max-h-[min(9rem,22svh)] resize-none overflow-y-auto break-words rounded-md border border-border/60 bg-background px-2.5 py-1.5 text-sm leading-5 outline-none focus:border-ring disabled:cursor-not-allowed disabled:opacity-60 [field-sizing:content]",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
 export function AskQuestionCard({
   question,
   onAnswer,
@@ -121,22 +172,6 @@ export function AskQuestionCard({
     [questions, state]
   )
   const complete = answeredCount === questions.length
-
-  // Reserve one stable content height for the whole set so switching between a
-  // few-option tab and a many-option tab never resizes the card. Sized to the
-  // tallest question (its option count plus the "Other" row, unless that
-  // question disallows free text),
-  // capped to the viewport; a taller-than-estimated tab scrolls internally.
-  const maxRows = useMemo(
-    () =>
-      questions.reduce(
-        (m, q) =>
-          Math.max(m, q.options.length + (q.allow_other === false ? 0 : 1)),
-        1
-      ),
-    [questions]
-  )
-  const bodyHeight = `min(${maxRows * 4 + 1}rem, 50svh)`
 
   if (question.question_id !== renderedId) {
     setRenderedId(question.question_id)
@@ -305,7 +340,7 @@ export function AskQuestionCard({
     description?: string
   ) => (
     <span className="min-w-0 flex-1">
-      <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
+      <span className="flex flex-wrap items-center gap-1.5 break-words text-sm font-medium">
         {text}
         {recommended && (
           <Badge variant="secondary" className="text-3xs">
@@ -314,7 +349,7 @@ export function AskQuestionCard({
         )}
       </span>
       {description && (
-        <span className="mt-0.5 block text-xs text-muted-foreground">
+        <span className="mt-0.5 block break-words text-xs text-muted-foreground">
           {description}
         </span>
       )}
@@ -326,44 +361,48 @@ export function AskQuestionCard({
   const renderOptions = (q: QuestionSpec) => {
     const s = state[q.id]
     const otherId = `${q.id}-other`
-    // Secret questions (codex marks API keys etc. with `is_secret`) mask the
-    // typed answer.
-    const inputType = q.is_secret ? "password" : "text"
-    const inputClass =
-      "w-full rounded-md border border-border/60 bg-background px-2.5 py-1.5 text-sm outline-none focus:border-ring disabled:cursor-not-allowed disabled:opacity-60"
+    // Secret questions (codex marks API keys etc. with `is_secret`) keep a
+    // masked password input; normal free-text answers auto-wrap with a cap.
+    const renderAnswerInput = (
+      ariaLabel: string,
+      fieldValue: string,
+      focusOnMount: boolean
+    ) =>
+      q.is_secret ? (
+        <input
+          id={otherId}
+          type="password"
+          autoFocus={focusOnMount}
+          aria-label={ariaLabel}
+          disabled={locked}
+          value={fieldValue}
+          onChange={(e) => setOtherText(q, e.target.value)}
+          placeholder={t("otherPlaceholder")}
+          className="w-full rounded-md border border-border/60 bg-background px-2.5 py-1.5 text-sm outline-none focus:border-ring disabled:cursor-not-allowed disabled:opacity-60"
+        />
+      ) : (
+        <AutoGrowTextarea
+          id={otherId}
+          autoFocus={focusOnMount}
+          aria-label={ariaLabel}
+          disabled={locked}
+          value={fieldValue}
+          onChange={(e) => setOtherText(q, e.target.value)}
+          placeholder={t("otherPlaceholder")}
+        />
+      )
 
     // Free-text question (no options — codex elicitation and MCP-server forms
     // ask open questions this way): the text input IS the answer field, always
     // visible, with no "Other" toggle to click through first. Typing marks the
     // question answered (`setOtherText` activates the free-text state).
     if (q.options.length === 0) {
-      return (
-        <input
-          id={otherId}
-          type={inputType}
-          aria-label={q.question}
-          disabled={locked}
-          value={s?.otherText ?? ""}
-          onChange={(e) => setOtherText(q, e.target.value)}
-          placeholder={t("otherPlaceholder")}
-          className={inputClass}
-        />
-      )
+      return renderAnswerInput(q.question, s?.otherText ?? "", false)
     }
 
-    const otherInput = s?.otherActive ? (
-      <input
-        id={otherId}
-        type={inputType}
-        autoFocus
-        aria-label={t("other")}
-        disabled={locked}
-        value={s.otherText}
-        onChange={(e) => setOtherText(q, e.target.value)}
-        placeholder={t("otherPlaceholder")}
-        className={inputClass}
-      />
-    ) : null
+    const otherInput = s?.otherActive
+      ? renderAnswerInput(t("other"), s.otherText, true)
+      : null
 
     if (q.multi_select) {
       return (
@@ -450,11 +489,13 @@ export function AskQuestionCard({
   }
 
   const questionHeading = (q: QuestionSpec) => (
-    <div className="flex items-center gap-2">
-      <Badge variant="outline" className="shrink-0 text-3xs">
+    <div className="flex items-start gap-2">
+      <Badge variant="outline" className="mt-0.5 shrink-0 text-3xs">
         {q.multi_select ? t("multiSelect") : t("singleSelect")}
       </Badge>
-      <p className="text-sm text-foreground/90">{q.question}</p>
+      <p className="min-w-0 break-words text-sm text-foreground/90">
+        {q.question}
+      </p>
     </div>
   )
 
@@ -473,7 +514,7 @@ export function AskQuestionCard({
       role="group"
       aria-label={title ?? t("title")}
       className={cn(
-        "mb-2 flex max-h-[88svh] flex-col overflow-hidden rounded-xl border border-primary/30 bg-card ws-msg-card",
+        "mb-2 flex max-h-[min(62svh,36rem)] flex-col overflow-hidden rounded-xl border border-primary/30 bg-card ws-msg-card",
         readOnly ? "shadow-sm" : "shadow-lg"
       )}
     >
@@ -487,7 +528,10 @@ export function AskQuestionCard({
       )}
 
       <div
-        className={cn("flex min-h-0 flex-col gap-3 p-3", collapsed && "p-2")}
+        className={cn(
+          "flex min-h-0 flex-initial flex-col gap-3 p-3",
+          collapsed && "p-2"
+        )}
       >
         {/* Header. Collapsed, this row IS the card, so it centers on the single
             line rather than top-aligning against a subtitle that is gone. */}
@@ -540,7 +584,7 @@ export function AskQuestionCard({
             <Tabs
               value={activeId}
               onValueChange={setActiveId}
-              className="flex min-h-0 flex-col gap-2"
+              className="flex min-h-0 flex-initial flex-col gap-2"
             >
               <TabsList className="w-full shrink-0">
                 {questions.map((q, i) => {
@@ -549,6 +593,7 @@ export function AskQuestionCard({
                     <TabsTrigger
                       key={q.id}
                       value={q.id}
+                      title={q.header}
                       disabled={submitting}
                       data-answered={done ? "true" : "false"}
                       className="min-w-0 gap-1.5 data-[state=active]:bg-background data-[state=active]:shadow-sm data-[answered=true]:text-primary"
@@ -569,8 +614,7 @@ export function AskQuestionCard({
                 <TabsContent
                   key={q.id}
                   value={q.id}
-                  style={{ height: bodyHeight }}
-                  className="mt-0 flex-none space-y-2.5 overflow-y-auto pr-1"
+                  className="mt-0 min-h-0 max-h-[min(42svh,24rem)] flex-initial space-y-2.5 overflow-y-auto pr-1"
                 >
                   {questionHeading(q)}
                   {renderOptions(q)}
@@ -578,7 +622,7 @@ export function AskQuestionCard({
               ))}
             </Tabs>
           ) : (
-            <div className="min-h-0 space-y-2.5 overflow-y-auto pr-1">
+            <div className="min-h-0 max-h-[min(42svh,24rem)] flex-initial space-y-2.5 overflow-y-auto pr-1">
               {questions.map((q) => (
                 <div key={q.id} className="space-y-2.5">
                   {questionHeading(q)}
@@ -590,7 +634,7 @@ export function AskQuestionCard({
 
         {/* Footer — dropped in the read-only/answered view and while collapsed */}
         {!readOnly && !collapsed && (
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <Button
               variant="ghost"
               size="sm"

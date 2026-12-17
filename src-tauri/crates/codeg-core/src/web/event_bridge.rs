@@ -24,8 +24,12 @@ impl Serialize for WebEvent {
     }
 }
 
+const STATE_CHANNEL_CAPACITY: usize = 4096;
+const LOG_CHANNEL_CAPACITY: usize = 2048;
+
 pub struct WebEventBroadcaster {
     sender: broadcast::Sender<WebEvent>,
+    log_tx: broadcast::Sender<WebEvent>,
 }
 
 impl Default for WebEventBroadcaster {
@@ -36,16 +40,26 @@ impl Default for WebEventBroadcaster {
 
 impl WebEventBroadcaster {
     pub fn new() -> Self {
-        let (sender, _) = broadcast::channel(4096);
-        Self { sender }
+        let (sender, _) = broadcast::channel(STATE_CHANNEL_CAPACITY);
+        let (log_tx, _) = broadcast::channel(LOG_CHANNEL_CAPACITY);
+        Self { sender, log_tx }
+    }
+
+    fn sender_for(&self, channel: &str) -> &broadcast::Sender<WebEvent> {
+        if channel == crate::logging::LOG_APPENDED_EVENT {
+            &self.log_tx
+        } else {
+            &self.sender
+        }
     }
 
     /// Serialize `payload` once and broadcast. Returns the serialized
     /// `Value` so Tauri callers can reuse it without serializing twice.
     pub fn send(&self, channel: &str, payload: &impl Serialize) -> Option<Arc<serde_json::Value>> {
         let value = Arc::new(serde_json::to_value(payload).ok()?);
-        if self.sender.receiver_count() > 0 {
-            let _ = self.sender.send(WebEvent {
+        let tx = self.sender_for(channel);
+        if tx.receiver_count() > 0 {
+            let _ = tx.send(WebEvent {
                 channel: channel.to_string(),
                 payload: value.clone(),
             });
@@ -55,10 +69,11 @@ impl WebEventBroadcaster {
 
     /// Broadcast a pre-serialized `Value` without re-serialization.
     pub fn send_value(&self, channel: &str, payload: Arc<serde_json::Value>) {
-        if self.sender.receiver_count() == 0 {
+        let tx = self.sender_for(channel);
+        if tx.receiver_count() == 0 {
             return;
         }
-        let _ = self.sender.send(WebEvent {
+        let _ = tx.send(WebEvent {
             channel: channel.to_string(),
             payload,
         });
@@ -66,6 +81,14 @@ impl WebEventBroadcaster {
 
     pub fn subscribe(&self) -> broadcast::Receiver<WebEvent> {
         self.sender.subscribe()
+    }
+
+    /// Subscribe to the isolated diagnostic log stream (`logs://appended`).
+    /// Kept off the state/control ring so heavy `tracing` bursts can never
+    /// evict `conversation://changed`, `activity://asks`, or other control
+    /// notifications.
+    pub fn subscribe_logs(&self) -> broadcast::Receiver<WebEvent> {
+        self.log_tx.subscribe()
     }
 }
 
@@ -902,5 +925,60 @@ mod tests {
         assert_eq!(p["kind"], "branch_tag");
         assert_eq!(p["setting"]["enabled"], true);
         assert_eq!(p["setting"]["color"], "#6e7781");
+    }
+
+    #[test]
+    fn log_bursts_do_not_overflow_state_channel() {
+        let broadcaster = Arc::new(WebEventBroadcaster::new());
+        let mut state_rx = broadcaster.subscribe();
+        let mut log_rx = broadcaster.subscribe_logs();
+        let emitter = EventEmitter::test_web_only(broadcaster.clone());
+
+        emit_event(
+            &emitter,
+            CONVERSATION_CHANGED_EVENT,
+            serde_json::json!({ "seq": "before" }),
+        );
+
+        // Emit more log lines than `STATE_CHANNEL_CAPACITY` (4096) without
+        // draining `state_rx`. Because `logs://appended` rides `log_tx`, the
+        // control event queued before the burst must remain intact and unlagged.
+        for i in 0..(STATE_CHANNEL_CAPACITY + 1024) {
+            emit_event(
+                &emitter,
+                crate::logging::LOG_APPENDED_EVENT,
+                serde_json::json!({ "seq": i }),
+            );
+        }
+
+        emit_event(
+            &emitter,
+            CONVERSATION_CHANGED_EVENT,
+            serde_json::json!({ "seq": "after" }),
+        );
+
+        let first = state_rx
+            .try_recv()
+            .expect("state channel must not lag under log bursts");
+        assert_eq!(first.channel, CONVERSATION_CHANGED_EVENT);
+        assert_eq!(first.payload["seq"], "before");
+
+        let second = state_rx
+            .try_recv()
+            .expect("post-burst state event delivered");
+        assert_eq!(second.channel, CONVERSATION_CHANGED_EVENT);
+        assert_eq!(second.payload["seq"], "after");
+
+        assert!(
+            matches!(
+                log_rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+            ),
+            "log ring absorbs its own overflow independently"
+        );
+        let latest_log = log_rx
+            .try_recv()
+            .expect("log ring continues delivering after lag");
+        assert_eq!(latest_log.channel, crate::logging::LOG_APPENDED_EVENT);
     }
 }

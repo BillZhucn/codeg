@@ -24,6 +24,8 @@ const READY_TIMEOUT_MS = 5_000
 const WS_DISCONNECTED_CHANNEL = "__disconnected__"
 /// The server refused the token on the socket's handshake (HTTP 401).
 const WS_UNAUTHORIZED_CHANNEL = "__unauthorized__"
+/// Emitted by `ws.rs` when the global control ring overflows so clients resync.
+const WS_LAGGED_CHANNEL = "__lagged__"
 
 // Two wire shapes flow on the same per-webview Tauri event:
 //   1. Legacy `{channel, payload}` envelopes from the WebEventBroadcaster
@@ -539,6 +541,12 @@ export class RemoteDesktopTransport implements Transport {
       this.wsOpen = false
       this.setConnectionState("disconnected")
       this.config.onUnauthorized?.()
+      return
+    }
+    if (channel === WS_LAGGED_CHANNEL) {
+      if (this.hasReadiedOnce) {
+        this.notifyReconnect()
+      }
       return
     }
     const handlers = this.handlers.get(channel)

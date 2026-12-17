@@ -47,6 +47,7 @@ use tokio_tungstenite::tungstenite::{
     error::UrlError,
     handshake::client::{Request, Response},
     http::{HeaderMap, HeaderValue, Uri},
+    protocol::WebSocketConfig,
     Error as WsError, Message,
 };
 use tokio_util::sync::CancellationToken;
@@ -75,21 +76,24 @@ use crate::workspace_transfer::{
     WORKSPACE_TRANSFER_PROGRESS_EVENT,
 };
 
-/// Default HTTP request timeout. Long enough to survive remote ACP prompts
-/// (which can stream for a while) but bounded so a hung remote can't lock a
-/// webview indefinitely. Matches the JS-side `WEB_CALL_TIMEOUT_MS` ceiling
-/// for unannotated requests. Callers that need more (e.g. the 60s ACP
-/// `acp_describe_agent_options` probe) pass an explicit `timeout_ms` to
-/// `remote_http_call`, which then uses `RequestBuilder::timeout` to override
-/// this default for that single request.
-const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default HTTP request timeout. Matches the JS-side 60s `WEB_CALL_TIMEOUT_MS`
+/// ceiling for unannotated requests so slow remote operations do not time out
+/// prematurely in the Rust proxy while the frontend is still waiting.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Upper bound on per-request timeout overrides. Caps how much a caller can
-/// extend the default — protects against a buggy / malicious JS caller
-/// supplying a huge value and locking a Tauri command worker on a hung
-/// remote. 10 minutes is comfortably above every existing override (the
-/// longest today is 70s for `describeAgentOptions`).
-const HTTP_TIMEOUT_MAX: Duration = Duration::from_secs(600);
+/// Upper bound on per-request timeout overrides (31 minutes). Matches the
+/// JS-side 30-minute maximum (`WEB_CALL_TIMEOUT_MAX_MS`) with slight headroom
+/// so legitimate long-running operations (binary downloads, npx setup, long
+/// prompts) are not truncated at 10 minutes.
+const HTTP_TIMEOUT_MAX: Duration = Duration::from_secs(1860);
+
+/// Dedicated timeout for `remote_upload_attachment` so large attachments up to
+/// `UPLOAD_MAX_BYTES` can finish transferring over Tailscale / WAN uplinks.
+const UPLOAD_ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Match server-side `ws.rs` 128 MiB frame and message limits so large session
+/// snapshots or tool outputs never reset the remote-workspace WebSocket.
+const WS_MAX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(8);
@@ -732,6 +736,7 @@ pub async fn remote_upload_attachment(
         .post(&url)
         .bearer_auth(conn.token.trim())
         .headers(conn.headers.to_header_map())
+        .timeout(UPLOAD_ATTACHMENT_TIMEOUT)
         .multipart(form)
         .send()
         .await
@@ -2240,7 +2245,10 @@ where
         .await
         .map_err(dial_error)?
         .into_inner();
-    tokio_tungstenite::client_async_tls_with_config(request, stream, None, None).await
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(WS_MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(WS_MAX_MESSAGE_BYTES));
+    tokio_tungstenite::client_async_tls_with_config(request, stream, Some(ws_config), None).await
 }
 
 /// A failed dial as the I/O error `connect_async` would have returned. The

@@ -163,6 +163,8 @@ interface ConversationShellProps {
   onInjectConsumed?: () => void
   /** Pass-through: see `MessageInput.conversationId`. */
   conversationId?: number | null
+  /** Live ACP connection id for session-scoped permission approvals. */
+  connectionId?: string | null
   /** Give the chat column drag handles on its edges (`ChatWidthHandles`) and
    *  the window-edge gutter they need. Only for the conversation tab: a canvas
    *  card renders this shell inside the board's zoom transform, where the
@@ -234,6 +236,7 @@ export function ConversationShell({
   injectContent,
   onInjectConsumed,
   conversationId,
+  connectionId,
   resizableWidth = false,
 }: ConversationShellProps) {
   return (
@@ -265,24 +268,35 @@ export function ConversationShell({
         {resizableWidth && <ChatWidthHandles />}
       </div>
 
-      {/* Below the transcript, so outside its image scope: a request or a
-          plan names local images the way a reply does, against the same
-          folder. */}
-      <MarkdownImageProvider rootPath={defaultPath ?? null}>
-        <PermissionDialog
-          permission={pendingPermission}
-          onRespond={onRespondPermission}
-          agentType={agentType}
-        />
-      </MarkdownImageProvider>
-
-      <QuestionDialog question={pendingQuestion} onAnswer={onAnswerQuestion} />
-
-      {/* Composer dock. The ask-question card sits in normal flow just above the
-          feedback list and input — like the permission/question dialogs — so it
-          shrinks the message list instead of covering it, while staying aligned
-          to the input width. */}
+      {/* Composer dock. Blocking prompt cards (permission, question,
+          ask-question, plan-approval) sit in normal flow just above the
+          feedback list and input so they shrink the message list instead of
+          covering it, while staying aligned to the chat column width. */}
       <div>
+        {pendingPermission && (
+          <div className="mx-auto w-full chat-content-w px-4 pb-3">
+            {/* Below the transcript, so outside its image scope: a request or a
+                plan names local images the way a reply does, against the same
+                folder. */}
+            <MarkdownImageProvider rootPath={defaultPath ?? null}>
+              <PermissionDialog
+                permission={pendingPermission}
+                onRespond={onRespondPermission}
+                agentType={agentType}
+                connectionId={connectionId}
+                workspacePath={defaultPath ?? null}
+              />
+            </MarkdownImageProvider>
+          </div>
+        )}
+        {pendingQuestion && (
+          <div className="mx-auto w-full chat-content-w px-4 pb-3">
+            <QuestionDialog
+              question={pendingQuestion}
+              onAnswer={onAnswerQuestion}
+            />
+          </div>
+        )}
         {pendingAskQuestion && pendingAskQuestion.questions.length > 0 && (
           <div className="mx-auto w-full chat-content-w px-4">
             <AskQuestionCard

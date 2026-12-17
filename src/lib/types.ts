@@ -298,7 +298,7 @@ export type ContentBlock =
    * adapter reported (`buildStreamingTurnsFromLiveMessage`). Drawn as one muted
    * line, never as a reply.
    */
-  | { type: "turn_error"; message: string }
+  | { type: "turn_error"; message: string; details?: string | null }
   /**
    * Frontend-only, LIVE-stream synthetic block. It is NEVER persisted and
    * NEVER emitted by the Rust JSONL parsers — the persisted plan path is a
@@ -5186,6 +5186,60 @@ export interface ForgeChangedFileList {
   has_next: boolean
 }
 
+/** What a review concluded (mirrors Rust ForgeReviewVerdict). */
+export type ForgeReviewVerdict =
+  | "approved"
+  | "changes_requested"
+  | "commented"
+  | "dismissed"
+
+/** One comment inside a line-anchored PR/MR review thread (mirrors Rust ForgeReviewComment). */
+export interface ForgeReviewComment {
+  id: string
+  author: string | null
+  author_avatar: string | null
+  body: string
+  created_at: string | null
+  updated_at: string | null
+  html_url: string | null
+  review_id: string | null
+  diff_hunk: string | null
+}
+
+/** One line-anchored PR/MR review thread (mirrors Rust ForgeReviewThread). */
+export interface ForgeReviewThread {
+  id: string
+  path: string
+  line: number | null
+  start_line: number | null
+  original_line: number | null
+  side: string | null
+  is_resolved: boolean
+  resolved_by: string | null
+  is_outdated: boolean
+  diff_hunk: string | null
+  review_id: string | null
+  comments: ForgeReviewComment[]
+}
+
+/** One submitted PR/MR review (mirrors Rust ForgeReview). */
+export interface ForgeReview {
+  id: string
+  author: string | null
+  author_avatar: string | null
+  verdict: ForgeReviewVerdict
+  body: string
+  submitted_at: string | null
+  html_url: string | null
+}
+
+/** Reviews and line-anchored review threads for a PR/MR (mirrors Rust ForgeReviewActivity). */
+export interface ForgeReviewActivity {
+  reviews: ForgeReview[]
+  threads: ForgeReviewThread[]
+  partial: boolean
+}
+
 /** Cached image resource; account credentials and bytes stay off JSON/IPC. */
 export interface ForgeImage {
   mime_type: string
@@ -6225,6 +6279,9 @@ export type AcpEvent =
       // the live message (Antigravity, before codeg asks it to continue past
       // a transient failure — same rule as `SessionFailureRecord.echoed_in_reply`).
       echoed_in_reply?: boolean
+      // Exact streamed reply text to cut when `echoed_in_reply` is true and
+      // the streamed chunk differs from `message` (e.g. `⚠ <raw>`).
+      echoed_reply_text?: string | null
     }
   | {
       // JetBrains AIR typed session failure upsert
@@ -6624,6 +6681,7 @@ export interface LiveMessage {
    *  applied while it ran): the reducer's closing `turn_error` block, for a
    *  client hydrating before `TurnComplete`. */
   turn_error?: string | null
+  turn_error_details?: string | null
 }
 
 export interface PendingPermissionState {
@@ -6876,6 +6934,7 @@ export interface SessionFailureRecord {
    *  a dead executor that way), so the failure line takes those words' place
    *  (`dropEchoedFailureText`). */
   echoed_in_reply?: boolean
+  echoed_reply_text?: string | null
 }
 
 /**
@@ -7182,6 +7241,9 @@ export interface AcpAgentInfo {
    * (sandbox / permission rules; the Run Everything permission mode is a
    * launch flag, not a config key). Cursor agent only. */
   cursor_settings: CursorSettings | null
+  /** Parsed scalar settings from `<gemini_home>/antigravity-cli/settings.json`
+   * backing the Antigravity panel's structured permission controls. */
+  antigravity_settings?: AntigravitySettings | null
   /** The /model picker ids codeg adds for its Claude sessions while no model
    *  provider is bound (a bound provider keeps its own in its model JSON).
    *  Claude Code only. */
@@ -7359,6 +7421,67 @@ export interface CursorStructuredConfig {
   sandboxMode?: string | null
   permissionsAllow?: string[] | null
   permissionsDeny?: string[] | null
+}
+
+export type AntigravityPermissionBucket = "allow" | "ask" | "deny"
+
+export type AntigravityPermissionScope = "session" | "project" | "global"
+
+export interface AntigravityRuleSet {
+  allow: string[]
+  ask: string[]
+  deny: string[]
+}
+
+export interface AntigravityWorkspacePolicy {
+  workspace: string
+  allow: string[]
+  ask: string[]
+  deny: string[]
+}
+
+export interface AntigravityCodegPolicy {
+  high_risk_guard: boolean
+  workspaces: AntigravityWorkspacePolicy[]
+}
+
+export interface AntigravityCodegPolicyPatch {
+  high_risk_guard?: boolean
+  workspaces?: AntigravityWorkspacePolicy[]
+}
+
+export interface AntigravitySessionRulesSnapshot {
+  connection_id: string
+  rules: AntigravityRuleSet
+}
+
+/** Parsed keys from `<gemini_home>/antigravity-cli/settings.json` backing the
+ * Antigravity panel's structured permission controls. Unmanaged CLI keys are
+ * preserved verbatim on write. */
+export interface AntigravitySettings {
+  permissions_allow: string[]
+  permissions_ask: string[]
+  permissions_deny: string[]
+  tool_permission: string | null
+  allow_non_workspace_access: boolean | null
+}
+
+/** Structured permission patch the Antigravity settings panel sends on save. */
+export interface AntigravityStructuredConfig {
+  permissionsAllow?: string[] | null
+  permissionsAsk?: string[] | null
+  permissionsDeny?: string[] | null
+  toolPermission?: string | null
+  allowNonWorkspaceAccess?: boolean | null
+}
+
+export interface AddAntigravityPermissionRuleResult {
+  added: boolean
+  rule: string
+  bucket: AntigravityPermissionBucket
+  scope?: AntigravityPermissionScope
+  settings_path: string
+  affected_sessions: number
 }
 
 /** Result of probing `cursor-agent status --format json` (auth card). */
@@ -9640,4 +9763,59 @@ export interface DeepSeekProviderRoutes {
   /** Why the stored routes are ones the agent refuses. Editable, but sessions
    *  keep the routes they had until the rows are fixed. */
   invalid: string | null
+}
+
+export type AntigravitySwarmMemberStatus =
+  | "working"
+  | "waiting"
+  | "killed"
+  | "stopped"
+
+export interface AntigravitySwarmMember {
+  name: string
+  conversation_id: string | null
+  role: string
+  added_by: string | null
+  status: AntigravitySwarmMemberStatus | string
+  phase: string | null
+  desired_state: string | null
+  wake_mode: string | null
+  model: string | null
+  workspace_mode: string | null
+  killed: boolean
+  last_read_seq: number | null
+  wait_since: number | null
+}
+
+export interface AntigravitySwarmThread {
+  id: string
+  title: string
+  goal: string | null
+  tasks: string[]
+}
+
+export interface AntigravitySwarmPlan {
+  goal_title: string | null
+  goal_line: string | null
+  tasks: Record<string, string>
+  threads: AntigravitySwarmThread[]
+}
+
+export interface AntigravitySwarmPost {
+  seq: number
+  agent: string
+  text: string
+  time: string | null
+  kind: string | null
+}
+
+export interface AntigravitySwarmBoard {
+  swarm_id: string | null
+  title: string | null
+  created_at: string | null
+  backend: string | null
+  members: AntigravitySwarmMember[]
+  plan: AntigravitySwarmPlan | null
+  posts: AntigravitySwarmPost[]
+  total_posts: number
 }

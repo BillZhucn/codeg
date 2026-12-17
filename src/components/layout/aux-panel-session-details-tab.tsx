@@ -134,6 +134,8 @@ export function SessionDetailsTab() {
               <SessionDetailsInsights
                 conversationId={activeRuntimeId}
                 dbConversationId={activeConversationTab?.conversationId ?? null}
+                agentType={summary.agent_type}
+                externalId={summary.external_id}
                 askTarget={askTarget}
                 active={active}
               />

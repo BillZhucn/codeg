@@ -1,29 +1,30 @@
 import type { MessageNavEntry } from "@/components/message/conversation-message-nav"
-import type { DelegationCardSource } from "@/hooks/use-delegation-card-model"
-import {
-  isCodeModeDelegationCall,
-  isDelegateToAgentToolName,
-  parseDelegationMeta,
-} from "@/lib/delegation-card"
+import { parseDelegationMeta } from "@/lib/delegation-card"
 import { normalizeSlashPath } from "@/lib/file-path-display"
 import {
   extractSessionFilesGrouped,
   type FileChangeStat,
 } from "@/lib/session-files"
-import { normalizeToolName } from "@/lib/tool-call-normalization"
-import type { MessageTurn } from "@/lib/types"
+import {
+  EMPTY_SUB_AGENT_ITEMS,
+  extractOutlineTurnSubAgents,
+  isDelegationSubAgent,
+  subAgentItemKey,
+  type SessionSubAgentItem,
+} from "@/lib/session-subagents"
+import type { AgentType, MessageTurn } from "@/lib/types"
 
 /**
- * The sub-agents of the loaded messages, read off the rendered thread (see
- * `extractMessageDelegationSources`): the same sources its delegation cards
- * draw, so a row and its card never disagree.
+ * The sub-agents of the loaded messages, read off the rendered thread:
+ * delegations, standalone sub-agent sessions, inline sub-agent runs, and
+ * multi-agent workflows.
  */
 export interface LoadedMessageSubAgents {
   /** Per loaded user message, by its turn id. */
-  byUserTurnId: ReadonlyMap<string, readonly DelegationCardSource[]>
+  byUserTurnId: ReadonlyMap<string, readonly SessionSubAgentItem[]>
   /** Those of the replies loaded ahead of the first loaded user message: the
    *  tail of a round whose prompt sits above the loaded window. */
-  leading: readonly DelegationCardSource[]
+  leading: readonly SessionSubAgentItem[]
 }
 
 export interface MessageNavEntriesInput {
@@ -42,9 +43,12 @@ export interface MessageNavEntriesInput {
   threadIndexByTurnId: ReadonlyMap<string, number>
   /** The loaded messages' sub-agents. Omitted: none are listed. */
   loadedSubAgents?: LoadedMessageSubAgents
+  /** Conversation's agent type, enabling inline sub-agent extraction on the
+   *  outline turns above the loaded window. */
+  agentType?: AgentType
 }
 
-const NO_SUB_AGENTS: readonly DelegationCardSource[] = []
+const NO_SUB_AGENTS: readonly SessionSubAgentItem[] = EMPTY_SUB_AGENT_ITEMS
 
 /**
  * A round's file changes, one per file: an agent that edits a file five times
@@ -96,53 +100,29 @@ export function mergeFileChangesByPath(
 }
 
 /**
- * Per-turn memo of `outlineTurnSubAgents`, keyed by identity: a turn is never
- * edited in place, and the outline is refetched as a whole.
+ * Per-turn memo of `outlineTurnSubAgents`, keyed by turn identity and
+ * `agentType`: a turn is never edited in place, and the outline is refetched
+ * as a whole.
  */
 const outlineSubAgentsCache = new WeakMap<
   MessageTurn,
-  readonly DelegationCardSource[]
+  Map<string, readonly SessionSubAgentItem[]>
 >()
 
-/**
- * The sub-agents a turn of the outline (the history above the loaded window)
- * started. The outline keeps every tool call, with the delegation snapshot the
- * backend stamps on it, but drops their results — so only a call that carries
- * that snapshot is listed: it is the proof a sub-agent ran (a refused call
- * has none), and it says how that run ended. A `resume_delegation` is left
- * out: whether it was refused is in the result the outline no longer has, and
- * the run it resumed is listed under the message that started it.
- */
 function outlineTurnSubAgents(
-  turn: MessageTurn
-): readonly DelegationCardSource[] {
-  const cached = outlineSubAgentsCache.get(turn)
+  turn: MessageTurn,
+  agentType?: AgentType
+): readonly SessionSubAgentItem[] {
+  const agentKey = agentType ?? ""
+  let byAgent = outlineSubAgentsCache.get(turn)
+  const cached = byAgent?.get(agentKey)
   if (cached) return cached
-  const sources: DelegationCardSource[] = []
-  for (const block of turn.blocks) {
-    if (block.type !== "tool_use" || !block.tool_use_id) continue
-    // OpenCode 2.x code mode runs the delegation inside its `execute` tool,
-    // so the call is known by its input, not its name (as in the window).
-    const name = normalizeToolName(block.tool_name)
-    if (
-      !isDelegateToAgentToolName(name) &&
-      !isCodeModeDelegationCall(name, block.input_preview)
-    ) {
-      continue
-    }
-    if (parseDelegationMeta(block.meta) == null) continue
-    sources.push({
-      parentToolUseId: block.tool_use_id,
-      input: block.input_preview,
-      output: null,
-      errorText: null,
-      // History: the call returned long ago, whatever its result said.
-      state: "output-available",
-      meta: block.meta ?? null,
-    })
+  const result = extractOutlineTurnSubAgents(turn, agentType)
+  if (!byAgent) {
+    byAgent = new Map()
+    outlineSubAgentsCache.set(turn, byAgent)
   }
-  const result = sources.length > 0 ? sources : NO_SUB_AGENTS
-  outlineSubAgentsCache.set(turn, result)
+  byAgent.set(agentKey, result)
   return result
 }
 
@@ -151,54 +131,88 @@ interface OutlineIndex {
   /** Each user message's global turn index. */
   turnIndexById: ReadonlyMap<string, number>
   /** The sub-agents of each user message, by its turn id. */
-  subAgentsByUserTurnId: ReadonlyMap<string, readonly DelegationCardSource[]>
+  subAgentsByUserTurnId: ReadonlyMap<string, readonly SessionSubAgentItem[]>
+  /** All sub-agents across the entire outline, in conversation order. */
+  allSubAgents: readonly SessionSubAgentItem[]
   /** The last user message: the round still open at the outline's end, which
    *  the loaded window continues. */
   lastUserTurnId: string | null
 }
 
 /**
- * Per-outline memo of `indexOutline`, keyed by the array: the outline is
- * fetched as a whole and kept while it covers the window, so every streaming
- * batch would otherwise index the same history again.
+ * Per-outline memo of `indexOutline`, keyed by the array and `agentType`: the
+ * outline is fetched as a whole and kept while it covers the window, so every
+ * streaming batch would otherwise index the same history again.
  */
-const outlineIndexCache = new WeakMap<readonly MessageTurn[], OutlineIndex>()
+const outlineIndexCache = new WeakMap<
+  readonly MessageTurn[],
+  Map<string, OutlineIndex>
+>()
 
-function indexOutline(turns: readonly MessageTurn[]): OutlineIndex {
-  const cached = outlineIndexCache.get(turns)
+export function indexOutlineSubAgents(
+  turns: readonly MessageTurn[],
+  agentType?: AgentType
+): readonly SessionSubAgentItem[] {
+  return indexOutline(turns, agentType).allSubAgents
+}
+
+function indexOutline(
+  turns: readonly MessageTurn[],
+  agentType?: AgentType
+): OutlineIndex {
+  const agentKey = agentType ?? ""
+  let byAgent = outlineIndexCache.get(turns)
+  const cached = byAgent?.get(agentKey)
   if (cached) return cached
   const turnIndexById = new Map<string, number>()
-  const subAgentsByUserTurnId = new Map<string, DelegationCardSource[]>()
+  const subAgentsByUserTurnId = new Map<string, SessionSubAgentItem[]>()
+  const allSubAgents: SessionSubAgentItem[] = []
   let current: string | null = null
+  let currentTurnIndex: number | null = null
   for (let i = 0; i < turns.length; i++) {
     const turn = turns[i]
     if (turn.role === "user") {
       turnIndexById.set(turn.id, i)
       current = turn.id
+      currentTurnIndex = i
       continue
     }
     if (turn.role !== "assistant" || current == null) continue
-    const sources = outlineTurnSubAgents(turn)
-    if (sources.length === 0) continue
-    let list = subAgentsByUserTurnId.get(current)
+    const rawItems = outlineTurnSubAgents(turn, agentType)
+    if (rawItems.length === 0) continue
+    const userTurnId = current
+    const userTurnIndex = currentTurnIndex
+    const items = rawItems.map((item) =>
+      !isDelegationSubAgent(item) && item.kind === "inlineAgent"
+        ? { ...item, turnId: userTurnId, turnIndex: userTurnIndex }
+        : item
+    )
+    allSubAgents.push(...items)
+    let list = subAgentsByUserTurnId.get(userTurnId)
     if (!list) {
       list = []
-      subAgentsByUserTurnId.set(current, list)
+      subAgentsByUserTurnId.set(userTurnId, list)
     }
-    list.push(...sources)
+    list.push(...items)
   }
   const index: OutlineIndex = {
     turnIndexById,
     subAgentsByUserTurnId,
+    allSubAgents: allSubAgents.length > 0 ? allSubAgents : NO_SUB_AGENTS,
     lastUserTurnId: current,
   }
-  outlineIndexCache.set(turns, index)
+  if (!byAgent) {
+    byAgent = new Map()
+    outlineIndexCache.set(turns, byAgent)
+  }
+  byAgent.set(agentKey, index)
   return index
 }
 
 const EMPTY_OUTLINE_INDEX: OutlineIndex = {
   turnIndexById: new Map(),
   subAgentsByUserTurnId: new Map(),
+  allSubAgents: NO_SUB_AGENTS,
   lastUserTurnId: null,
 }
 
@@ -278,22 +292,47 @@ function sameItems<T>(a: readonly T[], b: readonly T[]): boolean {
  * tracks the resumed run.
  */
 function joinRoundSubAgents(
-  above: readonly DelegationCardSource[],
-  below: readonly DelegationCardSource[]
-): readonly DelegationCardSource[] {
+  above: readonly SessionSubAgentItem[],
+  below: readonly SessionSubAgentItem[]
+): readonly SessionSubAgentItem[] {
   if (above.length === 0) return below
   if (below.length === 0) return above
-  const belowCalls = new Set(below.map((source) => source.parentToolUseId))
+  const belowKeys = new Set(below.map(subAgentItemKey))
+  const belowCalls = new Set(below.map((item) => item.parentToolUseId))
+  const belowSessions = new Set(
+    below.flatMap((item) =>
+      !isDelegationSubAgent(item) && item.kind === "agentSession"
+        ? [`${item.agentType}:${item.sessionId}`]
+        : []
+    )
+  )
   const startedTasks = new Set<string>()
-  for (const source of above) {
-    const taskId = parseDelegationMeta(source.meta)?.taskId
-    if (taskId) startedTasks.add(taskId)
+  for (const item of above) {
+    if (isDelegationSubAgent(item)) {
+      const taskId = parseDelegationMeta(item.meta)?.taskId
+      if (taskId) startedTasks.add(taskId)
+    }
   }
   return [
-    ...above.filter((source) => !belowCalls.has(source.parentToolUseId)),
+    ...above.filter((item) => {
+      if (belowKeys.has(subAgentItemKey(item))) return false
+      if (isDelegationSubAgent(item) && belowCalls.has(item.parentToolUseId)) {
+        return false
+      }
+      if (
+        !isDelegationSubAgent(item) &&
+        item.kind === "agentSession" &&
+        belowSessions.has(`${item.agentType}:${item.sessionId}`)
+      ) {
+        return false
+      }
+      return true
+    }),
     ...below.filter(
-      (source) =>
-        source.taskIdHint == null || !startedTasks.has(source.taskIdHint)
+      (item) =>
+        !isDelegationSubAgent(item) ||
+        item.taskIdHint == null ||
+        !startedTasks.has(item.taskIdHint)
     ),
   ]
 }
@@ -330,10 +369,13 @@ export function buildMessageNavEntries({
   loadedTurns,
   threadIndexByTurnId,
   loadedSubAgents,
+  agentType,
 }: MessageNavEntriesInput): MessageNavEntry[] {
   const hasEarlier = earlierTurns != null && earlierTurns.length > 0
   const turns = hasEarlier ? [...earlierTurns, ...loadedTurns] : loadedTurns
-  const outline = hasEarlier ? indexOutline(earlierTurns) : EMPTY_OUTLINE_INDEX
+  const outline = hasEarlier
+    ? indexOutline(earlierTurns, agentType)
+    : EMPTY_OUTLINE_INDEX
 
   const entries: MessageNavEntry[] = []
   const listed = new Set<string>()
@@ -356,7 +398,7 @@ export function buildMessageNavEntries({
     // The sub-agents of the same copy of the round its files come from: the
     // history's when the outline lists the message — a rendered overlay twin
     // included, as for the files — and otherwise the loaded thread's.
-    let subAgents: readonly DelegationCardSource[]
+    let subAgents: readonly SessionSubAgentItem[]
     if (outlineIndex != null) {
       subAgents = outline.subAgentsByUserTurnId.get(turnId) ?? NO_SUB_AGENTS
       // The round the loaded window starts in the middle of: the rest of its

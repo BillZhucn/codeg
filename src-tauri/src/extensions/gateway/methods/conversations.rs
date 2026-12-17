@@ -794,7 +794,7 @@ fn to_message(turn: &MessageTurn) -> ConversationMessage {
                 });
                 blocks.extend(images.iter().map(image_block));
             }
-            ContentBlock::TurnError { message } => blocks.push(MessageBlock::Error {
+            ContentBlock::TurnError { message, .. } => blocks.push(MessageBlock::Error {
                 message: budget.take(message),
             }),
         }

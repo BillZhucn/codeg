@@ -564,6 +564,11 @@ async fn async_main(
         &terminal_shell_config,
     )
     .await;
+    codeg_lib::commands::acp::hydrate_antigravity_permission_runtime(
+        &state.db,
+        &state.connection_manager,
+    )
+    .await;
 
     // Spawn the delegation listener so companion processes can round-trip
     // through the broker. Path is PID-scoped, so the listener owns it for
@@ -808,12 +813,9 @@ async fn async_main(
     // disk; no second log line here.
     codeg_lib::web::handlers::files::purge_upload_staging().await;
 
-    // Codeg Web's SRN sign-in: its settings (CODEG_PUBLIC_URL,
-    // CODEG_SRN_CLIENT_ID, CODEG_SRN_CLIENT_SECRET_FILE) checked and logged
-    // once, its key in the data directory, its hourly cleanup. Anything
-    // missing or invalid only turns SRN sign-in off; instance access does
-    // not depend on it.
-    codeg_lib::srn::web::start_for_server(&state.db.conn, &state.data_dir);
+    // Fork customization: Codeg Web's SRN sign-in UI is removed, so skip
+    // starting `srn::web` on the server as well; the `/api/account/srn*`
+    // routes remain safe and report "not enabled" without touching disk/DB.
 
     // Build router
     let proxy_auth = match proxy_auth_config {

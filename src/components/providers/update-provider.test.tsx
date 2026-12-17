@@ -1,5 +1,5 @@
 import { useEffect } from "react"
-import { render, screen, act, waitFor } from "@testing-library/react"
+import { render, screen, act, waitFor, fireEvent } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { AppUpdateState } from "@/lib/updater"
@@ -34,13 +34,23 @@ let checkResult: () => unknown = () => ({
 // Full override, for tests that need to shape several endpoints at once (e.g.
 // an older server whose app_update_status 404s).
 let callImpl: ((endpoint: string) => Promise<unknown>) | null = null
+let activeAgents: string[] | Error = []
 
 const call = vi.fn(async (endpoint: string) => {
   if (callImpl) return callImpl(endpoint)
   if (endpoint === "app_update_state") {
     return callQueue.length ? callQueue.shift()! : snapshot
   }
-  if (endpoint === "check_app_update") return checkResult()
+  if (endpoint === "check_app_update" || endpoint === "check_fork_updates") {
+    return checkResult()
+  }
+  if (endpoint === "backup_active_agents") {
+    if (activeAgents instanceof Error) throw activeAgents
+    return activeAgents
+  }
+  if (endpoint === "restart_app") {
+    return undefined
+  }
   if (endpoint === "app_update_status") {
     return {
       currentVersion: "0.21.7",
@@ -67,11 +77,18 @@ const onReconnect = vi.fn((cb: () => void) => {
   }
 })
 
+let desktopMode = false
+let remoteDesktopMode = false
+
 vi.mock("@/lib/transport", () => ({
   getTransport: () => ({ call, subscribe, onReconnect }),
-  isDesktop: () => false,
-  isRemoteDesktopMode: () => false,
+  isDesktop: () => desktopMode,
+  isRemoteDesktopMode: () => remoteDesktopMode,
   getActiveRemoteConnectionId: () => null,
+}))
+
+vi.mock("@tauri-apps/api/app", () => ({
+  getVersion: async () => "0.54.5",
 }))
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
@@ -106,7 +123,10 @@ beforeEach(() => {
   liveHandler = null
   callQueue = []
   callImpl = null
+  activeAgents = []
   snapshot = { seq: 0, status: "idle" }
+  desktopMode = false
+  remoteDesktopMode = false
   checkResult = () => ({
     currentVersion: "0.21.7",
     update: null,
@@ -278,6 +298,12 @@ function AvailabilityProbe() {
   return (
     <div>
       <div data-testid="available">{u?.available?.version ?? "none"}</div>
+      <div data-testid="upstream">
+        {u?.upstreamAvailable?.version ?? "none"}
+      </div>
+      <div data-testid="upstream-dismissed">
+        {u?.dismissedUpstreamVersion ?? "none"}
+      </div>
       <div data-testid="lifecycle">{u?.state.status}</div>
       <div data-testid="checking">{String(u?.checking)}</div>
       <div data-testid="dismissed">{u?.dismissedVersion ?? "none"}</div>
@@ -640,6 +666,127 @@ describe("UpdateProvider — availability", () => {
       await ctx!.checkNow()
     })
     expect(screen.getByTestId("dismissed").textContent).toBe("0.21.9")
+  })
+
+  it("tracks upstream releases, supports dismissal, and disables in-place swap for GitHub releases", async () => {
+    checkResult = () => ({
+      currentVersion: "0.54.2",
+      update: {
+        version: "0.54.3",
+        body: "fork notes",
+        date: null,
+        downloadUrl: "https://github.com/BillZhucn/codeg/releases/x64.exe",
+        htmlUrl: "https://github.com/BillZhucn/codeg/releases/tag/v0.54.3",
+      },
+      upstreamUpdate: {
+        version: "0.55.0",
+        baseVersion: "0.54.0",
+        body: "upstream notes",
+        date: "2026-12-12",
+        htmlUrl: "https://github.com/spacering-net/codeg/releases/tag/v0.55.0",
+      },
+      selfUpdateSupported: true,
+      liveProgress: true,
+      runtime: "standalone",
+      rollbackAvailable: false,
+    })
+    render(availabilityTree())
+    await waitFor(() => expect(ctx).not.toBeNull())
+
+    await act(async () => {
+      await ctx!.checkNow()
+    })
+    expect(screen.getByTestId("available").textContent).toBe("0.54.3")
+    expect(screen.getByTestId("upstream").textContent).toBe("0.55.0")
+    expect(screen.getByTestId("in-place").textContent).toBe("false")
+
+    await act(async () => {
+      ctx!.dismissUpstreamAvailable()
+    })
+    expect(screen.getByTestId("upstream-dismissed").textContent).toBe("0.55.0")
+
+    checkResult = () => ({
+      currentVersion: "0.54.2",
+      update: null,
+      upstreamUpdate: {
+        version: "0.55.1",
+        baseVersion: "0.54.0",
+        body: "hotfix",
+        date: "2026-12-13",
+        htmlUrl: "https://github.com/spacering-net/codeg/releases/tag/v0.55.1",
+      },
+    })
+    await act(async () => {
+      await ctx!.checkNow()
+    })
+    expect(screen.getByTestId("upstream").textContent).toBe("0.55.1")
+    expect(screen.getByTestId("upstream-dismissed").textContent).toBe("none")
+  })
+
+  it("enables in-place install on desktop only when Fork release reports inPlaceSupported", async () => {
+    desktopMode = true
+    remoteDesktopMode = false
+    checkResult = () => ({
+      currentVersion: "0.54.5",
+      update: {
+        version: "0.54.6",
+        body: "signed fork notes",
+        date: null,
+        downloadUrl:
+          "https://github.com/BillZhucn/codeg/releases/download/v0.54.6/codeg_0.54.6_x64-setup.exe",
+        htmlUrl: "https://github.com/BillZhucn/codeg/releases/tag/v0.54.6",
+        inPlaceSupported: true,
+      },
+    })
+    render(availabilityTree())
+    await waitFor(() => expect(ctx).not.toBeNull())
+    await act(async () => {
+      await ctx!.checkNow()
+    })
+    expect(screen.getByTestId("in-place").textContent).toBe("true")
+
+    checkResult = () => ({
+      currentVersion: "0.54.5",
+      update: {
+        version: "0.54.6",
+        body: "unsigned fork notes",
+        date: null,
+        downloadUrl:
+          "https://github.com/BillZhucn/codeg/releases/download/v0.54.6/codeg_0.54.6_x64-setup.exe",
+        htmlUrl: "https://github.com/BillZhucn/codeg/releases/tag/v0.54.6",
+      },
+    })
+    await act(async () => {
+      await ctx!.checkNow()
+    })
+    expect(screen.getByTestId("in-place").textContent).toBe("false")
+  })
+
+  it("disables in-place install in remote-desktop mode even when Fork release reports inPlaceSupported", async () => {
+    desktopMode = true
+    remoteDesktopMode = true
+    checkResult = () => ({
+      currentVersion: "0.54.5",
+      update: {
+        version: "0.54.6",
+        body: "signed fork notes",
+        date: null,
+        downloadUrl:
+          "https://github.com/BillZhucn/codeg/releases/download/v0.54.6/codeg_0.54.6_x64-setup.exe",
+        htmlUrl: "https://github.com/BillZhucn/codeg/releases/tag/v0.54.6",
+        inPlaceSupported: true,
+      },
+      selfUpdateSupported: true,
+      liveProgress: true,
+      runtime: "standalone",
+      rollbackAvailable: false,
+    })
+    render(availabilityTree())
+    await waitFor(() => expect(ctx).not.toBeNull())
+    await act(async () => {
+      await ctx!.checkNow()
+    })
+    expect(screen.getByTestId("in-place").textContent).toBe("false")
   })
 })
 
@@ -1279,5 +1426,82 @@ describe("UpdateProvider — cross-window dismissal", () => {
     // Still the old version, which no longer matches the offer — so the badge
     // is loud again (status-bar-update.tsx compares the two).
     expect(screen.getByTestId("dismissed").textContent).toBe("0.21.9")
+  })
+})
+
+describe("UpdateProvider — desktop active-session restart safeguard", () => {
+  it("restarts immediately on desktop when no active agent sessions are running", async () => {
+    desktopMode = true
+    remoteDesktopMode = false
+    activeAgents = []
+    snapshot = { seq: 1, status: "ready_to_restart", version: "0.54.6" }
+
+    render(availabilityTree())
+    await waitFor(() => expect(ctx).not.toBeNull())
+
+    await act(async () => {
+      await ctx!.restart()
+    })
+
+    expect(call).toHaveBeenCalledWith("backup_active_agents", {})
+    expect(call).toHaveBeenCalledWith("restart_app")
+    expect(screen.queryByText("Active agent sessions are running")).toBeNull()
+  })
+
+  it("prompts for confirmation before desktop restart when active sessions exist", async () => {
+    desktopMode = true
+    remoteDesktopMode = false
+    activeAgents = ["Claude Code", "Codex CLI"]
+    snapshot = { seq: 1, status: "ready_to_restart", version: "0.54.6" }
+
+    render(availabilityTree())
+    await waitFor(() => expect(ctx).not.toBeNull())
+
+    await act(async () => {
+      await ctx!.restart()
+    })
+
+    expect(call).toHaveBeenCalledWith("backup_active_agents", {})
+    expect(call).not.toHaveBeenCalledWith("restart_app")
+    expect(
+      await screen.findByText("Active agent sessions are running")
+    ).toBeVisible()
+    expect(screen.getByText(/Claude Code, Codex CLI/)).toBeVisible()
+
+    fireEvent.click(screen.getByRole("button", { name: "Wait until idle" }))
+    await waitFor(() =>
+      expect(screen.queryByText("Active agent sessions are running")).toBeNull()
+    )
+    expect(call).not.toHaveBeenCalledWith("restart_app")
+
+    await act(async () => {
+      await ctx!.restart()
+    })
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Restart anyway" })
+    )
+    await waitFor(() => expect(call).toHaveBeenCalledWith("restart_app"))
+  })
+
+  it("fails closed into confirmation if active-session check rejects on desktop", async () => {
+    desktopMode = true
+    remoteDesktopMode = false
+    activeAgents = new Error("probe failed")
+    snapshot = { seq: 1, status: "ready_to_restart", version: "0.54.6" }
+
+    render(availabilityTree())
+    await waitFor(() => expect(ctx).not.toBeNull())
+
+    await act(async () => {
+      await ctx!.restart()
+    })
+
+    expect(call).not.toHaveBeenCalledWith("restart_app")
+    expect(
+      await screen.findByText(/Could not verify whether all agent sessions/)
+    ).toBeVisible()
+
+    fireEvent.click(screen.getByRole("button", { name: "Restart anyway" }))
+    await waitFor(() => expect(call).toHaveBeenCalledWith("restart_app"))
   })
 })

@@ -6,6 +6,25 @@ import { describe, expect, it, vi } from "vitest"
 import { CodegMcpToolCard } from "./codeg-mcp-tool-card"
 import enMessages from "@/i18n/messages/en.json"
 
+vi.mock("./session-info-preview-panel", () => ({
+  SessionInfoPreviewPanel: ({
+    conversationId,
+    rawOutput,
+    isError,
+  }: {
+    conversationId: number
+    rawOutput?: string | null
+    isError?: boolean
+  }) => (
+    <div
+      data-testid="session-info-preview-panel"
+      data-conversation-id={String(conversationId)}
+      data-raw-output={rawOutput ?? ""}
+      data-is-error={String(Boolean(isError))}
+    />
+  ),
+}))
+
 // MessageResponse (Streamdown) drags in the link-safety hook and async Shiki
 // highlighting — too heavy for a unit test. Stub it so we can still assert the
 // result goes THROUGH the Markdown renderer and arrives intact.
@@ -34,7 +53,7 @@ function envelope(text: string, structured: Record<string, unknown>): string {
 
 describe("CodegMcpToolCard", () => {
   it("states which session a get_session_info call is reading", () => {
-    const { container } = renderWithIntl(
+    const { container, rerender } = renderWithIntl(
       <CodegMcpToolCard
         tool="get_session_info"
         input={JSON.stringify({ session_id: 2122, max_messages: 20 })}
@@ -42,8 +61,21 @@ describe("CodegMcpToolCard", () => {
       />
     )
     expect(screen.getByText("Reading session #2122")).toBeInTheDocument()
-    // In flight with no result → spinner, and nothing to expand.
+    // In flight with a known numeric id → spinner, and previewable inline.
     expect(container.querySelector(".animate-spin")).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button"))
+    expect(screen.getByTestId("session-info-preview-panel")).toHaveAttribute(
+      "data-conversation-id",
+      "2122"
+    )
+
+    // In flight with no session id and no result → nothing to expand.
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <CodegMcpToolCard tool="get_session_info" state="input-available" />
+      </NextIntlClientProvider>
+    )
+    expect(screen.getByText("Reading a session")).toBeInTheDocument()
     expect(screen.queryByRole("button")).not.toBeInTheDocument()
   })
 
@@ -255,11 +287,25 @@ describe("CodegMcpToolCard", () => {
     expect(container.textContent).not.toContain("not mine")
     unmount()
 
-    // Nor may it make an in-flight call with nothing to read expandable.
+    // Nor may a stray `prompt` make an in-flight non-authoring call with no
+    // preview/result expandable, or leak into the expanded panel.
+    const { container: secondContainer, unmount: unmountSecond } =
+      renderWithIntl(
+        <CodegMcpToolCard
+          tool="get_session_info"
+          input={JSON.stringify({ session_id: 7, prompt: "not mine" })}
+          state="input-available"
+        />
+      )
+    fireEvent.click(screen.getByRole("button"))
+    expect(screen.queryByText("Prompt")).not.toBeInTheDocument()
+    expect(secondContainer.textContent).not.toContain("not mine")
+    unmountSecond()
+
     renderWithIntl(
       <CodegMcpToolCard
-        tool="get_session_info"
-        input={JSON.stringify({ session_id: 7, prompt: "not mine" })}
+        tool="resume_delegation"
+        input={JSON.stringify({ task_id: "task-1", prompt: "not mine" })}
         state="input-available"
       />
     )
@@ -379,23 +425,108 @@ describe("CodegMcpToolCard", () => {
     ).not.toBeInTheDocument()
   })
 
-  it("expands to the result text, rendered as Markdown", () => {
-    renderWithIntl(
+  it("expands get_session_info inline into SessionInfoPreviewPanel (card and timeline)", () => {
+    const rawText = "Session #209 (antigravity)\n> quoted\n=\nTitle: Mesh Study"
+    const { unmount } = renderWithIntl(
       <CodegMcpToolCard
         tool="get_session_info"
-        input={JSON.stringify({ session_id: 7 })}
-        output={envelope("Session #7 (codex)\nTitle: probe", {
+        input={JSON.stringify({ session_id: 209 })}
+        output={envelope(rawText, {
           found: true,
-          session_id: 7,
+          session_id: 209,
         })}
         state="output-available"
       />
     )
+
+    const cardButton = screen.getByRole("button")
+    expect(cardButton).toHaveAttribute("aria-expanded", "false")
+    expect(
+      screen.queryByTestId("session-info-preview-panel")
+    ).not.toBeInTheDocument()
+    expect(screen.queryByTestId("plain-tool-output")).not.toBeInTheDocument()
+
+    fireEvent.click(cardButton)
+
+    expect(cardButton).toHaveAttribute("aria-expanded", "true")
+    const cardPanel = screen.getByTestId("session-info-preview-panel")
+    expect(cardPanel).toHaveAttribute("data-conversation-id", "209")
+    expect(cardPanel).toHaveAttribute("data-raw-output", rawText)
+    expect(cardPanel).toHaveAttribute("data-is-error", "false")
+    expect(screen.queryByTestId("plain-tool-output")).not.toBeInTheDocument()
     expect(screen.queryByTestId("markdown-response")).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole("button"))
-    expect(screen.getByTestId("markdown-response")).toHaveTextContent(
-      "Session #7 (codex) Title: probe"
+
+    unmount()
+    renderWithIntl(
+      <CodegMcpToolCard
+        layout="timeline"
+        tool="get_session_info"
+        input={JSON.stringify({ session_id: 209 })}
+        state="input-available"
+      />
     )
+
+    const timelineButton = screen.getByRole("button")
+    expect(timelineButton).toHaveAttribute("aria-expanded", "false")
+    fireEvent.click(timelineButton)
+
+    expect(timelineButton).toHaveAttribute("aria-expanded", "true")
+    const timelinePanel = screen.getByTestId("session-info-preview-panel")
+    expect(timelinePanel).toHaveAttribute("data-conversation-id", "209")
+    expect(timelinePanel).toHaveAttribute("data-raw-output", "")
+    expect(timelinePanel).toHaveAttribute("data-is-error", "false")
+  })
+
+  it("passes isError and errorText to inline SessionInfoPreviewPanel when failed", () => {
+    renderWithIntl(
+      <CodegMcpToolCard
+        tool="get_session_info"
+        input={JSON.stringify({ session_id: 209 })}
+        errorText="socket closed"
+        state="output-error"
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button"))
+    const panel = screen.getByTestId("session-info-preview-panel")
+    expect(panel).toHaveAttribute("data-conversation-id", "209")
+    expect(panel).toHaveAttribute("data-raw-output", "socket closed")
+    expect(panel).toHaveAttribute("data-is-error", "true")
+  })
+
+  it("falls back to inline plain output for get_session_info without a valid positive numeric session_id", () => {
+    const { rerender } = renderWithIntl(
+      <CodegMcpToolCard
+        tool="get_session_info"
+        input={JSON.stringify({ session_id: "abc" })}
+        output="invalid id"
+        state="output-available"
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button"))
+    expect(
+      screen.queryByTestId("session-info-preview-panel")
+    ).not.toBeInTheDocument()
+    const pre = screen.getByTestId("plain-tool-output")
+    expect(pre.tagName).toBe("PRE")
+    expect(pre.textContent).toBe("invalid id")
+    expect(screen.queryByTestId("markdown-response")).not.toBeInTheDocument()
+
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <CodegMcpToolCard
+          tool="get_session_info"
+          input={JSON.stringify({ session_id: "0" })}
+          output="zero id"
+          state="output-available"
+        />
+      </NextIntlClientProvider>
+    )
+    expect(
+      screen.queryByTestId("session-info-preview-panel")
+    ).not.toBeInTheDocument()
+    expect(screen.getByTestId("plain-tool-output")).toHaveTextContent("zero id")
   })
 
   it("peels codex-acp's live {result, error} envelope", () => {
@@ -479,14 +610,14 @@ describe("CodegMcpToolCard", () => {
     const { container } = renderWithIntl(
       <CodegMcpToolCard
         tool="get_session_info"
-        input={JSON.stringify({ session_id: 7 })}
+        input={JSON.stringify({ session_id: "invalid" })}
         errorText="socket closed"
         state="output-error"
       />
     )
     expect(container.querySelector(".border-destructive\\/30")).not.toBeNull()
     fireEvent.click(screen.getByRole("button"))
-    expect(screen.getByTestId("markdown-response")).toHaveTextContent(
+    expect(screen.getByTestId("plain-tool-output")).toHaveTextContent(
       "socket closed"
     )
   })

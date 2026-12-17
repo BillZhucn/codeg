@@ -64,6 +64,7 @@ function ConnectionBlockingPromptsImpl({
             permission={prompts.permission}
             onRespond={onRespondPermission}
             agentType={agentType}
+            connectionId={connectionId}
           />
         </div>
       )}

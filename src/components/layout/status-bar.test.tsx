@@ -24,9 +24,12 @@ vi.mock("@/components/layout/status-bar-update", () => ({
 vi.mock("@/components/layout/command-dropdown", () => ({
   CommandDropdown: () => null,
 }))
-vi.mock("@/components/layout/status-bar-srn", () => ({
-  StatusBarSrn: ({ compact }: { compact?: boolean }) => (
-    <span data-testid="srn" data-compact={compact ? "true" : "false"} />
+vi.mock("@/components/layout/status-bar-quick-actions", () => ({
+  StatusBarQuickActions: ({ compact }: { compact?: boolean }) => (
+    <span
+      data-testid="quick-actions"
+      data-compact={compact ? "true" : "false"}
+    />
   ),
 }))
 vi.mock("@/components/layout/status-bar-web-service", () => ({
@@ -58,20 +61,25 @@ describe("StatusBar", () => {
     ).toEqual(["mcp-service", "web-service"])
   })
 
-  /** The SRN entry holds the bar's leading corner — the sidebar's icon rail —
-   *  alone: its menu carries the quick actions, which no longer have a
-   *  launcher of their own. The workspace stats follow it. On phones it is
-   *  the ring or avatar alone. */
+  /** The quick actions entry holds the bar's leading corner — the sidebar's
+   *  icon rail — alone. The workspace stats follow it. On phones it passes
+   *  compact=true. */
   it.each([
     ["wide", false],
     ["narrow", true],
-  ])("leads with the SRN entry in the %s layout", (_label, mobile) => {
-    viewport.mobile = mobile
-    const { container } = render(<StatusBar />)
-    const srn = screen.getByTestId("srn")
-    const leading = container.firstElementChild?.firstElementChild
-    expect(leading?.firstElementChild).toBe(srn)
-    expect(srn.nextElementSibling).toBe(screen.getByTestId("stats"))
-    expect(srn).toHaveAttribute("data-compact", mobile ? "true" : "false")
-  })
+  ])(
+    "leads with the quick actions entry in the %s layout",
+    (_label, mobile) => {
+      viewport.mobile = mobile
+      const { container } = render(<StatusBar />)
+      const quickActions = screen.getByTestId("quick-actions")
+      const leading = container.firstElementChild?.firstElementChild
+      expect(leading?.firstElementChild).toBe(quickActions)
+      expect(quickActions.nextElementSibling).toBe(screen.getByTestId("stats"))
+      expect(quickActions).toHaveAttribute(
+        "data-compact",
+        mobile ? "true" : "false"
+      )
+    }
+  )
 })

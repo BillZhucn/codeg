@@ -29,17 +29,26 @@ import * as React from "react"
 
 import { BrowserViewerDrawer } from "@/components/browser/browser-viewer-drawer"
 import { FileViewerDrawer } from "@/components/files/file-viewer-drawer"
+import { InlineSubagentSessionDialog } from "@/components/message/inline-subagent-session-dialog"
 import {
   SessionViewerHostContext,
+  type AgentSessionRequest,
+  type InlineAgentRequest,
   type SessionViewerHostValue,
   type SessionViewerRequest,
+  type SwarmBoardRequest,
 } from "@/components/message/session-viewer-host-context"
 import { SubAgentSessionDialog } from "@/components/message/sub-agent-session-dialog"
 import { SubagentSessionDialog } from "@/components/message/subagent-session-dialog"
+import { SwarmBoardDrawer } from "@/components/message/swarm-board-drawer"
+import { useAntigravitySwarmBoard } from "@/hooks/use-antigravity-swarm-board"
 import {
   useDelegationCardModel,
   type DelegationCardSource,
 } from "@/hooks/use-delegation-card-model"
+import type { AdaptedToolCallPart } from "@/lib/adapters/ai-elements-adapter"
+import { isDelegationSubAgent } from "@/lib/session-subagents"
+import { useTranscriptInsightsStore } from "@/stores/transcript-insights-store"
 
 // The request shapes and `useSessionViewerHost` live in the leaf module beside
 // this one; re-exported here so the cards that already import them from this
@@ -51,9 +60,13 @@ export {
 
 export function SessionViewerHost({
   children,
+  conversationId = null,
   onOpen,
 }: {
   children: React.ReactNode
+  /** Runtime conversation id of the owning transcript, enabling live
+   *  tool-call updates for inline sub-agent drawers opened mid-run. */
+  conversationId?: number | null
   /**
    * Told each time a viewer opens. For a page that keeps side panels of its
    * own beside this host's (the assistants page's session and work drawers):
@@ -101,15 +114,44 @@ export function SessionViewerHost({
         />
       )}
       {request?.kind === "agentSession" && (
-        <SubagentSessionDialog
+        <AgentSessionViewer
           key={request.sessionId}
+          request={request}
           open={open}
           onOpenChange={setOpen}
-          sessionId={request.sessionId}
-          agentType={request.agentType}
-          subagentType={request.subagentType}
-          description={request.description}
-          live={request.live}
+        />
+      )}
+      {request?.kind === "childConversation" && (
+        <SubAgentSessionDialog
+          key={`child-${request.conversation.id}`}
+          open={open}
+          onOpenChange={setOpen}
+          childConversationId={request.conversation.id}
+          childConnectionId={null}
+          identity={{
+            agentType: request.conversation.agent_type,
+            assistantId: request.conversation.assistant_id ?? null,
+            assistantName: request.conversation.assistant_name ?? null,
+            botUid: request.conversation.bot_uid ?? null,
+          }}
+        />
+      )}
+      {request?.kind === "inlineAgent" && (
+        <InlineAgentViewer
+          key={request.part.toolCallId}
+          request={request}
+          conversationId={conversationId}
+          open={open}
+          onOpenChange={setOpen}
+        />
+      )}
+      {request?.kind === "swarmBoard" && (
+        <SwarmBoardViewer
+          key={request.sessionId}
+          request={request}
+          conversationId={conversationId}
+          open={open}
+          onOpenChange={setOpen}
         />
       )}
       {request?.kind === "file" && (
@@ -166,6 +208,140 @@ function DelegationViewer({
       childConnectionId={childConnectionId}
       identity={identity}
       kickoffTask={task}
+    />
+  )
+}
+
+/**
+ * Resolves the latest `AdaptedToolCallPart` for an inline sub-agent from the
+ * conversation's published insights when available, falling back to the
+ * click-time snapshot (`request.part`). Opening the drawer while a Claude Code
+ * `Agent` call is still streaming therefore continues updating its inner tool
+ * timeline and settles automatically when the call completes.
+ */
+function InlineAgentViewer({
+  request,
+  conversationId,
+  open,
+  onOpenChange,
+}: {
+  request: InlineAgentRequest
+  conversationId: number | null
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  const targetConversationId = request.conversationId ?? conversationId
+  const toolCallId = request.part.toolCallId
+  const livePart = useTranscriptInsightsStore(
+    (state): AdaptedToolCallPart | null => {
+      if (targetConversationId == null) return null
+      const insights =
+        state.byConversationId.get(targetConversationId)?.insights ?? null
+      if (!insights) return null
+      if (insights.subAgents) {
+        for (const item of insights.subAgents) {
+          if (
+            !isDelegationSubAgent(item) &&
+            item.kind === "inlineAgent" &&
+            item.parentToolUseId === toolCallId &&
+            item.part != null
+          ) {
+            return item.part
+          }
+        }
+      }
+      for (const entry of insights.nav.entries) {
+        for (const item of entry.subAgents) {
+          if (
+            !isDelegationSubAgent(item) &&
+            item.kind === "inlineAgent" &&
+            item.parentToolUseId === toolCallId &&
+            item.part != null
+          ) {
+            return item.part
+          }
+        }
+      }
+      return null
+    }
+  )
+
+  return (
+    <InlineSubagentSessionDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      part={livePart ?? request.part}
+      agentType={request.agentType}
+    />
+  )
+}
+
+function SwarmBoardViewer({
+  request,
+  conversationId,
+  open,
+  onOpenChange,
+}: {
+  request: SwarmBoardRequest
+  conversationId: number | null
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  const liveHint = useTranscriptInsightsStore((state) => {
+    if (conversationId == null) return request.liveHint === true
+    return Boolean(
+      state.byConversationId.get(conversationId)?.insights.nav.running
+    )
+  })
+
+  return (
+    <SwarmBoardDrawer
+      sessionId={request.sessionId}
+      liveHint={liveHint}
+      open={open}
+      onOpenChange={onOpenChange}
+    />
+  )
+}
+
+function AgentSessionViewer({
+  request,
+  open,
+  onOpenChange,
+}: {
+  request: AgentSessionRequest
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  const trackSwarmMember = Boolean(
+    open && request.swarmSessionId && request.live
+  )
+  const { board, loading } = useAntigravitySwarmBoard({
+    sessionId: request.swarmSessionId ?? null,
+    active: trackSwarmMember,
+    liveHint: false,
+    memberConversationId: request.sessionId,
+    postsLimit: 0,
+  })
+  const live = React.useMemo(() => {
+    if (!request.swarmSessionId) return request.live
+    if (!board) return loading ? request.live : false
+    const member = board.members.find(
+      (m) => m.conversation_id === request.sessionId
+    )
+    if (!member) return false
+    return member.status === "working" || member.status === "waiting"
+  }, [board, loading, request.live, request.sessionId, request.swarmSessionId])
+
+  return (
+    <SubagentSessionDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      sessionId={request.sessionId}
+      agentType={request.agentType}
+      subagentType={request.subagentType}
+      description={request.description}
+      live={live}
     />
   )
 }

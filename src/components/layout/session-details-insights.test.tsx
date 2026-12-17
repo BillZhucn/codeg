@@ -11,8 +11,9 @@ import type { ReactNode } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
-import type { DbConversationSummary } from "@/lib/types"
+import type { AntigravitySwarmBoard, DbConversationSummary } from "@/lib/types"
 import type { MessageNavEntry } from "@/components/message/conversation-message-nav"
+import { SessionViewerHostContext } from "@/components/message/session-viewer-host-context"
 import {
   publishTranscriptInsights,
   retractTranscriptInsights,
@@ -41,15 +42,39 @@ vi.mock("@/contexts/active-folder-context", () => ({
 vi.mock("@/components/agent-icon", () => ({
   AgentIcon: () => <span data-testid="agent-icon" />,
 }))
-const { mockAsks, mockDetach } = vi.hoisted(() => ({
-  mockAsks: vi.fn<(parentId: number | null, kind: string) => unknown>(
-    () => null
-  ),
-  mockDetach: vi.fn(),
+const { mockAsks, mockChildSubAgents, mockDetach, mockUseSwarmBoard } =
+  vi.hoisted(() => ({
+    mockAsks: vi.fn<(parentId: number | null, kind: string) => unknown>(
+      () => null
+    ),
+    mockChildSubAgents: vi.fn<(parentId: number | null) => unknown>(() => null),
+    mockDetach: vi.fn(),
+    mockUseSwarmBoard: vi.fn<
+      (opts: unknown) => {
+        board: AntigravitySwarmBoard | null
+        loading: boolean
+        refreshing: boolean
+        error: string | null
+        refresh: () => Promise<void>
+      }
+    >(() => ({
+      board: null as AntigravitySwarmBoard | null,
+      loading: false,
+      refreshing: false,
+      error: null as string | null,
+      refresh: vi.fn(async () => {}),
+    })),
+  }))
+vi.mock("@/hooks/use-antigravity-swarm-board", () => ({
+  useAntigravitySwarmBoard: (opts: unknown) => mockUseSwarmBoard(opts),
 }))
 vi.mock("@/hooks/use-ask-conversations", () => ({
   useLinkedConversations: (parentId: number | null, kind: string) =>
     mockAsks(parentId, kind),
+}))
+vi.mock("@/hooks/use-child-subagent-conversations", () => ({
+  useChildSubAgentConversations: (parentId: number | null) =>
+    mockChildSubAgents(parentId),
 }))
 vi.mock("@/components/conversations/use-detach-ask-conversation", () => ({
   useDetachAskConversation: () => mockDetach,
@@ -97,6 +122,7 @@ const CONVERSATION = 7
 function makeActions(): TranscriptInsightsActions {
   return {
     selectNavEntry: vi.fn(),
+    revealTurn: vi.fn(),
     retryEarlierNav: vi.fn(),
   }
 }
@@ -166,7 +192,17 @@ beforeEach(() => {
   localStorage.clear()
   mockAsks.mockReset()
   mockAsks.mockReturnValue(null)
+  mockChildSubAgents.mockReset()
+  mockChildSubAgents.mockReturnValue(null)
   mockDetach.mockReset()
+  mockUseSwarmBoard.mockReset()
+  mockUseSwarmBoard.mockReturnValue({
+    board: null,
+    loading: false,
+    refreshing: false,
+    error: null,
+    refresh: vi.fn(async () => {}),
+  })
   activateConversationPane.mockReset()
 })
 
@@ -756,8 +792,37 @@ describe("SessionDetailsInsights", () => {
       })
     )
     renderPanel()
-    const running = screen.getByTestId("nav-running")
-    expect(running).toHaveTextContent("message 2")
+    const runningBtn = screen.getByText("message 2").closest("button")!
+    expect(within(runningBtn).getByText("2")).toHaveClass(
+      "bg-primary/15",
+      "text-primary"
+    )
+  })
+
+  it("defaults message navigation to newest first and persists sort toggle", () => {
+    publish(
+      insights({
+        nav: {
+          count: 2,
+          entries: [navEntry("u1", 1), navEntry("u2", 2)],
+        },
+      })
+    )
+    renderPanel()
+    const labels = () =>
+      screen.getAllByTestId("nav-message").map((row) => row.textContent)
+    expect(labels()[0]).toContain("message 2")
+    expect(labels()[1]).toContain("message 1")
+
+    const toggle = screen.getByTestId("message-nav-order-toggle")
+    expect(toggle).toHaveAccessibleName("Newest first")
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAccessibleName("Oldest first")
+    expect(labels()[0]).toContain("message 1")
+    expect(labels()[1]).toContain("message 2")
+    expect(
+      localStorage.getItem("workspace:session-details:message-nav-order")
+    ).toBe("asc")
   })
 
   // The icon on the rows' left column, so each title lines up with the
@@ -806,5 +871,310 @@ describe("SessionDetailsInsights", () => {
     fireEvent.click(header)
     expect(header).toHaveAttribute("aria-expanded", String(!wasOpen))
     expect(chevron().classList.contains("-rotate-90")).toBe(wasOpen)
+  })
+
+  describe("sub-agents", () => {
+    const PARENT = 159
+    const WF_UUID_1 = "fe58ede7-3446-417b-af22-8a80919b2797"
+    const WF_UUID_2 = "d39954c4-76ef-46a6-9a3f-7151db8b9158"
+
+    it("combines transcript sub-agents and deduplicated DB child conversations", () => {
+      mockChildSubAgents.mockImplementation((id) =>
+        id === PARENT
+          ? ([
+              {
+                id: 160,
+                folder_id: 1,
+                title: "Translate day0_intro",
+                title_locked: true,
+                agent_type: "antigravity",
+                status: "completed",
+                kind: "regular",
+                model: null,
+                git_branch: null,
+                external_id: WF_UUID_1,
+                message_count: 2,
+                child_count: 0,
+                created_at: "2026-12-12T00:00:00.000Z",
+                updated_at: "2026-12-12T00:00:00.000Z",
+                pinned_at: null,
+                parent_id: PARENT,
+              },
+              {
+                id: 161,
+                folder_id: 1,
+                title: "Legacy re-parented worker",
+                title_locked: true,
+                agent_type: "antigravity",
+                status: "completed",
+                kind: "regular",
+                model: null,
+                git_branch: null,
+                external_id: WF_UUID_2,
+                message_count: 2,
+                child_count: 0,
+                created_at: "2026-12-12T00:01:00.000Z",
+                updated_at: "2026-12-12T00:01:00.000Z",
+                pinned_at: null,
+                parent_id: PARENT,
+              },
+            ] as unknown as DbConversationSummary[])
+          : null
+      )
+
+      act(() =>
+        publishTranscriptInsights(CONVERSATION, "transcript", {
+          ...insights(),
+          subAgents: [
+            {
+              kind: "agentSession",
+              key: `wf-1:wf:${WF_UUID_1}`,
+              parentToolUseId: "wf-1",
+              agentType: "antigravity",
+              sessionId: WF_UUID_1,
+              subagentType: "self",
+              description: "Translate day0_intro",
+              prompt: null,
+              status: "completed",
+              live: false,
+            },
+            {
+              kind: "inlineAgent",
+              key: "claude-1:inline",
+              parentToolUseId: "claude-1",
+              agentType: "claude_code",
+              subagentType: "Explore",
+              description: "Scan codebase",
+              prompt: "Find callers",
+              status: "completed",
+              part: null,
+            },
+          ],
+        })
+      )
+
+      render(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <SessionDetailsInsights
+            conversationId={CONVERSATION}
+            dbConversationId={PARENT}
+            active
+          />
+        </NextIntlClientProvider>
+      )
+
+      const header = screen.getByRole("button", { name: /Sub-agents/ })
+      expect(header).toHaveTextContent("3 sub-agents")
+      expect(screen.getByText("self: Translate day0_intro")).toBeInTheDocument()
+      expect(screen.getByText("Explore: Scan codebase")).toBeInTheDocument()
+      expect(screen.getByText("Legacy re-parented worker")).toBeInTheDocument()
+    })
+
+    it("reveals the owning user turn of an outlined inline sub-agent even when message navigation is collapsed", () => {
+      const actions = makeActions()
+      act(() =>
+        publishTranscriptInsights(CONVERSATION, "transcript", {
+          ...insights({ actions, nav: { count: 10, entries: [] } }),
+          subAgents: [
+            {
+              kind: "inlineAgent",
+              key: "claude-early:inline",
+              parentToolUseId: "claude-early",
+              agentType: "claude_code",
+              subagentType: "Explore",
+              description: "Early outline agent",
+              prompt: "Check older turn",
+              status: "completed",
+              part: null,
+              turnId: "user-early-2",
+              turnIndex: 4,
+            },
+          ],
+        })
+      )
+
+      renderPanel()
+      fireEvent.click(screen.getByText("Explore: Early outline agent"))
+      expect(actions.revealTurn).toHaveBeenCalledWith("user-early-2", 4)
+    })
+  })
+
+  describe("Antigravity swarm section & DB child fallbacks", () => {
+    const SESSION = "f0ce739e-0ea2-4490-954c-d9787729a57e"
+    const WORKER_UUID = "22222222-2222-2222-2222-222222222222"
+    const OTHER_UUID = "44444444-4444-4444-4444-444444444444"
+
+    it("renders swarm members, deduplicates worker DB children, and opens board & member viewers", () => {
+      const openViewer = vi.fn()
+      const board: AntigravitySwarmBoard = {
+        swarm_id: "sw-1",
+        title: "Code Audit Swarm",
+        created_at: null,
+        backend: "file",
+        members: [
+          {
+            name: "coordinator",
+            conversation_id: SESSION,
+            role: "coordinator",
+            added_by: null,
+            status: "waiting",
+            phase: "RUNNING",
+            desired_state: "RUNNING",
+            wake_mode: "mentions",
+            model: "claude-opus-5-5",
+            workspace_mode: "inherit",
+            killed: false,
+            last_read_seq: 1,
+            wait_since: null,
+          },
+          {
+            name: "reviewer",
+            conversation_id: WORKER_UUID,
+            role: "worker",
+            added_by: "coordinator",
+            status: "working",
+            phase: "RUNNING",
+            desired_state: "RUNNING",
+            wake_mode: "working",
+            model: "gemini-4-neon",
+            workspace_mode: "share",
+            killed: false,
+            last_read_seq: 1,
+            wait_since: null,
+          },
+        ],
+        plan: {
+          goal_title: null,
+          goal_line: null,
+          tasks: { reviewer: "Inspect drawer changes" },
+          threads: [],
+        },
+        posts: [],
+        total_posts: 0,
+      }
+      mockUseSwarmBoard.mockReturnValue({
+        board,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+      mockChildSubAgents.mockReturnValue([
+        {
+          id: 901,
+          folder_id: 1,
+          title: "Duplicate swarm worker",
+          title_locked: false,
+          agent_type: "antigravity",
+          status: "completed",
+          kind: "regular",
+          model: null,
+          git_branch: null,
+          external_id: WORKER_UUID,
+          message_count: 1,
+          child_count: 0,
+          created_at: "2026-12-13T00:00:00Z",
+          updated_at: "2026-12-13T00:00:00Z",
+          pinned_at: null,
+          parent_id: 200,
+        },
+        {
+          id: 902,
+          folder_id: 1,
+          title: "",
+          title_locked: false,
+          agent_type: "antigravity",
+          status: "completed",
+          kind: "regular",
+          model: null,
+          git_branch: null,
+          external_id: OTHER_UUID,
+          message_count: 1,
+          child_count: 0,
+          created_at: "2026-12-13T00:01:00Z",
+          updated_at: "2026-12-13T00:01:00Z",
+          pinned_at: null,
+          parent_id: 200,
+        },
+      ] as unknown as DbConversationSummary[])
+
+      render(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <SessionViewerHostContext.Provider value={{ open: openViewer }}>
+            <SessionDetailsInsights
+              conversationId={CONVERSATION}
+              dbConversationId={200}
+              agentType="antigravity"
+              externalId={SESSION}
+              active
+            />
+          </SessionViewerHostContext.Provider>
+        </NextIntlClientProvider>
+      )
+
+      expect(screen.getByText("Code Audit Swarm")).toBeInTheDocument()
+      expect(screen.getByText("2/2 active")).toBeInTheDocument()
+      expect(
+        screen.queryByText("Duplicate swarm worker")
+      ).not.toBeInTheDocument()
+      expect(screen.getByText("#44444444")).toBeInTheDocument()
+
+      fireEvent.click(screen.getByTestId("swarm-open-board"))
+      expect(openViewer).toHaveBeenCalledWith({
+        kind: "swarmBoard",
+        sessionId: SESSION,
+        liveHint: false,
+      })
+
+      fireEvent.click(screen.getByTestId("swarm-member-reviewer"))
+      expect(openViewer).toHaveBeenCalledWith({
+        kind: "agentSession",
+        sessionId: WORKER_UUID,
+        agentType: "antigravity",
+        subagentType: "reviewer",
+        description: "gemini-4-neon",
+        swarmSessionId: SESSION,
+        live: true,
+      })
+    })
+
+    it("falls back to transcript swarm roster before disk files flush", () => {
+      act(() =>
+        publishTranscriptInsights(CONVERSATION, "transcript", {
+          ...insights(),
+          swarm: {
+            title: "Transcript Swarm",
+            members: [
+              {
+                name: "audit-1",
+                status: "working",
+                model: "gemini-4-neon",
+                workspaceMode: "share",
+                brief: "Inspect frontend",
+              },
+            ],
+          },
+        })
+      )
+
+      render(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <SessionDetailsInsights
+            conversationId={CONVERSATION}
+            dbConversationId={null}
+            agentType="antigravity"
+            externalId={SESSION}
+            active
+          />
+        </NextIntlClientProvider>
+      )
+
+      expect(screen.getByText("Transcript Swarm")).toBeInTheDocument()
+      expect(screen.getByText("audit-1")).toBeInTheDocument()
+      expect(screen.getByText("Inspect frontend")).toBeInTheDocument()
+      expect(mockUseSwarmBoard).toHaveBeenLastCalledWith(
+        expect.objectContaining({ liveHint: false })
+      )
+    })
   })
 })

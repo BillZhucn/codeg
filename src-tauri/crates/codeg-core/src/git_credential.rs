@@ -85,9 +85,16 @@ exec {binary} --credential-helper --data-dir {data_dir} < /dev/stdin
             binary = sh_single_quote(&binary_str),
             data_dir = sh_single_quote(&data_dir_str),
         );
-        std::fs::write(&script_path, content)?;
+        if std::fs::read_to_string(&script_path).ok().as_deref() != Some(content.as_str()) {
+            std::fs::write(&script_path, &content)?;
+        }
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+        let needs_chmod = std::fs::metadata(&script_path)
+            .map(|m| (m.permissions().mode() & 0o777) != 0o755)
+            .unwrap_or(true);
+        if needs_chmod {
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+        }
         Ok(script_path)
     }
 
@@ -102,7 +109,9 @@ if not "%~1"=="get" exit /b 0
             binary = bat_double_quote(&binary_str),
             data_dir = bat_double_quote(&data_dir_str),
         );
-        std::fs::write(&script_path, content)?;
+        if std::fs::read_to_string(&script_path).ok().as_deref() != Some(content.as_str()) {
+            std::fs::write(&script_path, &content)?;
+        }
         Ok(script_path)
     }
 }
@@ -1074,5 +1083,45 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn test_create_credential_helper_script_skips_unchanged_rewrite() {
+        let tmp = std::env::temp_dir().join(format!("codeg-idemp-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+        let binary1 = tmp.join("codeg-bin-1");
+        let binary2 = tmp.join("codeg-bin-2");
+
+        let script_path =
+            create_credential_helper_script(&tmp, &binary1).expect("first write succeeds");
+        let sentinel_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&script_path)
+                .expect("open for mtime");
+            file.set_modified(sentinel_time).expect("set sentinel mtime");
+        }
+
+        // Calling again with identical paths must not rewrite the file.
+        let again =
+            create_credential_helper_script(&tmp, &binary1).expect("idempotent call succeeds");
+        assert_eq!(again, script_path);
+        let mtime_after_noop = std::fs::metadata(&script_path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        assert_eq!(
+            mtime_after_noop, sentinel_time,
+            "unchanged credential helper script must not be rewritten"
+        );
+
+        // Changing the binary path must rewrite the script.
+        create_credential_helper_script(&tmp, &binary2).expect("changed binary rewrites");
+        let updated = std::fs::read_to_string(&script_path).expect("read updated script");
+        assert!(updated.contains("codeg-bin-2"), "got:\n{updated}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

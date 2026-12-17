@@ -74,8 +74,15 @@ jobs:
           # step fails with "Path(s) specified ... do(es) not exist".
           cache: ${{ steps.scope.outputs.run_frontend == 'true' && 'pnpm' || '' }}
 
-      - name: Verify fork helper script tests
-        run: node --test scripts/with-fork-gh.test.mjs
+      - name: Verify fork metadata and 10-locale parity
+        run: node scripts/verify-fork-metadata.mjs
+
+      - name: Verify background disk I/O guardrails
+        run: |
+          node scripts/verify-disk-io-guardrails.mjs
+          node --test scripts/verify-disk-io-guardrails.test.mjs
+          node --test scripts/generate-fork-updater-manifest.test.mjs
+          node --test scripts/with-fork-gh.test.mjs
 
       - name: Install frontend dependencies
         if: steps.scope.outputs.run_frontend == 'true'
@@ -217,6 +224,23 @@ jobs:
         working-directory: src-tauri
         run: cargo test ${{ matrix.cargo_args }} ${{ (matrix.os == 'windows-latest' && matrix.mode == 'desktop') && '--no-run' || '' }}
 
+      - name: Targeted background disk I/O desktop regression tests
+        if: matrix.os == 'ubuntu-22.04' && matrix.mode == 'desktop'
+        working-directory: src-tauri
+        run: |
+          cargo test -p codeg --lib auto_sync
+          cargo test -p codeg-core --lib import_service
+          cargo test -p codeg-core --lib git_credential
+
+      - name: Targeted background disk I/O parser regression tests
+        if: matrix.os == 'ubuntu-22.04' && matrix.mode == 'crates'
+        working-directory: src-tauri
+        run: |
+          cargo test -p codeg-history --lib parsers::antigravity
+          cargo test -p codeg-history --lib parsers::cursor
+          cargo test -p codeg-history --lib parsers::sqlite_ro
+          cargo test -p codeg-history --lib parsers::summary_cache
+
       - name: cargo clippy
         working-directory: src-tauri
         run: cargo clippy ${{ matrix.clippy_args }} -- -D warnings
@@ -248,9 +272,9 @@ jobs:
         if: matrix.os == 'ubuntu-22.04' && matrix.mode == 'desktop'
         run: bash scripts/test-superpowers-skill-layouts.sh
 
-  # Preserves the exact Ruleset check name ("Rust checks (Linux)") and
-  # deduplication step ("Rust clippy (desktop + server)") while gating
-  # on all 6 Linux + Windows Rust matrix cells above.
+  # Preserves the exact Ruleset check name ("Rust checks (Linux)") and the
+  # fork-release.yml deduplication step ("Rust clippy (desktop + server)")
+  # while gating on all 6 Linux + Windows Rust matrix cells above.
   check-rust:
     needs: [rust-scope, check-rust-matrix]
     if: always() && github.repository != 'spacering-net/codeg'

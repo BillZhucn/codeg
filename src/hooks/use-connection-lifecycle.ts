@@ -144,6 +144,13 @@ export interface UseConnectionLifecycleReturn {
    * offers its stop button meanwhile.
    */
   admitting: boolean
+  /**
+   * Sends started on this surface and not yet settled (sent, held, refused,
+   * failed or not sent), counted from the moment `handleSend` is called — so
+   * it also covers the wait for a mode switch before dispatch. Zero means no
+   * send of this surface can still change its optimistic state.
+   */
+  sendsPending: number
 }
 
 /**
@@ -233,9 +240,13 @@ export function useConnectionLifecycle({
     (isInteractiveStatus && !effectiveSelectorsReady)
   const modeLoading = !hasCachedSelectors && selectorsPending
   const configOptionsLoading = !hasCachedSelectors && selectorsPending
-  // Gate for send button: block until the backend session is fully
-  // initialized (selectorsReady from the real backend event, not cache).
-  const selectorsLoading = isInteractiveStatus && !selectorsReady
+  // Gate for send button: block until the backend session is initialized.
+  // `selectors_ready` is the backend's word for it, but the session's own
+  // modes / config options (which only arrive once `session/*` answered) say
+  // the same thing. Accepting either keeps one lost `selectors_ready` (a
+  // buffered handshake event evicted, a snapshot that failed to load) from
+  // leaving a composer that looks ready and silently ignores Enter for good.
+  const selectorsLoading = isInteractiveStatus && !effectiveSelectorsReady
   const [lastAutoConnectError, setLastAutoConnectError] = useState<{
     contextKey: string
     agentType: AgentType
@@ -565,6 +576,11 @@ export function useConnectionLifecycle({
   // overlap the first's answer.
   const [sendsInFlight, setSendsInFlight] = useState(0)
   const admitting = sendsInFlight > 0 && status === "connected"
+  // Every send this surface has started and not yet seen settled, including
+  // the stretch before dispatch (a mode switch on its way). A caller that
+  // repairs a send left hanging must not mistake one still on its way for one
+  // that was lost.
+  const [sendsPending, setSendsPending] = useState(0)
 
   // sendPrompt, connCancel, connRespondPermission are stable (depend
   // only on actions + contextKey), so these callbacks are effectively stable.
@@ -598,6 +614,7 @@ export function useConnectionLifecycle({
       }
       // Returned (handled: it never rejects) so a draft's first send can hold
       // its selector lock until the prompt was acknowledged or failed.
+      setSendsPending((count) => count + 1)
       return (async () => {
         try {
           const currentModeId = modeIdRef.current
@@ -614,73 +631,77 @@ export function useConnectionLifecycle({
           // Answered (sent, held, refused or failed): no longer admitting.
           if (dispatched) setSendsInFlight((count) => Math.max(0, count - 1))
         }
-      })().catch((e: unknown) => {
-        if (e instanceof RewindRefusedError && opts?.onRewindRefused) {
-          opts.onRewindRefused(e.reason)
-          return
-        }
-        // Admitted, then held for later because a turn was in flight: queue
-        // the held prompt. Ahead of the busy check, as the rejection IS the
-        // busy one for a caller that does not take held prompts.
-        const held = heldPromptOf(e)
-        if (held && opts?.onRerouted) {
-          opts.onRerouted(held)
-          return
-        }
-        if (e instanceof PromptDeniedError && opts?.onPromptDenied) {
-          opts.onPromptDenied(e)
-          return
-        }
-        if (e instanceof TurnBusyError) {
-          // A turn was already in flight on the connection (another
-          // co-controlling client, or a "prompting" status this client hadn't
-          // observed yet). Not an error — the draft is re-queued by the caller
-          // so it auto-sends when the current turn finishes.
-          onTurnInProgress?.()
-          return
-        }
-        if (e instanceof ConversationMovedError) {
-          // The conversation was moved to another project and this connection
-          // still runs in the folder it left. Say where it went and pull the
-          // rows: the tab follows its row to the new folder, which reconnects
-          // the agent there. The message is not resent on its own — the user
-          // sends it again from the new folder.
-          const folder =
-            e.folderId != null
-              ? useAppWorkspaceStore.getState().getFolder(e.folderId)
-              : undefined
+      })()
+        .catch((e: unknown) => {
+          if (e instanceof RewindRefusedError && opts?.onRewindRefused) {
+            opts.onRewindRefused(e.reason)
+            return
+          }
+          // Admitted, then held for later because a turn was in flight: queue
+          // the held prompt. Ahead of the busy check, as the rejection IS the
+          // busy one for a caller that does not take held prompts.
+          const held = heldPromptOf(e)
+          if (held && opts?.onRerouted) {
+            opts.onRerouted(held)
+            return
+          }
+          if (e instanceof PromptDeniedError && opts?.onPromptDenied) {
+            opts.onPromptDenied(e)
+            return
+          }
+          if (e instanceof TurnBusyError) {
+            // A turn was already in flight on the connection (another
+            // co-controlling client, or a "prompting" status this client hadn't
+            // observed yet). Not an error — the draft is re-queued by the caller
+            // so it auto-sends when the current turn finishes.
+            onTurnInProgress?.()
+            return
+          }
+          if (e instanceof ConversationMovedError) {
+            // The conversation was moved to another project and this connection
+            // still runs in the folder it left. Say where it went and pull the
+            // rows: the tab follows its row to the new folder, which reconnects
+            // the agent there. The message is not resent on its own — the user
+            // sends it again from the new folder.
+            const folder =
+              e.folderId != null
+                ? useAppWorkspaceStore.getState().getFolder(e.folderId)
+                : undefined
+            notify({
+              level: "warning",
+              key: `conversation-moved:${contextKey}`,
+              title: t("errors.conversationMoved", {
+                folder: folder?.alias || folder?.name || "",
+              }),
+            })
+            void useAppWorkspaceStore.getState().refreshConversations()
+            onSendFailed?.(e)
+            return
+          }
+          console.error("[ConnLifecycle] sendPrompt:", e)
+          // The composer already cleared itself (sends are fire-and-forget), so
+          // without a toast a failed send — an oversized body 413'd by the
+          // server, a hydration failure, a network drop — looks like the message
+          // simply vanished. Surface the failure; prefer the structured backend
+          // message over a bare stringification.
+          const appError = extractAppCommandError(e)
+          const message =
+            appError?.message ??
+            (e instanceof Error ? e.message : String(e ?? "unknown error"))
           notify({
-            level: "warning",
-            key: `conversation-moved:${contextKey}`,
-            title: t("errors.conversationMoved", {
-              folder: folder?.alias || folder?.name || "",
-            }),
+            level: "error",
+            key: `send-failed:${contextKey}`,
+            title: t("errors.sendPromptFailed", { error: message }),
           })
-          void useAppWorkspaceStore.getState().refreshConversations()
+          // Let the caller settle its optimistic state (roll back the phantom
+          // user turn, drop out of awaiting_persist so the queue keeps
+          // flushing). Runs after the toast so the state rollback can't hide
+          // the failure.
           onSendFailed?.(e)
-          return
-        }
-        console.error("[ConnLifecycle] sendPrompt:", e)
-        // The composer already cleared itself (sends are fire-and-forget), so
-        // without a toast a failed send — an oversized body 413'd by the
-        // server, a hydration failure, a network drop — looks like the message
-        // simply vanished. Surface the failure; prefer the structured backend
-        // message over a bare stringification.
-        const appError = extractAppCommandError(e)
-        const message =
-          appError?.message ??
-          (e instanceof Error ? e.message : String(e ?? "unknown error"))
-        notify({
-          level: "error",
-          key: `send-failed:${contextKey}`,
-          title: t("errors.sendPromptFailed", { error: message }),
         })
-        // Let the caller settle its optimistic state (roll back the phantom
-        // user turn, drop out of awaiting_persist so the queue keeps
-        // flushing). Runs after the toast so the state rollback can't hide
-        // the failure.
-        onSendFailed?.(e)
-      })
+        .finally(() => {
+          setSendsPending((count) => Math.max(0, count - 1))
+        })
     },
     [connSetMode, sendPrompt, contextKey, touchActivity, t]
   )
@@ -730,5 +751,6 @@ export function useConnectionLifecycle({
     handleCancel,
     handleRespondPermission,
     admitting,
+    sendsPending,
   }
 }

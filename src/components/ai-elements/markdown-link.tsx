@@ -17,7 +17,11 @@ import {
   parseLocalFileTarget,
   useStreamdownLinkSafety,
 } from "./link-safety"
-import { SessionLinkOpenerContext } from "./session-link-opener"
+import { SessionLinkButton } from "./session-link-button"
+import {
+  parseSessionLinkId,
+  SessionLinkOpenerContext,
+} from "./session-link-opener"
 import {
   ContextMenu,
   ContextMenuContent,
@@ -130,24 +134,14 @@ export function MarkdownLink({
     const reference = parseCodegReferenceUri(href, nodeText(children))
     // A session link opens its conversation where the page says how (a
     // `SessionLinkOpenerContext`); elsewhere it stays the inert badge.
-    const sessionId =
-      reference?.refType === "session" && /^\d+$/.test(reference.id)
-        ? Number(reference.id)
-        : null
+    const sessionId = parseSessionLinkId(reference)
     if (reference && openSession && sessionId != null) {
       return (
-        <button
-          type="button"
-          data-session-link={sessionId}
-          title={reference.label}
-          onClick={(event) => {
-            event.preventDefault()
-            openSession(sessionId)
-          }}
-          className="inline-flex max-w-full -translate-y-[1.5px] cursor-pointer appearance-none items-center rounded-sm align-middle leading-none hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-        >
-          <ReferenceBadge data={reference} />
-        </button>
+        <SessionLinkButton
+          reference={reference}
+          sessionId={sessionId}
+          openSession={openSession}
+        />
       )
     }
     // An assistant's opens its conversation (D8).

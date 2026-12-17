@@ -325,6 +325,15 @@ pub async fn forge_change_files(
     ))
 }
 
+pub async fn forge_change_reviews(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<ChangeDetailParams>,
+) -> Result<Json<crate::forge::ForgeReviewActivity>, AppCommandError> {
+    Ok(Json(
+        core::forge_change_reviews_core(&state.db, params.folder_id, params.query).await?,
+    ))
+}
+
 pub async fn forge_identity(
     Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<IdentityParams>,

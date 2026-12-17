@@ -180,6 +180,32 @@ describe("denormalizeSnapshot — failed turn", () => {
       { type: "turn_error", message: "Not eligible.", fromAgent: true },
     ])
   })
+
+  it("forwards turn_error_details onto the closing turn_error block", () => {
+    const patch = denormalizeSnapshot(
+      baseSnapshot({
+        status: "prompting",
+        live_message: {
+          id: "lm-2",
+          role: "assistant",
+          started_at: "2026-11-24T00:00:00Z",
+          content: [],
+          turn_error: "Agent execution error: Output retries exhausted",
+          turn_error_details:
+            "Model: gemini-flash-worker-agy\nStop reason: STOP_REASON_ERROR (13)",
+        },
+      })
+    )
+    expect(patch.liveMessage?.content).toEqual([
+      {
+        type: "turn_error",
+        message: "Agent execution error: Output retries exhausted",
+        details:
+          "Model: gemini-flash-worker-agy\nStop reason: STOP_REASON_ERROR (13)",
+        fromAgent: true,
+      },
+    ])
+  })
 })
 
 describe("denormalizeSnapshot — live message between turns", () => {
