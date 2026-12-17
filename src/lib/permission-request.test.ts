@@ -668,12 +668,12 @@ describe("suggestAntigravityPermissionRule", () => {
       suggestAntigravityPermissionRules({
         kind: "execute",
         rawInput: {
-          CommandLine: "wsl -d Ubuntu -- codeg-docker-test D:/Git/codeg all",
+          CommandLine: "wsl -d Ubuntu -- my-test-runner C:/work/demo-repo all",
         },
       })
     ).toEqual([
       {
-        rule: "command(wsl -d Ubuntu -- codeg-docker-test D:/Git/codeg all)",
+        rule: "command(wsl -d Ubuntu -- my-test-runner C:/work/demo-repo all)",
         labelKind: "exact",
       },
     ])
@@ -1052,19 +1052,19 @@ describe("suggestAntigravityPermissionRules — Rust matcher parity", () => {
     expect(
       suggestAntigravityPermissionRules({
         kind: "search",
-        rawInput: { SearchPath: "D:\\Git\\codeg\\src\\app.ts" },
+        rawInput: { SearchPath: "C:\\work\\demo-repo\\src\\app.ts" },
       })
     ).toEqual([
-      { rule: "read_file(D:/Git/codeg/src/app.ts)", labelKind: "file" },
-      { rule: "read_file(D:/Git/codeg/src/)", labelKind: "directory" },
+      { rule: "read_file(C:/work/demo-repo/src/app.ts)", labelKind: "file" },
+      { rule: "read_file(C:/work/demo-repo/src/)", labelKind: "directory" },
     ])
 
     expect(
       suggestAntigravityPermissionRule({
         kind: "read",
-        rawInput: { AbsolutePath: "D:\\Git\\codeg\\README.md" },
+        rawInput: { AbsolutePath: "C:\\work\\demo-repo\\README.md" },
       })
-    ).toBe("read_file(D:/Git/codeg/README.md)")
+    ).toBe("read_file(C:/work/demo-repo/README.md)")
 
     expect(
       suggestAntigravityPermissionRules({

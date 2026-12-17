@@ -5319,7 +5319,7 @@ mod tests {
         assert_eq!(parse_stored_policy("").unwrap(), AntigravityCodegPolicy::default());
         assert_eq!(parse_stored_policy("  ").unwrap(), AntigravityCodegPolicy::default());
         let parsed = parse_stored_policy(
-            r#"{"high_risk_guard":true,"workspaces":[{"workspace":"D:/Git/codeg","allow":["command(git status)"],"ask":[],"deny":["command(git push)"]}]}"#,
+            r#"{"high_risk_guard":true,"workspaces":[{"workspace":"C:/work/demo-repo","allow":["command(git status)"],"ask":[],"deny":["command(git push)"]}]}"#,
         )
         .unwrap();
         assert_eq!(parsed.workspaces.len(), 1);
@@ -5506,9 +5506,9 @@ mod tests {
         // A broad `command(wsl)` allow must not hide what runs inside the distro.
         let runtime = runtime_with_rules(true, &["command(wsl)"], &[], &[]);
         for cmd in [
-            "wsl -d Ubuntu -- rm -rf /mnt/d/Git",
-            "wsl -e rm -rf /mnt/d/Git",
-            "wsl -u root rm -rf /mnt/d/Git",
+            "wsl -d Ubuntu -- rm -rf /mnt/c/work",
+            "wsl -e rm -rf /mnt/c/work",
+            "wsl -u root rm -rf /mnt/c/work",
             "wsl.exe --cd /tmp -- git push --force origin main",
         ] {
             let decision = runtime.evaluate("c1", "/repo", &cmd_req(cmd));
@@ -5518,7 +5518,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            runtime.evaluate("c1", "/repo", &cmd_req("wsl -d Ubuntu -- codeg-docker-test D:/Git/codeg all")),
+            runtime.evaluate("c1", "/repo", &cmd_req("wsl -d Ubuntu -- my-test-runner C:/work/demo-repo all")),
             AntigravityEvalDecision::AutoAllow { .. }
         ));
 
@@ -5530,12 +5530,12 @@ mod tests {
         // A narrow rule pins the distro and the tool.
         let runtime = runtime_with_rules(
             false,
-            &["command(wsl -d Ubuntu -- codeg-docker-test)"],
+            &["command(wsl -d Ubuntu -- my-test-runner)"],
             &[],
             &[],
         );
         assert!(matches!(
-            runtime.evaluate("c1", "/repo", &cmd_req("wsl -d Ubuntu -- codeg-docker-test D:/Git/codeg all")),
+            runtime.evaluate("c1", "/repo", &cmd_req("wsl -d Ubuntu -- my-test-runner C:/work/demo-repo all")),
             AntigravityEvalDecision::AutoAllow { .. }
         ));
         assert_eq!(
@@ -5620,12 +5620,12 @@ mod tests {
         let guarded = runtime_with_rules(true, &["command(wsl)"], &[], &[]);
         for cmd in [
             // Quoted words are re-parsed by the distro's shell.
-            r#"wsl -d Ubuntu "rm -rf /mnt/d/Git""#,
-            r#"wsl -- "rm -rf /mnt/d/Git""#,
+            r#"wsl -d Ubuntu "rm -rf /mnt/c/work""#,
+            r#"wsl -- "rm -rf /mnt/c/work""#,
             // `--name=value`, unknown and value-less options are stepped over.
-            "wsl --distribution=Ubuntu -- rm -rf /mnt/d/Git",
-            "wsl --user=root rm -rf /mnt/d/Git",
-            "wsl --system rm -rf /mnt/d/Git",
+            "wsl --distribution=Ubuntu -- rm -rf /mnt/c/work",
+            "wsl --user=root rm -rf /mnt/c/work",
+            "wsl --system rm -rf /mnt/c/work",
         ] {
             let decision = guarded.evaluate("c1", "/repo", &cmd_req(cmd));
             assert!(
@@ -5637,19 +5637,19 @@ mod tests {
         // even with the guard off.
         let narrow = runtime_with_rules(
             false,
-            &["command(wsl -d Ubuntu -- codeg-docker-test)"],
+            &["command(wsl -d Ubuntu -- my-test-runner)"],
             &[],
             &["command(rm)"],
         );
         let decision = narrow.evaluate(
             "c1",
             "/repo",
-            &cmd_req(r#"wsl -d Ubuntu -- codeg-docker-test "foo; rm -rf /mnt/d/Git""#),
+            &cmd_req(r#"wsl -d Ubuntu -- my-test-runner "foo; rm -rf /mnt/c/work""#),
         );
         assert_eq!(rule_of(&decision), Some(("deny", "command(rm)")), "{decision:?}");
         // With `-e` the words are an argv, run without a shell.
         assert!(matches!(
-            narrow.evaluate("c1", "/repo", &cmd_req("wsl -d Ubuntu -- codeg-docker-test D:/Git/codeg all")),
+            narrow.evaluate("c1", "/repo", &cmd_req("wsl -d Ubuntu -- my-test-runner C:/work/demo-repo all")),
             AntigravityEvalDecision::AutoAllow { .. }
         ));
     }

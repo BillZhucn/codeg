@@ -1463,7 +1463,7 @@ describe("AntigravityConfigPanel", () => {
         high_risk_guard: true,
         workspaces: [
           {
-            workspace: "D:/Git/codeg",
+            workspace: "C:/work/demo-repo",
             allow: ["command(pnpm test)"],
             ask: [],
             deny: [],
@@ -1490,7 +1490,7 @@ describe("AntigravityConfigPanel", () => {
 
         fireEvent.click(screen.getByRole("button", { name: m.policyRetry }))
         await waitFor(() =>
-          expect(screen.getByText("D:/Git/codeg")).toBeInTheDocument()
+          expect(screen.getByText("C:/work/demo-repo")).toBeInTheDocument()
         )
         expect(screen.queryByText(/invalid policy JSON/)).toBeNull()
       })
@@ -1534,7 +1534,7 @@ describe("AntigravityConfigPanel", () => {
           .mockRejectedValueOnce(new Error("database is locked"))
         renderPanel({ env: { AGY_AUTH_METHOD: "oauth-personal" } })
         await waitFor(() =>
-          expect(screen.getByText("D:/Git/codeg")).toBeInTheDocument()
+          expect(screen.getByText("C:/work/demo-repo")).toBeInTheDocument()
         )
 
         fireEvent.click(
@@ -1542,7 +1542,7 @@ describe("AntigravityConfigPanel", () => {
         )
         fireEvent.change(
           screen.getByPlaceholderText(m.customWorkspacePlaceholder),
-          { target: { value: "D:/Git/custom" } }
+          { target: { value: "C:/work/custom-repo" } }
         )
         fireEvent.click(
           screen.getByRole("button", { name: m.addWorkspaceOverride })
