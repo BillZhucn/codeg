@@ -188,6 +188,10 @@ const FILE_PATH_KEYS = [
   "target_file",
   "targetFile",
   "TargetFile",
+  "AbsolutePath",
+  "absolute_path",
+  "DirectoryPath",
+  "SearchPath",
 ] as const
 
 const DIRECT_EDIT_TEXT_KEYS = [
@@ -1125,7 +1129,14 @@ function collectExtraInputFields({
       if (modeTarget !== null && isKeyInList(MODE_TARGET_KEYS, topKey)) {
         return false
       }
-      if (url !== null && topKey === "url" && trimmedValue === url) {
+      if (
+        url !== null &&
+        (topKey === "url" ||
+          topKey === "Url" ||
+          topKey === "uri" ||
+          topKey === "href") &&
+        trimmedValue === url
+      ) {
         return false
       }
       if (query !== null && topKey === "query" && trimmedValue === query) {
@@ -1249,7 +1260,8 @@ export function parsePermissionToolCall(
   const modeTarget = pickString(rawInputObj, MODE_TARGET_KEYS) ?? null
 
   const url =
-    pickString(rawInputObj, ["url"]) ?? pickString(toolCallObj, ["url"])
+    pickString(rawInputObj, ["Url", "url", "uri", "href"]) ??
+    pickString(toolCallObj, ["Url", "url", "uri", "href"])
   const query =
     pickString(rawInputObj, ["query"]) ?? pickString(toolCallObj, ["query"])
   const prompt =
@@ -1816,26 +1828,64 @@ function tokenizeShellWords(command: string): {
   return { tokens, quoted, ends }
 }
 
-function hasUnquotedShellMetachars(command: string): boolean {
+function isShellVarStart(ch: string): boolean {
+  if (!ch) return false
+  return /^[A-Za-z0-9_{(@*#?\-$!]$/.test(ch)
+}
+
+function hasShellMetacharsMode(
+  command: string,
+  posixEscapes: boolean
+): boolean {
   let inSingle = false
+  let inAnsiSingle = false
   let inDouble = false
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i]
+    if (inAnsiSingle) {
+      if (ch === "\\") {
+        if (i + 1 >= command.length) return true
+        i += 1
+        continue
+      }
+      if (ch === "'") inAnsiSingle = false
+      continue
+    }
     if (inSingle) {
-      if (ch === "'") inSingle = false
+      if (ch === "'") {
+        // PowerShell escapes literal single quotes inside '...' as ''.
+        if (!posixEscapes && command[i + 1] === "'") {
+          i += 1
+          continue
+        }
+        inSingle = false
+      }
       continue
     }
     if (inDouble) {
-      if (ch === "\\" && i + 1 < command.length) {
+      if (posixEscapes && ch === "\\") {
+        if (i + 1 >= command.length) return true
         i += 1
         continue
       }
       if (ch === '"') {
         inDouble = false
-      } else if (ch === "`" || (ch === "$" && command[i + 1] === "(")) {
+      } else if (
+        ch === "`" ||
+        (ch === "$" && isShellVarStart(command[i + 1] ?? ""))
+      ) {
         return true
       }
       continue
+    }
+    if (posixEscapes && ch === "\\") {
+      const next = command[i + 1]
+      if (!next || next === "\n" || next === "\r") return true
+      i += 1
+      continue
+    }
+    if (posixEscapes && ch === "$" && command[i + 1] === "'") {
+      return true
     }
     if (ch === "'") {
       inSingle = true
@@ -1848,18 +1898,31 @@ function hasUnquotedShellMetachars(command: string): boolean {
       ch === ">" ||
       ch === "<" ||
       ch === "`" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "{" ||
+      ch === "}" ||
+      ch === "*" ||
+      ch === "?" ||
+      ch === "[" ||
+      ch === "]" ||
       ch === "\n" ||
       ch === "\r"
     ) {
       return true
-    } else if (ch === "$" && command[i + 1] === "(") {
+    } else if (ch === "$" && isShellVarStart(command[i + 1] ?? "")) {
       return true
-    } else if (ch === "\\" && i + 1 < command.length) {
-      i += 1
     }
   }
   // An unclosed quote is unsafe: shells disagree on where it ends.
-  return inSingle || inDouble
+  return inSingle || inAnsiSingle || inDouble
+}
+
+function hasUnquotedShellMetachars(command: string): boolean {
+  return (
+    hasShellMetacharsMode(command, true) ||
+    hasShellMetacharsMode(command, false)
+  )
 }
 
 function unwrapSingleShellWrapper(command: string): string | null {
@@ -1882,7 +1945,19 @@ function unwrapSingleShellWrapper(command: string): string | null {
         flag === "-executionpolicy" ||
         flag === "-ep" ||
         flag === "-inputformat" ||
-        flag === "-outputformat"
+        flag === "-if" ||
+        flag === "-outputformat" ||
+        flag === "-of" ||
+        flag === "-windowstyle" ||
+        flag === "-w" ||
+        flag === "-version" ||
+        flag === "-v" ||
+        flag === "-custompipename" ||
+        flag === "-workingdirectory" ||
+        flag === "-wd" ||
+        flag === "-settingsfile" ||
+        flag === "-configurationname" ||
+        flag === "-configurationfile"
       ) {
         idx += 2
         continue
@@ -1976,7 +2051,7 @@ export function suggestAntigravityPermissionRules(
   const out: AntigravityRuleSuggestion[] = []
   const seen = new Set<string>()
 
-  if (!resolved.command && resolved.fileChanges.length === 0) {
+  if (!resolved.command) {
     const mcpTarget = extractMcpRuleTarget(
       toolCallObj,
       rawInputObj,
@@ -2066,8 +2141,10 @@ export function suggestAntigravityPermissionRules(
   if (filePath) {
     const safePath = sanitizeRuleArg(filePath.replace(/\\/g, "/"))
     if (safePath) {
+      const rawToolKind =
+        pickString(toolCallObj, ["kind"])?.trim().toLowerCase() ?? ""
       const action =
-        resolved.normalizedKind === "read"
+        resolved.normalizedKind === "read" || rawToolKind === "search"
           ? "read_file"
           : resolved.normalizedKind === "edit" ||
               resolved.normalizedKind === "write" ||

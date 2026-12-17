@@ -21,5 +21,14 @@ fn main() {
         return;
     }
 
+    // When invoked as a GIT_ASKPASS helper by `git_credential::inject_credentials`,
+    // answer the prompt directly and exit without starting Tauri. Checked after
+    // `--credential-helper` so an inherited env var never hijacks helper mode.
+    if std::env::var_os("CODEG_INTERNAL_GIT_ASKPASS").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        codeg_lib::git_credential::run_git_askpass();
+        return;
+    }
+
     codeg_lib::run()
 }

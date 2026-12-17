@@ -1024,3 +1024,70 @@ describe("parsePermissionToolCall — extraInputFields and Antigravity toolSumma
     expect(parsed.extraInputFields).toEqual([])
   })
 })
+
+describe("suggestAntigravityPermissionRules — Rust matcher parity", () => {
+  it("refuses unmatchable shell globs, variables, ANSI-C quotes, and trailing backslashes", () => {
+    const rules = (CommandLine: string) =>
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine },
+      }).map((s) => s.rule)
+
+    expect(rules("ls src/*.ts")).toEqual([])
+    expect(rules("ls file?.txt")).toEqual([])
+    expect(rules("ls [ab].ts")).toEqual([])
+    expect(rules('echo "$HOME"')).toEqual([])
+    expect(rules("echo $HOME")).toEqual([])
+    expect(rules("echo {a,b}")).toEqual([])
+    expect(rules("echo $'hi'")).toEqual([])
+    expect(rules("echo foo\\")).toEqual([])
+    // Quoted globs remain safe and match Rust strict allow.
+    expect(rules('rg "*.ts" src')).toEqual([
+      'command(rg "*.ts" src)',
+      "command(rg)",
+    ])
+  })
+
+  it("maps search kind, Antigravity path keys, PascalCase Url, and MCP tools with path args", () => {
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "search",
+        rawInput: { SearchPath: "D:\\Git\\codeg\\src\\app.ts" },
+      })
+    ).toEqual([
+      { rule: "read_file(D:/Git/codeg/src/app.ts)", labelKind: "file" },
+      { rule: "read_file(D:/Git/codeg/src/)", labelKind: "directory" },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "read",
+        rawInput: { AbsolutePath: "D:\\Git\\codeg\\README.md" },
+      })
+    ).toBe("read_file(D:/Git/codeg/README.md)")
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "fetch",
+        rawInput: { Url: "https://antigravity.google/docs/guide" },
+      })
+    ).toEqual([
+      {
+        rule: "read_url(https://antigravity.google/docs/guide)",
+        labelKind: "url",
+      },
+      { rule: "read_url(antigravity.google)", labelKind: "url_host" },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "other",
+        title: "Run mcp_github_get_file",
+        rawInput: { path: "README.md" },
+      })
+    ).toEqual([
+      { rule: "mcp(github/get_file)", labelKind: "mcp_tool" },
+      { rule: "mcp(github/*)", labelKind: "mcp_server" },
+    ])
+  })
+})
