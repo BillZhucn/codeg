@@ -804,6 +804,8 @@ struct RawMrApprover {
     user: Option<RawDiscussionUser>,
 }
 
+const MAX_GITLAB_DISCUSSION_PAGES: usize = 5;
+
 /// Merge request approvals and diff-note discussions (`DiffNote` threads with
 /// resolved status).
 pub async fn change_reviews(
@@ -818,17 +820,33 @@ pub async fn change_reviews(
         return Err(ForgeError::Invalid(format!("bad work item number: {iid}")));
     }
 
-    let url = format!(
-        "{}/projects/{project}/merge_requests/{iid}/discussions?per_page=100&page=1",
-        auth.api_base
-    );
-    let resp = api_get(auth, &url).await?;
-    let mut partial = header_str(resp.headers(), "x-next-page")
-        .is_some_and(|v| !v.trim().is_empty());
-    let discussions: Vec<RawDiscussion> = resp
-        .json()
-        .await
-        .map_err(|e| ForgeError::Network(format!("bad discussions payload: {e}")))?;
+    let mut partial = false;
+    let mut discussions: Vec<RawDiscussion> = Vec::new();
+    let mut page: usize = 1;
+    loop {
+        let url = format!(
+            "{}/projects/{project}/merge_requests/{iid}/discussions?per_page=100&page={page}",
+            auth.api_base
+        );
+        let resp = api_get(auth, &url).await?;
+        let next_page = header_str(resp.headers(), "x-next-page")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .and_then(|v| v.parse::<usize>().ok());
+        let page_items: Vec<RawDiscussion> = resp
+            .json()
+            .await
+            .map_err(|e| ForgeError::Network(format!("bad discussions payload: {e}")))?;
+        discussions.extend(page_items);
+        let Some(next) = next_page else {
+            break;
+        };
+        if next <= page || page >= MAX_GITLAB_DISCUSSION_PAGES {
+            partial = true;
+            break;
+        }
+        page = next;
+    }
 
     let origin = web_origin(auth);
     let mut threads = Vec::new();
@@ -923,7 +941,7 @@ pub async fn change_reviews(
             side,
             is_resolved,
             resolved_by,
-            is_outdated: false,
+            is_outdated: line.is_none(),
             diff_hunk: None,
             review_id: None,
             comments,
@@ -3936,5 +3954,64 @@ mod review_tests {
         assert_eq!(activity.threads[0].line, Some(14));
         assert!(activity.threads[0].is_resolved);
         assert_eq!(activity.threads[0].resolved_by.as_deref(), Some("alice"));
+    }
+
+    #[tokio::test]
+    async fn paginates_gitlab_discussions_beyond_page_one_and_marks_outdated() {
+        let app = axum::Router::new()
+            .route(
+                "/gitlab/api/v4/projects/group%2Fapp/merge_requests/8/discussions",
+                get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    let page = q.get("page").map(String::as_str).unwrap_or("1");
+                    let mut headers = axum::http::HeaderMap::new();
+                    if page == "1" {
+                        headers.insert("x-next-page", "2".parse().unwrap());
+                        (
+                            StatusCode::OK,
+                            headers,
+                            Json(serde_json::json!([{
+                                "id": "d-1",
+                                "notes": [{
+                                    "id": 1,
+                                    "body": "system event",
+                                    "system": true
+                                }]
+                            }])),
+                        )
+                    } else {
+                        headers.insert("x-next-page", "".parse().unwrap());
+                        (
+                            StatusCode::OK,
+                            headers,
+                            Json(serde_json::json!([{
+                                "id": "d-2",
+                                "notes": [{
+                                    "id": 2,
+                                    "body": "Stale diff note",
+                                    "system": false,
+                                    "type": "DiffNote",
+                                    "resolvable": true,
+                                    "resolved": false,
+                                    "position": { "new_path": "src/main.rs" }
+                                }]
+                            }])),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/gitlab/api/v4/projects/group%2Fapp/merge_requests/8/approvals",
+                get(|| async { Json(serde_json::json!({ "approved_by": [] })) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let auth = auth_for(format!("http://{addr}/gitlab/api/v4"));
+
+        let activity = change_reviews(&auth, "group/app", 8).await.expect("reviews");
+        assert!(!activity.partial);
+        assert_eq!(activity.threads.len(), 1);
+        assert_eq!(activity.threads[0].id, "d-2");
+        assert!(activity.threads[0].is_outdated);
     }
 }

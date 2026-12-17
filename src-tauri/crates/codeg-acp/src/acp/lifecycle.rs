@@ -9,7 +9,7 @@
 //! per-event `serde_json::from_value` reparse and lets us drop the
 //! `acp://event` channel from the global firehose entirely.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -2860,6 +2860,7 @@ async fn reconcile_on_lifecycle_lag(
     };
 
     // 1. Reconcile workers whose connection is already gone or in a terminal state.
+    let mut handled_terminal = HashSet::new();
     let tracked_worker_ids: Vec<String> = workers.keys().cloned().collect();
     for conn_id in tracked_worker_ids {
         let terminal_payload = match live_conns.get(&conn_id) {
@@ -2892,6 +2893,7 @@ async fn reconcile_on_lifecycle_lag(
             }
         };
         if let Some(payload) = terminal_payload {
+            handled_terminal.insert(conn_id.clone());
             if let Some(tx) = workers.remove(&conn_id) {
                 let env = Arc::new(EventEnvelope {
                     seq: 0,
@@ -2934,12 +2936,16 @@ async fn reconcile_on_lifecycle_lag(
             )
         };
         if matches!(status, ConnectionStatus::Disconnected | ConnectionStatus::Error) {
-            if let Some(b) = broker.as_ref() {
-                let b_clone = Arc::clone(b);
-                let id_clone = conn_id.clone();
-                tokio::spawn(async move {
-                    forward_disconnect_to_broker(b_clone.as_ref(), &id_clone, None).await;
-                });
+            // Skip duplicate generic disconnect forwarding if Step 1 already
+            // dispatched a terminal payload (including detailed Error metadata).
+            if !handled_terminal.contains(&conn_id) {
+                if let Some(b) = broker.as_ref() {
+                    let b_clone = Arc::clone(b);
+                    let id_clone = conn_id.clone();
+                    tokio::spawn(async move {
+                        forward_disconnect_to_broker(b_clone.as_ref(), &id_clone, None).await;
+                    });
+                }
             }
             continue;
         }

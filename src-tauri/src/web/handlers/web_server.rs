@@ -190,6 +190,11 @@ pub async fn check_app_update() -> Result<Json<AppUpdateCheckResult>, AppCommand
     )
     .await?;
 
+    let release_has_server_archive = outcome
+        .update
+        .as_ref()
+        .is_none_or(|u| u.server_self_update_available);
+
     let update = outcome.update.map(|u| AppUpdateInfo {
         version: u.version,
         body: u.body,
@@ -202,7 +207,7 @@ pub async fn check_app_update() -> Result<Json<AppUpdateCheckResult>, AppCommand
         current_version,
         update,
         upstream_update: outcome.upstream_update,
-        self_update_supported: server_self_update_supported(),
+        self_update_supported: server_self_update_supported() && release_has_server_archive,
         capability: runtime::capability(),
         runtime: runtime::runtime_label().to_string(),
         restart_delay_ms: runtime::restart_delay_ms(),
