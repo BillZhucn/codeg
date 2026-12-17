@@ -1,5 +1,7 @@
-import { render } from "@testing-library/react"
-import { describe, expect, it } from "vitest"
+import { fireEvent, render, screen } from "@testing-library/react"
+import { describe, expect, it, vi } from "vitest"
+
+import { SessionLinkOpenerContext } from "@/components/ai-elements/session-link-opener"
 
 import { KnownInvocationsProvider } from "./known-invocations-context"
 import { PlainTextWithBadges } from "./plain-text-with-badges"
@@ -222,6 +224,60 @@ describe("PlainTextWithBadges", () => {
       const { container } = render(<PlainTextWithBadges text="2 > 1 is true" />)
       expect(quotes(container)).toHaveLength(0)
       expect(container.textContent).toBe("2 > 1 is true")
+    })
+  })
+
+  describe("session reference links", () => {
+    it("opens a numeric session badge when SessionLinkOpenerContext is provided and stops propagation", () => {
+      const open = vi.fn()
+      const outerClick = vi.fn()
+      render(
+        <div onClick={outerClick}>
+          <SessionLinkOpenerContext.Provider value={open}>
+            <PlainTextWithBadges text="see [#42](codeg://session/42) now" />
+          </SessionLinkOpenerContext.Provider>
+        </div>
+      )
+      const button = screen.getByRole("button")
+      expect(button).toHaveAttribute("data-session-link", "42")
+      expect(button.querySelector("[data-ref-type='session']")).not.toBeNull()
+      fireEvent.click(button)
+      expect(open).toHaveBeenCalledWith(42)
+      expect(outerClick).not.toHaveBeenCalled()
+    })
+
+    it("makes numeric session badges clickable inside quote blocks", () => {
+      const open = vi.fn()
+      render(
+        <SessionLinkOpenerContext.Provider value={open}>
+          <PlainTextWithBadges text="> see [#42](codeg://session/42)" />
+        </SessionLinkOpenerContext.Provider>
+      )
+      const button = screen.getByRole("button")
+      expect(button).toHaveAttribute("data-session-link", "42")
+      fireEvent.click(button)
+      expect(open).toHaveBeenCalledWith(42)
+    })
+
+    it("keeps session badges inert without an opener or for invalid/non-numeric ids", () => {
+      const noProvider = render(
+        <PlainTextWithBadges text="[#42](codeg://session/42)" />
+      )
+      expect(screen.queryByRole("button")).toBeNull()
+      expect(badge(noProvider.container, "session")).not.toBeNull()
+      noProvider.unmount()
+
+      const open = vi.fn()
+      for (const id of ["codex_abc", "0", "042", "9999999999999999"]) {
+        const view = render(
+          <SessionLinkOpenerContext.Provider value={open}>
+            <PlainTextWithBadges text={`[Old](codeg://session/${id})`} />
+          </SessionLinkOpenerContext.Provider>
+        )
+        expect(screen.queryByRole("button")).toBeNull()
+        expect(badge(view.container, "session")).not.toBeNull()
+        view.unmount()
+      }
     })
   })
 })

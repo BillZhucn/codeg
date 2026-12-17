@@ -23,6 +23,7 @@ pub mod opencode;
 mod opencode_context_window;
 pub mod pi;
 pub mod qoder;
+mod sqlite_ro;
 mod summary_cache;
 mod trae_usage;
 
@@ -1170,15 +1171,30 @@ pub fn turn_error_message(
     message: &str,
     timestamp: DateTime<Utc>,
 ) -> Option<crate::models::UnifiedMessage> {
+    turn_error_message_with_details(id, message, None, timestamp)
+}
+
+/// Variant of [`turn_error_message`] attaching optional collapsible
+/// diagnostic details to the closing [`ContentBlock::TurnError`].
+pub fn turn_error_message_with_details(
+    id: String,
+    message: &str,
+    details: Option<String>,
+    timestamp: DateTime<Utc>,
+) -> Option<crate::models::UnifiedMessage> {
     let message = message.trim();
     if message.is_empty() {
         return None;
     }
+    let details = details
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty());
     Some(crate::models::UnifiedMessage {
         id,
         role: crate::models::MessageRole::System,
         content: vec![ContentBlock::TurnError {
             message: message.to_string(),
+            details,
         }],
         timestamp,
         usage: None,

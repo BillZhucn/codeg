@@ -34,6 +34,9 @@ import type {
   ForgeIssueRow,
   ForgeLabel,
   ForgeMergeOptions,
+  ForgeReview,
+  ForgeReviewActivity,
+  ForgeReviewThread,
   ForgeTaskLink,
   WorkTaskStatus,
 } from "@/lib/types"
@@ -73,6 +76,7 @@ const forgeCreateComment = vi.hoisted(() => vi.fn())
 const forgeSetItemState = vi.hoisted(() => vi.fn())
 const forgeChangeDetail = vi.hoisted(() => vi.fn())
 const forgeChangeFiles = vi.hoisted(() => vi.fn())
+const forgeChangeReviews = vi.hoisted(() => vi.fn())
 const forgeMergeOptions = vi.hoisted(() => vi.fn())
 const forgeMergeChange = vi.hoisted(() => vi.fn())
 const forgeIdentity = vi.hoisted(() => vi.fn())
@@ -85,6 +89,7 @@ vi.mock("@/lib/api", () => ({
   forgeSetItemState,
   forgeChangeDetail,
   forgeChangeFiles,
+  forgeChangeReviews,
   forgeMergeOptions,
   forgeMergeChange,
   forgeIdentity,
@@ -353,6 +358,7 @@ beforeEach(() => {
   // else had finished. The cases that are ABOUT the change say so themselves.
   forgeChangeDetail.mockReturnValue(new Promise(() => {}))
   forgeChangeFiles.mockReturnValue(new Promise(() => {}))
+  forgeChangeReviews.mockReturnValue(new Promise(() => {}))
   // And for the merge box's own repository lookup, which every OPEN change
   // fires. The merge cases resolve it themselves.
   forgeMergeOptions.mockReturnValue(new Promise(() => {}))
@@ -3032,5 +3038,308 @@ describe("ForgeIssueDetailSheet held workflows", () => {
         "true"
       )
     )
+  })
+})
+
+function reviewEntry(overrides: Partial<ForgeReview> = {}): ForgeReview {
+  return {
+    id: "rev-1",
+    author: "alice",
+    author_avatar: null,
+    verdict: "changes_requested",
+    body: "Please tighten error handling.",
+    submitted_at: "2026-08-20T02:00:00Z",
+    html_url: "https://github.com/o/r/pull/42#pullrequestreview-1",
+    ...overrides,
+  }
+}
+
+function reviewThread(
+  overrides: Partial<ForgeReviewThread> = {}
+): ForgeReviewThread {
+  return {
+    id: "thread-1",
+    path: "src/a.rs",
+    line: 2,
+    start_line: null,
+    original_line: 2,
+    side: "right",
+    is_resolved: false,
+    resolved_by: null,
+    is_outdated: false,
+    diff_hunk: "@@ -1,2 +1,2 @@\n ctx\n-old\n+new",
+    review_id: "rev-1",
+    comments: [
+      {
+        id: "rc-1",
+        author: "alice",
+        author_avatar: null,
+        body: "Avoid unwrap here",
+        created_at: "2026-08-20T01:59:00Z",
+        updated_at: null,
+        html_url: null,
+        review_id: "rev-1",
+        diff_hunk: "@@ -1,2 +1,2 @@\n ctx\n-old\n+new",
+      },
+    ],
+    ...overrides,
+  }
+}
+
+function reviewActivity(
+  overrides: Partial<ForgeReviewActivity> = {}
+): ForgeReviewActivity {
+  return {
+    reviews: [],
+    threads: [],
+    partial: false,
+    ...overrides,
+  }
+}
+
+describe("ForgeIssueDetailSheet PR reviews", () => {
+  it("does not request PR reviews when opening a plain issue", async () => {
+    forgeListComments.mockResolvedValue(commentPage([]))
+    mount(row({ is_pr: false, number: 12 }))
+    await screen.findByText("No comments yet")
+    expect(forgeChangeReviews).not.toHaveBeenCalled()
+  })
+
+  it("renders review verdict, summary, and attached inline threads chronologically in Conversation", async () => {
+    forgeListComments.mockResolvedValue(
+      commentPage([
+        comment({
+          id: "c-1",
+          author: "bob",
+          body: "Initial comment",
+          created_at: "2026-08-20T01:00:00Z",
+        }),
+      ])
+    )
+    forgeChangeReviews.mockResolvedValue(
+      reviewActivity({
+        reviews: [reviewEntry({ verdict: "approved", body: "Looks solid" })],
+        threads: [reviewThread()],
+      })
+    )
+
+    mount(row({ is_pr: true, number: 42 }))
+
+    expect(await screen.findByText("Looks solid")).toBeInTheDocument()
+    const tabpanel = pane()
+    expect(tabpanel.getByText("Approved")).toBeInTheDocument()
+    expect(tabpanel.getByText("src/a.rs:L2")).toBeInTheDocument()
+    expect(tabpanel.getByText("Avoid unwrap here")).toBeInTheDocument()
+
+    const commentNode = tabpanel.getByText("Initial comment")
+    const reviewNode = tabpanel.getByText("Looks solid")
+    expect(
+      commentNode.compareDocumentPosition(reviewNode) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+  })
+
+  it("collapses resolved threads by default and lets users expand and re-collapse them", async () => {
+    const user = userEvent.setup()
+    forgeListComments.mockResolvedValue(commentPage([]))
+    forgeChangeReviews.mockResolvedValue(
+      reviewActivity({
+        reviews: [reviewEntry({ body: "Summary review" })],
+        threads: [
+          reviewThread({
+            is_resolved: true,
+            resolved_by: "carol",
+            is_outdated: true,
+            comments: [
+              {
+                id: "rc-resolved",
+                author: "alice",
+                author_avatar: null,
+                body: "Hidden resolved body",
+                created_at: "2026-08-20T01:59:00Z",
+                updated_at: null,
+                html_url: null,
+                review_id: "rev-1",
+                diff_hunk: null,
+              },
+            ],
+          }),
+        ],
+      })
+    )
+
+    mount(row({ is_pr: true }))
+
+    expect(await screen.findByText("Resolved by carol")).toBeInTheDocument()
+    expect(pane().getByText("Outdated")).toBeInTheDocument()
+    expect(pane().queryByText("Hidden resolved body")).not.toBeInTheDocument()
+
+    await user.click(pane().getByRole("button", { name: "Show resolved" }))
+    expect(pane().getByText("Hidden resolved body")).toBeInTheDocument()
+
+    await user.click(pane().getByRole("button", { name: "Hide resolved" }))
+    expect(pane().queryByText("Hidden resolved body")).not.toBeInTheDocument()
+  })
+
+  it("jumps from Conversation to Files changed, expands matching file and resolved thread inline under diff", async () => {
+    const user = userEvent.setup()
+    forgeListComments.mockResolvedValue(commentPage([]))
+    forgeChangeFiles.mockResolvedValue(
+      filePage([
+        changedFile({
+          path: "src/a.rs",
+          patch: "@@ -1,3 +1,3 @@\n fn main() {}\n-let x = 1;\n+let x = 2;\n",
+        }),
+      ])
+    )
+    forgeChangeReviews.mockResolvedValue(
+      reviewActivity({
+        reviews: [reviewEntry({ body: "" })],
+        threads: [
+          reviewThread({
+            id: "thread-jump",
+            path: "src/a.rs",
+            line: 2,
+            is_resolved: true,
+            resolved_by: "alice",
+            comments: [
+              {
+                id: "rc-jump",
+                author: "bob",
+                author_avatar: null,
+                body: "Inline check after jump",
+                created_at: "2026-08-20T01:59:00Z",
+                updated_at: null,
+                html_url: null,
+                review_id: "rev-1",
+                diff_hunk: null,
+              },
+            ],
+          }),
+        ],
+      })
+    )
+
+    mount(row({ is_pr: true }))
+
+    const jumpBtn = await screen.findByRole("button", { name: "src/a.rs:L2" })
+    await user.click(jumpBtn)
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("tab", { name: /^Files changed/ })
+      ).toHaveAttribute("aria-selected", "true")
+    )
+
+    expect(
+      await pane().findByText("Inline check after jump")
+    ).toBeInTheDocument()
+    expect(pane().getByText("Review (1)")).toBeInTheDocument()
+  })
+
+  it("handles patchless files with threads and shows unmatched files under Other reviewed files", async () => {
+    const user = userEvent.setup()
+    forgeListComments.mockResolvedValue(commentPage([]))
+    forgeChangeFiles.mockResolvedValue(
+      filePage([
+        changedFile({
+          path: "assets/logo.png",
+          binary: true,
+          patch: null,
+          additions: null,
+          deletions: null,
+        }),
+      ])
+    )
+    forgeChangeReviews.mockResolvedValue(
+      reviewActivity({
+        reviews: [reviewEntry({ body: "" })],
+        threads: [
+          reviewThread({
+            id: "thread-bin",
+            path: "assets/logo.png",
+            line: null,
+            original_line: null,
+            diff_hunk: null,
+            comments: [
+              {
+                id: "rc-bin",
+                author: "bob",
+                author_avatar: null,
+                body: "Binary file note",
+                created_at: "2026-08-20T01:59:00Z",
+                updated_at: null,
+                html_url: null,
+                review_id: "rev-1",
+                diff_hunk: null,
+              },
+            ],
+          }),
+          reviewThread({
+            id: "thread-other",
+            path: "docs/removed.md",
+            line: null,
+            original_line: 8,
+            is_outdated: true,
+            diff_hunk: "@@ -8,1 +8,1 @@\n-old doc",
+            comments: [
+              {
+                id: "rc-other",
+                author: "alice",
+                author_avatar: null,
+                body: "Comment on removed file",
+                created_at: "2026-08-20T01:59:00Z",
+                updated_at: null,
+                html_url: null,
+                review_id: "rev-1",
+                diff_hunk: "@@ -8,1 +8,1 @@\n-old doc",
+              },
+            ],
+          }),
+        ],
+      })
+    )
+
+    mount(row({ is_pr: true }))
+    await openTab(user, "Files changed")
+
+    const binTrigger = await pane().findByRole("button", {
+      name: /assets\/logo\.png/,
+    })
+    expect(within(binTrigger).getByText("1 unresolved")).toBeInTheDocument()
+    await user.click(binTrigger)
+    expect(pane().getByText("Binary file note")).toBeInTheDocument()
+
+    const otherTrigger = pane().getByRole("button", {
+      name: /Other reviewed files/,
+    })
+    await user.click(otherTrigger)
+    expect(pane().getByText("Comment on removed file")).toBeInTheDocument()
+  })
+
+  it("shows non-blocking review load errors and partial hints without hiding comments", async () => {
+    const user = userEvent.setup()
+    forgeListComments.mockResolvedValue(
+      commentPage([comment({ id: "c-keep", body: "Still readable comment" })])
+    )
+    forgeChangeReviews.mockRejectedValueOnce(new Error("boom"))
+    forgeChangeReviews.mockResolvedValueOnce(reviewActivity({ partial: true }))
+
+    mount(row({ is_pr: true }))
+
+    expect(
+      await pane().findByText("Still readable comment")
+    ).toBeInTheDocument()
+    expect(
+      await pane().findByText("Could not load PR reviews.")
+    ).toBeInTheDocument()
+
+    await user.click(pane().getByRole("button", { name: "Try again" }))
+    expect(
+      await pane().findByText(
+        "Review activity may be incomplete — some threads could not be loaded."
+      )
+    ).toBeInTheDocument()
+    expect(pane().getByText("Still readable comment")).toBeInTheDocument()
   })
 })

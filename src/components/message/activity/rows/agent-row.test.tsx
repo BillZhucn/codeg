@@ -17,6 +17,7 @@ import { BACKGROUND_TASK_MARKER } from "@/lib/background-agent"
 import { mockTruncateLayout } from "@/test-layout"
 import { ContentPartsRenderer } from "../../content-parts-renderer"
 import { RunningBackgroundAgentsProvider } from "../../running-background-agents-context"
+import { useAgentCallModel } from "../../use-agent-call-model"
 
 /**
  * The sub-agent row (Claude Code's Agent/Task, codex's spawned agents, Cursor's
@@ -1131,5 +1132,58 @@ describe("sub-agent row: background lifecycle", () => {
     open()
     expect(screen.getByText("Rate limited")).toBeInTheDocument()
     expect(document.body.textContent).not.toContain(BACKGROUND_TASK_MARKER)
+  })
+})
+
+describe("sub-agent row: Antigravity WIP payloads", () => {
+  it("reads PascalCase TypeName/Role/Model on live Antigravity invoke_subagent", () => {
+    renderRow(
+      agent(
+        JSON.stringify({
+          TypeName: "research",
+          Role: "Audit Worker",
+          Prompt: "Inspect auth callers",
+          Model: "flash",
+        }),
+        "input-available"
+      )
+    )
+    expect(row()).toHaveAttribute("data-status", "running")
+    expect(header()).toHaveAttribute("title", "research: Audit Worker")
+    expect(within(header()).getByText("research")).toBeInTheDocument()
+    expect(within(header()).getByText("Audit Worker")).toBeInTheDocument()
+    open()
+    expect(screen.getByText("flash").parentElement?.textContent).toBe(
+      "Model: flash"
+    )
+  })
+
+  it("shows workflow script filename fallback for WIP run_workflow", () => {
+    const wfPart: ToolCallPart = {
+      type: "tool-call",
+      toolCallId: "wf-live-1",
+      toolName: "run_workflow",
+      input: JSON.stringify({
+        ScriptPath: "C:\\tmp\\audit_swarm.py",
+      }),
+      state: "input-available",
+      output: null,
+    }
+    function WorkflowTitleProbe() {
+      const m = useAgentCallModel(wfPart)
+      return <span data-testid="wf-title">{m.title}</span>
+    }
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <StaticConnectionStoreProvider store={STORE}>
+          <StaticDelegationProvider value={DELEGATION}>
+            <WorkflowTitleProbe />
+          </StaticDelegationProvider>
+        </StaticConnectionStoreProvider>
+      </NextIntlClientProvider>
+    )
+    expect(screen.getByTestId("wf-title")).toHaveTextContent(
+      "workflow: audit_swarm.py"
+    )
   })
 })

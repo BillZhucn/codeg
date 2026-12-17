@@ -37,6 +37,7 @@ struct Row {
     planner: bool,
     final_answer: bool,
     error: bool,
+    transient_retry: Option<TransientRetryNotice>,
 }
 
 impl Row {
@@ -49,7 +50,9 @@ impl Row {
             let call = correlating_call(step);
             Some(BackgroundOutstandingTask {
                 task_id: task.id.clone(),
-                kind: if call.is_some_and(|c| c.name == INVOKE_SUBAGENT_TOOL_NAME) {
+                kind: if call.is_some_and(|c| {
+                    c.name == INVOKE_SUBAGENT_TOOL_NAME || c.name == RUN_WORKFLOW_TOOL_NAME
+                }) {
                     BackgroundTaskKind::Agent
                 } else {
                     BackgroundTaskKind::Shell
@@ -95,6 +98,9 @@ impl Row {
                 .as_ref()
                 .is_some_and(|e| e.should_show_user)
                 || (step.planner_response.is_some() && matches!(step.status, 4..=7 | 12)),
+            transient_retry: foreground
+                .then(|| step.transient_retry_notice())
+                .flatten(),
         }
     }
 }
@@ -152,6 +158,10 @@ struct Reader {
     /// How many reports each settled sub-agent's settlement carried: a later
     /// one settles its card again, with every report, as history shows it.
     launch_reports: HashMap<String, usize>,
+    /// Highest step index already surfaced (or superseded) for transient retry notices.
+    last_retry_idx: i64,
+    /// Latest un-superseded foreground transient retry discovered during [`Self::refresh`].
+    pending_retry: Option<TransientRetryNotice>,
 }
 
 impl Reader {
@@ -189,6 +199,8 @@ impl Reader {
             last_step_change_at: Instant::now(),
             settled_launches: Vec::new(),
             launch_reports: HashMap::new(),
+            last_retry_idx: next - 1,
+            pending_retry: None,
         }
     }
 
@@ -201,6 +213,7 @@ impl Reader {
     }
 
     fn refresh(&mut self, foreground: bool) -> rusqlite::Result<Option<AcpEvent>> {
+        self.pending_retry = None;
         if self.conn.is_none() {
             let path = session_db_path(&self.directory, self.fallback.as_deref(), &self.session);
             self.conn = Self::open(&path);
@@ -256,8 +269,11 @@ impl Reader {
             if end < self.next {
                 self.rows.retain(|idx, _| *idx < end);
                 self.delivered_through = self.delivered_through.min(end - 1);
+                self.last_retry_idx = self.last_retry_idx.min(end - 1);
             }
             self.next = end;
+            let mut latest_retry: Option<(i64, TransientRetryNotice)> = None;
+            let mut max_superseding_idx: i64 = -1;
             for (idx, parsed) in updates {
                 let Some((terminal, mut row)) = parsed else {
                     self.rows.remove(&idx);
@@ -273,6 +289,23 @@ impl Reader {
                 {
                     row.arrived_while_idle = true;
                 }
+                if foreground {
+                    if let Some(notice) = row.transient_retry.take() {
+                        if idx > self.last_retry_idx
+                            && latest_retry.as_ref().is_none_or(|(prev, _)| idx >= *prev)
+                        {
+                            latest_retry = Some((idx, notice));
+                        }
+                    }
+                    if row.user
+                        || row.planner
+                        || row.task.is_some()
+                        || row.launch.is_some()
+                        || row.error
+                    {
+                        max_superseding_idx = max_superseding_idx.max(idx);
+                    }
+                }
                 if row.task.is_some()
                     || row.launch.is_some()
                     || row.message.is_some()
@@ -281,6 +314,17 @@ impl Reader {
                     || row.error
                 {
                     self.rows.insert(idx, row);
+                }
+            }
+            if foreground {
+                if let Some((retry_idx, notice)) = latest_retry {
+                    let superseded_in_rows = self.rows.range((retry_idx + 1)..).any(|(_, r)| {
+                        r.user || r.planner || r.task.is_some() || r.launch.is_some() || r.error
+                    });
+                    if max_superseding_idx <= retry_idx && !superseded_in_rows {
+                        self.pending_retry = Some(notice);
+                    }
+                    self.last_retry_idx = self.last_retry_idx.max(retry_idx);
                 }
             }
             self.version = Some(version);
@@ -520,10 +564,14 @@ impl Watch {
         let reader = Arc::clone(&self.reader);
         // No connection/state lock across disk I/O. A failed read never
         // publishes an empty set or advances the last confirmed cursor.
-        let Ok(Ok((event, launches))) = tokio::task::spawn_blocking(move || {
+        let Ok(Ok((event, launches, pending_retry))) = tokio::task::spawn_blocking(move || {
             let mut reader = reader.lock().expect("antigravity trajectory reader");
             let event = reader.refresh(foreground)?;
-            Ok::<_, rusqlite::Error>((event, std::mem::take(&mut reader.settled_launches)))
+            Ok::<_, rusqlite::Error>((
+                event,
+                std::mem::take(&mut reader.settled_launches),
+                reader.pending_retry.take(),
+            ))
         })
         .await
         else {
@@ -567,6 +615,26 @@ impl Watch {
                     },
                 )
                 .await;
+            }
+        }
+        if foreground {
+            if let Some(retry) = pending_retry {
+                if state.read().await.turn_in_flight {
+                    emit_with_state(
+                        state,
+                        emitter,
+                        AcpEvent::TurnRetrying {
+                            message: retry.message,
+                            error_status: retry.error_status,
+                            attempt: retry.attempt,
+                            max_retries: None,
+                            retry_delay_ms: None,
+                            echoed_in_reply: false,
+                            echoed_reply_text: None,
+                        },
+                    )
+                    .await;
+                }
             }
         }
         if let Some(event) = event {
@@ -636,6 +704,7 @@ mod tests {
                     recipient: "session".into(),
                     sender: format!("session/{id}"),
                     priority: 3,
+                    origin: None,
                 }),
             }),
             ..Step::default()
@@ -779,7 +848,7 @@ mod tests {
                                     type_name: "research".into(),
                                 }),
                             }),
-                            details: None,
+                            details: Vec::new(),
                         }),
                     }),
                 }),
@@ -810,9 +879,10 @@ mod tests {
                 status: STEP_STATUS_DONE,
                 system_message: Some(SystemMessage {
                     display: Some(SystemMessageDisplay {
-                        body: Some(SystemMessageBody {
+                        sections: vec![SystemMessageBody {
                             text: "Two files".into(),
-                        }),
+                            subagent: None,
+                        }],
                     }),
                     kind: AGENT_MESSAGE_KIND.into(),
                     message: Some(TaskMessage {
@@ -820,6 +890,7 @@ mod tests {
                         recipient: "session".into(),
                         sender: CHILD.into(),
                         priority: 3,
+                        origin: None,
                     }),
                 }),
                 ..Step::default()
@@ -1012,12 +1083,13 @@ mod tests {
             result: Some(GenericResult {
                 render: Some(GenericRender {
                     subject: None,
-                    details: Some(GenericRenderDetails {
+                    details: vec![GenericRenderDetails {
                         command: Some(CommandResult {
                             exit_code: Some(7),
                             output: "failed".into(),
                         }),
-                    }),
+                        subagent: None,
+                    }],
                 }),
                 ..Default::default()
             }),
@@ -1062,5 +1134,71 @@ mod tests {
         };
         assert!(turns.is_empty());
         assert!(reader.refresh(false).unwrap().is_none());
+    }
+
+    #[test]
+    fn foreground_transient_retry_step_sets_pending_retry_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.db");
+        let writer = db(&path);
+        let mut reader = Reader::new(tmp.path().into(), None, "session".into());
+        put(
+            &writer,
+            0,
+            Step {
+                status: STEP_STATUS_ERROR,
+                error_message: Some(ErrorMessageStep {
+                    error: Some(ErrorDetails {
+                        short_error: "API error (attempt 2): transport error (Unavailable, HTTP 503): No capacity available for model gemini-flash-worker-agy"
+                            .into(),
+                        ..Default::default()
+                    }),
+                    should_show_user: false,
+                    effect: ERROR_EFFECT_RETRY_TRANSIENT,
+                }),
+                ..Step::default()
+            },
+        );
+        assert!(reader.refresh(true).unwrap().is_none());
+        let retry = reader
+            .pending_retry
+            .take()
+            .expect("expected transient retry notice");
+        assert_eq!(retry.error_status, Some(503));
+        assert_eq!(retry.attempt, Some(2));
+        assert!(retry.message.contains("No capacity available"));
+        assert!(!reader.rows.contains_key(&0));
+
+        // Subsequent poll without new retry steps does not re-emit.
+        assert!(reader.refresh(true).unwrap().is_none());
+        assert!(reader.pending_retry.is_none());
+    }
+
+    #[test]
+    fn transient_retry_superseded_in_same_batch_is_suppressed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.db");
+        let writer = db(&path);
+        let mut reader = Reader::new(tmp.path().into(), None, "session".into());
+        put(
+            &writer,
+            0,
+            Step {
+                status: STEP_STATUS_ERROR,
+                error_message: Some(ErrorMessageStep {
+                    error: Some(ErrorDetails {
+                        short_error: "API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available"
+                            .into(),
+                        ..Default::default()
+                    }),
+                    should_show_user: false,
+                    effect: ERROR_EFFECT_RETRY_TRANSIENT,
+                }),
+                ..Step::default()
+            },
+        );
+        put(&writer, 1, answer("recovered"));
+        assert!(reader.refresh(true).unwrap().is_none());
+        assert!(reader.pending_retry.is_none());
     }
 }

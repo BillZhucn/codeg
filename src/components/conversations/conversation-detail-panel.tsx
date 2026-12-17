@@ -99,7 +99,7 @@ import { useWorkspaceView } from "@/contexts/workspace-context"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { usePlatform } from "@/hooks/use-platform"
 import { useZoomLevel } from "@/hooks/use-appearance"
-import { isDesktop } from "@/lib/platform"
+import { isDesktop, onTransportReconnect } from "@/lib/platform"
 import { ChromeReserve } from "@/components/layout/chrome-reserve"
 import { leftChromeReserve, rightChromeReserve } from "@/lib/window-chrome"
 import {
@@ -420,6 +420,13 @@ export function UserTurnExtensionNotes({
   )
 }
 
+/** How long a send left `awaiting_persist` waits, once nothing can still
+ *  settle it, before the tab repairs it: the connection is gone ... */
+const AWAITING_PERSIST_HEAL_GONE_MS = 1_500
+/** ... or the connection is up and idle, which leaves a slow `prompting`
+ *  event room to land first. */
+const AWAITING_PERSIST_HEAL_IDLE_MS = 8_000
+
 const ConversationTabView = memo(function ConversationTabView({
   tabId,
   conversationId,
@@ -527,6 +534,13 @@ const ConversationTabView = memo(function ConversationTabView({
   const [createdConversationId, setCreatedConversationId] = useState<
     number | null
   >(null)
+  // This tab created its row, and the row's FIRST prompt failed to go out. The
+  // agent session the draft connected with never ran a turn, so it has no
+  // transcript to load: reconnecting with its id would fail `session/load`,
+  // and that error hides the composer of a conversation that holds nothing.
+  // While set, a reconnect starts a fresh session instead (the backend binds
+  // it to the row on the next prompt). Cleared once a turn actually runs.
+  const [firstSendFailed, setFirstSendFailed] = useState(false)
   const dbConversationId = conversationId ?? createdConversationId
   const [draftAgentType, setDraftAgentType] = useState<AgentType>(agentType)
   const selectedAgent = conversationId != null ? agentType : draftAgentType
@@ -898,13 +912,14 @@ const ConversationTabView = memo(function ConversationTabView({
     handleCancel,
     handleRespondPermission,
     admitting,
+    sendsPending,
   } = useConnectionLifecycle({
     contextKey: tabId,
     agentType: selectedAgent,
     isActive: isActive && canAutoConnect,
     workingDir: workingDirForConnection,
     sessionId:
-      dbConversationId != null && selectedAgent !== "cline"
+      dbConversationId != null && selectedAgent !== "cline" && !firstSendFailed
         ? externalId
         : undefined,
     // Drives cross-client viewer discovery: when another client is already
@@ -924,7 +939,17 @@ const ConversationTabView = memo(function ConversationTabView({
     ),
   })
   const { status: connStatus, sessionId: connSessionId } = conn
-  const messageQueue = useMessageQueue()
+  // A turn ran on this tab's session, so the session has a transcript again.
+  if (connStatus === "prompting" && firstSendFailed) {
+    setFirstSendFailed(false)
+  }
+  const messageQueue = useMessageQueue({
+    // Survive a remount of this view while its tab stays open (768px layout
+    // swap, split reparent, workbench route): queued messages are kept per tab.
+    retainKey: tabId,
+    retainOnUnmount: () =>
+      useTabStore.getState().rawTabs.some((tab) => tab.id === tabId),
+  })
   const {
     queue: msgQueue,
     enqueue: mqEnqueue,
@@ -1128,6 +1153,90 @@ const ConversationTabView = memo(function ConversationTabView({
       )
     }
   }, [completeTurn, connStatus, effectiveConversationId, syncTurnMetadata])
+
+  // Self-heal a send left `awaiting_persist` with nothing that will ever clear
+  // it. Normally the prompting → idle edge above settles it, but that edge is
+  // never seen when the link drops before `prompting` reaches this client, or
+  // when the whole turn ran while the client was away (a phone locked right
+  // after tapping Send, a WS that reconnected after the turn ended) — the
+  // status reads `connected` before and after. Left pinned, the queue's
+  // auto-flush (gated on it) stays shut and every later message only queues.
+  //
+  // Waits until no send of this tab is still on its way, the connection is not
+  // running a turn, and a grace period has passed (short when the connection
+  // is gone, longer while it is up so a slow `prompting` event can still land),
+  // then promotes what is on screen and reloads the transcript from the DB so
+  // the reply the client missed shows up.
+  useEffect(() => {
+    if (runtimeSyncState !== "awaiting_persist") return
+    if (sendsPending > 0) return
+    if (connStatus === "prompting" || connStatus === "connecting") return
+    const connectionGone =
+      connStatus == null ||
+      connStatus === "disconnected" ||
+      connStatus === "error"
+    const timer = setTimeout(
+      () => {
+        if (!mountedRef.current) return
+        if (createConversationPendingRef.current) return
+        const status = connStatusRef.current
+        if (status === "prompting" || status === "connecting") return
+        const session = useConversationRuntimeStore
+          .getState()
+          .byConversationId.get(effectiveConversationId)
+        if (session?.syncState !== "awaiting_persist") return
+        completeTurn(effectiveConversationId)
+        const persistedId = dbConvIdRef.current
+        if (persistedId && persistedId > 0) {
+          void refetchDetail(effectiveConversationId, { preserveLive: true })
+        }
+      },
+      connectionGone
+        ? AWAITING_PERSIST_HEAL_GONE_MS
+        : AWAITING_PERSIST_HEAL_IDLE_MS
+    )
+    return () => clearTimeout(timer)
+  }, [
+    runtimeSyncState,
+    sendsPending,
+    connStatus,
+    effectiveConversationId,
+    completeTurn,
+    refetchDetail,
+  ])
+
+  // The live link came back (web / remote transport reconnect after a network
+  // blip, sleep, or a phone screen lock): anything broadcast meanwhile was
+  // dropped, so reload this conversation's persisted transcript. Same when the
+  // connection itself went away (the backend reclaimed it while the client
+  // was gone). Only for a view that has shown its history, and never over a
+  // turn still streaming here.
+  const reloadOnReconnectRef = useRef<() => void>(() => {})
+  useEffect(() => {
+    reloadOnReconnectRef.current = () => {
+      const persistedId = dbConvIdRef.current
+      if (!persistedId || persistedId <= 0) return
+      // On screen only: every open tab stays mounted, and a reload per tab
+      // on each reconnect of a phone's flaky link would be a request storm.
+      // A hidden tab catches up through its own repair paths.
+      if (!heldDetail || !(isVisible || isActive)) return
+      if (connStatusRef.current === "prompting") return
+      void refetchDetail(effectiveConversationId, { preserveLive: true })
+    }
+  })
+  useEffect(() => {
+    const off = onTransportReconnect(() => reloadOnReconnectRef.current())
+    return () => {
+      off?.()
+    }
+  }, [])
+  const prevConnPresentRef = useRef(connStatus != null)
+  useEffect(() => {
+    const present = connStatus != null
+    const wasPresent = prevConnPresentRef.current
+    prevConnPresentRef.current = present
+    if (wasPresent && !present) reloadOnReconnectRef.current()
+  }, [connStatus])
 
   // Auto-send queued messages when agent finishes responding.
   // Refs are synced via useEffect; the auto-send effect is declared
@@ -1488,16 +1597,39 @@ const ConversationTabView = memo(function ConversationTabView({
       // on `connected` for chat drafts too, so by the time we get here the agent
       // is live and the prompt is delivered inline — never parked in the queue.
       const sendOwnTab = ownTab
+      const fromQueueFlush = opts?.fromQueueFlush ?? false
+      // A send refused before anything went out. The composer cleared itself
+      // when the message left, so the draft goes back where it came from: the
+      // queue's head for an auto-flushed row, the composer otherwise. Never
+      // dropped on the floor. An edited message keeps its own editor.
+      const returnUnsent = () => {
+        if (opts?.fromEdit) return
+        if (fromQueueFlush) {
+          if (opts?.promptHandle) {
+            mqRequeueFront(draft, selectedModeIdArg ?? null, {
+              promptHandle: opts.promptHandle,
+            })
+          } else {
+            mqRequeueFront(draft, selectedModeIdArg ?? null)
+          }
+          return
+        }
+        handBackToComposer(draft.blocks)
+      }
 
       if (!hasPersistedConversation && !canAutoConnect) {
         setAgentConnectError(tWelcome("enableAgentFirstPlaceholder"))
+        returnUnsent()
         return
       }
       // Connected AND the connection's cwd matches this tab's working dir. Bare
       // `connStatus === "connected"` is not enough: a chat draft mid-reconnect can
       // read a stale "connected" for the old cwd, and an inline send then would
       // deliver to the wrong workspace. Same predicate the flush effect uses.
-      if (!connectionReady) return
+      if (!connectionReady) {
+        returnUnsent()
+        return
+      }
 
       // While an edited message is on its way nothing else is sent or queued:
       // if the edit does not go through, a follow-up typed meanwhile must not
@@ -1506,7 +1638,6 @@ const ConversationTabView = memo(function ConversationTabView({
         handBackToComposer(draft.blocks)
         return
       }
-      const fromQueueFlush = opts?.fromQueueFlush ?? false
       // Preserve FIFO: a direct send issued while the queue is non-empty joins
       // the tail rather than racing ahead of the queued items. Read the
       // queue length synchronously (it reflects a same-tick bounce requeue).
@@ -1529,6 +1660,7 @@ const ConversationTabView = memo(function ConversationTabView({
           createConversationPendingRef.current
         )
       ) {
+        returnUnsent()
         return
       }
 
@@ -1623,24 +1755,36 @@ const ConversationTabView = memo(function ConversationTabView({
         if (!error.cancelled) notifyPromptDenied(error, true)
       }
 
-      // Any OTHER send failure (413, image-hydration failure, network drop):
-      // the lifecycle hook already toasts the error; here we roll back the
-      // optimistic user turn so the failed prompt isn't displayed as though
-      // it were sent — and, via REMOVE_OPTIMISTIC_TURN's settle-to-idle, the
-      // conversation drops out of `awaiting_persist` so queue auto-flush
-      // isn't blocked forever. The draft is NOT re-queued (unlike the busy
-      // bounce): a deterministic failure would retry — and toast — forever.
+      // Any OTHER send failure (413, image-hydration failure, network drop,
+      // transport timeout): the lifecycle hook already toasts the error; here we
+      // roll back the optimistic user turn so the failed prompt isn't displayed
+      // as though it were sent — and, via REMOVE_OPTIMISTIC_TURN's
+      // settle-to-idle, the conversation drops out of `awaiting_persist` so
+      // queue auto-flush isn't blocked forever. The draft goes back into the
+      // COMPOSER (never re-queued: a deterministic failure would retry — and
+      // toast — forever), so a flaky remote link never costs the user what
+      // they wrote.
       const onSendFailed = () => {
         removeOptimisticTurn(effectiveConversationId, optimisticTurn.id)
+        if (!opts?.fromEdit) handBackToComposer(draft.blocks)
         opts?.onSendFailed?.()
       }
 
       // Nothing went out: there was no connection to send on by the time the
-      // send got to it (a reconnect removed it). The bubble stays where it is,
-      // as it always has; the store only notes that it never went out, so an
-      // edit does not wait on it (see `handleEditUserTurn`).
-      const onNotSent = () =>
-        markOptimisticUnsent(effectiveConversationId, optimisticTurn.id)
+      // send got to it (a reconnect or a dropped link removed it). An edit
+      // keeps its bubble, noted as never sent so the edit does not wait on it
+      // (see `handleEditUserTurn`). Any other send comes off the transcript and
+      // goes back where it came from (the queue's head, or the composer), so it
+      // goes out once the link is back instead of sitting there as a message
+      // that looks sent and never will be.
+      const onNotSent = () => {
+        if (opts?.fromEdit) {
+          markOptimisticUnsent(effectiveConversationId, optimisticTurn.id)
+          return
+        }
+        removeOptimisticTurn(effectiveConversationId, optimisticTurn.id)
+        returnUnsent()
+      }
 
       // A held prompt's echo replaces the display copy shown meanwhile.
       if (opts?.promptHandle) heldSendIdsRef.current.add(optimisticTurn.id)
@@ -1807,23 +1951,28 @@ const ConversationTabView = memo(function ConversationTabView({
             folderId: sendFolderId,
             conversationId: newConversationId,
             clientMessageId: optimisticTurn.id,
-            onNotSent,
+            // The row exists now, but its first prompt never reached the
+            // agent: the agent session the draft opened has no transcript on
+            // disk yet, so a reconnect must not try to `session/load` it (the
+            // load fails and its error hides the composer). See
+            // `firstSendFailed`.
+            onNotSent: () => {
+              if (mountedRef.current) setFirstSendFailed(true)
+              onNotSent()
+            },
             onTurnInProgress,
-            onSendFailed,
+            onSendFailed: () => {
+              if (mountedRef.current) setFirstSendFailed(true)
+              onSendFailed()
+            },
             onRerouted,
             onPromptDenied,
           })
         } catch (e) {
           console.error("[ConversationTabView] create conversation:", e)
-          // A failed create (chat OR normal) must fully restore the pre-send
-          // state, not strand the user behind a blank panel:
-          //   1. drop the optimistic turn (no ghost stuck in awaiting_persist),
-          //   2. return syncState to idle,
-          //   3. setHasSentMessage(false) → re-enters welcome mode (otherwise the
-          //      welcome screen never returns and the list is empty),
-          //   4. re-seed the draft text — message-input clears it synchronously on
-          //      send, so without this the user's prompt is lost on failure,
-          //   5. surface the error on the welcome banner so it isn't silent.
+          // Restore pre-send state on failed create (chat or normal): drop the
+          // optimistic turn, return syncState to idle, re-enter welcome mode,
+          // re-seed text + non-text blocks, and show the welcome error banner.
           removeOptimisticTurn(effectiveConversationId, optimisticTurn.id)
           setSyncState(effectiveConversationId, "idle")
           setHasSentMessage(false)
@@ -1833,6 +1982,12 @@ const ConversationTabView = memo(function ConversationTabView({
               buildNewConversationDraftStorageKey(tabId),
               draftText
             )
+          }
+          const nonTextBlocks = draft.blocks.filter(
+            (block) => block.type !== "text"
+          )
+          if (nonTextBlocks.length > 0 && mountedRef.current) {
+            handBackToComposer(nonTextBlocks)
           }
           if (mountedRef.current) {
             setAgentConnectError(tWelcome("createConversationFailed"))
@@ -2053,13 +2208,13 @@ const ConversationTabView = memo(function ConversationTabView({
         })
         return false
       }
-      const target = getTimelineTurns(effectiveConversationId)
-        .map((entry) => entry.turn)
-        .find((turn) => turn.id === turnId)
-      // The agent's own id for the message: the parser's, or the one the
-      // post-turn reparse put on a message this session sent.
-      const agentMessageId = target?.agent_message_id
-      if (!target || target.role !== "user" || !agentMessageId) return false
+      if (!conn.supportsRewind && !conn.supportsFork) return false
+      const timelineTurns = getTimelineTurns(effectiveConversationId).map(
+        (entry) => entry.turn
+      )
+      const targetIndex = timelineTurns.findIndex((turn) => turn.id === turnId)
+      const target = targetIndex >= 0 ? timelineTurns[targetIndex] : undefined
+      if (!target || target.role !== "user") return false
       const originalText = target.blocks
         .flatMap((block) => (block.type === "text" ? [block.text] : []))
         .join("\n")
@@ -2087,87 +2242,192 @@ const ConversationTabView = memo(function ConversationTabView({
         outcome: "sent" | "refused" | "busy" | "failed"
         reason: string
       } = { outcome: "sent", reason: "other" }
-      editInFlightRef.current = true
-      setEditInFlight(true)
-      try {
-        // One request: the backend cuts the agent's session back to just
-        // before the message and admits the edited prompt in the same step,
-        // under the prompt lock every other prompt, fork and rewind takes —
-        // nothing can come between the cut and the edited message.
-        const sending = handleSend(
-          { blocks: [{ type: "text", text }, ...images], displayText: text },
-          selectedModeIdRef.current,
-          {
-            fromEdit: true,
-            noScroll: true,
-            // Not behind anything typed while this was on its way.
-            fromQueueFlush: true,
-            clientMessageId,
-            rewind: { agentMessageId, text: originalText },
-            onRewindRefused: (reason) => {
-              result.outcome = "refused"
-              result.reason = reason
-            },
-            onTurnInProgress: () => {
-              result.outcome = "busy"
-            },
-            // The lifecycle has toasted the failure; the editor keeps the text.
-            onSendFailed: () => {
-              result.outcome = "failed"
-            },
+
+      if (conn.supportsRewind) {
+        // The agent's own id for the message: the parser's, or the one the
+        // post-turn reparse put on a message this session sent.
+        const agentMessageId = target.agent_message_id
+        if (!agentMessageId) return false
+        editInFlightRef.current = true
+        setEditInFlight(true)
+        try {
+          // One request: the backend cuts the agent's session back to just
+          // before the message and admits the edited prompt in the same step,
+          // under the prompt lock every other prompt, fork and rewind takes —
+          // nothing can come between the cut and the edited message.
+          const sending = handleSend(
+            { blocks: [{ type: "text", text }, ...images], displayText: text },
+            selectedModeIdRef.current,
+            {
+              fromEdit: true,
+              noScroll: true,
+              // Not behind anything typed while this was on its way.
+              fromQueueFlush: true,
+              clientMessageId,
+              rewind: { agentMessageId, text: originalText },
+              onRewindRefused: (reason) => {
+                result.outcome = "refused"
+                result.reason = reason
+              },
+              onTurnInProgress: () => {
+                result.outcome = "busy"
+              },
+              // The lifecycle has toasted the failure; the editor keeps the text.
+              onSendFailed: () => {
+                result.outcome = "failed"
+              },
+            }
+          )
+          // No send started at all (a gate in `handleSend` turned it away).
+          if (!sending) return false
+          await sending
+          if (result.outcome === "refused") {
+            notify({
+              level: "warning",
+              key: `edit-message-refused:${connectionId}`,
+              title: t("editMessageRefused", { reason: result.reason }),
+            })
+            return false
           }
-        )
-        // No send started at all (a gate in `handleSend` turned it away).
-        if (!sending) return false
-        await sending
-        if (result.outcome === "refused") {
+          if (result.outcome === "busy") {
+            notify({
+              level: "warning",
+              key: `edit-message-busy:${connectionId}`,
+              title: t("editMessageBusy"),
+            })
+            return false
+          }
+          if (result.outcome === "failed") return false
+          // Sent: the agent's session is cut and the edited message is its turn.
+          // Cut the view the same way, keeping the new prompt, and anchor the
+          // new batch on what is left (the reparse that names its reply — "fork
+          // from here" — pairs from there). Should a reload have renamed the
+          // message out from under us, the history comes back from the
+          // transcript instead and the batch re-anchors on it.
+          const cut = truncateAtTurn(effectiveConversationId, {
+            turnId,
+            agentMessageId,
+            keepFromTurnId: clientMessageId,
+            staleLiveTurnIds,
+          })
+          if (!cut) {
+            // The store drops the stale live turns and re-anchors the batch on
+            // whichever load lands next; this one makes sure there is one.
+            void refetchDetail(effectiveConversationId, { preserveLive: true })
+          }
+          // Now the edited message is where the conversation goes on.
+          setSendSignal((prev) => prev + 1)
+          return true
+        } finally {
+          editInFlightRef.current = false
+          setEditInFlight(false)
+        }
+      } else {
+        // Edit-via-fork fallback for agents like Antigravity that support
+        // session/fork without native _session/rewind: fork from the nearest
+        // preceding assistant turn, reload the forked session timeline, and
+        // resend the edited prompt there.
+        let prevAssistant: MessageTurn | undefined
+        for (let i = targetIndex - 1; i >= 0; i -= 1) {
+          if (timelineTurns[i].role === "assistant") {
+            prevAssistant = timelineTurns[i]
+            break
+          }
+        }
+        const forkTurnId = prevAssistant
+          ? (prevAssistant.source_turn_id ?? prevAssistant.id)
+          : null
+        if (!forkTurnId) {
           notify({
             level: "warning",
             key: `edit-message-refused:${connectionId}`,
-            title: t("editMessageRefused", { reason: result.reason }),
+            title: t("editMessageRefused", {
+              reason: "No earlier assistant turn to fork from",
+            }),
           })
           return false
         }
-        if (result.outcome === "busy") {
-          notify({
-            level: "warning",
-            key: `edit-message-busy:${connectionId}`,
-            title: t("editMessageBusy"),
-          })
-          return false
+        editInFlightRef.current = true
+        setEditInFlight(true)
+        try {
+          try {
+            const { forkedSessionId } = await acpFork(
+              connectionId,
+              dbConvIdRef.current,
+              folderId,
+              forkTurnId
+            )
+            sessionIdRef.current = forkedSessionId
+            setExternalId(effectiveConversationId, forkedSessionId)
+            refreshConversations()
+            await refetchDetail(effectiveConversationId, {
+              preserveLive: true,
+              dropLiveTurnIds: staleLiveTurnIds,
+            })
+          } catch (err) {
+            notify({
+              level: "error",
+              key: `fork-failed:${connectionId}`,
+              title:
+                err instanceof TurnBusyError
+                  ? t("forkSessionBusy")
+                  : t("forkSessionFailed", {
+                      error:
+                        err instanceof Error
+                          ? err.message
+                          : typeof err === "object" && err !== null
+                            ? JSON.stringify(err)
+                            : String(err),
+                    }),
+            })
+            return false
+          }
+          const sending = handleSend(
+            { blocks: [{ type: "text", text }, ...images], displayText: text },
+            selectedModeIdRef.current,
+            {
+              fromEdit: true,
+              noScroll: true,
+              fromQueueFlush: true,
+              clientMessageId,
+              onTurnInProgress: () => {
+                result.outcome = "busy"
+              },
+              onSendFailed: () => {
+                result.outcome = "failed"
+              },
+            }
+          )
+          if (!sending) return false
+          await sending
+          if (result.outcome === "busy") {
+            notify({
+              level: "warning",
+              key: `edit-message-busy:${connectionId}`,
+              title: t("editMessageBusy"),
+            })
+            return false
+          }
+          if (result.outcome === "failed") return false
+          setSendSignal((prev) => prev + 1)
+          return true
+        } finally {
+          editInFlightRef.current = false
+          setEditInFlight(false)
         }
-        if (result.outcome === "failed") return false
-        // Sent: the agent's session is cut and the edited message is its turn.
-        // Cut the view the same way, keeping the new prompt, and anchor the
-        // new batch on what is left (the reparse that names its reply — "fork
-        // from here" — pairs from there). Should a reload have renamed the
-        // message out from under us, the history comes back from the
-        // transcript instead and the batch re-anchors on it.
-        const cut = truncateAtTurn(effectiveConversationId, {
-          turnId,
-          agentMessageId,
-          keepFromTurnId: clientMessageId,
-          staleLiveTurnIds,
-        })
-        if (!cut) {
-          // The store drops the stale live turns and re-anchors the batch on
-          // whichever load lands next; this one makes sure there is one.
-          void refetchDetail(effectiveConversationId, { preserveLive: true })
-        }
-        // Now the edited message is where the conversation goes on.
-        setSendSignal((prev) => prev + 1)
-        return true
-      } finally {
-        editInFlightRef.current = false
-        setEditInFlight(false)
       }
     },
     [
       conn.connectionId,
+      conn.supportsRewind,
+      conn.supportsFork,
       effectiveConversationId,
+      folderId,
       handleSend,
       mqGetQueueLength,
       refetchDetail,
+      refreshConversations,
+      setExternalId,
       truncateAtTurn,
       t,
     ]
@@ -3008,11 +3268,12 @@ const ConversationTabView = memo(function ConversationTabView({
           onEditUserTurn={
             (connStatus === "connected" || connStatus === "prompting") &&
             hasPersistedConversation &&
-            conn.supportsRewind &&
+            (conn.supportsRewind || conn.supportsFork) &&
             !conn.isViewer
               ? handleEditUserTurn
               : undefined
           }
+          editFallbackViaFork={!conn.supportsRewind && conn.supportsFork}
         />
       </ActivityLiveProvider>
     </GoalControlProvider>
@@ -3156,7 +3417,7 @@ const ConversationTabView = memo(function ConversationTabView({
           />
         </>
       }
-      status={connStatus}
+      status={composerConnStatus}
       promptCapabilities={conn.promptCapabilities}
       defaultPath={workingDirForConnection}
       agentName={getAgentLabel(selectedAgent)}
@@ -3191,6 +3452,7 @@ const ConversationTabView = memo(function ConversationTabView({
       onModeChange={handleModeChange}
       onConfigOptionChange={handleConfigOptionChange}
       agentType={selectedAgent}
+      connectionId={conn.connectionId}
       availableCommands={connectionCommands}
       // The previous agent's prediction is no use to the one just picked.
       promptSuggestion={connIsForOtherAgent ? null : conn.promptSuggestion}

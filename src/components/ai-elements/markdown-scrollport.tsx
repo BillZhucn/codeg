@@ -2,11 +2,8 @@
 
 import type { ComponentProps } from "react"
 import { OverlayScrollbars, type PartialOptions } from "overlayscrollbars"
-import {
-  defaultComponents,
-  type Components,
-  type DefaultComponents,
-} from "streamdown"
+import type { Components, DefaultComponents } from "streamdown"
+import { MarkdownTable } from "./markdown-table"
 
 /** The first signs of a reader on a scrollport, any of which sets it up. */
 const WAKE_EVENTS = ["pointerover", "wheel", "touchstart", "focusin"] as const
@@ -66,10 +63,11 @@ function tableScrollportRef(table: HTMLTableElement | null) {
   return port ? attachOverlayScrollport(port) : undefined
 }
 
-/** Streamdown's own table — copy, download and full-screen controls and all —
- *  on the app's scrollbars. */
+/** App-owned Markdown table — non-secure clipboard fallback, table snapshot
+ *  copy, native Save As downloads, and mobile safe-area fullscreen — on the
+ *  app's scrollbars. */
 function ScrollportTable(props: ComponentProps<DefaultComponents["table"]>) {
-  return <defaultComponents.table {...props} ref={tableScrollportRef} />
+  return <MarkdownTable {...props} ref={tableScrollportRef} />
 }
 
 export const scrollportComponents: Components = { table: ScrollportTable }

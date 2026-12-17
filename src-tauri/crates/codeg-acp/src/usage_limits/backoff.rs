@@ -18,6 +18,7 @@ pub struct Gate {
     pub retry_at: Option<DateTime<Utc>>,
     failures: u32,
     claude_429_strikes: u32,
+    last_failure_local: bool,
 }
 
 impl Gate {
@@ -32,6 +33,23 @@ impl Gate {
             .is_some_and(|last| now - last < min_interval)
     }
 
+    /// Manual / post-turn retry gate: ignores a local-only failure wait (e.g.
+    /// locally expired or missing credentials where no remote request was sent),
+    /// while still enforcing `min_interval` after any real API attempt and any
+    /// endpoint backoff / 429 wait.
+    pub fn may_attempt_after_local_failure(
+        &self,
+        now: DateTime<Utc>,
+        min_interval: Duration,
+    ) -> bool {
+        if self.last_failure_local {
+            return !self
+                .last_attempt
+                .is_some_and(|last| now - last < min_interval);
+        }
+        self.may_attempt(now, min_interval)
+    }
+
     pub fn started(&mut self, now: DateTime<Utc>) {
         self.last_attempt = Some(now);
     }
@@ -40,6 +58,7 @@ impl Gate {
         self.failures = 0;
         self.claude_429_strikes = 0;
         self.retry_at = None;
+        self.last_failure_local = false;
     }
 
     /// A failed read: 30 s, doubling, never longer than the refresh interval,
@@ -50,6 +69,7 @@ impl Gate {
         interval: Duration,
         retry_after_secs: u64,
     ) -> DateTime<Utc> {
+        self.last_failure_local = false;
         self.failures = self.failures.saturating_add(1);
         let doubling = FIRST_FAILURE_WAIT_SECS
             .saturating_mul(1i64 << (self.failures - 1).min(20))
@@ -57,6 +77,15 @@ impl Gate {
         let wait = doubling.max(retry_after_secs.min(i64::MAX as u64) as i64);
         let until = now + Duration::seconds(wait);
         self.retry_at = Some(until);
+        until
+    }
+
+    /// A local-only credential failure (`Expired`, `NotSignedIn`) that made no
+    /// remote API call: backs off background polling just like [`Self::failed`],
+    /// while allowing immediate manual or post-turn retries once credentials renew.
+    pub fn local_failed(&mut self, now: DateTime<Utc>, interval: Duration) -> DateTime<Utc> {
+        let until = self.failed(now, interval, 0);
+        self.last_failure_local = true;
         until
     }
 
@@ -68,6 +97,7 @@ impl Gate {
         now: DateTime<Utc>,
         retry_after_secs: u64,
     ) -> DateTime<Utc> {
+        self.last_failure_local = false;
         self.failures = self.failures.saturating_add(1);
         self.claude_429_strikes = self.claude_429_strikes.saturating_add(1);
         let index = (self.claude_429_strikes as usize).min(CLAUDE_429_FLOOR_MINS.len()) - 1;
@@ -133,5 +163,19 @@ mod tests {
         // A Retry-After above the floor wins below the cap.
         gate.succeeded();
         assert_eq!(gate.claude_rate_limited(at(0), 600), at(600));
+    }
+
+    #[test]
+    fn local_failure_allows_manual_retry_while_backing_off_polling_and_preserving_429() {
+        let mut gate = Gate::default();
+        let interval = Duration::minutes(10);
+        let min_interval = Duration::minutes(5);
+        assert_eq!(gate.local_failed(at(0), interval), at(30));
+        assert!(!gate.may_attempt(at(5), min_interval));
+        assert!(gate.may_attempt_after_local_failure(at(5), min_interval));
+
+        gate.started(at(5));
+        assert_eq!(gate.claude_rate_limited(at(5), 0), at(5 + 5 * 60));
+        assert!(!gate.may_attempt_after_local_failure(at(60), min_interval));
     }
 }

@@ -895,8 +895,6 @@ pub async fn bind_external_id(
     let outcome = conn
         .transaction::<_, BindTxOutcome, sea_orm::DbErr>(|txn| {
             Box::pin(async move {
-                let now = Utc::now();
-
                 // Claim the writer lock without disturbing any value.
                 let claimed = conversation::Entity::update_many()
                     .col_expr(
@@ -980,22 +978,37 @@ pub async fn bind_external_id(
                         .one(txn)
                         .await?;
                     if let Some(holder) = holder {
-                        // Logged here rather than left to the caller: these
-                        // fields are what post-hoc diagnosis needs, and the
-                        // error string that reaches the user must stay short.
-                        tracing::warn!(target: "codeg_lib::db::service::conversation_service", 
-                            conversation_id,
-                            holder_row_id = holder.id,
-                            holder_deleted = holder.deleted_at.is_some(),
-                            from_session = previous.as_deref().unwrap_or("<none>"),
-                            to_session = %external_id,
-                            agent_type = %current.agent_type,
-                            "[conversation] refused to bind a session another row \
-                             already holds; both histories left where they are"
-                        );
-                        return Ok(BindTxOutcome::Refused {
-                            holder_row_id: holder.id,
-                        });
+                        if is_reclaimable_ghost_holder(txn, &holder).await? {
+                            tracing::info!(target: "codeg_lib::db::service::conversation_service",
+                                conversation_id,
+                                reclaimed_ghost_row_id = holder.id,
+                                from_session = previous.as_deref().unwrap_or("<none>"),
+                                to_session = %external_id,
+                                agent_type = %current.agent_type,
+                                "[conversation] reclaimed empty unconfigured ghost row \
+                                 before binding session"
+                            );
+                            conversation::Entity::delete_by_id(holder.id)
+                                .exec(txn)
+                                .await?;
+                        } else {
+                            // Logged here rather than left to the caller: these
+                            // fields are what post-hoc diagnosis needs, and the
+                            // error string that reaches the user must stay short.
+                            tracing::warn!(target: "codeg_lib::db::service::conversation_service",
+                                conversation_id,
+                                holder_row_id = holder.id,
+                                holder_deleted = holder.deleted_at.is_some(),
+                                from_session = previous.as_deref().unwrap_or("<none>"),
+                                to_session = %external_id,
+                                agent_type = %current.agent_type,
+                                "[conversation] refused to bind a session another row \
+                                 already holds; both histories left where they are"
+                            );
+                            return Ok(BindTxOutcome::Refused {
+                                holder_row_id: holder.id,
+                            });
+                        }
                     }
                 }
 
@@ -1008,9 +1021,11 @@ pub async fn bind_external_id(
                 // the sidebar every time a memory-only custom agent restarts.
                 // Nothing to preserve in any of these.
                 if !repoints_away {
+                    if previous.as_deref() == Some(external_id.as_str()) {
+                        return Ok(BindTxOutcome::Bound(None));
+                    }
                     let mut active: conversation::ActiveModel = current.into();
                     active.external_id = Set(Some(external_id));
-                    active.updated_at = Set(now);
                     active.update(txn).await?;
                     return Ok(BindTxOutcome::Bound(None));
                 }
@@ -1057,6 +1072,7 @@ pub async fn bind_external_id(
                 // and `seed_model_if_empty` only fills an EMPTY column, so
                 // nothing would ever correct it. Cleared, S2 seeds itself on its
                 // next open.
+                let now = Utc::now();
                 active.model = Set(None);
                 active.updated_at = Set(now);
                 active.update(txn).await?;
@@ -1119,6 +1135,94 @@ pub async fn bind_external_id(
              {conversation_id}"
         ))),
     }
+}
+
+/// Whether `holder` is an untouched 0-message placeholder row inserted by a
+/// background session scan before the real ACP conversation bound its first
+/// prompt.
+///
+/// Only a live (`deleted_at IS NULL`), regular, `PendingReview` row with zero
+/// messages, no title, no locked title, no selector state, no pin, no
+/// assistant/source/delegation linkage, and no attached tabs, chat-channel
+/// bindings, tool approvals, tags, or child conversations qualifies. Every real
+/// or soft-deleted conversation fails at least one guard and is still protected
+/// by `DbError::Conflict`.
+async fn is_reclaimable_ghost_holder(
+    txn: &sea_orm::DatabaseTransaction,
+    holder: &conversation::Model,
+) -> Result<bool, sea_orm::DbErr> {
+    use crate::db::entities::{
+        chat_channel_thread_binding, conversation_tag_link, opened_tab, tool_approval,
+    };
+
+    let has_blank_title = holder
+        .title
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty();
+
+    if holder.deleted_at.is_some()
+        || holder.status != conversation::ConversationStatus::PendingReview
+        || holder.kind != ConversationKind::Regular
+        || holder.message_count != 0
+        || !has_blank_title
+        || holder.title_locked
+        || holder.parent_id.is_some()
+        || holder.parent_tool_use_id.is_some()
+        || holder.delegation_call_id.is_some()
+        || holder.assistant_id.is_some()
+        || holder.assistant_snapshot.is_some()
+        || holder.bot_uid.is_some()
+        || holder.source.is_some()
+        || holder.pinned_at.is_some()
+        || holder.selector_state.is_some()
+    {
+        return Ok(false);
+    }
+
+    if conversation::Entity::find()
+        .filter(conversation::Column::ParentId.eq(holder.id))
+        .one(txn)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    if opened_tab::Entity::find()
+        .filter(opened_tab::Column::ConversationId.eq(holder.id))
+        .one(txn)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    if chat_channel_thread_binding::Entity::find()
+        .filter(chat_channel_thread_binding::Column::ConversationId.eq(holder.id))
+        .one(txn)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    if tool_approval::Entity::find()
+        .filter(tool_approval::Column::ConversationId.eq(holder.id))
+        .one(txn)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    if conversation_tag_link::Entity::find()
+        .filter(conversation_tag_link::Column::ConversationId.eq(holder.id))
+        .one(txn)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+
+    Ok(true)
 }
 
 /// What [`bind_external_id`]'s transaction concluded.
@@ -1274,7 +1378,6 @@ pub async fn renormalize_external_id_alias(
     use sea_orm::sea_query::Expr;
     let mut query = conversation::Entity::update_many()
         .col_expr(conversation::Column::ExternalId, Expr::value(external_id))
-        .col_expr(conversation::Column::UpdatedAt, Expr::value(Utc::now()))
         .filter(conversation::Column::Id.eq(conversation_id))
         .filter(conversation::Column::DeletedAt.is_null());
     query = match expected_old {
@@ -2300,6 +2403,111 @@ pub struct DetachedAsk {
     pub former_parent_id: Option<i32>,
 }
 
+/// What [`attach_ask`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachedAsk {
+    /// The root conversation the ask is now linked under.
+    pub parent_id: i32,
+}
+
+async fn ancestor_chain_reaches_or_loops(
+    txn: &sea_orm::DatabaseTransaction,
+    start_id: i32,
+    forbidden_id: i32,
+) -> Result<bool, DbError> {
+    let mut visited = std::collections::HashSet::new();
+    let mut cursor = Some(start_id);
+    while let Some(id) = cursor {
+        if id == forbidden_id || !visited.insert(id) {
+            return Ok(true);
+        }
+        let next = conversation::Entity::find_by_id(id)
+            .filter(conversation::Column::DeletedAt.is_null())
+            .one(txn)
+            .await?
+            .and_then(|row| row.parent_id);
+        cursor = next;
+    }
+    Ok(false)
+}
+
+/// Re-link a previously unlinked (regular or chat) root conversation back under
+/// `parent_conversation_id` as an ask conversation. Returns `Ok(None)` if the
+/// target or parent is missing/deleted, if `conversation_id ==
+/// parent_conversation_id`, if linking would form a parent-child cycle, or if
+/// the target is already linked under a parent.
+#[codeg_macros::boxed_async]
+pub async fn attach_ask(
+    conn: &DatabaseConnection,
+    conversation_id: i32,
+    parent_conversation_id: i32,
+) -> Result<Option<AttachedAsk>, DbError> {
+    use sea_orm::sea_query::Expr;
+    use sea_orm::TransactionTrait;
+    if conversation_id == parent_conversation_id {
+        return Ok(None);
+    }
+    let txn = conn.begin().await?;
+    let Some(row) = conversation::Entity::find_by_id(conversation_id)
+        .filter(
+            conversation::Column::Kind.is_in([ConversationKind::Regular, ConversationKind::Chat]),
+        )
+        .filter(conversation::Column::ParentId.is_null())
+        .filter(conversation::Column::DeletedAt.is_null())
+        .one(&txn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(parent) = conversation::Entity::find_by_id(parent_conversation_id)
+        .filter(conversation::Column::DeletedAt.is_null())
+        .one(&txn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if ancestor_chain_reaches_or_loops(&txn, parent.id, conversation_id).await? {
+        return Ok(None);
+    }
+    let mut root_id = parent.id;
+    if parent.kind == ConversationKind::Ask {
+        if let Some(main_id) = parent.parent_id {
+            let main_live = conversation::Entity::find_by_id(main_id)
+                .filter(conversation::Column::DeletedAt.is_null())
+                .one(&txn)
+                .await?
+                .is_some();
+            if main_live {
+                root_id = main_id;
+            }
+        }
+    }
+    if root_id == conversation_id
+        || ancestor_chain_reaches_or_loops(&txn, root_id, conversation_id).await?
+    {
+        return Ok(None);
+    }
+    let res = conversation::Entity::update_many()
+        .col_expr(conversation::Column::ParentId, Expr::value(Some(root_id)))
+        .col_expr(conversation::Column::Kind, Expr::value(ConversationKind::Ask))
+        .filter(conversation::Column::Id.eq(conversation_id))
+        .filter(conversation::Column::Kind.eq(row.kind.clone()))
+        .filter(conversation::Column::ParentId.is_null())
+        .filter(conversation::Column::DeletedAt.is_null())
+        .exec(&txn)
+        .await?;
+    if res.rows_affected == 0 {
+        return Ok(None);
+    }
+    // Re-verify under the SQLite write lock before committing so concurrent
+    // reverse attaches cannot introduce a parent-child cycle.
+    if ancestor_chain_reaches_or_loops(&txn, root_id, conversation_id).await? {
+        return Ok(None);
+    }
+    txn.commit().await?;
+    Ok(Some(AttachedAsk { parent_id: root_id }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2555,6 +2763,80 @@ mod tests {
         assert_eq!(
             (moved.kind, moved.parent_id),
             (ConversationKind::Regular, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_ask_relinks_a_detached_conversation_and_refuses_invalid_targets() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-ask-reattach").await;
+        let main = create(&db.conn, folder, AgentType::ClaudeCode, None, None)
+            .await
+            .expect("main");
+        let ask = create_ask(&db.conn, main.id, folder, AgentType::ClaudeCode, None, None)
+            .await
+            .expect("ask");
+        // Cannot re-link while still attached or to itself.
+        assert_eq!(
+            attach_ask(&db.conn, ask.id, main.id)
+                .await
+                .expect("already linked"),
+            None
+        );
+        assert_eq!(
+            attach_ask(&db.conn, main.id, main.id)
+                .await
+                .expect("self link"),
+            None
+        );
+
+        detach_ask(&db.conn, ask.id).await.expect("detach");
+        let attached = attach_ask(&db.conn, ask.id, main.id)
+            .await
+            .expect("reattach");
+        assert_eq!(attached, Some(AttachedAsk { parent_id: main.id }));
+        let row = get_by_id(&db.conn, ask.id).await.expect("row");
+        assert_eq!((row.kind, row.parent_id), (ConversationKind::Ask, Some(main.id)));
+    }
+
+    #[tokio::test]
+    async fn attach_ask_refuses_cycles_through_check_descendants_or_existing_loops() {
+        use sea_orm::sea_query::Expr;
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-ask-cycle-guard").await;
+        let a = create(&db.conn, folder, AgentType::ClaudeCode, None, None)
+            .await
+            .expect("root A");
+        let b = create_check(&db.conn, a.id, folder, AgentType::Codex, None, None)
+            .await
+            .expect("check B");
+        let c = create_check(&db.conn, b.id, folder, AgentType::Codex, None, None)
+            .await
+            .expect("grandchild C");
+
+        // Linking root A under its own Check child B or grandchild C must fail.
+        assert_eq!(attach_ask(&db.conn, a.id, b.id).await.expect("A->B"), None);
+        assert_eq!(attach_ask(&db.conn, a.id, c.id).await.expect("A->C"), None);
+        let roots = list_all(&db.conn, None, None, None, None, None, false)
+            .await
+            .expect("list roots");
+        assert_eq!(roots.iter().map(|s| s.id).collect::<Vec<_>>(), vec![a.id]);
+
+        // Pre-existing cycle in DB (B -> C -> B) must terminate cleanly with None.
+        conversation::Entity::update_many()
+            .col_expr(conversation::Column::ParentId, Expr::value(Some(c.id)))
+            .filter(conversation::Column::Id.eq(b.id))
+            .exec(&db.conn)
+            .await
+            .expect("seed loop");
+        let outsider = create(&db.conn, folder, AgentType::ClaudeCode, None, None)
+            .await
+            .expect("outsider");
+        assert_eq!(
+            attach_ask(&db.conn, outsider.id, c.id)
+                .await
+                .expect("existing cycle terminates"),
+            None
         );
     }
 
@@ -3155,6 +3437,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bind_external_id_does_not_bump_updated_at_without_repoint() {
+        use chrono::TimeZone;
+        use sea_orm::sea_query::Expr;
+
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-bind-keep-ts").await;
+        let row = create(&db.conn, folder, AgentType::Codex, None, None)
+            .await
+            .expect("create");
+        let past = Utc
+            .with_ymd_and_hms(2026, 10, 2, 21, 20, 16)
+            .single()
+            .expect("a time");
+        conversation::Entity::update_many()
+            .col_expr(conversation::Column::UpdatedAt, Expr::value(past))
+            .filter(conversation::Column::Id.eq(row.id))
+            .exec(&db.conn)
+            .await
+            .expect("backdate updated_at");
+
+        bind_external_id(&db.conn, row.id, "S1", &[])
+            .await
+            .expect("first bind");
+        assert_eq!(
+            raw_row(&db.conn, row.id).await.updated_at,
+            past,
+            "first bind must preserve updated_at"
+        );
+
+        bind_external_id(&db.conn, row.id, "S1", &[])
+            .await
+            .expect("idempotent rebind");
+        assert_eq!(
+            raw_row(&db.conn, row.id).await.updated_at,
+            past,
+            "reconnecting/resuming the same session must preserve updated_at"
+        );
+
+        bind_external_id(&db.conn, row.id, "S2", &["S1".to_string()])
+            .await
+            .expect("continuation bind");
+        assert_eq!(
+            raw_row(&db.conn, row.id).await.updated_at,
+            past,
+            "continuation bind without repoint must preserve updated_at"
+        );
+    }
+
+    #[tokio::test]
     async fn bind_external_id_advances_in_place_when_the_session_is_carried_forward() {
         // A custom agent that keeps sessions in memory forgets them on every
         // restart. codeg's answer is to open a fresh session and link the
@@ -3360,6 +3691,136 @@ mod tests {
             holder_after.deleted_at.is_some(),
             "a refused bind must not resurrect the deleted holder"
         );
+    }
+
+    #[tokio::test]
+    async fn bind_external_id_reclaims_an_empty_imported_ghost_row() {
+        for repointing in [false, true] {
+            let db = fresh_in_memory_db().await;
+            let folder = seed_folder(&db, "/tmp/codeg-bind-reclaim-ghost").await;
+            let now = Utc::now();
+            let ghost = conversation::ActiveModel {
+                id: NotSet,
+                folder_id: Set(folder),
+                title: Set(None),
+                title_locked: Set(false),
+                agent_type: Set("codex".to_string()),
+                status: Set(conversation::ConversationStatus::PendingReview),
+                kind: Set(ConversationKind::Regular),
+                model: Set(None),
+                git_branch: Set(None),
+                external_id: Set(Some("S_GHOST".to_string())),
+                parent_id: Set(None),
+                parent_tool_use_id: Set(None),
+                delegation_call_id: Set(None),
+                message_count: Set(0),
+                created_at: Set(now),
+                updated_at: Set(now),
+                deleted_at: Set(None),
+                pinned_at: Set(None),
+                origin_cwd: Set(None),
+                assistant_id: Set(None),
+                assistant_snapshot: Set(None),
+                bot_uid: Set(None),
+                source: Set(None),
+                selector_state: Set(None),
+            }
+            .insert(&db.conn)
+            .await
+            .expect("insert ghost holder");
+
+            let row = create(&db.conn, folder, AgentType::Codex, None, None)
+                .await
+                .expect("create active conversation");
+            if repointing {
+                bind_external_id(&db.conn, row.id, "S_OWN", &[])
+                    .await
+                    .expect("seed own session");
+            }
+
+            let preserved = bind_external_id(&db.conn, row.id, "S_GHOST", &[])
+                .await
+                .expect("ghost holder must be reclaimed");
+
+            assert_eq!(
+                conversation::Entity::find_by_id(ghost.id)
+                    .one(&db.conn)
+                    .await
+                    .expect("find ghost"),
+                None,
+                "the empty ghost row must be deleted inside the bind transaction"
+            );
+            assert_eq!(
+                raw_row(&db.conn, row.id).await.external_id.as_deref(),
+                Some("S_GHOST")
+            );
+            assert_eq!(preserved.is_some(), repointing);
+            let holders = rows_holding(&db.conn, "S_GHOST").await;
+            assert_eq!(holders.len(), 1);
+            assert_eq!(holders[0].id, row.id);
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_external_id_refuses_non_empty_or_configured_pending_review_holders() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-bind-keep-real-pending").await;
+        let now = Utc::now();
+
+        type PendingHolderCase<'a> = (
+            &'a str,
+            i32,
+            Option<&'a str>,
+            Option<chrono::DateTime<Utc>>,
+            Option<&'a str>,
+        );
+        let cases: [PendingHolderCase<'_>; 4] = [
+            ("S_MSGS", 1, None, None, None),
+            ("S_TITLED", 0, Some("Imported CLI session"), None, None),
+            ("S_PINNED", 0, None, Some(now), None),
+            ("S_SEL", 0, None, None, Some("{\"mode_id\":\"a\"}")),
+        ];
+
+        for (ext_id, message_count, title, pinned_at, selector_state) in cases {
+            let holder = conversation::ActiveModel {
+                id: NotSet,
+                folder_id: Set(folder),
+                title: Set(title.map(str::to_string)),
+                title_locked: Set(false),
+                agent_type: Set("codex".to_string()),
+                status: Set(conversation::ConversationStatus::PendingReview),
+                kind: Set(ConversationKind::Regular),
+                model: Set(None),
+                git_branch: Set(None),
+                external_id: Set(Some(ext_id.to_string())),
+                parent_id: Set(None),
+                parent_tool_use_id: Set(None),
+                delegation_call_id: Set(None),
+                message_count: Set(message_count),
+                created_at: Set(now),
+                updated_at: Set(now),
+                deleted_at: Set(None),
+                pinned_at: Set(pinned_at),
+                origin_cwd: Set(None),
+                assistant_id: Set(None),
+                assistant_snapshot: Set(None),
+                bot_uid: Set(None),
+                source: Set(None),
+                selector_state: Set(selector_state.map(str::to_string)),
+            }
+            .insert(&db.conn)
+            .await
+            .expect("insert holder");
+
+            let row = create(&db.conn, folder, AgentType::Codex, None, None)
+                .await
+                .expect("create");
+            let err = bind_external_id(&db.conn, row.id, ext_id, &[])
+                .await
+                .expect_err("non-ghost PendingReview holder must be refused");
+            assert!(matches!(err, DbError::Conflict(_)), "{ext_id}: got {err:?}");
+            assert_eq!(raw_row(&db.conn, holder.id).await.external_id.as_deref(), Some(ext_id));
+        }
     }
 
     #[tokio::test]
@@ -3577,6 +4038,41 @@ mod tests {
             raw_row(&db.conn, row.id).await.external_id.as_deref(),
             Some("branch-id"),
             "a stale alias write must not clobber a newer binding"
+        );
+    }
+
+    #[tokio::test]
+    async fn renormalize_external_id_alias_preserves_updated_at() {
+        use chrono::TimeZone;
+        use sea_orm::sea_query::Expr;
+
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-alias-ts").await;
+        let row = create(&db.conn, folder, AgentType::Gemini, None, None)
+            .await
+            .expect("create");
+        bind_external_id(&db.conn, row.id, "acp-uuid", &[])
+            .await
+            .expect("bind");
+        let past = Utc
+            .with_ymd_and_hms(2026, 10, 2, 21, 20, 16)
+            .single()
+            .expect("a time");
+        conversation::Entity::update_many()
+            .col_expr(conversation::Column::UpdatedAt, Expr::value(past))
+            .filter(conversation::Column::Id.eq(row.id))
+            .exec(&db.conn)
+            .await
+            .expect("backdate updated_at");
+
+        renormalize_external_id_alias(&db.conn, row.id, Some("acp-uuid"), "branch-id".into())
+            .await
+            .expect("normalize");
+        let after = raw_row(&db.conn, row.id).await;
+        assert_eq!(after.external_id.as_deref(), Some("branch-id"));
+        assert_eq!(
+            after.updated_at, past,
+            "read-time alias normalization must not float an old conversation to the top"
         );
     }
 

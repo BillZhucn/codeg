@@ -40,9 +40,20 @@ import {
 import { ForgeMarkdown } from "@/components/forge/forge-markdown"
 import { formatRelative } from "@/components/conversations/sidebar-conversation-grouping"
 import {
+  parseUnifiedDiff,
   UnifiedDiffPreview,
   ViewModeToggle,
+  type ParsedDiffRow,
 } from "@/components/diff/unified-diff-preview"
+import {
+  buildConversationTimeline,
+  formatThreadLineLabel,
+  groupThreadsByFile,
+  matchThreadToDiffRow,
+  normalizeReviewPath,
+  parseDiffHunkSnippet,
+  type TimelineEntry,
+} from "@/components/forge/forge-review-timeline"
 import {
   CHIP_FILL,
   canStartTask,
@@ -94,6 +105,7 @@ import {
   forgeApproveWorkflows,
   forgeChangeDetail,
   forgeChangeFiles,
+  forgeChangeReviews,
   forgeCreateComment,
   forgeIdentity,
   forgeListComments,
@@ -122,6 +134,11 @@ import type {
   ForgeMergeMethod,
   ForgeMergeOptions,
   ForgeMergeStrategy,
+  ForgeReview,
+  ForgeReviewActivity,
+  ForgeReviewComment,
+  ForgeReviewThread,
+  ForgeReviewVerdict,
   ForgeStateAction,
   ForgeTaskLink,
   ForgeWorkflowApproval,
@@ -283,6 +300,8 @@ function CommentThread({
   kind,
   number,
   identity,
+  reviews,
+  onJumpToFile,
   onPosted,
   beforeComposer,
   viewportRef,
@@ -295,6 +314,8 @@ function CommentThread({
    *  thread is keyed by the ITEM and remounts as the reader clicks the list,
    *  while the identity is a property of the folder. */
   identity: ForgeIdentity | null
+  reviews?: ChangeReviewsState | null
+  onJumpToFile?: (target: { path: string; threadId: string }) => void
   /** A comment landed on the forge, and here it is. The caller bumps the
    *  item's count so the header stops trailing the thread underneath it. */
   onPosted: (comment: ForgeComment) => void
@@ -420,10 +441,24 @@ function CommentThread({
     [fetched, posted]
   )
 
+  const reviewActivity = reviews?.activity ?? null
+  const reviewsLoading = reviews?.loading ?? false
+  const reviewsFailure = reviews?.failure ?? null
+
+  const timeline = useMemo(
+    () => buildConversationTimeline(comments, reviewActivity),
+    [comments, reviewActivity]
+  )
+
   // First load: a skeleton stands in for the thread rather than an empty
   // section that would read as "no comments" for as long as the request takes.
-  const firstLoad = loading && comments.length === 0 && failure == null
-  const empty = !loading && failure == null && !hasNext && comments.length === 0
+  const firstLoad = loading && timeline.length === 0 && failure == null
+  const empty =
+    !loading &&
+    failure == null &&
+    reviewsFailure == null &&
+    !hasNext &&
+    timeline.length === 0
 
   return (
     <section className="flex flex-col gap-3 border-t border-border px-5 py-4">
@@ -436,17 +471,21 @@ function CommentThread({
             edited or deleted comment is a change no append could show. */}
         <RefreshButton
           label={t("commentsRefresh")}
-          busy={loading}
-          onClick={() => void load(1)}
+          busy={loading || reviewsLoading}
+          onClick={() => {
+            void load(1)
+            reviews?.reload()
+          }}
           className="ms-auto"
         />
       </div>
 
       {firstLoad ? (
         <CommentSkeleton />
-      ) : comments.length > 0 ? (
+      ) : timeline.length > 0 ? (
         <CommentList
-          comments={comments}
+          entries={timeline}
+          onJumpToFile={onJumpToFile}
           viewportRef={viewportRef}
           viewportEl={viewportEl}
           onNearEnd={loadNextOnScroll}
@@ -487,6 +526,28 @@ function CommentThread({
         >
           {loading ? t("commentsLoading") : t("commentsMore")}
         </Button>
+      ) : null}
+
+      {reviewsFailure != null ? (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+          <span className="inline-flex items-center gap-1.5">
+            <TriangleAlert className="size-3.5 shrink-0" aria-hidden />
+            <span>{t("reviewLoadFailed")}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => reviews?.reload()}
+            className="text-[0.6875rem] font-medium underline-offset-2 hover:underline"
+          >
+            {t("commentsRetry")}
+          </button>
+        </div>
+      ) : null}
+
+      {reviewActivity?.partial ? (
+        <p className="text-[0.6875rem] text-muted-foreground">
+          {t("reviewPartialHint")}
+        </p>
       ) : null}
 
       {beforeComposer}
@@ -542,12 +603,14 @@ const LOAD_MORE_PX = 800
  * OverlayScrollbars to the frame.
  */
 function CommentList({
-  comments,
+  entries,
+  onJumpToFile,
   viewportRef,
   viewportEl,
   onNearEnd,
 }: {
-  comments: ForgeComment[]
+  entries: TimelineEntry[]
+  onJumpToFile?: (target: { path: string; threadId: string }) => void
   viewportRef: RefObject<HTMLElement | null>
   /** The same element `viewportRef` points at, as state — see above. */
   viewportEl: HTMLElement | null
@@ -625,7 +688,7 @@ function CommentList({
       <Virtualizer
         ref={handleRef}
         scrollRef={viewportRef}
-        data={comments}
+        data={entries}
         startMargin={startMargin}
         // Generous, because the rows are: a comment is a paragraph or twenty,
         // where the lists this number is usually tuned for are single lines.
@@ -636,13 +699,23 @@ function CommentList({
         item="li"
         onScroll={handleScroll}
       >
-        {/* Keyed by the comment, not left to the index virtua falls back to:
-            a refresh REPLACES the whole collection (see `load`), and an edited
-            or deleted comment would otherwise hand its measured height, and its
-            rendered Markdown, to whichever comment landed in its slot. */}
-        {(comment: ForgeComment, index: number) => (
-          <div key={comment.id} className={index > 0 ? COMMENT_GAP : undefined}>
-            <CommentCard comment={comment} />
+        {/* Keyed by timeline entry, not left to the index virtua falls back to. */}
+        {(entry: TimelineEntry, index: number) => (
+          <div key={entry.key} className={index > 0 ? COMMENT_GAP : undefined}>
+            {entry.kind === "comment" ? (
+              <CommentCard comment={entry.comment} />
+            ) : entry.kind === "review" ? (
+              <ReviewCard
+                review={entry.review}
+                threads={entry.threads}
+                onJumpToFile={onJumpToFile}
+              />
+            ) : (
+              <StandaloneThreadItem
+                thread={entry.thread}
+                onJumpToFile={onJumpToFile}
+              />
+            )}
           </div>
         )}
       </Virtualizer>
@@ -992,6 +1065,401 @@ function CommentCard({ comment }: { comment: ForgeComment }) {
   )
 }
 
+const VERDICT_META: Record<
+  ForgeReviewVerdict,
+  {
+    labelKey:
+      | "reviewApproved"
+      | "reviewChangesRequested"
+      | "reviewCommented"
+      | "reviewDismissed"
+    Icon: LucideIcon
+    className: string
+  }
+> = {
+  approved: {
+    labelKey: "reviewApproved",
+    Icon: CircleCheck,
+    className:
+      "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  },
+  changes_requested: {
+    labelKey: "reviewChangesRequested",
+    Icon: TriangleAlert,
+    className:
+      "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+  },
+  commented: {
+    labelKey: "reviewCommented",
+    Icon: MessageSquare,
+    className: "border-border bg-muted/60 text-muted-foreground",
+  },
+  dismissed: {
+    labelKey: "reviewDismissed",
+    Icon: CircleMinus,
+    className: "border-border bg-muted/60 text-muted-foreground",
+  },
+}
+
+function DiffHunkSnippet({ diffHunk }: { diffHunk: string }) {
+  const lines = parseDiffHunkSnippet(diffHunk, 6)
+  if (lines.length === 0) return null
+  return (
+    <div
+      dir="ltr"
+      className="overflow-x-auto border-b border-border/60 bg-muted/20 font-mono text-[0.6875rem] leading-5"
+    >
+      {lines.map((line, idx) => (
+        <div
+          key={idx}
+          className={cn(
+            "whitespace-pre px-2.5",
+            line.kind === "add" &&
+              "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+            line.kind === "del" &&
+              "bg-rose-500/10 text-rose-700 dark:text-rose-300",
+            line.kind === "header" && "bg-muted/40 text-muted-foreground",
+            line.kind === "context" && "text-muted-foreground"
+          )}
+        >
+          {line.text || " "}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function ReviewThreadCommentRow({ comment }: { comment: ForgeReviewComment }) {
+  const t = useTranslations("Forge")
+  const body = comment.body.trim()
+  const author = comment.author
+  return (
+    <div className="flex flex-col gap-1 px-3 py-2">
+      <div className="flex items-center gap-1.5 text-[0.6875rem]">
+        <Avatar className="size-5 shrink-0">
+          {comment.author_avatar != null ? (
+            <AvatarImage src={comment.author_avatar} alt="" />
+          ) : null}
+          <AvatarFallback className="text-[0.5625rem] font-medium uppercase">
+            {author?.slice(0, 1) ?? "?"}
+          </AvatarFallback>
+        </Avatar>
+        <span className="min-w-0 truncate font-medium">
+          {author ?? t("commentUnknownAuthor")}
+        </span>
+        {comment.created_at != null ? (
+          <span
+            className="shrink-0 text-muted-foreground"
+            title={absolute(comment.created_at)}
+          >
+            {relative(comment.created_at)}
+          </span>
+        ) : null}
+        {comment.updated_at != null ? (
+          <span
+            className="shrink-0 text-muted-foreground"
+            title={absolute(comment.updated_at)}
+          >
+            · {t("commentEdited")}
+          </span>
+        ) : null}
+        {comment.html_url != null ? (
+          <BrowserLink
+            href={comment.html_url}
+            title={t("commentPermalink")}
+            aria-label={t("commentPermalink")}
+            className="ms-auto inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <Link2 className="size-3" aria-hidden />
+          </BrowserLink>
+        ) : null}
+      </div>
+      {body ? (
+        <div className="break-words text-[0.8125rem] leading-relaxed">
+          <ForgeMarkdown className={BODY_MARKDOWN}>{body}</ForgeMarkdown>
+        </div>
+      ) : (
+        <p className="text-xs italic text-muted-foreground">
+          {t("commentEmptyBody")}
+        </p>
+      )}
+    </div>
+  )
+}
+
+function ReviewThreadCard({
+  thread,
+  showContext = true,
+  onJumpToFile,
+  highlighted = false,
+  forceExpandedNonce,
+  embeddedInDiff = false,
+}: {
+  thread: ForgeReviewThread
+  showContext?: boolean
+  onJumpToFile?: (target: { path: string; threadId: string }) => void
+  highlighted?: boolean
+  forceExpandedNonce?: number | null
+  embeddedInDiff?: boolean
+}) {
+  const t = useTranslations("Forge")
+  const [open, setOpen] = useState(
+    !thread.is_resolved || forceExpandedNonce != null
+  )
+  const [trackedThreadId, setTrackedThreadId] = useState(thread.id)
+  const [trackedJumpNonce, setTrackedJumpNonce] = useState<number | null>(
+    forceExpandedNonce ?? null
+  )
+
+  if (thread.id !== trackedThreadId) {
+    setTrackedThreadId(thread.id)
+    setTrackedJumpNonce(forceExpandedNonce ?? null)
+    setOpen(!thread.is_resolved || forceExpandedNonce != null)
+  } else if (
+    forceExpandedNonce != null &&
+    forceExpandedNonce !== trackedJumpNonce
+  ) {
+    setTrackedJumpNonce(forceExpandedNonce)
+    setOpen(true)
+  }
+
+  const lineLabel = formatThreadLineLabel(thread)
+  const pathLabel = lineLabel ? `${thread.path}:${lineLabel}` : thread.path
+
+  if (thread.is_resolved && !open) {
+    return (
+      <div
+        data-review-thread-id={thread.id}
+        className={cn(
+          "flex flex-wrap items-center gap-1.5 rounded-lg border border-border/70 bg-muted/25 px-2.5 py-1.5 font-sans text-[0.6875rem] text-foreground whitespace-normal",
+          embeddedInDiff && "mx-3 my-1.5 shadow-xs",
+          highlighted && "ring-2 ring-primary/60"
+        )}
+      >
+        <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+          <Check className="size-3" aria-hidden />
+          {thread.resolved_by
+            ? t("reviewResolvedBy", { actor: thread.resolved_by })
+            : t("reviewResolved")}
+        </span>
+        {showContext ? (
+          onJumpToFile != null ? (
+            <button
+              type="button"
+              onClick={() =>
+                onJumpToFile({ path: thread.path, threadId: thread.id })
+              }
+              title={t("reviewViewInFiles")}
+              className="min-w-0 truncate font-mono text-[0.6875rem] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            >
+              {pathLabel}
+            </button>
+          ) : (
+            <span className="min-w-0 truncate font-mono text-[0.6875rem] text-muted-foreground">
+              {pathLabel}
+            </span>
+          )
+        ) : lineLabel != null ? (
+          <span className="shrink-0 font-mono text-muted-foreground">
+            {lineLabel}
+          </span>
+        ) : null}
+        {thread.is_outdated ? (
+          <span className="shrink-0 rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 text-[0.625rem] text-muted-foreground">
+            {t("reviewOutdated")}
+          </span>
+        ) : null}
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className="ms-auto inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        >
+          <ChevronRight className="size-3" aria-hidden />
+          {t("reviewShowResolved")}
+        </button>
+      </div>
+    )
+  }
+
+  return (
+    <div
+      data-review-thread-id={thread.id}
+      className={cn(
+        "overflow-hidden rounded-lg border border-border bg-card font-sans text-foreground whitespace-normal",
+        embeddedInDiff && "mx-3 my-1.5 shadow-xs",
+        highlighted && "ring-2 ring-primary/60"
+      )}
+    >
+      {showContext || thread.is_resolved || thread.is_outdated ? (
+        <header className="flex flex-wrap items-center gap-1.5 border-b border-border/70 bg-muted/35 px-2.5 py-1 text-[0.6875rem]">
+          {showContext ? (
+            onJumpToFile != null ? (
+              <button
+                type="button"
+                onClick={() =>
+                  onJumpToFile({ path: thread.path, threadId: thread.id })
+                }
+                title={t("reviewViewInFiles")}
+                className="min-w-0 truncate font-mono text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+              >
+                {pathLabel}
+              </button>
+            ) : (
+              <span className="min-w-0 truncate font-mono text-muted-foreground">
+                {pathLabel}
+              </span>
+            )
+          ) : lineLabel != null ? (
+            <span className="shrink-0 font-mono text-muted-foreground">
+              {lineLabel}
+            </span>
+          ) : null}
+          {thread.is_outdated ? (
+            <span className="shrink-0 rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 text-[0.625rem] text-muted-foreground">
+              {t("reviewOutdated")}
+            </span>
+          ) : null}
+          {thread.is_resolved ? (
+            <>
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+                <Check className="size-3" aria-hidden />
+                {thread.resolved_by
+                  ? t("reviewResolvedBy", { actor: thread.resolved_by })
+                  : t("reviewResolved")}
+              </span>
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                className="ms-auto inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <ChevronDown className="size-3" aria-hidden />
+                {t("reviewHideResolved")}
+              </button>
+            </>
+          ) : null}
+        </header>
+      ) : null}
+      {showContext && thread.diff_hunk ? (
+        <DiffHunkSnippet diffHunk={thread.diff_hunk} />
+      ) : null}
+      <div className="divide-y divide-border/60">
+        {thread.comments.map((comment) => (
+          <ReviewThreadCommentRow key={comment.id} comment={comment} />
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function ReviewCard({
+  review,
+  threads,
+  onJumpToFile,
+}: {
+  review: ForgeReview
+  threads: ForgeReviewThread[]
+  onJumpToFile?: (target: { path: string; threadId: string }) => void
+}) {
+  const t = useTranslations("Forge")
+  const verdict = VERDICT_META[review.verdict]
+  const VerdictIcon = verdict.Icon
+  const body = review.body.trim()
+
+  return (
+    <article className={RAIL}>
+      <RailAvatar name={review.author} src={review.author_avatar} />
+      <div
+        className={cn(
+          RAIL_BODY,
+          "overflow-hidden rounded-xl border border-border"
+        )}
+      >
+        <header className="flex flex-wrap items-center gap-1.5 border-b border-border bg-muted/40 px-3 py-1.5 text-[0.6875rem]">
+          <span className="min-w-0 truncate font-medium">
+            {review.author ?? t("commentUnknownAuthor")}
+          </span>
+          <span
+            className={cn(
+              "inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[0.625rem] font-medium",
+              verdict.className
+            )}
+          >
+            <VerdictIcon className="size-3" aria-hidden />
+            {t(verdict.labelKey)}
+          </span>
+          {review.submitted_at != null ? (
+            <span
+              className="shrink-0 text-muted-foreground"
+              title={absolute(review.submitted_at)}
+            >
+              {relative(review.submitted_at)}
+            </span>
+          ) : null}
+          {review.html_url != null ? (
+            <BrowserLink
+              href={review.html_url}
+              title={t("commentPermalink")}
+              aria-label={t("commentPermalink")}
+              className="ms-auto inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <Link2 className="size-3" aria-hidden />
+            </BrowserLink>
+          ) : null}
+        </header>
+        {body ? (
+          <div className="break-words px-3 py-2 text-[0.8125rem] leading-relaxed">
+            <ForgeMarkdown className={BODY_MARKDOWN}>{body}</ForgeMarkdown>
+          </div>
+        ) : null}
+        {threads.length > 0 ? (
+          <div
+            className={cn(
+              "flex flex-col gap-2 px-3 py-2.5",
+              body && "border-t border-border/60"
+            )}
+          >
+            {threads.map((thread) => (
+              <ReviewThreadCard
+                key={thread.id}
+                thread={thread}
+                showContext
+                onJumpToFile={onJumpToFile}
+              />
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </article>
+  )
+}
+
+function StandaloneThreadItem({
+  thread,
+  onJumpToFile,
+}: {
+  thread: ForgeReviewThread
+  onJumpToFile?: (target: { path: string; threadId: string }) => void
+}) {
+  const first = thread.comments[0]
+  return (
+    <article className={RAIL}>
+      {first != null &&
+      (first.author != null || first.author_avatar != null) ? (
+        <RailAvatar name={first.author} src={first.author_avatar} />
+      ) : (
+        <RailGlyph Icon={MessageSquare} />
+      )}
+      <div className={RAIL_BODY}>
+        <ReviewThreadCard
+          thread={thread}
+          showContext
+          onJumpToFile={onJumpToFile}
+        />
+      </div>
+    </article>
+  )
+}
+
 /** Placeholder for the first load — the shape of two comments, so the section
  *  does not jump when they arrive. */
 function CommentSkeleton() {
@@ -1092,6 +1560,58 @@ function useChangeDetail(
   // it in dependency arrays of their own.
   const reload = useCallback(() => void load(), [load])
   return { detail, loading, failure, reload }
+}
+
+interface ChangeReviewsState {
+  activity: ForgeReviewActivity | null
+  loading: boolean
+  failure: { error: unknown } | null
+  reload: () => void
+}
+
+function useChangeReviews(
+  folderId: number | null,
+  number: number | null
+): ChangeReviewsState {
+  const item =
+    folderId != null && number != null ? `${folderId}:${number}` : null
+  const [activity, setActivity] = useState<ForgeReviewActivity | null>(null)
+  const [loading, setLoading] = useState(item != null)
+  const [failure, setFailure] = useState<{ error: unknown } | null>(null)
+  const [shown, setShown] = useState(item)
+  const reqRef = useRef(0)
+
+  if (item !== shown) {
+    setShown(item)
+    setActivity(null)
+    setFailure(null)
+    setLoading(item != null)
+  }
+
+  const load = useCallback(async () => {
+    if (folderId == null || number == null) return
+    const id = ++reqRef.current
+    setLoading(true)
+    setFailure(null)
+    try {
+      const next = await forgeChangeReviews(folderId, number)
+      if (id !== reqRef.current) return
+      setActivity(next)
+    } catch (error) {
+      if (id !== reqRef.current) return
+      setFailure({ error })
+    } finally {
+      if (id === reqRef.current) setLoading(false)
+    }
+  }, [folderId, number])
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- fetch from the forge; load() flips the loading flag before awaiting
+    void load()
+  }, [load])
+
+  const reload = useCallback(() => void load(), [load])
+  return { activity, loading, failure, reload }
 }
 
 /**
@@ -1522,10 +2042,20 @@ function CheckRow({ check }: { check: ForgeCheck }) {
  * page of fifty files now carries fifty patches, and somebody who opened the
  * panel to read a description should not pay for that.
  */
+interface ReviewJumpTarget {
+  nonce: number
+  path: string
+  threadId: string
+}
+
+const MAX_JUMP_AUTO_PAGES = 5
+
 function ChangedFiles({
   folderId,
   number,
   detail,
+  reviews,
+  reviewJump,
 }: {
   folderId: number
   number: number
@@ -1533,6 +2063,8 @@ function ChangedFiles({
    *  detail request is still out, or when it failed — the list stands on its
    *  own either way. */
   detail: ForgeChangeDetail | null
+  reviews: ChangeReviewsState
+  reviewJump: ReviewJumpTarget | null
 }) {
   const t = useTranslations("Forge")
   const [view, switchView] = useDiffViewMode()
@@ -1548,6 +2080,19 @@ function ChangedFiles({
     page: number
   } | null>(null)
   const reqRef = useRef(0)
+  const containerRef = useRef<HTMLDivElement>(null)
+  const scrolledJumpRef = useRef<number | null>(null)
+
+  const [seenJumpNonce, setSeenJumpNonce] = useState<number | null>(null)
+  const [highlightedThread, setHighlightedThread] = useState<{
+    threadId: string
+    nonce: number
+  } | null>(null)
+  const [autoPagedCount, setAutoPagedCount] = useState(0)
+  const [openedUnmatchedNonce, setOpenedUnmatchedNonce] = useState<
+    number | null
+  >(null)
+  const [otherFilesOpen, setOtherFilesOpen] = useState(false)
 
   const load = useCallback(
     async (page: number) => {
@@ -1577,6 +2122,111 @@ function ChangedFiles({
     void load(1)
   }, [load])
 
+  const { byFilePath, unmatchedByPath } = useMemo(
+    () => groupThreadsByFile(reviews.activity?.threads ?? [], files),
+    [files, reviews.activity?.threads]
+  )
+
+  const jumpMatchedFile = useMemo(() => {
+    if (reviewJump == null) return null
+    const normTarget = normalizeReviewPath(reviewJump.path)
+    return (
+      files.find(
+        (file) =>
+          normalizeReviewPath(file.path) === normTarget ||
+          (file.previous_path != null &&
+            normalizeReviewPath(file.previous_path) === normTarget)
+      ) ?? null
+    )
+  }, [files, reviewJump])
+
+  const jumpUnmatchedHit = useMemo(() => {
+    if (reviewJump == null || jumpMatchedFile != null) return false
+    const normTarget = normalizeReviewPath(reviewJump.path)
+    return (
+      unmatchedByPath.has(normTarget) || unmatchedByPath.has(reviewJump.path)
+    )
+  }, [jumpMatchedFile, reviewJump, unmatchedByPath])
+
+  if (reviewJump != null && reviewJump.nonce !== seenJumpNonce) {
+    setSeenJumpNonce(reviewJump.nonce)
+    setAutoPagedCount(0)
+    setHighlightedThread({
+      threadId: reviewJump.threadId,
+      nonce: reviewJump.nonce,
+    })
+  }
+
+  const jumpSettledWithoutMatch =
+    reviewJump != null &&
+    jumpMatchedFile == null &&
+    jumpUnmatchedHit &&
+    !loading &&
+    (!hasNext || failure != null || autoPagedCount >= MAX_JUMP_AUTO_PAGES)
+
+  if (
+    jumpSettledWithoutMatch &&
+    reviewJump != null &&
+    reviewJump.nonce !== openedUnmatchedNonce
+  ) {
+    setOpenedUnmatchedNonce(reviewJump.nonce)
+    setOtherFilesOpen(true)
+  }
+
+  useEffect(() => {
+    if (reviewJump == null) return
+    if (
+      jumpMatchedFile == null &&
+      !loading &&
+      hasNext &&
+      failure == null &&
+      autoPagedCount < MAX_JUMP_AUTO_PAGES
+    ) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- auto-page files to locate jumped review thread
+      setAutoPagedCount((count) => count + 1)
+      void load(nextPage)
+    }
+  }, [
+    autoPagedCount,
+    failure,
+    hasNext,
+    jumpMatchedFile,
+    load,
+    loading,
+    nextPage,
+    reviewJump,
+  ])
+
+  useEffect(() => {
+    if (highlightedThread == null) return
+    const timer = window.setTimeout(() => {
+      setHighlightedThread(null)
+    }, 2000)
+    return () => window.clearTimeout(timer)
+  }, [highlightedThread])
+
+  useEffect(() => {
+    if (reviewJump == null) return
+    if (scrolledJumpRef.current === reviewJump.nonce) return
+    const canScroll = jumpMatchedFile != null || otherFilesOpen
+    if (!canScroll) return
+    const root = containerRef.current
+    if (root == null) return
+    const frame = window.requestAnimationFrame(() => {
+      const candidates = root.querySelectorAll("[data-review-thread-id]")
+      for (const el of candidates) {
+        if (el.getAttribute("data-review-thread-id") === reviewJump.threadId) {
+          if (typeof (el as HTMLElement).scrollIntoView === "function") {
+            ;(el as HTMLElement).scrollIntoView({ block: "nearest" })
+          }
+          scrolledJumpRef.current = reviewJump.nonce
+          break
+        }
+      }
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [jumpMatchedFile, otherFilesOpen, reviewJump])
+
   const firstLoad = loading && files.length === 0 && failure == null
   /** Whether inline-vs-side-by-side is a question worth offering here. A new
    *  file has no "before" side and renders the same in both — the rule
@@ -1587,8 +2237,16 @@ function ChangedFiles({
     (file) => file.patch != null && file.status !== "added"
   )
 
+  const unmatchedThreadCount = useMemo(() => {
+    let total = 0
+    for (const bucket of unmatchedByPath.values()) {
+      total += bucket.length
+    }
+    return total
+  }, [unmatchedByPath])
+
   return (
-    <div className="flex flex-col gap-2 px-5 py-4">
+    <div ref={containerRef} className="flex flex-col gap-2 px-5 py-4">
       {/* The size line and the two controls share the row the section heading
           used to have — the tab above says "Files changed" now. */}
       <div className="flex min-w-0 items-center gap-2">
@@ -1610,11 +2268,34 @@ function ChangedFiles({
         ) : null}
         <RefreshButton
           label={t("filesRefresh")}
-          busy={loading}
-          onClick={() => void load(1)}
+          busy={loading || reviews.loading}
+          onClick={() => {
+            void load(1)
+            reviews.reload()
+          }}
           className={splittable ? undefined : "ms-auto"}
         />
       </div>
+      {reviews.failure != null ? (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+          <span className="inline-flex items-center gap-1.5">
+            <TriangleAlert className="size-3.5 shrink-0" aria-hidden />
+            <span>{t("reviewLoadFailed")}</span>
+          </span>
+          <button
+            type="button"
+            onClick={reviews.reload}
+            className="text-[0.6875rem] font-medium underline-offset-2 hover:underline"
+          >
+            {t("commentsRetry")}
+          </button>
+        </div>
+      ) : null}
+      {reviews.activity?.partial ? (
+        <p className="text-[0.6875rem] text-muted-foreground">
+          {t("reviewPartialHint")}
+        </p>
+      ) : null}
       {firstLoad ? (
         <div aria-hidden className="flex flex-col gap-1">
           <Skeleton className="h-4 w-full" />
@@ -1634,11 +2315,24 @@ function ChangedFiles({
         // itself (see `ChangedFileRow`), which is a box around content nobody
         // skims, and is what keeps the list from being pushed off the panel.
         <ul className="flex flex-col divide-y divide-border/40 overflow-hidden rounded-xl border border-border">
-          {files.map((file) => (
-            <li key={`${file.status}-${file.path}`}>
-              <ChangedFileRow file={file} />
-            </li>
-          ))}
+          {files.map((file) => {
+            const fileThreads = byFilePath.get(file.path) ?? []
+            const rowJump =
+              reviewJump != null && jumpMatchedFile?.path === file.path
+                ? { nonce: reviewJump.nonce, threadId: reviewJump.threadId }
+                : null
+            return (
+              <li key={`${file.status}-${file.path}`}>
+                <ChangedFileRow
+                  file={file}
+                  threads={fileThreads}
+                  view={view}
+                  jumpTarget={rowJump}
+                  highlightedThread={highlightedThread}
+                />
+              </li>
+            )
+          })}
         </ul>
       ) : null}
       {!loading && failure == null && files.length === 0 ? (
@@ -1658,6 +2352,51 @@ function ChangedFiles({
           {loading ? t("commentsLoading") : t("filesMore")}
         </Button>
       ) : null}
+      {unmatchedByPath.size > 0 ? (
+        <Collapsible
+          open={otherFilesOpen}
+          onOpenChange={setOtherFilesOpen}
+          className="overflow-hidden rounded-xl border border-border"
+        >
+          <CollapsibleTrigger className="flex w-full items-center gap-2 px-3 py-2 text-start text-xs font-medium transition-colors hover:bg-accent">
+            <ChevronRight
+              aria-hidden
+              className={cn(
+                "size-3.5 shrink-0 text-muted-foreground transition-transform",
+                otherFilesOpen && "rotate-90"
+              )}
+            />
+            <span className="min-w-0 flex-1 truncate">
+              {t("reviewOtherFiles")}
+            </span>
+            <CountBadge value={unmatchedThreadCount} />
+          </CollapsibleTrigger>
+          <CollapsibleContent className="border-t border-border/40 bg-muted/15 px-3 py-2.5">
+            <div className="flex flex-col gap-3">
+              {Array.from(unmatchedByPath.entries()).map(([path, bucket]) => (
+                <div key={path} className="flex flex-col gap-2">
+                  <div className="truncate font-mono text-[0.6875rem] text-muted-foreground">
+                    {path}
+                  </div>
+                  {bucket.map((thread) => (
+                    <ReviewThreadCard
+                      key={thread.id}
+                      thread={thread}
+                      showContext
+                      highlighted={highlightedThread?.threadId === thread.id}
+                      forceExpandedNonce={
+                        reviewJump?.threadId === thread.id
+                          ? reviewJump.nonce
+                          : null
+                      }
+                    />
+                  ))}
+                </div>
+              ))}
+            </div>
+          </CollapsibleContent>
+        </Collapsible>
+      ) : null}
     </div>
   )
 }
@@ -1665,9 +2404,16 @@ function ChangedFiles({
 /** The row's own line: how the file was touched, which file, and by how much.
  *  Shared by the two shells below so an expandable row and one with nothing to
  *  expand line up on every column. */
-function ChangedFileLine({ file }: { file: ForgeChangedFile }) {
+function ChangedFileLine({
+  file,
+  threads,
+}: {
+  file: ForgeChangedFile
+  threads: ForgeReviewThread[]
+}) {
   const t = useTranslations("Forge")
   const { mark, className, labelKey } = FILE_STATUS[file.status]
+  const unresolvedCount = threads.filter((thread) => !thread.is_resolved).length
   return (
     <>
       <span
@@ -1695,6 +2441,17 @@ function ChangedFileLine({ file }: { file: ForgeChangedFile }) {
       >
         {file.path}
       </span>
+      {unresolvedCount > 0 ? (
+        <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[0.625rem] font-medium text-amber-700 dark:text-amber-300">
+          <MessageSquare className="size-2.5" aria-hidden />
+          {t("reviewUnresolvedCount", { count: unresolvedCount })}
+        </span>
+      ) : threads.length > 0 ? (
+        <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[0.625rem] font-medium text-emerald-700 dark:text-emerald-300">
+          <Check className="size-2.5" aria-hidden />
+          {t("reviewCommentsCount", { count: threads.length })}
+        </span>
+      ) : null}
       {file.binary ? (
         <span className="shrink-0 text-[0.625rem] text-muted-foreground">
           {t("fileBinary")}
@@ -1722,6 +2479,14 @@ function ChangedFileLine({ file }: { file: ForgeChangedFile }) {
 const FILE_ROW =
   "flex w-full min-w-0 items-center gap-2 px-2.5 py-1 text-[0.75rem]"
 
+const INLINE_MAX_PREVIEW_ROWS = 500
+
+function diffRowKey(
+  row: Pick<ParsedDiffRow, "oldLine" | "newLine" | "sign">
+): string {
+  return `${row.oldLine ?? "x"}:${row.newLine ?? "x"}:${row.sign}`
+}
+
 /**
  * One file, and behind it what the change did to it.
  *
@@ -1730,21 +2495,115 @@ const FILE_ROW =
  * reader gets "Modified src/a.rs +10 −2" plus the expanded/collapsed state that
  * `CollapsibleTrigger` sets; the title is the affordance for a pointer.
  *
- * A row with no patch is not a trigger at all: binary content, or a diff the
- * forge withheld, has nothing to open onto, and a control that expands into an
- * empty box is worse than no control. It keeps the chevron's width so the paths
- * stay in one column either way.
+ * A row with no patch AND no review threads is not a trigger at all: binary
+ * content, or a diff the forge withheld without comments, has nothing to open
+ * onto. It keeps the chevron's width so the paths stay in one column.
  */
-function ChangedFileRow({ file }: { file: ForgeChangedFile }) {
+function ChangedFileRow({
+  file,
+  threads,
+  view,
+  jumpTarget,
+  highlightedThread,
+}: {
+  file: ForgeChangedFile
+  threads: ForgeReviewThread[]
+  view: "unified" | "split"
+  jumpTarget: { nonce: number; threadId: string } | null
+  highlightedThread: { threadId: string; nonce: number } | null
+}) {
   const t = useTranslations("Forge")
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(jumpTarget != null)
+  const [forceDiffExpanded, setForceDiffExpanded] = useState(jumpTarget != null)
+  const [appliedJumpNonce, setAppliedJumpNonce] = useState<number | null>(
+    jumpTarget?.nonce ?? null
+  )
+
+  if (jumpTarget != null && jumpTarget.nonce !== appliedJumpNonce) {
+    setAppliedJumpNonce(jumpTarget.nonce)
+    setOpen(true)
+    setForceDiffExpanded(true)
+  }
+
   const patch = file.patch
 
-  if (patch == null) {
+  const { rowThreadsMap, unanchoredThreads, hasDeepThread } = useMemo(() => {
+    const byRow = new Map<string, ForgeReviewThread[]>()
+    if (!open || patch == null || threads.length === 0) {
+      return {
+        rowThreadsMap: byRow,
+        unanchoredThreads: open ? threads : [],
+        hasDeepThread: false,
+      }
+    }
+
+    const parsedFiles = parseUnifiedDiff(patch)
+    const remaining = new Set(threads.map((th) => th.id))
+    let deepThread = false
+    let flatRowIndex = 0
+
+    for (const pf of parsedFiles) {
+      const isNewFile = !pf.binary && pf.mode === "added" && pf.deletions === 0
+      const unifiedRendered = !pf.binary && (view !== "split" || isNewFile)
+      if (!unifiedRendered) continue
+
+      for (const hunk of pf.hunks) {
+        for (const row of hunk.rows) {
+          for (const th of threads) {
+            if (!remaining.has(th.id)) continue
+            if (matchThreadToDiffRow(th, row)) {
+              remaining.delete(th.id)
+              if (flatRowIndex >= INLINE_MAX_PREVIEW_ROWS) {
+                deepThread = true
+              }
+              const key = diffRowKey(row)
+              const bucket = byRow.get(key)
+              if (bucket) bucket.push(th)
+              else byRow.set(key, [th])
+            }
+          }
+          flatRowIndex += 1
+        }
+      }
+    }
+
+    return {
+      rowThreadsMap: byRow,
+      unanchoredThreads: threads.filter((th) => remaining.has(th.id)),
+      hasDeepThread: deepThread,
+    }
+  }, [open, patch, threads, view])
+
+  const renderLineAfter = useMemo(() => {
+    if (rowThreadsMap.size === 0) return undefined
+    const render = (row: ParsedDiffRow) => {
+      const bucket = rowThreadsMap.get(diffRowKey(row))
+      if (bucket == null || bucket.length === 0) return null
+      return (
+        <>
+          {bucket.map((thread) => (
+            <ReviewThreadCard
+              key={thread.id}
+              thread={thread}
+              showContext={false}
+              embeddedInDiff
+              highlighted={highlightedThread?.threadId === thread.id}
+              forceExpandedNonce={
+                jumpTarget?.threadId === thread.id ? jumpTarget.nonce : null
+              }
+            />
+          ))}
+        </>
+      )
+    }
+    return render
+  }, [highlightedThread, jumpTarget, rowThreadsMap])
+
+  if (patch == null && threads.length === 0) {
     return (
       <div className={FILE_ROW}>
         <span aria-hidden className="size-3 shrink-0" />
-        <ChangedFileLine file={file} />
+        <ChangedFileLine file={file} threads={threads} />
       </div>
     )
   }
@@ -1762,30 +2621,38 @@ function ChangedFileRow({ file }: { file: ForgeChangedFile }) {
             open && "rotate-90"
           )}
         />
-        <ChangedFileLine file={file} />
+        <ChangedFileLine file={file} threads={threads} />
       </CollapsibleTrigger>
       <CollapsibleContent className="border-t border-border/40 bg-muted/20">
-        {/* `embedded`: the row above already carries the path, the status mark
-            and the counters, so the preview's own card header would say all
-            three a second time. `hideViewToggle`: the list's header carries one
-            for every file.
-
-            Bounded — the preview's own 420px cap, and NOT a box around it.
-            The cap is what keeps one 900-line file from pushing every path
-            under it off the panel, but it has to be the diff's own scrollport:
-            a scrollbar is drawn on the edges of the element that scrolls, so a
-            cap one level up leaves the HORIZONTAL bar at the bottom of the
-            file — hundreds of lines below the fold, reachable only by scrolling
-            to the end of the very thing you were trying to scroll sideways.
-            Bounded, both bars sit on the edges of the box you can see.
-
-            Its 500-row cap and "show the remaining N lines" reveal are the same
-            either way, which is what keeps a lockfile from freezing the panel.
-
-            The tab underneath stays the scroller for everything else, and the
-            wheel carries on down it once a diff reaches its end — nothing here
-            contains the overscroll. */}
-        <UnifiedDiffPreview diffText={patch} embedded hideViewToggle />
+        {patch != null ? (
+          <UnifiedDiffPreview
+            diffText={patch}
+            embedded
+            hideViewToggle
+            renderLineAfter={renderLineAfter}
+            forceExpanded={forceDiffExpanded || hasDeepThread}
+          />
+        ) : null}
+        {unanchoredThreads.length > 0 ? (
+          <div
+            className={cn(
+              "flex flex-col gap-2 px-3 py-2.5",
+              patch != null && "border-t border-border/40"
+            )}
+          >
+            {unanchoredThreads.map((thread) => (
+              <ReviewThreadCard
+                key={thread.id}
+                thread={thread}
+                showContext
+                highlighted={highlightedThread?.threadId === thread.id}
+                forceExpandedNonce={
+                  jumpTarget?.threadId === thread.id ? jumpTarget.nonce : null
+                }
+              />
+            ))}
+          </div>
+        ) : null}
       </CollapsibleContent>
     </Collapsible>
   )
@@ -2386,6 +3253,8 @@ function Conversation({
   descriptionPending = false,
   folderId,
   identity,
+  reviews,
+  onJumpToFile,
   onCommentPosted,
   beforeComposer,
   viewportRef,
@@ -2401,6 +3270,8 @@ function Conversation({
   folderId: number | null
   /** Who a comment from here would be signed as — see [`useForgeIdentity`]. */
   identity: ForgeIdentity | null
+  reviews?: ChangeReviewsState | null
+  onJumpToFile?: (target: { path: string; threadId: string }) => void
   onCommentPosted: (item: { isPr: boolean; number: number }) => void
   /** A change's merge controls, for the slot between the thread and the box.
    *  Absent for an issue — see [`CommentThread`]. */
@@ -2464,6 +3335,8 @@ function Conversation({
           kind={row.is_pr ? "pr" : "issue"}
           number={row.number}
           identity={identity}
+          reviews={reviews}
+          onJumpToFile={onJumpToFile}
           // The ITEM, not a row: this fires when the POST resolves, and by
           // then a close or a list load may have produced a newer copy that a
           // snapshot taken at submit time would overwrite.
@@ -2630,6 +3503,10 @@ export function ForgeIssueDetailSheet({
     change?.folderId ?? null,
     change?.number ?? null
   )
+  const reviews = useChangeReviews(
+    change?.folderId ?? null,
+    change?.number ?? null
+  )
   /** An ISSUE's description when the list did not bring one — CNB only (see
    *  [`useIssueBody`]); a no-op everywhere else. */
   const issueBody = useIssueBody(folderId, row, issueBodyOnDemand)
@@ -2698,11 +3575,14 @@ export function ForgeIssueDetailSheet({
   const [appliedTabRequest, setAppliedTabRequest] = useState<number | null>(
     null
   )
+  const [reviewJump, setReviewJump] = useState<ReviewJumpTarget | null>(null)
+  const reviewJumpNonceRef = useRef(0)
 
   if ((change?.number ?? null) !== shownItem) {
     setShownItem(change?.number ?? null)
     setTab("conversation")
     setMounted(FIRST_TAB_ONLY)
+    setReviewJump(null)
     // A method chosen for the previous change says nothing about this one, and
     // the repository it belongs to may not even permit it.
     setPickedMethod(null)
@@ -2751,6 +3631,18 @@ export function ForgeIssueDetailSheet({
   )
 
   const reloadDetail = detail.reload
+  const handleJumpToFile = useCallback(
+    (target: { path: string; threadId: string }) => {
+      const nonce = ++reviewJumpNonceRef.current
+      setReviewJump({
+        nonce,
+        path: target.path,
+        threadId: target.threadId,
+      })
+      setTab("files")
+    },
+    []
+  )
   const applyApproval = useCallback(
     async (pending: { folderId: number; number: number; headSha: string }) => {
       setApproving(true)
@@ -2990,6 +3882,8 @@ export function ForgeIssueDetailSheet({
                 description={row.body ?? null}
                 folderId={folderId}
                 identity={identity}
+                reviews={reviews}
+                onJumpToFile={handleJumpToFile}
                 onCommentPosted={onCommentPosted}
                 viewportRef={viewportRef}
                 viewportEl={viewportEl}
@@ -3050,6 +3944,8 @@ export function ForgeIssueDetailSheet({
                 folderId={change.folderId}
                 number={change.number}
                 detail={detail.detail}
+                reviews={reviews}
+                reviewJump={reviewJump}
               />
             </TabPane>
           </Tabs>

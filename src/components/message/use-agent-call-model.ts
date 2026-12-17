@@ -20,6 +20,7 @@ import type {
 import type { AgentToolCall, AgentType } from "@/lib/types"
 import { useElapsedLabel } from "@/hooks/use-elapsed-label"
 import { extractJsonField, tryParseJson } from "@/lib/activity/json"
+import { fileNameOf, normalizeSlashPath } from "@/lib/file-path-display"
 import {
   isAsyncLaunchAckText,
   parseBackgroundTaskMarker,
@@ -290,27 +291,52 @@ export function useAgentCallModel(
       // instead of `subagent_type` (the historical parser already maps it
       // across). Read both so the prefix shows during streaming too.
       asText(parsed?.agent_type) ??
+      // Antigravity's native `invoke_subagent` payload uses PascalCase `TypeName`.
+      asText(parsed?.TypeName) ??
       // Cursor's live task payload carries `subagentType` as a protobuf-es
       // oneof object ({case: "generalPurpose", …}); its history parser emits
       // a plain snake_case string, so read the live case here for parity.
       asText(parsed?.subagentType) ??
       asText((parsed?.subagentType as { case?: unknown } | undefined)?.case) ??
       (part.input ? extractJsonField(part.input, "subagent_type") : null) ??
-      (part.input ? extractJsonField(part.input, "agent_type") : null),
-    [parsed, part.input]
+      (part.input ? extractJsonField(part.input, "agent_type") : null) ??
+      (part.input ? extractJsonField(part.input, "TypeName") : null) ??
+      (part.toolName === "run_workflow" ? "workflow" : null),
+    [parsed, part.input, part.toolName]
   )
 
   const description = useMemo(
     () =>
       asText(parsed?.description) ??
-      (part.input ? extractJsonField(part.input, "description") : null),
-    [parsed, part.input]
+      asText(parsed?.Description) ??
+      asText(parsed?.Role) ??
+      (part.input ? extractJsonField(part.input, "description") : null) ??
+      (part.input ? extractJsonField(part.input, "Description") : null) ??
+      (part.input ? extractJsonField(part.input, "Role") : null) ??
+      (part.toolName === "run_workflow"
+        ? (() => {
+            const scriptPath =
+              asText(parsed?.ScriptPath) ??
+              asText(parsed?.script_path) ??
+              (part.input
+                ? (extractJsonField(part.input, "ScriptPath") ??
+                  extractJsonField(part.input, "script_path"))
+                : null)
+            const name = scriptPath
+              ? fileNameOf(normalizeSlashPath(scriptPath)).trim()
+              : ""
+            return name.length > 0 ? name : null
+          })()
+        : null),
+    [parsed, part.input, part.toolName]
   )
 
   const prompt = useMemo(
     () =>
       asText(parsed?.prompt) ??
-      (part.input ? extractJsonField(part.input, "prompt") : null),
+      asText(parsed?.Prompt) ??
+      (part.input ? extractJsonField(part.input, "prompt") : null) ??
+      (part.input ? extractJsonField(part.input, "Prompt") : null),
     [parsed, part.input]
   )
 
@@ -331,7 +357,9 @@ export function useAgentCallModel(
       isClaudeFork
         ? null
         : (asText(parsed?.model) ??
-          (part.input ? extractJsonField(part.input, "model") : null)),
+          asText(parsed?.Model) ??
+          (part.input ? extractJsonField(part.input, "model") : null) ??
+          (part.input ? extractJsonField(part.input, "Model") : null)),
     [isClaudeFork, parsed, part.input]
   )
 

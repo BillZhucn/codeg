@@ -87,6 +87,155 @@ impl TransientFailure {
 const NOT_FOUND_MARKER: &str = "NOT_FOUND (code 404)";
 const UNKNOWN_MODEL_KEY_MARKER: &str = "unknown model key MODEL_PLACEHOLDER_";
 
+pub const TRANSIENT_RETRY_MESSAGE_CAP: usize = 240;
+
+/// A transient upstream API retry notice extracted from a non-user-facing
+/// `error_message` step (`effect == ERROR_EFFECT_RETRY_TRANSIENT`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransientRetryNotice {
+    pub message: String,
+    pub error_status: Option<i64>,
+    pub attempt: Option<u32>,
+}
+
+/// Extract a concise, single-line retry notice from Go `agy`'s
+/// `ERROR_EFFECT_RETRY_TRANSIENT` `short_error` string.
+pub fn parse_transient_retry_error(raw: &str) -> Option<TransientRetryNotice> {
+    static ATTEMPT_RE: OnceLock<Regex> = OnceLock::new();
+    static STATUS_RE: OnceLock<Regex> = OnceLock::new();
+    static TRANSPORT_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    static TRANSPORT_CODE_TAIL_RE: OnceLock<Regex> = OnceLock::new();
+
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let attempt_re =
+        ATTEMPT_RE.get_or_init(|| Regex::new(r"^\s*API error \(attempt (\d+)\):\s*").unwrap());
+    let (attempt, body) = match attempt_re.captures(raw) {
+        Some(caps) => (
+            caps[1].parse::<u32>().ok().filter(|&n| n >= 1),
+            &raw[caps.get(0)?.end()..],
+        ),
+        None => (None, raw),
+    };
+
+    let status_re = STATUS_RE.get_or_init(|| {
+        Regex::new(r"(?:\bHTTP\s+(\d{3})\b|\(code\s+(\d{3})\)|\bError\s+(\d{3}),)").unwrap()
+    });
+    let error_status = status_re.captures(body).and_then(|caps| {
+        (1..=3)
+            .filter_map(|i| caps.get(i))
+            .find_map(|m| m.as_str().parse::<i64>().ok())
+            .filter(|code| (400..=599).contains(code))
+    });
+
+    let no_details = strip_details(body);
+    let trimmed = no_details.trim();
+    let extracted = if let Some(caps) = api_error_re().captures(trimmed) {
+        caps.name("message")
+            .map(|m| m.as_str().trim())
+            .filter(|msg| !msg.is_empty())
+            .unwrap_or(trimmed)
+    } else if trimmed.starts_with("transport error (") {
+        let tail_re = TRANSPORT_CODE_TAIL_RE
+            .get_or_init(|| Regex::new(r"(?s):\s*([A-Z_]+ \(code \d{3}\): .+)$").unwrap());
+        let prefix_re = TRANSPORT_PREFIX_RE
+            .get_or_init(|| Regex::new(r"(?s)^transport error \([^)]*\):\s*").unwrap());
+        if let Some(caps) = tail_re.captures(trimmed) {
+            caps.get(1).map_or(trimmed, |m| m.as_str().trim())
+        } else {
+            let stripped = prefix_re.replace(trimmed, "");
+            if stripped.trim().is_empty() {
+                trimmed
+            } else {
+                // Borrow/own consistently below.
+                return build_retry_notice(stripped.trim(), error_status, attempt);
+            }
+        }
+    } else {
+        trimmed
+    };
+
+    build_retry_notice(extracted, error_status, attempt)
+}
+
+fn build_retry_notice(
+    extracted: &str,
+    error_status: Option<i64>,
+    attempt: Option<u32>,
+) -> Option<TransientRetryNotice> {
+    let collapsed = extracted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let message = crate::parsers::truncate_str(&collapsed, TRANSIENT_RETRY_MESSAGE_CAP);
+    if message.is_empty() && error_status.is_none() {
+        return None;
+    }
+    Some(TransientRetryNotice {
+        message,
+        error_status,
+        attempt,
+    })
+}
+
+/// Whether a streamed Antigravity reply `chunk` matches a turn failure
+/// account (`failure_text` or its underlying `raw_text`), including Go
+/// `agy acp`'s `⚠ <raw>` framing.
+pub fn matches_echoed_chunk(chunk: &str, failure_text: &str, raw_text: Option<&str>) -> bool {
+    let chunk = chunk.trim();
+    let failure_text = failure_text.trim();
+    if chunk.is_empty() || failure_text.is_empty() {
+        return false;
+    }
+    if chunk == failure_text {
+        return true;
+    }
+
+    let stripped = strip_echo_markers(chunk);
+    if stripped.is_empty() {
+        return false;
+    }
+    let stripped_ws = collapse_ws(stripped);
+
+    let stripped_raw_details = raw_text.map(|r| strip_details(r).trim().to_string());
+    for candidate in [
+        Some(failure_text),
+        failure_text
+            .strip_prefix("Agent execution error:")
+            .map(str::trim),
+        raw_text.map(str::trim),
+        stripped_raw_details.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !candidate.is_empty()
+            && (stripped == candidate || stripped_ws == collapse_ws(candidate))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_echo_markers(text: &str) -> &str {
+    let mut s = text.trim();
+    if let Some(inner) = s.strip_prefix("**").and_then(|rest| rest.strip_suffix("**")) {
+        s = inner.trim();
+    }
+    if let Some(rest) = s.strip_prefix('\u{26a0}') {
+        s = rest.trim_start_matches('\u{fe0f}').trim_start();
+    }
+    if let Some(inner) = s.strip_prefix("**").and_then(|rest| rest.strip_suffix("**")) {
+        s = inner.trim();
+    }
+    s.trim()
+}
+
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Whether the raw executor error is one of the [`TransientFailure`]s.
 ///
 /// Anything the server words specially (browser, MCP, quota) never is, and a
@@ -310,6 +459,13 @@ fn api_error_re() -> &'static Regex {
     })
 }
 
+fn strip_details(raw: &str) -> std::borrow::Cow<'_, str> {
+    static DETAILS: OnceLock<Regex> = OnceLock::new();
+    DETAILS
+        .get_or_init(|| Regex::new(r"(?s),\s*Details:\s*\[.*\]").unwrap())
+        .replace_all(raw, "")
+}
+
 fn format_execution_error(raw: &str) -> String {
     if let Some(caps) = api_error_re().captures(raw) {
         let message = caps["message"].trim();
@@ -320,10 +476,7 @@ fn format_execution_error(raw: &str) -> String {
             };
         }
     }
-    static DETAILS: OnceLock<Regex> = OnceLock::new();
-    let sanitized = DETAILS
-        .get_or_init(|| Regex::new(r"(?s),\s*Details:\s*\[.*\]").unwrap())
-        .replace_all(raw, "");
+    let sanitized = strip_details(raw);
     format!("Agent execution error: {}", sanitized.trim())
 }
 
@@ -639,5 +792,62 @@ mod tests {
         );
         assert!(turn_failure_text("MCP load failed for chrome_devtools: x")
             .starts_with("Browser automation could not start"));
+    }
+
+    #[test]
+    fn transient_retry_error_parses_503_transport_attempt_without_duplication() {
+        let raw = "API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available for model gemini-flash-worker-agy on the server: UNAVAILABLE (code 503): No capacity available for model gemini-flash-worker-agy on the server";
+        let notice = parse_transient_retry_error(raw).expect("503 retry notice");
+        assert_eq!(notice.attempt, Some(1));
+        assert_eq!(notice.error_status, Some(503));
+        assert_eq!(
+            notice.message,
+            "UNAVAILABLE (code 503): No capacity available for model gemini-flash-worker-agy on the server"
+        );
+    }
+
+    #[test]
+    fn transient_retry_error_parses_go_api_error_and_plain_network_error() {
+        let go = "API error (attempt 2): Error 429, Message: Too many requests right now., Status: RESOURCE_EXHAUSTED, Details: [map[secret:1]]";
+        let notice = parse_transient_retry_error(go).expect("429 retry notice");
+        assert_eq!(notice.attempt, Some(2));
+        assert_eq!(notice.error_status, Some(429));
+        assert_eq!(notice.message, "Too many requests right now.");
+
+        let net = "API error (attempt 2): connection reset by peer";
+        let notice = parse_transient_retry_error(net).expect("network retry notice");
+        assert_eq!(notice.attempt, Some(2));
+        assert_eq!(notice.error_status, None);
+        assert_eq!(notice.message, "connection reset by peer");
+
+        assert_eq!(parse_transient_retry_error("   "), None);
+    }
+
+    #[test]
+    fn echoed_chunk_matches_legacy_and_go_warning_frames() {
+        let raw = "agent executor error: generating and executing: A response attempt was discarded due to a generation error\nOutput retries exhausted after 4 attempts";
+        let text = turn_failure_text(raw);
+
+        assert!(matches_echoed_chunk(&text, &text, Some(raw)));
+        assert!(matches_echoed_chunk(
+            &format!("⚠ {raw}"),
+            &text,
+            Some(raw),
+        ));
+        assert!(matches_echoed_chunk(
+            "⚠️ agent executor error: generating and executing: A response attempt was discarded due to a generation error Output retries exhausted after 4 attempts",
+            &text,
+            Some(raw),
+        ));
+        assert!(matches_echoed_chunk(
+            &format!("**⚠ {raw}**"),
+            &text,
+            Some(raw),
+        ));
+        assert!(!matches_echoed_chunk(
+            "Here is the answer you asked for.",
+            &text,
+            Some(raw),
+        ));
     }
 }

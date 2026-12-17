@@ -12,8 +12,19 @@ import {
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
+import {
   type AppUpdateInfo,
   type AppUpdateState,
+  type UpstreamUpdateInfo,
   beginOwnServerRestart,
   checkAppUpdateInfo,
   confirmRollbackVersion,
@@ -22,6 +33,7 @@ import {
   getCurrentAppVersion,
   getRunningServerVersion,
   getServerUpdateStatus,
+  isExternalGitHubRelease,
   normalizeAppUpdateError,
   readServerVersionStrict,
   restartApp,
@@ -34,10 +46,13 @@ import {
 import {
   type CachedUpdateCheck,
   clearLastCheck,
+  dismissedUpstreamVersionStorageKey,
   dismissedVersionStorageKey,
   lastCheckStorageKey,
+  readDismissedUpstreamVersion,
   readDismissedVersion,
   readLastCheck,
+  writeDismissedUpstreamVersion,
   writeDismissedVersion,
   writeLastCheck,
 } from "@/lib/update-check-storage"
@@ -135,12 +150,18 @@ export interface UpdateContextValue {
   canInstallInPlace: boolean
   /** Version the user dismissed the badge for, if any. */
   dismissedVersion: string | null
+  /** Newer upstream release relative to our fork base, if any. */
+  upstreamAvailable: UpstreamUpdateInfo | null
+  /** Upstream release version the user dismissed the notice for, if any. */
+  dismissedUpstreamVersion: string | null
   /** Ask the release source now. De-duplicated: a second call while one is in
    * flight attaches to it. `silent` (the default) reports failures only through
    * {@link checkError}; pass false for a user-initiated check that should toast. */
   checkNow: (opts?: { silent?: boolean }) => Promise<void>
   /** Stop surfacing the badge for the currently-available version. */
   dismissAvailable: () => void
+  /** Stop highlighting the current upstream release notice. */
+  dismissUpstreamAvailable: () => void
   /** Re-read the LOCAL facts (version, capability, rollback availability)
    * without contacting the release source — so those stay accurate during an
    * outage, when a manifest check can't help. */
@@ -188,6 +209,9 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   // `restarting` event — where neither restartCountdown nor status would yet
   // mark us busy — so a second click can't re-trigger the relaunch.
   const [isRestarting, setIsRestarting] = useState(false)
+  const [restartConfirm, setRestartConfirm] = useState<{
+    agents: string[] | null
+  } | null>(null)
   // False until the first authoritative state (snapshot or event) lands. Until
   // then `state` is the default `idle` placeholder, which consumers must not
   // treat as a real "idle" backend status (e.g. offering rollback).
@@ -206,6 +230,11 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   const [selfUpdateBlocker, setSelfUpdateBlocker] =
     useState<AppCommandError | null>(null)
   const [dismissedVersion, setDismissedVersion] = useState<string | null>(null)
+  const [upstreamAvailable, setUpstreamAvailable] =
+    useState<UpstreamUpdateInfo | null>(null)
+  const [dismissedUpstreamVersion, setDismissedUpstreamVersion] = useState<
+    string | null
+  >(null)
 
   // Completion time of the answer currently applied to state, as a watermark so
   // a cached result is never adopted over a fresher one we already hold.
@@ -219,6 +248,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   // entry can be told apart from a re-read of the one we already hold. See
   // `adoptCached`.
   const appliedOfferRef = useRef<string | null>(null)
+  const appliedUpstreamRef = useRef<string | null>(null)
 
   /** Re-read which release the user waved away. Split out from `adoptCached`
    * because a dismissal moves independently of the check cache: the user can
@@ -226,6 +256,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
    * nothing else. */
   const syncDismissed = useCallback(() => {
     setDismissedVersion(readDismissedVersion())
+    setDismissedUpstreamVersion(readDismissedUpstreamVersion())
   }, [])
 
   /** Apply a stored result — ours from a previous run, or one a sibling window
@@ -252,6 +283,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       if (
         cached.at === appliedAtRef.current &&
         (cached.info?.version ?? null) === appliedOfferRef.current &&
+        (cached.upstreamInfo?.version ?? null) === appliedUpstreamRef.current &&
         (!cached.currentVersion ||
           cached.currentVersion === appliedBaselineRef.current)
       ) {
@@ -259,8 +291,10 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       }
       appliedAtRef.current = cached.at
       appliedOfferRef.current = cached.info?.version ?? null
+      appliedUpstreamRef.current = cached.upstreamInfo?.version ?? null
       setLastCheckedAt(new Date(cached.at))
       setAvailable(cached.info)
+      setUpstreamAvailable(cached.upstreamInfo ?? null)
       if (cached.currentVersion) {
         appliedBaselineRef.current = cached.currentVersion
         setCurrentVersion(cached.currentVersion)
@@ -291,6 +325,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       if (
         key !== null &&
         key !== dismissedVersionStorageKey() &&
+        key !== dismissedUpstreamVersionStorageKey() &&
         key !== lastCheckStorageKey()
       ) {
         return
@@ -436,8 +471,10 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
         if (!mountedRef.current) return
         const result = await checkAppUpdateInfo()
         if (!mountedRef.current) return
+        const nextUpstream = result.upstreamUpdate ?? null
         setCurrentVersion(result.currentVersion)
         setAvailable(result.update)
+        setUpstreamAvailable(nextUpstream)
         setSelfUpdateSupported(result.selfUpdateSupported ?? false)
         setLiveProgress(result.liveProgress ?? false)
         setRuntime(result.runtime)
@@ -449,9 +486,11 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
           at: now,
           currentVersion: result.currentVersion,
           info: result.update,
+          upstreamInfo: nextUpstream,
         })
         appliedAtRef.current = now
         appliedOfferRef.current = result.update?.version ?? null
+        appliedUpstreamRef.current = nextUpstream?.version ?? null
         appliedBaselineRef.current = result.currentVersion || null
         setLastCheckedAt(new Date(now))
 
@@ -460,6 +499,11 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
         setDismissedVersion((prev) => {
           if (!prev || prev === result.update?.version) return prev
           writeDismissedVersion(null)
+          return null
+        })
+        setDismissedUpstreamVersion((prev) => {
+          if (!prev || prev === nextUpstream?.version) return prev
+          writeDismissedUpstreamVersion(null)
           return null
         })
       } catch (err) {
@@ -528,8 +572,10 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     if (!cacheStale && !memoryStale) return
     appliedAtRef.current = 0
     appliedOfferRef.current = null
+    appliedUpstreamRef.current = null
     appliedBaselineRef.current = null
     setAvailable(null)
+    setUpstreamAvailable(null)
     setLastCheckedAt(null)
     // Ask again now: waiting for the next scheduled tick could leave the UI
     // blank for 6h if this landed after the startup timer had already run.
@@ -679,6 +725,12 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     setDismissedVersion(available.version)
   }, [available])
 
+  const dismissUpstreamAvailable = useCallback(() => {
+    if (!upstreamAvailable) return
+    writeDismissedUpstreamVersion(upstreamAvailable.version)
+    setDismissedUpstreamVersion(upstreamAvailable.version)
+  }, [upstreamAvailable])
+
   useEffect(() => {
     let cancelled = false
 
@@ -732,20 +784,47 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     }
   }, [applyState, t])
 
+  const performDesktopRestart = useCallback(async () => {
+    setIsRestarting(true)
+    try {
+      await restartApp()
+      // Success: the app is relaunching; stay busy until it does.
+    } catch (err) {
+      setIsRestarting(false)
+      const { rawMessage } = normalizeAppUpdateError(err)
+      toast.error(t("installFailed", { message: rawMessage }))
+      console.error("[Update] restart failed:", err)
+    }
+  }, [t])
+
   const restart = useCallback(async () => {
     setIsRestarting(true)
-    // Desktop relaunches the whole app — nothing to verify, the new process
-    // boots into the updated build.
+    // Desktop relaunches the whole app — on Windows this shuts down active
+    // agents/terminals via `shut_down` before running the installer, so check
+    // for active agent sessions first and ask confirmation unless all are idle.
     if (usesTauriUpdater()) {
       try {
-        await restartApp()
-        // Success: the app is relaunching; stay busy until it does.
+        const agents = await getTransport().call<string[]>(
+          "backup_active_agents",
+          {}
+        )
+        if (!Array.isArray(agents)) {
+          setIsRestarting(false)
+          setRestartConfirm({ agents: null })
+          return
+        }
+        if (agents.length > 0) {
+          setIsRestarting(false)
+          setRestartConfirm({ agents })
+          return
+        }
       } catch (err) {
+        console.warn("[Update] active agent check before restart failed:", err)
         setIsRestarting(false)
-        const { rawMessage } = normalizeAppUpdateError(err)
-        toast.error(t("installFailed", { message: rawMessage }))
-        console.error("[Update] restart failed:", err)
+        setRestartConfirm({ agents: null })
+        return
       }
+      await performDesktopRestart()
       return
     }
 
@@ -852,7 +931,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       setRestartCountdown(null)
       setIsRestarting(false)
     }
-  }, [t])
+  }, [performDesktopRestart, t])
 
   const rollback = useCallback(async () => {
     setIsRollingBack(true)
@@ -927,13 +1006,16 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     restartCountdown !== null ||
     state.status === "restarting"
 
-  // Desktop always drives the Tauri updater; a server only when it speaks the
-  // detached live-progress protocol (older ones would block on the legacy
-  // endpoint) and reports nothing in the way (an in-place update it already
-  // knows would fail), so anything else falls back to a "view release" link.
-  const canInstallInPlace =
-    usesTauriUpdater() ||
-    (selfUpdateSupported && liveProgress && !selfUpdateBlocker)
+  // Signed Fork desktop releases carry `inPlaceSupported: true` (matching
+  // `latest.json` + `.sig` verified by `tauri-plugin-updater`); older or
+  // unsigned Fork releases and server-mode Fork offers fall back to GitHub.
+  const canInstallInPlace = usesTauriUpdater()
+    ? !isExternalGitHubRelease(available) ||
+      Boolean(available?.inPlaceSupported)
+    : !isExternalGitHubRelease(available) &&
+      selfUpdateSupported &&
+      liveProgress &&
+      !selfUpdateBlocker
 
   const value = useMemo<UpdateContextValue>(
     () => ({
@@ -956,8 +1038,11 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       selfUpdateBlocker,
       canInstallInPlace,
       dismissedVersion,
+      upstreamAvailable,
+      dismissedUpstreamVersion,
       checkNow,
       dismissAvailable,
+      dismissUpstreamAvailable,
       refreshLocalStatus,
       startUpdate,
       restart,
@@ -983,8 +1068,11 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       selfUpdateBlocker,
       canInstallInPlace,
       dismissedVersion,
+      upstreamAvailable,
+      dismissedUpstreamVersion,
       checkNow,
       dismissAvailable,
+      dismissUpstreamAvailable,
       refreshLocalStatus,
       startUpdate,
       restart,
@@ -993,7 +1081,44 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   )
 
   return (
-    <UpdateContext.Provider value={value}>{children}</UpdateContext.Provider>
+    <>
+      <UpdateContext.Provider value={value}>{children}</UpdateContext.Provider>
+      <AlertDialog
+        open={restartConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open && !isRestarting) setRestartConfirm(null)
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("restartActiveSessionsTitle")}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {restartConfirm?.agents && restartConfirm.agents.length > 0
+                ? t("restartActiveSessionsDescription", {
+                    agents: restartConfirm.agents.join(", "),
+                  })
+                : t("restartActiveSessionsUnknownDescription")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isRestarting}>
+              {t("restartActiveSessionsCancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(event) => {
+                event.preventDefault()
+                setRestartConfirm(null)
+                void performDesktopRestart()
+              }}
+            >
+              {t("restartActiveSessionsConfirm")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
   )
 }
 

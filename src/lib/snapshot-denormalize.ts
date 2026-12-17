@@ -241,6 +241,7 @@ function denormalizeLiveMessage(
   toolMap: Map<string, ToolCallState>
 ): LocalLiveMessage {
   const startedAtMs = Date.parse(wire.started_at)
+  const turnErrorDetails = wire.turn_error_details?.trim()
   return {
     id: wire.id,
     role: wire.role === "tool" ? "tool" : "assistant",
@@ -255,6 +256,7 @@ function denormalizeLiveMessage(
             {
               type: "turn_error" as const,
               message: wire.turn_error,
+              ...(turnErrorDetails ? { details: turnErrorDetails } : {}),
               fromAgent: true,
             },
           ]

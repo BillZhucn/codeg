@@ -786,4 +786,200 @@ describe("APPLY_BACKGROUND_TASK_PROGRESS", () => {
     expect(useConversationRuntimeStore.getState()).toBe(before)
     expect(session(8)).toBeUndefined()
   })
+
+  it("drops a background assistant turn that duplicates a local assistant reply", () => {
+    actions().appendOptimisticTurn(
+      7,
+      {
+        id: "u-1",
+        role: "user",
+        blocks: [{ type: "text", text: "hi" }],
+        timestamp: "2026-07-07T03:47:00.000Z",
+      },
+      "tok-1"
+    )
+    // Promote a local assistant reply under a live id, then receive the same
+    // reply again from the background watcher under a watcher id.
+    actions().completeTurn(7, {
+      id: "msg-live-1",
+      role: "assistant",
+      content: [
+        { type: "text", text: "Same assistant answer\n\nSecond paragraph." },
+      ],
+      startedAt: Date.parse("2026-07-07T03:47:05.000Z"),
+    })
+    actions().applyBackgroundActivity(
+      7,
+      [
+        turn(
+          "bg-100-0",
+          "Same assistant answer Second paragraph.",
+          "2026-07-07T03:47:07.000Z"
+        ),
+        turn("bg-100-1", "Follow-up task output.", "2026-07-07T03:47:12.000Z"),
+      ],
+      100
+    )
+
+    const timeline = selectTimelineTurns(
+      useConversationRuntimeStore.getState(),
+      7
+    )
+    const assistantTexts = timeline
+      .filter((item) => item.turn.role === "assistant")
+      .map((item) =>
+        item.turn.blocks
+          .flatMap((b) => (b.type === "text" ? [b.text] : []))
+          .join("\n")
+      )
+    expect(assistantTexts).toEqual([
+      "Same assistant answer\n\nSecond paragraph.",
+      "Follow-up task output.",
+    ])
+  })
+
+  it("keeps an independent background reply 30s later with distinct source_turn_id and tool_use block", async () => {
+    mockGetFolderConversation.mockResolvedValueOnce(
+      detail({ transcript_watermark: 50 })
+    )
+    actions().fetchDetail(7)
+    await flushMicrotasks()
+
+    actions().appendOptimisticTurn(
+      7,
+      {
+        id: "live-1",
+        source_turn_id: "turn-1",
+        role: "assistant",
+        blocks: [{ type: "text", text: "Completed step." }],
+        timestamp: "2026-07-07T03:47:00.000Z",
+      },
+      "tok-1"
+    )
+    actions().completeTurn(7, null)
+
+    actions().applyBackgroundActivity(
+      7,
+      [
+        {
+          id: "bg-100-0",
+          source_turn_id: "turn-2",
+          role: "assistant",
+          blocks: [
+            { type: "text", text: "Completed step." },
+            {
+              type: "tool_use",
+              tool_use_id: "call_independent",
+              tool_name: "bash",
+              input_preview: null,
+            },
+          ],
+          timestamp: "2026-07-07T03:47:30.000Z",
+        },
+      ],
+      100
+    )
+
+    const timeline = selectTimelineTurns(
+      useConversationRuntimeStore.getState(),
+      7
+    )
+    expect(timeline.map((item) => item.turn.id)).toEqual(["live-1", "bg-100-0"])
+  })
+
+  it("keeps an independent background reply with matching prose 5 minutes later", async () => {
+    mockGetFolderConversation.mockResolvedValueOnce(
+      detail({ transcript_watermark: 50 })
+    )
+    actions().fetchDetail(7)
+    await flushMicrotasks()
+
+    actions().appendOptimisticTurn(
+      7,
+      turn("live-1", "Completed step.", "2026-07-07T03:47:00.000Z"),
+      "tok-1"
+    )
+    actions().completeTurn(7, null)
+
+    actions().applyBackgroundActivity(
+      7,
+      [turn("bg-100-0", "Completed step.", "2026-07-07T03:52:00.000Z")],
+      100
+    )
+
+    const timeline = selectTimelineTurns(
+      useConversationRuntimeStore.getState(),
+      7
+    )
+    expect(timeline.map((item) => item.turn.id)).toEqual(["live-1", "bg-100-0"])
+  })
+
+  it("keeps a background reply when its timestamp is missing", async () => {
+    mockGetFolderConversation.mockResolvedValueOnce(
+      detail({ transcript_watermark: 50 })
+    )
+    actions().fetchDetail(7)
+    await flushMicrotasks()
+
+    actions().appendOptimisticTurn(
+      7,
+      turn("live-1", "Completed step.", "2026-07-07T03:47:00.000Z"),
+      "tok-1"
+    )
+    actions().completeTurn(7, null)
+
+    actions().applyBackgroundActivity(
+      7,
+      [turn("bg-100-0", "Completed step.", "")],
+      100
+    )
+
+    const timeline = selectTimelineTurns(
+      useConversationRuntimeStore.getState(),
+      7
+    )
+    expect(timeline.map((item) => item.turn.id)).toEqual(["bg-100-0", "live-1"])
+  })
+
+  it("keeps a background reply with identical text when it carries an extra tool_use block", async () => {
+    mockGetFolderConversation.mockResolvedValueOnce(
+      detail({ transcript_watermark: 50 })
+    )
+    actions().fetchDetail(7)
+    await flushMicrotasks()
+
+    actions().appendOptimisticTurn(
+      7,
+      turn("live-1", "Completed step.", "2026-07-07T03:47:00.000Z"),
+      "tok-1"
+    )
+    actions().completeTurn(7, null)
+
+    actions().applyBackgroundActivity(
+      7,
+      [
+        {
+          id: "bg-100-0",
+          role: "assistant",
+          blocks: [
+            { type: "text", text: "Completed step." },
+            {
+              type: "tool_use",
+              tool_use_id: "call_extra",
+              tool_name: "read_file",
+              input_preview: null,
+            },
+          ],
+          timestamp: "2026-07-07T03:47:10.000Z",
+        },
+      ],
+      100
+    )
+
+    const timeline = selectTimelineTurns(
+      useConversationRuntimeStore.getState(),
+      7
+    )
+    expect(timeline.map((item) => item.turn.id)).toEqual(["live-1", "bg-100-0"])
+  })
 })

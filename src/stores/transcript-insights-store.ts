@@ -1,8 +1,15 @@
 import { create } from "zustand"
 
 import type { MessageNavEntry } from "@/components/message/conversation-message-nav"
-import type { DelegationCardSource } from "@/hooks/use-delegation-card-model"
 import type { FileChangeStat } from "@/lib/session-files"
+import {
+  EMPTY_SUB_AGENT_ITEMS,
+  sameSubAgentItem,
+  sameTranscriptSwarm,
+  subAgentItemKey,
+  type SessionSubAgentItem,
+  type TranscriptSwarmSummary,
+} from "@/lib/session-subagents"
 import type { PlanEntryInfo } from "@/lib/types"
 
 /**
@@ -60,6 +67,9 @@ export interface TranscriptInsightsActions {
   /** Scroll the transcript to a message, paging it in first when it sits
    *  above the loaded window. */
   selectNavEntry: (entry: MessageNavEntry) => void
+  /** Scroll the transcript to a user turn by id (or page it in through its
+   *  global outline `turnIndex`), even when `nav.entries` is not demanded. */
+  revealTurn?: (turnId: string, turnIndex: number | null) => void
   /** Fetch the outline of the messages above the window again. */
   retryEarlierNav: () => void
 }
@@ -67,6 +77,11 @@ export interface TranscriptInsightsActions {
 export interface TranscriptInsights {
   nav: TranscriptNavInsights
   plan: TranscriptPlanInsights
+  /** All sub-agents of the conversation (delegations, standalone sessions,
+   *  inline sub-agents, workflows), in launch order. */
+  subAgents?: readonly SessionSubAgentItem[]
+  /** Fallback Swarm roster extracted from Antigravity `swarm` tool calls. */
+  swarm?: TranscriptSwarmSummary | null
   /** Must keep its identity for as long as its publisher lives: a new object
    *  counts as a change. */
   actions: TranscriptInsightsActions
@@ -122,37 +137,6 @@ function samePlanEntry(a: PlanEntryInfo, b: PlanEntryInfo): boolean {
   )
 }
 
-function sameMeta(
-  a: Record<string, unknown> | null | undefined,
-  b: Record<string, unknown> | null | undefined
-): boolean {
-  if (a === b) return true
-  if (a == null || b == null) return a == null && b == null
-  // Small JSON snapshots; a streaming reply re-adapts its parts on every batch,
-  // so equal content routinely arrives as a new object.
-  try {
-    return JSON.stringify(a) === JSON.stringify(b)
-  } catch {
-    return false
-  }
-}
-
-function sameDelegationSource(
-  a: DelegationCardSource,
-  b: DelegationCardSource
-): boolean {
-  return (
-    a === b ||
-    (a.parentToolUseId === b.parentToolUseId &&
-      (a.taskIdHint ?? null) === (b.taskIdHint ?? null) &&
-      (a.input ?? null) === (b.input ?? null) &&
-      (a.output ?? null) === (b.output ?? null) &&
-      (a.errorText ?? null) === (b.errorText ?? null) &&
-      a.state === b.state &&
-      sameMeta(a.meta, b.meta))
-  )
-}
-
 function sameNavEntry(a: MessageNavEntry, b: MessageNavEntry): boolean {
   return (
     a === b ||
@@ -166,7 +150,7 @@ function sameNavEntry(a: MessageNavEntry, b: MessageNavEntry): boolean {
       a.deletions === b.deletions &&
       a.hasChanges === b.hasChanges &&
       sameList(a.files, b.files, sameFile) &&
-      sameList(a.subAgents, b.subAgents, sameDelegationSource))
+      sameList(a.subAgents, b.subAgents, sameSubAgentItem))
   )
 }
 
@@ -249,8 +233,8 @@ function updateNavEntry(
   const subAgents = mergeKeyedList(
     old.subAgents,
     entry.subAgents,
-    (source) => source.parentToolUseId,
-    sameDelegationSource
+    subAgentItemKey,
+    sameSubAgentItem
   )
   return { ...entry, files, subAgents }
 }
@@ -315,10 +299,46 @@ export function mergeTranscriptInsights(
   if (prev == null || prev === next) return next
   const nav = mergeNav(prev.nav, next.nav)
   const plan = mergePlan(prev.plan, next.plan)
-  if (nav === prev.nav && plan === prev.plan && next.actions === prev.actions) {
+  const hasSubAgents =
+    prev.subAgents !== undefined || next.subAgents !== undefined
+  const prevSubAgents = prev.subAgents ?? EMPTY_SUB_AGENT_ITEMS
+  const nextSubAgents = next.subAgents ?? EMPTY_SUB_AGENT_ITEMS
+  const subAgents = hasSubAgents
+    ? mergeKeyedList(
+        prevSubAgents,
+        nextSubAgents,
+        subAgentItemKey,
+        sameSubAgentItem
+      )
+    : undefined
+  const sameSubAgents = !hasSubAgents
+    ? true
+    : prev.subAgents !== undefined && subAgents === prev.subAgents
+  const hasSwarm = prev.swarm !== undefined || next.swarm !== undefined
+  const swarm = hasSwarm
+    ? sameTranscriptSwarm(prev.swarm ?? null, next.swarm ?? null)
+      ? prev.swarm
+      : (next.swarm ?? null)
+    : undefined
+  const sameSwarm = !hasSwarm
+    ? true
+    : prev.swarm !== undefined && swarm === prev.swarm
+  if (
+    nav === prev.nav &&
+    plan === prev.plan &&
+    sameSubAgents &&
+    sameSwarm &&
+    next.actions === prev.actions
+  ) {
     return prev
   }
-  return { nav, plan, actions: next.actions }
+  return {
+    nav,
+    plan,
+    ...(hasSubAgents ? { subAgents } : {}),
+    ...(hasSwarm ? { swarm } : {}),
+    actions: next.actions,
+  }
 }
 
 /** Publish (or update) a conversation's insights. The latest publisher owns

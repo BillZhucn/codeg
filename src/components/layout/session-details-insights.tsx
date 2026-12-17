@@ -1,9 +1,19 @@
 "use client"
 
-import { useCallback, useEffect, useState, type ReactNode } from "react"
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 import {
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
+  ArrowUpRightIcon,
+  BotIcon,
   Check,
   ChevronDown,
   ListChecks,
@@ -11,19 +21,29 @@ import {
   MessageCircleQuestionMark,
   MessageCirclePlus,
   MessagesSquare,
+  RefreshCw,
   ShieldCheck,
   Unlink,
+  Users,
 } from "lucide-react"
 
 import { AgentIcon } from "@/components/agent-icon"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
 import { useDetachAskConversation } from "@/components/conversations/use-detach-ask-conversation"
-import { MessageNavList } from "@/components/message/conversation-message-nav"
+import { RailIcon } from "@/components/message/activity/rail-icon"
+import { StatusFigure } from "@/components/message/activity/step-visuals"
+import {
+  MessageNavList,
+  SubAgentItemRow,
+} from "@/components/message/conversation-message-nav"
 import { useIdentityAssistant } from "@/components/message/delegation-identity"
 import { BotAvatar } from "@/components/personal-agent/bot-avatar"
 import { getPriorityKey, getStatusKey } from "@/components/message/plan-card"
 import { SelectionAskComposer } from "@/components/message/selection-ask-composer"
 import { SessionViewerHost } from "@/components/message/session-viewer-host"
+import { useSessionViewerHost } from "@/components/message/session-viewer-host-context"
+import { SwarmStatusBadge } from "@/components/message/swarm-board-drawer"
+import { Badge } from "@/components/ui/badge"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -38,10 +58,25 @@ import {
   useLinkedConversations,
   type LinkedConversationKind,
 } from "@/hooks/use-ask-conversations"
+import { useAntigravitySwarmBoard } from "@/hooks/use-antigravity-swarm-board"
+import { useChildSubAgentConversations } from "@/hooks/use-child-subagent-conversations"
+import type { StepStatus } from "@/lib/activity/types"
+import { shortAgentId } from "@/lib/collab-tool"
 import { formatConversationTitle } from "@/lib/conversation-title"
-import { useSessionDetailsSectionOpen } from "@/lib/session-details-prefs"
+import {
+  useSessionDetailsMessageNavOrder,
+  useSessionDetailsSectionOpen,
+} from "@/lib/session-details-prefs"
+import {
+  dedupeDbChildSubAgents,
+  EMPTY_SUB_AGENT_ITEMS,
+  mergeConversationSubAgents,
+  subAgentItemKey,
+  type TranscriptSwarmSummary,
+} from "@/lib/session-subagents"
 import type {
   AgentType,
+  AntigravitySwarmBoard,
   ConversationStatus,
   DbConversationSummary,
   PlanEntryInfo,
@@ -73,6 +108,10 @@ interface SessionDetailsInsightsProps {
   /** The active tab's persisted conversation id — what its ask and check
    *  conversations are linked to. */
   dbConversationId: number | null
+  /** Agent owning the active session (used for Antigravity `/swarm` state). */
+  agentType?: AgentType | null
+  /** External native session id on disk (used for Antigravity `/swarm` dir). */
+  externalId?: string | null
   /** Where a question asked from the ask section goes; `null` while the
    *  conversation has nowhere to open one (no folder known yet). */
   askTarget?: SessionDetailsAskTarget | null
@@ -108,13 +147,58 @@ interface SessionDetailsInsightsProps {
 export function SessionDetailsInsights({
   conversationId,
   dbConversationId,
+  agentType = null,
+  externalId = null,
   askTarget = null,
   active,
 }: SessionDetailsInsightsProps) {
+  const swarmSessionId =
+    agentType === "antigravity" && externalId ? externalId : null
+  const transcriptSwarm = useTranscriptInsightsPart(
+    conversationId,
+    (i) => i.swarm ?? null
+  )
+  const roundRunning = useTranscriptInsightsPart(conversationId, (i) =>
+    Boolean(i.nav.running)
+  )
+  const liveHint = Boolean(roundRunning)
+  const {
+    board: swarmBoard,
+    refreshing: swarmRefreshing,
+    refresh: refreshSwarm,
+  } = useAntigravitySwarmBoard({
+    sessionId: swarmSessionId,
+    active: active && swarmSessionId != null,
+    liveHint,
+    postsLimit: 0,
+  })
+  const swarmSessionIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const member of swarmBoard?.members ?? []) {
+      if (member.conversation_id && member.conversation_id !== swarmSessionId) {
+        ids.add(member.conversation_id)
+      }
+    }
+    return ids
+  }, [swarmBoard, swarmSessionId])
+
   return (
     // The sections are the tab's own children, spaced like the rest of it.
-    <SessionViewerHost>
+    <SessionViewerHost conversationId={conversationId}>
       <PlanSection conversationId={conversationId} />
+      <SwarmSection
+        swarmSessionId={swarmSessionId}
+        board={swarmBoard}
+        transcriptSwarm={transcriptSwarm}
+        refreshing={swarmRefreshing}
+        liveHint={liveHint}
+        onRefresh={() => void refreshSwarm()}
+      />
+      <SubAgentsSection
+        conversationId={conversationId}
+        dbConversationId={dbConversationId}
+        excludeSessionIds={swarmSessionIds}
+      />
       <LinkedConversationsSection
         kind="ask"
         parentConversationId={dbConversationId}
@@ -146,6 +230,7 @@ function InsightsSection({
   open,
   onOpenChange,
   sticky = false,
+  headerAction,
   children,
 }: {
   icon: ReactNode
@@ -154,13 +239,14 @@ function InsightsSection({
   open: boolean
   onOpenChange: (open: boolean) => void
   sticky?: boolean
+  headerAction?: ReactNode
   children: ReactNode
 }) {
   return (
     <section className={cn("min-w-0 py-1.5", open && "pb-3")}>
       <h3
         className={cn(
-          "min-w-0",
+          "flex min-w-0 items-center gap-1",
           sticky && cn("ws-surface sticky top-0 z-10", SESSION_DETAILS_GUTTER)
         )}
       >
@@ -168,7 +254,7 @@ function InsightsSection({
           type="button"
           aria-expanded={open}
           onClick={() => onOpenChange(!open)}
-          className="group/section flex h-9 w-full min-w-0 items-center gap-2 rounded-md text-start outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+          className="group/section flex h-9 min-w-0 flex-1 items-center gap-2 rounded-md text-start outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
         >
           <span
             aria-hidden="true"
@@ -194,6 +280,7 @@ function InsightsSection({
             )}
           />
         </button>
+        {headerAction}
       </h3>
       {children}
     </section>
@@ -329,6 +416,438 @@ function PlanSection({ conversationId }: { conversationId: number | null }) {
       <PlanProgress entries={plan.entries} />
       {steps.length > 0 && (
         <PlanSteps entries={steps} streaming={plan.streaming} />
+      )}
+    </InsightsSection>
+  )
+}
+
+function dbChildStepStatus(status: string): StepStatus {
+  switch (status) {
+    case "in_progress":
+    case "running":
+      return "running"
+    case "error":
+    case "failed":
+      return "failed"
+    case "cancelled":
+    case "canceled":
+      return "cancelled"
+    default:
+      return "succeeded"
+  }
+}
+
+function DbChildSubAgentRow({
+  conversation,
+}: {
+  conversation: DbConversationSummary
+}) {
+  const t = useTranslations("Folder.chat.delegation")
+  const tActivity = useTranslations("Folder.chat.activity")
+  const viewerHost = useSessionViewerHost()
+  const title =
+    formatConversationTitle(conversation.title) ||
+    (conversation.external_id
+      ? `#${shortAgentId(conversation.external_id)}`
+      : t("unknownAgent"))
+  const stepStatus = dbChildStepStatus(conversation.status)
+  const openable = viewerHost != null
+
+  const statusWord =
+    stepStatus === "running" ? (
+      t("status.running")
+    ) : stepStatus === "failed" ? (
+      <StatusFigure status="failed" />
+    ) : stepStatus === "cancelled" ? (
+      <StatusFigure status="cancelled" />
+    ) : (
+      tActivity("metric.done")
+    )
+
+  const body = (
+    <>
+      <span
+        aria-hidden="true"
+        className="flex h-5 w-5 shrink-0 items-center justify-center"
+      >
+        <RailIcon
+          glyph={<LinkedRowIcon conversation={conversation} />}
+          status={stepStatus}
+          label={tActivity("kind.agent")}
+        />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="flex h-5 min-w-0 items-center gap-1.5 text-xs">
+          <span
+            dir="auto"
+            className="min-w-0 truncate font-semibold text-foreground transition-colors group-hover/agent:text-primary"
+          >
+            {title}
+          </span>
+          <span className="ms-auto shrink-0 text-2xs text-muted-foreground">
+            {statusWord}
+          </span>
+          <span className="flex w-3.5 shrink-0 justify-center">
+            {openable ? (
+              <ArrowUpRightIcon
+                aria-hidden="true"
+                className="size-3.5 text-muted-foreground transition-colors group-hover/agent:text-primary rtl:-scale-x-100"
+              />
+            ) : null}
+          </span>
+        </span>
+      </span>
+    </>
+  )
+
+  const line = "flex w-full min-w-0 items-start gap-2 rounded-lg py-1"
+  if (openable) {
+    return (
+      <button
+        type="button"
+        data-testid="session-sub-agent-child"
+        title={t("openDetail")}
+        onClick={() =>
+          viewerHost.open({ kind: "childConversation", conversation })
+        }
+        className={cn(
+          line,
+          "group/agent text-start outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        )}
+      >
+        {body}
+      </button>
+    )
+  }
+  return (
+    <div data-testid="session-sub-agent-child" className={line}>
+      {body}
+    </div>
+  )
+}
+
+function SwarmSection({
+  swarmSessionId,
+  board,
+  transcriptSwarm,
+  refreshing,
+  liveHint,
+  onRefresh,
+}: {
+  swarmSessionId: string | null
+  board: AntigravitySwarmBoard | null
+  transcriptSwarm: TranscriptSwarmSummary | null
+  refreshing: boolean
+  liveHint: boolean
+  onRefresh: () => void
+}) {
+  const t = useTranslations("Folder.chat.swarmBoard")
+  const viewerHost = useSessionViewerHost()
+  const [open, setOpen] = useSessionDetailsSectionOpen("swarm")
+
+  const displayMembers = useMemo(() => {
+    if (board && board.members.length > 0) {
+      return board.members.map((member) => ({
+        name: member.name,
+        conversationId: member.conversation_id,
+        role: member.role,
+        status: member.status,
+        model: member.model,
+        task: board.plan?.tasks[member.name] ?? null,
+      }))
+    }
+    if (transcriptSwarm && transcriptSwarm.members.length > 0) {
+      return transcriptSwarm.members.map((member) => ({
+        name: member.name,
+        conversationId: null as string | null,
+        role: "worker",
+        status: member.status,
+        model: member.model,
+        task: member.brief,
+      }))
+    }
+    return []
+  }, [board, transcriptSwarm])
+
+  if (board == null && transcriptSwarm == null) return null
+
+  const activeCount = displayMembers.filter(
+    (m) => m.status === "working" || m.status === "waiting"
+  ).length
+  const title = board?.title || transcriptSwarm?.title || t("title")
+  const summary =
+    activeCount > 0
+      ? t("activeSummary", {
+          active: activeCount,
+          total: displayMembers.length,
+        })
+      : t("memberCount", { count: displayMembers.length })
+
+  const headerAction = swarmSessionId ? (
+    <div className="flex shrink-0 items-center gap-0.5">
+      <button
+        type="button"
+        data-testid="swarm-section-refresh"
+        onClick={onRefresh}
+        disabled={refreshing}
+        aria-label={t("refresh")}
+        title={t("refresh")}
+        className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50"
+      >
+        <RefreshCw
+          aria-hidden="true"
+          className={cn("size-3.5", refreshing && "animate-spin")}
+        />
+      </button>
+      {board != null && viewerHost ? (
+        <button
+          type="button"
+          data-testid="swarm-open-board"
+          onClick={() =>
+            viewerHost.open({
+              kind: "swarmBoard",
+              sessionId: swarmSessionId,
+              liveHint,
+            })
+          }
+          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-2xs font-medium text-muted-foreground outline-none transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        >
+          <span>{t("openBoard")}</span>
+          <ArrowUpRightIcon
+            aria-hidden="true"
+            className="size-3 rtl:-scale-x-100"
+          />
+        </button>
+      ) : null}
+    </div>
+  ) : null
+
+  return (
+    <InsightsSection
+      icon={<Users />}
+      title={title}
+      summary={summary}
+      open={open}
+      onOpenChange={setOpen}
+      headerAction={headerAction}
+    >
+      {open && (
+        <div
+          data-testid="swarm-section-body"
+          className="ws-msg-scope max-h-72 space-y-px overflow-y-auto overscroll-contain"
+        >
+          {board == null && transcriptSwarm != null ? (
+            <p className="pb-1 text-2xs text-muted-foreground">
+              {t("fallbackRosterHint")}
+            </p>
+          ) : null}
+          {displayMembers.map((member) => {
+            const canOpen = Boolean(
+              viewerHost &&
+              member.conversationId &&
+              member.conversationId !== swarmSessionId
+            )
+            const stepStatus: StepStatus =
+              member.status === "working" || member.status === "waiting"
+                ? "running"
+                : "succeeded"
+            const isCoordinator = member.role.toLowerCase() === "coordinator"
+
+            const body = (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="flex h-5 w-5 shrink-0 items-center justify-center"
+                >
+                  <RailIcon
+                    glyph={
+                      <AgentIcon agentType="antigravity" className="size-4" />
+                    }
+                    status={stepStatus}
+                    label={member.name}
+                  />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex h-5 min-w-0 items-center gap-1.5 text-xs">
+                    <span
+                      dir="auto"
+                      className={cn(
+                        "min-w-0 truncate font-semibold text-foreground",
+                        canOpen &&
+                          "transition-colors group-hover/swarm:text-primary"
+                      )}
+                    >
+                      {member.name}
+                    </span>
+                    {isCoordinator ? (
+                      <Badge
+                        variant="secondary"
+                        className="h-4 px-1 text-[10px]"
+                      >
+                        {t("role.coordinator")}
+                      </Badge>
+                    ) : null}
+                    {member.model ? (
+                      <span
+                        title={member.model}
+                        className="hidden max-w-28 truncate font-mono text-2xs text-muted-foreground sm:inline"
+                      >
+                        {member.model}
+                      </span>
+                    ) : null}
+                    <span className="ms-auto shrink-0">
+                      <SwarmStatusBadge status={member.status} />
+                    </span>
+                    <span className="flex w-3.5 shrink-0 justify-center">
+                      {canOpen ? (
+                        <ArrowUpRightIcon
+                          aria-hidden="true"
+                          className="size-3.5 text-muted-foreground transition-colors group-hover/swarm:text-primary rtl:-scale-x-100"
+                        />
+                      ) : null}
+                    </span>
+                  </span>
+                  {member.task ? (
+                    <span
+                      dir="auto"
+                      className="block truncate text-2xs text-muted-foreground"
+                    >
+                      {member.task}
+                    </span>
+                  ) : null}
+                </span>
+              </>
+            )
+
+            const rowClass =
+              "flex w-full min-w-0 items-start gap-2 rounded-lg py-1"
+            return canOpen ? (
+              <button
+                key={member.name}
+                type="button"
+                data-testid={`swarm-member-${member.name}`}
+                title={t("openTranscript")}
+                onClick={() =>
+                  viewerHost?.open({
+                    kind: "agentSession",
+                    sessionId: member.conversationId!,
+                    agentType: "antigravity",
+                    subagentType: member.name,
+                    description: member.model ?? member.task,
+                    ...(swarmSessionId ? { swarmSessionId } : {}),
+                    live:
+                      member.status === "working" ||
+                      member.status === "waiting",
+                  })
+                }
+                className={cn(
+                  rowClass,
+                  "group/swarm text-start outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                )}
+              >
+                {body}
+              </button>
+            ) : (
+              <div
+                key={member.name}
+                data-testid={`swarm-member-${member.name}`}
+                className={rowClass}
+              >
+                {body}
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </InsightsSection>
+  )
+}
+
+/**
+ * Unified conversation-level list of every sub-agent spawned or linked under
+ * this session — combining transcript sub-agent calls (Codex, Claude Code,
+ * Antigravity `invoke_subagent` / `run_workflow`, Grok, `codeg-mcp`
+ * delegations) with persisted DB child conversations (`parent_id` linked,
+ * including legacy or re-parented sub-agent sessions).
+ */
+function SubAgentsSection({
+  conversationId,
+  dbConversationId,
+  excludeSessionIds,
+}: {
+  conversationId: number | null
+  dbConversationId: number | null
+  excludeSessionIds?: ReadonlySet<string>
+}) {
+  const t = useTranslations("Folder.chat.subAgentOverlay")
+  const tNav = useTranslations("Folder.chat.messageNav")
+  const publishedSubAgents = useTranscriptInsightsPart(
+    conversationId,
+    (i) => i.subAgents ?? null
+  )
+  const nav = useTranscriptInsightsPart(conversationId, (i) => i.nav)
+  const actions = useTranscriptInsightsPart(conversationId, (i) => i.actions)
+  const dbChildren = useChildSubAgentConversations(dbConversationId)
+  const [open, setOpen] = useSessionDetailsSectionOpen("subAgents")
+
+  const transcriptItems = useMemo(() => {
+    if (publishedSubAgents && publishedSubAgents.length > 0) {
+      return mergeConversationSubAgents(publishedSubAgents)
+    }
+    if (nav && nav.entries.length > 0) {
+      const fromNav = nav.entries.flatMap((entry) => entry.subAgents)
+      return fromNav.length > 0 ? mergeConversationSubAgents(fromNav) : []
+    }
+    return EMPTY_SUB_AGENT_ITEMS
+  }, [publishedSubAgents, nav])
+
+  const extraDbChildren = useMemo(() => {
+    const deduped = dedupeDbChildSubAgents(transcriptItems, dbChildren)
+    if (!excludeSessionIds || excludeSessionIds.size === 0) return deduped
+    return deduped.filter(
+      (child) => !child.external_id || !excludeSessionIds.has(child.external_id)
+    )
+  }, [transcriptItems, dbChildren, excludeSessionIds])
+
+  const handleRevealTurn = useCallback(
+    (turnId: string | null | undefined, turnIndex?: number | null) => {
+      if (!turnId || !actions) return
+      const entry = nav?.entries.find(
+        (candidate) => candidate.turnId === turnId
+      )
+      if (entry) {
+        actions.selectNavEntry(entry)
+        return
+      }
+      actions.revealTurn?.(turnId, turnIndex ?? null)
+    },
+    [nav, actions]
+  )
+
+  const totalCount = transcriptItems.length + extraDbChildren.length
+  if (totalCount === 0) return null
+
+  return (
+    <InsightsSection
+      icon={<BotIcon />}
+      title={t("title")}
+      summary={tNav("subAgentCount", { count: totalCount })}
+      open={open}
+      onOpenChange={setOpen}
+    >
+      {open && (
+        <div className="ws-msg-scope max-h-72 space-y-px overflow-y-auto overscroll-contain">
+          {transcriptItems.map((item) => (
+            <SubAgentItemRow
+              key={subAgentItemKey(item)}
+              item={item}
+              onRevealTurn={handleRevealTurn}
+            />
+          ))}
+          {extraDbChildren.map((child) => (
+            <DbChildSubAgentRow key={`db-${child.id}`} conversation={child} />
+          ))}
+        </div>
       )}
     </InsightsSection>
   )
@@ -670,6 +1189,7 @@ function MessageNavSection({
   const nav = useTranscriptInsightsPart(conversationId, (i) => i.nav)
   const actions = useTranscriptInsightsPart(conversationId, (i) => i.actions)
   const [open, setOpen] = useSessionDetailsSectionOpen("messageNav")
+  const [order, setOrder] = useSessionDetailsMessageNavOrder()
   const count = nav?.count ?? 0
   // Ask the transcript for the rows only while they are on screen: building
   // them parses every turn's diffs.
@@ -679,6 +1199,24 @@ function MessageNavSection({
     return demandTranscriptNav(conversationId)
   }, [showRows, conversationId])
   if (nav == null || actions == null || count === 0) return null
+  const sortLabel =
+    order === "desc" ? t("sortNewestFirst") : t("sortOldestFirst")
+  const sortToggle = open ? (
+    <button
+      type="button"
+      data-testid="message-nav-order-toggle"
+      onClick={() => setOrder(order === "desc" ? "asc" : "desc")}
+      aria-label={sortLabel}
+      title={sortLabel}
+      className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
+    >
+      {order === "desc" ? (
+        <ArrowDownWideNarrow aria-hidden="true" className="size-3.5" />
+      ) : (
+        <ArrowUpNarrowWide aria-hidden="true" className="size-3.5" />
+      )}
+    </button>
+  ) : null
   return (
     <InsightsSection
       icon={<MessagesSquare />}
@@ -686,6 +1224,7 @@ function MessageNavSection({
       summary={t("total", { count })}
       open={open}
       onOpenChange={setOpen}
+      headerAction={sortToggle}
       sticky
     >
       {open && (
@@ -694,6 +1233,7 @@ function MessageNavSection({
           // conversations.
           key={conversationId}
           entries={nav.entries}
+          order={order}
           onSelect={actions.selectNavEntry}
           revealingTurnId={nav.revealingTurnId}
           currentTurnId={nav.currentTurnId}

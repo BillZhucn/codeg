@@ -36,10 +36,35 @@ use super::sources::{
     grok::GrokLocation, kimi::KimiLocation, opencode::OpenCodeLocation, pi::PiLocation, Attempt,
 };
 
+/// Active Codeg Claude Code connections. Held for each live Claude session
+/// so usage-limits background refresh does not race its CLI over `.credentials.json`.
+static ACTIVE_CLAUDE_SESSIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Debug)]
+pub struct ClaudeSessionGuard;
+
+impl Drop for ClaudeSessionGuard {
+    fn drop(&mut self) {
+        ACTIVE_CLAUDE_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+pub fn register_claude_session() -> ClaudeSessionGuard {
+    ACTIVE_CLAUDE_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    ClaudeSessionGuard
+}
+
+pub fn has_active_claude_session() -> bool {
+    ACTIVE_CLAUDE_SESSIONS.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
 pub const UPDATED_EVENT: &str = "usage-limits://updated";
 /// Claude's OAuth usage endpoint has the tightest budget of all.
 const CLAUDE_MIN_INTERVAL_MINS: i64 = 5;
 const CLAUDE_MIN_AUTO_INTERVAL_MINS: u32 = 15;
+const ANTIGRAVITY_MIN_INTERVAL_SECS: i64 = 20;
+const ANTIGRAVITY_TURN_DEBOUNCE_SECS: i64 = 35;
 const MIN_INTERVAL_SECS: i64 = 60;
 /// Session figures kept for a location the page has not listed yet.
 const STASH_LIMIT: usize = 32;
@@ -106,6 +131,9 @@ pub(in crate::usage_limits) struct Entry {
     listed: bool,
     /// When the running read started.
     fetch_started: Option<DateTime<Utc>>,
+    /// `gate.last_attempt` prior to starting the current in-flight read, so
+    /// local-only credential misses do not consume the remote API cooldown.
+    prev_last_attempt: Option<DateTime<Utc>>,
     /// When a session of this login last reported each window, changed
     /// figures or not, by window id: a read that was out meanwhile folds back
     /// only those (`apply_attempt`), not every window it would otherwise
@@ -153,6 +181,7 @@ impl Entry {
             target: found.target,
             listed: true,
             fetch_started: None,
+            prev_last_attempt: None,
             passive_windows: HashMap::new(),
             listing: 0,
             extension_accounts: Vec::new(),
@@ -419,7 +448,7 @@ async fn discover_agent(
                     (
                         location.report_id(),
                         Target::Antigravity(location),
-                        RefreshMode::Manual,
+                        RefreshMode::Auto,
                     )
                 }
                 UsageSource::Kimi => {
@@ -546,6 +575,8 @@ fn interval(settings: &UsageLimitsSettings, target: &Target) -> Duration {
 fn min_interval(target: &Target) -> Duration {
     if target.is_claude() {
         Duration::minutes(CLAUDE_MIN_INTERVAL_MINS)
+    } else if matches!(target, Target::Antigravity(_)) {
+        Duration::seconds(ANTIGRAVITY_MIN_INTERVAL_SECS)
     } else {
         Duration::seconds(MIN_INTERVAL_SECS)
     }
@@ -595,10 +626,14 @@ pub(in crate::usage_limits) fn sync_entries(state: &mut State, found: Vec<Discov
 /// Whether `entry` should be read now. `manual` skips only the schedule —
 /// never the minimum interval or a wait (plan §7).
 fn due(entry: &Entry, settings: &UsageLimitsSettings, now: DateTime<Utc>, manual: bool) -> bool {
-    if !entry.listed
-        || entry.report.fetching
-        || !entry.gate.may_attempt(now, min_interval(&entry.target))
-    {
+    let allowed = if manual {
+        entry
+            .gate
+            .may_attempt_after_local_failure(now, min_interval(&entry.target))
+    } else {
+        entry.gate.may_attempt(now, min_interval(&entry.target))
+    };
+    if !entry.listed || entry.report.fetching || !allowed {
         return false;
     }
     if manual {
@@ -623,6 +658,7 @@ fn apply_attempt(
     entry.report.fetching = false;
     entry.report.checked_at = Some(now);
     let started = entry.fetch_started.take();
+    let prev_last_attempt = entry.prev_last_attempt.take();
     // Another login than the figures' own: they are not this account's, and
     // are not kept as "last known" either.
     if attempt.fingerprint != entry.fingerprint {
@@ -684,10 +720,21 @@ fn apply_attempt(
             }
         }
         Err(failure) => {
+            let is_local_credential_miss = !failure.claude_rate_limited
+                && failure.retry_after_secs == 0
+                && matches!(
+                    failure.problem,
+                    UsageProblem::NotSignedIn | UsageProblem::Expired { .. }
+                );
             let until = if failure.claude_rate_limited {
                 entry
                     .gate
                     .claude_rate_limited(now, failure.retry_after_secs)
+            } else if is_local_credential_miss {
+                entry.gate.last_attempt = prev_last_attempt;
+                entry
+                    .gate
+                    .local_failed(now, interval(settings, &entry.target))
             } else {
                 entry.gate.failed(
                     now,
@@ -804,11 +851,16 @@ fn apply_passive(
         _ => return rejected,
     }
     entry.passive_windows.insert(window.id.clone(), now);
-    let changed = match &mut entry.report.state {
+    let mut promoted_figures = None;
+    let merged = match &mut entry.report.state {
         UsageState::Available(figures) => merge_window(figures, window, now),
-        UsageState::Unavailable { last, .. } => {
+        UsageState::Unavailable { problem, last } => {
             let figures = last.get_or_insert_with(UsageFigures::default);
-            merge_window(figures, window, now)
+            let merged = merge_window(figures, window, now);
+            if matches!(problem, UsageProblem::Expired { .. }) {
+                promoted_figures = Some(std::mem::take(figures));
+            }
+            merged
         }
         UsageState::NotFetched => {
             let mut figures = UsageFigures::default();
@@ -816,6 +868,14 @@ fn apply_passive(
             entry.report.state = UsageState::Available(figures);
             true
         }
+    };
+    let changed = if let Some(figures) = promoted_figures {
+        entry.report.state = UsageState::Available(figures);
+        entry.report.retry_at = None;
+        entry.gate.succeeded();
+        true
+    } else {
+        merged
     };
     if changed {
         entry.report.live_at = Some(now);
@@ -894,6 +954,7 @@ pub async fn refresh(
             if !due(entry, &settings, now, manual) || all_off(&entry.report.agents, &settings) {
                 continue;
             }
+            entry.prev_last_attempt = entry.gate.last_attempt;
             entry.gate.started(now);
             entry.fetch_started = Some(now);
             entry.report.fetching = true;
@@ -901,39 +962,150 @@ pub async fn refresh(
         }
         (settings, started)
     };
-    for (id, target, listing) in &started {
-        let id = id.clone();
-        let target = target.clone();
-        let listing = *listing;
-        let emitter = emitter.clone();
-        let settings = settings.clone();
-        tokio::spawn(async move {
-            // An extension's answer counts only while the activation asked
-            // is still current (extensions plan §8.5): taken now, checked
-            // where the answer is folded in.
-            let ticket = ticket_for(&target);
-            let outcome = read(&target).await;
-            let fold = |outcome: ReadOutcome| fold_read(&id, &target, listing, outcome, &settings);
-            let folded = match &ticket {
-                None => {
-                    fold(outcome);
-                    true
-                }
-                Some(ticket) => {
-                    sources::extensions::commit_read(ticket, Box::new(move || fold(outcome)))
-                }
-            };
-            if !folded {
-                // Stale: it only ends the read.
-                fold(None);
-            }
-            emit(&emitter);
-        });
+    let started_any = !started.is_empty();
+    for (id, target, listing) in started {
+        spawn_read(id, target, listing, settings.clone(), emitter.clone());
     }
-    if !started.is_empty() {
+    if started_any {
         emit(emitter);
     }
     snapshot_of(&mut lock())
+}
+
+fn spawn_read(
+    id: String,
+    target: Target,
+    listing: u64,
+    settings: UsageLimitsSettings,
+    emitter: EventEmitter,
+) {
+    tokio::spawn(async move {
+        // An extension's answer counts only while the activation asked
+        // is still current (extensions plan §8.5): taken now, checked
+        // where the answer is folded in.
+        let ticket = ticket_for(&target);
+        let outcome = read(&target).await;
+        let fold = |outcome: ReadOutcome| fold_read(&id, &target, listing, outcome, &settings);
+        let folded = match &ticket {
+            None => {
+                fold(outcome);
+                true
+            }
+            Some(ticket) => {
+                sources::extensions::commit_read(ticket, Box::new(move || fold(outcome)))
+            }
+        };
+        if !folded {
+            // Stale: it only ends the read.
+            fold(None);
+        }
+        emit(&emitter);
+    });
+}
+
+fn should_refresh_antigravity_after_turn(
+    entry: &Entry,
+    settings: &UsageLimitsSettings,
+    now: DateTime<Utc>,
+) -> bool {
+    if !settings.enabled
+        || !entry.listed
+        || entry.report.fetching
+        || all_off(&entry.report.agents, settings)
+        || entry.report.refresh == RefreshMode::Manual
+        || !matches!(entry.target, Target::Antigravity(_))
+        || !entry.gate.may_attempt(now, min_interval(&entry.target))
+    {
+        return false;
+    }
+    let debounce = Duration::seconds(ANTIGRAVITY_TURN_DEBOUNCE_SECS);
+    let recent_attempt = entry
+        .gate
+        .last_attempt
+        .is_some_and(|at| now - at < debounce);
+    let recent_success = entry
+        .report
+        .succeeded_at
+        .is_some_and(|at| now - at < debounce);
+    !recent_attempt && !recent_success
+}
+
+/// Trigger an asynchronous debounced `agy usage --json` read when an
+/// Antigravity turn finishes so status bar figures stay fresh without idle
+/// polling.
+pub fn notify_antigravity_turn_completed(
+    location: &AntigravityLocation,
+    emitter: &EventEmitter,
+) {
+    let id = location.report_id();
+    let now = Utc::now();
+    let start = {
+        let mut state = lock();
+        let settings = state.settings.clone().unwrap_or_default();
+        let Some(entry) = state.entries.get_mut(&id) else {
+            return;
+        };
+        if !should_refresh_antigravity_after_turn(entry, &settings, now) {
+            return;
+        }
+        entry.prev_last_attempt = entry.gate.last_attempt;
+        entry.gate.started(now);
+        entry.fetch_started = Some(now);
+        entry.report.fetching = true;
+        (entry.target.clone(), entry.listing, settings)
+    };
+    emit(emitter);
+    spawn_read(id, start.0, start.1, start.2, emitter.clone());
+}
+
+fn should_refresh_claude_after_turn(
+    entry: &Entry,
+    settings: &UsageLimitsSettings,
+    now: DateTime<Utc>,
+) -> bool {
+    if !settings.enabled
+        || !entry.listed
+        || entry.report.fetching
+        || all_off(&entry.report.agents, settings)
+        || !matches!(entry.target, Target::Claude(_))
+        || !matches!(
+            entry.report.state,
+            UsageState::Unavailable {
+                problem: UsageProblem::Expired { .. },
+                ..
+            } | UsageState::NotFetched
+        )
+    {
+        return false;
+    }
+    entry
+        .gate
+        .may_attempt_after_local_failure(now, min_interval(&entry.target))
+}
+
+/// Re-read Claude credentials immediately after a Claude Code turn ends when
+/// the report is still stuck at `Expired` or `NotFetched`, so a token the CLI
+/// renewed mid-turn clears the warning right away.
+pub fn notify_claude_turn_completed(binding: &PassiveBinding, emitter: &EventEmitter) {
+    let id = binding.report_id.clone();
+    let now = Utc::now();
+    let start = {
+        let mut state = lock();
+        let settings = state.settings.clone().unwrap_or_default();
+        let Some(entry) = state.entries.get_mut(&id) else {
+            return;
+        };
+        if !should_refresh_claude_after_turn(entry, &settings, now) {
+            return;
+        }
+        entry.prev_last_attempt = entry.gate.last_attempt;
+        entry.gate.started(now);
+        entry.fetch_started = Some(now);
+        entry.report.fetching = true;
+        (entry.target.clone(), entry.listing, settings)
+    };
+    emit(emitter);
+    spawn_read(id, start.0, start.1, start.2, emitter.clone());
 }
 
 /// What a read produced: the attempt and an extension source's accounts, or
@@ -985,11 +1157,13 @@ fn finish_read(
         Some((attempt, _)) => {
             entry.report.fetching = false;
             entry.fetch_started = None;
+            entry.prev_last_attempt = None;
             keep_wait(entry, &attempt, settings, now);
         }
         None => {
             entry.report.fetching = false;
             entry.fetch_started = None;
+            entry.prev_last_attempt = None;
         }
     }
 }
@@ -2264,5 +2438,182 @@ mod tests {
         finish_read(entry, answer(), true, &settings, at(20));
         assert!(matches!(entry.report.state, UsageState::Available(_)));
         assert_eq!(entry.report.succeeded_at, Some(at(20)));
+    }
+
+    fn antigravity_entry() -> Entry {
+        Entry::new(Discovered {
+            id: "antigravity:1".into(),
+            source: UsageSource::Antigravity,
+            target: Target::Antigravity(AntigravityLocation {
+                gemini_home: PathBuf::from("/h/.gemini"),
+                overrides: BTreeMap::new(),
+            }),
+            refresh: RefreshMode::Auto,
+            provider_name: None,
+            agents: vec![AgentType::Antigravity],
+        })
+    }
+
+    #[test]
+    fn antigravity_uses_configured_auto_interval_and_20s_manual_cooldown() {
+        let settings = UsageLimitsSettings {
+            interval_mins: 5,
+            ..UsageLimitsSettings::default()
+        };
+        let mut entry = antigravity_entry();
+        entry.gate.started(at(0));
+        apply_attempt(&mut entry, ok(Some("acc"), 10.0), &settings, at(0));
+
+        assert!(!due(&entry, &settings, at(19), true));
+        assert!(due(&entry, &settings, at(20), true));
+        assert!(!due(&entry, &settings, at(299), false));
+        assert!(due(&entry, &settings, at(300), false));
+    }
+
+    #[test]
+    fn antigravity_turn_completion_refresh_debounces_and_respects_gates() {
+        let settings = UsageLimitsSettings::default();
+        let mut entry = antigravity_entry();
+        assert!(should_refresh_antigravity_after_turn(
+            &entry,
+            &settings,
+            at(0)
+        ));
+
+        entry.gate.started(at(0));
+        apply_attempt(&mut entry, ok(Some("acc"), 10.0), &settings, at(0));
+        assert!(!should_refresh_antigravity_after_turn(
+            &entry,
+            &settings,
+            at(25)
+        ));
+        assert!(should_refresh_antigravity_after_turn(
+            &entry,
+            &settings,
+            at(35)
+        ));
+
+        let mut manual_entry = antigravity_entry();
+        manual_entry.report.refresh = RefreshMode::Manual;
+        assert!(!should_refresh_antigravity_after_turn(
+            &manual_entry,
+            &settings,
+            at(100)
+        ));
+
+        let mut off_settings = settings.clone();
+        off_settings.enabled = false;
+        assert!(!should_refresh_antigravity_after_turn(
+            &entry,
+            &off_settings,
+            at(100)
+        ));
+    }
+
+    #[test]
+    fn passive_claude_update_promotes_expired_state_to_available() {
+        let settings = UsageLimitsSettings::default();
+        let mut entry = claude_entry();
+        entry.fingerprint = Some("fp-1".into());
+        entry.prev_last_attempt = entry.gate.last_attempt;
+        entry.gate.started(at(0));
+        apply_attempt(
+            &mut entry,
+            Attempt {
+                fingerprint: Some("fp-1".into()),
+                result: Err(Failure::new(UsageProblem::Expired {
+                    expires_at: Some(at(-10)),
+                    refreshed_by: AgentType::ClaudeCode,
+                })),
+            },
+            &settings,
+            at(0),
+        );
+        assert!(matches!(
+            entry.report.state,
+            UsageState::Unavailable {
+                problem: UsageProblem::Expired { .. },
+                ..
+            }
+        ));
+
+        let mut state = State::default();
+        state.entries.insert("claude:1".into(), entry);
+        let binding = PassiveBinding {
+            agent: AgentType::ClaudeCode,
+            report_id: "claude:1".into(),
+            fingerprint: Some("fp-1".into()),
+        };
+        assert!(apply_passive(&mut state, &binding, window("five_hour", 33.0), None, at(5)));
+        let updated = state.entries.get("claude:1").unwrap();
+        assert!(matches!(updated.report.state, UsageState::Available(_)));
+        assert_eq!(updated.report.retry_at, None);
+        assert_eq!(updated.gate.retry_at, None);
+    }
+
+    #[test]
+    fn passive_claude_update_does_not_clear_rate_limited_state() {
+        let settings = UsageLimitsSettings::default();
+        let mut entry = claude_entry();
+        entry.fingerprint = Some("fp-1".into());
+        entry.gate.started(at(0));
+        apply_attempt(
+            &mut entry,
+            Attempt {
+                fingerprint: Some("fp-1".into()),
+                result: Err(Failure {
+                    problem: UsageProblem::Failed {
+                        message: "rate limited".into(),
+                    },
+                    retry_after_secs: 0,
+                    claude_rate_limited: true,
+                }),
+            },
+            &settings,
+            at(0),
+        );
+        let mut state = State::default();
+        state.entries.insert("claude:1".into(), entry);
+        let binding = PassiveBinding {
+            agent: AgentType::ClaudeCode,
+            report_id: "claude:1".into(),
+            fingerprint: Some("fp-1".into()),
+        };
+        apply_passive(&mut state, &binding, window("five_hour", 40.0), None, at(10));
+        let updated = state.entries.get("claude:1").unwrap();
+        assert!(matches!(
+            updated.report.state,
+            UsageState::Unavailable {
+                problem: UsageProblem::RateLimited { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn local_expired_failure_allows_immediate_manual_and_post_turn_retry() {
+        let settings = UsageLimitsSettings::default();
+        let mut entry = claude_entry();
+        entry.prev_last_attempt = entry.gate.last_attempt;
+        entry.gate.started(at(0));
+        apply_attempt(
+            &mut entry,
+            Attempt {
+                fingerprint: Some("fp-1".into()),
+                result: Err(Failure::new(UsageProblem::Expired {
+                    expires_at: Some(at(-5)),
+                    refreshed_by: AgentType::ClaudeCode,
+                })),
+            },
+            &settings,
+            at(0),
+        );
+        assert_eq!(entry.gate.last_attempt, None);
+        assert!(!due(&entry, &settings, at(5), false));
+        assert!(due(&entry, &settings, at(5), true));
+        assert!(should_refresh_claude_after_turn(&entry, &settings, at(5)));
+
+        apply_attempt(&mut entry, ok(Some("fp-1"), 12.0), &settings, at(5));
+        assert!(!should_refresh_claude_after_turn(&entry, &settings, at(10)));
     }
 }

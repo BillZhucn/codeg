@@ -52,15 +52,17 @@
 
 mod failure;
 
-pub use failure::TransientFailure;
+pub use failure::{matches_echoed_chunk, TransientFailure, TransientRetryNotice};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
 use chrono::{DateTime, TimeZone, Utc};
 use prost::Message as _;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::models::{
     AgentExecutionStats, AgentTimelineEntry, AgentToolCall, AgentType, ContentBlock,
@@ -179,7 +181,385 @@ pub fn resolve_antigravity_shared_config_dir() -> PathBuf {
 /// reads the user's CLI-installed skills out of it so they need not be
 /// installed twice.
 pub fn resolve_antigravity_cli_dir() -> PathBuf {
-    resolve_gemini_home().join("antigravity-cli")
+    resolve_antigravity_cli_dir_for_env(&AgentEnv::inherited())
+}
+
+/// [`resolve_antigravity_cli_dir`] for the CLI launched with `env`.
+pub fn resolve_antigravity_cli_dir_for_env(env: &AgentEnv) -> PathBuf {
+    resolve_gemini_home_for_env(env).join(CLI_SUBDIR)
+}
+
+/// Snapshot of an Antigravity `/swarm` workspace stored under
+/// `<cli_dir>/brain/<session_id>/.system_generated/swarm/`. Read-only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravitySwarmBoard {
+    pub swarm_id: Option<String>,
+    pub title: Option<String>,
+    pub created_at: Option<String>,
+    pub backend: Option<String>,
+    pub members: Vec<AntigravitySwarmMember>,
+    pub plan: Option<AntigravitySwarmPlan>,
+    pub posts: Vec<AntigravitySwarmPost>,
+    pub total_posts: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravitySwarmMember {
+    pub name: String,
+    pub conversation_id: Option<String>,
+    pub role: String,
+    pub added_by: Option<String>,
+    /// Normalized member lifecycle status: `"working" | "waiting" | "killed" | "stopped"`.
+    pub status: String,
+    pub phase: Option<String>,
+    pub desired_state: Option<String>,
+    pub wake_mode: Option<String>,
+    pub model: Option<String>,
+    pub workspace_mode: Option<String>,
+    pub killed: bool,
+    pub last_read_seq: Option<u64>,
+    pub wait_since: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravitySwarmPlan {
+    pub goal_title: Option<String>,
+    pub goal_line: Option<String>,
+    pub tasks: BTreeMap<String, String>,
+    pub threads: Vec<AntigravitySwarmThread>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravitySwarmThread {
+    pub id: String,
+    pub title: String,
+    pub goal: Option<String>,
+    pub tasks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravitySwarmPost {
+    pub seq: u64,
+    pub agent: String,
+    pub text: String,
+    pub time: Option<String>,
+    pub kind: Option<String>,
+}
+
+fn non_empty_trimmed(value: Option<String>) -> Option<String> {
+    value.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+fn non_empty_str(value: Option<&str>) -> Option<String> {
+    value.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+fn normalize_swarm_member_status(
+    killed: bool,
+    phase: Option<&str>,
+    desired_state: Option<&str>,
+    wake_mode: Option<&str>,
+) -> String {
+    let phase_killed = phase.is_some_and(|p| p.trim().eq_ignore_ascii_case("KILLED"));
+    let desired_killed = desired_state.is_some_and(|d| d.trim().eq_ignore_ascii_case("KILLED"));
+    if killed || phase_killed || desired_killed {
+        return "killed".to_string();
+    }
+    if phase.is_some_and(|p| p.trim().eq_ignore_ascii_case("RUNNING")) {
+        if wake_mode.is_some_and(|w| w.trim().eq_ignore_ascii_case("working")) {
+            return "working".to_string();
+        }
+        return "waiting".to_string();
+    }
+    "stopped".to_string()
+}
+
+fn swarm_status_rank(status: &str) -> u8 {
+    match status {
+        "working" => 0,
+        "waiting" => 1,
+        "stopped" => 2,
+        "killed" => 3,
+        _ => 4,
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RawSwarmMeta {
+    #[serde(default)]
+    swarm_id: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    backend: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawSwarmMembersDoc {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    members: HashMap<String, RawSwarmMember>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawSwarmMember {
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    added_by: Option<String>,
+    #[serde(default)]
+    desired_state: Option<String>,
+    #[serde(default)]
+    desired_model: Option<String>,
+    #[serde(default)]
+    applied_model: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    workspace_mode: Option<String>,
+    #[serde(default)]
+    phase: Option<String>,
+    #[serde(default)]
+    wake_mode: Option<String>,
+    #[serde(default)]
+    wait_since: Option<u64>,
+    #[serde(default)]
+    last_read_seq: Option<u64>,
+    #[serde(default)]
+    killed: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawSwarmPost {
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    time: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+fn parse_swarm_plan(raw: &str) -> Option<AntigravitySwarmPlan> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = value.as_object()?;
+    let goal = obj.get("goal").and_then(|v| v.as_object());
+    let goal_title = non_empty_str(goal.and_then(|g| g.get("title")?.as_str()));
+    let goal_line = non_empty_str(goal.and_then(|g| g.get("line")?.as_str()));
+
+    let mut tasks = BTreeMap::new();
+    if let Some(map) = obj.get("tasks").and_then(|v| v.as_object()) {
+        for (name, desc) in map {
+            let trimmed_name = name.trim();
+            if trimmed_name.is_empty() {
+                continue;
+            }
+            if let Some(text) = non_empty_str(desc.as_str()) {
+                tasks.insert(trimmed_name.to_string(), text);
+            }
+        }
+    }
+
+    let mut threads = Vec::new();
+    if let Some(arr) = obj.get("threads").and_then(|v| v.as_array()) {
+        for (index, item) in arr.iter().enumerate() {
+            let Some(thread) = item.as_object() else {
+                continue;
+            };
+            let id = non_empty_str(thread.get("id").and_then(|v| v.as_str()))
+                .unwrap_or_else(|| format!("thread-{}", index + 1));
+            let title = non_empty_str(thread.get("title").and_then(|v| v.as_str()))
+                .unwrap_or_else(|| id.clone());
+            let goal = non_empty_str(thread.get("goal").and_then(|v| v.as_str()));
+            let thread_tasks = thread
+                .get("tasks")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|t| non_empty_str(t.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            threads.push(AntigravitySwarmThread {
+                id,
+                title,
+                goal,
+                tasks: thread_tasks,
+            });
+        }
+    }
+
+    Some(AntigravitySwarmPlan {
+        goal_title,
+        goal_line,
+        tasks,
+        threads,
+    })
+}
+
+/// Resolve `<cli_dir>/brain/<session_id>/.system_generated/swarm` and read its
+/// persisted files without holding long-lived file handles.
+pub fn read_antigravity_swarm_board(
+    cli_dir: &Path,
+    session_id: &str,
+    posts_limit: usize,
+) -> Option<AntigravitySwarmBoard> {
+    if !crate::parsers::is_safe_subagent_id(session_id) {
+        return None;
+    }
+    let swarm_dir = cli_dir
+        .join(BRAIN_DIR_NAME)
+        .join(session_id)
+        .join(".system_generated")
+        .join("swarm");
+    if !swarm_dir.is_dir() {
+        return None;
+    }
+
+    let mut parsed_any = false;
+    let mut swarm_id = None;
+    let mut created_at = None;
+    let mut backend = None;
+    if let Ok(raw) = std::fs::read_to_string(swarm_dir.join("swarm.json")) {
+        if let Ok(meta) = serde_json::from_str::<RawSwarmMeta>(&raw) {
+            parsed_any = true;
+            swarm_id = non_empty_trimmed(meta.swarm_id);
+            created_at = non_empty_trimmed(meta.created_at);
+            backend = non_empty_trimmed(meta.backend);
+        }
+    }
+
+    let mut title = None;
+    let mut members = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(swarm_dir.join("members.json")) {
+        if let Ok(doc) = serde_json::from_str::<RawSwarmMembersDoc>(&raw) {
+            parsed_any = true;
+            title = non_empty_trimmed(doc.title);
+            for (name, m) in doc.members {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let killed = m.killed.unwrap_or(false);
+                let phase = non_empty_trimmed(m.phase);
+                let desired_state = non_empty_trimmed(m.desired_state);
+                let wake_mode = non_empty_trimmed(m.wake_mode);
+                let status = normalize_swarm_member_status(
+                    killed,
+                    phase.as_deref(),
+                    desired_state.as_deref(),
+                    wake_mode.as_deref(),
+                );
+                let model = non_empty_trimmed(m.applied_model)
+                    .or_else(|| non_empty_trimmed(m.model))
+                    .or_else(|| non_empty_trimmed(m.desired_model));
+                let conversation_id = non_empty_trimmed(m.conversation_id)
+                    .filter(|id| crate::parsers::is_safe_subagent_id(id));
+                let role = non_empty_trimmed(m.role).unwrap_or_else(|| "worker".to_string());
+                members.push(AntigravitySwarmMember {
+                    name,
+                    conversation_id,
+                    role,
+                    added_by: non_empty_trimmed(m.added_by),
+                    status,
+                    phase,
+                    desired_state,
+                    wake_mode,
+                    model,
+                    workspace_mode: non_empty_trimmed(m.workspace_mode),
+                    killed,
+                    last_read_seq: m.last_read_seq,
+                    wait_since: m.wait_since,
+                });
+            }
+            members.sort_by(|a, b| {
+                let a_coord = a.role.eq_ignore_ascii_case("coordinator");
+                let b_coord = b.role.eq_ignore_ascii_case("coordinator");
+                b_coord
+                    .cmp(&a_coord)
+                    .then_with(|| {
+                        swarm_status_rank(&a.status).cmp(&swarm_status_rank(&b.status))
+                    })
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+        }
+    }
+
+    let mut plan = None;
+    if let Ok(raw) = std::fs::read_to_string(swarm_dir.join("plan.json")) {
+        if let Some(parsed_plan) = parse_swarm_plan(&raw) {
+            parsed_any = true;
+            plan = Some(parsed_plan);
+        }
+    }
+
+    let mut posts = Vec::new();
+    let mut total_posts = 0usize;
+    if let Ok(raw) = std::fs::read_to_string(swarm_dir.join("board.jsonl")) {
+        parsed_any = true;
+        let limit = posts_limit.min(300);
+        for (line_idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(post) = serde_json::from_str::<RawSwarmPost>(trimmed) else {
+                continue;
+            };
+            let seq = if post.seq > 0 {
+                post.seq
+            } else {
+                (line_idx + 1) as u64
+            };
+            let agent = non_empty_trimmed(post.agent).unwrap_or_else(|| "unknown".to_string());
+            let text = post.text.unwrap_or_default();
+            if text.trim().is_empty() {
+                continue;
+            }
+            posts.push(AntigravitySwarmPost {
+                seq,
+                agent,
+                text,
+                time: non_empty_trimmed(post.time),
+                kind: non_empty_trimmed(post.kind),
+            });
+        }
+        posts.sort_by_key(|p| p.seq);
+        total_posts = posts.len();
+        if limit == 0 {
+            posts.clear();
+        } else if posts.len() > limit {
+            posts = posts.split_off(posts.len() - limit);
+        }
+    }
+
+    if !parsed_any {
+        return None;
+    }
+
+    Some(AntigravitySwarmBoard {
+        swarm_id,
+        title,
+        created_at,
+        backend,
+        members,
+        plan,
+        posts,
+        total_posts,
+    })
 }
 
 /// 按需将旧版独立 `agy_acp_server` 下的会话迁移到原生 `agy acp` 目录。
@@ -435,6 +815,10 @@ pub struct ModelUsageStats {
     pub cache_write_tokens: u64,
     #[prost(uint64, tag = "5")]
     pub cache_read_tokens: u64,
+    #[prost(string, tag = "7")]
+    pub message_id: String,
+    #[prost(string, tag = "11")]
+    pub response_id: String,
 }
 
 /// `exa.codeium_common_pb.ModelInfo` — only the two human-readable names.
@@ -471,16 +855,28 @@ pub struct StepMetadata {
     pub model_info: Option<ModelInfo>,
 }
 
-/// One `gen_metadata.data` row: what a model call was sent with. Only the
-/// model is read — `agy acp` writes no `model_info` into step metadata, so
-/// this is where its sessions name the model (`request.model_name`, e.g.
-/// `gemini-3.8-flash-low`, the same spelling the old `model_info` used).
+/// One `gen_metadata.data` row: what a model call was sent with and what the
+/// chat model metadata recorded about the actual response.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GenMetadata {
+    #[prost(message, optional, tag = "1")]
+    pub chat_model: Option<GenChatModelMetadata>,
     #[prost(message, optional, tag = "3")]
     pub request: Option<GenRequest>,
     #[prost(string, tag = "4")]
     pub execution_id: String,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GenChatModelMetadata {
+    #[prost(int32, tag = "3")]
+    pub model: i32,
+    #[prost(message, optional, tag = "4")]
+    pub usage: Option<ModelUsageStats>,
+    #[prost(string, tag = "19")]
+    pub response_model: String,
+    #[prost(string, tag = "21")]
+    pub model_display_name: String,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -533,6 +929,8 @@ pub struct PlannerResponse {
     pub thinking: String,
     #[prost(message, repeated, tag = "7")]
     pub tool_calls: Vec<ChatToolCall>,
+    #[prost(int32, tag = "12")]
+    pub stop_reason: i32,
 }
 
 /// `exa.cortex_pb.RunCommandOutput`.
@@ -757,6 +1155,8 @@ pub struct ErrorMessageStep {
     pub error: Option<ErrorDetails>,
     #[prost(bool, tag = "5")]
     pub should_show_user: bool,
+    #[prost(int32, tag = "6")]
+    pub effect: i32,
 }
 
 // Native notifications include the original typed message. The sender id is
@@ -777,14 +1177,16 @@ pub struct SystemMessage {
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SystemMessageDisplay {
-    #[prost(message, optional, tag = "10")]
-    pub body: Option<SystemMessageBody>,
+    #[prost(message, repeated, tag = "10")]
+    pub sections: Vec<SystemMessageBody>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SystemMessageBody {
     #[prost(string, tag = "1")]
     pub text: String,
+    #[prost(message, optional, tag = "4")]
+    pub subagent: Option<LaunchedSubagent>,
 }
 
 /// `kind` of a message one agent sent another with `send_message` — a
@@ -801,6 +1203,26 @@ pub struct TaskMessage {
     pub sender: String,
     #[prost(int32, tag = "5")]
     pub priority: i32,
+    #[prost(message, optional, tag = "12")]
+    pub origin: Option<WorkflowSourceMetadata>,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WorkflowSourceMetadata {
+    #[prost(message, optional, tag = "1")]
+    pub step: Option<WorkflowStepOrigin>,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WorkflowStepOrigin {
+    #[prost(string, tag = "1")]
+    pub parent_conversation_id: String,
+    #[prost(int32, tag = "2")]
+    pub step_index: i32,
+    #[prost(message, optional, tag = "3")]
+    pub tool_call: Option<ChatToolCall>,
+    #[prost(string, tag = "4")]
+    pub role: String,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -836,8 +1258,8 @@ pub struct GenericRender {
     /// `invoke_subagent` fills field 5.
     #[prost(message, optional, tag = "9")]
     pub subject: Option<GenericRenderSubject>,
-    #[prost(message, optional, tag = "10")]
-    pub details: Option<GenericRenderDetails>,
+    #[prost(message, repeated, tag = "10")]
+    pub details: Vec<GenericRenderDetails>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -862,6 +1284,10 @@ pub struct LaunchedSubagent {
 pub struct GenericRenderDetails {
     #[prost(message, optional, tag = "3")]
     pub command: Option<CommandResult>,
+    /// A sub-agent spawned by a `run_workflow` step (one detail entry per
+    /// workflow agent).
+    #[prost(message, optional, tag = "4")]
+    pub subagent: Option<LaunchedSubagent>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -927,6 +1353,36 @@ pub const STEP_STATUS_DONE: i32 = 3;
 pub const STEP_STATUS_CANCELED: i32 = 6;
 pub const STEP_STATUS_ERROR: i32 = 7;
 
+pub const ERROR_EFFECT_TERMINAL: i32 = 1;
+pub const ERROR_EFFECT_RETRY_TRANSIENT: i32 = 4;
+
+/// Map `exa.codeium_common_pb.StopReason` integer values onto their enum names.
+pub fn stop_reason_name(code: i32) -> Option<&'static str> {
+    match code {
+        1 => Some("STOP_REASON_INCOMPLETE"),
+        2 => Some("STOP_REASON_STOP_PATTERN"),
+        3 => Some("STOP_REASON_MAX_TOKENS"),
+        4 => Some("STOP_REASON_MIN_LOG_PROB"),
+        5 => Some("STOP_REASON_MAX_NEWLINES"),
+        6 => Some("STOP_REASON_EXIT_SCOPE"),
+        7 => Some("STOP_REASON_NONFINITE_LOGIT_OR_PROB"),
+        8 => Some("STOP_REASON_FIRST_NON_WHITESPACE_LINE"),
+        9 => Some("STOP_REASON_PARTIAL"),
+        10 => Some("STOP_REASON_FUNCTION_CALL"),
+        11 => Some("STOP_REASON_CONTENT_FILTER"),
+        12 => Some("STOP_REASON_NON_INSERTION"),
+        13 => Some("STOP_REASON_ERROR"),
+        14 => Some("STOP_REASON_IMPROPER_FORMAT"),
+        15 => Some("STOP_REASON_OTHER"),
+        16 => Some("STOP_REASON_CLIENT_CANCELED"),
+        17 => Some("STOP_REASON_CLIENT_TOOL_PARSE_ERROR"),
+        18 => Some("STOP_REASON_CLIENT_STREAM_ERROR"),
+        19 => Some("STOP_REASON_CLIENT_LOOPING"),
+        20 => Some("STOP_REASON_CLIENT_INVALID_MESSAGE_ORDER"),
+        _ => None,
+    }
+}
+
 impl Step {
     pub fn terminal(&self) -> bool {
         matches!(self.status, 3..=7 | 12)
@@ -954,6 +1410,36 @@ impl Step {
             })
     }
 
+    /// Whether this step is a discarded failed model generation attempt whose
+    /// empty reply/tool-call payload (and any placeholder thinking) should not
+    /// pollute the rendered conversation or overwrite the session's model.
+    pub fn is_discarded_planner_attempt(&self) -> bool {
+        self.status == STEP_STATUS_ERROR
+            && self.planner_response.as_ref().is_some_and(|planner| {
+                planner.response.trim().is_empty() && planner.tool_calls.is_empty()
+            })
+    }
+
+    /// Upstream response/message id recorded on `metadata.model_usage`.
+    pub fn response_id(&self) -> Option<&str> {
+        let usage = self.metadata.as_ref()?.model_usage.as_ref()?;
+        [usage.response_id.as_str(), usage.message_id.as_str()]
+            .into_iter()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+    }
+
+    /// Transient upstream retry notice carried on a non-user-facing
+    /// `error_message` step (`effect == ERROR_EFFECT_RETRY_TRANSIENT`).
+    pub fn transient_retry_notice(&self) -> Option<TransientRetryNotice> {
+        let step = self
+            .error_message
+            .as_ref()
+            .filter(|e| !e.should_show_user && e.effect == ERROR_EFFECT_RETRY_TRANSIENT)?;
+        let raw = step.error.as_ref()?.raw_error()?;
+        failure::parse_transient_retry_error(raw)
+    }
+
     pub fn generic_result(&self) -> Option<&GenericResult> {
         self.generic_tool.as_ref()?.result.as_ref()
     }
@@ -963,9 +1449,9 @@ impl Step {
             .render
             .as_ref()?
             .details
-            .as_ref()?
-            .command
-            .as_ref()
+            .iter()
+            .rev()
+            .find_map(|detail| detail.command.as_ref())
     }
 
     /// The sub-agent this step's `invoke_subagent` call created.
@@ -980,6 +1466,47 @@ impl Step {
             .filter(|child| crate::parsers::is_safe_subagent_id(&child.conversation_id))
     }
 
+    /// The sub-agents this step's `run_workflow` call spawned, in launch order.
+    pub fn workflow_subagents(&self) -> Vec<&LaunchedSubagent> {
+        let Some(render) = self.generic_result().and_then(|r| r.render.as_ref()) else {
+            return Vec::new();
+        };
+        render
+            .details
+            .iter()
+            .filter_map(|detail| detail.subagent.as_ref())
+            .filter(|child| crate::parsers::is_safe_subagent_id(&child.conversation_id))
+            .collect()
+    }
+
+    /// A background `run_workflow` task's completion notification:
+    /// `(run_workflow call id, spawned sub-agents)`.
+    pub fn task_notification_workflow_subagents(&self) -> Option<(&str, Vec<&LaunchedSubagent>)> {
+        let notification = self.system_message.as_ref()?;
+        if notification.kind != "task_notification" {
+            return None;
+        }
+        let call = notification
+            .message
+            .as_ref()?
+            .origin
+            .as_ref()?
+            .step
+            .as_ref()?
+            .tool_call
+            .as_ref()
+            .filter(|call| call.name == RUN_WORKFLOW_TOOL_NAME && !call.id.is_empty())?;
+        let children: Vec<&LaunchedSubagent> = notification
+            .display
+            .as_ref()?
+            .sections
+            .iter()
+            .filter_map(|section| section.subagent.as_ref())
+            .filter(|child| crate::parsers::is_safe_subagent_id(&child.conversation_id))
+            .collect();
+        (!children.is_empty()).then_some((call.id.as_str(), children))
+    }
+
     /// A `send_message` delivered to this trajectory: `(sender, body)`.
     pub fn agent_message(&self) -> Option<(&str, &str)> {
         let notification = self.system_message.as_ref()?;
@@ -987,8 +1514,14 @@ impl Step {
             return None;
         }
         let sender = notification.message.as_ref()?.sender.as_str();
-        let body = notification.display.as_ref()?.body.as_ref()?.text.as_str();
-        (!sender.is_empty() && !body.trim().is_empty()).then_some((sender, body))
+        let body = notification
+            .display
+            .as_ref()?
+            .sections
+            .iter()
+            .rev()
+            .find_map(|section| (!section.text.trim().is_empty()).then_some(section.text.as_str()))?;
+        (!sender.is_empty()).then_some((sender, body))
     }
 
     /// Whether this step is a context compaction that went through.
@@ -1038,6 +1571,12 @@ impl ErrorDetails {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnFailure {
     pub text: String,
+    /// Raw executor error string before formatting, used to match Go `agy acp`'s
+    /// live `⚠ <raw>` chunk when deduplicating.
+    pub raw_text: Option<String>,
+    /// Optional collapsible diagnostic context (actual model, stop_reason,
+    /// discarded attempts count, response ID).
+    pub details: Option<String>,
     /// AIR category (`access|limit|request|service|unknown`).
     pub category: &'static str,
     /// Set when a fresh run is expected to get past it (see
@@ -1077,7 +1616,8 @@ impl Step {
     pub fn turn_failure(&self) -> Option<TurnFailure> {
         let step = self.error_message.as_ref().filter(|e| e.should_show_user)?;
         let details = step.error.as_ref()?;
-        let (text, category, transient) = match details.raw_error() {
+        let raw_error = details.raw_error().map(str::to_string);
+        let (text, category, transient) = match raw_error.as_deref() {
             Some(raw) => (
                 failure::turn_failure_text(raw),
                 failure::failure_category(raw),
@@ -1091,10 +1631,82 @@ impl Step {
         };
         (!text.trim().is_empty()).then(|| TurnFailure {
             text: truncate_str(text.trim(), TOOL_OUTPUT_CAP),
+            raw_text: raw_error,
+            details: None,
             category,
             transient,
         })
     }
+}
+
+fn last_failed_planner_attempt(preceding_steps: &[Step]) -> Option<(usize, &Step)> {
+    let mut failed_count = 0usize;
+    let mut last_failed: Option<&Step> = None;
+    for step in preceding_steps.iter().rev() {
+        if step.user_input.is_some()
+            || step.delivered_message().is_some()
+            || correlating_call(step).is_some()
+            || step.turn_failure().is_some()
+            || step.compacted()
+        {
+            break;
+        }
+        if step.planner_response.is_some() {
+            if step.status == STEP_STATUS_ERROR {
+                failed_count += 1;
+                if last_failed.is_none() {
+                    last_failed = Some(step);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    last_failed.map(|step| (failed_count, step))
+}
+
+/// Summarize preceding failed planner attempts (if any) leading into a terminal
+/// error step, surfacing actual response model, stop_reason, discarded attempt
+/// count, and response ID when available.
+pub fn build_failure_diagnostics(
+    preceding_steps: &[Step],
+    response_models: Option<&HashMap<String, String>>,
+) -> Option<String> {
+    let (failed_count, last_failed) = last_failed_planner_attempt(preceding_steps)?;
+    let response_id = last_failed.response_id();
+    let model = response_models
+        .and_then(|models| response_id.and_then(|id| models.get(id).cloned()))
+        .or_else(|| {
+            last_failed
+                .metadata
+                .as_ref()
+                .and_then(|m| m.model_info.as_ref())
+                .and_then(display_model_name)
+        });
+    let stop_reason = last_failed
+        .planner_response
+        .as_ref()
+        .map(|p| p.stop_reason)
+        .filter(|&code| code != 0);
+
+    if model.is_none() && stop_reason.is_none() && response_id.is_none() {
+        return None;
+    }
+
+    let mut lines = Vec::new();
+    if let Some(model) = model {
+        lines.push(format!("Model: {model}"));
+    }
+    if let Some(code) = stop_reason {
+        let label = stop_reason_name(code)
+            .map_or_else(|| code.to_string(), |name| format!("{name} ({code})"));
+        lines.push(format!("Stop reason: {label}"));
+    }
+    lines.push(format!("Discarded attempts: {failed_count}"));
+    if let Some(id) = response_id {
+        lines.push(format!("Response ID: {id}"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// The failure the newest round of `session_id`'s trajectory ended on, if
@@ -1111,22 +1723,34 @@ pub fn newest_round_failure(
     session_id: &str,
     since: DateTime<Utc>,
 ) -> Option<RoundFailure> {
-    let (steps, prompt) = newest_round(sessions_dir, session_id, since)?;
-    let mut failure = None;
-    for (position, step) in steps.iter().enumerate().skip(prompt + 1) {
-        if let Some(found) = step.turn_failure() {
-            failure = Some((position, found));
-        } else if step.planner_response.as_ref().is_some_and(|planner| {
-            !planner.response.trim().is_empty() || !planner.tool_calls.is_empty()
-        }) {
-            // The model went on after it: that failure did not end the turn.
-            failure = None;
+    with_newest_round(sessions_dir, session_id, since, |conn, steps, prompt| {
+        let mut failure = None;
+        for (position, step) in steps.iter().enumerate().skip(prompt + 1) {
+            if let Some(found) = step.turn_failure() {
+                failure = Some((position, found));
+            } else if step.planner_response.as_ref().is_some_and(|planner| {
+                !planner.response.trim().is_empty() || !planner.tool_calls.is_empty()
+            }) {
+                // The model went on after it: that failure did not end the turn.
+                failure = None;
+            }
         }
-    }
-    failure.map(|(position, failure)| RoundFailure {
-        position,
-        failure,
-        last_step: position + 1 == steps.len(),
+        let Some((position, mut failure)) = failure else {
+            return Ok(None);
+        };
+        let preceding = &steps[prompt + 1..position];
+        let response_models = match last_failed_planner_attempt(preceding)
+            .and_then(|(_, step)| step.response_id())
+        {
+            Some(target_id) => Some(try_read_recent_response_models(conn, Some(target_id))?),
+            None => None,
+        };
+        failure.details = build_failure_diagnostics(preceding, response_models.as_ref());
+        Ok(Some(RoundFailure {
+            position,
+            failure,
+            last_step: position + 1 == steps.len(),
+        }))
     })
 }
 
@@ -1143,13 +1767,59 @@ pub fn newest_round_compaction(
     session_id: &str,
     since: DateTime<Utc>,
 ) -> Option<usize> {
-    let (steps, prompt) = newest_round(sessions_dir, session_id, since)?;
-    steps
-        .iter()
-        .enumerate()
-        .skip(prompt + 1)
-        .rev()
-        .find_map(|(position, step)| step.compacted().then_some(position))
+    with_newest_round(sessions_dir, session_id, since, |_, steps, prompt| {
+        Ok(steps
+            .iter()
+            .enumerate()
+            .skip(prompt + 1)
+            .rev()
+            .find_map(|(position, step)| step.compacted().then_some(position)))
+    })
+}
+
+fn with_newest_round<F, T>(
+    sessions_dir: &Path,
+    session_id: &str,
+    since: DateTime<Utc>,
+    f: F,
+) -> Option<T>
+where
+    F: FnOnce(&Connection, Vec<Step>, usize) -> Result<Option<T>, rusqlite::Error>,
+{
+    if !crate::parsers::is_safe_subagent_id(session_id) {
+        return None;
+    }
+    let fallback = default_trajectory_dir();
+    let db_path = session_db_path(sessions_dir, fallback.as_deref(), session_id);
+    super::sqlite_ro::with_read_tx(&db_path, probe_trajectory_steps, |conn| {
+        let steps = try_read_steps(conn, &db_path)?.steps;
+        let Some(prompt) = steps.iter().rposition(|step| step.user_input.is_some()) else {
+            return Ok(None);
+        };
+        let Some(prompted_at) = steps[prompt]
+            .metadata
+            .as_ref()
+            .and_then(|m| m.created_at.as_ref())
+            .and_then(Timestamp::to_utc)
+        else {
+            return Ok(None);
+        };
+        if prompted_at < since {
+            return Ok(None);
+        }
+        f(conn, steps, prompt)
+    })
+    .and_then(|res| match res {
+        Ok(val) => val,
+        Err(err) => {
+            tracing::warn!(
+                target: "codeg_lib::parsers::antigravity",
+                "[antigravity] failed to read trajectory round {}: {err}",
+                db_path.display()
+            );
+            None
+        }
+    })
 }
 
 /// The steps of `session_id`'s trajectory and the position of its newest
@@ -1160,23 +1830,9 @@ pub fn newest_round(
     session_id: &str,
     since: DateTime<Utc>,
 ) -> Option<(Vec<Step>, usize)> {
-    if !crate::parsers::is_safe_subagent_id(session_id) {
-        return None;
-    }
-    let fallback = default_trajectory_dir();
-    // Steps only: neither reader needs a model, so skip `gen_metadata`.
-    let db_path = session_db_path(sessions_dir, fallback.as_deref(), session_id);
-    let steps = open_trajectory(&db_path)
-        .map(|conn| read_steps(&conn, &db_path))
-        .unwrap_or_default()
-        .steps;
-    let prompt = steps.iter().rposition(|step| step.user_input.is_some())?;
-    let prompted_at = steps[prompt]
-        .metadata
-        .as_ref()
-        .and_then(|m| m.created_at.as_ref())
-        .and_then(Timestamp::to_utc)?;
-    (prompted_at >= since).then_some((steps, prompt))
+    with_newest_round(sessions_dir, session_id, since, |_, steps, prompt| {
+        Ok(Some((steps, prompt)))
+    })
 }
 
 /// The shared context-compaction card (`_meta.contextCompaction`, see the
@@ -1245,6 +1901,65 @@ pub fn subagent_launches(sessions_dir: &Path, session_id: &str) -> Vec<(String, 
         .collect()
 }
 
+/// Every `run_workflow` call `session_id` has recorded child sub-agents for so
+/// far, as `(run_workflow call id, spawned sub-agents)`, in launch order.
+pub fn workflow_subagent_launches(
+    sessions_dir: &Path,
+    session_id: &str,
+) -> Vec<(String, Vec<LaunchedSubagent>)> {
+    if !crate::parsers::is_safe_subagent_id(session_id) {
+        return Vec::new();
+    }
+    let fallback = default_trajectory_dir();
+    let db_path = session_db_path(sessions_dir, fallback.as_deref(), session_id);
+    let steps = open_trajectory(&db_path)
+        .map(|conn| read_steps(&conn, &db_path))
+        .unwrap_or_default()
+        .steps;
+    collect_workflow_launches(&steps)
+}
+
+/// Collect spawned sub-agents per `run_workflow` call across `steps`, merging
+/// both the `generic_tool` execution step and any background
+/// `task_notification` completion step without duplicates.
+pub fn collect_workflow_launches(steps: &[Step]) -> Vec<(String, Vec<LaunchedSubagent>)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_call: HashMap<String, Vec<LaunchedSubagent>> = HashMap::new();
+    let mut record = |call_id: &str, children: Vec<&LaunchedSubagent>| {
+        if children.is_empty() {
+            return;
+        }
+        let list = by_call.entry(call_id.to_string()).or_insert_with(|| {
+            order.push(call_id.to_string());
+            Vec::new()
+        });
+        for child in children {
+            if !list
+                .iter()
+                .any(|existing| existing.conversation_id == child.conversation_id)
+            {
+                list.push(child.clone());
+            }
+        }
+    };
+    for step in steps {
+        if let Some(call) = correlating_call(step)
+            .filter(|call| call.name == RUN_WORKFLOW_TOOL_NAME && !call.id.is_empty())
+        {
+            record(&call.id, step.workflow_subagents());
+        } else if let Some((call_id, children)) = step.task_notification_workflow_subagents() {
+            record(call_id, children);
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|call_id| {
+            let children = by_call.remove(&call_id)?;
+            (!children.is_empty()).then_some((call_id, children))
+        })
+        .collect()
+}
+
 /// Write a trajectory that launched `child` with call `call_id`, as agy 1.5.20
 /// records it — for the live path's tests, which cannot build a [`Step`].
 #[cfg(any(test, feature = "test-utils"))]
@@ -1270,7 +1985,61 @@ pub fn write_test_subagent_launch(dir: &Path, session_id: &str, call_id: &str, c
                             ..Default::default()
                         }),
                     }),
-                    details: None,
+                    details: Vec::new(),
+                }),
+            }),
+        }),
+        ..Default::default()
+    };
+    let conn = Connection::open(dir.join(format!("{session_id}.db"))).unwrap();
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_payload BLOB)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO steps (idx, step_payload) VALUES ((SELECT coalesce(max(idx) + 1, 0) FROM steps), ?1)",
+        [step.encode_to_vec()],
+    )
+    .unwrap();
+}
+
+/// Write a trajectory step recording a `run_workflow` call with spawned children
+/// `(child_id, role, type_name)` — for the live path's tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn write_test_workflow_launch(
+    dir: &Path,
+    session_id: &str,
+    call_id: &str,
+    children: &[(&str, &str, &str)],
+) {
+    let call = ChatToolCall {
+        id: call_id.into(),
+        name: RUN_WORKFLOW_TOOL_NAME.into(),
+        arguments_json: String::from("{}"),
+    };
+    let step = Step {
+        status: STEP_STATUS_DONE,
+        metadata: Some(StepMetadata {
+            tool_call: Some(call),
+            ..Default::default()
+        }),
+        generic_tool: Some(GenericTool {
+            result: Some(GenericResult {
+                text: String::from("Workflow running"),
+                render: Some(GenericRender {
+                    subject: None,
+                    details: children
+                        .iter()
+                        .map(|(child_id, role, type_name)| GenericRenderDetails {
+                            subagent: Some(LaunchedSubagent {
+                                conversation_id: (*child_id).into(),
+                                role: (*role).into(),
+                                type_name: (*type_name).into(),
+                            }),
+                            ..Default::default()
+                        })
+                        .collect(),
                 }),
             }),
         }),
@@ -1369,6 +2138,7 @@ pub fn append_test_round(
                 full_error: String::new(),
             }),
             should_show_user: true,
+            effect: 0,
         }),
         ..Default::default()
     };
@@ -1415,9 +2185,10 @@ pub fn append_test_wake(dir: &Path, session_id: &str, at: DateTime<Utc>) {
         }),
         system_message: Some(SystemMessage {
             display: Some(SystemMessageDisplay {
-                body: Some(SystemMessageBody {
+                sections: vec![SystemMessageBody {
                     text: "done".into(),
-                }),
+                    subagent: None,
+                }],
             }),
             kind: AGENT_MESSAGE_KIND.into(),
             message: Some(TaskMessage {
@@ -1425,6 +2196,7 @@ pub fn append_test_wake(dir: &Path, session_id: &str, at: DateTime<Utc>) {
                 recipient: session_id.into(),
                 sender: "a-sub-agent".into(),
                 priority: 3,
+                origin: None,
             }),
         }),
         ..Default::default()
@@ -1534,50 +2306,60 @@ impl AntigravityParser {
         summary_index: Option<&SummaryIndex>,
         depth: TrajectoryRead,
     ) -> SessionParse {
-        let read = read_trajectory(db_path, depth);
-        let trajectory_meta = read_trajectory_metadata(db_path);
-        let parent = trajectory_meta
-            .as_ref()
-            .and_then(TrajectoryMetadata::parent)
-            .filter(|parent| parent != conversation_id);
-        let mut parsed = project_steps_in(&read.steps, Some(&read.idx), parent.as_deref());
-        parsed.watermark = read.watermark;
-        parsed.parent_conversation_id = parent;
+        let conn = open_trajectory(db_path);
+        let mut parsed =
+            project_trajectory_session(conversation_id, db_path, conn.as_ref(), depth);
         // 优先读与该 `.db` 同目录的 `.meta` sidecar（旧 standalone server 格式），
         // 再读轨迹库自身的 `trajectory_metadata_blob`，然后查
         // `conversation_summaries.db`（新 CLI 格式），最后才回退到旧目录同名
         // `.meta`，避免其意外覆盖新 CLI 会话的工作区。
-        let sibling_meta = db_path.with_extension(METADATA_FILE_SUFFIX);
-        parsed.cwd = sibling_meta
-            .is_file()
-            .then(|| read_sidecar_cwd(&sibling_meta))
-            .flatten()
-            // The CLI's own trajectory records its workspace, so a session
-            // restored from a backup (or copied between machines) without the
-            // shared `conversation_summaries.db` row still knows its folder.
-            .or_else(|| trajectory_meta.as_ref().and_then(TrajectoryMetadata::cwd))
-            .or_else(|| {
-                if let Some(index) = summary_index {
-                    index.cwds.get(conversation_id).cloned()
-                } else {
-                    read_summary_cwd(&self.summary_db_path(), conversation_id)
-                }
-            })
+        if parsed.cwd.is_none() {
+            parsed.cwd = if let Some(index) = summary_index {
+                index.cwds.get(conversation_id).cloned()
+            } else {
+                read_summary_cwd(&self.summary_db_path(), conversation_id)
+            }
             .or_else(|| {
                 self.resolve_meta(conversation_id)
                     .and_then(|path| read_sidecar_cwd(&path))
             });
+        }
         // The index the listing loaded is the configured tree's, and the
         // listing reads no other CLI tree. A single session may have been
         // resolved from the default tree (`fallback`), whose own summaries
         // index is the one that names it.
-        parsed.agent_title = if let Some(index) = summary_index {
+        let summary_title = if let Some(index) = summary_index {
             index.titles.get(conversation_id).cloned()
         } else {
             summary_db_beside(db_path)
                 .and_then(|summary_db| read_summary_title(&summary_db, conversation_id))
         };
+        if summary_title.is_some() {
+            parsed.agent_title = summary_title;
+        }
         parsed
+    }
+
+    fn parse_db_summary_only(
+        &self,
+        conversation_id: &str,
+        db_path: &Path,
+    ) -> Result<Option<ConversationSummary>, ParseError> {
+        super::sqlite_ro::with_read_tx(db_path, probe_trajectory_steps, |conn| {
+            let mut read = try_read_steps(conn, db_path)
+                .map_err(|err| ParseError::Io(std::io::Error::other(err.to_string())))?;
+            if !backfill_last_step_model(&mut read.steps, conn) {
+                backfill_step_models(&mut read.steps, &read_gen_models(conn));
+            }
+            let trajectory_meta = read_trajectory_metadata_from_conn(conn);
+            let parsed =
+                project_trajectory_parts(conversation_id, db_path, read, trajectory_meta);
+            if parsed.turns.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(self.summary_from(conversation_id, &parsed)))
+        })
+        .ok_or_else(|| ParseError::Io(std::io::Error::other("antigravity trajectory unavailable")))?
     }
 
     pub fn summary_from(&self, conversation_id: &str, parsed: &SessionParse) -> ConversationSummary {
@@ -1731,9 +2513,9 @@ impl AgentParser for AntigravityParser {
     fn list_conversations(&self) -> Result<Vec<ConversationSummary>, ParseError> {
         let mut conversations = Vec::new();
         let mut seen = HashSet::new();
-        // 一次性读取 `conversation_summaries.db` 的工作区索引，避免列表扫描时
-        // 为每个会话反复开关 SQLite 连接（N+1 I/O）。
-        let summary_index = load_summary_index(&self.summary_db_path());
+        // 一次性读取并按文件头指纹缓存 `conversation_summaries.db` 索引，
+        // 避免列表扫描时反复全量读取索引库并触发 N+1 I/O。
+        let summary_index = load_summary_index_cached(&self.summary_db_path());
 
         for dir in self.dirs() {
             let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1755,19 +2537,42 @@ impl AgentParser for AntigravityParser {
                 if !seen.insert(conversation_id.clone()) {
                     continue;
                 }
-                let parsed = self.build(
-                    &conversation_id,
-                    &path,
-                    Some(&summary_index),
-                    TrajectoryRead::Summary,
-                );
-                // A session whose DB is still the pre-created empty file (or
-                // which was cleared) has no content to show — matching the
-                // other parsers' "metadata-only is not listed" rule.
-                if parsed.turns.is_empty() {
+                // A brand-new session starts as a 0-byte DB before schema creation;
+                // skip without opening SQLite or polluting summary_cache.
+                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true) {
                     continue;
                 }
-                conversations.push(self.summary_from(&conversation_id, &parsed));
+                let sibling_meta = path.with_extension(METADATA_FILE_SUFFIX);
+                let Ok(Some(mut summary)) =
+                    super::summary_cache::get_or_parse_sqlite_with_companions(
+                        AgentType::Antigravity,
+                        &path,
+                        &[&sibling_meta],
+                        || self.parse_db_summary_only(&conversation_id, &path),
+                    )
+                else {
+                    continue;
+                };
+                // Apply external `conversation_summaries.db` and legacy `.meta`
+                // outside `summary_cache` so external updates refresh cached rows.
+                if let Some(title) = summary_index.titles.get(&summary.id) {
+                    summary.title = Some(title.clone());
+                }
+                if summary.folder_path.is_none() {
+                    if let Some(cwd) = summary_index
+                        .cwds
+                        .get(&summary.id)
+                        .cloned()
+                        .or_else(|| {
+                            self.resolve_meta(&summary.id)
+                                .and_then(|meta_path| read_sidecar_cwd(&meta_path))
+                        })
+                    {
+                        summary.folder_name = Some(folder_name_from_path(&cwd));
+                        summary.folder_path = Some(cwd);
+                    }
+                }
+                conversations.push(summary);
             }
         }
 
@@ -1853,19 +2658,70 @@ pub fn read_trajectory(db_path: &Path, depth: TrajectoryRead) -> TrajectorySteps
     let Some(conn) = open_trajectory(db_path) else {
         return TrajectorySteps::default();
     };
-    let mut read = read_steps(&conn, db_path);
+    read_trajectory_from_conn(&conn, db_path, depth)
+}
+
+pub fn read_trajectory_from_conn(
+    conn: &Connection,
+    db_path: &Path,
+    depth: TrajectoryRead,
+) -> TrajectorySteps {
+    let mut read = read_steps(conn, db_path);
     let steps = &mut read.steps;
     match depth {
-        TrajectoryRead::Full => backfill_step_models(steps, &read_gen_models(&conn)),
+        TrajectoryRead::Full => backfill_step_models(steps, &read_gen_models(conn)),
         TrajectoryRead::Summary => {
             // Its model not found from that step, the full read may still
             // find one on an earlier step: take the full read then.
-            if !backfill_last_step_model(steps, &conn) {
-                backfill_step_models(steps, &read_gen_models(&conn));
+            if !backfill_last_step_model(steps, conn) {
+                backfill_step_models(steps, &read_gen_models(conn));
             }
         }
     }
     read
+}
+
+fn project_trajectory_parts(
+    conversation_id: &str,
+    db_path: &Path,
+    read: TrajectorySteps,
+    trajectory_meta: Option<TrajectoryMetadata>,
+) -> SessionParse {
+    let parent = trajectory_meta
+        .as_ref()
+        .and_then(|meta| meta.parent_for(conversation_id));
+    let mut parsed = project_steps_in(&read.steps, Some(&read.idx), parent.as_deref());
+    parsed.watermark = read.watermark;
+    parsed.parent_conversation_id = parent;
+    let sibling_meta = db_path.with_extension(METADATA_FILE_SUFFIX);
+    parsed.cwd = sibling_meta
+        .is_file()
+        .then(|| read_sidecar_cwd(&sibling_meta))
+        .flatten()
+        // The CLI's own trajectory records its workspace, so a session
+        // restored from a backup (or copied between machines) without the
+        // shared `conversation_summaries.db` row still knows its folder.
+        .or_else(|| trajectory_meta.as_ref().and_then(TrajectoryMetadata::cwd));
+    parsed.agent_title = trajectory_meta
+        .as_ref()
+        .and_then(TrajectoryMetadata::workflow_role);
+    parsed
+}
+
+fn project_trajectory_session(
+    conversation_id: &str,
+    db_path: &Path,
+    conn: Option<&Connection>,
+    depth: TrajectoryRead,
+) -> SessionParse {
+    let (read, trajectory_meta) = match conn {
+        Some(conn) => (
+            read_trajectory_from_conn(conn, db_path, depth),
+            read_trajectory_metadata_from_conn(conn),
+        ),
+        None => (TrajectorySteps::default(), None),
+    };
+    project_trajectory_parts(conversation_id, db_path, read, trajectory_meta)
 }
 
 /// The listing's half of [`backfill_step_models`]: only the step the
@@ -1880,7 +2736,11 @@ pub fn backfill_last_step_model(steps: &mut [Step], conn: &Connection) -> bool {
     let Some(metadata) = steps
         .iter_mut()
         .rev()
-        .filter(|step| step.user_input.is_none() && step.turn_failure().is_none())
+        .filter(|step| {
+            step.user_input.is_none()
+                && step.turn_failure().is_none()
+                && !step.is_discarded_planner_attempt()
+        })
         .filter_map(|step| step.metadata.as_mut())
         .find(|metadata| {
             metadata.generator_model != 0
@@ -1961,6 +2821,57 @@ pub struct GenModels {
     pub by_call: HashMap<(String, i32), String>,
     pub by_execution: HashMap<String, String>,
     pub by_enum: HashMap<i32, String>,
+    pub by_response_id: HashMap<String, String>,
+}
+
+fn extract_response_model(gen: &GenMetadata) -> Option<(String, String)> {
+    let chat = gen.chat_model.as_ref()?;
+    let model_name = first_non_empty([
+        chat.response_model.as_str(),
+        chat.model_display_name.as_str(),
+    ])?;
+    let usage = chat.usage.as_ref()?;
+    let resp_id = first_non_empty([usage.response_id.as_str(), usage.message_id.as_str()])?;
+    Some((resp_id, model_name))
+}
+
+fn is_missing_table_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(_, Some(msg))
+            if msg.to_ascii_lowercase().contains("no such table")
+    )
+}
+
+/// Read response-model names from the newest `gen_metadata` rows for live
+/// turn-failure diagnostics, stopping once `target_response_id` (if given) is matched.
+/// Returns an empty map when `gen_metadata` does not exist yet while propagating
+/// real SQLite/query/row errors.
+pub fn try_read_recent_response_models(
+    conn: &Connection,
+    target_response_id: Option<&str>,
+) -> Result<HashMap<String, String>, rusqlite::Error> {
+    let mut out = HashMap::new();
+    let mut stmt = match conn.prepare("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 32") {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_error(&err) => return Ok(out),
+        Err(err) => return Err(err),
+    };
+    let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+    for row in rows {
+        let data = row?;
+        let Ok(gen) = GenMetadata::decode(data.as_slice()) else {
+            continue;
+        };
+        if let Some((resp_id, model_name)) = extract_response_model(&gen) {
+            let matched = target_response_id.is_some_and(|target| target == resp_id);
+            out.entry(resp_id).or_insert(model_name);
+            if matched {
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Read every `gen_metadata` row that names its model. A missing table (the
@@ -1978,6 +2889,9 @@ pub fn read_gen_models(conn: &Connection) -> GenModels {
         let Ok(gen) = GenMetadata::decode(data.as_slice()) else {
             continue;
         };
+        if let Some((resp_id, model_name)) = extract_response_model(&gen) {
+            models.by_response_id.insert(resp_id, model_name);
+        }
         let Some(request) = gen.request else {
             continue;
         };
@@ -2007,7 +2921,10 @@ pub fn read_gen_models(conn: &Connection) -> GenModels {
 /// enum together, then by either alone. Only steps with a `generator_model` qualify, which
 /// is exactly the set the standalone server stamped `model_info` on.
 pub fn backfill_step_models(steps: &mut [Step], models: &GenModels) {
-    if models.by_enum.is_empty() && models.by_execution.is_empty() {
+    if models.by_enum.is_empty()
+        && models.by_execution.is_empty()
+        && models.by_response_id.is_empty()
+    {
         return;
     }
     let lookup = |execution: &str, model: i32| {
@@ -2018,21 +2935,30 @@ pub fn backfill_step_models(steps: &mut [Step], models: &GenModels) {
             .or_else(|| models.by_enum.get(&model))
     };
     for step in steps {
+        let discarded_response_model = step
+            .is_discarded_planner_attempt()
+            .then(|| step.response_id().and_then(|id| models.by_response_id.get(id)))
+            .flatten()
+            .cloned();
         let Some(metadata) = step.metadata.as_mut() else {
             continue;
         };
-        if metadata.generator_model == 0
-            || metadata
-                .model_info
-                .as_ref()
-                .and_then(display_model_name)
-                .is_some()
+        if metadata
+            .model_info
+            .as_ref()
+            .and_then(display_model_name)
+            .is_some()
         {
             continue;
         }
-        if let Some(name) = lookup(&metadata.execution_id, metadata.generator_model) {
+        let resolved = discarded_response_model.or_else(|| {
+            (metadata.generator_model != 0)
+                .then(|| lookup(&metadata.execution_id, metadata.generator_model).cloned())
+                .flatten()
+        });
+        if let Some(name) = resolved {
             metadata.model_info = Some(ModelInfo {
-                model_name: name.clone(),
+                model_name: name,
                 display_name: String::new(),
             });
         }
@@ -2052,20 +2978,17 @@ pub struct TrajectorySteps {
     pub watermark: Option<u64>,
 }
 
-pub fn read_steps(conn: &Connection, db_path: &Path) -> TrajectorySteps {
-    let Ok(mut stmt) = conn.prepare("SELECT idx, step_payload FROM steps ORDER BY idx") else {
-        return TrajectorySteps::default();
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
+fn try_read_steps(conn: &Connection, db_path: &Path) -> Result<TrajectorySteps, rusqlite::Error> {
+    let mut stmt = conn.prepare("SELECT idx, step_payload FROM steps ORDER BY idx")?;
+    let rows = stmt.query_map([], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-    }) else {
-        return TrajectorySteps::default();
-    };
+    })?;
 
     let mut steps = Vec::new();
     let mut indices = Vec::new();
     let mut watermark = None;
-    for (idx, payload) in rows.flatten() {
+    for row in rows {
+        let (idx, payload) = row?;
         match Step::decode(payload.as_slice()) {
             Ok(step) => {
                 // An in-progress planner row is rewritten at the same index.
@@ -2091,34 +3014,26 @@ pub fn read_steps(conn: &Connection, db_path: &Path) -> TrajectorySteps {
             }
         }
     }
-    TrajectorySteps {
+    Ok(TrajectorySteps {
         steps,
         idx: indices,
         watermark,
-    }
+    })
 }
 
+pub fn read_steps(conn: &Connection, db_path: &Path) -> TrajectorySteps {
+    try_read_steps(conn, db_path).unwrap_or_default()
+}
+
+fn probe_trajectory_steps(conn: &Connection) -> bool {
+    conn.query_row("SELECT 1 FROM steps LIMIT 1", [], |_| Ok(()))
+        .optional()
+        .is_ok()
+}
+
+/// Open a trajectory database read-only under standard SQLite locking.
 pub fn open_trajectory(db_path: &Path) -> Option<Connection> {
-    // A brand-new session's DB is pre-created at 0 bytes before the harness
-    // writes the schema. Opening it read-only succeeds and then fails on the
-    // query; skipping it here keeps the debug log honest.
-    if std::fs::metadata(db_path).ok()?.len() == 0 {
-        return None;
-    }
-    // codeg never mutates the server's stores, so ask for a read-only handle;
-    // fall back to read-write (no CREATE) exactly as the Cursor parser does,
-    // because a live WAL whose index needs recovery cannot be recovered from a
-    // read-only connection (SQLITE_READONLY_RECOVERY).
-    try_open_trajectory(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .or_else(|| {
-        try_open_trajectory(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    })
+    super::sqlite_ro::open_snapshot(db_path, probe_trajectory_steps)
 }
 
 pub fn try_open_trajectory(db_path: &Path, flags: OpenFlags) -> Option<Connection> {
@@ -2126,10 +3041,12 @@ pub fn try_open_trajectory(db_path: &Path, flags: OpenFlags) -> Option<Connectio
     // The server may hold the trajectory open while codeg lists sessions; give
     // reads a short grace period rather than failing on a transient lock.
     let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
-    // Opening is lazy — probe so a handle that cannot actually read reports
-    // failure here instead of silently yielding no rows.
-    conn.query_row("SELECT count(*) FROM steps", [], |row| row.get::<_, i64>(0))
-        .ok()?;
+    // Opening is lazy — probe in O(1) so a handle that cannot actually read
+    // reports failure here instead of silently yielding no rows.
+    if !probe_trajectory_steps(&conn) {
+        return None;
+    }
+    let _ = conn.pragma_update(None, "query_only", true);
     Some(conn)
 }
 
@@ -2169,8 +3086,17 @@ pub struct TrajectoryMetadata {
     /// trajectory sits beside its parent's in `conversations/`).
     #[prost(string, tag = "5")]
     pub parent_conversation_id: String,
+    /// The root conversation of the tree: equals this conversation's own id
+    /// for a user-started conversation, and the root/parent conversation id
+    /// for a child spawned via `run_workflow`.
+    #[prost(string, tag = "6")]
+    pub root_conversation_id: String,
     #[prost(string, repeated, tag = "7")]
     pub workspace_uris: Vec<String>,
+    /// Provenance recorded on a child trajectory spawned by `run_workflow`
+    /// (`parent_conversation_id`, `step_index`, `tool_call`, `role`).
+    #[prost(message, optional, tag = "12")]
+    pub workflow_source: Option<WorkflowSourceMetadata>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2182,6 +3108,10 @@ pub struct TrajectoryWorkspaces {
 /// A CLI session's own record of itself, from its trajectory `.db`.
 pub fn read_trajectory_metadata(db_path: &Path) -> Option<TrajectoryMetadata> {
     let conn = open_trajectory(db_path)?;
+    read_trajectory_metadata_from_conn(&conn)
+}
+
+pub fn read_trajectory_metadata_from_conn(conn: &Connection) -> Option<TrajectoryMetadata> {
     let data: Vec<u8> = conn
         .query_row(
             "SELECT data FROM trajectory_metadata_blob ORDER BY id = 'main' DESC LIMIT 1",
@@ -2202,36 +3132,71 @@ impl TrajectoryMetadata {
             .find_map(|uri| file_uri_to_path(uri))
     }
 
-    /// The conversation that launched this one, when it is a sub-agent's.
+    /// The conversation that launched this one, when it is a sub-agent's
+    /// (`invoke_subagent` sets `parent_conversation_id`; `run_workflow`
+    /// sets `workflow_source.step.parent_conversation_id`).
     pub fn parent(&self) -> Option<String> {
         let parent = self.parent_conversation_id.trim();
-        crate::parsers::is_safe_subagent_id(parent).then(|| parent.to_string())
+        if crate::parsers::is_safe_subagent_id(parent) {
+            return Some(parent.to_string());
+        }
+        let workflow_parent = self
+            .workflow_source
+            .as_ref()
+            .and_then(|ws| ws.step.as_ref())
+            .map(|step| step.parent_conversation_id.trim())
+            .unwrap_or_default();
+        crate::parsers::is_safe_subagent_id(workflow_parent).then(|| workflow_parent.to_string())
     }
+
+    /// [`Self::parent`] for `conversation_id`, also falling back to
+    /// `root_conversation_id` when it names a distinct parent trajectory.
+    pub fn parent_for(&self, conversation_id: &str) -> Option<String> {
+        self.parent()
+            .or_else(|| {
+                let root = self.root_conversation_id.trim();
+                (root != conversation_id && crate::parsers::is_safe_subagent_id(root))
+                    .then(|| root.to_string())
+            })
+            .filter(|parent| parent != conversation_id)
+    }
+
+    /// The role assigned to a `run_workflow` child agent, used as its title
+    /// when `conversation_summaries.db` leaves `title` blank.
+    pub fn workflow_role(&self) -> Option<String> {
+        let role = self
+            .workflow_source
+            .as_ref()?
+            .step
+            .as_ref()?
+            .role
+            .trim();
+        (!role.is_empty()).then(|| role.to_string())
+    }
+}
+
+fn probe_summary_db(conn: &Connection) -> bool {
+    conn.query_row("SELECT 1 FROM conversation_summaries LIMIT 1", [], |_| Ok(()))
+        .optional()
+        .is_ok()
 }
 
 /// 打开 CLI 的 `conversation_summaries.db`（表为 `conversation_summaries`，
 /// 不存在轨迹库的 `steps` 表，不能复用 `try_open_trajectory`）。
 pub fn open_summary_db(summary_db: &Path) -> Option<Connection> {
-    if !summary_db.is_file() || std::fs::metadata(summary_db).ok()?.len() == 0 {
+    if !summary_db.is_file() {
         return None;
     }
-    try_open_summary_db(
-        summary_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .or_else(|| {
-        try_open_summary_db(
-            summary_db,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    })
+    super::sqlite_ro::open_snapshot(summary_db, probe_summary_db)
 }
 
 pub fn try_open_summary_db(db_path: &Path, flags: OpenFlags) -> Option<Connection> {
     let conn = Connection::open_with_flags(db_path, flags).ok()?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
-    conn.prepare("SELECT 1 FROM conversation_summaries LIMIT 1")
-        .ok()?;
+    if !probe_summary_db(&conn) {
+        return None;
+    }
+    let _ = conn.pragma_update(None, "query_only", true);
     Some(conn)
 }
 
@@ -2245,16 +3210,62 @@ pub struct SummaryIndex {
     pub titles: HashMap<String, String>,
 }
 
+struct CachedSummaryIndex {
+    fingerprint: super::sqlite_ro::SqliteHeaderFingerprint,
+    index: Arc<SummaryIndex>,
+}
+
+fn summary_index_cache() -> &'static Mutex<HashMap<PathBuf, CachedSummaryIndex>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSummaryIndex>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_summary_index_opt(summary_db: &Path) -> Option<SummaryIndex> {
+    if !summary_db.is_file() {
+        return None;
+    }
+    super::sqlite_ro::with_read_tx(summary_db, probe_summary_db, |conn| SummaryIndex {
+        cwds: load_summary_cwds(conn),
+        titles: load_summary_titles(conn),
+    })
+}
+
+fn load_summary_index_cached(summary_db: &Path) -> Arc<SummaryIndex> {
+    if !summary_db.is_file() {
+        return Arc::new(SummaryIndex::default());
+    }
+    let Some(fp_before) = super::sqlite_ro::header_fingerprint(summary_db) else {
+        return Arc::new(load_summary_index(summary_db));
+    };
+    if let Ok(cache) = summary_index_cache().lock() {
+        if let Some(entry) = cache.get(summary_db) {
+            if entry.fingerprint == fp_before {
+                return Arc::clone(&entry.index);
+            }
+        }
+    }
+    let Some(loaded) = load_summary_index_opt(summary_db) else {
+        return Arc::new(SummaryIndex::default());
+    };
+    let index = Arc::new(loaded);
+    if super::sqlite_ro::header_fingerprint(summary_db).as_ref() == Some(&fp_before) {
+        if let Ok(mut cache) = summary_index_cache().lock() {
+            cache.insert(
+                summary_db.to_path_buf(),
+                CachedSummaryIndex {
+                    fingerprint: fp_before,
+                    index: Arc::clone(&index),
+                },
+            );
+        }
+    }
+    index
+}
+
 /// 批量加载 `conversation_summaries.db` 中所有会话的首个工作区路径和标题，供
 /// `list_conversations` 复用单次连接。两列分开查询：一列读不到不影响另一列。
 pub fn load_summary_index(summary_db: &Path) -> SummaryIndex {
-    let Some(conn) = open_summary_db(summary_db) else {
-        return SummaryIndex::default();
-    };
-    SummaryIndex {
-        cwds: load_summary_cwds(&conn),
-        titles: load_summary_titles(&conn),
-    }
+    load_summary_index_opt(summary_db).unwrap_or_default()
 }
 
 pub fn load_summary_cwds(conn: &Connection) -> HashMap<String, String> {
@@ -2648,7 +3659,8 @@ pub fn project_steps_in(
         // (`turn_error_message`), never as a reply or a tool result: it is the
         // server's account, not the model's words, and nothing was called.
         // The work before it stays its own assistant turn.
-        if let Some(failure) = step.turn_failure() {
+        if let Some(mut failure) = step.turn_failure() {
+            failure.details = build_failure_diagnostics(&steps[..idx], None);
             // What the failing call itself cost, should the step report it.
             if let Some(usage) = step.metadata.as_ref().and_then(|m| m.model_usage.as_ref()) {
                 parsed.spend_elsewhere.push((
@@ -2674,9 +3686,10 @@ pub fn project_steps_in(
                 turn_index += 1;
                 pending = PendingAssistant::default();
             }
-            if let Some(line) = crate::parsers::turn_error_message(
+            if let Some(line) = crate::parsers::turn_error_message_with_details(
                 format!("agy-{idx}-error"),
                 &failure.text,
+                failure.details,
                 ts.unwrap_or_else(Utc::now),
             ) {
                 parsed.turns.push(MessageTurn {
@@ -2693,6 +3706,56 @@ pub fn project_steps_in(
                     agent_message_id: None,
                 });
             }
+            continue;
+        }
+
+        // Discarded failed planner attempts (e.g. repeated malformed thoughts on
+        // a worker model before output retries exhausted) carry no user-facing
+        // output and must not pollute thinking blocks or overwrite session model.
+        if step.is_discarded_planner_attempt() {
+            if let Some(usage) = step.metadata.as_ref().and_then(|m| m.model_usage.as_ref()) {
+                pending.usage.input_tokens =
+                    pending.usage.input_tokens.saturating_add(usage.input_tokens);
+                pending.usage.output_tokens = pending
+                    .usage
+                    .output_tokens
+                    .saturating_add(usage.output_tokens);
+                pending.usage.cache_read_input_tokens = pending
+                    .usage
+                    .cache_read_input_tokens
+                    .saturating_add(usage.cache_read_tokens);
+                pending.usage.cache_creation_input_tokens = pending
+                    .usage
+                    .cache_creation_input_tokens
+                    .saturating_add(usage.cache_write_tokens);
+                pending.has_usage = true;
+                let input_side = usage.input_tokens.saturating_add(usage.cache_read_tokens);
+                if input_side > 0 {
+                    parsed.last_step_input_side = Some(input_side);
+                }
+            }
+            if let Some(ts) = ts {
+                pending.first_ts.get_or_insert(ts);
+            }
+            if let Some(done) = step
+                .metadata
+                .as_ref()
+                .and_then(|m| m.completed_at.as_ref())
+                .and_then(Timestamp::to_utc)
+                .or(ts)
+            {
+                pending.last_ts = Some(done);
+                parsed.last_ts = Some(match parsed.last_ts {
+                    Some(previous) if previous > done => previous,
+                    _ => done,
+                });
+            }
+            continue;
+        }
+
+        // Transient API retry steps are surfaced live via the composer retry
+        // banner; skip them in history so they leave no orphan tool-result cards.
+        if step.transient_retry_notice().is_some() {
             continue;
         }
 
@@ -2884,6 +3947,14 @@ pub fn project_steps_in(
         parsed.turns.push(turn);
     }
 
+    for (call_id, children) in collect_workflow_launches(steps) {
+        for turn in parsed.turns.iter_mut().rev() {
+            if stamp_workflow_subagents_meta(&mut turn.blocks, &call_id, &children) {
+                break;
+            }
+        }
+    }
+
     parsed
 }
 
@@ -3018,6 +4089,45 @@ pub fn unwrap_mcp_dispatch(call: &ChatToolCall) -> Option<(String, String)> {
 
 /// Antigravity's native sub-agent launcher.
 pub const INVOKE_SUBAGENT_TOOL_NAME: &str = "invoke_subagent";
+
+/// Antigravity's native Python workflow orchestrator, which can spawn many
+/// child agent trajectories under a single tool call.
+pub const RUN_WORKFLOW_TOOL_NAME: &str = "run_workflow";
+
+/// `ToolUse.meta` key listing the child conversations a `run_workflow` call
+/// spawned: `{"antigravityWorkflowAgents": [{"childSessionId": "<id>", …}, …]}`.
+pub const WORKFLOW_SUBAGENTS_META_KEY: &str = "antigravityWorkflowAgents";
+
+/// The `meta` value for [`WORKFLOW_SUBAGENTS_META_KEY`].
+pub fn workflow_subagents_meta(children: &[LaunchedSubagent]) -> serde_json::Value {
+    serde_json::Value::Array(
+        children
+            .iter()
+            .map(|child| {
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "childSessionId".to_string(),
+                    serde_json::Value::String(child.conversation_id.clone()),
+                );
+                let role = child.role.trim();
+                if !role.is_empty() {
+                    obj.insert(
+                        "role".to_string(),
+                        serde_json::Value::String(role.to_string()),
+                    );
+                }
+                let type_name = child.type_name.trim();
+                if !type_name.is_empty() {
+                    obj.insert(
+                        "subagentType".to_string(),
+                        serde_json::Value::String(type_name.to_string()),
+                    );
+                }
+                serde_json::Value::Object(obj)
+            })
+            .collect(),
+    )
+}
 
 /// The opening of agy's launch receipt (`Created the following subagent:\n{…}`,
 /// once its clock lines are off). The live path gives a launch this as its
@@ -3202,6 +4312,40 @@ pub fn stamp_subagent_meta(blocks: &mut [ContentBlock], call_id: &str, child_id:
                     _ => serde_json::Map::new(),
                 };
                 object.insert(SUBAGENT_META_KEY.to_string(), subagent_meta(child_id));
+                *meta = Some(serde_json::Value::Object(object));
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Stamp the child conversations a `run_workflow` call spawned onto its
+/// `ToolUse` block. `false` when the call is not in `blocks`.
+pub fn stamp_workflow_subagents_meta(
+    blocks: &mut [ContentBlock],
+    call_id: &str,
+    children: &[LaunchedSubagent],
+) -> bool {
+    if children.is_empty() {
+        return false;
+    }
+    for block in blocks.iter_mut().rev() {
+        if let ContentBlock::ToolUse {
+            tool_use_id: Some(id),
+            meta,
+            ..
+        } = block
+        {
+            if id == call_id {
+                let mut object = match meta.take() {
+                    Some(serde_json::Value::Object(object)) => object,
+                    _ => serde_json::Map::new(),
+                };
+                object.insert(
+                    WORKFLOW_SUBAGENTS_META_KEY.to_string(),
+                    workflow_subagents_meta(children),
+                );
                 *meta = Some(serde_json::Value::Object(object));
                 return true;
             }
@@ -3706,6 +4850,7 @@ mod tests {
                     output_tokens: 0,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -3762,6 +4907,7 @@ mod tests {
                         output_tokens: 20,
                         cache_read_tokens: 900,
                         cache_write_tokens: 5,
+                        ..Default::default()
                     }),
                     model_info: Some(ModelInfo {
                         model_name: "gemini-3.7-flash-high".into(),
@@ -3773,6 +4919,7 @@ mod tests {
                     response: "Running it now.".into(),
                     thinking: "the user wants a listing".into(),
                     tool_calls: vec![call.clone()],
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -4053,6 +5200,7 @@ mod tests {
                         ..Default::default()
                     }),
                     should_show_user: true,
+                    effect: 0,
                 }),
                 ..Default::default()
             },
@@ -4083,7 +5231,7 @@ mod tests {
         assert!(matches!(detail.turns[2].role, TurnRole::System));
         assert!(matches!(
             detail.turns[2].blocks.as_slice(),
-            [ContentBlock::TurnError { message }] if message == "quota exhausted"
+            [ContentBlock::TurnError { message, .. }] if message == "quota exhausted"
         ));
     }
 
@@ -4105,6 +5253,7 @@ mod tests {
                 ..Default::default()
             }),
             should_show_user,
+            effect: 0,
         }
     }
 
@@ -4186,10 +5335,12 @@ mod tests {
         let rows = [
             // A title/summary call: no request, so it names no model.
             GenMetadata {
+                chat_model: None,
                 request: None,
                 execution_id: "exec-1".into(),
             },
             GenMetadata {
+                chat_model: None,
                 request: Some(GenRequest {
                     model: 1320,
                     model_name: "gemini-3.8-flash-low".into(),
@@ -4197,6 +5348,7 @@ mod tests {
                 execution_id: "exec-1".into(),
             },
             GenMetadata {
+                chat_model: None,
                 request: Some(GenRequest {
                     model: 1320,
                     model_name: "gemini-3.1-pro-low".into(),
@@ -4280,6 +5432,7 @@ mod tests {
         )
         .unwrap();
         let row = |model: i32, name: &str, execution: &str| GenMetadata {
+            chat_model: None,
             request: Some(GenRequest {
                 model,
                 model_name: name.into(),
@@ -4292,6 +5445,7 @@ mod tests {
             row(1400, "gemini-3.8-flash-lite", "exec-1"),
             row(1321, "gemini-3.1-pro-high", "exec-2"),
             GenMetadata {
+                chat_model: None,
                 request: None,
                 execution_id: "exec-2".into(),
             },
@@ -4374,7 +5528,7 @@ mod tests {
             .iter()
             .map(|turn| match (&turn.role, turn.blocks.as_slice()) {
                 (TurnRole::User, [ContentBlock::Text { text }]) => format!("user:{text}"),
-                (TurnRole::System, [ContentBlock::TurnError { message }]) => {
+                (TurnRole::System, [ContentBlock::TurnError { message, .. }]) => {
                     format!("failed:{message}")
                 }
                 other => panic!("unexpected turn {other:?}"),
@@ -4490,6 +5644,7 @@ mod tests {
                         .into(),
                 }),
                 should_show_user: true,
+                effect: 0,
             }),
             ..Default::default()
         }
@@ -4556,7 +5711,7 @@ mod tests {
             .map(|turn| match (&turn.role, turn.blocks.as_slice()) {
                 (TurnRole::User, [ContentBlock::Text { text }]) => format!("user:{text}"),
                 (TurnRole::Assistant, [ContentBlock::Text { text }]) => format!("reply:{text}"),
-                (TurnRole::System, [ContentBlock::TurnError { message }]) => {
+                (TurnRole::System, [ContentBlock::TurnError { message, .. }]) => {
                     format!("failed:{message}")
                 }
                 other => panic!("unexpected turn {other:?}"),
@@ -4589,6 +5744,232 @@ mod tests {
         assert_eq!(round.position, 3);
         assert!(round.last_step);
         assert_eq!(round.failure.transient, Some(TransientFailure::NotFound));
+    }
+
+    #[test]
+    fn discarded_generation_attempts_hide_noise_and_enrich_failure_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |seconds| Utc.timestamp_opt(seconds, 0).single().unwrap();
+        let discarded = |when: i64, resp_id: &str| Step {
+            status: STEP_STATUS_ERROR,
+            metadata: Some(StepMetadata {
+                created_at: ts(when),
+                model_usage: Some(ModelUsageStats {
+                    input_tokens: 100,
+                    output_tokens: 5,
+                    response_id: resp_id.into(),
+                    ..Default::default()
+                }),
+                generator_model: 1669,
+                execution_id: "exec-fail".into(),
+                ..Default::default()
+            }),
+            planner_response: Some(PlannerResponse {
+                thinking: "Malformed input syntax disrupts parsing.".into(),
+                stop_reason: 13,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let gen_err = Step {
+            metadata: Some(StepMetadata {
+                created_at: ts(1_700_000_010),
+                ..Default::default()
+            }),
+            error_message: Some(ErrorMessageStep {
+                error: Some(ErrorDetails {
+                    user_error_message: "Agent execution terminated due to error.".into(),
+                    short_error: "agent executor error: generating and executing: A response attempt was discarded due to a generation error\nOutput retries exhausted after 4 attempts".into(),
+                    ..Default::default()
+                }),
+                should_show_user: true,
+                effect: ERROR_EFFECT_TERMINAL,
+            }),
+            ..Default::default()
+        };
+        let mut healthy = reply_step(1_700_000_001, "ok");
+        healthy.metadata.as_mut().unwrap().model_info = Some(ModelInfo {
+            model_name: "gemini-4-hydrogen-orchestrator".into(),
+            ..Default::default()
+        });
+        write_steps(
+            dir.path(),
+            "s-gen-err",
+            &[
+                prompt_step(1_700_000_000, "go"),
+                healthy,
+                discarded(1_700_000_005, "resp-1"),
+                discarded(1_700_000_008, "resp-2"),
+                gen_err,
+            ],
+        );
+        let conn = Connection::open(dir.path().join("s-gen-err.db")).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0)",
+            [],
+        )
+        .unwrap();
+        let row = GenMetadata {
+            chat_model: Some(GenChatModelMetadata {
+                model: 1669,
+                usage: Some(ModelUsageStats {
+                    response_id: "resp-2".into(),
+                    ..Default::default()
+                }),
+                response_model: "gemini-flash-worker-agy".into(),
+                ..Default::default()
+            }),
+            request: None,
+            execution_id: "exec-fail".into(),
+        };
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)",
+            rusqlite::params![row.encode_to_vec()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let round = newest_round_failure(dir.path(), "s-gen-err", at(1_700_000_000)).unwrap();
+        let details = round.failure.details.as_deref().expect("live diagnostics");
+        assert!(details.contains("Model: gemini-flash-worker-agy"), "{details}");
+        assert!(details.contains("Stop reason: STOP_REASON_ERROR (13)"), "{details}");
+        assert!(details.contains("Discarded attempts: 2"), "{details}");
+        assert!(details.contains("Response ID: resp-2"), "{details}");
+
+        let parser = AntigravityParser::with_base_dir(dir.path().to_path_buf());
+        let detail = parser.get_conversation("s-gen-err").unwrap();
+        assert_eq!(
+            detail.summary.model.as_deref(),
+            Some("gemini-4-hydrogen-orchestrator"),
+            "discarded worker attempt must not overwrite session model"
+        );
+        assert!(
+            !detail
+                .turns
+                .iter()
+                .flat_map(|t| &t.blocks)
+                .any(|b| matches!(b, ContentBlock::Thinking { .. })),
+            "discarded attempt thinking must not be projected into history"
+        );
+        let Some(ContentBlock::TurnError { details: hist_details, .. }) = detail
+            .turns
+            .last()
+            .and_then(|t| t.blocks.first())
+        else {
+            panic!("expected closing TurnError");
+        };
+        assert_eq!(hist_details.as_deref(), Some(details));
+    }
+
+    #[test]
+    fn try_read_recent_response_models_falls_back_on_missing_table_and_propagates_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |seconds| Utc.timestamp_opt(seconds, 0).single().unwrap();
+        let discarded = Step {
+            status: STEP_STATUS_ERROR,
+            metadata: Some(StepMetadata {
+                created_at: ts(1_700_000_005),
+                model_usage: Some(ModelUsageStats {
+                    response_id: "resp-missing-table".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            planner_response: Some(PlannerResponse {
+                stop_reason: 13,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let gen_err = Step {
+            metadata: Some(StepMetadata {
+                created_at: ts(1_700_000_010),
+                ..Default::default()
+            }),
+            error_message: Some(ErrorMessageStep {
+                error: Some(ErrorDetails {
+                    short_error: "agent executor error: Output retries exhausted".into(),
+                    ..Default::default()
+                }),
+                should_show_user: true,
+                effect: ERROR_EFFECT_TERMINAL,
+            }),
+            ..Default::default()
+        };
+        write_steps(
+            dir.path(),
+            "s-no-gen-meta",
+            &[prompt_step(1_700_000_000, "go"), discarded, gen_err],
+        );
+        // Absent `gen_metadata` table: falls back to empty map and preserves stop reason/ID.
+        let round =
+            newest_round_failure(dir.path(), "s-no-gen-meta", at(1_700_000_000)).unwrap();
+        let details = round.failure.details.as_deref().expect("fallback diagnostics");
+        assert!(details.contains("Stop reason: STOP_REASON_ERROR (13)"), "{details}");
+        assert!(details.contains("Discarded attempts: 1"), "{details}");
+        assert!(details.contains("Response ID: resp-missing-table"), "{details}");
+
+        // Direct check: missing `gen_metadata` returns Ok(empty).
+        let mem_empty = Connection::open_in_memory().unwrap();
+        assert!(try_read_recent_response_models(&mem_empty, None)
+            .unwrap()
+            .is_empty());
+
+        // Prepare error (missing `data` column) must propagate as Err, not silent empty map.
+        let mem_bad_schema = Connection::open_in_memory().unwrap();
+        mem_bad_schema
+            .execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY)", [])
+            .unwrap();
+        assert!(try_read_recent_response_models(&mem_bad_schema, None).is_err());
+
+        // Row read error (non-BLOB `data`) must propagate as Err, not be skipped by `.flatten()`.
+        let mem_bad_row = Connection::open_in_memory().unwrap();
+        mem_bad_row
+            .execute(
+                "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+                [],
+            )
+            .unwrap();
+        mem_bad_row
+            .execute("INSERT INTO gen_metadata (idx, data) VALUES (0, 123)", [])
+            .unwrap();
+        assert!(try_read_recent_response_models(&mem_bad_row, None).is_err());
+    }
+
+    #[test]
+    fn transient_retry_notice_filters_by_effect_and_user_visibility() {
+        let retry_step = Step {
+            error_message: Some(ErrorMessageStep {
+                error: Some(ErrorDetails {
+                    short_error: "API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity: UNAVAILABLE (code 503): No capacity".into(),
+                    ..Default::default()
+                }),
+                should_show_user: false,
+                effect: ERROR_EFFECT_RETRY_TRANSIENT,
+            }),
+            ..Default::default()
+        };
+        let notice = retry_step.transient_retry_notice().expect("transient notice");
+        assert_eq!(notice.error_status, Some(503));
+        assert_eq!(notice.attempt, Some(1));
+
+        let shown = Step {
+            error_message: Some(ErrorMessageStep {
+                should_show_user: true,
+                ..retry_step.error_message.clone().unwrap()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(shown.transient_retry_notice(), None);
+
+        let feedback = Step {
+            error_message: Some(ErrorMessageStep {
+                effect: 2,
+                ..retry_step.error_message.unwrap()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(feedback.transient_retry_notice(), None);
     }
 
     /// A `CHECKPOINT` step as agy 1.5.20 stores one for `/compact`.
@@ -5771,7 +7152,10 @@ mod tests {
             }),
             system_message: Some(SystemMessage {
                 display: Some(SystemMessageDisplay {
-                    body: Some(SystemMessageBody { text: body.into() }),
+                    sections: vec![SystemMessageBody {
+                        text: body.into(),
+                        subagent: None,
+                    }],
                 }),
                 kind: AGENT_MESSAGE_KIND.into(),
                 message: Some(TaskMessage {
@@ -5779,6 +7163,7 @@ mod tests {
                     recipient: recipient.into(),
                     sender: sender.into(),
                     priority: 3,
+                    origin: None,
                 }),
             }),
             ..Default::default()
@@ -5926,7 +7311,7 @@ mod tests {
                     type_name: "research".into(),
                 }),
             }),
-            details: None,
+            details: Vec::new(),
         }
     }
 
@@ -6300,5 +7685,650 @@ mod tests {
             vec![("call_invoke".to_string(), CHILD.to_string())]
         );
         assert!(subagent_launches(dir.path(), "../escape").is_empty());
+    }
+
+    #[test]
+    fn run_workflow_stamps_spawned_children_and_links_child_trajectories_to_parent() {
+        const WF_CHILD_1: &str = "fe58ede7-3446-417b-af22-8a80919b2797";
+        const WF_CHILD_2: &str = "d39954c4-76ef-46a6-9a3f-7151db8b9158";
+
+        let dir = tempfile::tempdir().unwrap();
+        let wf_call = ChatToolCall {
+            id: "call_workflow".into(),
+            name: RUN_WORKFLOW_TOOL_NAME.into(),
+            arguments_json: r#"{"Description":"Translate scripts","Script":"..."}"#.into(),
+        };
+        let render = GenericRender {
+            subject: None,
+            details: vec![GenericRenderDetails {
+                command: None,
+                subagent: Some(LaunchedSubagent {
+                    conversation_id: WF_CHILD_1.into(),
+                    role: "Translate day0_intro".into(),
+                    type_name: "self".into(),
+                }),
+            }],
+        };
+        let task_note = Step {
+            status: STEP_STATUS_DONE,
+            metadata: Some(StepMetadata {
+                created_at: ts(1_700_000_010),
+                ..Default::default()
+            }),
+            system_message: Some(SystemMessage {
+                display: Some(SystemMessageDisplay {
+                    sections: vec![
+                        SystemMessageBody {
+                            text: String::new(),
+                            subagent: Some(LaunchedSubagent {
+                                conversation_id: WF_CHILD_1.into(),
+                                role: "Translate day0_intro".into(),
+                                type_name: "self".into(),
+                            }),
+                        },
+                        SystemMessageBody {
+                            text: String::new(),
+                            subagent: Some(LaunchedSubagent {
+                                conversation_id: WF_CHILD_2.into(),
+                                role: "Translate day1_morning".into(),
+                                type_name: "self".into(),
+                            }),
+                        },
+                    ],
+                }),
+                kind: "task_notification".into(),
+                message: Some(TaskMessage {
+                    id: "msg-wf".into(),
+                    recipient: PARENT.into(),
+                    sender: format!("{PARENT}/task-160"),
+                    priority: 3,
+                    origin: Some(WorkflowSourceMetadata {
+                        step: Some(WorkflowStepOrigin {
+                            parent_conversation_id: PARENT.into(),
+                            step_index: 2,
+                            tool_call: Some(wf_call.clone()),
+                            role: String::new(),
+                        }),
+                    }),
+                }),
+            }),
+            ..Default::default()
+        };
+        write_steps(
+            dir.path(),
+            PARENT,
+            &[
+                Step {
+                    metadata: Some(StepMetadata {
+                        created_at: ts(1_700_000_000),
+                        ..Default::default()
+                    }),
+                    user_input: Some(UserInput {
+                        query: "translate all chapters".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                planner(1_700_000_001, "", vec![wf_call.clone()]),
+                generic_step(1_700_000_002, &wf_call, "Workflow running", Some(render)),
+                task_note,
+            ],
+        );
+
+        // Write WF_CHILD_1 as Antigravity writes a `run_workflow` child: no
+        // `parent_conversation_id` (f5), only `root_conversation_id` (f6) and
+        // `workflow_source` (f12), with its task prompt in `user_input.user_response`.
+        write_steps(
+            dir.path(),
+            WF_CHILD_1,
+            &[
+                Step {
+                    metadata: Some(StepMetadata {
+                        created_at: ts(1_700_000_003),
+                        ..Default::default()
+                    }),
+                    user_input: Some(UserInput {
+                        user_response: "Long workflow briefing for day0_intro".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                planner(1_700_000_005, "Translated day0_intro.", Vec::new()),
+            ],
+        );
+        let conn = Connection::open(dir.path().join(format!("{WF_CHILD_1}.db"))).unwrap();
+        conn.execute(
+            "CREATE TABLE trajectory_metadata_blob (id TEXT DEFAULT 'main', data BLOB, PRIMARY KEY (id))",
+            [],
+        )
+        .unwrap();
+        let child_meta = TrajectoryMetadata {
+            root_conversation_id: PARENT.into(),
+            workspace_uris: vec!["file:///work/proj".into()],
+            workflow_source: Some(WorkflowSourceMetadata {
+                step: Some(WorkflowStepOrigin {
+                    parent_conversation_id: PARENT.into(),
+                    step_index: 2,
+                    tool_call: Some(wf_call),
+                    role: "Translate day0_intro".into(),
+                }),
+            }),
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+            [child_meta.encode_to_vec()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let parser = AntigravityParser::with_base_dir(dir.path().to_path_buf());
+        let listed = parser.list_conversations().unwrap();
+        let child_summary = listed.iter().find(|c| c.id == WF_CHILD_1).unwrap();
+        assert_eq!(child_summary.parent_id.as_deref(), Some(PARENT));
+        assert_eq!(
+            child_summary.title.as_deref(),
+            Some("Translate day0_intro"),
+            "workflow role names the child session when summaries.db has no title"
+        );
+
+        let parent_detail = parser.get_conversation(PARENT).unwrap();
+        let wf_meta = parent_detail
+            .turns
+            .iter()
+            .flat_map(|t| &t.blocks)
+            .find_map(|b| match b {
+                ContentBlock::ToolUse {
+                    tool_name, meta, ..
+                } if tool_name == RUN_WORKFLOW_TOOL_NAME => meta.clone(),
+                _ => None,
+            })
+            .expect("run_workflow ToolUse carries workflow sub-agents meta");
+        assert_eq!(
+            wf_meta[WORKFLOW_SUBAGENTS_META_KEY],
+            serde_json::json!([
+                {
+                    "childSessionId": WF_CHILD_1,
+                    "role": "Translate day0_intro",
+                    "subagentType": "self",
+                },
+                {
+                    "childSessionId": WF_CHILD_2,
+                    "role": "Translate day1_morning",
+                    "subagentType": "self",
+                },
+            ])
+        );
+        let launches = workflow_subagent_launches(dir.path(), PARENT);
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].0, "call_workflow");
+        assert_eq!(launches[0].1.len(), 2);
+    }
+
+    #[test]
+    fn list_conversations_cache_hit_does_not_touch_dormant_wal_shm() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("dormant-wal.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB)",
+                [],
+            )
+            .unwrap();
+            let step = Step {
+                metadata: Some(StepMetadata {
+                    created_at: ts(1_700_000_000),
+                    ..Default::default()
+                }),
+                user_input: Some(UserInput {
+                    query: "dormant wal check".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            conn.execute(
+                "INSERT INTO steps (idx, step_payload) VALUES (0, ?1)",
+                [step.encode_to_vec()],
+            )
+            .unwrap();
+        }
+        let wal_path = super::super::sqlite_ro::wal_path(&db_path);
+        std::fs::write(&wal_path, []).unwrap();
+
+        let parser = AntigravityParser::with_base_dir(dir.path().to_path_buf());
+        let first = parser.list_conversations().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, "dormant-wal");
+
+        let shm_path = dir.path().join("dormant-wal.db-shm");
+        let sentinel_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&shm_path).unwrap();
+            file.write_all(&[0u8; 32]).unwrap();
+            file.flush().unwrap();
+            file.set_modified(sentinel_time).unwrap();
+        }
+
+        let second = parser.list_conversations().unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, "dormant-wal");
+        let shm_mtime_after = std::fs::metadata(&shm_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            shm_mtime_after, sentinel_time,
+            "summary_cache hit on dormant WAL db must not touch .db-shm"
+        );
+    }
+
+    #[test]
+    fn list_conversations_reads_uncheckpointed_wal_and_invalidates_summary_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("live-wal.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB)",
+            [],
+        )
+        .unwrap();
+        let user_step = Step {
+            metadata: Some(StepMetadata {
+                created_at: ts(1_700_000_000),
+                ..Default::default()
+            }),
+            user_input: Some(UserInput {
+                query: "first turn".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO steps (idx, step_payload) VALUES (0, ?1)",
+            [user_step.encode_to_vec()],
+        )
+        .unwrap();
+
+        let parser = AntigravityParser::with_base_dir(dir.path().to_path_buf());
+        let first = parser.list_conversations().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].message_count, 1);
+
+        // Append a second turn purely in -wal without closing or checkpointing.
+        let reply_step = planner(1_700_000_050, "second turn reply", Vec::new());
+        conn.execute(
+            "INSERT INTO steps (idx, step_payload) VALUES (1, ?1)",
+            [reply_step.encode_to_vec()],
+        )
+        .unwrap();
+
+        let second = parser.list_conversations().unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].message_count, 2);
+        assert_eq!(second[0].ended_at, ts(1_700_000_050).unwrap().to_utc());
+    }
+
+    #[test]
+    fn summary_index_title_and_cwd_refresh_after_summary_cache_hit() {
+        let root = tempfile::tempdir().unwrap();
+        let conv_dir = root.path().join(SESSIONS_DIR_NAME);
+        std::fs::create_dir_all(&conv_dir).unwrap();
+
+        let step = Step {
+            metadata: Some(StepMetadata {
+                created_at: ts(1_700_000_000),
+                ..Default::default()
+            }),
+            user_input: Some(UserInput {
+                query: "prompt fallback".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        write_steps(&conv_dir, "s-idx", &[step]);
+
+        let summary_db = root.path().join(SUMMARY_DB_NAME);
+        let conn = Connection::open(&summary_db).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL DEFAULT '')",
+            [],
+        )
+        .unwrap();
+        let workspace_path = root.path().join("alpha");
+        std::fs::create_dir_all(&workspace_path).unwrap();
+        let uri = url::Url::from_directory_path(&workspace_path)
+            .unwrap()
+            .to_string();
+        let expected_path = file_uri_to_path(&uri).unwrap();
+        let workspace_uris = serde_json::to_string(&vec![uri]).unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries (conversation_id, title, workspace_uris) VALUES ('s-idx', '标题A', ?1)",
+            rusqlite::params![workspace_uris],
+        )
+        .unwrap();
+
+        let parser = AntigravityParser::with_base_dir(conv_dir);
+        let first = parser.list_conversations().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].title.as_deref(), Some("标题A"));
+        assert_eq!(first[0].folder_path.as_deref(), Some(expected_path.as_str()));
+
+        // Same-size in-place UPDATE on conversation_summaries.db without touching s-idx.db.
+        conn.execute(
+            "UPDATE conversation_summaries SET title = '标题B' WHERE conversation_id = 's-idx'",
+            [],
+        )
+        .unwrap();
+
+        let second = parser.list_conversations().unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].title.as_deref(), Some("标题B"));
+        assert_eq!(second[0].folder_path.as_deref(), Some(expected_path.as_str()));
+    }
+
+    #[test]
+    fn empty_steps_db_is_cached_and_revives_when_turns_arrive() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("empty-steps.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB)",
+            [],
+        )
+        .unwrap();
+
+        let parser = AntigravityParser::with_base_dir(dir.path().to_path_buf());
+        assert!(parser.list_conversations().unwrap().is_empty());
+        assert!(parser.list_conversations().unwrap().is_empty());
+
+        let step = Step {
+            metadata: Some(StepMetadata {
+                created_at: ts(1_700_000_000),
+                ..Default::default()
+            }),
+            user_input: Some(UserInput {
+                query: "revived turn".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO steps (idx, step_payload) VALUES (0, ?1)",
+            [step.encode_to_vec()],
+        )
+        .unwrap();
+
+        let listed = parser.list_conversations().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "empty-steps");
+    }
+
+    #[test]
+    fn list_conversations_invalidates_cache_on_same_mtime_in_place_db_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("inplace-1.db");
+        let make_step = |prompt: &str| Step {
+            metadata: Some(StepMetadata {
+                created_at: ts(1_700_000_000),
+                ..Default::default()
+            }),
+            user_input: Some(UserInput {
+                query: prompt.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        write_steps(dir.path(), "inplace-1", &[make_step("prompt AAA")]);
+
+        let sentinel_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let pin_mtime = || {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&db_path)
+                .unwrap();
+            f.set_modified(sentinel_time).unwrap();
+        };
+        pin_mtime();
+
+        let parser = AntigravityParser::with_base_dir(dir.path().to_path_buf());
+        let first = parser.list_conversations().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].title.as_deref(), Some("prompt AAA"));
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE steps SET step_payload = ?1 WHERE idx = 0",
+                [make_step("prompt BBB").encode_to_vec()],
+            )
+            .unwrap();
+        }
+        pin_mtime();
+
+        let second = parser.list_conversations().unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].title.as_deref(), Some("prompt BBB"));
+    }
+
+    #[test]
+    fn try_read_steps_propagates_lock_error_without_poisoning_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("lock-1.db");
+        let step = Step {
+            metadata: Some(StepMetadata {
+                created_at: ts(1_700_000_000),
+                ..Default::default()
+            }),
+            user_input: Some(UserInput {
+                query: "lock test turn".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        write_steps(dir.path(), "lock-1", &[step]);
+
+        let ro_conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        ro_conn
+            .busy_timeout(std::time::Duration::from_millis(0))
+            .unwrap();
+
+        let writer = Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        assert!(
+            try_read_steps(&ro_conn, &db_path).is_err(),
+            "steps query failure must propagate as Err, never empty Vec"
+        );
+
+        drop(ro_conn);
+        let _ = writer.execute_batch("ROLLBACK;");
+        drop(writer);
+
+        let parser = AntigravityParser::with_base_dir(dir.path().to_path_buf());
+        let listed = parser.list_conversations().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "lock-1");
+    }
+
+    #[test]
+    fn read_antigravity_swarm_board_rejects_unsafe_ids_and_missing_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_antigravity_swarm_board(dir.path(), "", 50), None);
+        assert_eq!(
+            read_antigravity_swarm_board(dir.path(), "../escape", 50),
+            None
+        );
+        assert_eq!(
+            read_antigravity_swarm_board(dir.path(), "a/b", 50),
+            None
+        );
+        assert_eq!(
+            read_antigravity_swarm_board(dir.path(), "missing-session", 50),
+            None
+        );
+    }
+
+    #[test]
+    fn read_antigravity_swarm_board_parses_members_plan_and_tail_posts() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = "f0ce739e-0ea2-4490-954c-d9787729a57e";
+        let swarm_dir = dir
+            .path()
+            .join("brain")
+            .join(session)
+            .join(".system_generated")
+            .join("swarm");
+        std::fs::create_dir_all(&swarm_dir).unwrap();
+
+        std::fs::write(
+            swarm_dir.join("swarm.json"),
+            r#"{"version":1,"backend":"file","swarm_id":"sw-1","created_at":"2026-12-13T00:00:00Z"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            swarm_dir.join("members.json"),
+            r#"{
+              "title": "Audit Swarm",
+              "members": {
+                "worker-b": {
+                  "conversation_id": "11111111-1111-1111-1111-111111111111",
+                  "role": "worker",
+                  "phase": "KILLED",
+                  "desired_state": "KILLED",
+                  "killed": true,
+                  "model": "gemini-4-hydrogen"
+                },
+                "worker-a": {
+                  "conversation_id": "22222222-2222-2222-2222-222222222222",
+                  "role": "worker",
+                  "phase": "RUNNING",
+                  "desired_state": "RUNNING",
+                  "wake_mode": "working",
+                  "applied_model": "gemini-4-neon",
+                  "workspace_mode": "share",
+                  "killed": false
+                },
+                "worker-c": {
+                  "conversation_id": "../bad-id",
+                  "role": "worker",
+                  "phase": "STOPPED",
+                  "killed": false
+                },
+                "coordinator": {
+                  "conversation_id": "f0ce739e-0ea2-4490-954c-d9787729a57e",
+                  "role": "coordinator",
+                  "phase": "RUNNING",
+                  "desired_state": "RUNNING",
+                  "wake_mode": "mentions",
+                  "model": "claude-opus-5-5",
+                  "killed": false
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            swarm_dir.join("plan.json"),
+            r#"{
+              "goal": { "title": "Fix bugs", "line": "Clean audit" },
+              "tasks": { "worker-a": "Check backend" },
+              "threads": [
+                { "id": "t1", "title": "Track A", "goal": "Backend", "tasks": ["task-1", null] }
+              ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            swarm_dir.join("board.jsonl"),
+            concat!(
+                "{\"seq\":1,\"agent\":\"coordinator\",\"text\":\"Brief @worker-a\",\"time\":\"2026-12-13T00:01:00Z\",\"kind\":\"brief\"}\n",
+                "not-json\n",
+                "{\"seq\":2,\"agent\":\"worker-a\",\"text\":\"Done\",\"time\":\"2026-12-13T00:02:00Z\",\"kind\":\"\"}\n",
+                "{\"seq\":3,\"agent\":\"coordinator\",\"text\":\"Verified\",\"time\":\"2026-12-13T00:03:00Z\"}\n"
+            ),
+        )
+        .unwrap();
+
+        let board = read_antigravity_swarm_board(dir.path(), session, 2)
+            .expect("swarm board should parse");
+        assert_eq!(board.swarm_id.as_deref(), Some("sw-1"));
+        assert_eq!(board.title.as_deref(), Some("Audit Swarm"));
+        assert_eq!(board.backend.as_deref(), Some("file"));
+        assert_eq!(board.total_posts, 3);
+        assert_eq!(board.posts.len(), 2);
+        assert_eq!(board.posts[0].seq, 2);
+        assert_eq!(board.posts[0].kind, None);
+        assert_eq!(board.posts[1].seq, 3);
+
+        let overview_only = read_antigravity_swarm_board(dir.path(), session, 0)
+            .expect("overview-only swarm board should parse");
+        assert_eq!(overview_only.total_posts, 3);
+        assert!(overview_only.posts.is_empty());
+
+        // Sorted: coordinator -> working -> stopped -> killed
+        let summary: Vec<(&str, &str)> = board
+            .members
+            .iter()
+            .map(|m| (m.name.as_str(), m.status.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("coordinator", "waiting"),
+                ("worker-a", "working"),
+                ("worker-c", "stopped"),
+                ("worker-b", "killed"),
+            ]
+        );
+        assert_eq!(board.members[1].model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(board.members[2].conversation_id, None);
+
+        let plan = board.plan.expect("plan parsed");
+        assert_eq!(plan.goal_title.as_deref(), Some("Fix bugs"));
+        assert_eq!(
+            plan.tasks.get("worker-a").map(String::as_str),
+            Some("Check backend")
+        );
+        assert_eq!(plan.threads.len(), 1);
+        assert_eq!(plan.threads[0].tasks, vec!["task-1".to_string()]);
+    }
+
+    #[test]
+    fn read_antigravity_swarm_board_handles_partial_files_gracefully() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = "019d4835-51fb-43c1-ad27-ba4201efa8bd";
+        let swarm_dir = dir
+            .path()
+            .join("brain")
+            .join(session)
+            .join(".system_generated")
+            .join("swarm");
+        std::fs::create_dir_all(&swarm_dir).unwrap();
+        std::fs::write(
+            swarm_dir.join("members.json"),
+            r#"{"members":{"solo":{"role":"worker","phase":"RUNNING","wake_mode":"working","future_field":123}}}"#,
+        )
+        .unwrap();
+
+        let board = read_antigravity_swarm_board(dir.path(), session, 100)
+            .expect("partial board should still parse");
+        assert_eq!(board.members.len(), 1);
+        assert_eq!(board.members[0].status, "working");
+        assert!(board.plan.is_none());
+        assert!(board.posts.is_empty());
+        assert_eq!(board.total_posts, 0);
     }
 }

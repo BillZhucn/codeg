@@ -66,6 +66,7 @@ vi.mock("@/lib/api", () => ({
   // list the moment it opens. Covered in the panel's own suite.
   forgeChangeDetail: vi.fn(() => new Promise(() => {})),
   forgeChangeFiles: vi.fn(() => new Promise(() => {})),
+  forgeChangeReviews: vi.fn(() => new Promise(() => {})),
   forgeMergeOptions: vi.fn(() => new Promise(() => {})),
   // And the composer's "posting as" lookup, fired by every panel that opens
   // with a folder. Same reason again — it moves one avatar, and nothing here

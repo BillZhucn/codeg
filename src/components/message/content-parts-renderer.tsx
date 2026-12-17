@@ -304,7 +304,11 @@ function renderPart(
       )
     case "turn-error":
       return (
-        <TurnErrorPart key={`turn-error-${keyId}`} message={part.message} />
+        <TurnErrorPart
+          key={`turn-error-${keyId}`}
+          message={part.message}
+          details={part.details}
+        />
       )
     default:
       return null

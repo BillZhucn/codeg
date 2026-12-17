@@ -556,8 +556,8 @@ fn content_block_size(block: &crate::models::message::ContentBlock) -> usize {
     match block {
         // `{"type":"text","text":…}` / `{"type":"thinking","text":…}`
         CB::Text { text } | CB::Thinking { text } => 32 + json_str_len(text),
-        // `{"type":"turn_error","message":…}`
-        CB::TurnError { message } => 40 + json_str_len(message),
+        // `{"type":"turn_error","message":…,"details":…}`
+        CB::TurnError { message, details } => 40 + json_str_len(message) + opt_str_size(details),
         CB::Image {
             data,
             mime_type,
@@ -1084,6 +1084,7 @@ mod tests {
                 },
                 ContentBlock::TurnError {
                     message: "stream \"disconnected\"\n".repeat(50),
+                    details: None,
                 },
                 ContentBlock::Image {
                     data: "AAAA".repeat(32),

@@ -689,3 +689,80 @@ describe("AskQuestionCard collapse", () => {
     expect(screen.getByRole("button", { name: "Submit" })).not.toBeDisabled()
   })
 })
+
+describe("AskQuestionCard responsive sizing", () => {
+  it("sizes multi-question tab panels naturally without fixed inline height and exposes header tooltips", () => {
+    renderCard(twoSingle)
+    const group = screen.getByRole("group", {
+      name: "The agent needs your input",
+    })
+    expect(group.className).toContain("max-h-[min(62svh,36rem)]")
+
+    const firstTab = screen.getByRole("tab", { name: /First/ })
+    const secondTab = screen.getByRole("tab", { name: /Second/ })
+    expect(firstTab).toHaveAttribute("title", "First")
+    expect(secondTab).toHaveAttribute("title", "Second")
+
+    const activePanel = screen.getByRole("tabpanel")
+    expect(activePanel.getAttribute("style") ?? "").not.toContain("height:")
+    expect(activePanel.className).toContain("max-h-[min(42svh,24rem)]")
+    expect(activePanel.className).toContain("flex-initial")
+    expect(activePanel.className).toContain("overflow-y-auto")
+  })
+
+  it("caps single-question body height and allows internal scrolling", () => {
+    renderCard(single)
+    const group = screen.getByRole("group", {
+      name: "The agent needs your input",
+    })
+    expect(group.className).toContain("max-h-[min(62svh,36rem)]")
+
+    const prompt = screen.getByText("Which approach?")
+    const body = prompt.closest("div.overflow-y-auto")
+    expect(body).not.toBeNull()
+    expect(body?.className).toContain("max-h-[min(42svh,24rem)]")
+    expect(body?.className).toContain("flex-initial")
+  })
+
+  it("renders non-secret Other input as a bounded wrapping textarea and submits multi-line text", () => {
+    const onAnswer = renderCard(single)
+    fireEvent.click(screen.getByRole("radio", { name: "Other" }))
+
+    const input = screen.getByRole("textbox", { name: "Other" })
+    expect(input.tagName).toBe("TEXTAREA")
+    expect(input.className).toContain("max-h-[min(9rem,22svh)]")
+    expect(input.className).toContain("overflow-y-auto")
+    expect(input.className).toContain("break-words")
+    expect(input.className).toContain("resize-none")
+
+    const longAnswer = "Line one explanation\nLine two with additional details"
+    fireEvent.change(input, { target: { value: longAnswer } })
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }))
+    expect(onAnswer).toHaveBeenCalledWith("q-1", {
+      answers: [{ questionId: "qa", labels: [longAnswer] }],
+      declined: false,
+    })
+  })
+
+  it("renders non-secret free-text questions (no options) as a wrapping textarea", () => {
+    const freeText: PendingQuestionState = {
+      question_id: "q-free-wrap",
+      created_at: "2026-01-01T00:00:00Z",
+      questions: [
+        {
+          id: "qf",
+          question: "Describe the expected layout",
+          header: "Layout",
+          multi_select: false,
+          options: [],
+        },
+      ],
+    }
+    renderCard(freeText)
+    const input = screen.getByRole("textbox", {
+      name: "Describe the expected layout",
+    })
+    expect(input.tagName).toBe("TEXTAREA")
+    expect(input.className).toContain("max-h-[min(9rem,22svh)]")
+  })
+})

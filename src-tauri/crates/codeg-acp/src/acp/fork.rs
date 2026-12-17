@@ -848,6 +848,7 @@ mod tests {
             role: TurnRole::System,
             blocks: vec![ContentBlock::TurnError {
                 message: "API Error: 503".into(),
+                details: None,
             }],
             ..turn("turn-1", TurnRole::System, "", None)
         };
@@ -1050,6 +1051,7 @@ mod tests {
             role: TurnRole::System,
             blocks: vec![ContentBlock::TurnError {
                 message: "overloaded".into(),
+                details: None,
             }],
             ..turn("agy-9-error", TurnRole::System, "", None)
         });

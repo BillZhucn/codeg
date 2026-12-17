@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "tauri-runtime")]
 use tauri::{Manager, State};
 
+use crate::acp::antigravity_permissions;
 use crate::acp::binary_cache;
 use crate::acp::custom_registry;
 use crate::acp::error::AcpError;
@@ -16,10 +17,12 @@ use crate::acp::opencode_plugins::{self, PluginList};
 use crate::acp::preflight::{self, PreflightResult};
 use crate::acp::registry;
 use crate::acp::types::{
-    AcpAgentInfo, AgentDiagnosticsReport, AgentSkillItem, AgentSkillLayout, AgentSkillScope,
-    CodexGranularApproval, CodexSandboxSettings, CodexSandboxStructuredConfig,
-    CodexWorkspaceWrite, ConfigStaleKind, ConnectionStatus, DiagCheck, DiagLevel, DiagSection,
-    DiagnosticsVerdict, GrokSettings, GrokStructuredConfig,
+    AcpAgentInfo, AddAntigravityPermissionRuleResult, AgentDiagnosticsReport, AgentSkillItem,
+    AgentSkillLayout, AgentSkillScope, AntigravityCodegPolicy, AntigravityCodegPolicyPatch,
+    AntigravityPermissionBucket, AntigravityPermissionScope, AntigravitySessionRulesSnapshot,
+    AntigravitySettings, AntigravityStructuredConfig, CodexGranularApproval, CodexSandboxSettings,
+    CodexSandboxStructuredConfig, CodexWorkspaceWrite, ConfigStaleKind, ConnectionStatus, DiagCheck,
+    DiagLevel, DiagSection, DiagnosticsVerdict, GrokSettings, GrokStructuredConfig,
 };
 #[cfg(feature = "tauri-runtime")]
 use crate::acp::types::{ConnectionInfo, ForkResultInfo, PromptInputBlock};
@@ -672,8 +675,48 @@ async fn resolve_npx_command_from_current_npm_prefix(cmd: &str) -> Option<PathBu
     resolve_npx_command_from_npm_prefix(cmd, &prefix)
 }
 
+const NPM_GLOBAL_PREFIX_NEGATIVE_TTL: Duration = Duration::from_secs(30);
+static NPM_GLOBAL_PREFIX_FAILED_AT: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
 pub async fn cached_npm_global_prefix() -> Option<PathBuf> {
-    cached_npm_global_prefix_with(&NPM_GLOBAL_PREFIX_CACHE, resolve_current_npm_global_prefix).await
+    cached_npm_global_prefix_with_negative_cooldown(
+        &NPM_GLOBAL_PREFIX_CACHE,
+        &NPM_GLOBAL_PREFIX_FAILED_AT,
+        NPM_GLOBAL_PREFIX_NEGATIVE_TTL,
+        resolve_current_npm_global_prefix,
+    )
+    .await
+}
+
+async fn cached_npm_global_prefix_with_negative_cooldown<F, Fut>(
+    cache: &tokio::sync::OnceCell<PathBuf>,
+    failed_at: &std::sync::Mutex<Option<std::time::Instant>>,
+    negative_ttl: Duration,
+    resolve: F,
+) -> Option<PathBuf>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<PathBuf>>,
+{
+    if let Some(prefix) = cache.get() {
+        return Some(prefix.clone());
+    }
+    if failed_at
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|at| at.elapsed() < negative_ttl)
+    {
+        return None;
+    }
+    let result = cached_npm_global_prefix_with(cache, resolve).await;
+    let mut guard = failed_at.lock().unwrap_or_else(|e| e.into_inner());
+    if result.is_some() {
+        *guard = None;
+    } else {
+        *guard = Some(std::time::Instant::now());
+    }
+    result
 }
 
 async fn cached_npm_global_prefix_with<F, Fut>(
@@ -733,7 +776,6 @@ fn resolve_npx_command_from_npm_prefix(cmd: &str, prefix: &Path) -> Option<PathB
     let candidates = [
         bin_dir.join(format!("{cmd}.cmd")),
         bin_dir.join(format!("{cmd}.exe")),
-        bin_dir.join(cmd),
     ];
 
     #[cfg(not(windows))]
@@ -905,7 +947,10 @@ async fn npm_list_version(
     // (e.g. env diagnostics) actually terminates a hung `npm list` child rather
     // than orphaning it. No effect on the normal path, which awaits to completion.
     cmd.kill_on_drop(true);
-    let output = cmd.output().await.ok()?;
+    let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let json: serde_json::Value = serde_json::from_str(&stdout).ok()?;
     let version = json
@@ -10426,7 +10471,7 @@ pub fn load_agent_local_config_json(agent_type: AgentType) -> Option<String> {
     }
 
     let raw = fs::read_to_string(path).ok()?;
-    let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let parsed = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok()?;
     if !parsed.is_object() {
         return None;
     }
@@ -11528,6 +11573,285 @@ fn persist_cursor_cli_config(text: &str) -> Result<(), AcpError> {
     }
     fs::write(&path, format!("{text}\n"))
         .map_err(|e| AcpError::protocol(format!("write cursor cli-config failed: {e}")))
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity settings.json helpers
+// ---------------------------------------------------------------------------
+
+static ANTIGRAVITY_SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn antigravity_settings_path_for_env(runtime_env: &BTreeMap<String, String>) -> PathBuf {
+    crate::acp::connection::resolve_antigravity_launch_gemini_home(runtime_env)
+        .unwrap_or_else(crate::parsers::antigravity::resolve_gemini_home)
+        .join("antigravity-cli")
+        .join("settings.json")
+}
+
+fn strip_utf8_bom(raw: &str) -> &str {
+    raw.trim_start_matches('\u{feff}')
+}
+
+fn read_antigravity_settings_at(path: &Path) -> Result<String, AcpError> {
+    if !path.exists() {
+        return Ok(String::new());
+    }
+    fs::read_to_string(path)
+        .map_err(|e| AcpError::protocol(format!("read antigravity settings.json failed: {e}")))
+}
+
+fn normalize_antigravity_permission_rules(rules: &[String]) -> Vec<serde_json::Value> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for rule in rules {
+        let trimmed = rule.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(serde_json::Value::String(trimmed.to_string()));
+        }
+    }
+    out
+}
+
+fn antigravity_bucket_key(bucket: AntigravityPermissionBucket) -> &'static str {
+    match bucket {
+        AntigravityPermissionBucket::Allow => "allow",
+        AntigravityPermissionBucket::Ask => "ask",
+        AntigravityPermissionBucket::Deny => "deny",
+    }
+}
+
+/// Project the structured permission controls out of an Antigravity
+/// `settings.json` document. Malformed JSON yields defaults so the panel
+/// remains usable while refusing to overwrite an unparseable file on save.
+pub fn parse_antigravity_settings(raw: &str) -> AntigravitySettings {
+    let stripped = strip_utf8_bom(raw);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(stripped) else {
+        return AntigravitySettings::default();
+    };
+    let string_list = |pointer: &str| -> Vec<String> {
+        v.pointer(pointer)
+            .and_then(|val| val.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| i.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    AntigravitySettings {
+        permissions_allow: string_list("/permissions/allow"),
+        permissions_ask: string_list("/permissions/ask"),
+        permissions_deny: string_list("/permissions/deny"),
+        tool_permission: v
+            .get("toolPermission")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        allow_non_workspace_access: v
+            .get("allowNonWorkspaceAccess")
+            .and_then(serde_json::Value::as_bool),
+    }
+}
+
+/// Merge the Antigravity panel's structured controls into the existing
+/// `settings.json` text while preserving all unmanaged CLI settings verbatim.
+pub fn apply_antigravity_structured_config(
+    base: &str,
+    patch: &AntigravityStructuredConfig,
+) -> Result<String, AcpError> {
+    let stripped = strip_utf8_bom(base);
+    let mut root: serde_json::Value = if stripped.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(stripped)
+            .map_err(|e| AcpError::protocol(format!("invalid antigravity settings.json: {e}")))?
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return Err(AcpError::protocol(
+            "invalid antigravity settings.json: root must be a JSON object",
+        ));
+    };
+
+    let has_rule_patch = patch.permissions_allow.is_some()
+        || patch.permissions_ask.is_some()
+        || patch.permissions_deny.is_some();
+    if has_rule_patch {
+        if obj
+            .get("permissions")
+            .is_some_and(|existing| !existing.is_object() && !existing.is_null())
+        {
+            return Err(AcpError::protocol(
+                "invalid antigravity settings.json: permissions must be a JSON object",
+            ));
+        }
+        let permissions = obj
+            .entry("permissions")
+            .or_insert_with(|| serde_json::json!({}));
+        if permissions.is_null() {
+            *permissions = serde_json::json!({});
+        }
+        let perm_obj = permissions.as_object_mut().ok_or_else(|| {
+            AcpError::protocol("invalid antigravity settings.json: permissions must be a JSON object")
+        })?;
+        let mut set_rules = |key: &str, rules: &Option<Vec<String>>| {
+            if let Some(rules) = rules {
+                let cleaned = normalize_antigravity_permission_rules(rules);
+                perm_obj.insert(key.to_string(), serde_json::Value::Array(cleaned));
+            }
+        };
+        set_rules("allow", &patch.permissions_allow);
+        set_rules("ask", &patch.permissions_ask);
+        set_rules("deny", &patch.permissions_deny);
+    }
+
+    if let Some(tool_permission) = &patch.tool_permission {
+        let trimmed = tool_permission.trim();
+        if trimmed.is_empty() {
+            obj.remove("toolPermission");
+        } else {
+            obj.insert(
+                "toolPermission".to_string(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
+
+    if let Some(allow_non_workspace) = patch.allow_non_workspace_access {
+        obj.insert(
+            "allowNonWorkspaceAccess".to_string(),
+            serde_json::Value::Bool(allow_non_workspace),
+        );
+    }
+
+    serde_json::to_string_pretty(&root)
+        .map_err(|e| AcpError::protocol(format!("serialize antigravity settings failed: {e}")))
+}
+
+/// Append a single permission rule into `permissions.<bucket>` if not already
+/// present. Returns `(updated_json, true)` when inserted or `(base_or_pretty, false)`
+/// when the rule already exists.
+pub fn apply_antigravity_add_rule(
+    base: &str,
+    bucket: AntigravityPermissionBucket,
+    rule: &str,
+) -> Result<(String, bool), AcpError> {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() {
+        return Err(AcpError::protocol("permission rule must not be empty"));
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err(AcpError::protocol(
+            "permission rule must be a single line",
+        ));
+    }
+
+    let stripped = strip_utf8_bom(base);
+    let mut root: serde_json::Value = if stripped.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(stripped)
+            .map_err(|e| AcpError::protocol(format!("invalid antigravity settings.json: {e}")))?
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return Err(AcpError::protocol(
+            "invalid antigravity settings.json: root must be a JSON object",
+        ));
+    };
+
+    if obj
+        .get("permissions")
+        .is_some_and(|existing| !existing.is_object() && !existing.is_null())
+    {
+        return Err(AcpError::protocol(
+            "invalid antigravity settings.json: permissions must be a JSON object",
+        ));
+    }
+    let permissions = obj
+        .entry("permissions")
+        .or_insert_with(|| serde_json::json!({}));
+    if permissions.is_null() {
+        *permissions = serde_json::json!({});
+    }
+    let perm_obj = permissions.as_object_mut().ok_or_else(|| {
+        AcpError::protocol("invalid antigravity settings.json: permissions must be a JSON object")
+    })?;
+
+    let key = antigravity_bucket_key(bucket);
+    if perm_obj
+        .get(key)
+        .is_some_and(|existing_list| !existing_list.is_array() && !existing_list.is_null())
+    {
+        return Err(AcpError::protocol(format!(
+            "invalid antigravity settings.json: permissions.{key} must be an array"
+        )));
+    }
+    let list_val = perm_obj
+        .entry(key)
+        .or_insert_with(|| serde_json::json!([]));
+    if list_val.is_null() {
+        *list_val = serde_json::json!([]);
+    }
+    let list = list_val.as_array_mut().ok_or_else(|| {
+        AcpError::protocol(format!(
+            "invalid antigravity settings.json: permissions.{key} must be an array"
+        ))
+    })?;
+
+    let already_present = list
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .any(|existing| existing.trim() == trimmed);
+    if already_present {
+        return Ok((stripped.to_string(), false));
+    }
+
+    list.push(serde_json::Value::String(trimmed.to_string()));
+    let serialized = serde_json::to_string_pretty(&root)
+        .map_err(|e| AcpError::protocol(format!("serialize antigravity settings failed: {e}")))?;
+    Ok((serialized, true))
+}
+
+fn persist_antigravity_settings_at(path: &Path, text: &str) -> Result<(), AcpError> {
+    let stripped = strip_utf8_bom(text);
+    let parsed = serde_json::from_str::<serde_json::Value>(stripped)
+        .map_err(|e| AcpError::protocol(format!("invalid antigravity settings.json: {e}")))?;
+    if !parsed.is_object() {
+        return Err(AcpError::protocol(
+            "invalid antigravity settings.json: root must be a JSON object",
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            AcpError::protocol(format!("create antigravity config dir failed: {e}"))
+        })?;
+    }
+    fs::write(path, format!("{}\n", stripped.trim_end()))
+        .map_err(|e| AcpError::protocol(format!("write antigravity settings failed: {e}")))
+}
+
+fn update_antigravity_settings_sync<F>(path: &Path, updater: F) -> Result<bool, AcpError>
+where
+    F: FnOnce(&str) -> Result<Option<String>, AcpError>,
+{
+    let _guard = ANTIGRAVITY_SETTINGS_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let base = read_antigravity_settings_at(path)?;
+    let Some(updated) = updater(&base)? else {
+        return Ok(false);
+    };
+    if !updated.trim().is_empty() {
+        persist_antigravity_settings_at(path, &updated)?;
+    }
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -13011,6 +13335,18 @@ pub fn fingerprint_config(
             hasher.update(json.as_bytes());
         }
     }
+    // Same for Antigravity's settings.json under a relocated `GEMINI_HOME`
+    // (`--gemini-dir`), since `load_agent_local_config_json` above only reads
+    // the default home path.
+    if agent_type == AgentType::Antigravity
+        && crate::acp::connection::antigravity_gemini_dir_arg(runtime_env).is_some()
+    {
+        hasher.update(b"\x01antigravity_relocated_settings\x01");
+        let path = antigravity_settings_path_for_env(runtime_env);
+        if let Ok(raw) = fs::read_to_string(path) {
+            hasher.update(strip_utf8_bom(&raw).as_bytes());
+        }
+    }
     format!("{:x}", hasher.finalize())
 }
 
@@ -13156,6 +13492,15 @@ pub async fn resolve_connect_selection(
         row_id: None,
         folder_id: None,
         composer_mode_id: None,
+    };
+    let has_conversation_id = conversation_id.is_some_and(|id| id > 0);
+    let has_session_id = session_id.map(str::trim).is_some_and(|s| !s.is_empty());
+    if !has_conversation_id && !has_session_id {
+        return client;
+    }
+    let _row_guard = match conversation_id.filter(|&id| id > 0) {
+        Some(id) => Some(manager.selection.lock_row(id).await),
+        None => None,
     };
     let _guard = manager.selection.lock().await;
     match resolve_connect_selection_tx(db, agent_type, conversation_id, session_id, &client).await
@@ -13356,8 +13701,12 @@ pub async fn spawn_and_bind_conversation_selection(
         Some(folder_id) => Some(folder_id),
         None => draft_folder_id(db, working_dir.as_deref()).await,
     };
-    let connection_id = manager
-        .spawn_agent_for_conversation(
+    if agent_type == AgentType::Antigravity && !manager.antigravity_permissions().is_db_hydrated() {
+        let policy = antigravity_permissions::load_policy_from_db(db).await;
+        manager.antigravity_permissions().apply_policy(policy);
+    }
+    let outcome = manager
+        .spawn_agent_for_conversation_outcome(
             crate::acp::ext_launch::LaunchPurpose::Session,
             agent_type,
             working_dir,
@@ -13371,14 +13720,18 @@ pub async fn spawn_and_bind_conversation_selection(
             folder_id,
         )
         .await?;
+    let connection_id = outcome.connection_id;
     // Before returning, so a setter right after connect finds the binding.
-    let bound = match selection.row_id {
-        Some(row_id) => {
-            manager
-                .bind_selection_conversation(&connection_id, row_id, selection.composer_mode_id)
-                .await
-        }
-        None => Ok(()),
+    let bound = match outcome.aborted_error {
+        Some(err) => Err(err),
+        None => match selection.row_id {
+            Some(row_id) => {
+                manager
+                    .bind_selection_conversation(&connection_id, row_id, selection.composer_mode_id)
+                    .await
+            }
+            None => Ok(()),
+        },
     };
     Ok(SpawnedConversationConnection {
         connection_id,
@@ -14435,6 +14788,28 @@ pub async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgentInfo>,
         } else {
             None
         };
+        let (antigravity_config_path, antigravity_config_json, antigravity_settings) =
+            if agent_type == AgentType::Antigravity {
+                let path = antigravity_settings_path_for_env(&env);
+                let raw = fs::read_to_string(&path).ok();
+                let pretty = raw.as_deref().and_then(|text| {
+                    let parsed =
+                        serde_json::from_str::<serde_json::Value>(strip_utf8_bom(text)).ok()?;
+                    parsed
+                        .is_object()
+                        .then(|| serde_json::to_string_pretty(&parsed).ok())
+                        .flatten()
+                });
+                let parsed_settings =
+                    parse_antigravity_settings(raw.as_deref().unwrap_or(""));
+                (
+                    Some(path.display().to_string()),
+                    pretty,
+                    Some(parsed_settings),
+                )
+            } else {
+                (None, config_json, None)
+            };
         agents.push(AcpAgentInfo {
             agent_type,
             registry_id: registry::registry_id_for(agent_type).to_string(),
@@ -14468,9 +14843,10 @@ pub async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgentInfo>,
             host_tools_agent_mode: !crate::acp::host_tools_policy::HostToolsPolicy::from_env(&env)
                 .hosts_channels(),
             env,
-            config_json,
-            config_file_path: agent_local_config_path(agent_type)
-                .map(|path| path.display().to_string()),
+            config_json: antigravity_config_json,
+            config_file_path: antigravity_config_path.or_else(|| {
+                agent_local_config_path(agent_type).map(|path| path.display().to_string())
+            }),
             system_instructions_file_path,
             system_instructions_content,
             codex_auth_json,
@@ -14483,6 +14859,7 @@ pub async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgentInfo>,
             grok_settings,
             cursor_cli_config_json,
             cursor_settings,
+            antigravity_settings,
             claude_model_picker,
             model_provider_id: setting.and_then(|m| m.model_provider_id),
             model_provider_protocol: setting.and_then(|m| {
@@ -14895,6 +15272,7 @@ pub async fn acp_update_agent_config_core(
     grok_structured: Option<GrokStructuredConfig>,
     cursor_cli_config_json: Option<String>,
     cursor_structured: Option<crate::acp::types::CursorStructuredConfig>,
+    antigravity_structured: Option<AntigravityStructuredConfig>,
     db: &AppDatabase,
     emitter: &EventEmitter,
 ) -> Result<(), AcpError> {
@@ -14940,6 +15318,7 @@ pub async fn acp_update_agent_config_core(
             && grok_structured.is_none()
             && cursor_cli_config_json.is_none()
             && cursor_structured.is_none()
+            && antigravity_structured.is_none()
         {
             emit_acp_agents_updated(emitter, "config_updated", Some(agent_type));
             return Ok(());
@@ -15024,6 +15403,26 @@ pub async fn acp_update_agent_config_core(
         return Ok(());
     }
 
+    if agent_type == AgentType::Antigravity {
+        if config_json.is_some() || antigravity_structured.is_some() {
+            let runtime_env = antigravity_runtime_env(db).await?;
+            let path = antigravity_settings_path_for_env(&runtime_env);
+            update_antigravity_settings_sync(&path, |on_disk| {
+                let base = match config_json.as_deref() {
+                    Some(text) => text,
+                    None => on_disk,
+                };
+                let merged = match &antigravity_structured {
+                    Some(patch) => apply_antigravity_structured_config(base, patch)?,
+                    None => base.to_string(),
+                };
+                Ok(Some(merged))
+            })?;
+        }
+        emit_acp_agents_updated(emitter, "config_updated", Some(agent_type));
+        return Ok(());
+    }
+
     if agent_type == AgentType::Qoder {
         // The Qoder panel edits `<QODER_CONFIG_DIR>/settings.json` as a whole
         // document, and that file IS Qoder's `agent_local_config_path` — so it
@@ -15086,6 +15485,7 @@ pub async fn acp_update_agent_config_and_refresh(
     grok_structured: Option<GrokStructuredConfig>,
     cursor_cli_config_json: Option<String>,
     cursor_structured: Option<crate::acp::types::CursorStructuredConfig>,
+    antigravity_structured: Option<AntigravityStructuredConfig>,
     db: &AppDatabase,
     manager: &ConnectionManager,
     data_dir: &Path,
@@ -15105,6 +15505,7 @@ pub async fn acp_update_agent_config_and_refresh(
         grok_structured,
         cursor_cli_config_json,
         cursor_structured,
+        antigravity_structured,
         db,
         emitter,
     )
@@ -15129,6 +15530,7 @@ pub async fn acp_update_agent_config(
     grok_structured: Option<GrokStructuredConfig>,
     cursor_cli_config_json: Option<String>,
     cursor_structured: Option<crate::acp::types::CursorStructuredConfig>,
+    antigravity_structured: Option<AntigravityStructuredConfig>,
     manager: State<'_, ConnectionManager>,
     db: State<'_, AppDatabase>,
     app: tauri::AppHandle,
@@ -15153,6 +15555,7 @@ pub async fn acp_update_agent_config(
         grok_structured,
         cursor_cli_config_json,
         cursor_structured,
+        antigravity_structured,
         &db,
         &manager,
         &app_data_dir,
@@ -15374,6 +15777,273 @@ pub async fn acp_antigravity_sign_out(
     manager: tauri::State<'_, crate::acp::manager::ConnectionManager>,
 ) -> Result<(), AcpError> {
     acp_antigravity_sign_out_core(&db, &manager).await
+}
+
+/// Hydrate the shared [`antigravity_permissions::AntigravityPermissionRuntime`]
+/// from SQLite (`app_metadata`) before any connection starts.
+#[codeg_macros::boxed_async]
+pub async fn hydrate_antigravity_permission_runtime(
+    db: &AppDatabase,
+    manager: &ConnectionManager,
+) {
+    let _policy_guard = manager.antigravity_permissions().lock_policy_io().await;
+    let policy = antigravity_permissions::load_policy_from_db(&db.conn).await;
+    manager.antigravity_permissions().apply_policy(policy);
+}
+
+/// Append one rule into Antigravity's session memory, project DB policy, or
+/// global `settings.json`. Session and project rules apply immediately in
+/// running sessions; global `settings.json` rules apply on new/restarted
+/// Antigravity processes.
+#[allow(clippy::too_many_arguments)]
+#[codeg_macros::boxed_async]
+pub async fn acp_antigravity_add_permission_rule_core(
+    bucket: AntigravityPermissionBucket,
+    rule: String,
+    scope: Option<AntigravityPermissionScope>,
+    connection_id: Option<String>,
+    workspace: Option<String>,
+    db: &AppDatabase,
+    manager: &ConnectionManager,
+    data_dir: &Path,
+    emitter: &EventEmitter,
+) -> Result<AddAntigravityPermissionRuleResult, AcpError> {
+    let scope = scope.unwrap_or(AntigravityPermissionScope::Global);
+    let trimmed = rule.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(AcpError::protocol("permission rule must not be empty"));
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err(AcpError::protocol(
+            "permission rule must be a single line",
+        ));
+    }
+
+    match scope {
+        AntigravityPermissionScope::Session => {
+            let conn_id = connection_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AcpError::protocol("connection_id is required for session-scoped rules")
+                })?;
+            let added = manager
+                .antigravity_permissions()
+                .add_session_rule(conn_id, bucket, &trimmed);
+            Ok(AddAntigravityPermissionRuleResult {
+                added,
+                rule: trimmed,
+                bucket,
+                scope,
+                settings_path: String::new(),
+                affected_sessions: 0,
+            })
+        }
+        AntigravityPermissionScope::Project => {
+            let ws = workspace
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AcpError::protocol("workspace is required for project-scoped rules")
+                })?;
+            let (added, display_ws) = {
+                let _policy_guard = manager.antigravity_permissions().lock_policy_io().await;
+                let current = antigravity_permissions::load_policy_from_db(&db.conn).await;
+                let (next_policy, added, display_ws) =
+                    antigravity_permissions::append_workspace_rule(&current, ws, bucket, &trimmed)?;
+                if added {
+                    let saved =
+                        antigravity_permissions::save_policy_to_db(&db.conn, &next_policy).await?;
+                    manager.antigravity_permissions().apply_policy(saved);
+                }
+                (added, display_ws)
+            };
+            if added {
+                emit_acp_agents_updated(emitter, "config_updated", Some(AgentType::Antigravity));
+            }
+            Ok(AddAntigravityPermissionRuleResult {
+                added,
+                rule: trimmed,
+                bucket,
+                scope,
+                settings_path: display_ws,
+                affected_sessions: 0,
+            })
+        }
+        AntigravityPermissionScope::Global => {
+            let runtime_env = antigravity_runtime_env(db).await?;
+            let path = antigravity_settings_path_for_env(&runtime_env);
+            let added = update_antigravity_settings_sync(&path, |base| {
+                let (merged, added) = apply_antigravity_add_rule(base, bucket, &trimmed)?;
+                Ok(added.then_some(merged))
+            })?;
+            let affected_sessions = if added {
+                emit_acp_agents_updated(emitter, "config_updated", Some(AgentType::Antigravity));
+                refresh_config_staleness(
+                    manager,
+                    db,
+                    data_dir,
+                    &[AgentType::Antigravity],
+                    ConfigStaleKind::AgentConfig,
+                )
+                .await
+            } else {
+                0
+            };
+            Ok(AddAntigravityPermissionRuleResult {
+                added,
+                rule: trimmed,
+                bucket,
+                scope,
+                settings_path: path.display().to_string(),
+                affected_sessions,
+            })
+        }
+    }
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn acp_antigravity_add_permission_rule(
+    bucket: AntigravityPermissionBucket,
+    rule: String,
+    scope: Option<AntigravityPermissionScope>,
+    connection_id: Option<String>,
+    workspace: Option<String>,
+    manager: State<'_, ConnectionManager>,
+    db: State<'_, AppDatabase>,
+    app: tauri::AppHandle,
+) -> Result<AddAntigravityPermissionRuleResult, AcpError> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map(|p| crate::paths::resolve_effective_data_dir(&p))
+        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let emitter = EventEmitter::from_app(&app);
+    acp_antigravity_add_permission_rule_core(
+        bucket,
+        rule,
+        scope,
+        connection_id,
+        workspace,
+        &db,
+        &manager,
+        &app_data_dir,
+        &emitter,
+    )
+    .await
+}
+
+#[codeg_macros::boxed_async]
+pub async fn acp_antigravity_get_policy_core(
+    db: &AppDatabase,
+    manager: &ConnectionManager,
+) -> Result<AntigravityCodegPolicy, AcpError> {
+    let _policy_guard = manager.antigravity_permissions().lock_policy_io().await;
+    let policy = antigravity_permissions::load_policy_from_db(&db.conn).await;
+    manager
+        .antigravity_permissions()
+        .apply_policy(policy.clone());
+    Ok(policy)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn acp_antigravity_get_policy(
+    manager: State<'_, ConnectionManager>,
+    db: State<'_, AppDatabase>,
+) -> Result<AntigravityCodegPolicy, AcpError> {
+    acp_antigravity_get_policy_core(&db, &manager).await
+}
+
+#[codeg_macros::boxed_async]
+pub async fn acp_antigravity_update_policy_core(
+    patch: AntigravityCodegPolicyPatch,
+    db: &AppDatabase,
+    manager: &ConnectionManager,
+    emitter: &EventEmitter,
+) -> Result<AntigravityCodegPolicy, AcpError> {
+    let saved = {
+        let _policy_guard = manager.antigravity_permissions().lock_policy_io().await;
+        let mut next = antigravity_permissions::load_policy_from_db(&db.conn).await;
+        if let Some(guard) = patch.high_risk_guard {
+            next.high_risk_guard = guard;
+        }
+        if let Some(workspaces) = patch.workspaces {
+            next.workspaces = workspaces;
+        }
+        let saved = antigravity_permissions::save_policy_to_db(&db.conn, &next).await?;
+        manager
+            .antigravity_permissions()
+            .apply_policy(saved.clone());
+        saved
+    };
+    emit_acp_agents_updated(emitter, "config_updated", Some(AgentType::Antigravity));
+    Ok(saved)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn acp_antigravity_update_policy(
+    patch: AntigravityCodegPolicyPatch,
+    manager: State<'_, ConnectionManager>,
+    db: State<'_, AppDatabase>,
+    app: tauri::AppHandle,
+) -> Result<AntigravityCodegPolicy, AcpError> {
+    let emitter = EventEmitter::from_app(&app);
+    acp_antigravity_update_policy_core(patch, &db, &manager, &emitter).await
+}
+
+#[codeg_macros::boxed_async]
+pub async fn acp_antigravity_get_session_rules_core(
+    connection_id: String,
+    manager: &ConnectionManager,
+) -> Result<AntigravitySessionRulesSnapshot, AcpError> {
+    let trimmed = connection_id.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(AcpError::protocol("connection_id must not be empty"));
+    }
+    let rules = manager.antigravity_permissions().get_session_rules(&trimmed);
+    Ok(AntigravitySessionRulesSnapshot {
+        connection_id: trimmed,
+        rules,
+    })
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn acp_antigravity_get_session_rules(
+    connection_id: String,
+    manager: State<'_, ConnectionManager>,
+) -> Result<AntigravitySessionRulesSnapshot, AcpError> {
+    acp_antigravity_get_session_rules_core(connection_id, &manager).await
+}
+
+#[codeg_macros::boxed_async]
+pub async fn acp_antigravity_clear_session_rules_core(
+    connection_id: String,
+    manager: &ConnectionManager,
+) -> Result<(), AcpError> {
+    let trimmed = connection_id.trim();
+    if trimmed.is_empty() {
+        return Err(AcpError::protocol("connection_id must not be empty"));
+    }
+    manager
+        .antigravity_permissions()
+        .clear_session_rules(trimmed);
+    Ok(())
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn acp_antigravity_clear_session_rules(
+    connection_id: String,
+    manager: State<'_, ConnectionManager>,
+) -> Result<(), AcpError> {
+    acp_antigravity_clear_session_rules_core(connection_id, &manager).await
 }
 
 /// Record (or clear, with `trusted: null`) an explicit project-trust decision in
@@ -20950,6 +21620,289 @@ wire_api = "chat"
         assert_eq!(v.pointer("/permissions/deny"), Some(&serde_json::json!([])));
     }
 
+    #[test]
+    fn parse_antigravity_settings_handles_bom_and_defaults() {
+        let raw = "\u{feff}{\"modelProvider\":\"gemini\",\"toolPermission\":\"proceed-in-sandbox\",\"allowNonWorkspaceAccess\":true,\"permissions\":{\"allow\":[\" command(git status) \",\"\"],\"ask\":[\"command(git push)\"],\"deny\":[\"command(rm -rf)\"]}}";
+        let parsed = parse_antigravity_settings(raw);
+        assert_eq!(parsed.permissions_allow, vec!["command(git status)"]);
+        assert_eq!(parsed.permissions_ask, vec!["command(git push)"]);
+        assert_eq!(parsed.permissions_deny, vec!["command(rm -rf)"]);
+        assert_eq!(
+            parsed.tool_permission.as_deref(),
+            Some("proceed-in-sandbox")
+        );
+        assert_eq!(parsed.allow_non_workspace_access, Some(true));
+
+        let invalid = parse_antigravity_settings("{not valid json");
+        assert_eq!(invalid, AntigravitySettings::default());
+    }
+
+    #[test]
+    fn antigravity_structured_config_merges_preserving_unknown_keys() {
+        let base = "\u{feff}{\n  \"modelProvider\": \"gemini\",\n  \"orchestrator\": { \"planner\": \"high\" },\n  \"colorScheme\": \"dark\",\n  \"permissions\": {\n    \"allow\": [\"command(ls)\"],\n    \"ask\": [\"command(git push)\"],\n    \"deny\": []\n  }\n}";
+        let patch = AntigravityStructuredConfig {
+            permissions_allow: Some(vec![
+                "command(git status)".to_string(),
+                "  ".to_string(),
+                "command(git status)".to_string(),
+                "mcp(codeg-mcp/*)".to_string(),
+            ]),
+            permissions_ask: None,
+            permissions_deny: Some(vec!["command(rm -rf)".to_string()]),
+            tool_permission: Some("".to_string()),
+            allow_non_workspace_access: Some(true),
+        };
+        let merged = apply_antigravity_structured_config(base, &patch).expect("merge");
+        let v: serde_json::Value = serde_json::from_str(&merged).expect("valid json");
+        assert_eq!(v.get("modelProvider"), Some(&serde_json::json!("gemini")));
+        assert_eq!(
+            v.pointer("/orchestrator/planner"),
+            Some(&serde_json::json!("high"))
+        );
+        assert_eq!(v.get("colorScheme"), Some(&serde_json::json!("dark")));
+        assert!(v.get("toolPermission").is_none());
+        assert_eq!(
+            v.get("allowNonWorkspaceAccess"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            v.pointer("/permissions/allow"),
+            Some(&serde_json::json!([
+                "command(git status)",
+                "mcp(codeg-mcp/*)"
+            ]))
+        );
+        assert_eq!(
+            v.pointer("/permissions/ask"),
+            Some(&serde_json::json!(["command(git push)"]))
+        );
+        assert_eq!(
+            v.pointer("/permissions/deny"),
+            Some(&serde_json::json!(["command(rm -rf)"]))
+        );
+    }
+
+    #[test]
+    fn antigravity_structured_config_rejects_corrupted_file_or_non_object_permissions() {
+        let patch = AntigravityStructuredConfig {
+            permissions_allow: Some(vec!["command(git)".to_string()]),
+            ..Default::default()
+        };
+        assert!(apply_antigravity_structured_config("{broken", &patch).is_err());
+        assert!(apply_antigravity_structured_config("{\"permissions\": \"bad\"}", &patch).is_err());
+    }
+
+    #[test]
+    fn antigravity_add_rule_appends_deduplicates_and_validates() {
+        let (created, added) =
+            apply_antigravity_add_rule("", AntigravityPermissionBucket::Allow, " mcp(codeg-mcp/*) ")
+                .expect("create");
+        assert!(added);
+        let parsed = parse_antigravity_settings(&created);
+        assert_eq!(parsed.permissions_allow, vec!["mcp(codeg-mcp/*)"]);
+
+        let (_same, added_again) = apply_antigravity_add_rule(
+            &created,
+            AntigravityPermissionBucket::Allow,
+            "mcp(codeg-mcp/*)",
+        )
+        .expect("dedup");
+        assert!(!added_again);
+
+        let (with_ask, added_ask) = apply_antigravity_add_rule(
+            &created,
+            AntigravityPermissionBucket::Ask,
+            "command(git push)",
+        )
+        .expect("ask");
+        assert!(added_ask);
+        let parsed2 = parse_antigravity_settings(&with_ask);
+        assert_eq!(parsed2.permissions_allow, vec!["mcp(codeg-mcp/*)"]);
+        assert_eq!(parsed2.permissions_ask, vec!["command(git push)"]);
+
+        assert!(
+            apply_antigravity_add_rule(&created, AntigravityPermissionBucket::Deny, "   ").is_err()
+        );
+        assert!(apply_antigravity_add_rule(
+            &created,
+            AntigravityPermissionBucket::Deny,
+            "command(a\nb)"
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn antigravity_policy_and_scoped_rule_commands_work_end_to_end() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let manager = ConnectionManager::new();
+        let emitter = EventEmitter::Noop;
+        let data_dir = PathBuf::from(".");
+
+        let initial = acp_antigravity_get_policy_core(&db, &manager)
+            .await
+            .expect("get initial policy");
+        assert!(initial.high_risk_guard);
+        assert!(initial.workspaces.is_empty());
+
+        let updated = acp_antigravity_update_policy_core(
+            AntigravityCodegPolicyPatch {
+                high_risk_guard: Some(false),
+                workspaces: Some(vec![crate::acp::types::AntigravityWorkspacePolicy {
+                    workspace: r"C:\work\demo-repo\".to_string(),
+                    allow: vec!["command(git status)".to_string()],
+                    ask: vec![],
+                    deny: vec![],
+                }]),
+            },
+            &db,
+            &manager,
+            &emitter,
+        )
+        .await
+        .expect("update policy");
+        assert!(!updated.high_risk_guard);
+        assert_eq!(updated.workspaces.len(), 1);
+
+        let proj_res = acp_antigravity_add_permission_rule_core(
+            AntigravityPermissionBucket::Allow,
+            "command(pnpm test)".to_string(),
+            Some(AntigravityPermissionScope::Project),
+            None,
+            Some("c:/work/demo-repo".to_string()),
+            &db,
+            &manager,
+            &data_dir,
+            &emitter,
+        )
+        .await
+        .expect("add project rule");
+        assert!(proj_res.added);
+        assert_eq!(proj_res.scope, AntigravityPermissionScope::Project);
+        assert_eq!(proj_res.affected_sessions, 0);
+
+        let sess_res = acp_antigravity_add_permission_rule_core(
+            AntigravityPermissionBucket::Allow,
+            "mcp(codeg-mcp/*)".to_string(),
+            Some(AntigravityPermissionScope::Session),
+            Some("conn-1".to_string()),
+            None,
+            &db,
+            &manager,
+            &data_dir,
+            &emitter,
+        )
+        .await
+        .expect("add session rule");
+        assert!(sess_res.added);
+        assert_eq!(sess_res.scope, AntigravityPermissionScope::Session);
+
+        let snap = acp_antigravity_get_session_rules_core("conn-1".to_string(), &manager)
+            .await
+            .expect("get session rules");
+        assert_eq!(snap.rules.allow, vec!["mcp(codeg-mcp/*)"]);
+
+        acp_antigravity_clear_session_rules_core("conn-1".to_string(), &manager)
+            .await
+            .expect("clear session rules");
+        let cleared = acp_antigravity_get_session_rules_core("conn-1".to_string(), &manager)
+            .await
+            .expect("get cleared rules");
+        assert!(cleared.rules.allow.is_empty());
+    }
+
+    #[tokio::test]
+    async fn antigravity_policy_concurrent_writers_preserve_all_rules_and_guard_updates() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let manager = ConnectionManager::new();
+        let emitter = EventEmitter::Noop;
+        let data_dir = PathBuf::from(".");
+        let workspace = r"C:\work\demo-repo".to_string();
+
+        let (r1, r2, r3, r4, ru) = tokio::join!(
+            acp_antigravity_add_permission_rule_core(
+                AntigravityPermissionBucket::Allow,
+                "command(git status)".to_string(),
+                Some(AntigravityPermissionScope::Project),
+                None,
+                Some(workspace.clone()),
+                &db,
+                &manager,
+                &data_dir,
+                &emitter,
+            ),
+            acp_antigravity_add_permission_rule_core(
+                AntigravityPermissionBucket::Allow,
+                "command(cargo check)".to_string(),
+                Some(AntigravityPermissionScope::Project),
+                None,
+                Some(workspace.clone()),
+                &db,
+                &manager,
+                &data_dir,
+                &emitter,
+            ),
+            acp_antigravity_add_permission_rule_core(
+                AntigravityPermissionBucket::Allow,
+                "command(pnpm test)".to_string(),
+                Some(AntigravityPermissionScope::Project),
+                None,
+                Some(workspace.clone()),
+                &db,
+                &manager,
+                &data_dir,
+                &emitter,
+            ),
+            acp_antigravity_add_permission_rule_core(
+                AntigravityPermissionBucket::Allow,
+                "mcp(codeg-mcp/*)".to_string(),
+                Some(AntigravityPermissionScope::Project),
+                None,
+                Some(workspace.clone()),
+                &db,
+                &manager,
+                &data_dir,
+                &emitter,
+            ),
+            acp_antigravity_update_policy_core(
+                AntigravityCodegPolicyPatch {
+                    high_risk_guard: Some(false),
+                    workspaces: None,
+                },
+                &db,
+                &manager,
+                &emitter,
+            ),
+        );
+
+        assert!(r1.expect("rule 1").added);
+        assert!(r2.expect("rule 2").added);
+        assert!(r3.expect("rule 3").added);
+        assert!(r4.expect("rule 4").added);
+        assert!(!ru.expect("policy update").high_risk_guard);
+
+        let persisted = acp_antigravity_get_policy_core(&db, &manager)
+            .await
+            .expect("get persisted policy");
+        assert!(!persisted.high_risk_guard);
+        assert_eq!(persisted.workspaces.len(), 1);
+        let rules = &persisted.workspaces[0].allow;
+        for expected in [
+            "command(git status)",
+            "command(cargo check)",
+            "command(pnpm test)",
+            "mcp(codeg-mcp/*)",
+        ] {
+            assert!(
+                rules.iter().any(|rule| rule == expected),
+                "missing concurrent rule {expected} in {rules:?}"
+            );
+        }
+
+        let runtime_snap = manager.antigravity_permissions().snapshot_policy();
+        assert!(!runtime_snap.high_risk_guard);
+        assert_eq!(runtime_snap.workspaces, persisted.workspaces);
+    }
+
     #[tokio::test]
     async fn qoder_probe_env_materializes_the_token() {
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
@@ -21533,6 +22486,70 @@ wire_api = "chat"
             cached_npm_global_prefix_with(&cache, || async { Some(expected.clone()) }).await;
 
         assert_eq!(second, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn negative_cooldown_suppresses_repeated_failed_npm_prefix_probes_until_ttl() {
+        let cache = tokio::sync::OnceCell::const_new();
+        let failed_at = std::sync::Mutex::new(None);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+
+        let first = cached_npm_global_prefix_with_negative_cooldown(
+            &cache,
+            &failed_at,
+            Duration::from_secs(30),
+            || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { None }
+            },
+        )
+        .await;
+        assert_eq!(first, None);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let expected = PathBuf::from("npm-prefix");
+        let suppressed = cached_npm_global_prefix_with_negative_cooldown(
+            &cache,
+            &failed_at,
+            Duration::from_secs(30),
+            || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let expected = expected.clone();
+                async move { Some(expected) }
+            },
+        )
+        .await;
+        assert_eq!(suppressed, None, "cooldown must short-circuit within TTL");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Expire negative cache and confirm resolution succeeds and sticks.
+        *failed_at.lock().unwrap() = Some(std::time::Instant::now() - Duration::from_secs(31));
+        let recovered = cached_npm_global_prefix_with_negative_cooldown(
+            &cache,
+            &failed_at,
+            Duration::from_secs(30),
+            || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let expected = expected.clone();
+                async move { Some(expected) }
+            },
+        )
+        .await;
+        assert_eq!(recovered, Some(expected));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ignores_extensionless_posix_shim_from_npm_prefix_on_windows() {
+        let prefix = unique_test_dir("npm-prefix-posix-shim");
+        let bin_dir = npm_prefix_bin_dir(&prefix);
+        std::fs::create_dir_all(&bin_dir).expect("create npm prefix bin directory");
+        std::fs::write(bin_dir.join("gemini"), "#!/bin/sh\n").expect("write posix shim");
+
+        let resolved = resolve_npx_command_from_npm_prefix("gemini", &prefix);
+        assert_eq!(resolved, None);
+        let _ = std::fs::remove_dir_all(prefix);
     }
 
     #[cfg(not(windows))]

@@ -430,14 +430,21 @@ describe("a send the running turn turns away", () => {
     expect(shell.props?.injectContent).toEqual({ handBack: draft.blocks })
   })
 
-  it("leaves any other failed send to the error already raised for it", async () => {
+  // Any other failure (a dropped link, a timeout, a 413) already raised its
+  // error toast. Nothing was delivered and the composer cleared itself when
+  // the message left, so it goes back whole — a flaky remote link must never
+  // cost the user what they wrote — with no second notice on top.
+  it("hands any other failed send back, leaving the notice to its error", async () => {
     sendEndsIn("error")
     renderPinnedCard()
 
     await send(draft)
 
     expect(getTimelineTurns(5)).toHaveLength(0)
-    expect(shell.props?.injectContent).toBeNull()
+    expect(
+      useConversationRuntimeStore.getState().byConversationId.get(5)?.syncState
+    ).toBe("idle")
+    expect(shell.props?.injectContent).toEqual({ handBack: draft.blocks })
     expect(notify).not.toHaveBeenCalled()
   })
 })

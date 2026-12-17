@@ -2226,3 +2226,112 @@ describe("buildRows Recent time grouping", () => {
     ])
   })
 })
+
+describe("buildRows — per-folder preview limit", () => {
+  const folderConvs = Array.from({ length: 8 }, (_, i) => conv(i + 1, 10))
+  const previewBase = {
+    pinned: [],
+    pinnedExpanded: true,
+    orderedFolderIds: [10],
+    byFolder: new Map([[10, folderConvs]]),
+    folderExpanded: { 10: true },
+    folderTotalCounts: new Map([[10, folderConvs.length]]),
+    foldersExpanded: true,
+    chatConversations: [],
+    chatsExpanded: true,
+  }
+
+  it("caps a folder to folderPreviewLimit and appends a folder-more row", () => {
+    const rows = buildRows({
+      ...previewBase,
+      folderPreviewLimit: 5,
+    })
+    const convIds = rows
+      .filter((r) => r.kind === "conversation")
+      .map((r) => r.conversation.id)
+    expect(convIds).toEqual([1, 2, 3, 4, 5])
+    expect(rows).toContainEqual({
+      kind: "folder-more",
+      folderId: 10,
+      depth: 1,
+      remaining: 3,
+    })
+  })
+
+  it("keeps the active tail conversation visible and reduces remaining count", () => {
+    const rows = buildRows({
+      ...previewBase,
+      folderPreviewLimit: 5,
+      activeConversation: { id: 7, agentType: "claude_code" },
+    })
+    const convIds = rows
+      .filter((r) => r.kind === "conversation")
+      .map((r) => r.conversation.id)
+    expect(convIds).toEqual([1, 2, 3, 4, 5, 7])
+    expect(rows).toContainEqual({
+      kind: "folder-more",
+      folderId: 10,
+      depth: 1,
+      remaining: 2,
+    })
+  })
+
+  it("shows all sessions plus Show less row when folderShowAll contains the folder", () => {
+    const rows = buildRows({
+      ...previewBase,
+      folderPreviewLimit: 5,
+      folderShowAll: new Set([10]),
+    })
+    const convIds = rows
+      .filter((r) => r.kind === "conversation")
+      .map((r) => r.conversation.id)
+    expect(convIds).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+    expect(rows).toContainEqual({
+      kind: "folder-more",
+      folderId: 10,
+      depth: 1,
+      remaining: 0,
+    })
+  })
+
+  it("indents folder-more at depth 2 inside a custom folder group", () => {
+    const rows = buildRows({
+      ...previewBase,
+      folderPreviewLimit: 5,
+      layout: {
+        top: [{ kind: "group", id: 100 }],
+        membersByGroup: new Map([[100, [10]]]),
+      },
+    })
+    expect(rows).toContainEqual({
+      kind: "folder-more",
+      folderId: 10,
+      depth: 2,
+      remaining: 3,
+    })
+  })
+
+  it("indents folder-more at depth 2 under a worktree", () => {
+    const worktreeConvs = Array.from({ length: 7 }, (_, i) => conv(i + 20, 11))
+    const rows = buildRows({
+      ...previewBase,
+      orderedFolderIds: [10, 11],
+      byFolder: new Map([
+        [10, []],
+        [11, worktreeConvs],
+      ]),
+      folderTotalCounts: new Map([
+        [10, 0],
+        [11, worktreeConvs.length],
+      ]),
+      containerChildren: new Map([[10, [11]]]),
+      folderPreviewLimit: 5,
+    })
+    expect(rows).toContainEqual({
+      kind: "folder-more",
+      folderId: 11,
+      depth: 2,
+      remaining: 2,
+    })
+  })
+})

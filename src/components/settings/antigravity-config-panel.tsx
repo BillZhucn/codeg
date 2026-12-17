@@ -15,9 +15,12 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Plus,
   Save,
+  ShieldAlert,
   ShieldCheck,
   ExternalLink,
+  Trash2,
 } from "lucide-react"
 import { toast } from "sonner"
 
@@ -30,16 +33,21 @@ import { BrowserLink } from "@/components/ui/browser-link"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
+  acpAntigravityGetPolicy,
   acpAntigravityLoginCancel,
   acpAntigravityLoginFinish,
   acpAntigravityLoginStart,
   acpAntigravitySignOut,
+  acpAntigravityUpdatePolicy,
+  acpListAgents,
+  acpUpdateAgentConfig,
+  listFolders,
   type AntigravityLoginOutcome,
   type AntigravityLoginStart,
   type ProviderBindingArgs,
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
-import { copyTextToClipboard } from "@/lib/utils"
+import { cn, copyTextToClipboard } from "@/lib/utils"
 import {
   Select,
   SelectContent,
@@ -66,6 +74,12 @@ import {
 } from "@/lib/provider-binding"
 import type {
   AcpAgentInfo,
+  AntigravityCodegPolicy,
+  AntigravityCodegPolicyPatch,
+  AntigravitySettings,
+  AntigravityStructuredConfig,
+  AntigravityWorkspacePolicy,
+  FolderInfo,
   ModelProviderInfo,
   ProviderProtocol,
 } from "@/lib/types"
@@ -209,6 +223,320 @@ export function antigravityPermissionModeFromEnv(
 function knobOn(env: Record<string, string>, key: string): boolean {
   const value = (env[key] ?? "").trim().toLowerCase()
   return value === "1" || value === "true"
+}
+
+function stringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+}
+
+function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((item, idx) => item === b[idx])
+}
+
+export function antigravitySettingsFromAgent(
+  agent: Pick<AcpAgentInfo, "antigravity_settings" | "config_json">
+): AntigravitySettings {
+  if (agent.antigravity_settings) {
+    return {
+      permissions_allow: [...agent.antigravity_settings.permissions_allow],
+      permissions_ask: [...agent.antigravity_settings.permissions_ask],
+      permissions_deny: [...agent.antigravity_settings.permissions_deny],
+      tool_permission: agent.antigravity_settings.tool_permission,
+      allow_non_workspace_access:
+        agent.antigravity_settings.allow_non_workspace_access,
+    }
+  }
+  const raw = (agent.config_json ?? "").replace(/^\uFEFF/, "").trim()
+  if (!raw) {
+    return {
+      permissions_allow: [],
+      permissions_ask: [],
+      permissions_deny: [],
+      tool_permission: null,
+      allow_non_workspace_access: null,
+    }
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const permissions =
+      parsed.permissions &&
+      typeof parsed.permissions === "object" &&
+      !Array.isArray(parsed.permissions)
+        ? (parsed.permissions as Record<string, unknown>)
+        : {}
+    return {
+      permissions_allow: stringArray(permissions.allow),
+      permissions_ask: stringArray(permissions.ask),
+      permissions_deny: stringArray(permissions.deny),
+      tool_permission:
+        typeof parsed.toolPermission === "string" &&
+        parsed.toolPermission.trim().length > 0
+          ? parsed.toolPermission.trim()
+          : null,
+      allow_non_workspace_access:
+        typeof parsed.allowNonWorkspaceAccess === "boolean"
+          ? parsed.allowNonWorkspaceAccess
+          : null,
+    }
+  } catch {
+    return {
+      permissions_allow: [],
+      permissions_ask: [],
+      permissions_deny: [],
+      tool_permission: null,
+      allow_non_workspace_access: null,
+    }
+  }
+}
+
+export function appendUniqueRules(
+  existing: readonly string[],
+  additions: readonly string[]
+): string[] {
+  const out = existing.map((r) => r.trim()).filter((r) => r.length > 0)
+  const seen = new Set(out)
+  for (const rule of additions) {
+    const trimmed = rule.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
+const PRESET_SAFE_DEV_RULES = [
+  "command(git status)",
+  "command(git diff)",
+  "command(git log)",
+  "command(pnpm test)",
+  "command(cargo check)",
+  "command(cargo test)",
+] as const
+
+const AGY_TOOL_PERMISSION_UNSET = "__cli_default__"
+
+function isWindowsStylePath(trimmed: string): boolean {
+  if (
+    trimmed.startsWith("\\\\") ||
+    (trimmed.startsWith("//") && !trimmed.startsWith("///"))
+  ) {
+    return true
+  }
+  return /^[A-Za-z]:/.test(trimmed)
+}
+
+export function normalizeWorkspaceCompareKey(path: string): string {
+  const trimmed = path.trim()
+  if (!trimmed) return ""
+  const windowsStyle = isWindowsStylePath(trimmed)
+  let normalized = windowsStyle ? trimmed.replace(/\\/g, "/") : trimmed
+  if (windowsStyle) {
+    if (/^\/\/\?\/unc\//i.test(normalized)) {
+      normalized = `//${normalized.slice(8)}`
+    } else if (/^\/\/\?\/[A-Za-z]:\//.test(normalized)) {
+      normalized = normalized.slice(4)
+    }
+  }
+  while (normalized.length > 1 && normalized.endsWith("/")) {
+    if (/^[A-Za-z]:\/$/.test(normalized)) {
+      break
+    }
+    normalized = normalized.slice(0, -1)
+  }
+  return windowsStyle ? normalized.toLowerCase() : normalized
+}
+
+function cleanRuleList(rules: readonly string[]): string[] {
+  return rules.map((r) => r.trim()).filter((r) => r.length > 0)
+}
+
+export function mergeRuleBucket(
+  baseRules: readonly string[],
+  latestRules: readonly string[],
+  editedRules: readonly string[]
+): string[] {
+  const cleanBase = cleanRuleList(baseRules)
+  const cleanLatest = cleanRuleList(latestRules)
+  const cleanEdited = cleanRuleList(editedRules)
+  const baseSet = new Set(cleanBase)
+  const editedSet = new Set(cleanEdited)
+  const userRemoved = new Set(cleanBase.filter((r) => !editedSet.has(r)))
+  const userAdded = cleanEdited.filter((r) => !baseSet.has(r))
+  return appendUniqueRules(
+    cleanLatest.filter((r) => !userRemoved.has(r)),
+    userAdded
+  )
+}
+
+function workspaceChangedFromBase(
+  baseWs: AntigravityWorkspacePolicy | undefined,
+  editedWs: AntigravityWorkspacePolicy
+): boolean {
+  if (!baseWs) return true
+  return (
+    !arraysEqual(cleanRuleList(baseWs.allow), cleanRuleList(editedWs.allow)) ||
+    !arraysEqual(cleanRuleList(baseWs.ask), cleanRuleList(editedWs.ask)) ||
+    !arraysEqual(cleanRuleList(baseWs.deny), cleanRuleList(editedWs.deny))
+  )
+}
+
+export function mergeWorkspacePolicyChanges(
+  base: readonly AntigravityWorkspacePolicy[],
+  latest: readonly AntigravityWorkspacePolicy[],
+  edited: readonly AntigravityWorkspacePolicy[]
+): AntigravityWorkspacePolicy[] {
+  const indexByKey = (items: readonly AntigravityWorkspacePolicy[]) => {
+    const map = new Map<string, AntigravityWorkspacePolicy>()
+    for (const item of items) {
+      const key = normalizeWorkspaceCompareKey(item.workspace)
+      if (!key || map.has(key)) continue
+      map.set(key, item)
+    }
+    return map
+  }
+
+  const baseByKey = indexByKey(base)
+  const latestByKey = indexByKey(latest)
+  const out: AntigravityWorkspacePolicy[] = []
+  const seenKeys = new Set<string>()
+
+  for (const editedWs of edited) {
+    const key = normalizeWorkspaceCompareKey(editedWs.workspace)
+    if (!key || seenKeys.has(key)) continue
+    seenKeys.add(key)
+
+    const baseWs = baseByKey.get(key)
+    const latestWs = latestByKey.get(key)
+    if (latestWs) {
+      const b = baseWs ?? {
+        workspace: editedWs.workspace,
+        allow: [],
+        ask: [],
+        deny: [],
+      }
+      out.push({
+        workspace: editedWs.workspace.trim() || latestWs.workspace,
+        allow: mergeRuleBucket(b.allow, latestWs.allow, editedWs.allow),
+        ask: mergeRuleBucket(b.ask, latestWs.ask, editedWs.ask),
+        deny: mergeRuleBucket(b.deny, latestWs.deny, editedWs.deny),
+      })
+    } else if (!baseWs || workspaceChangedFromBase(baseWs, editedWs)) {
+      out.push({
+        workspace: editedWs.workspace.trim(),
+        allow: cleanRuleList(editedWs.allow),
+        ask: cleanRuleList(editedWs.ask),
+        deny: cleanRuleList(editedWs.deny),
+      })
+    }
+  }
+
+  for (const latestWs of latest) {
+    const key = normalizeWorkspaceCompareKey(latestWs.workspace)
+    if (!key || seenKeys.has(key)) continue
+    seenKeys.add(key)
+
+    const baseWs = baseByKey.get(key)
+    if (!baseWs) {
+      out.push({
+        workspace: latestWs.workspace,
+        allow: cleanRuleList(latestWs.allow),
+        ask: cleanRuleList(latestWs.ask),
+        deny: cleanRuleList(latestWs.deny),
+      })
+      continue
+    }
+
+    const baseAllowSet = new Set(cleanRuleList(baseWs.allow))
+    const baseAskSet = new Set(cleanRuleList(baseWs.ask))
+    const baseDenySet = new Set(cleanRuleList(baseWs.deny))
+    const addedAllow = cleanRuleList(latestWs.allow).filter(
+      (r) => !baseAllowSet.has(r)
+    )
+    const addedAsk = cleanRuleList(latestWs.ask).filter(
+      (r) => !baseAskSet.has(r)
+    )
+    const addedDeny = cleanRuleList(latestWs.deny).filter(
+      (r) => !baseDenySet.has(r)
+    )
+    if (addedAllow.length > 0 || addedAsk.length > 0 || addedDeny.length > 0) {
+      out.push({
+        workspace: latestWs.workspace,
+        allow: addedAllow,
+        ask: addedAsk,
+        deny: addedDeny,
+      })
+    }
+  }
+
+  return out
+}
+
+function RuleListEditor({
+  rules,
+  onChange,
+  placeholder,
+  addLabel,
+  removeLabel,
+  disabled,
+  tone,
+}: {
+  rules: string[]
+  onChange: (rules: string[]) => void
+  placeholder: string
+  addLabel: string
+  removeLabel: string
+  disabled: boolean
+  tone: "allow" | "ask" | "deny"
+}) {
+  return (
+    <div className="space-y-1.5">
+      {rules.map((rule, index) => (
+        <div className="flex items-center gap-1.5" key={index}>
+          <Input
+            className={cn(
+              "h-7 flex-1 font-mono text-xs",
+              tone === "ask" && "border-amber-500/40",
+              tone === "deny" && "border-destructive/40"
+            )}
+            disabled={disabled}
+            onChange={(e) => {
+              const next = [...rules]
+              next[index] = e.target.value
+              onChange(next)
+            }}
+            placeholder={placeholder}
+            value={rule}
+          />
+          <Button
+            aria-label={removeLabel}
+            className="h-7 w-7 shrink-0 text-muted-foreground hover:text-destructive"
+            disabled={disabled}
+            onClick={() => onChange(rules.filter((_, i) => i !== index))}
+            size="icon"
+            type="button"
+            variant="ghost"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      ))}
+      <Button
+        className="h-7 gap-1 px-2 text-xs"
+        disabled={disabled}
+        onClick={() => onChange([...rules, ""])}
+        size="sm"
+        type="button"
+        variant="outline"
+      >
+        <Plus className="h-3 w-3" />
+        {addLabel}
+      </Button>
+    </div>
+  )
 }
 
 /** A bound model provider's endpoint and key. */
@@ -749,6 +1077,7 @@ export function AntigravityConfigPanel({
   providers,
   onSaveEnv,
   onSaved,
+  onAffectedSessions,
 }: {
   agent: AcpAgentInfo
   saving: boolean
@@ -760,6 +1089,7 @@ export function AntigravityConfigPanel({
     binding: ProviderBindingArgs | null
   ) => Promise<unknown>
   onSaved: () => void
+  onAffectedSessions?: (count: number) => void
 }) {
   const t = useTranslations("AcpAgentSettings")
   const tProviders = useTranslations("ModelProviderSettings")
@@ -842,6 +1172,159 @@ export function AntigravityConfigPanel({
   )
   const [showKey, setShowKey] = useState(false)
   const [savingForm, setSavingForm] = useState(false)
+
+  const persistedSettings = useMemo(
+    () =>
+      antigravitySettingsFromAgent({
+        antigravity_settings: agent.antigravity_settings,
+        config_json: agent.config_json,
+      }),
+    [agent.antigravity_settings, agent.config_json]
+  )
+  const [allowRules, setAllowRules] = useState<string[]>(
+    () => persistedSettings.permissions_allow
+  )
+  const [askRules, setAskRules] = useState<string[]>(
+    () => persistedSettings.permissions_ask
+  )
+  const [denyRules, setDenyRules] = useState<string[]>(
+    () => persistedSettings.permissions_deny
+  )
+  const [toolPermission, setToolPermission] = useState<string>(
+    () => persistedSettings.tool_permission ?? ""
+  )
+  const [allowNonWorkspaceAccess, setAllowNonWorkspaceAccess] =
+    useState<boolean>(
+      () => persistedSettings.allow_non_workspace_access ?? false
+    )
+
+  const persistedSettingsRef = useRef(persistedSettings)
+  const seededSettings = useRef(persistedSettings)
+  const allowRulesDirty = useRef(false)
+  const askRulesDirty = useRef(false)
+  const denyRulesDirty = useRef(false)
+  const toolPermissionDirty = useRef(false)
+  const allowNonWorkspaceAccessDirty = useRef(false)
+  useEffect(() => {
+    persistedSettingsRef.current = persistedSettings
+    const prev = seededSettings.current
+    const nextSeeded: AntigravitySettings = { ...prev }
+    let changed = false
+
+    if (
+      !arraysEqual(prev.permissions_allow, persistedSettings.permissions_allow)
+    ) {
+      changed = true
+      if (!allowRulesDirty.current) {
+        nextSeeded.permissions_allow = persistedSettings.permissions_allow
+        setAllowRules(persistedSettings.permissions_allow)
+      }
+    }
+    if (!arraysEqual(prev.permissions_ask, persistedSettings.permissions_ask)) {
+      changed = true
+      if (!askRulesDirty.current) {
+        nextSeeded.permissions_ask = persistedSettings.permissions_ask
+        setAskRules(persistedSettings.permissions_ask)
+      }
+    }
+    if (
+      !arraysEqual(prev.permissions_deny, persistedSettings.permissions_deny)
+    ) {
+      changed = true
+      if (!denyRulesDirty.current) {
+        nextSeeded.permissions_deny = persistedSettings.permissions_deny
+        setDenyRules(persistedSettings.permissions_deny)
+      }
+    }
+    if (prev.tool_permission !== persistedSettings.tool_permission) {
+      changed = true
+      if (!toolPermissionDirty.current) {
+        nextSeeded.tool_permission = persistedSettings.tool_permission
+        setToolPermission(persistedSettings.tool_permission ?? "")
+      }
+    }
+    if (
+      prev.allow_non_workspace_access !==
+      persistedSettings.allow_non_workspace_access
+    ) {
+      changed = true
+      if (!allowNonWorkspaceAccessDirty.current) {
+        nextSeeded.allow_non_workspace_access =
+          persistedSettings.allow_non_workspace_access
+        setAllowNonWorkspaceAccess(
+          persistedSettings.allow_non_workspace_access ?? false
+        )
+      }
+    }
+
+    if (changed) {
+      seededSettings.current = nextSeeded
+    }
+  }, [persistedSettings])
+
+  const settingsValues = {
+    allowRules,
+    askRules,
+    denyRules,
+    toolPermission,
+    allowNonWorkspaceAccess,
+  }
+  const settingsRef = useRef(settingsValues)
+  useEffect(() => {
+    settingsRef.current = settingsValues
+  })
+
+  const [highRiskGuard, setHighRiskGuard] = useState<boolean>(true)
+  const [workspaces, setWorkspaces] = useState<AntigravityWorkspacePolicy[]>([])
+  const [knownFolders, setKnownFolders] = useState<FolderInfo[]>([])
+  const [newWorkspaceInput, setNewWorkspaceInput] = useState("")
+  const seededPolicyRef = useRef<AntigravityCodegPolicy | null>(null)
+  const highRiskGuardDirty = useRef(false)
+  const workspacesDirty = useRef(false)
+  const policyValues = { highRiskGuard, workspaces }
+  const policyRef = useRef(policyValues)
+  useEffect(() => {
+    policyRef.current = policyValues
+  })
+  const markHighRiskGuardDirty = () => {
+    highRiskGuardDirty.current = true
+  }
+  const markWorkspacesDirty = () => {
+    workspacesDirty.current = true
+  }
+
+  useEffect(() => {
+    let cancelled = false
+    const policyPromise =
+      typeof acpAntigravityGetPolicy === "function"
+        ? acpAntigravityGetPolicy().catch(() => null)
+        : Promise.resolve(null)
+    const foldersPromise =
+      typeof listFolders === "function"
+        ? listFolders().catch(() => [])
+        : Promise.resolve([])
+
+    void Promise.all([policyPromise, foldersPromise]).then(
+      ([policy, folders]) => {
+        if (cancelled) return
+        if (policy) {
+          seededPolicyRef.current = policy
+          if (!highRiskGuardDirty.current) {
+            setHighRiskGuard(policy.high_risk_guard)
+          }
+          if (!workspacesDirty.current) {
+            setWorkspaces(policy.workspaces)
+          }
+        }
+        if (Array.isArray(folders)) {
+          setKnownFolders(folders)
+        }
+      }
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const mountedRef = useRef(true)
   useEffect(() => {
@@ -939,6 +1422,31 @@ export function AntigravityConfigPanel({
     if (bound && (!provider || !protocol)) return
     setSavingForm(true)
     const submitted = valuesRef.current
+    const submittedSettings = settingsRef.current
+    const submittedPolicy = policyRef.current
+    const shouldSaveAllowRules = allowRulesDirty.current
+    const shouldSaveAskRules = askRulesDirty.current
+    const shouldSaveDenyRules = denyRulesDirty.current
+    const shouldSaveToolPermission = toolPermissionDirty.current
+    const shouldSaveAllowNonWorkspace = allowNonWorkspaceAccessDirty.current
+    const shouldSaveSettings =
+      shouldSaveAllowRules ||
+      shouldSaveAskRules ||
+      shouldSaveDenyRules ||
+      shouldSaveToolPermission ||
+      shouldSaveAllowNonWorkspace
+    const shouldSaveHighRiskGuard = highRiskGuardDirty.current
+    const shouldSaveWorkspaces = workspacesDirty.current
+    const shouldSavePolicy = shouldSaveHighRiskGuard || shouldSaveWorkspaces
+    const prevEnv = agent.env
+    const prevBinding: ProviderBindingArgs | null =
+      agent.model_provider_id != null
+        ? {
+            modelProviderId: agent.model_provider_id,
+            modelProviderProtocol: agent.model_provider_protocol ?? null,
+            modelProviderModel: agent.model_provider_model ?? null,
+          }
+        : null
     try {
       if (bound && provider && protocol) {
         const env = buildAntigravityEnv(agent.env, submitted, {
@@ -980,13 +1488,192 @@ export function AntigravityConfigPanel({
           null
         )
       }
+
+      if (shouldSaveSettings) {
+        try {
+          let latestNativeSettings = persistedSettingsRef.current
+          if (
+            shouldSaveAllowRules ||
+            shouldSaveAskRules ||
+            shouldSaveDenyRules
+          ) {
+            const latestAgents =
+              typeof acpListAgents === "function"
+                ? await acpListAgents().catch(() => null)
+                : null
+            const latestAgent = Array.isArray(latestAgents)
+              ? latestAgents.find((a) => a.agent_type === agent.agent_type)
+              : undefined
+            if (latestAgent) {
+              latestNativeSettings = antigravitySettingsFromAgent(latestAgent)
+            }
+          }
+
+          const mergedAllow = shouldSaveAllowRules
+            ? mergeRuleBucket(
+                seededSettings.current.permissions_allow,
+                latestNativeSettings.permissions_allow,
+                submittedSettings.allowRules
+              )
+            : undefined
+          const mergedAsk = shouldSaveAskRules
+            ? mergeRuleBucket(
+                seededSettings.current.permissions_ask,
+                latestNativeSettings.permissions_ask,
+                submittedSettings.askRules
+              )
+            : undefined
+          const mergedDeny = shouldSaveDenyRules
+            ? mergeRuleBucket(
+                seededSettings.current.permissions_deny,
+                latestNativeSettings.permissions_deny,
+                submittedSettings.denyRules
+              )
+            : undefined
+
+          const structuredPatch: AntigravityStructuredConfig = {
+            ...(mergedAllow !== undefined
+              ? { permissionsAllow: mergedAllow }
+              : {}),
+            ...(mergedAsk !== undefined ? { permissionsAsk: mergedAsk } : {}),
+            ...(mergedDeny !== undefined
+              ? { permissionsDeny: mergedDeny }
+              : {}),
+            ...(shouldSaveToolPermission
+              ? { toolPermission: submittedSettings.toolPermission }
+              : {}),
+            ...(shouldSaveAllowNonWorkspace
+              ? {
+                  allowNonWorkspaceAccess:
+                    submittedSettings.allowNonWorkspaceAccess,
+                }
+              : {}),
+          }
+          const affected = await acpUpdateAgentConfig(agent.agent_type, {
+            antigravity_structured: structuredPatch,
+          })
+          onAffectedSessions?.(affected)
+
+          const nextSeeded: AntigravitySettings = { ...seededSettings.current }
+          if (
+            mergedAllow !== undefined &&
+            settingsRef.current.allowRules === submittedSettings.allowRules
+          ) {
+            allowRulesDirty.current = false
+            nextSeeded.permissions_allow = mergedAllow
+            if (mountedRef.current) setAllowRules(mergedAllow)
+          }
+          if (
+            mergedAsk !== undefined &&
+            settingsRef.current.askRules === submittedSettings.askRules
+          ) {
+            askRulesDirty.current = false
+            nextSeeded.permissions_ask = mergedAsk
+            if (mountedRef.current) setAskRules(mergedAsk)
+          }
+          if (
+            mergedDeny !== undefined &&
+            settingsRef.current.denyRules === submittedSettings.denyRules
+          ) {
+            denyRulesDirty.current = false
+            nextSeeded.permissions_deny = mergedDeny
+            if (mountedRef.current) setDenyRules(mergedDeny)
+          }
+          if (
+            shouldSaveToolPermission &&
+            settingsRef.current.toolPermission ===
+              submittedSettings.toolPermission
+          ) {
+            toolPermissionDirty.current = false
+            nextSeeded.tool_permission =
+              submittedSettings.toolPermission || null
+          }
+          if (
+            shouldSaveAllowNonWorkspace &&
+            settingsRef.current.allowNonWorkspaceAccess ===
+              submittedSettings.allowNonWorkspaceAccess
+          ) {
+            allowNonWorkspaceAccessDirty.current = false
+            nextSeeded.allow_non_workspace_access =
+              submittedSettings.allowNonWorkspaceAccess
+          }
+          seededSettings.current = nextSeeded
+        } catch (configError) {
+          await onSaveEnv(prevEnv, agent.enabled, prevBinding).catch(() => {})
+          throw configError
+        }
+      }
+
+      if (
+        shouldSavePolicy &&
+        typeof acpAntigravityUpdatePolicy === "function"
+      ) {
+        try {
+          const patch: AntigravityCodegPolicyPatch = {}
+          if (shouldSaveHighRiskGuard) {
+            patch.high_risk_guard = submittedPolicy.highRiskGuard
+          }
+          if (shouldSaveWorkspaces) {
+            const latestPolicy =
+              typeof acpAntigravityGetPolicy === "function"
+                ? await acpAntigravityGetPolicy().catch(() => null)
+                : null
+            patch.workspaces =
+              latestPolicy && Array.isArray(latestPolicy.workspaces)
+                ? mergeWorkspacePolicyChanges(
+                    seededPolicyRef.current?.workspaces ?? [],
+                    latestPolicy.workspaces,
+                    submittedPolicy.workspaces
+                  )
+                : submittedPolicy.workspaces
+          }
+          const savedPolicy = await acpAntigravityUpdatePolicy(patch)
+          const syncHighRiskGuard =
+            (!shouldSaveHighRiskGuard && !highRiskGuardDirty.current) ||
+            (shouldSaveHighRiskGuard &&
+              policyRef.current.highRiskGuard === submittedPolicy.highRiskGuard)
+          const syncWorkspaces =
+            (!shouldSaveWorkspaces && !workspacesDirty.current) ||
+            (shouldSaveWorkspaces &&
+              policyRef.current.workspaces === submittedPolicy.workspaces)
+          seededPolicyRef.current = {
+            ...(seededPolicyRef.current ?? savedPolicy),
+            ...(syncHighRiskGuard
+              ? { high_risk_guard: savedPolicy.high_risk_guard }
+              : {}),
+            ...(syncWorkspaces ? { workspaces: savedPolicy.workspaces } : {}),
+          }
+          if (mountedRef.current) {
+            if (syncHighRiskGuard) {
+              setHighRiskGuard(savedPolicy.high_risk_guard)
+            }
+            if (syncWorkspaces) {
+              setWorkspaces(savedPolicy.workspaces)
+            }
+          }
+        } catch (policyError) {
+          await onSaveEnv(prevEnv, agent.enabled, prevBinding).catch(() => {})
+          throw policyError
+        }
+      }
+
       // Only the exact values that just landed stop counting as an unsaved
       // edit: the form stays editable while the request is in flight, so
       // anything changed since is NEWER than what was stored.
       if (valuesRef.current === submitted) dirty.current = false
+      if (
+        shouldSaveHighRiskGuard &&
+        policyRef.current.highRiskGuard === submittedPolicy.highRiskGuard
+      ) {
+        highRiskGuardDirty.current = false
+      }
+      if (
+        shouldSaveWorkspaces &&
+        policyRef.current.workspaces === submittedPolicy.workspaces
+      ) {
+        workspacesDirty.current = false
+      }
 
-      // Storing the row is the whole save: `agy acp` owns its credential and
-      // reads no codeg-managed settings file.
       toast.success(t("toasts.antigravitySaved"))
       onSaved()
     } catch (e) {
@@ -997,12 +1684,16 @@ export function AntigravityConfigPanel({
       if (mountedRef.current) setSavingForm(false)
     }
   }, [
+    agent.agent_type,
     agent.enabled,
     agent.env,
     agent.model_provider_id,
+    agent.model_provider_model,
+    agent.model_provider_protocol,
     bound,
     levelRows,
     levelsOwned,
+    onAffectedSessions,
     onSaveEnv,
     onSaved,
     protocol,
@@ -1010,6 +1701,39 @@ export function AntigravityConfigPanel({
     providerUrl,
     t,
   ])
+
+  const availableFolders = useMemo(() => {
+    const existingKeys = new Set(
+      workspaces.map((ws) => normalizeWorkspaceCompareKey(ws.workspace))
+    )
+    return knownFolders.filter(
+      (folder) => !existingKeys.has(normalizeWorkspaceCompareKey(folder.path))
+    )
+  }, [knownFolders, workspaces])
+
+  const addWorkspaceOverride = (rawPath: string) => {
+    const trimmed = rawPath.trim()
+    const key = normalizeWorkspaceCompareKey(trimmed)
+    if (!key) return
+    if (
+      workspaces.some(
+        (ws) => normalizeWorkspaceCompareKey(ws.workspace) === key
+      )
+    ) {
+      return
+    }
+    markWorkspacesDirty()
+    setWorkspaces((prev) => [
+      ...prev,
+      {
+        workspace: trimmed,
+        allow: [],
+        ask: [],
+        deny: [],
+      },
+    ])
+    setNewWorkspaceInput("")
+  }
 
   // The bound provider's models, asked the way `agy acp` sends its key.
   const providerModels = useProviderModels(providerModelsInput)
@@ -1365,12 +2089,213 @@ export function AntigravityConfigPanel({
         </AgentPanelCard>
       ) : null}
 
-      {/* 权限模式（Turbo 开关）：映射为 `agy acp --dangerously-skip-permissions` */}
+      {/* Antigravity 原生全局配置（`settings.json` 与启动开关，需重启运行中的会话） */}
       <AgentPanelCard
+        description={t("antigravity.nativePermissionsHint")}
         icon={ShieldCheck}
         title={t("antigravity.permissionsTitle")}
       >
         <div className="space-y-1">
+          <label
+            className="text-2xs text-muted-foreground"
+            htmlFor="antigravity-tool-permission"
+          >
+            {t("antigravity.toolPermissionLabel")}
+          </label>
+          <Select
+            disabled={busy}
+            onValueChange={(value) => {
+              toolPermissionDirty.current = true
+              setToolPermission(
+                value === AGY_TOOL_PERMISSION_UNSET ? "" : value
+              )
+            }}
+            value={toolPermission || AGY_TOOL_PERMISSION_UNSET}
+          >
+            <SelectTrigger
+              aria-label={t("antigravity.toolPermissionLabel")}
+              className="h-7 text-xs"
+              id="antigravity-tool-permission"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent align="start">
+              <SelectItem value={AGY_TOOL_PERMISSION_UNSET}>
+                {t("antigravity.toolPermissionUnset")}
+              </SelectItem>
+              <SelectItem value="request-review">
+                {t("antigravity.toolPermissionRequestReview")}
+              </SelectItem>
+              <SelectItem value="proceed-in-sandbox">
+                {t("antigravity.toolPermissionProceedInSandbox")}
+              </SelectItem>
+            </SelectContent>
+          </Select>
+          <p className="text-2xs text-muted-foreground">
+            {t("antigravity.toolPermissionHint")}
+          </p>
+        </div>
+
+        <label className="flex cursor-pointer items-start justify-between gap-2 border-t pt-3">
+          <span className="min-w-0">
+            <span className="block text-xs font-medium">
+              {t("antigravity.sandboxLabel")}
+            </span>
+            <span className="mt-0.5 block text-2xs text-muted-foreground">
+              {t("antigravity.sandboxHint")}
+            </span>
+          </span>
+          <Switch
+            aria-label={t("antigravity.sandboxLabel")}
+            checked={sandbox}
+            disabled={busy}
+            onCheckedChange={(checked) => {
+              markDirty()
+              setSandbox(checked)
+            }}
+          />
+        </label>
+
+        <label className="flex cursor-pointer items-start justify-between gap-2 border-t pt-3">
+          <span className="min-w-0">
+            <span className="block text-xs font-medium">
+              {t("antigravity.allowNonWorkspaceLabel")}
+            </span>
+            <span className="mt-0.5 block text-2xs text-muted-foreground">
+              {t("antigravity.allowNonWorkspaceHint")}
+            </span>
+          </span>
+          <Switch
+            aria-label={t("antigravity.allowNonWorkspaceLabel")}
+            checked={allowNonWorkspaceAccess}
+            disabled={busy}
+            onCheckedChange={(checked) => {
+              allowNonWorkspaceAccessDirty.current = true
+              setAllowNonWorkspaceAccess(checked)
+            }}
+          />
+        </label>
+
+        <div className="space-y-3 border-t pt-3">
+          <div className="space-y-0.5">
+            <p className="text-xs font-medium">{t("antigravity.rulesTitle")}</p>
+            <p className="text-2xs text-muted-foreground">
+              {t("antigravity.rulesHint")}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-2xs text-muted-foreground">
+              {t("antigravity.presetsLabel")}
+            </span>
+            <Button
+              className="h-6 px-2 text-3xs"
+              disabled={busy}
+              onClick={() => {
+                allowRulesDirty.current = true
+                setAllowRules((prev) =>
+                  appendUniqueRules(prev, ["mcp(codeg-mcp/*)"])
+                )
+              }}
+              size="sm"
+              type="button"
+              variant="outline"
+            >
+              {t("antigravity.presetCodegMcp")}
+            </Button>
+            <Button
+              className="h-6 px-2 text-3xs"
+              disabled={busy}
+              onClick={() => {
+                allowRulesDirty.current = true
+                setAllowRules((prev) =>
+                  appendUniqueRules(prev, PRESET_SAFE_DEV_RULES)
+                )
+              }}
+              size="sm"
+              type="button"
+              variant="outline"
+            >
+              {t("antigravity.presetSafeDev")}
+            </Button>
+            <Button
+              className="h-6 px-2 text-3xs"
+              disabled={busy}
+              onClick={() => {
+                askRulesDirty.current = true
+                denyRulesDirty.current = true
+                setAskRules((prev) =>
+                  appendUniqueRules(prev, ["command(git push)"])
+                )
+                setDenyRules((prev) =>
+                  appendUniqueRules(prev, ["command(rm -rf)"])
+                )
+              }}
+              size="sm"
+              type="button"
+              variant="outline"
+            >
+              {t("antigravity.presetGuardDestructive")}
+            </Button>
+          </div>
+
+          <div className="space-y-1.5">
+            <p className="text-2xs font-medium text-muted-foreground">
+              {t("antigravity.allowRulesLabel")}
+            </p>
+            <RuleListEditor
+              addLabel={t("antigravity.addAllowRule")}
+              disabled={busy}
+              onChange={(next) => {
+                allowRulesDirty.current = true
+                setAllowRules(next)
+              }}
+              placeholder={t("antigravity.allowRulesPlaceholder")}
+              removeLabel={t("antigravity.removeRuleAria")}
+              rules={allowRules}
+              tone="allow"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <p className="text-2xs font-medium text-muted-foreground">
+              {t("antigravity.askRulesLabel")}
+            </p>
+            <RuleListEditor
+              addLabel={t("antigravity.addAskRule")}
+              disabled={busy}
+              onChange={(next) => {
+                askRulesDirty.current = true
+                setAskRules(next)
+              }}
+              placeholder={t("antigravity.askRulesPlaceholder")}
+              removeLabel={t("antigravity.removeRuleAria")}
+              rules={askRules}
+              tone="ask"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <p className="text-2xs font-medium text-muted-foreground">
+              {t("antigravity.denyRulesLabel")}
+            </p>
+            <RuleListEditor
+              addLabel={t("antigravity.addDenyRule")}
+              disabled={busy}
+              onChange={(next) => {
+                denyRulesDirty.current = true
+                setDenyRules(next)
+              }}
+              placeholder={t("antigravity.denyRulesPlaceholder")}
+              removeLabel={t("antigravity.removeRuleAria")}
+              rules={denyRules}
+              tone="deny"
+            />
+          </div>
+        </div>
+
+        {/* 权限模式（Turbo 开关）：映射为 `agy acp --dangerously-skip-permissions` */}
+        <div className="space-y-1 border-t pt-3">
           <label
             className="text-2xs text-muted-foreground"
             htmlFor="antigravity-permission-mode"
@@ -1408,26 +2333,200 @@ export function AntigravityConfigPanel({
               : t("antigravity.permissionModeDefaultHint")}
           </p>
         </div>
+      </AgentPanelCard>
 
-        <label className="flex cursor-pointer items-start justify-between gap-2 border-t pt-3">
+      {/* Codeg 运行时权限（实时生效、零仓库文件污染） */}
+      <AgentPanelCard
+        description={t("antigravity.runtimePermissionsHint")}
+        icon={ShieldAlert}
+        title={t("antigravity.runtimePermissionsTitle")}
+      >
+        <label className="flex cursor-pointer items-start justify-between gap-2">
           <span className="min-w-0">
             <span className="block text-xs font-medium">
-              {t("antigravity.sandboxLabel")}
+              {t("antigravity.highRiskGuardLabel")}
             </span>
             <span className="mt-0.5 block text-2xs text-muted-foreground">
-              {t("antigravity.sandboxHint")}
+              {t("antigravity.highRiskGuardHint")}
             </span>
           </span>
           <Switch
-            aria-label={t("antigravity.sandboxLabel")}
-            checked={sandbox}
+            aria-label={t("antigravity.highRiskGuardLabel")}
+            checked={highRiskGuard}
             disabled={busy}
             onCheckedChange={(checked) => {
-              markDirty()
-              setSandbox(checked)
+              markHighRiskGuardDirty()
+              setHighRiskGuard(checked)
             }}
           />
         </label>
+
+        <div className="space-y-2 border-t pt-3">
+          <div className="space-y-0.5">
+            <p className="text-xs font-medium">
+              {t("antigravity.workspaceOverridesTitle")}
+            </p>
+            <p className="text-2xs text-muted-foreground">
+              {t("antigravity.workspaceOverridesHint")}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {availableFolders.length > 0 ? (
+              <Select
+                disabled={busy}
+                onValueChange={(value) => addWorkspaceOverride(value)}
+                value=""
+              >
+                <SelectTrigger
+                  aria-label={t("antigravity.pickWorkspacePlaceholder")}
+                  className="h-7 min-w-44 flex-1 text-xs"
+                >
+                  <SelectValue
+                    placeholder={t("antigravity.pickWorkspacePlaceholder")}
+                  />
+                </SelectTrigger>
+                <SelectContent align="start">
+                  {availableFolders.map((folder) => (
+                    <SelectItem key={folder.path} value={folder.path}>
+                      {folder.name} ({folder.path})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : null}
+            <div className="flex min-w-52 flex-1 items-center gap-1.5">
+              <Input
+                aria-label={t("antigravity.customWorkspacePlaceholder")}
+                className="h-7 flex-1 font-mono text-xs"
+                disabled={busy}
+                onChange={(e) => setNewWorkspaceInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault()
+                    addWorkspaceOverride(newWorkspaceInput)
+                  }
+                }}
+                placeholder={t("antigravity.customWorkspacePlaceholder")}
+                value={newWorkspaceInput}
+              />
+              <Button
+                className="h-7 gap-1 px-2 text-xs"
+                disabled={busy || !newWorkspaceInput.trim()}
+                onClick={() => addWorkspaceOverride(newWorkspaceInput)}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {t("antigravity.addWorkspaceOverride")}
+              </Button>
+            </div>
+          </div>
+
+          {workspaces.length === 0 ? (
+            <p className="text-2xs text-muted-foreground">
+              {t("antigravity.workspaceOverridesEmpty")}
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {workspaces.map((ws, wsIndex) => (
+                <div
+                  className="space-y-2.5 rounded-lg border border-border/70 bg-muted/20 p-2.5"
+                  key={normalizeWorkspaceCompareKey(ws.workspace) || wsIndex}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
+                      {ws.workspace}
+                    </code>
+                    <Button
+                      aria-label={t("antigravity.removeWorkspaceAria")}
+                      className="h-6 w-6 shrink-0 text-muted-foreground hover:text-destructive"
+                      disabled={busy}
+                      onClick={() => {
+                        markWorkspacesDirty()
+                        setWorkspaces((prev) =>
+                          prev.filter((_, idx) => idx !== wsIndex)
+                        )
+                      }}
+                      size="icon"
+                      type="button"
+                      variant="ghost"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <p className="text-2xs font-medium text-muted-foreground">
+                      {t("antigravity.allowRulesLabel")}
+                    </p>
+                    <RuleListEditor
+                      addLabel={t("antigravity.addAllowRule")}
+                      disabled={busy}
+                      onChange={(next) => {
+                        markWorkspacesDirty()
+                        setWorkspaces((prev) =>
+                          prev.map((item, idx) =>
+                            idx === wsIndex ? { ...item, allow: next } : item
+                          )
+                        )
+                      }}
+                      placeholder={t("antigravity.allowRulesPlaceholder")}
+                      removeLabel={t("antigravity.removeRuleAria")}
+                      rules={ws.allow}
+                      tone="allow"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <p className="text-2xs font-medium text-muted-foreground">
+                      {t("antigravity.askRulesLabel")}
+                    </p>
+                    <RuleListEditor
+                      addLabel={t("antigravity.addAskRule")}
+                      disabled={busy}
+                      onChange={(next) => {
+                        markWorkspacesDirty()
+                        setWorkspaces((prev) =>
+                          prev.map((item, idx) =>
+                            idx === wsIndex ? { ...item, ask: next } : item
+                          )
+                        )
+                      }}
+                      placeholder={t("antigravity.askRulesPlaceholder")}
+                      removeLabel={t("antigravity.removeRuleAria")}
+                      rules={ws.ask}
+                      tone="ask"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <p className="text-2xs font-medium text-muted-foreground">
+                      {t("antigravity.denyRulesLabel")}
+                    </p>
+                    <RuleListEditor
+                      addLabel={t("antigravity.addDenyRule")}
+                      disabled={busy}
+                      onChange={(next) => {
+                        markWorkspacesDirty()
+                        setWorkspaces((prev) =>
+                          prev.map((item, idx) =>
+                            idx === wsIndex ? { ...item, deny: next } : item
+                          )
+                        )
+                      }}
+                      placeholder={t("antigravity.denyRulesPlaceholder")}
+                      removeLabel={t("antigravity.removeRuleAria")}
+                      rules={ws.deny}
+                      tone="deny"
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </AgentPanelCard>
 
       <AgentPanelCard

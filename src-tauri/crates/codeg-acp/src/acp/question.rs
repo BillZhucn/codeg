@@ -1011,6 +1011,11 @@ pub enum ElicitationPeer {
     /// Every step with options gets a free-text `<id>__other` companion (see
     /// [`minimax_other_fields`]) that the typed-in answer must be written to.
     MiniMax,
+    /// Antigravity (`agy acp` >= 1.5.20), whose `ask_question` tool arrives via
+    /// `elicitation/create` with `q<n>` choice/array fields (`title` holds the
+    /// question text, `const` holds the option id) and plain-string `<id>_other`
+    /// companions titled `"Other"` (see [`antigravity_other_fields`]).
+    Antigravity,
 }
 
 impl ElicitationPeer {
@@ -1200,6 +1205,36 @@ fn is_opencode_custom_companion(
         Some(ElicitationPropertySchema::Array(_)) => true,
         _ => false,
     }
+}
+
+/// Antigravity (`agy acp` >= 1.5.20) pairs each `q<n>` choice field with a
+/// plain-string `<id>_other` companion titled `"Other"`. Match the title and
+/// field shape so real questions ending in `_other` stay visible.
+fn antigravity_other_fields(
+    properties: &BTreeMap<String, ElicitationPropertySchema>,
+) -> BTreeMap<String, String> {
+    let mut result = BTreeMap::new();
+    for (id, property) in properties {
+        let is_choice = match property {
+            ElicitationPropertySchema::String(s) => !string_prop_choices(s).is_empty(),
+            ElicitationPropertySchema::Array(_) => true,
+            _ => false,
+        };
+        if !is_choice {
+            continue;
+        }
+        let candidate = format!("{id}_other");
+        if let Some(ElicitationPropertySchema::String(s)) = properties.get(&candidate) {
+            let is_other_title = s
+                .title
+                .as_deref()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("other"));
+            if is_other_title && string_prop_choices(s).is_empty() {
+                result.insert(id.clone(), candidate);
+            }
+        }
+    }
+    result
 }
 
 /// MiniMax names companions `<id>__other`, appending underscores on collision.
@@ -1543,10 +1578,12 @@ fn parse_form_questions(
     // `_meta.codex` is only codex's to interpret. On any other peer the same
     // keys are an unrelated extension that must not silently eat a field.
     let peer_is_codex = peer.is_codex();
-    let minimax_companions = if peer == ElicitationPeer::MiniMax {
-        minimax_other_fields(&form.requested_schema.properties)
-    } else {
-        BTreeMap::new()
+    let other_companions = match peer {
+        ElicitationPeer::MiniMax => minimax_other_fields(&form.requested_schema.properties),
+        ElicitationPeer::Antigravity => {
+            antigravity_other_fields(&form.requested_schema.properties)
+        }
+        _ => BTreeMap::new(),
     };
     let mut specs = Vec::new();
     let mut fields = Vec::new();
@@ -1567,7 +1604,7 @@ fn parse_form_questions(
         // The card always offers its own "Other" input, so a companion would
         // render as a duplicate question.
         if (peer != ElicitationPeer::MiniMax && is_other_companion(id))
-            || minimax_companions.values().any(|companion| companion == id)
+            || other_companions.values().any(|companion| companion == id)
             || (peer_is_codex && codex_companion_role(raw, id).is_some())
             || is_custom_answer_property(raw, id)
             || (peer == ElicitationPeer::OpenCode
@@ -1638,18 +1675,24 @@ fn parse_form_questions(
         // input placeholder "Others..."), never a short label: MiniMax sends
         // no header at all. So the chip is synthesized from the question —
         // MiniMax's contract keeps the question self-contained and lets a UI
-        // hide the description.
+        // hide the description; Antigravity puts the question in `title` with
+        // no `description` and sends `"The agent has <N> question(s)."` as the
+        // form `message`.
+        let question_in_title = matches!(
+            peer,
+            ElicitationPeer::MiniMax | ElicitationPeer::Antigravity
+        );
         let is_minimax = peer == ElicitationPeer::MiniMax;
         let no_header = None;
         let (question_text, header_text) = if is_minimax {
             (&title, &no_header)
-        } else if is_codex_112_form {
+        } else if is_codex_112_form || question_in_title {
             (&title, &description)
         } else {
             (&description, &title)
         };
         if codex_shape.is_none()
-            && !is_minimax
+            && !question_in_title
             && description.as_deref().is_none_or(|d| d.trim().is_empty())
         {
             // Defer until companion/unsupported fields have been skipped and
@@ -1714,7 +1757,7 @@ fn parse_form_questions(
             allow_other: true,
         });
         fields.push(ElicitationField {
-            other_field_id: minimax_companions.get(id).cloned(),
+            other_field_id: other_companions.get(id).cloned(),
             id: id.clone(),
             kind,
             value_by_label,
@@ -4456,5 +4499,146 @@ mod tests {
         ] {
             assert!(parse_antigravity_ask(&antigravity_interaction(), &choices).is_none());
         }
+    }
+
+    #[test]
+    fn antigravity_elicitation_preserves_question_and_custom_answers() {
+        let raw = json!({
+            "mode": "form",
+            "sessionId": "ses_agy_1",
+            "message": "The agent has 2 questions.",
+            "toolCallId": "tool_ask_1",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "Preferred test mode?",
+                        "oneOf": [
+                            {"const": "1", "title": "Unit"},
+                            {"const": "2", "title": "Integration"},
+                        ],
+                    },
+                    "q1_other": {
+                        "type": "string",
+                        "title": "Other",
+                    },
+                    "q2": {
+                        "type": "array",
+                        "title": "Which targets to check?",
+                        "items": {"anyOf": [
+                            {"const": "1", "title": "Web"},
+                            {"const": "2", "title": "Rust"},
+                        ]},
+                    },
+                    "q2_other": {
+                        "type": "string",
+                        "title": "Other",
+                    },
+                },
+                "required": [],
+            },
+        });
+        let q = expect_questions(
+            classify_elicitation(&raw, ElicitationPeer::Antigravity).unwrap(),
+        );
+        assert_eq!(q.specs.len(), 2, "{:?}", q.specs);
+        assert_eq!(q.specs[0].id, "q1");
+        assert_eq!(q.specs[0].question, "Preferred test mode?");
+        assert!(!q.specs[0].multi_select);
+        assert_eq!(q.specs[1].id, "q2");
+        assert_eq!(q.specs[1].question, "Which targets to check?");
+        assert!(q.specs[1].multi_select);
+        assert_eq!(q.tool_call_id.as_deref(), Some("tool_ask_1"));
+
+        let outcome = QuestionOutcome {
+            answers: vec![
+                QuestionAnsweredItem {
+                    question: q.specs[0].question.clone(),
+                    header: q.specs[0].header.clone(),
+                    multi_select: false,
+                    selected: vec!["Custom single".into()],
+                },
+                QuestionAnsweredItem {
+                    question: q.specs[1].question.clone(),
+                    header: q.specs[1].header.clone(),
+                    multi_select: true,
+                    selected: vec!["Web".into(), "Custom multi".into()],
+                },
+            ],
+            declined: false,
+        };
+        assert_eq!(
+            serde_json::to_value(build_elicitation_response(&q, &outcome)).unwrap(),
+            json!({
+                "action": "accept",
+                "content": {
+                    "q1_other": "Custom single",
+                    "q2": ["1"],
+                    "q2_other": "Custom multi",
+                }
+            })
+        );
+
+        let custom_only_multi = QuestionOutcome {
+            answers: vec![QuestionAnsweredItem {
+                question: q.specs[1].question.clone(),
+                header: q.specs[1].header.clone(),
+                multi_select: true,
+                selected: vec!["Only free text".into()],
+            }],
+            declined: false,
+        };
+        assert_eq!(
+            serde_json::to_value(build_elicitation_response(&q, &custom_only_multi)).unwrap(),
+            json!({
+                "action": "accept",
+                "content": {
+                    "q2": [],
+                    "q2_other": "Only free text",
+                }
+            })
+        );
+
+        let declined = QuestionOutcome {
+            answers: vec![],
+            declined: true,
+        };
+        assert_eq!(
+            serde_json::to_value(build_elicitation_response(&q, &declined)).unwrap(),
+            json!({"action": "decline"})
+        );
+    }
+
+    #[test]
+    fn antigravity_elicitation_single_question_keeps_title_over_message() {
+        let raw = json!({
+            "mode": "form",
+            "sessionId": "ses_agy_1",
+            "message": "The agent has 1 question.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "Pick one color",
+                        "oneOf": [
+                            {"const": "1", "title": "Red"},
+                            {"const": "2", "title": "Blue"},
+                        ],
+                    },
+                    "q1_other": {
+                        "type": "string",
+                        "title": "Other",
+                    },
+                },
+            },
+        });
+        let q = expect_questions(
+            classify_elicitation(&raw, ElicitationPeer::Antigravity).unwrap(),
+        );
+        assert_eq!(q.specs.len(), 1);
+        assert_eq!(q.specs[0].question, "Pick one color");
+        assert_ne!(q.specs[0].header, "The agent has 1 question.");
     }
 }

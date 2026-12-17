@@ -1041,11 +1041,10 @@ pub(crate) async fn do_start_web_server_tauri(
     // already ran earlier in this function before the bind.
     handlers::files::purge_upload_staging().await;
 
-    // Codeg Web's SRN sign-in for this service's browsers: the same three
-    // variables as codeg-server, read when the service first starts, and its
-    // key in the keychain (`srn-web-key`). Its own Web client — never the
-    // desktop's, whose sign-in this does not touch.
-    crate::srn::web::start_for_desktop(&app_state.db.conn);
+    // Fork customization: Codeg Web's SRN sign-in UI is removed, so skip
+    // initializing the desktop web SRN service / keychain entry / cleanup loop.
+    // The router's `/api/account/srn*` endpoints cleanly report "not enabled"
+    // when `srn::web::installed()` is `None`.
 
     let router = router::build_router(
         app_state,

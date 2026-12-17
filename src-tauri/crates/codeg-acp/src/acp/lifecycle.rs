@@ -2829,13 +2829,249 @@ async fn connection_worker_loop(
 /// The `subscribe()` call happens here, before the future is returned, so any
 /// events emitted between this call and the first poll are buffered by the
 /// broadcast channel rather than dropped.
+/// Reconcile live and dead connections after `RecvError::Lagged` on the
+/// lifecycle channel.
+///
+/// Even though the dedicated lifecycle ring filters out streaming noise, an
+/// extreme multi-session burst (>4096 lifecycle/prompt/tool events before the
+/// dispatcher wakes) could still drop `SessionStarted`, `ConversationLinked`,
+/// `TurnComplete`, or `StatusChanged { Disconnected }`. This sweep restores
+/// invariants from authoritative `ConnectionManager` + `SessionState` + DB:
+/// - Any worker whose connection is gone from `manager.connections` (or already
+///   `Disconnected`/`Error`) receives a synthetic terminal envelope and is
+///   removed from `workers` so no worker leaks, no DB row stays `InProgress`,
+///   and no `delegate_to_agent` parent hangs.
+/// - Any live bound connection re-seeds `ConversationLinked` / `SessionStarted`
+///   onto its worker and, if its turn has already settled (`!turn_in_flight`
+///   with `turns_completed > 0` while the DB row is still `InProgress`),
+///   converges the DB row and delegation broker asynchronously.
+async fn reconcile_on_lifecycle_lag(
+    db_conn: &DatabaseConnection,
+    manager: &ConnectionManager,
+    broker: &Option<Arc<DelegationBroker>>,
+    workers: &mut HashMap<String, mpsc::Sender<Arc<EventEnvelope>>>,
+) {
+    let live_conns: HashMap<String, (Arc<RwLock<SessionState>>, EventEmitter)> = {
+        let conns = manager.connections.lock().await;
+        conns
+            .iter()
+            .map(|(id, conn)| (id.clone(), (Arc::clone(&conn.state), conn.emitter.clone())))
+            .collect()
+    };
+
+    // 1. Reconcile workers whose connection is already gone or in a terminal state.
+    let tracked_worker_ids: Vec<String> = workers.keys().cloned().collect();
+    for conn_id in tracked_worker_ids {
+        let terminal_payload = match live_conns.get(&conn_id) {
+            None => Some(AcpEvent::StatusChanged {
+                status: ConnectionStatus::Disconnected,
+            }),
+            Some((state_arc, _)) => {
+                let s = state_arc.read().await;
+                match s.status {
+                    ConnectionStatus::Disconnected => Some(AcpEvent::StatusChanged {
+                        status: ConnectionStatus::Disconnected,
+                    }),
+                    ConnectionStatus::Error => {
+                        if let Some(err) = s.last_error.as_ref() {
+                            Some(AcpEvent::Error {
+                                message: err.message.clone(),
+                                agent_type: s.agent_type.to_string(),
+                                code: err.code.clone(),
+                                details: err.details.clone(),
+                                terminal: true,
+                            })
+                        } else {
+                            Some(AcpEvent::StatusChanged {
+                                status: ConnectionStatus::Disconnected,
+                            })
+                        }
+                    }
+                    _ => None,
+                }
+            }
+        };
+        if let Some(payload) = terminal_payload {
+            if let Some(tx) = workers.remove(&conn_id) {
+                let env = Arc::new(EventEnvelope {
+                    seq: 0,
+                    connection_id: conn_id,
+                    payload,
+                });
+                if let Err(mpsc::error::TrySendError::Full(env)) = tx.try_send(env) {
+                    tokio::spawn(async move {
+                        let _ = tx.send(env).await;
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Reconcile live connections (cache binding, external_id, and settled turns).
+    for (conn_id, (state_arc, emitter)) in live_conns {
+        let (
+            conv_id,
+            folder_id,
+            ext_id,
+            status,
+            turn_in_flight,
+            turns_completed,
+            abnormal,
+            last_text,
+            last_turn_error,
+        ) = {
+            let s = state_arc.read().await;
+            (
+                s.conversation_id,
+                s.opened_folder_id.unwrap_or(0),
+                s.external_id.clone(),
+                s.status.clone(),
+                s.turn_in_flight,
+                s.turns_completed,
+                s.last_turn_ended_abnormally,
+                s.last_assistant_text.clone(),
+                s.last_turn_error.clone(),
+            )
+        };
+        if matches!(status, ConnectionStatus::Disconnected | ConnectionStatus::Error) {
+            if let Some(b) = broker.as_ref() {
+                let b_clone = Arc::clone(b);
+                let id_clone = conn_id.clone();
+                tokio::spawn(async move {
+                    forward_disconnect_to_broker(b_clone.as_ref(), &id_clone, None).await;
+                });
+            }
+            continue;
+        }
+        let Some(cid) = conv_id else {
+            continue;
+        };
+
+        let tx = workers.entry(conn_id.clone()).or_insert_with(|| {
+            let (tx, worker_rx) = mpsc::channel::<Arc<EventEnvelope>>(WORKER_QUEUE_CAPACITY);
+            tokio::spawn(connection_worker_loop(
+                conn_id.clone(),
+                db_conn.clone(),
+                manager.clone_ref(),
+                broker.clone(),
+                worker_rx,
+            ));
+            tx
+        });
+
+        let _ = tx.try_send(Arc::new(EventEnvelope {
+            seq: 0,
+            connection_id: conn_id.clone(),
+            payload: AcpEvent::ConversationLinked {
+                conversation_id: cid,
+                folder_id,
+                parent_conversation_id: None,
+                parent_tool_use_id: None,
+            },
+        }));
+        if let Some(session_id) = ext_id {
+            let _ = tx.try_send(Arc::new(EventEnvelope {
+                seq: 0,
+                connection_id: conn_id.clone(),
+                payload: AcpEvent::SessionStarted { session_id },
+            }));
+        }
+
+        if !turn_in_flight && status == ConnectionStatus::Connected && turns_completed > 0 {
+            let db_clone = db_conn.clone();
+            let broker_clone = broker.clone();
+            tokio::spawn(async move {
+                converge_settled_lagged_turn(
+                    &db_clone,
+                    &state_arc,
+                    &emitter,
+                    broker_clone.as_deref(),
+                    cid,
+                    turns_completed,
+                    abnormal,
+                    last_text,
+                    last_turn_error,
+                )
+                .await;
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn converge_settled_lagged_turn(
+    db_conn: &DatabaseConnection,
+    state_arc: &Arc<RwLock<SessionState>>,
+    emitter: &EventEmitter,
+    broker: Option<&DelegationBroker>,
+    cid: i32,
+    turns_completed: u64,
+    abnormal: bool,
+    last_text: Option<String>,
+    last_turn_error: Option<String>,
+) {
+    use crate::db::entities::conversation;
+    use sea_orm::EntityTrait;
+
+    let Ok(Some(row)) = conversation::Entity::find_by_id(cid).one(db_conn).await else {
+        return;
+    };
+    if row.status != ConversationStatus::InProgress {
+        return;
+    }
+    let still_settled = {
+        let s = state_arc.read().await;
+        !s.turn_in_flight
+            && s.status == ConnectionStatus::Connected
+            && s.turns_completed == turns_completed
+    };
+    if !still_settled {
+        return;
+    }
+    let target = if abnormal {
+        ConversationStatus::Cancelled
+    } else {
+        ConversationStatus::PendingReview
+    };
+    if let Ok(true) = conversation_service::update_status_if(
+        db_conn,
+        cid,
+        ConversationStatus::InProgress,
+        target.clone(),
+    )
+    .await
+    {
+        emit_with_state(
+            state_arc,
+            emitter,
+            AcpEvent::ConversationStatusChanged {
+                conversation_id: cid,
+                status: target,
+            },
+        )
+        .await;
+    }
+    if let Some(b) = broker {
+        let stop_reason = if abnormal { "unknown" } else { "end_turn" };
+        forward_turn_complete_to_broker(
+            db_conn,
+            b,
+            cid,
+            stop_reason,
+            last_text,
+            last_turn_error,
+        )
+        .await;
+    }
+}
+
 pub fn lifecycle_subscriber_task(
     db_conn: DatabaseConnection,
     manager: ConnectionManager,
     bus: Arc<InternalEventBus>,
     broker: Option<Arc<DelegationBroker>>,
 ) -> impl Future<Output = ()> + Send + 'static {
-    let mut rx = bus.subscribe();
+    let mut rx = bus.subscribe_lifecycle();
     let metrics = Arc::clone(bus.metrics());
     manager.install_selection_db(db_conn.clone());
     async move {
@@ -2948,6 +3184,7 @@ pub fn lifecycle_subscriber_task(
                     if let Some(b) = broker.as_ref() {
                         b.note_blocking_changed();
                     }
+                    reconcile_on_lifecycle_lag(&db_conn, &manager, &broker, &mut workers).await;
                     if let Some(s) = lag_throttle.record(skipped) {
                         tracing::warn!(target: "codeg_lib::acp::lifecycle", 
                             "[lifecycle][WARN] internal bus lagged: dropped {} events across \
@@ -2999,6 +3236,7 @@ mod tests {
             owner_window_label: "test-window".to_string(),
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(RwLock::new(state)),
             emitter: EventEmitter::Noop,
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -4638,11 +4876,24 @@ mod tests {
         Arc<DelegationBroker>,
         tokio::task::JoinHandle<DelegationOutcome>,
     ) {
+        let (broker, driver, _call_id) =
+            stage_pending_delegation_with_call_id(child_conn_id, child_conv_id).await;
+        (broker, driver)
+    }
+
+    async fn stage_pending_delegation_with_call_id(
+        child_conn_id: &str,
+        child_conv_id: i32,
+    ) -> (
+        Arc<DelegationBroker>,
+        tokio::task::JoinHandle<DelegationOutcome>,
+        String,
+    ) {
         let mock = Arc::new(MockSpawner::new());
         mock.queue_spawn(Ok(child_conn_id.to_string())).await;
         mock.queue_send(Ok(child_conv_id)).await;
         let broker = Arc::new(DelegationBroker::new(
-            mock as Arc<dyn ConnectionSpawner>,
+            Arc::clone(&mock) as Arc<dyn ConnectionSpawner>,
             Arc::new(NoopDepthLookup) as Arc<dyn ConversationDepthLookup>,
         ));
         // Production default is `enabled: false`; lifecycle tests need
@@ -4668,7 +4919,29 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        (broker, driver)
+        let call_id = mock.send_args.lock().await[0]
+            .link
+            .delegation_call_id
+            .clone();
+        (broker, driver, call_id)
+    }
+
+    async fn set_child_delegation_call_id(
+        db_conn: &DatabaseConnection,
+        child_id: i32,
+        call_id: &str,
+    ) {
+        use crate::db::entities::conversation;
+        use sea_orm::{sea_query::Expr, ColumnTrait, EntityTrait, QueryFilter};
+        conversation::Entity::update_many()
+            .col_expr(
+                conversation::Column::DelegationCallId,
+                Expr::value(Some(call_id.to_string())),
+            )
+            .filter(conversation::Column::Id.eq(child_id))
+            .exec(db_conn)
+            .await
+            .unwrap();
     }
 
     /// `Error` alone must NOT drain the broker. The pending entry stays
@@ -5016,5 +5289,246 @@ mod tests {
 
         drop(bus);
         let _ = dispatcher.await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_on_lifecycle_lag_tears_down_dead_worker_and_converges_settled_live_row() {
+        let db = test_helpers::fresh_in_memory_db().await;
+        let folder_id = test_helpers::seed_folder(&db, "/tmp/lag-reconcile").await;
+        let dead_conv =
+            conversation_service::create(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+                .await
+                .unwrap();
+        let live_conv =
+            conversation_service::create(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+                .await
+                .unwrap();
+
+        let mgr = ConnectionManager::new();
+        {
+            let mut map = mgr.connections.lock().await;
+            map.insert(
+                "c-dead".to_string(),
+                fake_connection_with_state("c-dead", Some(dead_conv.id)),
+            );
+            let live_conn = fake_connection_with_state("c-live", Some(live_conv.id));
+            {
+                let mut s = live_conn.state.write().await;
+                s.external_id = Some("ext-live-lag".into());
+                s.turn_in_flight = false;
+                s.turns_completed = 1;
+                s.last_turn_ended_abnormally = false;
+            }
+            map.insert("c-live".to_string(), live_conn);
+        }
+
+        let mut workers: HashMap<String, mpsc::Sender<Arc<EventEnvelope>>> = HashMap::new();
+        let (tx, worker_rx) = mpsc::channel::<Arc<EventEnvelope>>(WORKER_QUEUE_CAPACITY);
+        tokio::spawn(connection_worker_loop(
+            "c-dead".to_string(),
+            db.conn.clone(),
+            mgr.clone_ref(),
+            None,
+            worker_rx,
+        ));
+        tx.send(Arc::new(EventEnvelope {
+            seq: 1,
+            connection_id: "c-dead".to_string(),
+            payload: AcpEvent::ConversationLinked {
+                conversation_id: dead_conv.id,
+                folder_id,
+                parent_conversation_id: None,
+                parent_tool_use_id: None,
+            },
+        }))
+        .await
+        .unwrap();
+        workers.insert("c-dead".to_string(), tx);
+
+        // Give worker time to cache the link, then remove c-dead from manager
+        // as if it disconnected while the bus lagged.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        mgr.connections.lock().await.remove("c-dead");
+
+        reconcile_on_lifecycle_lag(&db.conn, &mgr, &None, &mut workers).await;
+        assert!(
+            !workers.contains_key("c-dead"),
+            "dead worker sender must be dropped during lag reconciliation"
+        );
+        assert!(
+            workers.contains_key("c-live"),
+            "live bound connection worker must be seeded during lag reconciliation"
+        );
+
+        // Wait briefly for async worker/DB convergence.
+        for _ in 0..40 {
+            if read_row_status(&db, dead_conv.id).await == ConversationStatus::Cancelled
+                && read_row_status(&db, live_conv.id).await == ConversationStatus::PendingReview
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            read_row_status(&db, dead_conv.id).await,
+            ConversationStatus::Cancelled
+        );
+        assert_eq!(
+            read_row_status(&db, live_conv.id).await,
+            ConversationStatus::PendingReview
+        );
+        let reloaded_live = conversation_service::get_by_id(&db.conn, live_conv.id)
+            .await
+            .unwrap();
+        assert_eq!(reloaded_live.external_id.as_deref(), Some("ext-live-lag"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_on_lifecycle_lag_forwards_last_turn_error_to_broker() {
+        let db = test_helpers::fresh_in_memory_db().await;
+        let folder_id = test_helpers::seed_folder(&db, "/tmp/lag-reconcile-err").await;
+        let parent =
+            conversation_service::create(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+                .await
+                .unwrap();
+        let child = conversation_service::create_with_delegation(
+            &db.conn,
+            folder_id,
+            AgentType::ClaudeCode,
+            None,
+            None,
+            Some(crate::acp::delegation::spawner::DelegationLink {
+                parent_conversation_id: parent.id,
+                parent_tool_use_id: "tu-lag-err".into(),
+                delegation_call_id: "call-1".into(),
+                assistant: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let (broker, driver, call_id) =
+            stage_pending_delegation_with_call_id("c-lag-err", child.id).await;
+        set_child_delegation_call_id(&db.conn, child.id, &call_id).await;
+        let seeded_child = conversation_service::get_by_id(&db.conn, child.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            seeded_child.delegation_call_id.as_deref(),
+            Some(call_id.as_str())
+        );
+        assert_eq!(read_row_status(&db, child.id).await, ConversationStatus::InProgress);
+        assert_eq!(
+            broker.peek_first_pending_call_id().await.as_deref(),
+            Some(call_id.as_str())
+        );
+        let mgr = ConnectionManager::new();
+        {
+            let live_conn = fake_connection_with_state("c-lag-err", Some(child.id));
+            {
+                let mut s = live_conn.state.write().await;
+                s.turn_in_flight = false;
+                s.turns_completed = 1;
+                s.last_turn_ended_abnormally = false;
+                s.last_assistant_text = None;
+                s.last_turn_error = Some("Agent turn failed (service)".into());
+            }
+            mgr.connections
+                .lock()
+                .await
+                .insert("c-lag-err".to_string(), live_conn);
+        }
+
+        let mut workers: HashMap<String, mpsc::Sender<Arc<EventEnvelope>>> = HashMap::new();
+        reconcile_on_lifecycle_lag(&db.conn, &mgr, &Some(broker.clone()), &mut workers).await;
+
+        let outcome = match tokio::time::timeout(Duration::from_secs(5), driver).await {
+            Ok(res) => res.expect("driver join"),
+            Err(_) => {
+                let pending = broker.pending_count().await;
+                let status = read_row_status(&db, child.id).await;
+                panic!("broker did not settle (pending_count={pending}, row_status={status:?})");
+            }
+        };
+        match outcome {
+            DelegationOutcome::Err {
+                code,
+                message,
+                child_conversation_id,
+            } => {
+                assert_eq!(code, "subagent_error");
+                assert_eq!(message, "subagent runtime error: Agent turn failed (service)");
+                assert_eq!(child_conversation_id, Some(child.id));
+            }
+            other => panic!("expected failed delegation outcome, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_on_lifecycle_lag_skips_stale_snapshot_when_turn_count_advances() {
+        let db = test_helpers::fresh_in_memory_db().await;
+        let folder_id = test_helpers::seed_folder(&db, "/tmp/lag-reconcile-stale").await;
+        let parent =
+            conversation_service::create(&db.conn, folder_id, AgentType::ClaudeCode, None, None)
+                .await
+                .unwrap();
+        let child = conversation_service::create_with_delegation(
+            &db.conn,
+            folder_id,
+            AgentType::ClaudeCode,
+            None,
+            None,
+            Some(crate::acp::delegation::spawner::DelegationLink {
+                parent_conversation_id: parent.id,
+                parent_tool_use_id: "tu-lag-stale".into(),
+                delegation_call_id: "call-1".into(),
+                assistant: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let (broker, driver, call_id) =
+            stage_pending_delegation_with_call_id("c-lag-stale", child.id).await;
+        set_child_delegation_call_id(&db.conn, child.id, &call_id).await;
+        let mgr = ConnectionManager::new();
+        let conn = fake_connection_with_state("c-lag-stale", Some(child.id));
+        {
+            let mut s = conn.state.write().await;
+            s.turn_in_flight = false;
+            s.turns_completed = 1;
+            s.last_turn_ended_abnormally = false;
+            s.last_turn_error = Some("stale error".into());
+        }
+        mgr.connections
+            .lock()
+            .await
+            .insert("c-lag-stale".to_string(), conn);
+        let (state, emitter) = mgr.get_state_and_emitter("c-lag-stale").await.unwrap();
+
+        // Deterministic check of the strict `turns_completed == snapshot` guard:
+        // once a newer turn completes before `converge_settled_lagged_turn`
+        // re-checks state, the stale snapshot must leave both DB and broker untouched.
+        {
+            let mut s = state.write().await;
+            s.turns_completed = 2;
+            s.last_turn_error = None;
+        }
+        converge_settled_lagged_turn(
+            &db.conn,
+            &state,
+            &emitter,
+            Some(broker.as_ref()),
+            child.id,
+            1,
+            false,
+            None,
+            Some("stale error".into()),
+        )
+        .await;
+        assert_eq!(broker.pending_count().await, 1);
+        assert_eq!(read_row_status(&db, child.id).await, ConversationStatus::InProgress);
+        drop(broker);
+        driver.abort();
     }
 }

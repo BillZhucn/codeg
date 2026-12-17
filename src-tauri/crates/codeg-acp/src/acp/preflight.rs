@@ -298,14 +298,20 @@ async fn check_npm_environment(node_required: Option<&str>) -> Vec<CheckItem> {
     let node_path = which::which("node").ok();
     let npm_path = which::which("npm").ok();
 
+    const NPM_ENV_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     let (node_result, npm_result) = tokio::join!(
         async {
             match &node_path {
                 Some(p) => {
-                    crate::process::tokio_command(p)
-                        .arg("--version")
-                        .output()
-                        .await
+                    let mut cmd = crate::process::tokio_command(p);
+                    cmd.arg("--version").kill_on_drop(true);
+                    match tokio::time::timeout(NPM_ENV_PROBE_TIMEOUT, cmd.output()).await {
+                        Ok(res) => res,
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "node --version timed out after 5s",
+                        )),
+                    }
                 }
                 None => Err(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -316,10 +322,15 @@ async fn check_npm_environment(node_required: Option<&str>) -> Vec<CheckItem> {
         async {
             match &npm_path {
                 Some(p) => {
-                    crate::process::tokio_command(p)
-                        .arg("--version")
-                        .output()
-                        .await
+                    let mut cmd = crate::process::tokio_command(p);
+                    cmd.arg("--version").kill_on_drop(true);
+                    match tokio::time::timeout(NPM_ENV_PROBE_TIMEOUT, cmd.output()).await {
+                        Ok(res) => res,
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "npm --version timed out after 5s",
+                        )),
+                    }
                 }
                 None => Err(std::io::Error::new(
                     std::io::ErrorKind::NotFound,

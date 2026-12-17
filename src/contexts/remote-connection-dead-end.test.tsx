@@ -1,3 +1,4 @@
+import { useState } from "react"
 import { act, render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
@@ -14,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   configureRemoteDesktopTransport: vi.fn(),
   getRemoteWorkspaceConnection: vi.fn(),
   openLocalWorkspace: vi.fn(() => Promise.resolve()),
+  reconnectNow: vi.fn(),
 }))
 
 vi.mock("next/navigation", () => {
@@ -26,7 +28,7 @@ vi.mock("next/navigation", () => {
 vi.mock("@/lib/transport", () => ({
   clearRemoteDesktopTransport: vi.fn(),
   configureRemoteDesktopTransport: mocks.configureRemoteDesktopTransport,
-  getTransport: vi.fn(),
+  getTransport: vi.fn(() => ({ reconnectNow: mocks.reconnectNow })),
 }))
 
 vi.mock("@/lib/platform", () => ({ isDesktop: () => mocks.desktop }))
@@ -95,12 +97,57 @@ beforeEach(() => {
 describe("RemoteConnectionGate dead ends", () => {
   it("offers the local workspace once the credentials expired", async () => {
     await mountExpired()
-    expect(screen.queryByText("WORKSPACE")).toBeNull()
+    expect(screen.getByText("WORKSPACE")).not.toBeVisible()
     // Offered, not done: nothing happens until the button is pressed.
     expect(mocks.openLocalWorkspace).not.toHaveBeenCalled()
 
     await userEvent.click(screen.getByRole("button", OPEN_LOCAL))
     expect(mocks.openLocalWorkspace).toHaveBeenCalledOnce()
+  })
+
+  it("preserves mounted workspace state across credential expiry and Reconnect now", async () => {
+    function DraftProbe() {
+      const [draft, setDraft] = useState("")
+      return (
+        <input
+          aria-label="composer-draft"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+      )
+    }
+
+    mocks.getRemoteWorkspaceConnection.mockResolvedValue(CONNECTION)
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <RemoteConnectionGate>
+          <DraftProbe />
+        </RemoteConnectionGate>
+      </NextIntlClientProvider>
+    )
+
+    const input = await screen.findByLabelText("composer-draft")
+    await userEvent.type(input, "unsaved prompt")
+    expect(input).toHaveValue("unsaved prompt")
+
+    const [config] = mocks.configureRemoteDesktopTransport.mock.calls[0] as [
+      RemoteTransportConfig,
+    ]
+    act(() => config.onUnauthorized?.())
+    expect(
+      await screen.findByText(/Remote connection "lab-box" is expired/)
+    ).toBeVisible()
+    expect(input).not.toBeVisible()
+
+    mocks.getRemoteWorkspaceConnection.mockResolvedValue({
+      ...CONNECTION,
+      token: "updated-token",
+    })
+    await userEvent.click(screen.getByRole("button", { name: "Reconnect now" }))
+
+    expect(mocks.reconnectNow).toHaveBeenCalledOnce()
+    expect(input).toBeVisible()
+    expect(input).toHaveValue("unsaved prompt")
   })
 
   it("offers it when the connection could not be loaded", async () => {

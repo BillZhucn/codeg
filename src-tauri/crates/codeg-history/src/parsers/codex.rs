@@ -133,6 +133,156 @@ fn codex_line_ordinal(line: &str) -> Option<u64> {
         .as_u64()
 }
 
+/// First `session_meta` payload in `lines` (the rollout's own header).
+fn first_session_meta_payload(lines: &[String]) -> Option<serde_json::Value> {
+    lines.iter().take(FORK_HEADER_SCAN_LINES).find_map(|line| {
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        if value.get("type").and_then(serde_json::Value::as_str) == Some("session_meta") {
+            value.get("payload").cloned()
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether the rollout's own header declares a Codex Desktop side conversation
+/// (`attached_thread: true`).
+fn is_attached_thread_header(lines: &[String]) -> bool {
+    first_session_meta_payload(lines)
+        .and_then(|payload| payload.get("attached_thread").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn attached_thread_forked_from_id(lines: &[String]) -> Option<String> {
+    first_session_meta_payload(lines)?
+        .get("forked_from_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Read one rollout file's own lines, dropping any seeded sub-agent replay prefix.
+fn read_own_rollout_lines(path: &Path) -> Result<Vec<String>, ParseError> {
+    let mut own = Vec::new();
+    for line in BufReader::new(fs::File::open(path)?).lines() {
+        match line {
+            Ok(line) => own.push(line),
+            // Preserve tolerance for trailing invalid UTF-8 while propagating
+            // real OS I/O errors so `get_or_parse_caching_none` never caches
+            // a transient read failure as `Ok(None)`.
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(trim_subagent_replay_prefix(own))
+}
+
+/// Whether `lines` (from a rollout's own records, excluding inherited parent
+/// history) contain at least one real conversation event rather than only
+/// preamble/settings/boundary boilerplate.
+fn lines_have_own_conversation_activity<'a, I>(lines: I) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let msg_type = value.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+        let Some(payload) = value.get("payload") else {
+            continue;
+        };
+
+        match msg_type {
+            "event_msg" => {
+                let payload_type = payload
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                match payload_type {
+                    "user_message" => {
+                        let raw_text = payload
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let visible_text = strip_internal_frames(&decode_user_text(raw_text));
+                        let has_images = payload
+                            .get("images")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|images| !images.is_empty());
+                        if has_images
+                            || (!contains_only_internal_frames(raw_text)
+                                && !visible_text.trim().is_empty()
+                                && !is_side_conversation_boundary_message(&visible_text))
+                        {
+                            return true;
+                        }
+                    }
+                    "agent_message" => return true,
+                    "item_completed"
+                        if completed_plan_item_text(payload).is_some()
+                            || matches!(
+                                payload.pointer("/item/type").and_then(serde_json::Value::as_str),
+                                Some("UserMessage" | "AgentMessage")
+                            ) =>
+                    {
+                        return true;
+                    }
+                    "thread_goal_updated"
+                        if payload
+                            .get("goal")
+                            .and_then(crate::acp::codex_goal::goal_marker)
+                            .is_some_and(|marker| marker.tool_name == "create_goal") =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            "response_item"
+                if payload.get("type").and_then(serde_json::Value::as_str) == Some("message") =>
+            {
+                let role = payload
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                match role {
+                    "user" => {
+                        if response_item_user_has_image(payload) {
+                            return true;
+                        }
+                        if let Some(blocks) = extract_response_item_message_blocks(payload, true) {
+                            let text = first_text_block(&blocks).unwrap_or_default();
+                            if text.trim().is_empty() || is_promotable_user_text(&text) {
+                                return true;
+                            }
+                        }
+                    }
+                    "assistant" => {
+                        if let Some(blocks) = extract_response_item_message_blocks(payload, false) {
+                            let text = first_text_block(&blocks).unwrap_or_default();
+                            if proposed_plan_body(&text).is_some()
+                                || text.trim().is_empty()
+                                || is_promotable_assistant_text(&text)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
 /// Drop the parent history a sub-agent rollout opens with, keeping the child's
 /// own header and everything it did itself.
 ///
@@ -202,6 +352,37 @@ fn trim_subagent_replay_prefix(own: Vec<String>) -> Vec<String> {
     kept.push(own[header_idx].clone());
     kept.extend(own.into_iter().skip(boundary));
     kept
+}
+
+/// Whether a Codex rollout JSONL record is passive session metadata / settings
+/// rather than conversation activity.
+///
+/// Opening or resuming an existing Codex session (`codex-acp` `session/load` /
+/// `session/resume`, or Codex Desktop viewing a thread and applying selector
+/// preferences) appends `event_msg` `thread_settings_applied` (or title /
+/// config updates) stamped with the open instant even when no prompt is sent.
+/// Counting those timestamps in `last_timestamp` (`summary.ended_at`) makes
+/// import and background sync float untouched historical Codex sessions to the
+/// top of the recency-ordered sidebar.
+fn is_passive_codex_record(msg_type: &str, value: &serde_json::Value) -> bool {
+    match msg_type {
+        "session_meta" => true,
+        "event_msg" => matches!(
+            value
+                .get("payload")
+                .and_then(|p| p.get("type"))
+                .and_then(|t| t.as_str()),
+            Some("thread_settings_applied" | "thread_name_updated")
+        ),
+        "response_item" => matches!(
+            value
+                .get("payload")
+                .and_then(|p| p.get("type"))
+                .and_then(|t| t.as_str()),
+            Some("configuration_update")
+        ),
+        _ => false,
+    }
 }
 
 impl Default for CodexParser {
@@ -279,17 +460,9 @@ impl CodexParser {
     /// child's header, then the inherited stream, then the child's body —
     /// because the parser latches `parent_id` from the FIRST header it sees and
     /// the child's is the one that declares the lineage.
-    fn rollout_lines(&self, path: &Path) -> Result<Vec<String>, ParseError> {
-        Ok(self
-            .rollout_lines_tagged(path)?
-            .into_iter()
-            .map(|(line, _)| line)
-            .collect())
-    }
-
-    /// [`Self::rollout_lines`], each line tagged with whether it was inherited
-    /// from ANOTHER thread's rollout — a fork's copy of the history it forked
-    /// from.
+    ///
+    /// Each line is tagged with whether it was inherited from ANOTHER thread's
+    /// rollout — a fork's copy of the history it forked from.
     ///
     /// That history's spend belongs to the thread that made it, whose own
     /// conversation counts it; the fork's counter even continues from it (a
@@ -300,20 +473,21 @@ impl CodexParser {
     /// history, and is not tagged. Neither is anything when a thread id cannot
     /// be read from the file name.
     fn rollout_lines_tagged(&self, path: &Path) -> Result<Vec<(String, bool)>, ParseError> {
+        let own = read_own_rollout_lines(path)?;
+        self.rollout_lines_tagged_with_initial(path, own)
+    }
+
+    fn rollout_lines_tagged_with_initial(
+        &self,
+        path: &Path,
+        mut lines: Vec<String>,
+    ) -> Result<Vec<(String, bool)>, ParseError> {
         let own_thread = RolloutFileName::parse(path).map(|name| name.thread_id.to_string());
         let foreign = |file: &Path| match (&own_thread, RolloutFileName::parse(file)) {
             (Some(own), Some(name)) => name.thread_id != own,
             _ => false,
         };
-        let read = |path: &Path| -> Result<Vec<String>, ParseError> {
-            let own = BufReader::new(fs::File::open(path)?)
-                .lines()
-                .map_while(Result::ok)
-                .collect();
-            Ok(trim_subagent_replay_prefix(own))
-        };
 
-        let mut lines = read(path)?;
         let mut lines_foreign = false;
         // Newest first: every rollout that continues another, with whether it
         // is another thread's, its header's index and the cut into the one it
@@ -338,7 +512,7 @@ impl CodexParser {
                 );
                 break;
             };
-            let base = read(&base_path)?;
+            let base = read_own_rollout_lines(&base_path)?;
             let base_foreign = foreign(&base_path);
             continuations.push((
                 std::mem::replace(&mut lines, base),
@@ -663,11 +837,72 @@ impl CodexParser {
         titles
     }
 
+    /// Check whether an `attached_thread` side conversation has any turns of its
+    /// own (either in its current rollout or across its own earlier reverted
+    /// rollouts below the active cut), without opening any foreign parent rollout.
+    fn attached_thread_has_own_activity(
+        &self,
+        path: &Path,
+        own: &[String],
+    ) -> Result<bool, ParseError> {
+        if lines_have_own_conversation_activity(own.iter().map(String::as_str)) {
+            return Ok(true);
+        }
+
+        let Some(own_name) = RolloutFileName::parse(path) else {
+            return Ok(false);
+        };
+        let own_thread = own_name.thread_id.to_string();
+        let forked_from_id = attached_thread_forked_from_id(own);
+        let mut visited: HashSet<String> = HashSet::from([own_name.rollout_id.to_string()]);
+        let mut current_ptr = inherited_history_pointer(own);
+        let mut active_cut: Option<u64> = None;
+
+        while let Some((_, base_id, cut)) = current_ptr {
+            let effective_cut = active_cut.map_or(cut, |prev| prev.min(cut));
+            active_cut = Some(effective_cut);
+
+            if forked_from_id.as_deref() == Some(base_id.as_str()) {
+                break;
+            }
+            if !visited.insert(base_id.clone()) {
+                break;
+            }
+            let Some(base_path) = self.find_rollout_by_rollout_id(&base_id) else {
+                break;
+            };
+            if !RolloutFileName::parse(&base_path).is_some_and(|name| name.thread_id == own_thread)
+            {
+                break;
+            }
+
+            let base = read_own_rollout_lines(&base_path)?;
+            if lines_have_own_conversation_activity(
+                base.iter()
+                    .filter(|line| codex_line_ordinal(line).is_none_or(|ord| ord < effective_cut))
+                    .map(String::as_str),
+            ) {
+                return Ok(true);
+            }
+            current_ptr = inherited_history_pointer(&base);
+        }
+
+        Ok(false)
+    }
+
     fn parse_jsonl_summary(
         &self,
         path: &Path,
     ) -> Result<Option<ConversationSummary>, ParseError> {
-        let lines = self.rollout_lines(path)?;
+        let own = read_own_rollout_lines(path)?;
+        if is_attached_thread_header(&own) && !self.attached_thread_has_own_activity(path, &own)? {
+            return Ok(None);
+        }
+        let lines: Vec<String> = self
+            .rollout_lines_tagged_with_initial(path, own)?
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect();
 
         let mut conversation_id: Option<String> = None;
         let mut cwd: Option<String> = None;
@@ -703,10 +938,13 @@ impl CodexParser {
         // is `(is_user, title_candidate)`, kept parallel to the shared tracker's
         // own candidate vector.
         let mut promotion = ResponseItemPromotion::new();
-        let mut pending_promotions: Vec<(bool, Option<String>)> = Vec::new();
+        let mut pending_promotions: Vec<(bool, Option<String>, bool)> = Vec::new();
         let mut first_goal_ordinal: Option<u64> = None;
         let mut title_source_ordinal: Option<u64> = None;
         let mut title_from_thread_name = false;
+        let mut round_meter = CodexRoundMeter::default();
+        let mut pending_heartbeat_only_agent = false;
+        let mut pending_heartbeat_promotion_idx: Option<usize> = None;
         // Cross-channel dedup, mirroring the detail parser's
         // `should_skip_duplicate_user_message`: codex writes the same prompt
         // through BOTH `event_msg` and `response_item`, so counting each one
@@ -744,7 +982,9 @@ impl CodexParser {
                     if first_timestamp.is_none() {
                         first_timestamp = Some(ts);
                     }
-                    last_timestamp = Some(ts);
+                    if !is_passive_codex_record(msg_type, &value) {
+                        last_timestamp = Some(ts);
+                    }
                 }
             }
 
@@ -847,6 +1087,8 @@ impl CodexParser {
                                     continue;
                                 }
                                 message_count += 1;
+                                pending_heartbeat_only_agent = false;
+                                pending_heartbeat_promotion_idx = None;
                                 has_real_user = true;
                                 if title.is_none() {
                                     title = extract_codex_title_candidate(&visible_text, true);
@@ -856,7 +1098,42 @@ impl CodexParser {
                                 }
                             }
                             "agent_message" => {
-                                message_count += 1;
+                                let raw_text = payload
+                                    .get("message")
+                                    .and_then(|m| m.as_str())
+                                    .unwrap_or("");
+                                if matches!(
+                                    super::codex_heartbeat::strip_heartbeat_block(raw_text),
+                                    std::borrow::Cow::Owned(ref visible) if visible.is_empty()
+                                ) {
+                                    pending_heartbeat_only_agent = true;
+                                    pending_heartbeat_promotion_idx = None;
+                                } else {
+                                    message_count += 1;
+                                    pending_heartbeat_only_agent = false;
+                                    pending_heartbeat_promotion_idx = None;
+                                }
+                            }
+                            "token_count" => {
+                                if let Some(info) =
+                                    payload.get("info").filter(|info| !info.is_null())
+                                {
+                                    let round = round_meter.round(info);
+                                    if !codex_usage_is_zero(&round) {
+                                        if pending_heartbeat_only_agent {
+                                            message_count += 1;
+                                            pending_heartbeat_only_agent = false;
+                                        } else if let Some(idx) =
+                                            pending_heartbeat_promotion_idx.take()
+                                        {
+                                            if let Some((_, _, hb_only)) =
+                                                pending_promotions.get_mut(idx)
+                                            {
+                                                *hb_only = false;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             "item_completed" => {
                                 // A Plan turn publishes its answer here instead of
@@ -865,6 +1142,8 @@ impl CodexParser {
                                 // `response_item` copy does not count a second time.
                                 if let Some(plan) = completed_plan_item_text(payload) {
                                     message_count += 1;
+                                    pending_heartbeat_only_agent = false;
+                                    pending_heartbeat_promotion_idx = None;
                                     pending_plan_twin = Some(plan.to_string());
                                     plan_counted = true;
                                 }
@@ -999,6 +1278,12 @@ impl CodexParser {
                                         is_promotable_assistant_text(&text)
                                     };
                                     if promotable {
+                                        let hb_only = !is_user
+                                            && matches!(
+                                                super::codex_heartbeat::strip_heartbeat_block(&text),
+                                                std::borrow::Cow::Owned(ref visible)
+                                                    if visible.is_empty()
+                                            );
                                         promotion.push_candidate(record_ordinal, is_user, &text);
                                         pending_promotions.push((
                                             is_user,
@@ -1007,7 +1292,16 @@ impl CodexParser {
                                                     extract_codex_title_candidate(&text, true)
                                                 })
                                                 .flatten(),
+                                            hb_only,
                                         ));
+                                        if hb_only {
+                                            pending_heartbeat_only_agent = false;
+                                            pending_heartbeat_promotion_idx =
+                                                Some(pending_promotions.len() - 1);
+                                        } else {
+                                            pending_heartbeat_only_agent = false;
+                                            pending_heartbeat_promotion_idx = None;
+                                        }
                                     }
                                 }
                             }
@@ -1029,7 +1323,11 @@ impl CodexParser {
         // has to track.
         let survivors = promotion.resolve();
         let promoted_user_ordinal = promotion.first_surviving_user_ordinal(&survivors);
-        message_count += survivors.iter().filter(|keep| **keep).count() as u32;
+        message_count += pending_promotions
+            .iter()
+            .zip(&survivors)
+            .filter(|((_, _, hb_only), keep)| **keep && !*hb_only)
+            .count() as u32;
 
         if let (Some(goal_ordinal), Some(user_ordinal)) =
             (first_goal_ordinal, promoted_user_ordinal)
@@ -1049,8 +1347,8 @@ impl CodexParser {
                 let promoted_title = pending_promotions
                     .into_iter()
                     .zip(&survivors)
-                    .find(|((is_user, _), keep)| **keep && *is_user)
-                    .and_then(|((_, candidate), _)| candidate);
+                    .find(|((is_user, _, _), keep)| **keep && *is_user)
+                    .and_then(|((_, candidate, _), _)| candidate);
                 if let Some(candidate) = promoted_title {
                     if title.is_none()
                         || title_source_ordinal.is_none_or(|current| user_ordinal < current)
@@ -1094,7 +1392,7 @@ impl CodexParser {
             folder_name,
             title,
             started_at,
-            ended_at: last_timestamp,
+            ended_at: last_timestamp.or(first_timestamp),
             message_count,
             model,
             git_branch,
@@ -1125,35 +1423,46 @@ fn resolve_codex_home_dir_from(
         .unwrap_or_else(|| home_dir.unwrap_or_default().join(".codex"))
 }
 
-impl AgentParser for CodexParser {
-    /// Every rollout Codex wrote for the thread, read raw (a revert moves a
-    /// thread onto a new rollout and leaves the old one in place).
-    fn own_record_contains(&self, conversation_id: &str, needle: &str) -> Option<bool> {
-        let mut found_any = false;
-        for path in self.rollout_paths() {
-            if RolloutFileName::parse(&path).is_none_or(|name| name.thread_id != conversation_id) {
-                continue;
-            }
-            found_any = true;
-            if super::file_lines_contain(&path, needle) == Some(true) {
-                return Some(true);
-            }
-        }
-        found_any.then_some(false)
-    }
-
-    fn list_conversations(&self) -> Result<Vec<ConversationSummary>, ParseError> {
+impl CodexParser {
+    /// Scan `~/.codex/sessions` and report both the parsed summaries and
+    /// whether the scan was complete (directory existed, was readable, and no
+    /// directory walk or rollout parse errored). Intentionally omitted
+    /// unstarted `attached_thread` rollouts (`Ok(None)`) keep `complete = true`.
+    pub fn list_conversations_with_completeness(
+        &self,
+    ) -> Result<(Vec<ConversationSummary>, bool), ParseError> {
         let mut conversations = Vec::new();
 
-        if !self.base_dir.exists() {
-            return Ok(conversations);
+        if !self.base_dir.exists() || std::fs::read_dir(&self.base_dir).is_err() {
+            return Ok((conversations, false));
         }
 
         // Apply this outside `summary_cache`: changing only session_index.jsonl
         // must refresh a title even when the rollout itself is unchanged.
         let indexed_titles = self.load_thread_name_index();
 
-        let paths: Vec<PathBuf> = self.rollout_paths().collect();
+        let mut complete = true;
+        let mut paths = Vec::new();
+        for entry in WalkDir::new(&self.base_dir) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+            };
+            let path = entry.into_path();
+            if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                && path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .starts_with("rollout-")
+            {
+                paths.push(path);
+            }
+        }
+
         let names: Vec<Option<RolloutFileName>> = paths
             .iter()
             .map(|path| RolloutFileName::parse(path))
@@ -1174,7 +1483,7 @@ impl AgentParser for CodexParser {
                 continue;
             }
 
-            match super::summary_cache::get_or_parse(AgentType::Codex, path, || {
+            match super::summary_cache::get_or_parse_caching_none(AgentType::Codex, path, || {
                 self.parse_jsonl_summary(path)
             }) {
                 Ok(Some(mut summary)) => {
@@ -1183,12 +1492,39 @@ impl AgentParser for CodexParser {
                     }
                     conversations.push(summary);
                 }
-                _ => continue,
+                Ok(None) => continue,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
             }
         }
 
         conversations.sort_by_key(|b| std::cmp::Reverse(b.started_at));
-        Ok(conversations)
+        Ok((conversations, complete))
+    }
+}
+
+impl AgentParser for CodexParser {
+    /// Every rollout Codex wrote for the thread, read raw (a revert moves a
+    /// thread onto a new rollout and leaves the old one in place).
+    fn own_record_contains(&self, conversation_id: &str, needle: &str) -> Option<bool> {
+        let mut found_any = false;
+        for path in self.rollout_paths() {
+            if RolloutFileName::parse(&path).is_none_or(|name| name.thread_id != conversation_id) {
+                continue;
+            }
+            found_any = true;
+            if super::file_lines_contain(&path, needle) == Some(true) {
+                return Some(true);
+            }
+        }
+        found_any.then_some(false)
+    }
+
+    fn list_conversations(&self) -> Result<Vec<ConversationSummary>, ParseError> {
+        self.list_conversations_with_completeness()
+            .map(|(conversations, _)| conversations)
     }
 
     fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
@@ -3792,7 +4128,9 @@ impl CodexParser {
                     if first_timestamp.is_none() {
                         first_timestamp = Some(ts);
                     }
-                    last_timestamp = Some(ts);
+                    if !is_passive_codex_record(msg_type, &value) {
+                        last_timestamp = Some(ts);
+                    }
                 }
             }
 
@@ -5998,7 +6336,7 @@ impl CodexParser {
             folder_name,
             title,
             started_at: first_timestamp.unwrap_or_else(Utc::now),
-            ended_at: last_timestamp,
+            ended_at: last_timestamp.or(first_timestamp),
             message_count: super::message_turn_count(&turns),
             model,
             git_branch,
@@ -6706,6 +7044,22 @@ fn is_codex_internal_context_message(input: &str) -> bool {
     input.trim_start().starts_with("<codex_internal_context")
 }
 
+/// Codex Desktop injects a synthetic `role: "user"` boundary message when
+/// opening an attached side conversation so the model treats inherited parent
+/// history as reference context only. Require both the header line and the
+/// canonical body sentence so a human prompt merely mentioning the phrase is
+/// not dropped.
+fn is_side_conversation_boundary_message(input: &str) -> bool {
+    const HEADER: &str = "Side conversation boundary.";
+    const BODY_MARKER: &str =
+        "Everything before this boundary is inherited history from the parent thread.";
+
+    let Some(rest) = input.trim_start().strip_prefix(HEADER) else {
+        return false;
+    };
+    (rest.starts_with('\n') || rest.starts_with('\r')) && rest.contains(BODY_MARKER)
+}
+
 /// Machine-authored `role: "user"` records that codex injects into the model's
 /// history but never shows as a prompt. They are unreachable on the canonical
 /// path (`event_msg.user_message` carries only what the human typed) and only
@@ -6771,6 +7125,7 @@ fn is_promotable_user_text(input: &str) -> bool {
         || is_agents_instruction_message(trimmed)
         || is_environment_context_message(trimmed)
         || is_codex_internal_context_message(trimmed)
+        || is_side_conversation_boundary_message(trimmed)
     {
         return false;
     }
@@ -6981,6 +7336,7 @@ fn extract_codex_title_candidate(input: &str, fallback_attached: bool) -> Option
         || is_agents_instruction_message(trimmed)
         || is_environment_context_message(trimmed)
         || is_codex_internal_context_message(trimmed)
+        || is_side_conversation_boundary_message(trimmed)
     {
         return None;
     }
@@ -6990,6 +7346,7 @@ fn extract_codex_title_candidate(input: &str, fallback_attached: bool) -> Option
         || is_agents_instruction_message(&without_agents)
         || is_environment_context_message(&without_agents)
         || is_codex_internal_context_message(&without_agents)
+        || is_side_conversation_boundary_message(&without_agents)
     {
         return None;
     }
@@ -17914,7 +18271,7 @@ mod tests {
         assert!(
             matches!(
                 detail.turns[1].blocks.as_slice(),
-                [ContentBlock::TurnError { message }] if message == failure
+                [ContentBlock::TurnError { message, .. }] if message == failure
             ),
             "{:?}",
             detail.turns[1].blocks
@@ -17972,7 +18329,7 @@ mod tests {
             .turns
             .iter()
             .filter_map(|turn| match turn.blocks.as_slice() {
-                [ContentBlock::TurnError { message }] => Some(message.as_str()),
+                [ContentBlock::TurnError { message, .. }] => Some(message.as_str()),
                 _ => None,
             })
             .collect();
@@ -18933,6 +19290,88 @@ mod tests {
             .filter(|block| matches!(block, ContentBlock::Text { .. }))
             .count();
         assert_eq!(texts, 1, "{:?}", detail.turns[3].blocks);
+
+        // Summary list parser must mirror detail by ignoring the dropped pure-heartbeat reply.
+        let summary = summary_of("hb-sum", &content);
+        assert_eq!(summary.message_count, detail.turns.len() as u32);
+    }
+
+    #[test]
+    fn heartbeat_only_agent_message_counts_when_followed_by_token_usage() {
+        const BLOCK: &str = "<heartbeat>\n<automation_id>daily-work-monitor</automation_id>\n\
+            <decision>DONT_NOTIFY</decision>\n<message>Nothing needs your attention.</message>\n\
+            </heartbeat>";
+        let content = jsonl(&[
+            record(
+                "2026-12-10T10:00:00Z",
+                "session_meta",
+                serde_json::json!({"id": "hb-usage-1", "cwd": "/repo"}),
+            ),
+            record(
+                "2026-12-10T10:00:01Z",
+                "event_msg",
+                serde_json::json!({"type": "user_message", "message": "run check"}),
+            ),
+            record(
+                "2026-12-10T10:00:02Z",
+                "event_msg",
+                serde_json::json!({"type": "agent_message", "message": BLOCK}),
+            ),
+            record(
+                "2026-12-10T10:00:03Z",
+                "event_msg",
+                serde_json::json!({
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {
+                            "input_tokens": 120,
+                            "output_tokens": 15
+                        }
+                    }
+                }),
+            ),
+        ]);
+        let detail = parse_rollout("hb-usage", &content, "hb-usage-1");
+        let summary = summary_of("hb-usage-sum", &content);
+        assert_eq!(detail.turns.len(), 2);
+        assert_eq!(summary.message_count, 2);
+    }
+
+    #[test]
+    fn codex_list_completeness_reports_missing_dir_false_and_valid_dir_true() {
+        let missing = tempfile::tempdir().expect("tempdir").path().join("absent-sessions");
+        let (items, complete) = CodexParser::with_base_dir(missing)
+            .list_conversations_with_completeness()
+            .expect("missing dir succeeds");
+        assert!(items.is_empty());
+        assert!(!complete);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid_path = dir
+            .path()
+            .join("rollout-2026-12-10T10-00-00-019b0000-0000-7000-8000-000000000123.jsonl");
+        std::fs::write(
+            &valid_path,
+            jsonl(&[
+                record(
+                    "2026-12-10T10:00:00Z",
+                    "session_meta",
+                    serde_json::json!({"id": "019b0000-0000-7000-8000-000000000123", "cwd": "/repo"}),
+                ),
+                record(
+                    "2026-12-10T10:00:01Z",
+                    "event_msg",
+                    serde_json::json!({"type": "user_message", "message": "hello"}),
+                ),
+            ]),
+        )
+        .expect("write valid rollout");
+
+        let (items, complete) = CodexParser::with_base_dir(dir.path().to_path_buf())
+            .list_conversations_with_completeness()
+            .expect("valid dir succeeds");
+        assert_eq!(items.len(), 1);
+        assert!(complete);
     }
 
     /// codex-acp rewrites agent messages only. A plan document, and a
@@ -19679,6 +20118,638 @@ mod tests {
         assert_eq!(
             super::CodexParser::for_env(&env).base_dir,
             std::path::PathBuf::from("/relocated/codex").join("sessions")
+        );
+    }
+
+    #[test]
+    fn passive_tail_records_do_not_advance_ended_at() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let sessions_dir = temp_dir.path().join("sessions");
+        let thread_id = "01a0dd86-7df5-7ee1-893a-ce6c0f69d55e";
+        let rollout_dir = sessions_dir.join("2026").join("10").join("01");
+        fs::create_dir_all(&rollout_dir).expect("create rollout dir");
+
+        let lines = vec![
+            record(
+                "2026-10-01T11:27:05.738Z",
+                "session_meta",
+                serde_json::json!({
+                    "id": thread_id,
+                    "cwd": "/tmp/demo"
+                }),
+            ),
+            record(
+                "2026-10-01T11:27:06.000Z",
+                "event_msg",
+                serde_json::json!({"type": "task_started", "turn_id": "turn-1"}),
+            ),
+            record(
+                "2026-10-01T11:27:07.000Z",
+                "event_msg",
+                serde_json::json!({"type": "user_message", "message": "initial prompt"}),
+            ),
+            assistant_item("2026-10-02T21:20:16.392Z", "Final answer."),
+            record(
+                "2026-10-02T21:20:16.563Z",
+                "event_msg",
+                serde_json::json!({"type": "task_complete", "turn_id": "turn-1"}),
+            ),
+            // Passive events appended months later when opening/resuming the thread.
+            record(
+                "2026-12-12T16:35:01.278Z",
+                "event_msg",
+                serde_json::json!({
+                    "type": "thread_settings_applied",
+                    "thread_id": thread_id,
+                    "thread_settings": {"effort": "high"}
+                }),
+            ),
+            record(
+                "2026-12-12T16:35:02.000Z",
+                "event_msg",
+                serde_json::json!({
+                    "type": "thread_name_updated",
+                    "thread_name": "Updated Thread Title"
+                }),
+            ),
+            record(
+                "2026-12-12T16:35:03.000Z",
+                "response_item",
+                serde_json::json!({
+                    "type": "configuration_update",
+                    "reasoning": {"effort": "xhigh"}
+                }),
+            ),
+        ];
+        fs::write(
+            rollout_dir.join(format!("rollout-2026-10-01T12-27-05-{thread_id}.jsonl")),
+            jsonl(&lines),
+        )
+        .expect("write rollout");
+
+        // Header-only rollout with only passive settings records should fall back
+        // to `started_at` rather than advancing `ended_at` to `thread_settings_applied`.
+        let empty_id = "01a0dd86-7df5-7ee1-893a-ce6c0f69d999";
+        let empty_lines = vec![
+            record(
+                "2026-10-05T08:00:00.000Z",
+                "session_meta",
+                serde_json::json!({"id": empty_id, "cwd": "/tmp/demo"}),
+            ),
+            record(
+                "2026-12-12T16:35:01.278Z",
+                "event_msg",
+                serde_json::json!({
+                    "type": "thread_settings_applied",
+                    "thread_id": empty_id,
+                    "thread_settings": {"effort": "medium"}
+                }),
+            ),
+        ];
+        fs::write(
+            rollout_dir.join(format!("rollout-2026-10-05T08-00-00-{empty_id}.jsonl")),
+            jsonl(&empty_lines),
+        )
+        .expect("write empty rollout");
+
+        let parser = CodexParser::with_base_dir(sessions_dir);
+        let summaries = parser.list_conversations().expect("list conversations");
+
+        let expected_start = "2026-10-01T11:27:05.738Z"
+            .parse::<DateTime<Utc>>()
+            .expect("start");
+        let expected_end = "2026-10-02T21:20:16.563Z"
+            .parse::<DateTime<Utc>>()
+            .expect("end");
+
+        let active_summary = summaries
+            .iter()
+            .find(|s| s.id == thread_id)
+            .expect("active summary");
+        assert_eq!(active_summary.started_at, expected_start);
+        assert_eq!(active_summary.ended_at, Some(expected_end));
+        assert_eq!(
+            active_summary.title.as_deref(),
+            Some("Updated Thread Title"),
+            "passive title updates still apply even though their timestamp is ignored"
+        );
+
+        let detail = parser
+            .get_conversation(thread_id)
+            .expect("get detail");
+        assert_eq!(detail.summary.started_at, expected_start);
+        assert_eq!(detail.summary.ended_at, Some(expected_end));
+        assert_eq!(
+            detail.summary.title.as_deref(),
+            Some("Updated Thread Title")
+        );
+
+        let empty_start = "2026-10-05T08:00:00.000Z"
+            .parse::<DateTime<Utc>>()
+            .expect("empty start");
+        let empty_summary = summaries
+            .iter()
+            .find(|s| s.id == empty_id)
+            .expect("empty summary");
+        assert_eq!(empty_summary.started_at, empty_start);
+        assert_eq!(empty_summary.ended_at, Some(empty_start));
+
+        let empty_detail = parser
+            .get_conversation(empty_id)
+            .expect("get empty detail");
+        assert_eq!(empty_detail.summary.started_at, empty_start);
+        assert_eq!(empty_detail.summary.ended_at, Some(empty_start));
+    }
+
+    #[test]
+    fn unstarted_attached_thread_is_omitted_from_list_and_boundary_not_rendered() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let sessions_dir = temp_dir.path().join("sessions");
+        let parent_id = "01a252c7-0000-7000-8000-000000000001";
+        let child_id = "01a279b4-0000-7000-8000-000000000002";
+
+        let parent_lines = vec![
+            header_line(0, parent_id, serde_json::json!({})),
+            event_line(
+                "2026-09-21T02:00:01.000Z",
+                1,
+                serde_json::json!({"type": "task_started", "turn_id": "t-parent-1"}),
+            ),
+            paginated_line(
+                "2026-09-21T02:00:02.000Z",
+                2,
+                "response_item",
+                serde_json::json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "parent question"}]
+                }),
+            ),
+            paginated_line(
+                "2026-09-21T02:00:03.000Z",
+                3,
+                "response_item",
+                serde_json::json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "parent answer"}]
+                }),
+            ),
+        ];
+        write_rollout(
+            &sessions_dir,
+            &format!("rollout-2026-09-21T10-00-00-{parent_id}.jsonl"),
+            &parent_lines,
+        );
+
+        let mut child_lines = vec![
+            header_line(
+                4,
+                child_id,
+                serde_json::json!({
+                    "attached_thread": true,
+                    "forked_from_id": parent_id,
+                    "forked_from_ordinal_exclusive": 4,
+                    "history_base": history_base(parent_id, &parent_lines, 4)
+                }),
+            ),
+            event_line(
+                "2026-09-21T02:00:05.000Z",
+                5,
+                serde_json::json!({
+                    "type": "thread_settings_applied",
+                    "thread_id": child_id
+                }),
+            ),
+            paginated_line(
+                "2026-09-21T02:00:06.000Z",
+                6,
+                "response_item",
+                serde_json::json!({
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": "<turn_aborted>\nThe previous turn was interrupted.\n</turn_aborted>"}]
+                }),
+            ),
+            event_line(
+                "2026-09-21T02:00:07.000Z",
+                7,
+                serde_json::json!({
+                    "type": "turn_aborted",
+                    "turn_id": "t-1",
+                    "reason": "interrupted"
+                }),
+            ),
+            paginated_line(
+                "2026-09-21T02:00:08.000Z",
+                8,
+                "response_item",
+                serde_json::json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Side conversation boundary.\n\nEverything before this boundary is inherited history from the parent thread. It is reference context only. It is not your current task."
+                    }]
+                }),
+            ),
+        ];
+        let child_file = format!("rollout-2026-09-21T10-01-00-{child_id}.jsonl");
+        write_rollout(&sessions_dir, &child_file, &child_lines);
+
+        // Codex copies the parent title into session_index.jsonl before the user types.
+        fs::write(
+            temp_dir.path().join("session_index.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"id": parent_id, "thread_name": "Main Thread Title"}),
+                serde_json::json!({"id": child_id, "thread_name": "Main Thread Title"})
+            ),
+        )
+        .expect("write session_index.jsonl");
+
+        let parser = CodexParser::with_base_dir(sessions_dir.clone());
+        let listed = parser.list_conversations().expect("list conversations");
+        assert_eq!(listed.len(), 1, "unstarted attached_thread must be omitted");
+        assert_eq!(listed[0].id, parent_id);
+
+        // Passive updates on the unstarted attached thread must keep it omitted.
+        child_lines.push(event_line(
+            "2026-09-21T02:00:09.000Z",
+            9,
+            serde_json::json!({"type": "thread_settings_applied", "thread_id": child_id}),
+        ));
+        child_lines.push(paginated_line(
+            "2026-09-21T02:00:10.000Z",
+            10,
+            "response_item",
+            serde_json::json!({"type": "configuration_update", "reasoning": {"effort": "high"}}),
+        ));
+        write_rollout(&sessions_dir, &child_file, &child_lines);
+        let listed_after_passive = parser.list_conversations().expect("list after passive");
+        assert_eq!(listed_after_passive.len(), 1);
+        assert_eq!(listed_after_passive[0].id, parent_id);
+
+        // Opening explicitly by ID still works and strips the synthetic boundary prompt.
+        let detail = parser
+            .get_conversation(child_id)
+            .expect("get unstarted attached detail");
+        assert_eq!(
+            rendered_texts(&detail),
+            vec!["parent question".to_string(), "parent answer".to_string()]
+        );
+
+        // Appending a real turn invalidates the cached Ok(None) and surfaces the thread.
+        child_lines.push(event_line(
+            "2026-09-21T02:00:11.000Z",
+            11,
+            serde_json::json!({"type": "task_started", "turn_id": "t-side-1"}),
+        ));
+        child_lines.push(paginated_line(
+            "2026-09-21T02:00:12.000Z",
+            12,
+            "response_item",
+            serde_json::json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "follow-up question"}]
+            }),
+        ));
+        child_lines.push(event_line(
+            "2026-09-21T02:00:13.000Z",
+            13,
+            serde_json::json!({
+                "type": "item_completed",
+                "item": {"type": "UserMessage", "id": "u-1"}
+            }),
+        ));
+        child_lines.push(paginated_line(
+            "2026-09-21T02:00:14.000Z",
+            14,
+            "response_item",
+            serde_json::json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "follow-up answer"}]
+            }),
+        ));
+        write_rollout(&sessions_dir, &child_file, &child_lines);
+
+        let listed_after_turn = parser.list_conversations().expect("list after turn");
+        let ids: Vec<&str> = listed_after_turn.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids.contains(&parent_id) && ids.contains(&child_id), "{ids:?}");
+        let reopened_detail = parser
+            .get_conversation(child_id)
+            .expect("get started attached detail");
+        assert_eq!(
+            rendered_texts(&reopened_detail),
+            vec![
+                "parent question".to_string(),
+                "parent answer".to_string(),
+                "follow-up question".to_string(),
+                "follow-up answer".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn active_attached_thread_lists_with_matching_count_and_no_boundary_bubble() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let sessions_dir = temp_dir.path().join("sessions");
+        let parent_id = "01a252c7-0000-7000-8000-000000000011";
+        let child_id = "01a26e02-0000-7000-8000-000000000012";
+
+        let parent_lines = vec![
+            header_line(0, parent_id, serde_json::json!({})),
+            event_line(
+                "2026-09-21T02:00:01.000Z",
+                1,
+                serde_json::json!({"type": "task_started", "turn_id": "t-parent-1"}),
+            ),
+            paginated_line(
+                "2026-09-21T02:00:02.000Z",
+                2,
+                "response_item",
+                serde_json::json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "parent question"}]
+                }),
+            ),
+            paginated_line(
+                "2026-09-21T02:00:03.000Z",
+                3,
+                "response_item",
+                serde_json::json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "parent answer"}]
+                }),
+            ),
+        ];
+        write_rollout(
+            &sessions_dir,
+            &format!("rollout-2026-09-21T10-00-00-{parent_id}.jsonl"),
+            &parent_lines,
+        );
+
+        let child_lines = vec![
+            header_line(
+                4,
+                child_id,
+                serde_json::json!({
+                    "attached_thread": true,
+                    "forked_from_id": parent_id,
+                    "forked_from_ordinal_exclusive": 4,
+                    "history_base": history_base(parent_id, &parent_lines, 4)
+                }),
+            ),
+            event_line(
+                "2026-09-21T02:00:05.000Z",
+                5,
+                serde_json::json!({"type": "thread_settings_applied", "thread_id": child_id}),
+            ),
+            paginated_line(
+                "2026-09-21T02:00:06.000Z",
+                6,
+                "response_item",
+                serde_json::json!({
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": "<turn_aborted>\nInterrupted.\n</turn_aborted>"}]
+                }),
+            ),
+            event_line(
+                "2026-09-21T02:00:07.000Z",
+                7,
+                serde_json::json!({"type": "turn_aborted", "turn_id": "t-1", "reason": "interrupted"}),
+            ),
+            paginated_line(
+                "2026-09-21T02:00:08.000Z",
+                8,
+                "response_item",
+                serde_json::json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Side conversation boundary.\n\nEverything before this boundary is inherited history from the parent thread. It is reference context only."
+                    }]
+                }),
+            ),
+            event_line(
+                "2026-09-21T02:00:09.000Z",
+                9,
+                serde_json::json!({"type": "task_started", "turn_id": "t-side-1"}),
+            ),
+            paginated_line(
+                "2026-09-21T02:00:10.000Z",
+                10,
+                "response_item",
+                serde_json::json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "<environment_context>\n  <cwd>/tmp/work</cwd>\n</environment_context>"}]
+                }),
+            ),
+            // Codex Desktop 0.177.x stamps `client_authored: false` even on real prompts.
+            serde_json::json!({
+                "timestamp": "2026-09-21T02:00:11.000Z",
+                "ordinal": 11,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "what is 48 ps?"}]
+                },
+                "metadata": {"client_authored": false}
+            })
+            .to_string(),
+            event_line(
+                "2026-09-21T02:00:12.000Z",
+                12,
+                serde_json::json!({
+                    "type": "item_completed",
+                    "item": {"type": "UserMessage", "id": "u-side-1"}
+                }),
+            ),
+            event_line(
+                "2026-09-21T02:00:13.000Z",
+                13,
+                serde_json::json!({
+                    "type": "item_completed",
+                    "item": {"type": "AgentMessage", "id": "a-side-1"}
+                }),
+            ),
+            paginated_line(
+                "2026-09-21T02:00:14.000Z",
+                14,
+                "response_item",
+                serde_json::json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "48 ps is the Meep simulation duration."}]
+                }),
+            ),
+            event_line(
+                "2026-09-21T02:00:15.000Z",
+                15,
+                serde_json::json!({"type": "task_complete", "turn_id": "t-side-1"}),
+            ),
+        ];
+        write_rollout(
+            &sessions_dir,
+            &format!("rollout-2026-09-21T10-01-00-{child_id}.jsonl"),
+            &child_lines,
+        );
+        fs::write(
+            temp_dir.path().join("session_index.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"id": child_id, "thread_name": "Explain 48 ps"})
+            ),
+        )
+        .expect("write session_index.jsonl");
+
+        let parser = CodexParser::with_base_dir(sessions_dir);
+        let listed = parser.list_conversations().expect("list conversations");
+        assert_eq!(listed.len(), 2);
+        let child_summary = listed
+            .iter()
+            .find(|s| s.id == child_id)
+            .expect("active attached thread listed");
+        assert_eq!(child_summary.title.as_deref(), Some("Explain 48 ps"));
+
+        let detail = parser
+            .get_conversation(child_id)
+            .expect("get active attached detail");
+        assert_eq!(
+            rendered_texts(&detail),
+            vec![
+                "parent question".to_string(),
+                "parent answer".to_string(),
+                "what is 48 ps?".to_string(),
+                "48 ps is the Meep simulation duration.".to_string(),
+            ]
+        );
+        assert_eq!(child_summary.message_count, detail.turns.len() as u32);
+        assert_eq!(child_summary.message_count, 4);
+    }
+
+    #[test]
+    fn reverted_attached_thread_checks_same_thread_history_below_cut() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let sessions_dir = temp_dir.path().join("sessions");
+        let parent_id = "01a252c7-0000-7000-8000-000000000021";
+        let side_id = "01a279b4-0000-7000-8000-000000000022";
+        let revert_keep = "01a279b4-0000-7000-8000-000000000023";
+        let revert_drop = "01a279b4-0000-7000-8000-000000000024";
+
+        let parent_lines = vec![
+            header_line(0, parent_id, serde_json::json!({})),
+            prompt_line(1, "p1"),
+            agent_line(2, "a1"),
+        ];
+        write_rollout(
+            &sessions_dir,
+            &format!("rollout-2026-09-21T10-00-00-{parent_id}.jsonl"),
+            &parent_lines,
+        );
+
+        let side_original = vec![
+            header_line(
+                3,
+                side_id,
+                serde_json::json!({
+                    "attached_thread": true,
+                    "forked_from_id": parent_id,
+                    "forked_from_ordinal_exclusive": 3,
+                    "history_base": history_base(parent_id, &parent_lines, 3)
+                }),
+            ),
+            event_line(
+                "2026-09-21T02:00:04.000Z",
+                4,
+                serde_json::json!({"type": "thread_settings_applied", "thread_id": side_id}),
+            ),
+            paginated_line(
+                "2026-09-21T02:00:05.000Z",
+                5,
+                "response_item",
+                serde_json::json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Side conversation boundary.\n\nEverything before this boundary is inherited history from the parent thread."
+                    }]
+                }),
+            ),
+            prompt_line(6, "side question"),
+        ];
+        write_rollout(
+            &sessions_dir,
+            &format!("rollout-2026-09-21T10-01-00-{side_id}.jsonl"),
+            &side_original,
+        );
+
+        // First revert keeps ordinal 6 (`end_ordinal_exclusive: 7`), so the thread has own activity.
+        let side_r2 = vec![header_line(
+            7,
+            side_id,
+            serde_json::json!({
+                "attached_thread": true,
+                "forked_from_id": parent_id,
+                "forked_from_ordinal_exclusive": 3,
+                "history_base": history_base(side_id, &side_original, 7)
+            }),
+        )];
+        write_rollout(
+            &sessions_dir,
+            &format!("rollout-2026-09-21T10-02-00-{side_id}_{revert_keep}.jsonl"),
+            &side_r2,
+        );
+
+        let parser = CodexParser::with_base_dir(sessions_dir.clone());
+        let listed_keep = parser.list_conversations().expect("list keep revert");
+        assert!(
+            listed_keep.iter().any(|s| s.id == side_id),
+            "revert keeping own turn must remain listed"
+        );
+
+        // Newer revert drops ordinal 6 (`end_ordinal_exclusive: 6`), leaving only preamble.
+        let side_r3 = vec![header_line(
+            6,
+            side_id,
+            serde_json::json!({
+                "attached_thread": true,
+                "forked_from_id": parent_id,
+                "forked_from_ordinal_exclusive": 3,
+                "history_base": history_base(side_id, &side_original, 6)
+            }),
+        )];
+        write_rollout(
+            &sessions_dir,
+            &format!("rollout-2026-09-21T10-03-00-{side_id}_{revert_drop}.jsonl"),
+            &side_r3,
+        );
+
+        let listed_drop = parser.list_conversations().expect("list drop revert");
+        assert_eq!(listed_drop.len(), 1);
+        assert_eq!(listed_drop[0].id, parent_id);
+    }
+
+    #[test]
+    fn side_conversation_boundary_filter_matches_injected_record_only() {
+        let injected = "Side conversation boundary.\n\nEverything before this boundary is inherited history from the parent thread. It is reference context only.\n\nParent chat: {\"threadId\":\"p1\",\"hostId\":\"local\"}";
+        assert!(!is_promotable_user_text(injected));
+        assert_eq!(extract_codex_title_candidate(injected, true), None);
+
+        let human = "Side conversation boundary. What does this phrase mean?";
+        assert!(is_promotable_user_text(human));
+        assert_eq!(
+            extract_codex_title_candidate(human, true).as_deref(),
+            Some(human)
         );
     }
 }
