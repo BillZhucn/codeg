@@ -2515,7 +2515,15 @@
       "sectionAssistants": "Asistentes",
       "timeGroupPrioritiesTooltip": "Incluye sesiones actualmente en ejecución",
       "recentGroupingModeTime": "Cambiar a agrupación por fecha",
-      "recentGroupingModeFlat": "Cambiar a lista plana"
+      "recentGroupingModeFlat": "Cambiar a lista plana",
+      "listModeGrouped": "Agrupado",
+      "listModeActivity": "Actividad",
+      "listModeAriaLabel": "Vista de lista de conversaciones",
+      "activityActiveGroup": "Activas",
+      "activityThreadsGroup": "Hilos",
+      "activityEmpty": "No hay actividad reciente",
+      "focusSessionMode": "Vista enfocada",
+      "focusSessionModeHint": "Muestra la sesión activa en una única barra superior limpia. Puedes volver a la barra de pestañas en cualquier momento."
     },
     "conversation": {
       "reloadFailed": "No se pudo recargar la conversación: {message}",
@@ -2656,7 +2664,9 @@
       "markCompleted": "Marcar como completada",
       "reopen": "Reabrir",
       "expandSubsessions": "Expandir subconversaciones",
-      "collapseSubsessions": "Contraer subconversaciones"
+      "collapseSubsessions": "Contraer subconversaciones",
+      "switchToTabsMode": "Mostrar barra de pestañas",
+      "switchToFocusMode": "Vista enfocada"
     },
     "moveConversation": {
       "menuLabel": "Mover a",

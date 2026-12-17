@@ -2515,7 +2515,15 @@
       "sectionAssistants": "Assistants",
       "timeGroupPrioritiesTooltip": "Includes active sessions currently running",
       "recentGroupingModeTime": "Switch to time grouping",
-      "recentGroupingModeFlat": "Switch to flat list"
+      "recentGroupingModeFlat": "Switch to flat list",
+      "listModeGrouped": "Grouped",
+      "listModeActivity": "Activity",
+      "listModeAriaLabel": "Conversation list view",
+      "activityActiveGroup": "Active",
+      "activityThreadsGroup": "Threads",
+      "activityEmpty": "No recent threads",
+      "focusSessionMode": "Focus session view",
+      "focusSessionModeHint": "Show the active session in a clean single-bar full-page view. Switch back to the tab bar anytime."
     },
     "conversation": {
       "reloadFailed": "Failed to reload conversation: {message}",
@@ -2656,7 +2664,9 @@
       "markCompleted": "Mark as completed",
       "reopen": "Reopen",
       "expandSubsessions": "Expand sub-conversations",
-      "collapseSubsessions": "Collapse sub-conversations"
+      "collapseSubsessions": "Collapse sub-conversations",
+      "switchToTabsMode": "Show tab bar",
+      "switchToFocusMode": "Focus session view"
     },
     "moveConversation": {
       "menuLabel": "Move to",

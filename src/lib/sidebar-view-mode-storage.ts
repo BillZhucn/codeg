@@ -18,7 +18,9 @@ const CONVERSATION_EXPANDED_KEY = "workspace:sidebar-conversation-expanded"
 const TAG_FILTER_KEY = "workspace:sidebar-tag-filter"
 const EXTENSION_VIEW_KEY = "workspace:sidebar-extension-view"
 export const RECENT_GROUPING_MODE_KEY = "workspace:sidebar-recent-grouping-mode"
+const LIST_MODE_KEY = "workspace:sidebar-list-mode"
 
+export type SidebarListMode = "default" | "activity"
 export type SidebarSortMode = "created" | "updated"
 
 /** Which conversations the flat "Recent" section lists: everything it can
@@ -643,6 +645,28 @@ export function saveExtensionSidebarView(key: string | null): void {
     } else {
       localStorage.removeItem(EXTENSION_VIEW_KEY)
     }
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Whether the sidebar list renders the grouped sections view (`"default"`) or
+ *  the flat Codex-style Threads chronological view (`"activity"`). */
+export function loadSidebarListMode(): SidebarListMode {
+  if (typeof window === "undefined") return "default"
+  try {
+    const raw = localStorage.getItem(LIST_MODE_KEY)
+    if (raw === "activity" || raw === "default") return raw
+  } catch {
+    /* ignore */
+  }
+  return "default"
+}
+
+export function saveSidebarListMode(mode: SidebarListMode): void {
+  if (typeof window === "undefined") return
+  try {
+    localStorage.setItem(LIST_MODE_KEY, mode)
   } catch {
     /* ignore */
   }

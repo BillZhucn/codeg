@@ -4,6 +4,7 @@ import {
   shouldSeedConversation,
   useFolderTabsStore,
 } from "@/stores/folder-tabs-store"
+import { useSessionViewModeStore } from "@/stores/session-view-mode-store"
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertCircle,
@@ -3885,6 +3886,9 @@ function SplitStripCornerReserve({ side }: { side: "left" | "right" }) {
 export function ConversationDetailPanel() {
   const t = useTranslations("Folder.conversation")
   const tDetails = useTranslations("Folder.sessionDetails")
+  const isMobile = useIsMobile()
+  const isFocusSession = useSessionViewModeStore((s) => s.mode === "focus")
+  const toggleSessionViewMode = useSessionViewModeStore((s) => s.toggleMode)
   const {
     completeTurn: runtimeCompleteTurn,
     removeConversation: runtimeRemoveConversation,
@@ -4449,15 +4453,23 @@ export function ConversationDetailPanel() {
     <>
       <div className="flex h-full min-h-0 flex-col overflow-hidden">
         {!isSplit && activeTab && (
-          <ConversationDetailHeader
-            tabId={activeTab.id}
-            conversationId={activeTab.conversationId}
-            runtimeConversationId={activeTab.runtimeConversationId ?? null}
-            folderId={activeTab.folderId}
-            folderPath={activeTabFolder?.path}
-            title={activeTab.title}
-            status={activeTab.status as ConversationStatus | undefined}
-          />
+          <>
+            {(isMobile || !isFocusSession) && (
+              <ConversationDetailHeader
+                tabId={activeTab.id}
+                conversationId={activeTab.conversationId}
+                runtimeConversationId={activeTab.runtimeConversationId ?? null}
+                folderId={activeTab.folderId}
+                folderPath={activeTabFolder?.path}
+                title={activeTab.title}
+                status={activeTab.status as ConversationStatus | undefined}
+                isFocusSessionMode={false}
+                onToggleSessionViewMode={
+                  !isMobile ? toggleSessionViewMode : undefined
+                }
+              />
+            )}
+          </>
         )}
         <ContextMenu
           open={panelMenu.open}

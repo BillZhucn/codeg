@@ -29,6 +29,9 @@ import {
   resetFolderTabsStore,
   useFolderTabsStore,
 } from "@/stores/folder-tabs-store"
+import { resetSessionViewModeStore } from "@/stores/session-view-mode-store"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import type { DbConversationSummary, FolderDetail } from "@/lib/types"
 import { usePersonalAgentUi } from "@/stores/personal-agent-ui-store"
 
 // Stable spies + mutable active-folder, referenced from the hoisted mock
@@ -52,6 +55,7 @@ const spies = vi.hoisted(() => ({
     showRecent?: boolean
     sectionOrder?: readonly string[]
     tagFilter?: TagFilter
+    listMode?: string
   } | null,
 }))
 const mockState = vi.hoisted(() => ({
@@ -84,6 +88,7 @@ vi.mock("@/components/conversations/sidebar-conversation-list", async () => {
       showRecent?: boolean
       sectionOrder?: readonly string[]
       tagFilter?: TagFilter
+      listMode?: string
     }) => {
       spies.listProps = props
       useImperativeHandle(ref, () => ({
@@ -931,5 +936,79 @@ describe("Sidebar — Section order control", () => {
       "chats",
     ])
     expect(spies.listProps?.showRecent).toBe(false)
+  })
+})
+
+describe("Sidebar — Activity mode switcher & Focus session toggle", () => {
+  beforeEach(() => {
+    localStorage.clear()
+    resetSessionViewModeStore()
+    spies.listProps = null
+    mockState.activeFolder = { id: 7, path: "/x" }
+    useAppWorkspaceStore.setState({ conversations: [], folders: [] })
+  })
+
+  it("defaults to Grouped listMode and switches to Activity with persisted state", async () => {
+    const user = userEvent.setup()
+    renderSidebar()
+
+    expect(spies.listProps?.listMode).toBe("default")
+    const groupedTab = screen.getByRole("tab", { name: "Grouped" })
+    const activityTab = screen.getByRole("tab", { name: "Activity" })
+    expect(groupedTab).toHaveAttribute("aria-selected", "true")
+    expect(activityTab).toHaveAttribute("aria-selected", "false")
+    expect(
+      screen.getByRole("button", { name: "Collapse All Groups" })
+    ).not.toBeDisabled()
+
+    await user.click(activityTab)
+
+    expect(spies.listProps?.listMode).toBe("activity")
+    expect(activityTab).toHaveAttribute("aria-selected", "true")
+    expect(localStorage.getItem("workspace:sidebar-list-mode")).toBe("activity")
+    expect(
+      screen.getByRole("button", { name: "Collapse All Groups" })
+    ).toBeDisabled()
+  })
+
+  it("shows live running count badge on the Activity tab over reachable folders", () => {
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 7 } as FolderDetail],
+      conversations: [
+        {
+          id: 1,
+          folder_id: 7,
+          status: "in_progress",
+          kind: "regular",
+          source: "ui",
+          tag_ids: [],
+        } as unknown as DbConversationSummary,
+        {
+          id: 2,
+          folder_id: 99,
+          status: "in_progress",
+          kind: "regular",
+          source: "ui",
+          tag_ids: [],
+        } as unknown as DbConversationSummary,
+      ],
+    })
+    renderSidebar()
+    const activityTab = screen.getByRole("tab", { name: /Activity/ })
+    const badge = activityTab.querySelector('[data-activity-badge="running"]')
+    expect(badge?.getAttribute("title")).toBe("1 session running")
+    expect(badge?.querySelector("[aria-hidden]")?.textContent).toBe("1")
+  })
+
+  it("toggles Focus session view from View options", async () => {
+    renderSidebar()
+    await userEvent.click(screen.getByRole("button", { name: "View options" }))
+    const focusOption = screen.getByRole("menuitemcheckbox", {
+      name: "Focus session view",
+    })
+    expect(focusOption.getAttribute("aria-checked")).toBe("true")
+
+    await userEvent.click(focusOption)
+    expect(localStorage.getItem("workspace:session-view-mode")).toBe("tabs")
   })
 })

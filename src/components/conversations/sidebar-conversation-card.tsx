@@ -302,6 +302,8 @@ interface SidebarConversationCardProps {
    * would put a store listener on every visible row.
    */
   awaiting?: BlockingPromptKind | null
+  /** Optional inline project/chat label shown in flat Activity mode. */
+  projectLabel?: string | null
 }
 
 export const SidebarConversationCard = memo(function SidebarConversationCard({
@@ -325,6 +327,7 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
   expanded = false,
   onToggleExpand,
   awaiting = null,
+  projectLabel = null,
 }: SidebarConversationCardProps) {
   const t = useTranslations("Folder.conversationCard")
   const ime = useImeGuard()
@@ -604,6 +607,15 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                       {formatConversationTitle(conversation.title) ||
                         t("untitledConversation")}
                     </span>
+                    {projectLabel && !isSubsession ? (
+                      <span
+                        data-project-chip=""
+                        title={projectLabel}
+                        className="relative -ml-[0.25rem] inline-flex max-w-[5.5rem] shrink items-center overflow-hidden rounded-full bg-sidebar-accent/70 px-1.5 py-0.5 text-[0.6875rem] leading-none text-muted-foreground"
+                      >
+                        <span className="truncate">{projectLabel}</span>
+                      </span>
+                    ) : null}
                     {/* Inline, inside the row's fixed 2rem height: the list's
                     virtualizer and rail geometry assume one line per row. The
                     full set of tags is in the hover bubble. Capped so the

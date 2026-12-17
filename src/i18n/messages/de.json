@@ -2515,7 +2515,15 @@
       "sectionAssistants": "Assistenten",
       "timeGroupPrioritiesTooltip": "Enthält aktuell laufende Sitzungen",
       "recentGroupingModeTime": "Zu Zeitgruppierung wechseln",
-      "recentGroupingModeFlat": "Zu flacher Liste wechseln"
+      "recentGroupingModeFlat": "Zu flacher Liste wechseln",
+      "listModeGrouped": "Gruppiert",
+      "listModeActivity": "Aktivität",
+      "listModeAriaLabel": "Unterhaltungslisten-Ansicht",
+      "activityActiveGroup": "Aktiv",
+      "activityThreadsGroup": "Threads",
+      "activityEmpty": "Keine aktuellen Aktivitäten",
+      "focusSessionMode": "Fokus-Einzelansicht",
+      "focusSessionModeHint": "Zeigt die aktive Unterhaltung in einer aufgeräumten Vollbild-Kopfzeile. Wechsel zur Tableiste jederzeit möglich."
     },
     "conversation": {
       "reloadFailed": "Konversation konnte nicht neu geladen werden: {message}",
@@ -2656,7 +2664,9 @@
       "markCompleted": "Als abgeschlossen markieren",
       "reopen": "Erneut öffnen",
       "expandSubsessions": "Unterkonversationen einblenden",
-      "collapseSubsessions": "Unterkonversationen ausblenden"
+      "collapseSubsessions": "Unterkonversationen ausblenden",
+      "switchToTabsMode": "Tableiste anzeigen",
+      "switchToFocusMode": "Fokus-Einzelansicht"
     },
     "moveConversation": {
       "menuLabel": "Verschieben nach",
