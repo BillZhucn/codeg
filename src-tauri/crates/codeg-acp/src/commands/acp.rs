@@ -13701,9 +13701,13 @@ pub async fn spawn_and_bind_conversation_selection(
         Some(folder_id) => Some(folder_id),
         None => draft_folder_id(db, working_dir.as_deref()).await,
     };
-    if agent_type == AgentType::Antigravity && !manager.antigravity_permissions().is_db_hydrated() {
-        let policy = antigravity_permissions::load_policy_from_db(db).await;
-        manager.antigravity_permissions().apply_policy(policy);
+    if agent_type == AgentType::Antigravity {
+        antigravity_permissions::hydrate_runtime_from_db(
+            db,
+            &manager.antigravity_permissions(),
+            false,
+        )
+        .await;
     }
     let outcome = manager
         .spawn_agent_for_conversation_outcome(
@@ -15786,9 +15790,12 @@ pub async fn hydrate_antigravity_permission_runtime(
     db: &AppDatabase,
     manager: &ConnectionManager,
 ) {
-    let _policy_guard = manager.antigravity_permissions().lock_policy_io().await;
-    let policy = antigravity_permissions::load_policy_from_db(&db.conn).await;
-    manager.antigravity_permissions().apply_policy(policy);
+    antigravity_permissions::hydrate_runtime_from_db(
+        &db.conn,
+        &manager.antigravity_permissions(),
+        true,
+    )
+    .await;
 }
 
 /// Append one rule into Antigravity's session memory, project DB policy, or
@@ -15850,7 +15857,7 @@ pub async fn acp_antigravity_add_permission_rule_core(
                 })?;
             let (added, display_ws) = {
                 let _policy_guard = manager.antigravity_permissions().lock_policy_io().await;
-                let current = antigravity_permissions::load_policy_from_db(&db.conn).await;
+                let current = antigravity_permissions::load_policy_from_db(&db.conn).await?;
                 let (next_policy, added, display_ws) =
                     antigravity_permissions::append_workspace_rule(&current, ws, bucket, &trimmed)?;
                 if added {
@@ -15943,7 +15950,7 @@ pub async fn acp_antigravity_get_policy_core(
     manager: &ConnectionManager,
 ) -> Result<AntigravityCodegPolicy, AcpError> {
     let _policy_guard = manager.antigravity_permissions().lock_policy_io().await;
-    let policy = antigravity_permissions::load_policy_from_db(&db.conn).await;
+    let policy = antigravity_permissions::load_policy_from_db(&db.conn).await?;
     manager
         .antigravity_permissions()
         .apply_policy(policy.clone());
@@ -15968,13 +15975,31 @@ pub async fn acp_antigravity_update_policy_core(
 ) -> Result<AntigravityCodegPolicy, AcpError> {
     let saved = {
         let _policy_guard = manager.antigravity_permissions().lock_policy_io().await;
-        let mut next = antigravity_permissions::load_policy_from_db(&db.conn).await;
-        if let Some(guard) = patch.high_risk_guard {
-            next.high_risk_guard = guard;
-        }
-        if let Some(workspaces) = patch.workspaces {
-            next.workspaces = workspaces;
-        }
+        // Only an explicit `replace` skips reading the stored policy (the
+        // reset that recovers from unreadable JSON). Any other update reads
+        // first, so a failed read aborts instead of saving a partial policy.
+        let next = if patch.replace {
+            match (patch.high_risk_guard, patch.workspaces) {
+                (Some(high_risk_guard), Some(workspaces)) => AntigravityCodegPolicy {
+                    high_risk_guard,
+                    workspaces,
+                },
+                _ => {
+                    return Err(AcpError::protocol(
+                        "replacing the antigravity policy needs both high_risk_guard and workspaces",
+                    ))
+                }
+            }
+        } else {
+            let mut current = antigravity_permissions::load_policy_from_db(&db.conn).await?;
+            if let Some(guard) = patch.high_risk_guard {
+                current.high_risk_guard = guard;
+            }
+            if let Some(workspaces) = patch.workspaces {
+                current.workspaces = workspaces;
+            }
+            current
+        };
         let saved = antigravity_permissions::save_policy_to_db(&db.conn, &next).await?;
         manager
             .antigravity_permissions()
@@ -21731,6 +21756,114 @@ wire_api = "chat"
         .is_err());
     }
 
+    /// An unreadable stored policy must surface as an error everywhere: the
+    /// running rules stay in force and nothing overwrites the stored value,
+    /// except an explicit `replace` reset.
+    #[tokio::test]
+    async fn unreadable_antigravity_policy_is_reported_and_never_overwritten() {
+        use crate::db::service::app_metadata_service;
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let manager = ConnectionManager::new();
+        let emitter = EventEmitter::Noop;
+        let data_dir = PathBuf::from(".");
+        let runtime = manager.antigravity_permissions();
+
+        let ws = |path: &str, deny: &str| crate::acp::types::AntigravityWorkspacePolicy {
+            workspace: path.to_string(),
+            allow: vec![],
+            ask: vec![],
+            deny: vec![deny.to_string()],
+        };
+        acp_antigravity_update_policy_core(
+            AntigravityCodegPolicyPatch {
+                workspaces: Some(vec![ws("/repo-a", "command(git push)")]),
+                ..Default::default()
+            },
+            &db,
+            &manager,
+            &emitter,
+        )
+        .await
+        .expect("seed policy");
+
+        const CORRUPT: &str = "{\"high_risk_guard\": tru";
+        app_metadata_service::upsert_value(
+            &db.conn,
+            antigravity_permissions::POLICY_METADATA_KEY,
+            CORRUPT,
+        )
+        .await
+        .expect("corrupt the stored policy");
+        let stored = || async {
+            app_metadata_service::get_value(&db.conn, antigravity_permissions::POLICY_METADATA_KEY)
+                .await
+                .expect("read stored")
+                .expect("stored value")
+        };
+
+        // Reading reports the error and keeps the running rules.
+        assert!(acp_antigravity_get_policy_core(&db, &manager).await.is_err());
+        assert_eq!(runtime.snapshot_policy().workspaces.len(), 1);
+        antigravity_permissions::hydrate_runtime_from_db(&db.conn, &runtime, true).await;
+        assert_eq!(runtime.snapshot_policy().workspaces.len(), 1);
+
+        // Ordinary writes, even with both fields set, refuse to save.
+        assert!(acp_antigravity_update_policy_core(
+            AntigravityCodegPolicyPatch {
+                high_risk_guard: Some(true),
+                workspaces: Some(vec![ws("/repo-b", "command(rm)")]),
+                replace: false,
+            },
+            &db,
+            &manager,
+            &emitter,
+        )
+        .await
+        .is_err());
+        assert!(acp_antigravity_add_permission_rule_core(
+            AntigravityPermissionBucket::Deny,
+            "command(rm)".to_string(),
+            Some(AntigravityPermissionScope::Project),
+            None,
+            Some("/repo-b".to_string()),
+            &db,
+            &manager,
+            &data_dir,
+            &emitter,
+        )
+        .await
+        .is_err());
+        assert_eq!(stored().await, CORRUPT);
+
+        // A replace needs both fields, then recovers.
+        assert!(acp_antigravity_update_policy_core(
+            AntigravityCodegPolicyPatch {
+                high_risk_guard: Some(true),
+                workspaces: None,
+                replace: true,
+            },
+            &db,
+            &manager,
+            &emitter,
+        )
+        .await
+        .is_err());
+        let reset = acp_antigravity_update_policy_core(
+            AntigravityCodegPolicyPatch {
+                high_risk_guard: Some(true),
+                workspaces: Some(vec![]),
+                replace: true,
+            },
+            &db,
+            &manager,
+            &emitter,
+        )
+        .await
+        .expect("reset");
+        assert!(reset.workspaces.is_empty());
+        assert!(acp_antigravity_get_policy_core(&db, &manager).await.is_ok());
+    }
+
     #[tokio::test]
     async fn antigravity_policy_and_scoped_rule_commands_work_end_to_end() {
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
@@ -21753,6 +21886,7 @@ wire_api = "chat"
                     ask: vec![],
                     deny: vec![],
                 }]),
+                replace: false,
             },
             &db,
             &manager,
@@ -21867,6 +22001,7 @@ wire_api = "chat"
                 AntigravityCodegPolicyPatch {
                     high_risk_guard: Some(false),
                     workspaces: None,
+                    replace: false,
                 },
                 &db,
                 &manager,

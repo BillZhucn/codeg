@@ -138,9 +138,30 @@ async fn read_auth(location: &PiLocation) -> PiAuth {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PiLoginKind {
+    pub has_anthropic: bool,
+    pub has_codex: bool,
+}
+
+impl PiLoginKind {
+    pub fn is_empty(self) -> bool {
+        !self.has_anthropic && !self.has_codex
+    }
+}
+
+/// Which OAuth providers are signed in at `location` — for discovery, without a request.
+pub async fn login_kind(location: &PiLocation) -> PiLoginKind {
+    let auth = read_auth(location).await;
+    PiLoginKind {
+        has_anthropic: auth.anthropic.is_some(),
+        has_codex: auth.codex.is_some(),
+    }
+}
+
 /// Whether there is a login to read — for discovery, without a request.
 pub async fn has_login(location: &PiLocation) -> bool {
-    !read_auth(location).await.is_empty()
+    !login_kind(location).await.is_empty()
 }
 
 /// The Claude login: Pi keeps no account id for it and the token is opaque,
@@ -177,6 +198,11 @@ pub fn fingerprint(auth: &PiAuth) -> Option<String> {
         .unwrap_or_default();
     let codex = auth.codex.as_ref().map(codex_identity).unwrap_or_default();
     Some(digest(&["pi", &claude, &codex]))
+}
+
+/// The fingerprint of the logins at `location` now, for hydrating cached figures.
+pub async fn current_fingerprint(location: &PiLocation) -> Option<String> {
+    fingerprint(&read_auth(location).await)
 }
 
 pub async fn fetch(location: &PiLocation, now: DateTime<Utc>) -> Attempt {

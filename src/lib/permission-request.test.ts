@@ -631,7 +631,121 @@ describe("suggestAntigravityPermissionRule", () => {
           command: '"C:\\Program Files\\Git\\cmd\\git.exe" -C /repo log',
         },
       })
-    ).toBe("command(git)")
+      // Allow rules compare the executable word itself, so a path-qualified
+      // binary keeps its path (a bare `git` rule would never match it).
+    ).toBe('command("C:/Program Files/Git/cmd/git.exe" -C /repo log)')
+  })
+
+  it("puts the most specific rule first and never suggests a whole shell or interpreter", () => {
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "python3 -c \"import os; os.remove('x')\"" },
+      })
+      // The exact rule would contain `)`, which rule syntax cannot hold, and
+      // `command(python3)` would allow any script: nothing is suggested.
+    ).toEqual([])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "python3 scripts/build.py --fast" },
+      })
+    ).toEqual([
+      { rule: "command(python3 scripts/build.py --fast)", labelKind: "exact" },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "pwsh -NoProfile -File build.ps1" },
+      })
+    ).toEqual([
+      { rule: "command(pwsh -NoProfile -File build.ps1)", labelKind: "exact" },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: {
+          CommandLine: "wsl -d Ubuntu -- my-test-runner C:/work/demo-repo all",
+        },
+      })
+    ).toEqual([
+      {
+        rule: "command(wsl -d Ubuntu -- my-test-runner C:/work/demo-repo all)",
+        labelKind: "exact",
+      },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "bash" },
+      })
+    ).toEqual([])
+
+    // A non-interpreter tool still offers the whole-command rule, last.
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "rg --files src" },
+      })
+    ).toEqual([
+      { rule: "command(rg --files src)", labelKind: "exact" },
+      { rule: "command(rg)", labelKind: "command" },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine: "./git status" },
+      })
+    ).toEqual([
+      { rule: "command(./git status)", labelKind: "subcommand" },
+      { rule: "command(./git)", labelKind: "command" },
+    ])
+  })
+
+  it("keeps code-running CLIs and malformed words out of broad rules", () => {
+    const rules = (CommandLine: string) =>
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine },
+      }).map((s) => s.rule)
+
+    // python has no sub-commands: only the exact command.
+    expect(rules("python3 build.py --fast")).toEqual([
+      "command(python3 build.py --fast)",
+    ])
+    // Launchers and agent CLIs are never allowed whole.
+    expect(rules("timeout 30 git status")).toEqual([
+      "command(timeout 30 git status)",
+    ])
+    expect(rules("agy -p hello")).toEqual(["command(agy -p hello)"])
+    // `uv run` runs anything: no `command(uv run)` or `command(uv)`.
+    expect(rules("uv run pytest -q")).toEqual(["command(uv run pytest -q)"])
+    expect(rules("uv sync --frozen")).toEqual([
+      "command(uv sync)",
+      "command(uv sync --frozen)",
+    ])
+    expect(rules("docker run --rm alpine")).toEqual([
+      "command(docker run --rm alpine)",
+    ])
+    // Unclosed quotes and quoted bare names never become rules.
+    expect(rules('foo"bar baz')).toEqual([])
+    expect(rules("git log --format='%h")).toEqual([])
+  })
+
+  it("suggests nothing for a command with typographic quotes", () => {
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: {
+          CommandLine: 'git status "a\u201c; Remove-Item C:\\x; \u201c"',
+        },
+      })
+    ).toEqual([])
   })
 
   it("suggests mcp rules for lazy call_mcp_tool, eager agy mcp_* and colon/hyphen shapes", () => {
@@ -706,8 +820,8 @@ describe("suggestAntigravityPermissionRule", () => {
       })
     ).toEqual([
       { rule: "command(git status)", labelKind: "subcommand" },
-      { rule: "command(git)", labelKind: "command" },
       { rule: "command(git status -sb)", labelKind: "exact" },
+      { rule: "command(git)", labelKind: "command" },
     ])
 
     expect(
@@ -908,5 +1022,72 @@ describe("parsePermissionToolCall — extraInputFields and Antigravity toolSumma
 
     expect(parsed.description).toBe("List files")
     expect(parsed.extraInputFields).toEqual([])
+  })
+})
+
+describe("suggestAntigravityPermissionRules — Rust matcher parity", () => {
+  it("refuses unmatchable shell globs, variables, ANSI-C quotes, and trailing backslashes", () => {
+    const rules = (CommandLine: string) =>
+      suggestAntigravityPermissionRules({
+        kind: "execute",
+        rawInput: { CommandLine },
+      }).map((s) => s.rule)
+
+    expect(rules("ls src/*.ts")).toEqual([])
+    expect(rules("ls file?.txt")).toEqual([])
+    expect(rules("ls [ab].ts")).toEqual([])
+    expect(rules('echo "$HOME"')).toEqual([])
+    expect(rules("echo $HOME")).toEqual([])
+    expect(rules("echo {a,b}")).toEqual([])
+    expect(rules("echo $'hi'")).toEqual([])
+    expect(rules("echo foo\\")).toEqual([])
+    // Quoted globs remain safe and match Rust strict allow.
+    expect(rules('rg "*.ts" src')).toEqual([
+      'command(rg "*.ts" src)',
+      "command(rg)",
+    ])
+  })
+
+  it("maps search kind, Antigravity path keys, PascalCase Url, and MCP tools with path args", () => {
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "search",
+        rawInput: { SearchPath: "C:\\work\\demo-repo\\src\\app.ts" },
+      })
+    ).toEqual([
+      { rule: "read_file(C:/work/demo-repo/src/app.ts)", labelKind: "file" },
+      { rule: "read_file(C:/work/demo-repo/src/)", labelKind: "directory" },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRule({
+        kind: "read",
+        rawInput: { AbsolutePath: "C:\\work\\demo-repo\\README.md" },
+      })
+    ).toBe("read_file(C:/work/demo-repo/README.md)")
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "fetch",
+        rawInput: { Url: "https://antigravity.google/docs/guide" },
+      })
+    ).toEqual([
+      {
+        rule: "read_url(https://antigravity.google/docs/guide)",
+        labelKind: "url",
+      },
+      { rule: "read_url(antigravity.google)", labelKind: "url_host" },
+    ])
+
+    expect(
+      suggestAntigravityPermissionRules({
+        kind: "other",
+        title: "Run mcp_github_get_file",
+        rawInput: { path: "README.md" },
+      })
+    ).toEqual([
+      { rule: "mcp(github/get_file)", labelKind: "mcp_tool" },
+      { rule: "mcp(github/*)", labelKind: "mcp_server" },
+    ])
   })
 })

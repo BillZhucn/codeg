@@ -1246,6 +1246,14 @@
       "workspaceOverridesEmpty": "아직 프로젝트 재정의가 없습니다. 모든 작업 공간에 전역 settings.json 규칙이 적용됩니다.",
       "removeWorkspaceAria": "프로젝트 재정의 제거",
       "nativePermissionsHint": "Antigravity CLI 기본 설정(`settings.json` 및 실행 플래그)입니다. 변경 사항은 새 세션 또는 재시작된 Antigravity 세션에 적용됩니다.",
+      "policyLoadFailed": "저장된 프로젝트 권한 규칙을 읽을 수 없어 덮어쓰지 않도록 숨겼습니다: {error}",
+      "policyRetry": "다시 시도",
+      "policyReset": "프로젝트 규칙 초기화…",
+      "policyResetConfirmTitle": "Codeg의 Antigravity 프로젝트 규칙을 초기화할까요?",
+      "policyResetConfirmBody": "저장된 규칙을 읽을 수 없습니다. 초기화하면 빈 규칙 집합(고위험 확인 켜짐)으로 바뀌며, 지금 읽을 수 없는 규칙은 사라집니다.",
+      "policyResetConfirmAction": "초기화",
+      "policyResetCancel": "취소",
+      "policyResetDone": "프로젝트 권한 규칙을 초기화했습니다",
       "runtimePermissionsTitle": "Codeg 런타임 권한 (Antigravity)",
       "runtimePermissionsHint": "Codeg가 로컬 메모리/DB에서 즉시 평가하며 저장소에 파일을 남기지 않습니다. 세션 규칙은 연결 종료 시 사라지며 프로젝트 규칙은 재시작 없이 즉시 적용됩니다."
     },
@@ -4018,7 +4026,7 @@
         "ruleGranularityLabel": "규칙 세분화",
         "ruleKind": {
           "subcommand": "하위 명령 접두사",
-          "command": "명령 접두사",
+          "command": "전체 명령 (모든 인수, 광범위)",
           "exact": "정확한 명령",
           "mcp_tool": "단일 MCP 도구",
           "mcp_server": "전체 MCP 서버",

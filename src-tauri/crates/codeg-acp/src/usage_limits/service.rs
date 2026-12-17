@@ -13,6 +13,7 @@ use std::sync::{LazyLock, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
 use codeg_extension::mounts::ExtensionUsageSourceRef;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::acp::provider_binding::{accepts_provider, ResolvedBinding};
@@ -62,12 +63,17 @@ pub fn has_active_claude_session() -> bool {
 pub const UPDATED_EVENT: &str = "usage-limits://updated";
 /// Claude's OAuth usage endpoint has the tightest budget of all.
 const CLAUDE_MIN_INTERVAL_MINS: i64 = 5;
-const CLAUDE_MIN_AUTO_INTERVAL_MINS: u32 = 15;
+const CLAUDE_MIN_AUTO_INTERVAL_MINS: u32 = 30;
+const CLAUDE_CACHE_KEY: &str = "usage_limits_claude_cache_v1";
+const CLAUDE_CACHE_MAX_ENTRIES: usize = 8;
 const ANTIGRAVITY_MIN_INTERVAL_SECS: i64 = 20;
 const ANTIGRAVITY_TURN_DEBOUNCE_SECS: i64 = 35;
 const MIN_INTERVAL_SECS: i64 = 60;
 /// Session figures kept for a location the page has not listed yet.
 const STASH_LIMIT: usize = 32;
+
+static CLAUDE_CACHE_WRITE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[derive(Debug, Clone, PartialEq)]
 enum Target {
@@ -80,8 +86,11 @@ enum Target {
     Gemini(GeminiLocation),
     OpenCode(OpenCodeLocation),
     /// Pi's Anthropic sign-in asks Claude's endpoint, so it keeps Claude's
-    /// intervals too.
-    Pi(PiLocation),
+    /// intervals and cooldown only when an Anthropic login is present.
+    Pi {
+        location: PiLocation,
+        uses_claude: bool,
+    },
     Provider(ProviderTarget),
     /// An extension's usage source (`sources::extensions`).
     Extension(ExtensionTarget),
@@ -104,7 +113,14 @@ impl PartialEq for ExtensionTarget {
 impl Target {
     /// Asks Claude's OAuth usage endpoint, whose budget is the tightest.
     fn is_claude(&self) -> bool {
-        matches!(self, Self::Claude(_) | Self::Pi(_))
+        matches!(
+            self,
+            Self::Claude(_)
+                | Self::Pi {
+                    uses_claude: true,
+                    ..
+                }
+        )
     }
 }
 
@@ -139,6 +155,10 @@ pub(in crate::usage_limits) struct Entry {
     /// only those (`apply_attempt`), not every window it would otherwise
     /// replace.
     passive_windows: HashMap<String, DateTime<Utc>>,
+    /// When a session last changed each window (`merge_window == true`), by
+    /// window id: reset-triggered refreshes check per window rather than letting
+    /// a single-window stream update mask another window's reset.
+    passive_window_updates: HashMap<String, DateTime<Utc>>,
     /// Rises each time the location comes back from Off: a read started
     /// before that is not applied after it.
     listing: u64,
@@ -183,6 +203,7 @@ impl Entry {
             fetch_started: None,
             prev_last_attempt: None,
             passive_windows: HashMap::new(),
+            passive_window_updates: HashMap::new(),
             listing: 0,
             extension_accounts: Vec::new(),
         }
@@ -198,6 +219,7 @@ impl Entry {
         self.report.plan_label = None;
         self.report.rejections.clear();
         self.passive_windows.clear();
+        self.passive_window_updates.clear();
         self.fingerprint = None;
         self.extension_accounts.clear();
     }
@@ -212,6 +234,45 @@ impl Entry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ClaudeEndpointCooldown {
+    until: DateTime<Utc>,
+    set_at: DateTime<Utc>,
+    #[serde(default)]
+    source_id: Option<String>,
+    #[serde(default)]
+    source_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedClaudeCache {
+    endpoint_retry_at: Option<DateTime<Utc>>,
+    endpoint_retry_set_at: Option<DateTime<Utc>>,
+    endpoint_retry_source_id: Option<String>,
+    endpoint_retry_source_fingerprint: Option<String>,
+    entries: BTreeMap<String, PersistedClaudeEntry>,
+}
+
+/// Non-secret Claude/Pi report snapshot + backoff state persisted in
+/// `app_metadata` so restarts keep the last figures and active 429 cooldowns.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedClaudeEntry {
+    fingerprint: Option<String>,
+    figures: Option<UsageFigures>,
+    account_label: Option<String>,
+    plan_label: Option<String>,
+    checked_at: Option<DateTime<Utc>>,
+    succeeded_at: Option<DateTime<Utc>>,
+    live_at: Option<DateTime<Utc>>,
+    last_attempt: Option<DateTime<Utc>>,
+    retry_at: Option<DateTime<Utc>>,
+    claude_429_strikes: u32,
+    rate_limited_until: Option<DateTime<Utc>>,
+    passive_window_updates: BTreeMap<String, DateTime<Utc>>,
+}
+
 #[derive(Default)]
 pub(in crate::usage_limits) struct State {
     revision: u64,
@@ -224,6 +285,16 @@ pub(in crate::usage_limits) struct State {
     settings: Option<UsageLimitsSettings>,
     /// Rejections sessions reported for locations not listed yet.
     stash: HashMap<String, Vec<LimitHit>>,
+    /// Shared cooldown across all targets calling Claude's `/api/oauth/usage`.
+    claude_endpoint_cooldown: Option<ClaudeEndpointCooldown>,
+    /// Database connection captured in `init`/`snapshot` for persisting non-secret cache.
+    db_conn: Option<sea_orm::DatabaseConnection>,
+    /// Last loaded or built persisted Claude cache (non-secret).
+    claude_cache: PersistedClaudeCache,
+    /// Last persisted JSON string to skip redundant writes.
+    last_persisted_claude_cache_json: Option<String>,
+    /// Monotonic sequence to avoid out-of-order async DB writes.
+    claude_cache_write_seq: u64,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
@@ -512,13 +583,17 @@ async fn discover_agent(
                 }
                 UsageSource::Pi => {
                     let location = PiLocation::from_env(&env)?;
+                    let login = sources::pi::login_kind(&location).await;
                     // Only the Anthropic and openai-codex sign-ins have limits.
-                    if !sources::pi::has_login(&location).await {
+                    if login.is_empty() {
                         return Err(NotApplicable::NoSource);
                     }
                     (
                         location.report_id(),
-                        Target::Pi(location),
+                        Target::Pi {
+                            location,
+                            uses_claude: login.has_anthropic,
+                        },
                         RefreshMode::Auto,
                     )
                 }
@@ -584,20 +659,36 @@ fn min_interval(target: &Target) -> Duration {
 
 /// Bring the entries in line with what discovery found. Locations no
 /// longer found stay, unlisted (see [`Entry::listed`]).
+#[cfg(test)]
 pub(in crate::usage_limits) fn sync_entries(state: &mut State, found: Vec<Discovered>) {
+    sync_entries_with_cache(state, found, &HashMap::new(), Utc::now());
+}
+
+fn sync_entries_with_cache(
+    state: &mut State,
+    found: Vec<Discovered>,
+    live_fingerprints: &HashMap<String, Option<String>>,
+    now: DateTime<Utc>,
+) {
     let mut was_listed: HashMap<String, bool> = HashMap::new();
     for (id, entry) in state.entries.iter_mut() {
         was_listed.insert(id.clone(), entry.listed);
         entry.listed = false;
     }
+    let active_endpoint = active_claude_endpoint_until(state, now);
     for item in found {
         match state.entries.get_mut(&item.id) {
             Some(entry) => {
+                let was_claude = entry.target.is_claude();
                 // Same location, another way of reaching it — another
                 // provider key, another keychain account, other env: the
                 // figures may be another credential's.
                 if entry.target != item.target {
                     entry.forget_figures();
+                    if was_claude && !item.target.is_claude() {
+                        entry.gate.succeeded();
+                        entry.report.retry_at = None;
+                    }
                 }
                 // Back after being switched off: who is signed in there may
                 // have changed meanwhile, unseen.
@@ -610,6 +701,12 @@ pub(in crate::usage_limits) fn sync_entries(state: &mut State, found: Vec<Discov
                 entry.report.agents = item.agents;
                 entry.report.provider_name = item.provider_name;
                 entry.report.refresh = item.refresh;
+                if entry.target.is_claude() {
+                    if let Some(until) = active_endpoint {
+                        entry.gate.enforce_retry_at(until);
+                        entry.report.retry_at = entry.gate.retry_at;
+                    }
+                }
             }
             None => {
                 let id = item.id.clone();
@@ -617,10 +714,59 @@ pub(in crate::usage_limits) fn sync_entries(state: &mut State, found: Vec<Discov
                 if let Some(rejections) = state.stash.remove(&id) {
                     entry.report.rejections = rejections;
                 }
+                if entry.target.is_claude() {
+                    let live_fp = live_fingerprints.get(&id).map(|fp| fp.as_deref());
+                    if let Some(cached) = state.claude_cache.entries.get(&id) {
+                        hydrate_claude_entry(&mut entry, cached, live_fp, active_endpoint, now);
+                    } else if let Some(until) = active_endpoint {
+                        entry.gate.enforce_retry_at(until);
+                        entry.report.retry_at = entry.gate.retry_at;
+                    }
+                }
                 state.entries.insert(id, entry);
             }
         }
     }
+}
+
+fn freshest_figures_at(entry: &Entry) -> Option<DateTime<Utc>> {
+    match (entry.report.succeeded_at, entry.report.live_at) {
+        (Some(s), Some(l)) => Some(s.max(l)),
+        (Some(s), None) => Some(s),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    }
+}
+
+fn has_full_only_figures(entry: &Entry) -> bool {
+    entry.report.state.figures().is_some_and(|figures| {
+        !figures.balances.is_empty() || figures.reset_credits.is_some()
+    })
+}
+
+fn window_freshest_at(entry: &Entry, window_id: &str) -> Option<DateTime<Utc>> {
+    match (
+        entry.report.succeeded_at,
+        entry.passive_window_updates.get(window_id).copied(),
+    ) {
+        (Some(s), Some(p)) => Some(s.max(p)),
+        (Some(s), None) => Some(s),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
+    }
+}
+
+fn has_unrefreshed_window_reset(entry: &Entry, now: DateTime<Utc>) -> bool {
+    entry.report.state.figures().is_some_and(|figures| {
+        figures.windows.iter().any(|window| {
+            window.used_percent > 0.0
+                && window.resets_at.is_some_and(|reset| {
+                    reset <= now
+                        && window_freshest_at(entry, &window.id)
+                            .is_none_or(|refreshed| reset > refreshed)
+                })
+        })
+    })
 }
 
 /// Whether `entry` should be read now. `manual` skips only the schedule —
@@ -642,10 +788,29 @@ fn due(entry: &Entry, settings: &UsageLimitsSettings, now: DateTime<Utc>, manual
     if entry.report.refresh == RefreshMode::Manual {
         return false;
     }
-    match entry.report.succeeded_at {
-        Some(at) => now - at >= interval(settings, &entry.target),
+    let refresh_interval = interval(settings, &entry.target);
+    let full_due = match entry.report.succeeded_at {
+        Some(succeeded_at) => {
+            has_full_only_figures(entry) && now - succeeded_at >= refresh_interval
+        }
+        None => true,
+    };
+    if full_due || has_unrefreshed_window_reset(entry, now) {
+        return true;
+    }
+    match freshest_figures_at(entry) {
+        Some(at) => now - at >= refresh_interval,
         None => true,
     }
+}
+
+fn is_local_credential_miss(failure: &super::sources::Failure) -> bool {
+    !failure.claude_rate_limited
+        && failure.retry_after_secs == 0
+        && matches!(
+            failure.problem,
+            UsageProblem::NotSignedIn | UsageProblem::Expired { .. }
+        )
 }
 
 /// Fold one read into its entry.
@@ -720,17 +885,12 @@ fn apply_attempt(
             }
         }
         Err(failure) => {
-            let is_local_credential_miss = !failure.claude_rate_limited
-                && failure.retry_after_secs == 0
-                && matches!(
-                    failure.problem,
-                    UsageProblem::NotSignedIn | UsageProblem::Expired { .. }
-                );
+            let local_miss = is_local_credential_miss(&failure);
             let until = if failure.claude_rate_limited {
                 entry
                     .gate
                     .claude_rate_limited(now, failure.retry_after_secs)
-            } else if is_local_credential_miss {
+            } else if local_miss {
                 entry.gate.last_attempt = prev_last_attempt;
                 entry
                     .gate
@@ -810,6 +970,7 @@ fn apply_passive(
     binding: &PassiveBinding,
     window: super::model::UsageWindow,
     rejected: Option<Option<i32>>,
+    promote_rate_limited: bool,
     now: DateTime<Utc>,
 ) -> bool {
     // Turned away: the failed turn's own window and reset, whatever model
@@ -828,6 +989,7 @@ fn apply_passive(
             rejections.drain(..over);
         }
     };
+    let active_endpoint = active_claude_endpoint_until(state, now);
     let Some(entry) = state.entries.get_mut(&binding.report_id) else {
         // Not listed yet: only the turn's rejection waits for the page; no
         // read has named the login, so the figures are not kept.
@@ -850,15 +1012,19 @@ fn apply_passive(
         (Some(known), Some(session)) if known == session => {}
         _ => return rejected,
     }
-    entry.passive_windows.insert(window.id.clone(), now);
-    let mut promoted_figures = None;
+    let window_id = window.id.clone();
+    entry.passive_windows.insert(window_id.clone(), now);
+    let mut promoted_expired = false;
+    let mut promoted_rate_limited = false;
     let merged = match &mut entry.report.state {
         UsageState::Available(figures) => merge_window(figures, window, now),
         UsageState::Unavailable { problem, last } => {
             let figures = last.get_or_insert_with(UsageFigures::default);
             let merged = merge_window(figures, window, now);
             if matches!(problem, UsageProblem::Expired { .. }) {
-                promoted_figures = Some(std::mem::take(figures));
+                promoted_expired = true;
+            } else if promote_rate_limited && matches!(problem, UsageProblem::RateLimited { .. }) {
+                promoted_rate_limited = true;
             }
             merged
         }
@@ -869,10 +1035,39 @@ fn apply_passive(
             true
         }
     };
-    let changed = if let Some(figures) = promoted_figures {
-        entry.report.state = UsageState::Available(figures);
+    if merged {
+        entry.passive_window_updates.insert(window_id, now);
+    }
+    let changed = if promoted_expired {
+        if let UsageState::Unavailable {
+            last: Some(figures),
+            ..
+        } = &mut entry.report.state
+        {
+            let figures = std::mem::take(figures);
+            entry.report.state = UsageState::Available(figures);
+        }
         entry.report.retry_at = None;
         entry.gate.succeeded();
+        if entry.target.is_claude() {
+            if let Some(until) = active_endpoint {
+                entry.gate.enforce_retry_at(until);
+                entry.report.retry_at = entry.gate.retry_at;
+            }
+        }
+        true
+    } else if promoted_rate_limited {
+        if let UsageState::Unavailable {
+            last: Some(figures),
+            ..
+        } = &mut entry.report.state
+        {
+            let figures = std::mem::take(figures);
+            entry.report.state = UsageState::Available(figures);
+        }
+        // Keep `entry.report.retry_at`, `entry.gate.retry_at`, and
+        // `claude_429_strikes` intact so the HTTP endpoint cooldown stays
+        // enforced while the UI displays the live session figures.
         true
     } else {
         merged
@@ -910,14 +1105,46 @@ pub async fn snapshot(db: &AppDatabase, data_dir: &Path) -> UsageLimitsSnapshot 
     } else {
         (Vec::new(), Vec::new())
     };
+    let cold_claude_targets: Vec<(String, Target)> = {
+        let mut state = lock();
+        // Settings were saved while this looked: what it found follows the old
+        // ones, and the save publishes its own.
+        if state.settings_epoch != epoch {
+            return snapshot_of(&mut state);
+        }
+        if state.db_conn.is_none() {
+            state.db_conn = Some(db.conn.clone());
+        }
+        found
+            .iter()
+            .filter(|item| {
+                item.target.is_claude()
+                    && !state.entries.contains_key(&item.id)
+                    && state.claude_cache.entries.contains_key(&item.id)
+            })
+            .map(|item| (item.id.clone(), item.target.clone()))
+            .collect()
+    };
+    let mut live_fingerprints: HashMap<String, Option<String>> = HashMap::new();
+    for (id, target) in cold_claude_targets {
+        let fp = match &target {
+            Target::Claude(location) => sources::claude::current_fingerprint(location).await,
+            Target::Pi { location, .. } => sources::pi::current_fingerprint(location).await,
+            _ => None,
+        };
+        live_fingerprints.insert(id, fp);
+    }
     let mut state = lock();
     // Settings were saved while this looked: what it found follows the old
     // ones, and the save publishes its own.
     if state.settings_epoch != epoch {
         return snapshot_of(&mut state);
     }
+    if state.db_conn.is_none() {
+        state.db_conn = Some(db.conn.clone());
+    }
     state.settings = Some(settings);
-    sync_entries(&mut state, found);
+    sync_entries_with_cache(&mut state, found, &live_fingerprints, Utc::now());
     state.agents = rows;
     snapshot_of(&mut state)
 }
@@ -1123,6 +1350,364 @@ fn ticket_for(target: &Target) -> Option<sources::extensions::ReadTicket> {
     }
 }
 
+fn active_claude_endpoint_until(state: &State, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    state
+        .claude_endpoint_cooldown
+        .as_ref()
+        .map(|cd| cd.until)
+        .filter(|until| *until > now)
+}
+
+fn propagate_claude_endpoint_wait(
+    state: &mut State,
+    source_id: &str,
+    source_fingerprint: Option<String>,
+    until: DateTime<Utc>,
+    now: DateTime<Utc>,
+) {
+    let should_update = state
+        .claude_endpoint_cooldown
+        .as_ref()
+        .is_none_or(|cur| until >= cur.until);
+    if should_update {
+        state.claude_endpoint_cooldown = Some(ClaudeEndpointCooldown {
+            until,
+            set_at: now,
+            source_id: Some(source_id.to_string()),
+            source_fingerprint,
+        });
+    }
+    for (id, entry) in state.entries.iter_mut() {
+        if id == source_id || !entry.target.is_claude() {
+            continue;
+        }
+        entry.gate.enforce_retry_at(until);
+        if entry.report.retry_at.is_none_or(|cur| cur < until) {
+            entry.report.retry_at = Some(until);
+        }
+    }
+}
+
+fn hydrate_claude_entry(
+    entry: &mut Entry,
+    cached: &PersistedClaudeEntry,
+    live_fingerprint: Option<Option<&str>>,
+    endpoint_retry_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) {
+    let max_until = now + Duration::seconds(super::backoff::CLAUDE_429_MAX_SECS);
+    let login_matches = match live_fingerprint {
+        Some(Some(live_fp)) => cached.fingerprint.as_deref() == Some(live_fp),
+        Some(None) => false,
+        None => true,
+    };
+    let active_retry = cached
+        .retry_at
+        .filter(|until| *until > now)
+        .map(|until| until.min(max_until));
+    let strikes = if active_retry.is_some() && login_matches {
+        cached.claude_429_strikes
+    } else {
+        0
+    };
+    entry.gate.restore_claude_gate(
+        cached.last_attempt,
+        active_retry,
+        strikes,
+        now,
+    );
+    if let Some(ep) = endpoint_retry_at
+        .filter(|until| *until > now)
+        .map(|until| until.min(max_until))
+    {
+        entry.gate.enforce_retry_at(ep);
+    }
+    entry.report.retry_at = entry.gate.retry_at;
+
+    if !login_matches {
+        return;
+    }
+
+    entry.fingerprint = cached.fingerprint.clone();
+    entry.report.checked_at = cached.checked_at;
+    entry.report.succeeded_at = cached.succeeded_at;
+    entry.report.live_at = cached.live_at;
+    entry.report.account_label = cached.account_label.clone();
+    entry.report.plan_label = cached.plan_label.clone();
+    entry.passive_window_updates = cached
+        .passive_window_updates
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+
+    entry.report.state = if let Some(until) = cached
+        .rate_limited_until
+        .filter(|until| *until > now)
+        .map(|until| until.min(max_until))
+    {
+        UsageState::Unavailable {
+            problem: UsageProblem::RateLimited { until },
+            last: cached.figures.clone(),
+        }
+    } else if let Some(figures) = cached.figures.clone() {
+        UsageState::Available(figures)
+    } else {
+        UsageState::NotFetched
+    };
+}
+
+fn claude_entry_freshness(entry: &PersistedClaudeEntry) -> Option<DateTime<Utc>> {
+    [
+        entry.checked_at,
+        entry.succeeded_at,
+        entry.live_at,
+        entry.last_attempt,
+        entry.retry_at,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+}
+
+fn build_persisted_claude_cache(state: &State) -> PersistedClaudeCache {
+    let mut entries = state.claude_cache.entries.clone();
+    for (id, entry) in &state.entries {
+        if !entry.target.is_claude() {
+            entries.remove(id);
+            continue;
+        }
+        let rate_limited_until = match &entry.report.state {
+            UsageState::Unavailable {
+                problem: UsageProblem::RateLimited { until },
+                ..
+            } => Some(*until),
+            _ => None,
+        };
+        let figures = entry.report.state.figures().cloned();
+        let has_data = entry.fingerprint.is_some()
+            || figures.is_some()
+            || entry.gate.last_attempt.is_some()
+            || entry.gate.retry_at.is_some()
+            || rate_limited_until.is_some();
+        if has_data {
+            entries.insert(
+                id.clone(),
+                PersistedClaudeEntry {
+                    fingerprint: entry.fingerprint.clone(),
+                    figures,
+                    account_label: entry.report.account_label.clone(),
+                    plan_label: entry.report.plan_label.clone(),
+                    checked_at: entry.report.checked_at,
+                    succeeded_at: entry.report.succeeded_at,
+                    live_at: entry.report.live_at,
+                    last_attempt: entry.gate.last_attempt,
+                    retry_at: entry.gate.retry_at,
+                    claude_429_strikes: entry.gate.claude_429_strikes(),
+                    rate_limited_until,
+                    passive_window_updates: entry
+                        .passive_window_updates
+                        .iter()
+                        .map(|(k, v)| (k.clone(), *v))
+                        .collect(),
+                },
+            );
+        } else {
+            entries.remove(id);
+        }
+    }
+    if entries.len() > CLAUDE_CACHE_MAX_ENTRIES {
+        let mut ranked: Vec<(String, Option<DateTime<Utc>>)> = entries
+            .iter()
+            .map(|(id, item)| (id.clone(), claude_entry_freshness(item)))
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (id, _) in ranked.into_iter().skip(CLAUDE_CACHE_MAX_ENTRIES) {
+            entries.remove(&id);
+        }
+    }
+    PersistedClaudeCache {
+        endpoint_retry_at: state.claude_endpoint_cooldown.as_ref().map(|cd| cd.until),
+        endpoint_retry_set_at: state.claude_endpoint_cooldown.as_ref().map(|cd| cd.set_at),
+        endpoint_retry_source_id: state
+            .claude_endpoint_cooldown
+            .as_ref()
+            .and_then(|cd| cd.source_id.clone()),
+        endpoint_retry_source_fingerprint: state
+            .claude_endpoint_cooldown
+            .as_ref()
+            .and_then(|cd| cd.source_fingerprint.clone()),
+        entries,
+    }
+}
+
+fn persist_claude_cache_if_changed(
+    state: &mut State,
+) -> Option<(sea_orm::DatabaseConnection, String, u64)> {
+    let cache = build_persisted_claude_cache(state);
+    state.claude_cache = cache.clone();
+    let conn = state.db_conn.clone()?;
+    let json = serde_json::to_string(&cache).ok()?;
+    if state.last_persisted_claude_cache_json.as_deref() == Some(json.as_str()) {
+        return None;
+    }
+    state.last_persisted_claude_cache_json = Some(json.clone());
+    state.claude_cache_write_seq = state.claude_cache_write_seq.saturating_add(1);
+    let seq = state.claude_cache_write_seq;
+    Some((conn, json, seq))
+}
+
+fn spawn_persist_claude_cache(task: Option<(sea_orm::DatabaseConnection, String, u64)>) {
+    let Some((conn, json, seq)) = task else {
+        return;
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = CLAUDE_CACHE_WRITE_LOCK.lock().await;
+        if seq < lock().claude_cache_write_seq {
+            return;
+        }
+        if let Err(err) =
+            crate::db::service::app_metadata_service::upsert_value(&conn, CLAUDE_CACHE_KEY, &json)
+                .await
+        {
+            tracing::warn!(
+                target: "codeg_lib::usage_limits::service",
+                error = %err,
+                "failed to persist Claude usage-limits cache"
+            );
+            let mut state = lock();
+            if state.claude_cache_write_seq == seq {
+                state.last_persisted_claude_cache_json = None;
+            }
+        }
+    });
+}
+
+async fn load_claude_cache(
+    conn: &sea_orm::DatabaseConnection,
+) -> (PersistedClaudeCache, Option<String>) {
+    match crate::db::service::app_metadata_service::get_value(conn, CLAUDE_CACHE_KEY).await {
+        Ok(Some(raw)) => match serde_json::from_str::<PersistedClaudeCache>(&raw) {
+            Ok(cache) => (cache, Some(raw)),
+            Err(err) => {
+                tracing::warn!(
+                    target: "codeg_lib::usage_limits::service",
+                    error = %err,
+                    "ignoring unreadable persisted Claude usage-limits cache"
+                );
+                (PersistedClaudeCache::default(), None)
+            }
+        },
+        Ok(None) => (PersistedClaudeCache::default(), None),
+        Err(err) => {
+            tracing::warn!(
+                target: "codeg_lib::usage_limits::service",
+                error = %err,
+                "failed to load persisted Claude usage-limits cache"
+            );
+            (PersistedClaudeCache::default(), None)
+        }
+    }
+}
+
+fn apply_fold_read(
+    state: &mut State,
+    id: &str,
+    target: &Target,
+    listing: u64,
+    outcome: ReadOutcome,
+    settings: &UsageLimitsSettings,
+    now: DateTime<Utc>,
+) -> bool {
+    let outcome_rate_limit_secs = outcome.as_ref().and_then(|(attempt, _)| match &attempt.result {
+        Err(failure) if failure.claude_rate_limited => Some(failure.retry_after_secs),
+        _ => None,
+    });
+    let outcome_claude_rate_limited = outcome_rate_limit_secs.is_some();
+    let attempt_fingerprint = outcome
+        .as_ref()
+        .and_then(|(attempt, _)| attempt.fingerprint.clone());
+    let (is_remote_claude_attempt, claude_rate_limited, claude_succeeded) = if target.is_claude() {
+        match &outcome {
+            Some((attempt, _)) => match &attempt.result {
+                Ok(_) => (true, false, true),
+                Err(failure) if is_local_credential_miss(failure) => (false, false, false),
+                Err(failure) => (true, failure.claude_rate_limited, false),
+            },
+            None => (false, false, false),
+        }
+    } else {
+        (outcome_claude_rate_limited, outcome_claude_rate_limited, false)
+    };
+    let (read_started, current, entry_retry_at, entry_fingerprint) = {
+        let Some(entry) = state.entries.get_mut(id) else {
+            return false;
+        };
+        let read_started = entry.fetch_started;
+        let current = entry.target == *target && entry.listed && entry.listing == listing;
+        // If the entry dropped its Anthropic login mid-flight (e.g. switched to
+        // Codex-only Pi), clear the in-flight state without strapping a Claude
+        // 429 cooldown onto the Codex-only target.
+        if current || !outcome_claude_rate_limited || entry.target.is_claude() {
+            finish_read(entry, outcome, current, settings, now);
+        } else {
+            entry.report.fetching = false;
+            entry.fetch_started = None;
+            entry.prev_last_attempt = None;
+        }
+        (
+            read_started,
+            current,
+            entry.gate.retry_at,
+            entry.fingerprint.clone(),
+        )
+    };
+    if state
+        .claude_endpoint_cooldown
+        .as_ref()
+        .is_some_and(|cd| cd.until <= now)
+    {
+        state.claude_endpoint_cooldown = None;
+    }
+    let propagated_until = if claude_rate_limited {
+        entry_retry_at.or_else(|| {
+            let mut tmp = Gate::default();
+            Some(tmp.claude_rate_limited(now, outcome_rate_limit_secs.unwrap_or(0)))
+        })
+    } else {
+        None
+    };
+    if claude_succeeded && current {
+        let should_clear = state.claude_endpoint_cooldown.as_ref().is_none_or(|cd| {
+            cd.until <= now
+                || (read_started.is_some_and(|started| started > cd.set_at)
+                    && cd.source_id.as_deref() == Some(id)
+                    && matches!(
+                        (cd.source_fingerprint.as_deref(), entry_fingerprint.as_deref()),
+                        (Some(a), Some(b)) if a == b
+                    ))
+        });
+        if should_clear {
+            state.claude_endpoint_cooldown = None;
+        }
+    }
+    if let Some(until) = propagated_until {
+        let source_fp = entry_fingerprint.or(attempt_fingerprint);
+        propagate_claude_endpoint_wait(state, id, source_fp, until, now);
+    }
+    if let Some(until) = active_claude_endpoint_until(state, now) {
+        if let Some(entry) = state.entries.get_mut(id) {
+            if entry.target.is_claude() {
+                entry.gate.enforce_retry_at(until);
+                entry.report.retry_at = entry.gate.retry_at;
+            }
+        }
+    }
+    is_remote_claude_attempt
+}
+
 /// Fold a finished read of `target` into the entry `id`. A location whose
 /// target changed while it was read (another provider key), that was
 /// unlisted or listed again meanwhile keeps nothing of the read.
@@ -1133,11 +1718,16 @@ fn fold_read(
     outcome: ReadOutcome,
     settings: &UsageLimitsSettings,
 ) {
-    let mut state = lock();
-    if let Some(entry) = state.entries.get_mut(id) {
-        let current = entry.target == *target && entry.listed && entry.listing == listing;
-        finish_read(entry, outcome, current, settings, Utc::now());
-    }
+    let now = Utc::now();
+    let persist_task = {
+        let mut state = lock();
+        if apply_fold_read(&mut state, id, target, listing, outcome, settings, now) {
+            persist_claude_cache_if_changed(&mut state)
+        } else {
+            None
+        }
+    };
+    spawn_persist_claude_cache(persist_task);
 }
 
 /// Fold a finished read into its entry. `current`: the entry is still the
@@ -1182,7 +1772,7 @@ async fn read(target: &Target) -> ReadOutcome {
         Target::Cursor(location) => sources::cursor::fetch(location, now).await,
         Target::Gemini(location) => sources::gemini::fetch(location, now).await,
         Target::OpenCode(location) => sources::opencode::fetch(location, now).await,
-        Target::Pi(location) => sources::pi::fetch(location, now).await,
+        Target::Pi { location, .. } => sources::pi::fetch(location, now).await,
         Target::Provider(target) => sources::providers::fetch(target, now).await,
         Target::Extension(ExtensionTarget(source)) => {
             let result = sources::extensions::fetch(source).await;
@@ -1197,7 +1787,26 @@ async fn read(target: &Target) -> ReadOutcome {
 #[codeg_macros::boxed_async]
 pub async fn init(conn: &sea_orm::DatabaseConnection) {
     let settings = settings::load(conn).await;
-    lock().settings = Some(settings);
+    let (claude_cache, raw_cache) = load_claude_cache(conn).await;
+    let now = Utc::now();
+    let mut state = lock();
+    state.settings = Some(settings);
+    state.db_conn = Some(conn.clone());
+    let max_until = now + Duration::seconds(super::backoff::CLAUDE_429_MAX_SECS);
+    state.claude_endpoint_cooldown = claude_cache
+        .endpoint_retry_at
+        .filter(|until| *until > now)
+        .map(|until| ClaudeEndpointCooldown {
+            until: until.min(max_until),
+            set_at: claude_cache
+                .endpoint_retry_set_at
+                .map(|t| t.min(now))
+                .unwrap_or(now),
+            source_id: claude_cache.endpoint_retry_source_id.clone(),
+            source_fingerprint: claude_cache.endpoint_retry_source_fingerprint.clone(),
+        });
+    state.claude_cache = claude_cache;
+    state.last_persisted_claude_cache_json = raw_cache;
 }
 
 #[codeg_macros::boxed_async]
@@ -1283,6 +1892,49 @@ pub async fn codex_binding(
     })
 }
 
+fn maybe_persist_claude_cache_for_binding(
+    state: &mut State,
+    binding: &PassiveBinding,
+    changed: bool,
+) -> Option<(sea_orm::DatabaseConnection, String, u64)> {
+    if changed
+        && state
+            .entries
+            .get(&binding.report_id)
+            .is_some_and(|entry| entry.target.is_claude())
+    {
+        persist_claude_cache_if_changed(state)
+    } else {
+        None
+    }
+}
+
+fn apply_observe_claude(
+    state: &mut State,
+    binding: &PassiveBinding,
+    conversation_id: Option<i32>,
+    info: &Value,
+    now: DateTime<Utc>,
+) -> (bool, Option<(sea_orm::DatabaseConnection, String, u64)>) {
+    let Some(window) = sources::claude::stream_window(info) else {
+        return (false, None);
+    };
+    // A rejection is kept with the conversation that was turned away.
+    let rejected =
+        (info.get("status").and_then(Value::as_str) == Some("rejected")).then_some(conversation_id);
+    // Switched off since the session started — all of it, or this agent.
+    if !state
+        .settings
+        .as_ref()
+        .is_some_and(|s| s.enabled && !s.disabled_agents.contains(&binding.agent))
+    {
+        return (false, None);
+    }
+    let changed = apply_passive(state, binding, window, rejected, false, now);
+    let persist_task = maybe_persist_claude_cache_for_binding(state, binding, changed);
+    (changed, persist_task)
+}
+
 /// A session's `SDKRateLimitInfo`, from a `usage_update` or a failed prompt.
 pub fn observe_claude(
     binding: &PassiveBinding,
@@ -1290,24 +1942,11 @@ pub fn observe_claude(
     info: &Value,
     emitter: &EventEmitter,
 ) {
-    let Some(window) = sources::claude::stream_window(info) else {
-        return;
-    };
-    // A rejection is kept with the conversation that was turned away.
-    let rejected =
-        (info.get("status").and_then(Value::as_str) == Some("rejected")).then_some(conversation_id);
-    let changed = {
+    let (changed, persist_task) = {
         let mut state = lock();
-        // Switched off since the session started — all of it, or this agent.
-        if !state
-            .settings
-            .as_ref()
-            .is_some_and(|s| s.enabled && !s.disabled_agents.contains(&binding.agent))
-        {
-            return;
-        }
-        apply_passive(&mut state, binding, window, rejected, Utc::now())
+        apply_observe_claude(&mut state, binding, conversation_id, info, Utc::now())
     };
+    spawn_persist_claude_cache(persist_task);
     if changed {
         emit(emitter);
     }
@@ -1361,7 +2000,7 @@ fn observe_quota(
     if windows.is_empty() {
         return;
     }
-    let changed = {
+    let (changed, persist_task) = {
         let mut state = lock();
         if !state
             .settings
@@ -1376,10 +2015,12 @@ fn observe_quota(
             let Some(window) = quota_window_for_report(&state, binding, window, now) else {
                 continue;
             };
-            changed |= apply_passive(&mut state, binding, window, None, now);
+            changed |= apply_passive(&mut state, binding, window, None, true, now);
         }
-        changed
+        let persist_task = maybe_persist_claude_cache_for_binding(&mut state, binding, changed);
+        (changed, persist_task)
     };
+    spawn_persist_claude_cache(persist_task);
     if changed {
         emit(emitter);
     }
@@ -1602,17 +2243,17 @@ mod tests {
             }),
         };
         apply_attempt(&mut entry, attempt, &settings, at(0));
-        assert_eq!(entry.report.retry_at, Some(at(300)));
+        assert_eq!(entry.report.retry_at, Some(at(900)));
         match &entry.report.state {
             UsageState::Unavailable {
                 problem: UsageProblem::RateLimited { until },
                 ..
-            } => assert_eq!(*until, at(300)),
+            } => assert_eq!(*until, at(900)),
             other => panic!("{other:?}"),
         }
         // Even a manual refresh waits.
-        assert!(!due(&entry, &settings, at(299), true));
-        assert!(due(&entry, &settings, at(300), true));
+        assert!(!due(&entry, &settings, at(899), true));
+        assert!(due(&entry, &settings, at(900), true));
     }
 
     #[test]
@@ -1625,14 +2266,15 @@ mod tests {
         assert!(due(&entry, &settings, at(60), true));
         assert!(!due(&entry, &settings, at(60), false));
         assert!(due(&entry, &settings, at(600), false));
-        // Claude: five minutes apart at least, fifteen on the schedule.
+        // Claude: five minutes apart at least, thirty on the schedule.
         let mut claude = claude_entry();
         claude.gate.started(at(0));
         apply_attempt(&mut claude, ok(Some("acc"), 1.0), &settings, at(0));
         assert!(!due(&claude, &settings, at(120), true));
         assert!(due(&claude, &settings, at(300), true));
-        assert!(!due(&claude, &settings, at(600), false));
-        assert!(due(&claude, &settings, at(900), false));
+        assert!(!due(&claude, &settings, at(900), false));
+        assert!(!due(&claude, &settings, at(1799), false));
+        assert!(due(&claude, &settings, at(1800), false));
     }
 
     #[test]
@@ -1697,6 +2339,7 @@ mod tests {
             &theirs,
             window("five_hour", 90.0),
             None,
+            false,
             at(10)
         ));
         assert!(apply_passive(
@@ -1704,6 +2347,7 @@ mod tests {
             &ours,
             window("five_hour", 90.0),
             None,
+            false,
             at(10)
         ));
         let report = &state.entries["claude:1"].report;
@@ -1728,6 +2372,7 @@ mod tests {
             &binding,
             window("five_hour", 70.0),
             None,
+            false,
             at(5)
         ));
         assert!(apply_passive(
@@ -1735,6 +2380,7 @@ mod tests {
             &binding,
             window("five_hour", 100.0),
             Some(Some(1)),
+            false,
             at(6)
         ));
         let entry = claude_entry();
@@ -1825,9 +2471,17 @@ mod tests {
             &binding,
             window("five_hour", 100.0),
             Some(Some(1)),
+            false,
             at(110)
         ));
-        assert!(apply_passive(&mut state, &binding, weekly, None, at(110)));
+        assert!(apply_passive(
+            &mut state,
+            &binding,
+            weekly,
+            None,
+            false,
+            at(110)
+        ));
         let entry = state.entries.get_mut("claude:1").unwrap();
         assert_eq!(
             entry
@@ -1880,7 +2534,14 @@ mod tests {
         ]});
         for window in sources::claude::quota_windows(&snapshot) {
             let window = quota_window_for_report(&state, &binding, window, at(100)).unwrap();
-            assert!(apply_passive(&mut state, &binding, window, None, at(100)));
+            assert!(apply_passive(
+                &mut state,
+                &binding,
+                window,
+                None,
+                true,
+                at(100)
+            ));
         }
         let entry = &state.entries["claude:1"];
         assert!(entry.report.rejections.is_empty());
@@ -1923,7 +2584,7 @@ mod tests {
             let mut changed = false;
             for window in sources::codex::quota_windows(&push) {
                 if let Some(window) = quota_window_for_report(state, binding, window, at(100)) {
-                    changed |= apply_passive(state, binding, window, None, at(100));
+                    changed |= apply_passive(state, binding, window, None, true, at(100));
                 }
             }
             changed
@@ -2050,7 +2711,14 @@ mod tests {
         ]});
         for window in sources::claude::quota_windows(&snapshot) {
             let window = quota_window_for_report(&state, &binding, window, at(110)).unwrap();
-            assert!(apply_passive(&mut state, &binding, window, None, at(110)));
+            assert!(apply_passive(
+                &mut state,
+                &binding,
+                window,
+                None,
+                true,
+                at(110)
+            ));
         }
         let entry = state.entries.get_mut("claude:1").unwrap();
         // The answer, taken before the snapshot: more spent, and the Fable row
@@ -2099,7 +2767,14 @@ mod tests {
              "meters": [{"meterId": "seven_day", "usedPercent": 0}]}
         ]}));
         let window = quota_window_for_report(&state, &binding, cached[0].clone(), at(110)).unwrap();
-        assert!(apply_passive(&mut state, &binding, window, None, at(110)));
+        assert!(apply_passive(
+            &mut state,
+            &binding,
+            window,
+            None,
+            true,
+            at(110)
+        ));
         let entry = state.entries.get_mut("claude:1").unwrap();
         let mut answer = ok(Some("acc"), 50.0);
         if let Ok(fetched) = &mut answer.result {
@@ -2152,6 +2827,7 @@ mod tests {
             &binding,
             rejected,
             Some(Some(1)),
+            false,
             at(110)
         ));
         let entry = state.entries.get_mut("claude:1").unwrap();
@@ -2183,6 +2859,7 @@ mod tests {
             &binding,
             window("five_hour", 100.0),
             None,
+            false,
             at(50)
         ));
         state.entries.get_mut("claude:1").unwrap().fetch_started = Some(at(100));
@@ -2192,6 +2869,7 @@ mod tests {
             &binding,
             window("five_hour", 100.0),
             None,
+            false,
             at(110)
         ));
         let entry = state.entries.get_mut("claude:1").unwrap();
@@ -2231,6 +2909,7 @@ mod tests {
                 &binding,
                 window("five_hour", 100.0),
                 Some(Some(1)),
+                false,
                 at(i),
             );
         }
@@ -2320,6 +2999,7 @@ mod tests {
             &binding,
             window("five_hour", 90.0),
             None,
+            false,
             at(0)
         ));
         let unknown = PassiveBinding {
@@ -2331,6 +3011,7 @@ mod tests {
             &unknown,
             window("five_hour", 90.0),
             None,
+            false,
             at(0)
         ));
         assert_eq!(
@@ -2544,7 +3225,14 @@ mod tests {
             report_id: "claude:1".into(),
             fingerprint: Some("fp-1".into()),
         };
-        assert!(apply_passive(&mut state, &binding, window("five_hour", 33.0), None, at(5)));
+        assert!(apply_passive(
+            &mut state,
+            &binding,
+            window("five_hour", 33.0),
+            None,
+            false,
+            at(5)
+        ));
         let updated = state.entries.get("claude:1").unwrap();
         assert!(matches!(updated.report.state, UsageState::Available(_)));
         assert_eq!(updated.report.retry_at, None);
@@ -2579,7 +3267,14 @@ mod tests {
             report_id: "claude:1".into(),
             fingerprint: Some("fp-1".into()),
         };
-        apply_passive(&mut state, &binding, window("five_hour", 40.0), None, at(10));
+        apply_passive(
+            &mut state,
+            &binding,
+            window("five_hour", 40.0),
+            None,
+            false,
+            at(10),
+        );
         let updated = state.entries.get("claude:1").unwrap();
         assert!(matches!(
             updated.report.state,
@@ -2615,5 +3310,879 @@ mod tests {
 
         apply_attempt(&mut entry, ok(Some("fp-1"), 12.0), &settings, at(5));
         assert!(!should_refresh_claude_after_turn(&entry, &settings, at(10)));
+    }
+
+    #[test]
+    fn due_respects_live_at_and_triggers_once_after_window_reset() {
+        let settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+        let mut entry = claude_entry();
+        entry.gate.started(at(0));
+        apply_attempt(&mut entry, ok(Some("acc"), 30.0), &settings, at(0));
+        state.entries.insert("claude:1".into(), entry);
+
+        let binding = PassiveBinding {
+            agent: AgentType::ClaudeCode,
+            report_id: "claude:1".into(),
+            fingerprint: Some("acc".into()),
+        };
+        let mut live_win = window("five_hour", 45.0);
+        live_win.resets_at = Some(at(3600));
+        assert!(apply_passive(
+            &mut state,
+            &binding,
+            live_win,
+            None,
+            true,
+            at(1200)
+        ));
+
+        // 30m after succeeded_at (at(1800)) is skipped because live_at is at(1200).
+        let entry = state.entries.get("claude:1").unwrap();
+        assert!(!due(entry, &settings, at(1800), false));
+        assert!(!due(entry, &settings, at(2999), false));
+        assert!(due(entry, &settings, at(3000), false));
+
+        // Once the window reset passes, an active (>0%) window becomes due before 30m.
+        let mut reset_entry = claude_entry();
+        reset_entry.gate.started(at(0));
+        let mut reset_attempt = ok(Some("acc"), 35.0);
+        if let Ok(fetched) = &mut reset_attempt.result {
+            fetched.figures.windows[0].resets_at = Some(at(2000));
+        }
+        apply_attempt(&mut reset_entry, reset_attempt, &settings, at(0));
+        reset_entry.report.live_at = Some(at(1200));
+        assert!(!due(&reset_entry, &settings, at(1999), false));
+        assert!(due(&reset_entry, &settings, at(2000), false));
+
+        // Refreshing at(2000) clears the unrefreshed-reset trigger even if the
+        // endpoint hasn't rolled the timestamp forward yet.
+        let mut post_reset = ok(Some("acc"), 0.0);
+        if let Ok(fetched) = &mut post_reset.result {
+            fetched.figures.windows[0].resets_at = Some(at(2000));
+        }
+        reset_entry.gate.started(at(2000));
+        apply_attempt(&mut reset_entry, post_reset, &settings, at(2000));
+        assert!(!due(&reset_entry, &settings, at(2300), false));
+    }
+
+    #[test]
+    fn partial_stream_update_does_not_suppress_other_windows_reset_refresh() {
+        let settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+
+        let mut five_hour = window("five_hour", 30.0);
+        five_hour.resets_at = Some(at(18_000));
+        let mut weekly = window("weekly", 100.0);
+        weekly.kind = WindowKind::Weekly;
+        weekly.resets_at = Some(at(2000));
+
+        let mut entry = claude_entry();
+        entry.gate.started(at(0));
+        apply_attempt(
+            &mut entry,
+            Attempt {
+                fingerprint: Some("acc".into()),
+                result: Ok(Fetched {
+                    figures: UsageFigures {
+                        windows: vec![five_hour.clone(), weekly.clone()],
+                        ..UsageFigures::default()
+                    },
+                    account_label: Some("a@example.com".into()),
+                    plan_label: None,
+                }),
+            },
+            &settings,
+            at(0),
+        );
+        state.entries.insert("claude:1".into(), entry);
+
+        let binding = PassiveBinding {
+            agent: AgentType::ClaudeCode,
+            report_id: "claude:1".into(),
+            fingerprint: Some("acc".into()),
+        };
+
+        // After weekly resets at at(2000), a five_hour-only stream update at at(2500) advances
+        // live_at, but weekly stays unrefreshed so due() still triggers an HTTP read.
+        let mut updated_five_hour = five_hour;
+        updated_five_hour.used_percent = 45.0;
+        assert!(apply_passive(
+            &mut state,
+            &binding,
+            updated_five_hour,
+            None,
+            false,
+            at(2500),
+        ));
+        assert!(due(&state.entries["claude:1"], &settings, at(2500), false));
+
+        // Re-sending the identical stale weekly reading (merged == false) does not mark weekly
+        // as refreshed either.
+        assert!(!apply_passive(
+            &mut state,
+            &binding,
+            weekly.clone(),
+            None,
+            true,
+            at(2600),
+        ));
+        assert!(due(&state.entries["claude:1"], &settings, at(2600), false));
+
+        // Persisting + restarting retains passive_window_updates and still sees weekly reset.
+        let cache = build_persisted_claude_cache(&state);
+        let json = serde_json::to_string(&cache).unwrap();
+        let decoded: PersistedClaudeCache = serde_json::from_str(&json).unwrap();
+        let mut restarted = State {
+            claude_cache: decoded,
+            ..State::default()
+        };
+        let mut live_fps = HashMap::new();
+        live_fps.insert("claude:1".into(), Some("acc".into()));
+        sync_entries_with_cache(
+            &mut restarted,
+            vec![found_of(&claude_entry())],
+            &live_fps,
+            at(2600),
+        );
+        assert!(due(&restarted.entries["claude:1"], &settings, at(2600), false));
+
+        // Once weekly itself updates to a new period (or a full HTTP read succeeds), due() resets.
+        let mut rolled_weekly = weekly;
+        rolled_weekly.used_percent = 0.0;
+        rolled_weekly.resets_at = Some(at(604_800));
+        assert!(apply_passive(
+            &mut state,
+            &binding,
+            rolled_weekly,
+            None,
+            true,
+            at(2650),
+        ));
+        assert!(!due(&state.entries["claude:1"], &settings, at(2700), false));
+    }
+
+    #[test]
+    fn full_only_figures_keep_full_read_schedule_despite_passive_updates() {
+        let settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+
+        let mut five_hour = window("five_hour", 30.0);
+        five_hour.resets_at = Some(at(18_000));
+        let balance = crate::usage_limits::model::UsageBalance::new(
+            "extra_usage",
+            "Extra usage",
+            crate::usage_limits::model::BalanceUnit::Currency("USD".into()),
+        );
+
+        let mut entry = claude_entry();
+        entry.gate.started(at(0));
+        apply_attempt(
+            &mut entry,
+            Attempt {
+                fingerprint: Some("acc".into()),
+                result: Ok(Fetched {
+                    figures: UsageFigures {
+                        windows: vec![five_hour.clone()],
+                        balances: vec![balance],
+                        reset_credits: None,
+                    },
+                    account_label: Some("a@example.com".into()),
+                    plan_label: None,
+                }),
+            },
+            &settings,
+            at(0),
+        );
+        state.entries.insert("claude:1".into(), entry);
+
+        let binding = PassiveBinding {
+            agent: AgentType::ClaudeCode,
+            report_id: "claude:1".into(),
+            fingerprint: Some("acc".into()),
+        };
+
+        // Ongoing passive window updates advance live_at, but extra_usage balances cannot be
+        // updated passively so full reads still come due at the 30-minute boundary.
+        let mut live_win = five_hour;
+        live_win.used_percent = 55.0;
+        assert!(apply_passive(
+            &mut state,
+            &binding,
+            live_win,
+            None,
+            true,
+            at(1700),
+        ));
+        assert!(!due(&state.entries["claude:1"], &settings, at(1799), false));
+        assert!(due(&state.entries["claude:1"], &settings, at(1800), false));
+
+        // Codex entries with reset_credits also keep their full-read schedule.
+        let mut codex = codex_entry();
+        codex.gate.started(at(0));
+        apply_attempt(
+            &mut codex,
+            Attempt {
+                fingerprint: Some("codex-fp".into()),
+                result: Ok(Fetched {
+                    figures: UsageFigures {
+                        windows: vec![window("five_hour", 20.0)],
+                        balances: Vec::new(),
+                        reset_credits: Some(2),
+                    },
+                    account_label: None,
+                    plan_label: None,
+                }),
+            },
+            &settings,
+            at(0),
+        );
+        codex.report.live_at = Some(at(550));
+        assert!(!due(&codex, &settings, at(599), false));
+        assert!(due(&codex, &settings, at(600), false));
+    }
+
+    #[test]
+    fn quota_snapshot_recovers_rate_limited_display_while_preserving_http_backoff() {
+        let settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+        let mut entry = claude_entry();
+        entry.gate.started(at(0));
+        apply_attempt(&mut entry, ok(Some("fp-1"), 35.0), &settings, at(0));
+        entry.gate.started(at(1800));
+        apply_attempt(
+            &mut entry,
+            Attempt {
+                fingerprint: Some("fp-1".into()),
+                result: Err(Failure {
+                    problem: UsageProblem::Failed {
+                        message: "rate limited".into(),
+                    },
+                    retry_after_secs: 0,
+                    claude_rate_limited: true,
+                }),
+            },
+            &settings,
+            at(1800),
+        );
+        assert_eq!(entry.report.retry_at, Some(at(2700)));
+        state.entries.insert("claude:1".into(), entry);
+
+        let binding = PassiveBinding {
+            agent: AgentType::ClaudeCode,
+            report_id: "claude:1".into(),
+            fingerprint: Some("fp-1".into()),
+        };
+        // Even identical figures from a live `quota/status_update` snapshot promote
+        // the UI out of `RateLimited` while preserving the HTTP gate cooldown.
+        assert!(apply_passive(
+            &mut state,
+            &binding,
+            window("five_hour", 35.0),
+            None,
+            true,
+            at(1900)
+        ));
+        let entry = &state.entries["claude:1"];
+        assert!(matches!(entry.report.state, UsageState::Available(_)));
+        assert_eq!(entry.report.live_at, Some(at(1900)));
+        assert_eq!(entry.report.retry_at, Some(at(2700)));
+        assert_eq!(entry.gate.retry_at, Some(at(2700)));
+        assert_eq!(entry.gate.claude_429_strikes(), 1);
+        assert!(!due(entry, &settings, at(2699), false));
+        assert!(!due(entry, &settings, at(2699), true));
+        assert!(due(entry, &settings, at(2700), true));
+    }
+
+    fn pi_found(id: &str, uses_claude: bool) -> Discovered {
+        Discovered {
+            id: id.into(),
+            source: UsageSource::Pi,
+            target: Target::Pi {
+                location: PiLocation {
+                    agent_dir: PathBuf::from("/h/.pi/agent"),
+                },
+                uses_claude,
+            },
+            refresh: RefreshMode::Auto,
+            provider_name: None,
+            agents: vec![AgentType::Pi],
+        }
+    }
+
+    #[test]
+    fn claude_429_propagates_to_claude_pi_but_excludes_codex_only_pi() {
+        let settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+        let mut claude = claude_entry();
+        claude.gate.started(at(0));
+        claude.fetch_started = Some(at(0));
+        state.entries.insert("claude:1".into(), claude);
+        state
+            .entries
+            .insert("pi:mixed".into(), Entry::new(pi_found("pi:mixed", true)));
+        state
+            .entries
+            .insert("pi:codex".into(), Entry::new(pi_found("pi:codex", false)));
+        state.entries.insert("codex:1".into(), codex_entry());
+
+        assert!(apply_fold_read(
+            &mut state,
+            "claude:1",
+            &claude_entry().target,
+            0,
+            Some((
+                Attempt {
+                    fingerprint: Some("fp-1".into()),
+                    result: Err(Failure {
+                        problem: UsageProblem::Failed {
+                            message: "rate limited".into(),
+                        },
+                        retry_after_secs: 0,
+                        claude_rate_limited: true,
+                    }),
+                },
+                None,
+            )),
+            &settings,
+            at(0),
+        ));
+
+        let pi_mixed = &state.entries["pi:mixed"];
+        assert_eq!(pi_mixed.gate.retry_at, Some(at(900)));
+        assert_eq!(pi_mixed.report.retry_at, Some(at(900)));
+        assert_eq!(pi_mixed.gate.claude_429_strikes(), 0);
+        assert!(!due(pi_mixed, &settings, at(899), true));
+        assert!(due(pi_mixed, &settings, at(900), true));
+
+        let pi_codex = &state.entries["pi:codex"];
+        assert_eq!(pi_codex.gate.retry_at, None);
+        assert_eq!(pi_codex.report.retry_at, None);
+        assert!(due(pi_codex, &settings, at(10), false));
+        assert!(due(pi_codex, &settings, at(10), true));
+
+        let codex = &state.entries["codex:1"];
+        assert_eq!(codex.gate.retry_at, None);
+        assert!(due(codex, &settings, at(10), false));
+
+        // Newly discovered Anthropic Pi inherits the cooldown; Codex-only Pi does not.
+        sync_entries_with_cache(
+            &mut state,
+            vec![pi_found("pi:mixed2", true), pi_found("pi:codex2", false)],
+            &HashMap::new(),
+            at(100),
+        );
+        let pi_mixed2 = &state.entries["pi:mixed2"];
+        assert_eq!(pi_mixed2.gate.retry_at, Some(at(900)));
+        assert_eq!(pi_mixed2.report.retry_at, Some(at(900)));
+        assert!(!due(pi_mixed2, &settings, at(899), true));
+
+        let pi_codex2 = &state.entries["pi:codex2"];
+        assert_eq!(pi_codex2.gate.retry_at, None);
+        assert!(due(pi_codex2, &settings, at(100), true));
+
+        // Transitioning Pi off Anthropic clears the Claude cooldown; adding Anthropic inherits it.
+        sync_entries_with_cache(
+            &mut state,
+            vec![pi_found("pi:mixed2", false), pi_found("pi:codex2", true)],
+            &HashMap::new(),
+            at(120),
+        );
+        let dropped_claude = &state.entries["pi:mixed2"];
+        assert_eq!(dropped_claude.gate.retry_at, None);
+        assert_eq!(dropped_claude.report.retry_at, None);
+        assert!(due(dropped_claude, &settings, at(120), true));
+
+        let added_claude = &state.entries["pi:codex2"];
+        assert_eq!(added_claude.gate.retry_at, Some(at(900)));
+        assert_eq!(added_claude.report.retry_at, Some(at(900)));
+        assert!(!due(added_claude, &settings, at(899), true));
+    }
+
+    #[test]
+    fn concurrent_sibling_or_codex_only_pi_success_preserves_newer_claude_cooldown() {
+        let settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+
+        let mut claude1 = claude_entry();
+        claude1.report.id = "claude:1".into();
+        claude1.gate.started(at(0));
+        claude1.fetch_started = Some(at(0));
+
+        let mut claude2 = Entry::new(Discovered {
+            id: "claude:2".into(),
+            source: UsageSource::Claude,
+            target: Target::Claude(ClaudeLocation {
+                config_dir: PathBuf::from("/h/.claude-2"),
+                global_config: PathBuf::from("/h/.claude-2.json"),
+                keychain_service: "Claude Code-credentials".into(),
+                keychain_account: "u2".into(),
+            }),
+            refresh: RefreshMode::Auto,
+            provider_name: None,
+            agents: vec![AgentType::ClaudeCode],
+        });
+        claude2.gate.started(at(0));
+        claude2.fetch_started = Some(at(0));
+
+        let mut pi_codex = Entry::new(pi_found("pi:codex", false));
+        pi_codex.gate.started(at(0));
+        pi_codex.fetch_started = Some(at(0));
+
+        let claude1_target = claude1.target.clone();
+        let claude2_target = claude2.target.clone();
+        let pi_codex_target = pi_codex.target.clone();
+        state.entries.insert("claude:1".into(), claude1);
+        state.entries.insert("claude:2".into(), claude2);
+        state.entries.insert("pi:codex".into(), pi_codex);
+
+        // 1. claude:1 hits 429 at at(10), setting endpoint cooldown until at(910).
+        assert!(apply_fold_read(
+            &mut state,
+            "claude:1",
+            &claude1_target,
+            0,
+            Some((
+                Attempt {
+                    fingerprint: Some("fp-a".into()),
+                    result: Err(Failure {
+                        problem: UsageProblem::Failed {
+                            message: "rate limited".into(),
+                        },
+                        retry_after_secs: 0,
+                        claude_rate_limited: true,
+                    }),
+                },
+                None,
+            )),
+            &settings,
+            at(10),
+        ));
+
+        // 2. Concurrent claude:2 (different login, started at at(0) <= at(10)) finishes
+        //    with Ok at at(20). Figures update, but both shared cooldown and claude:2's
+        //    propagated wait stay intact.
+        assert!(apply_fold_read(
+            &mut state,
+            "claude:2",
+            &claude2_target,
+            0,
+            Some((ok(Some("fp-b"), 18.0), None)),
+            &settings,
+            at(20),
+        ));
+        assert_eq!(active_claude_endpoint_until(&state, at(20)), Some(at(910)));
+        let c2 = &state.entries["claude:2"];
+        assert!(matches!(c2.report.state, UsageState::Available(_)));
+        assert_eq!(c2.gate.retry_at, Some(at(910)));
+        assert_eq!(c2.report.retry_at, Some(at(910)));
+        assert!(!due(c2, &settings, at(909), true));
+
+        // 3. Codex-only Pi read does not trigger Claude cache writes or clear cooldown.
+        assert!(!apply_fold_read(
+            &mut state,
+            "pi:codex",
+            &pi_codex_target,
+            0,
+            Some((ok(Some("fp-pi-codex"), 25.0), None)),
+            &settings,
+            at(25),
+        ));
+        assert_eq!(active_claude_endpoint_until(&state, at(25)), Some(at(910)));
+
+        let cache = build_persisted_claude_cache(&state);
+        assert_eq!(cache.endpoint_retry_at, Some(at(910)));
+        assert!(!cache.entries.contains_key("pi:codex"));
+
+        // 4. After cooldown expires, claude:1 starts strictly after at(10) and succeeds,
+        //    clearing the endpoint cooldown.
+        let c1 = state.entries.get_mut("claude:1").unwrap();
+        c1.gate.started(at(910));
+        c1.fetch_started = Some(at(910));
+        assert!(apply_fold_read(
+            &mut state,
+            "claude:1",
+            &claude1_target,
+            0,
+            Some((ok(Some("fp-a"), 12.0), None)),
+            &settings,
+            at(915),
+        ));
+        assert_eq!(active_claude_endpoint_until(&state, at(915)), None);
+        assert!(state.claude_endpoint_cooldown.is_none());
+    }
+
+    #[test]
+    fn concurrent_failed_claude_read_preserves_shared_cooldown() {
+        let settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+
+        let mut claude1 = claude_entry();
+        claude1.report.id = "claude:1".into();
+        claude1.gate.started(at(0));
+        claude1.fetch_started = Some(at(0));
+
+        let mut claude2 = Entry::new(Discovered {
+            id: "claude:2".into(),
+            source: UsageSource::Claude,
+            target: Target::Claude(ClaudeLocation {
+                config_dir: PathBuf::from("/h/.claude-2"),
+                global_config: PathBuf::from("/h/.claude-2.json"),
+                keychain_service: "Claude Code-credentials".into(),
+                keychain_account: "u2".into(),
+            }),
+            refresh: RefreshMode::Auto,
+            provider_name: None,
+            agents: vec![AgentType::ClaudeCode],
+        });
+        claude2.gate.started(at(0));
+        claude2.fetch_started = Some(at(0));
+
+        let mut claude3 = Entry::new(Discovered {
+            id: "claude:3".into(),
+            source: UsageSource::Claude,
+            target: Target::Claude(ClaudeLocation {
+                config_dir: PathBuf::from("/h/.claude-3"),
+                global_config: PathBuf::from("/h/.claude-3.json"),
+                keychain_service: "Claude Code-credentials".into(),
+                keychain_account: "u3".into(),
+            }),
+            refresh: RefreshMode::Auto,
+            provider_name: None,
+            agents: vec![AgentType::ClaudeCode],
+        });
+        claude3.gate.started(at(0));
+        claude3.fetch_started = Some(at(0));
+
+        let claude1_target = claude1.target.clone();
+        let claude2_target = claude2.target.clone();
+        let claude3_target = claude3.target.clone();
+        state.entries.insert("claude:1".into(), claude1);
+        state.entries.insert("claude:2".into(), claude2);
+        state.entries.insert("claude:3".into(), claude3);
+
+        // claude:1 returns 429 at at(10), setting shared cooldown until at(910).
+        assert!(apply_fold_read(
+            &mut state,
+            "claude:1",
+            &claude1_target,
+            0,
+            Some((
+                Attempt {
+                    fingerprint: Some("fp-a".into()),
+                    result: Err(Failure {
+                        problem: UsageProblem::Failed {
+                            message: "rate limited".into(),
+                        },
+                        retry_after_secs: 0,
+                        claude_rate_limited: true,
+                    }),
+                },
+                None,
+            )),
+            &settings,
+            at(10),
+        ));
+
+        // Concurrent claude:2 fails with HTTP 500 at at(20) — its shorter 30s backoff must
+        // not overwrite the active at(910) shared cooldown.
+        assert!(apply_fold_read(
+            &mut state,
+            "claude:2",
+            &claude2_target,
+            0,
+            Some((
+                Attempt {
+                    fingerprint: Some("fp-b".into()),
+                    result: Err(Failure::failed("HTTP 500")),
+                },
+                None,
+            )),
+            &settings,
+            at(20),
+        ));
+        let c2 = &state.entries["claude:2"];
+        assert_eq!(c2.gate.retry_at, Some(at(910)));
+        assert_eq!(c2.report.retry_at, Some(at(910)));
+        assert!(!due(c2, &settings, at(909), false));
+        assert!(!due(c2, &settings, at(909), true));
+
+        // Concurrent claude:3 failing with a local Expired miss also stays gated until at(910).
+        assert!(!apply_fold_read(
+            &mut state,
+            "claude:3",
+            &claude3_target,
+            0,
+            Some((
+                Attempt {
+                    fingerprint: Some("fp-c".into()),
+                    result: Err(Failure::new(UsageProblem::Expired {
+                        expires_at: Some(at(10)),
+                        refreshed_by: AgentType::ClaudeCode,
+                    })),
+                },
+                None,
+            )),
+            &settings,
+            at(25),
+        ));
+        let c3 = &state.entries["claude:3"];
+        assert_eq!(c3.gate.retry_at, Some(at(910)));
+        assert_eq!(c3.report.retry_at, Some(at(910)));
+        assert!(!due(c3, &settings, at(909), true));
+        assert!(!should_refresh_claude_after_turn(c3, &settings, at(909)));
+    }
+
+    #[test]
+    fn claude_cache_roundtrip_hydrates_figures_and_active_backoff_and_drops_mismatched_login() {
+        let settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+        let mut claude = claude_entry();
+        claude.gate.started(at(500));
+        apply_attempt(&mut claude, ok(Some("fp-1"), 42.0), &settings, at(500));
+        claude.gate.started(at(1000));
+        apply_attempt(
+            &mut claude,
+            Attempt {
+                fingerprint: Some("fp-1".into()),
+                result: Err(Failure {
+                    problem: UsageProblem::Failed {
+                        message: "rate limited".into(),
+                    },
+                    retry_after_secs: 0,
+                    claude_rate_limited: true,
+                }),
+            },
+            &settings,
+            at(1000),
+        );
+        state.entries.insert("claude:1".into(), claude);
+        propagate_claude_endpoint_wait(&mut state, "claude:1", Some("fp-1".into()), at(1900), at(1000));
+
+        let cache = build_persisted_claude_cache(&state);
+        let json = serde_json::to_string(&cache).unwrap();
+        assert!(!json.contains("sk-ant"));
+        let decoded: PersistedClaudeCache = serde_json::from_str(&json).unwrap();
+
+        let cooldown_from = |c: &PersistedClaudeCache| {
+            c.endpoint_retry_at.map(|until| ClaudeEndpointCooldown {
+                until,
+                set_at: c.endpoint_retry_set_at.unwrap_or(at(1000)),
+                source_id: c.endpoint_retry_source_id.clone(),
+                source_fingerprint: c.endpoint_retry_source_fingerprint.clone(),
+            })
+        };
+
+        // Matching login at(1100): restores cached RateLimited + figures + gate.
+        let mut restored_state = State {
+            claude_cache: decoded.clone(),
+            claude_endpoint_cooldown: cooldown_from(&decoded),
+            ..State::default()
+        };
+        let mut live_fps = HashMap::new();
+        live_fps.insert("claude:1".into(), Some("fp-1".into()));
+        sync_entries_with_cache(
+            &mut restored_state,
+            vec![found_of(&claude_entry())],
+            &live_fps,
+            at(1100),
+        );
+        let restored = &restored_state.entries["claude:1"];
+        assert_eq!(restored.fingerprint.as_deref(), Some("fp-1"));
+        assert_eq!(restored.report.account_label.as_deref(), Some("a@example.com"));
+        assert_eq!(restored.report.retry_at, Some(at(1900)));
+        assert_eq!(restored.gate.retry_at, Some(at(1900)));
+        assert_eq!(restored.gate.claude_429_strikes(), 1);
+        assert!(!due(restored, &settings, at(1899), true));
+        match &restored.report.state {
+            UsageState::Unavailable {
+                problem: UsageProblem::RateLimited { until },
+                last: Some(last),
+            } => {
+                assert_eq!(*until, at(1900));
+                assert_eq!(last.windows[0].used_percent, 42.0);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // If a live snapshot pushed after checked_at promoted to Available, restart keeps Available + gate.
+        let mut promoted_cache = decoded.clone();
+        if let Some(item) = promoted_cache.entries.get_mut("claude:1") {
+            item.live_at = Some(at(1050));
+            item.rate_limited_until = None;
+        }
+        let mut live_state = State {
+            claude_cache: promoted_cache,
+            claude_endpoint_cooldown: cooldown_from(&decoded),
+            ..State::default()
+        };
+        sync_entries_with_cache(
+            &mut live_state,
+            vec![found_of(&claude_entry())],
+            &live_fps,
+            at(1100),
+        );
+        let live_restored = &live_state.entries["claude:1"];
+        assert!(matches!(live_restored.report.state, UsageState::Available(_)));
+        assert_eq!(live_restored.report.live_at, Some(at(1050)));
+        assert_eq!(live_restored.gate.retry_at, Some(at(1900)));
+        assert!(!due(live_restored, &settings, at(1899), true));
+
+        // Mismatched login drops figures/labels/state while retaining endpoint wait.
+        let mut mismatched_state = State {
+            claude_cache: decoded.clone(),
+            claude_endpoint_cooldown: Some(ClaudeEndpointCooldown {
+                until: at(1900),
+                set_at: at(1000),
+                source_id: Some("claude:1".into()),
+                source_fingerprint: Some("fp-1".into()),
+            }),
+            ..State::default()
+        };
+        let mut other_fps = HashMap::new();
+        other_fps.insert("claude:1".into(), Some("fp-other".into()));
+        sync_entries_with_cache(
+            &mut mismatched_state,
+            vec![found_of(&claude_entry())],
+            &other_fps,
+            at(1100),
+        );
+        let mismatched = &mismatched_state.entries["claude:1"];
+        assert_eq!(mismatched.report.state, UsageState::NotFetched);
+        assert_eq!(mismatched.report.account_label, None);
+        assert_eq!(mismatched.report.succeeded_at, None);
+        assert_eq!(mismatched.report.live_at, None);
+        assert_eq!(mismatched.fingerprint, None);
+        assert_eq!(mismatched.gate.retry_at, Some(at(1900)));
+        assert!(!due(mismatched, &settings, at(1899), true));
+
+        // Verified signed-out login (Some(None)) also drops cached figures while retaining gate.
+        let mut signed_out_state = State {
+            claude_cache: decoded,
+            claude_endpoint_cooldown: Some(ClaudeEndpointCooldown {
+                until: at(1900),
+                set_at: at(1000),
+                source_id: Some("claude:1".into()),
+                source_fingerprint: Some("fp-1".into()),
+            }),
+            ..State::default()
+        };
+        let mut signed_out_fps = HashMap::new();
+        signed_out_fps.insert("claude:1".into(), None);
+        sync_entries_with_cache(
+            &mut signed_out_state,
+            vec![found_of(&claude_entry())],
+            &signed_out_fps,
+            at(1100),
+        );
+        let signed_out = &signed_out_state.entries["claude:1"];
+        assert_eq!(signed_out.report.state, UsageState::NotFetched);
+        assert_eq!(signed_out.report.account_label, None);
+        assert_eq!(signed_out.fingerprint, None);
+        assert_eq!(signed_out.gate.retry_at, Some(at(1900)));
+        assert!(!due(signed_out, &settings, at(1899), true));
+
+        // Cache pruning enforces CLAUDE_CACHE_MAX_ENTRIES.
+        let mut crowded = State::default();
+        for i in 0..(CLAUDE_CACHE_MAX_ENTRIES + 3) {
+            let mut item = claude_entry();
+            item.report.id = format!("claude:{i}");
+            item.report.checked_at = Some(at(i as i64 * 10));
+            item.fingerprint = Some(format!("fp-{i}"));
+            crowded.entries.insert(item.report.id.clone(), item);
+        }
+        let pruned = build_persisted_claude_cache(&crowded);
+        assert_eq!(pruned.entries.len(), CLAUDE_CACHE_MAX_ENTRIES);
+        assert!(!pruned.entries.contains_key("claude:0"));
+        assert!(pruned.entries.contains_key("claude:10"));
+    }
+
+    #[test]
+    fn hydrate_resets_expired_or_mismatched_strikes_and_clamps_skewed_cooldowns() {
+        let cached = PersistedClaudeEntry {
+            fingerprint: Some("fp-1".into()),
+            figures: None,
+            account_label: None,
+            plan_label: None,
+            checked_at: Some(at(100)),
+            succeeded_at: Some(at(100)),
+            live_at: Some(at(150)),
+            last_attempt: Some(at(10_000)),
+            retry_at: Some(at(200)),
+            claude_429_strikes: 4,
+            rate_limited_until: Some(at(200)),
+            passive_window_updates: BTreeMap::new(),
+        };
+
+        // Expired retry_at resets strikes back to 0.
+        let mut expired_entry = claude_entry();
+        hydrate_claude_entry(&mut expired_entry, &cached, Some(Some("fp-1")), None, at(300));
+        assert_eq!(expired_entry.gate.claude_429_strikes(), 0);
+        assert_eq!(expired_entry.gate.last_attempt, None);
+
+        // Far-future cached retry_at / endpoint_retry_at get clamped to max cooldown window.
+        let skewed_cached = PersistedClaudeEntry {
+            retry_at: Some(at(100_000)),
+            rate_limited_until: Some(at(100_000)),
+            ..cached.clone()
+        };
+        let mut skewed_entry = claude_entry();
+        hydrate_claude_entry(
+            &mut skewed_entry,
+            &skewed_cached,
+            Some(Some("fp-1")),
+            Some(at(100_000)),
+            at(1000),
+        );
+        let max_expected = at(1000 + super::super::backoff::CLAUDE_429_MAX_SECS);
+        assert_eq!(skewed_entry.gate.retry_at, Some(max_expected));
+        assert_eq!(skewed_entry.report.retry_at, Some(max_expected));
+        assert_eq!(skewed_entry.gate.claude_429_strikes(), 4);
+
+        // Mismatched login does not carry over previous login's strikes.
+        let mut switched_entry = claude_entry();
+        hydrate_claude_entry(
+            &mut switched_entry,
+            &skewed_cached,
+            Some(Some("fp-other")),
+            None,
+            at(1000),
+        );
+        assert_eq!(switched_entry.gate.claude_429_strikes(), 0);
+    }
+
+    #[test]
+    fn observe_claude_updates_cache_snapshot_like_observe_quota() {
+        let binding = PassiveBinding {
+            agent: AgentType::ClaudeCode,
+            report_id: "claude:1".into(),
+            fingerprint: Some("fp-1".into()),
+        };
+        let mut state = State {
+            settings: Some(UsageLimitsSettings::default()),
+            ..State::default()
+        };
+        let mut entry = claude_entry();
+        entry.fingerprint = Some("fp-1".into());
+        state.entries.insert("claude:1".into(), entry);
+        let payload = serde_json::json!({
+            "rateLimitType": "five_hour",
+            "utilization": 0.5,
+            "resetsAt": 1_800_003_600
+        });
+        let (changed, _persist_task) =
+            apply_observe_claude(&mut state, &binding, None, &payload, at(100));
+        assert!(changed);
+        let cache = build_persisted_claude_cache(&state);
+        let saved = cache.entries.get("claude:1").expect("cached entry updated");
+        assert!(saved.live_at.is_some());
+        assert_eq!(
+            saved
+                .figures
+                .as_ref()
+                .and_then(|f| f.windows.first())
+                .map(|w| w.used_percent),
+            Some(50.0)
+        );
     }
 }

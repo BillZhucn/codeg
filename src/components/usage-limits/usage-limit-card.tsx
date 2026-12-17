@@ -30,6 +30,7 @@ import type {
 import {
   figuresOf,
   formatMoney,
+  latestTimestamp,
   maskAccount,
   orderWindows,
   resetPhrase,
@@ -531,14 +532,15 @@ export function UsageLimitCard({
   const live =
     report.live_at !== null && now - Date.parse(report.live_at) < LIVE_FOR_MS
   const agentNames = report.agents.map(getAgentLabel).join(t("agentSeparator"))
-  const checkedAt = report.live_at ?? report.succeeded_at ?? report.checked_at
+  const checkedAt =
+    latestTimestamp(report.live_at, report.succeeded_at) ?? report.checked_at
   const windows = figures ? orderWindows(figures.windows) : []
   const extra = figures?.balances.find((b) => b.id === "extra_usage")
 
   let note: { text: string; tone: "amber" | "gray" } | null = null
   if (report.state.kind === "unavailable") {
     const base = problemText(report.state.problem, now)
-    const lastAt = report.succeeded_at ?? report.live_at
+    const lastAt = latestTimestamp(report.succeeded_at, report.live_at)
     note = {
       text:
         stale && lastAt

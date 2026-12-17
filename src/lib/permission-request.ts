@@ -188,6 +188,10 @@ const FILE_PATH_KEYS = [
   "target_file",
   "targetFile",
   "TargetFile",
+  "AbsolutePath",
+  "absolute_path",
+  "DirectoryPath",
+  "SearchPath",
 ] as const
 
 const DIRECT_EDIT_TEXT_KEYS = [
@@ -1125,7 +1129,14 @@ function collectExtraInputFields({
       if (modeTarget !== null && isKeyInList(MODE_TARGET_KEYS, topKey)) {
         return false
       }
-      if (url !== null && topKey === "url" && trimmedValue === url) {
+      if (
+        url !== null &&
+        (topKey === "url" ||
+          topKey === "Url" ||
+          topKey === "uri" ||
+          topKey === "href") &&
+        trimmedValue === url
+      ) {
         return false
       }
       if (query !== null && topKey === "query" && trimmedValue === query) {
@@ -1249,7 +1260,8 @@ export function parsePermissionToolCall(
   const modeTarget = pickString(rawInputObj, MODE_TARGET_KEYS) ?? null
 
   const url =
-    pickString(rawInputObj, ["url"]) ?? pickString(toolCallObj, ["url"])
+    pickString(rawInputObj, ["Url", "url", "uri", "href"]) ??
+    pickString(toolCallObj, ["Url", "url", "uri", "href"])
   const query =
     pickString(rawInputObj, ["query"]) ?? pickString(toolCallObj, ["query"])
   const prompt =
@@ -1578,9 +1590,29 @@ const SUBCOMMAND_CLIS = new Set([
   "rustup",
   "pip",
   "uv",
-  "python",
-  "python3",
-  "agy",
+])
+
+/**
+ * Sub-commands that run arbitrary code or programs (`uv run <script>`,
+ * `docker run <image>`): a `command(<cli> <sub>)` prefix would allow anything,
+ * so only the exact command is suggested for them.
+ */
+const BROAD_SUBCOMMANDS = new Set([
+  "uv run",
+  "uv tool",
+  "npm exec",
+  "npm x",
+  "pnpm exec",
+  "pnpm dlx",
+  "yarn dlx",
+  "yarn exec",
+  "docker run",
+  "docker exec",
+  "kubectl exec",
+  "kubectl run",
+  "go run",
+  "cargo run",
+  "gh extension",
 ])
 
 function sanitizeRuleArg(value: string): string | null {
@@ -1600,6 +1632,82 @@ function commandBaseName(token: string): string {
   const normalized = token.replace(/\\/g, "/")
   const base = normalized.split("/").pop() ?? normalized
   return base.replace(/\.(exe|cmd|bat)$/i, "")
+}
+
+/**
+ * Shells, interpreters and launchers. `command(<one of these>)` would allow
+ * any script or nested command they are given, so it is never suggested.
+ */
+const BROAD_EXECUTABLES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "fish",
+  "pwsh",
+  "powershell",
+  "cmd",
+  "wsl",
+  "env",
+  "sudo",
+  "xargs",
+  "python",
+  "python3",
+  "py",
+  "node",
+  "deno",
+  "bun",
+  "ruby",
+  "perl",
+  "php",
+  "npx",
+  "pnpx",
+  "bunx",
+  "uvx",
+  "ash",
+  "mksh",
+  "eval",
+  "exec",
+  "iex",
+  "invoke-expression",
+  "invoke-command",
+  "start-process",
+  "command",
+  "nohup",
+  "setsid",
+  "timeout",
+  "watch",
+  "doas",
+  "su",
+  "runas",
+  "pythonw",
+  "tsx",
+  "ts-node",
+  "agy",
+  "codex",
+  "claude",
+  "gemini",
+])
+
+/**
+ * The executable as a rule must name it. Codeg's allow matching compares the
+ * executable word itself: a bare `git` only matches a bare `git`, and
+ * `C:\Tools\git.exe` only matches that path. So a path-qualified executable
+ * keeps its path (forward slashes, quoted when it contains spaces).
+ */
+function ruleExecutable(token: string): string | null {
+  if (!/[\\/]/.test(token)) {
+    return /["'`$()]/.test(token) ? null : commandBaseName(token)
+  }
+  const slashed = token.replace(/\\/g, "/")
+  if (/["'`$()]/.test(slashed)) return null
+  return /\s/.test(slashed) ? `"${slashed}"` : slashed
+}
+
+/** PowerShell treats U+2018–U+201E as quotes; POSIX shells do not. */
+function hasTypographicQuote(command: string): boolean {
+  return /[\u2018-\u201e]/.test(command)
 }
 
 function extractMcpRuleTarget(
@@ -1673,15 +1781,17 @@ function extractMcpRuleTarget(
 function tokenizeShellWords(command: string): {
   tokens: string[]
   quoted: boolean[]
+  /** Offset in `command` just past each token, including a closing quote. */
+  ends: number[]
 } {
   const tokens: string[] = []
   const quoted: boolean[] = []
+  const ends: number[] = []
   let i = 0
   while (i < command.length) {
     while (i < command.length && /\s/.test(command[i])) i += 1
     if (i >= command.length) break
     const quote = command[i] === '"' || command[i] === "'" ? command[i] : null
-    quoted.push(quote !== null)
     let token = ""
     if (quote) {
       i += 1
@@ -1709,31 +1819,73 @@ function tokenizeShellWords(command: string): {
         i += 1
       }
     }
-    if (token) tokens.push(token)
+    if (token) {
+      tokens.push(token)
+      quoted.push(quote !== null)
+      ends.push(i)
+    }
   }
-  return { tokens, quoted }
+  return { tokens, quoted, ends }
 }
 
-function hasUnquotedShellMetachars(command: string): boolean {
+function isShellVarStart(ch: string): boolean {
+  if (!ch) return false
+  return /^[A-Za-z0-9_{(@*#?\-$!]$/.test(ch)
+}
+
+function hasShellMetacharsMode(
+  command: string,
+  posixEscapes: boolean
+): boolean {
   let inSingle = false
+  let inAnsiSingle = false
   let inDouble = false
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i]
+    if (inAnsiSingle) {
+      if (ch === "\\") {
+        if (i + 1 >= command.length) return true
+        i += 1
+        continue
+      }
+      if (ch === "'") inAnsiSingle = false
+      continue
+    }
     if (inSingle) {
-      if (ch === "'") inSingle = false
+      if (ch === "'") {
+        // PowerShell escapes literal single quotes inside '...' as ''.
+        if (!posixEscapes && command[i + 1] === "'") {
+          i += 1
+          continue
+        }
+        inSingle = false
+      }
       continue
     }
     if (inDouble) {
-      if (ch === "\\" && i + 1 < command.length) {
+      if (posixEscapes && ch === "\\") {
+        if (i + 1 >= command.length) return true
         i += 1
         continue
       }
       if (ch === '"') {
         inDouble = false
-      } else if (ch === "`" || (ch === "$" && command[i + 1] === "(")) {
+      } else if (
+        ch === "`" ||
+        (ch === "$" && isShellVarStart(command[i + 1] ?? ""))
+      ) {
         return true
       }
       continue
+    }
+    if (posixEscapes && ch === "\\") {
+      const next = command[i + 1]
+      if (!next || next === "\n" || next === "\r") return true
+      i += 1
+      continue
+    }
+    if (posixEscapes && ch === "$" && command[i + 1] === "'") {
+      return true
     }
     if (ch === "'") {
       inSingle = true
@@ -1746,17 +1898,31 @@ function hasUnquotedShellMetachars(command: string): boolean {
       ch === ">" ||
       ch === "<" ||
       ch === "`" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "{" ||
+      ch === "}" ||
+      ch === "*" ||
+      ch === "?" ||
+      ch === "[" ||
+      ch === "]" ||
       ch === "\n" ||
       ch === "\r"
     ) {
       return true
-    } else if (ch === "$" && command[i + 1] === "(") {
+    } else if (ch === "$" && isShellVarStart(command[i + 1] ?? "")) {
       return true
-    } else if (ch === "\\" && i + 1 < command.length) {
-      i += 1
     }
   }
-  return false
+  // An unclosed quote is unsafe: shells disagree on where it ends.
+  return inSingle || inAnsiSingle || inDouble
+}
+
+function hasUnquotedShellMetachars(command: string): boolean {
+  return (
+    hasShellMetacharsMode(command, true) ||
+    hasShellMetacharsMode(command, false)
+  )
 }
 
 function unwrapSingleShellWrapper(command: string): string | null {
@@ -1779,7 +1945,19 @@ function unwrapSingleShellWrapper(command: string): string | null {
         flag === "-executionpolicy" ||
         flag === "-ep" ||
         flag === "-inputformat" ||
-        flag === "-outputformat"
+        flag === "-if" ||
+        flag === "-outputformat" ||
+        flag === "-of" ||
+        flag === "-windowstyle" ||
+        flag === "-w" ||
+        flag === "-version" ||
+        flag === "-v" ||
+        flag === "-custompipename" ||
+        flag === "-workingdirectory" ||
+        flag === "-wd" ||
+        flag === "-settingsfile" ||
+        flag === "-configurationname" ||
+        flag === "-configurationfile"
       ) {
         idx += 2
         continue
@@ -1873,7 +2051,7 @@ export function suggestAntigravityPermissionRules(
   const out: AntigravityRuleSuggestion[] = []
   const seen = new Set<string>()
 
-  if (!resolved.command && resolved.fileChanges.length === 0) {
+  if (!resolved.command) {
     const mcpTarget = extractMcpRuleTarget(
       toolCallObj,
       rawInputObj,
@@ -1896,7 +2074,13 @@ export function suggestAntigravityPermissionRules(
 
   if (resolved.command) {
     const rawTrimmed = resolved.command.trim()
-    if (!rawTrimmed || hasUnquotedShellMetachars(rawTrimmed)) {
+    // Codeg never auto-allows a command with typographic quotes, so a rule
+    // suggested for one would never apply.
+    if (
+      !rawTrimmed ||
+      hasUnquotedShellMetachars(rawTrimmed) ||
+      hasTypographicQuote(rawTrimmed)
+    ) {
       return out
     }
     const effective = unwrapCommandForSuggestion(rawTrimmed)
@@ -1908,18 +2092,17 @@ export function suggestAntigravityPermissionRules(
     ) {
       return out
     }
-    const { tokens, quoted } = tokenizeShellWords(effective)
-    const first = tokens[0] ? commandBaseName(tokens[0]) : ""
-    if (
-      first &&
-      !/[;|&><$`"'()]/.test(first) &&
-      sanitizeRuleArg(first) !== null
-    ) {
+    const { tokens, quoted, ends } = tokenizeShellWords(effective)
+    const first = tokens[0] ? ruleExecutable(tokens[0]) : null
+    if (first && !/[;|&><$`'()]/.test(first) && sanitizeRuleArg(first)) {
+      const baseName = commandBaseName(tokens[0]).toLowerCase()
       const second = tokens[1]
       const secondQuoted = quoted[1] ?? false
+      // Most specific first: the dialog pre-fills the first suggestion.
       if (
-        SUBCOMMAND_CLIS.has(first.toLowerCase()) &&
+        SUBCOMMAND_CLIS.has(baseName) &&
         second &&
+        !BROAD_SUBCOMMANDS.has(`${baseName} ${second.toLowerCase()}`) &&
         !secondQuoted &&
         !second.startsWith("-") &&
         /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(second)
@@ -1931,12 +2114,21 @@ export function suggestAntigravityPermissionRules(
           "subcommand"
         )
       }
-      pushUniqueSuggestion(out, seen, `command(${first})`, "command")
-      const rest = effective.slice(tokens[0].length).trim()
-      const normalizedExact = rest ? `${first} ${rest}` : first
-      const safeExact = sanitizeRuleArg(normalizedExact)
-      if (safeExact && tokens.length > 1) {
+      // `ends[0]` skips the raw first word, including any quotes around it.
+      const rest = effective.slice(ends[0]).trim()
+      const safeExact = rest ? sanitizeRuleArg(`${first} ${rest}`) : null
+      if (safeExact) {
         pushUniqueSuggestion(out, seen, `command(${safeExact})`, "exact")
+      }
+      // The whole executable with any arguments: broadest, so last, and never
+      // for a shell or interpreter.
+      // A CLI with a code-running sub-command (`uv run`, `docker run`) is as
+      // broad as an interpreter when allowed whole.
+      const runsArbitraryCode =
+        BROAD_EXECUTABLES.has(baseName) ||
+        [...BROAD_SUBCOMMANDS].some((sub) => sub.startsWith(`${baseName} `))
+      if (!runsArbitraryCode) {
+        pushUniqueSuggestion(out, seen, `command(${first})`, "command")
       }
       return out
     }
@@ -1949,8 +2141,10 @@ export function suggestAntigravityPermissionRules(
   if (filePath) {
     const safePath = sanitizeRuleArg(filePath.replace(/\\/g, "/"))
     if (safePath) {
+      const rawToolKind =
+        pickString(toolCallObj, ["kind"])?.trim().toLowerCase() ?? ""
       const action =
-        resolved.normalizedKind === "read"
+        resolved.normalizedKind === "read" || rawToolKind === "search"
           ? "read_file"
           : resolved.normalizedKind === "edit" ||
               resolved.normalizedKind === "write" ||

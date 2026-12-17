@@ -60,6 +60,16 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // When invoked as a GIT_ASKPASS helper by `git_credential::inject_credentials`,
+    // answer the prompt directly and exit without starting the server. Checked
+    // after `--version`/`--supervise`/`--credential-helper` so an inherited env
+    // var never hijacks those subprocess modes.
+    if std::env::var_os("CODEG_INTERNAL_GIT_ASKPASS").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        codeg_lib::git_credential::run_git_askpass();
+        return ExitCode::SUCCESS;
+    }
+
     // A Windows self-update relaunch starts while the server it replaces is
     // still exiting — with the port, the data directory's lock and the
     // database still its own. Wait it out before touching any of them. The

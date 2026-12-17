@@ -230,6 +230,22 @@ export function timeAgo(iso: string, now: number, locale: string): string {
   return Number.isNaN(at) ? "" : formatTimeAgo(at, now, locale)
 }
 
+/** Latest valid ISO timestamp among candidates, or null when none parse. */
+export function latestTimestamp(
+  ...isos: readonly (string | null | undefined)[]
+): string | null {
+  let best: { iso: string; ms: number } | null = null
+  for (const iso of isos) {
+    if (!iso) continue
+    const ms = Date.parse(iso)
+    if (Number.isNaN(ms)) continue
+    if (!best || ms > best.ms) {
+      best = { iso, ms }
+    }
+  }
+  return best?.iso ?? null
+}
+
 /** Mask the middle of an e-mail's local part: `a•••@example.com`. */
 export function maskAccount(label: string): string {
   const at = label.indexOf("@")

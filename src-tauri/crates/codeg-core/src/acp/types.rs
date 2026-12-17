@@ -2098,6 +2098,13 @@ pub struct AntigravityCodegPolicyPatch {
     pub high_risk_guard: Option<bool>,
     #[serde(default)]
     pub workspaces: Option<Vec<AntigravityWorkspacePolicy>>,
+    /// Write `high_risk_guard` and `workspaces` as the whole policy without
+    /// reading the stored one. Needs both fields. Only an explicit reset sends
+    /// it, to recover from a stored policy that cannot be read; an ordinary
+    /// update always reads first, so a failed read cannot drop other
+    /// workspaces' rules.
+    #[serde(default)]
+    pub replace: bool,
 }
 
 /// Snapshot of in-memory Antigravity permission rules for one live connection.

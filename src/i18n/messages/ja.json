@@ -1246,6 +1246,14 @@
       "workspaceOverridesEmpty": "プロジェクト別の設定はまだありません。全ワークスペースでグローバル settings.json が使われます。",
       "removeWorkspaceAria": "プロジェクト設定を削除",
       "nativePermissionsHint": "Antigravity CLI ネイティブ設定（`settings.json` と起動フラグ）。変更は新しい、または再起動された Antigravity セッションに適用されます。",
+      "policyLoadFailed": "保存済みのプロジェクト権限ルールを読み込めないため、上書きを防ぐために非表示にしています：{error}",
+      "policyRetry": "再試行",
+      "policyReset": "プロジェクトルールをリセット…",
+      "policyResetConfirmTitle": "Codeg の Antigravity プロジェクトルールをリセットしますか？",
+      "policyResetConfirmBody": "保存済みのルールを読み込めません。リセットすると空のルールセット（高リスク確認はオン）に置き換えられ、現在読み込めないルールは失われます。",
+      "policyResetConfirmAction": "リセット",
+      "policyResetCancel": "キャンセル",
+      "policyResetDone": "プロジェクト権限ルールをリセットしました",
       "runtimePermissionsTitle": "Codeg ランタイム権限（Antigravity）",
       "runtimePermissionsHint": "Codeg がローカルのメモリ／DB で即時評価し、リポジトリにファイルを追加しません。セッションルールは切断時に消去され、プロジェクトルールは再起動なしで即時反映されます。"
     },
@@ -4018,7 +4026,7 @@
         "ruleGranularityLabel": "ルールの粒度",
         "ruleKind": {
           "subcommand": "サブコマンド接頭辞",
-          "command": "コマンド接頭辞",
+          "command": "コマンド全体（任意の引数・広範囲）",
           "exact": "完全一致コマンド",
           "mcp_tool": "単一 MCP ツール",
           "mcp_server": "MCP サーバー全体",
