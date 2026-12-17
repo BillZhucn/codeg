@@ -1288,10 +1288,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           const idx = prev.findIndex((t) => t.id === tabId)
           if (idx < 0) return prev
           const cur = prev[idx]
-          if (
-            cur.openedByTabId === origin.openedByTabId &&
-            cur.openedByConversationId === origin.openedByConversationId
-          ) {
+          if (cur.openedByTabId != null || cur.openedByConversationId != null) {
             return prev
           }
           const updated = [...prev]

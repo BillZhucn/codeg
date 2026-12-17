@@ -89,36 +89,68 @@ export function TasksViewProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     saveTasksViewMode(viewMode)
   }, [viewMode])
-  const reqRef = useRef(0)
+  const mountedRef = useRef(true)
+  const inFlightRef = useRef<Promise<void> | null>(null)
+  const pendingRef = useRef(false)
+  const nextDoneRef = useRef<{
+    promise: Promise<void>
+    resolve: () => void
+  } | null>(null)
   // Statuses as of the last successful fetch; null until then, so the first
   // load (pure history) never notifies.
   const prevStatusRef = useRef<Map<number, WorkTask["status"]> | null>(null)
 
   const refetch = useCallback(async () => {
-    const id = ++reqRef.current
-    try {
-      const list = await workTaskList(null)
-      // Drop stale responses; keep the previous list on transient error rather
-      // than blanking the board (same idiom as automations-view-context).
-      if (id !== reqRef.current) return
-      notifyFlips(prevStatusRef.current, list, tRef.current)
-      prevStatusRef.current = new Map(
-        list.map((task) => [task.id, task.status])
-      )
-      setTasks(list)
-      setLoading(false)
-    } catch {
-      // ignore — a later event/refetch recovers. A failed FIRST fetch still
-      // ends the loading state (unless a newer one is already in flight): the
-      // board falls back to its empty state rather than pulsing forever.
-      if (id === reqRef.current) setLoading(false)
+    // Coalesce concurrent triggers (`task://changed` bursts, reconnects) into a
+    // single in-flight read plus at most one trailing read once it settles.
+    if (inFlightRef.current) {
+      pendingRef.current = true
+      if (!nextDoneRef.current) {
+        let resolve!: () => void
+        const promise = new Promise<void>((res) => {
+          resolve = res
+        })
+        nextDoneRef.current = { promise, resolve }
+      }
+      return nextDoneRef.current.promise
     }
+    const run = (async () => {
+      try {
+        let shouldFetch = true
+        while (shouldFetch && mountedRef.current) {
+          pendingRef.current = false
+          const trailing = nextDoneRef.current
+          nextDoneRef.current = null
+          try {
+            const list = await workTaskList(null)
+            if (!mountedRef.current) return
+            notifyFlips(prevStatusRef.current, list, tRef.current)
+            prevStatusRef.current = new Map(
+              list.map((task) => [task.id, task.status])
+            )
+            setTasks(list)
+            setLoading(false)
+          } catch {
+            // Keep previous list on transient error; first failed fetch stops
+            // loading spinner so the board doesn't pulse forever.
+            if (mountedRef.current) setLoading(false)
+          } finally {
+            trailing?.resolve()
+          }
+          shouldFetch = pendingRef.current
+        }
+      } finally {
+        inFlightRef.current = null
+        nextDoneRef.current?.resolve()
+        nextDoneRef.current = null
+      }
+    })()
+    inFlightRef.current = run
+    return run
   }, [])
 
   useEffect(() => {
-    // Initial fetch + subscribe for backend-pushed nudges. Same
-    // subscribe-then-setState idiom as automations-view-context.
-    /* eslint-disable react-hooks/set-state-in-effect */
+    mountedRef.current = true
     void refetch()
     let unsub: (() => void) | undefined
     let cancelled = false
@@ -136,10 +168,12 @@ export function TasksViewProvider({ children }: { children: ReactNode }) {
     })
     return () => {
       cancelled = true
+      mountedRef.current = false
+      nextDoneRef.current?.resolve()
+      nextDoneRef.current = null
       unsub?.()
       offReconnect?.()
     }
-    /* eslint-enable react-hooks/set-state-in-effect */
   }, [refetch])
 
   const attentionCount = useMemo(

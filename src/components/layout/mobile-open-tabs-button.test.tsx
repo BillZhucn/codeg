@@ -7,6 +7,7 @@ import type { TabItem } from "@/contexts/tab-context"
 import type { FileWorkspaceTab } from "@/contexts/workspace-context"
 
 const mocks = vi.hoisted(() => ({
+  awaiting: null as null | "permission" | "plan" | "question",
   mode: "fusion" as "fusion" | "conversation",
   activePane: "conversation" as "conversation" | "files",
   isConversations: true,
@@ -61,7 +62,7 @@ vi.mock("@/stores/app-workspace-store", () => ({
 }))
 
 vi.mock("@/hooks/use-conversation-attention", () => ({
-  useAwaitingAnswer: () => null,
+  useAwaitingAnswer: () => mocks.awaiting,
 }))
 
 // The file tab naming has its own tests with the strip; here only the switcher.
@@ -105,6 +106,7 @@ function renderButton() {
 describe("MobileOpenTabsButton", () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.awaiting = null
     mocks.mode = "fusion"
     mocks.activePane = "conversation"
     mocks.isConversations = true
@@ -116,6 +118,20 @@ describe("MobileOpenTabsButton", () => {
       fileTab("f3", "c.ts"),
     ]
     mocks.activeFileTabId = "f1"
+  })
+
+  it.each([
+    ["permission", "Needs your permission"],
+    ["question", "Needs your answer"],
+    ["plan", "Needs your approval"],
+  ] as const)("shows the %s reason without hover", (kind, reason) => {
+    mocks.awaiting = kind
+    renderButton()
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open conversations (2)" })
+    )
+    const row = screen.getByText("Beta").closest('[role="button"]')
+    expect(row?.textContent).toContain(reason)
   })
 
   it("lists the conversation tabs while a conversation is showing", () => {

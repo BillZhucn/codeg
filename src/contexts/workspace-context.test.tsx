@@ -5908,4 +5908,52 @@ describe("Folder-tabs file closes, restores and selection", () => {
     ])
     expect(renderPhaseWrites()).toBe(0)
   })
+
+  it("preserves original session ownership when another session focuses an open file tab", async () => {
+    const tabA: TabItem = {
+      id: "conv-tab-a",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 101,
+      agentType: "codex",
+      title: "Session A",
+      isPinned: false,
+    }
+    const tabB: TabItem = {
+      id: "conv-tab-b",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 102,
+      agentType: "claude_code",
+      title: "Session B",
+      isPinned: false,
+    }
+    act(() => {
+      useTabStore.setState({
+        rawTabs: [tabA, tabB],
+        tabs: [tabA, tabB],
+        activeTabId: tabA.id,
+      })
+    })
+    await act(async () => {
+      await scopedWorkspace.openFilePreview("/repo/owned.ts")
+    })
+    const opened = scopedWorkspace.activeFileTab!
+    expect(opened.openedByTabId).toBe("conv-tab-a")
+    expect(opened.openedByConversationId).toBe(101)
+
+    // Focusing the same file while Session B is active must keep Session A's
+    // original ownership rather than hijacking the tab into Session B's group.
+    act(() => {
+      useTabStore.setState({ activeTabId: tabB.id })
+    })
+    await act(async () => {
+      await scopedWorkspace.openFilePreview("/repo/owned.ts")
+    })
+    const afterFocus = scopedWorkspace.fileTabs.find(
+      (tab) => tab.id === opened.id
+    )!
+    expect(afterFocus.openedByTabId).toBe("conv-tab-a")
+    expect(afterFocus.openedByConversationId).toBe(101)
+  })
 })

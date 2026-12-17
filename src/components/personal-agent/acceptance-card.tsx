@@ -263,8 +263,13 @@ export function AcceptanceCard({ item }: { item: NoticeItem }) {
         ? t("by.assistant")
         : null
   const againstCheck = against(decision, verdict)
-  const asked = phase === "asked" && !superseded
-  const recheck = (phase === "void" || phase === "changed") && !superseded
+  const cardState = str(data, "state")
+  const taskEnded = data.task_ended === true
+  const asked = phase === "asked" && !superseded && cardState !== "stale"
+  const recheck =
+    (phase === "void" || phase === "changed") &&
+    !superseded &&
+    cardState !== "stale"
   const canOpen = canOpenWork(target)
 
   return (
@@ -362,6 +367,15 @@ export function AcceptanceCard({ item }: { item: NoticeItem }) {
                           className="before:mx-1.5 before:content-['·']"
                         >
                           {t("superseded")}
+                        </span>
+                      ) : !superseded &&
+                        (phase === "void" || phase === "changed") &&
+                        (cardState === "stale" || taskEnded) ? (
+                        <span
+                          data-pa-task-ended
+                          className="before:mx-1.5 before:content-['·']"
+                        >
+                          {t("taskEnded")}
                         </span>
                       ) : null}
                     </span>

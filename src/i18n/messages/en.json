@@ -4608,8 +4608,9 @@
         "sessionPreviewLoading": "Loading session preview…",
         "sessionPreviewEmpty": "This session has no messages yet.",
         "sessionPreviewOpen": "Open session",
-        "sessionPreviewViewRaw": "Raw output",
-        "sessionPreviewViewTranscript": "Session preview",
+        "sessionPreviewViewRaw": "Sent to assistant",
+        "sessionPreviewViewTranscript": "Current session",
+        "sessionPreviewLiveHint": "Live session view — may include messages added after the tool call",
         "sessionPreviewRawHint": "Raw text returned by get_session_info to the agent",
         "sessionPreviewRawErrorHint": "Error returned by get_session_info",
         "sessionPreviewCopyRaw": "Copy",
@@ -12240,7 +12241,9 @@
       "approvalPlain": "Needs your approval",
       "youPlain": "Needs you",
       "acceptance": "Your call on accepting: {text}",
-      "acceptancePlain": "Your call on accepting"
+      "acceptancePlain": "Your call on accepting",
+      "acceptanceRecheck": "Work changed — recheck: {text}",
+      "acceptanceRecheckPlain": "Work changed — recheck"
     },
     "statusLine": {
       "steps": "This turn's steps",
@@ -12864,6 +12867,7 @@
       "changed": "The worktree changed after its check — this acceptance no longer holds",
       "changedAfterAccept": "The worktree changed after it was accepted",
       "superseded": "Checked again since",
+      "taskEnded": "Task no longer in review",
       "stale": "No longer applies — nothing was done",
       "merged": "Merged {commit}",
       "delivered": "Delivered, head {head}",

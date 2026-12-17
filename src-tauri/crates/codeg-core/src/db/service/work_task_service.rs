@@ -4091,6 +4091,28 @@ pub async fn finish_preflight(
     write_preflight(conn, id, run_seq, preflight, Some(running_json)).await
 }
 
+/// Clear a stale preflight light only while the row is still in review at
+/// `run_seq` and still holds that exact serialized preflight JSON (`expect`),
+/// so a race with a newer run never wipes the newer run's light.
+pub async fn clear_preflight_if_matches(
+    conn: &DatabaseConnection,
+    id: i32,
+    run_seq: i32,
+    expect: &str,
+) -> Result<bool, DbError> {
+    let res = work_task::Entity::update_many()
+        .col_expr(work_task::Column::Preflight, Expr::value(None::<String>))
+        .col_expr(work_task::Column::UpdatedAt, Expr::value(Utc::now()))
+        .filter(work_task::Column::Id.eq(id))
+        .filter(work_task::Column::Status.eq(WorkTaskStatus::Review))
+        .filter(work_task::Column::RunSeq.eq(run_seq))
+        .filter(work_task::Column::DeletedAt.is_null())
+        .filter(work_task::Column::Preflight.eq(expect))
+        .exec(conn)
+        .await?;
+    Ok(res.rows_affected == 1)
+}
+
 async fn write_preflight(
     conn: &DatabaseConnection,
     id: i32,
@@ -6558,6 +6580,7 @@ mod tests {
             exit_code: None,
             output_tail: None,
             run_id: None,
+            ..Default::default()
         };
         // Stale generation / wrong status writes are no-ops.
         assert!(!set_preflight(&db.conn, t.id, seq + 1, &light).await.unwrap());
@@ -6602,6 +6625,7 @@ mod tests {
             exit_code: None,
             output_tail: None,
             run_id: Some(run.into()),
+            ..Default::default()
         };
         let passed = |run: &str| crate::models::WorkTaskPreflight {
             status: "passed".into(),
@@ -6668,6 +6692,7 @@ mod tests {
             exit_code: Some(0),
             output_tail: None,
             run_id: None,
+            ..Default::default()
         };
         assert!(set_preflight(&db.conn, t.id, seq, &light).await.unwrap());
 

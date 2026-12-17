@@ -136,6 +136,13 @@ async fn sync_once(app: &tauri::AppHandle) {
     let connection_manager = app.state::<ConnectionManager>();
     let mut active_live = collect_active_live_sessions(&connection_manager).await;
 
+    if crate::commands::conversations::is_import_in_progress() {
+        tracing::debug!(
+            "[auto_sync] manual import in progress before scan; skipping background cycle"
+        );
+        return;
+    }
+
     // Scan all local agent stores ONCE per cycle (instead of once per open folder).
     let summaries = import_service::collect_all_local_summaries_once(&conn).await;
     let Some(_import_guard) = crate::commands::conversations::try_lock_import_guard() else {

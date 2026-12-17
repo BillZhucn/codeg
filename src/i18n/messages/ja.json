@@ -4608,8 +4608,9 @@
         "sessionPreviewLoading": "セッションプレビューを読み込み中…",
         "sessionPreviewEmpty": "このセッションにはまだメッセージがありません。",
         "sessionPreviewOpen": "セッションを開く",
-        "sessionPreviewViewRaw": "生出力",
-        "sessionPreviewViewTranscript": "セッションプレビュー",
+        "sessionPreviewViewRaw": "アシスタントへの送信内容",
+        "sessionPreviewViewTranscript": "現在のセッション",
+        "sessionPreviewLiveHint": "ライブセッション表示（ツール呼び出し後に追加されたメッセージを含む場合があります）",
         "sessionPreviewRawHint": "get_session_info がエージェントに返した生テキスト",
         "sessionPreviewRawErrorHint": "get_session_info が返したエラー",
         "sessionPreviewCopyRaw": "コピー",
@@ -12240,7 +12241,9 @@
       "approvalPlain": "あなたの承認が必要",
       "youPlain": "あなたの対応が必要",
       "acceptance": "検収の判断が必要：{text}",
-      "acceptancePlain": "検収の判断が必要"
+      "acceptancePlain": "検収の判断が必要",
+      "acceptanceRecheck": "変更のため再確認が必要：{text}",
+      "acceptanceRecheckPlain": "変更のため再確認が必要"
     },
     "statusLine": {
       "steps": "このターンのステップ",
@@ -12864,6 +12867,7 @@
       "changed": "確認後にワークツリーが変更されたため、検収は無効になりました",
       "changedAfterAccept": "検収後にワークツリーが変わりました",
       "superseded": "その後に再確認しました",
+      "taskEnded": "タスクのレビューは終了しました",
       "stale": "無効になりました。実行していません",
       "merged": "マージ済み {commit}",
       "delivered": "納品済み、先頭コミット {head}",

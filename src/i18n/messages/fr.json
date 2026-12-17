@@ -4608,8 +4608,9 @@
         "sessionPreviewLoading": "Chargement de l’aperçu de la session…",
         "sessionPreviewEmpty": "Cette session ne contient aucun message pour le moment.",
         "sessionPreviewOpen": "Ouvrir la session",
-        "sessionPreviewViewRaw": "Sortie brute",
-        "sessionPreviewViewTranscript": "Aperçu de session",
+        "sessionPreviewViewRaw": "Envoyé à l'assistant",
+        "sessionPreviewViewTranscript": "Session actuelle",
+        "sessionPreviewLiveHint": "Vue en direct de la session — peut inclure des messages ajoutés après l'appel d'outil",
         "sessionPreviewRawHint": "Texte brut renvoyé par get_session_info à l’agent",
         "sessionPreviewRawErrorHint": "Erreur renvoyée par get_session_info",
         "sessionPreviewCopyRaw": "Copier",
@@ -12240,7 +12241,9 @@
       "approvalPlain": "Besoin de votre approbation",
       "youPlain": "Besoin de vous",
       "acceptance": "À vous de décider de la validation : {text}",
-      "acceptancePlain": "À vous de décider de la validation"
+      "acceptancePlain": "À vous de décider de la validation",
+      "acceptanceRecheck": "Travail modifié — revérifier : {text}",
+      "acceptanceRecheckPlain": "Travail modifié — revérifier"
     },
     "statusLine": {
       "steps": "Étapes de ce tour",
@@ -12864,6 +12867,7 @@
       "changed": "L'arbre de travail a changé après la vérification — cette validation ne vaut plus",
       "changedAfterAccept": "L'arbre de travail a changé après la validation",
       "superseded": "Vérifié à nouveau depuis",
+      "taskEnded": "La tâche n'est plus en révision",
       "stale": "Ne s'applique plus — rien n'a été fait",
       "merged": "Fusionné {commit}",
       "delivered": "Livré, commit de tête {head}",

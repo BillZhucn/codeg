@@ -813,7 +813,7 @@ describe("APPLY_BACKGROUND_TASK_PROGRESS", () => {
       [
         turn(
           "bg-100-0",
-          "Same assistant answer Second paragraph.",
+          "Same assistant answer\r\n\r\nSecond paragraph.   ",
           "2026-07-07T03:47:07.000Z"
         ),
         turn("bg-100-1", "Follow-up task output.", "2026-07-07T03:47:12.000Z"),
@@ -834,6 +834,102 @@ describe("APPLY_BACKGROUND_TASK_PROGRESS", () => {
       )
     expect(assistantTexts).toEqual([
       "Same assistant answer\n\nSecond paragraph.",
+      "Follow-up task output.",
+    ])
+  })
+
+  it("drops a background assistant turn with matching source_turn_id even when whitespace formatting differs", async () => {
+    mockGetFolderConversation.mockResolvedValueOnce(
+      detail({ transcript_watermark: 50 })
+    )
+    actions().fetchDetail(7)
+    await flushMicrotasks()
+
+    actions().appendOptimisticTurn(
+      7,
+      {
+        id: "live-1",
+        source_turn_id: "turn-same",
+        role: "assistant",
+        blocks: [
+          { type: "text", text: "Same assistant answer\n\nSecond paragraph." },
+        ],
+        timestamp: "2026-07-07T03:47:05.000Z",
+      },
+      "tok-1"
+    )
+    actions().completeTurn(7, null)
+
+    actions().applyBackgroundActivity(
+      7,
+      [
+        {
+          id: "bg-100-0",
+          source_turn_id: "turn-same",
+          role: "assistant",
+          blocks: [
+            { type: "text", text: "Same assistant answer Second paragraph." },
+          ],
+          timestamp: "2026-07-07T03:47:07.000Z",
+        },
+      ],
+      100
+    )
+
+    const timeline = selectTimelineTurns(
+      useConversationRuntimeStore.getState(),
+      7
+    )
+    expect(timeline.map((item) => item.turn.id)).toEqual(["live-1"])
+  })
+
+  it("review preserves different code indentation across independent replies", () => {
+    actions().appendOptimisticTurn(
+      7,
+      {
+        id: "u-1",
+        role: "user",
+        blocks: [{ type: "text", text: "hi" }],
+        timestamp: "2026-07-07T03:47:00.000Z",
+      },
+      "tok-1"
+    )
+    // Promote a local assistant reply under a live id, then receive an
+    // independent reply from the background watcher whose Python indentation
+    // differs in execution semantics.
+    actions().completeTurn(7, {
+      id: "msg-live-1",
+      role: "assistant",
+      content: [{ type: "text", text: "if ready:\n    run()\nnotify()" }],
+      startedAt: Date.parse("2026-07-07T03:47:05.000Z"),
+    })
+    actions().applyBackgroundActivity(
+      7,
+      [
+        turn(
+          "bg-100-0",
+          "if ready:\n    run()\n    notify()",
+          "2026-07-07T03:47:07.000Z"
+        ),
+        turn("bg-100-1", "Follow-up task output.", "2026-07-07T03:47:12.000Z"),
+      ],
+      100
+    )
+
+    const timeline = selectTimelineTurns(
+      useConversationRuntimeStore.getState(),
+      7
+    )
+    const assistantTexts = timeline
+      .filter((item) => item.turn.role === "assistant")
+      .map((item) =>
+        item.turn.blocks
+          .flatMap((b) => (b.type === "text" ? [b.text] : []))
+          .join("\n")
+      )
+    expect(assistantTexts).toEqual([
+      "if ready:\n    run()\nnotify()",
+      "if ready:\n    run()\n    notify()",
       "Follow-up task output.",
     ])
   })

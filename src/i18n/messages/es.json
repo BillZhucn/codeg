@@ -4608,8 +4608,9 @@
         "sessionPreviewLoading": "Cargando vista previa de la sesión…",
         "sessionPreviewEmpty": "Esta sesión aún no tiene mensajes.",
         "sessionPreviewOpen": "Abrir sesión",
-        "sessionPreviewViewRaw": "Salida sin procesar",
-        "sessionPreviewViewTranscript": "Vista previa",
+        "sessionPreviewViewRaw": "Enviado al asistente",
+        "sessionPreviewViewTranscript": "Sesión actual",
+        "sessionPreviewLiveHint": "Vista en directo de la sesión — puede incluir mensajes añadidos tras la llamada",
         "sessionPreviewRawHint": "Texto sin procesar devuelto por get_session_info al agente",
         "sessionPreviewRawErrorHint": "Error devuelto por get_session_info",
         "sessionPreviewCopyRaw": "Copiar",
@@ -12240,7 +12241,9 @@
       "approvalPlain": "Necesita tu aprobación",
       "youPlain": "Te necesita",
       "acceptance": "Te toca decidir la aceptación: {text}",
-      "acceptancePlain": "Te toca decidir la aceptación"
+      "acceptancePlain": "Te toca decidir la aceptación",
+      "acceptanceRecheck": "Cambios — volver a revisar: {text}",
+      "acceptanceRecheckPlain": "Cambios — volver a revisar"
     },
     "statusLine": {
       "steps": "Pasos de este turno",
@@ -12864,6 +12867,7 @@
       "changed": "El árbol de trabajo cambió tras la revisión: esta aceptación ya no vale",
       "changedAfterAccept": "El árbol de trabajo cambió después de aceptarlo",
       "superseded": "Ya se volvió a revisar",
+      "taskEnded": "La tarea ya no está en revisión",
       "stale": "Ya no aplica: no se hizo nada",
       "merged": "Fusionado {commit}",
       "delivered": "Entregado, commit de cabeza {head}",

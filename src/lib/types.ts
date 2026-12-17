@@ -2422,6 +2422,8 @@ export interface AcceptanceCardData {
   state: "open" | "acted" | "changed" | "stale"
   /** A later round replaced this one (the work was checked again). */
   superseded?: boolean
+  /** The linked task already left review without waiting for this round. */
+  task_ended?: boolean
   round_id: number
   round: number
   max_rounds: number
@@ -4145,6 +4147,7 @@ export interface BotNeedsYou {
   since: string
   row_id: number | null
   count: number
+  phase?: string | null
 }
 
 /** One step in a short line (8.4): being done, or done. */
@@ -5533,6 +5536,18 @@ export interface WorkTaskPreflight {
   output_tail?: string | null
   /** Which run of the command wrote this light (engine bookkeeping). */
   run_id?: string | null
+  /** SHA-256 hex digest of the effective command line that ran. */
+  command_digest?: string | null
+  /** Legacy folder_command id when preflight_command_id ran. */
+  command_id?: number | null
+  /** Task generation (`run_seq`) this preflight ran on. */
+  run_seq?: number | null
+  /** Source worktree fingerprint verified across the run. */
+  worktree_fingerprint?: string | null
+  /** Target base branch recorded when preflight ran. */
+  target_branch?: string | null
+  /** Commit SHA of target_branch verified across the run. */
+  target_head?: string | null
 }
 
 /** How guidance sent to a running task went out (`workTaskGuide`) — at once

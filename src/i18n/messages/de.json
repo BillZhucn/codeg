@@ -4608,8 +4608,9 @@
         "sessionPreviewLoading": "Sitzungsvorschau wird geladen…",
         "sessionPreviewEmpty": "Diese Sitzung enthält noch keine Nachrichten.",
         "sessionPreviewOpen": "Sitzung öffnen",
-        "sessionPreviewViewRaw": "Rohausgabe",
-        "sessionPreviewViewTranscript": "Sitzungsvorschau",
+        "sessionPreviewViewRaw": "An Assistent gesendet",
+        "sessionPreviewViewTranscript": "Aktuelle Sitzung",
+        "sessionPreviewLiveHint": "Live-Sitzungsansicht – kann nach dem Tool-Aufruf hinzugefügte Nachrichten enthalten",
         "sessionPreviewRawHint": "Rohtext, den get_session_info an den Agenten zurückgegeben hat",
         "sessionPreviewRawErrorHint": "Von get_session_info zurückgegebener Fehler",
         "sessionPreviewCopyRaw": "Kopieren",
@@ -12240,7 +12241,9 @@
       "approvalPlain": "Braucht deine Freigabe",
       "youPlain": "Braucht dich",
       "acceptance": "Deine Abnahme-Entscheidung: {text}",
-      "acceptancePlain": "Deine Abnahme-Entscheidung"
+      "acceptancePlain": "Deine Abnahme-Entscheidung",
+      "acceptanceRecheck": "Arbeit geändert — erneut prüfen: {text}",
+      "acceptanceRecheckPlain": "Arbeit geändert — erneut prüfen"
     },
     "statusLine": {
       "steps": "Schritte dieser Runde",
@@ -12864,6 +12867,7 @@
       "changed": "Der Arbeitsbaum hat sich nach der Prüfung geändert – diese Abnahme gilt nicht mehr",
       "changedAfterAccept": "Der Arbeitsbaum hat sich nach der Abnahme geändert",
       "superseded": "Inzwischen erneut geprüft",
+      "taskEnded": "Aufgabe nicht mehr in Prüfung",
       "stale": "Gilt nicht mehr – nichts wurde ausgeführt",
       "merged": "Gemergt {commit}",
       "delivered": "Ausgeliefert, Head-Commit {head}",

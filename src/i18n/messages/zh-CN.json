@@ -4608,8 +4608,9 @@
         "sessionPreviewLoading": "正在加载会话预览…",
         "sessionPreviewEmpty": "该会话暂无消息。",
         "sessionPreviewOpen": "打开会话",
-        "sessionPreviewViewRaw": "原始输出",
-        "sessionPreviewViewTranscript": "会话预览",
+        "sessionPreviewViewRaw": "助手收到的摘要",
+        "sessionPreviewViewTranscript": "当前会话",
+        "sessionPreviewLiveHint": "当前实时会话内容（可能包含调用之后新增的消息）",
         "sessionPreviewRawHint": "get_session_info 返回给智能体的原始文本",
         "sessionPreviewRawErrorHint": "get_session_info 返回的错误信息",
         "sessionPreviewCopyRaw": "复制",
@@ -12240,7 +12241,9 @@
       "approvalPlain": "需要你批准",
       "youPlain": "需要你处理",
       "acceptance": "验收要你定：{text}",
-      "acceptancePlain": "验收要你定"
+      "acceptancePlain": "验收要你定",
+      "acceptanceRecheck": "改动需重检：{text}",
+      "acceptanceRecheckPlain": "改动需重检"
     },
     "statusLine": {
       "steps": "这一回合的步骤",
@@ -12864,6 +12867,7 @@
       "changed": "工作树在检查后被改动，验收已失效",
       "changedAfterAccept": "验收之后工作树变了",
       "superseded": "已重新检查",
+      "taskEnded": "任务已结束审核",
       "stale": "已失效，没有执行",
       "merged": "已合并 {commit}",
       "delivered": "已交付，头提交 {head}",

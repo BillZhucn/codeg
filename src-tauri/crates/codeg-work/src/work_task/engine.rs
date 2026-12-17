@@ -746,6 +746,9 @@ struct ContentRefresh {
     stats: (i32, i32, i32),
     stats_changed: bool,
     light_cleared: bool,
+    /// Re-run preflight afterwards (skipped when clearing a stale/unverifiable
+    /// passed light on boot so the user is asked to re-check instead of looping).
+    rerun_preflight: bool,
 }
 
 /// How a launch composes its prompt.
@@ -4452,13 +4455,23 @@ impl TaskEngine {
         });
     }
 
-    async fn run_preflight(&self, task_id: i32, run_seq: i32) {
-        let Ok(task) = work_task_service::get_model(&self.db.conn, task_id).await else {
-            return;
-        };
-        let settings = work_task_service::settings_get_effective(&self.db.conn, task.folder_id)
+    async fn resolve_task_target_head(
+        &self,
+        task: &crate::db::entities::work_task::Model,
+    ) -> Option<String> {
+        let branch = task.base_branch.as_deref()?;
+        let root = get_folder_core(&self.db, task.folder_id).await.ok()?;
+        task_git::local_branch_tip(&root.path, branch)
             .await
-            .unwrap_or_default();
+            .ok()
+            .flatten()
+    }
+
+    async fn resolve_effective_preflight_command(
+        &self,
+        folder_id: i32,
+        settings: &WorkTaskFolderSettings,
+    ) -> Option<(String, Option<i32>, Result<String, String>)> {
         // A free-form command wins over a folder-command reference; the
         // reference must still exist and belong to this project folder.
         let custom = settings
@@ -4466,20 +4479,16 @@ impl TaskEngine {
             .as_deref()
             .map(str::trim)
             .filter(|c| !c.is_empty());
-        let (display_name, command_line) = match custom {
-            Some(cmd) => (cmd.to_string(), Ok(cmd.to_string())),
+        match custom {
+            Some(cmd) => Some((cmd.to_string(), None, Ok(cmd.to_string()))),
             None => {
-                let Some(command_id) = settings.preflight_command_id else {
-                    return;
-                };
-                let Ok(Some(command)) = folder_command::Entity::find_by_id(command_id)
+                let command_id = settings.preflight_command_id?;
+                let command = folder_command::Entity::find_by_id(command_id)
                     .one(&self.db.conn)
                     .await
-                else {
-                    return;
-                };
-                if command.folder_id != task.folder_id {
-                    return;
+                    .ok()??;
+                if command.folder_id != folder_id {
+                    return None;
                 }
                 // One the desktop app runs on its own machine is never run
                 // here, on the folder's host: its light goes red saying so.
@@ -4488,8 +4497,71 @@ impl TaskEngine {
                 } else {
                     Ok(command.command)
                 };
-                (command.name, line)
+                Some((command.name, Some(command_id), line))
             }
+        }
+    }
+
+    async fn verify_live_preflight(
+        &self,
+        task: &crate::db::entities::work_task::Model,
+        settings: &WorkTaskFolderSettings,
+        wt_path: &str,
+        expected_target_head: Option<&str>,
+    ) -> Result<(), PreflightLiveError> {
+        let stored = task
+            .preflight
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<WorkTaskPreflight>(s).ok())
+            .ok_or(PreflightLiveError::InvalidOrIncomplete)?;
+        if !preflight_matches_task_and_settings(&stored, task, settings) {
+            return Err(PreflightLiveError::InvalidOrIncomplete);
+        }
+        let Some((_, expected_id, Ok(effective_cmd))) = self
+            .resolve_effective_preflight_command(task.folder_id, settings)
+            .await
+        else {
+            return Err(PreflightLiveError::CommandChanged);
+        };
+        if stored.command_id != expected_id
+            || stored.command_digest.as_deref()
+                != Some(preflight_command_digest(&effective_cmd).as_str())
+        {
+            return Err(PreflightLiveError::CommandChanged);
+        }
+        let live_fp = task_git::worktree_fingerprint(wt_path)
+            .await
+            .map_err(|e| PreflightLiveError::WorktreeUnreadable(e.to_string()))?;
+        if stored.worktree_fingerprint.as_deref() != Some(live_fp.as_str()) {
+            return Err(PreflightLiveError::WorktreeChanged);
+        }
+        let live_target = match expected_target_head {
+            Some(head) => head.to_string(),
+            None => self
+                .resolve_task_target_head(task)
+                .await
+                .ok_or(PreflightLiveError::TargetUnreadable)?,
+        };
+        if stored.target_head.as_deref() != Some(live_target.as_str()) {
+            return Err(PreflightLiveError::TargetMoved(
+                task.base_branch.clone().unwrap_or_default(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn run_preflight(&self, task_id: i32, run_seq: i32) {
+        let Ok(task) = work_task_service::get_model(&self.db.conn, task_id).await else {
+            return;
+        };
+        let settings = work_task_service::settings_get_effective(&self.db.conn, task.folder_id)
+            .await
+            .unwrap_or_default();
+        let Some((display_name, command_id, command_line)) = self
+            .resolve_effective_preflight_command(task.folder_id, &settings)
+            .await
+        else {
+            return;
         };
         let Some(wt_id) = task.worktree_folder_id else {
             return;
@@ -4501,6 +4573,13 @@ impl TaskEngine {
             return;
         }
 
+        let before_fp = task_git::worktree_fingerprint(&wt.path).await.ok();
+        let before_target = self.resolve_task_target_head(&task).await;
+        let command_digest = command_line
+            .as_deref()
+            .ok()
+            .map(preflight_command_digest);
+
         // The run's own id rides on its `running` light, and the verdict below
         // is written only while the row still holds exactly that light: a
         // content refresh clears it and a newer run replaces it, and in both
@@ -4511,6 +4590,12 @@ impl TaskEngine {
             exit_code: None,
             output_tail: None,
             run_id: Some(uuid::Uuid::new_v4().to_string()),
+            command_digest,
+            command_id,
+            run_seq: Some(run_seq),
+            worktree_fingerprint: None,
+            target_branch: task.base_branch.clone(),
+            target_head: None,
         };
         let Ok(running_json) = serde_json::to_string(&light) else {
             return;
@@ -4524,6 +4609,8 @@ impl TaskEngine {
             Ok(line) => run_shell_capture(&line, &wt.path).await,
             Err(why) => Err(why),
         };
+        let after_fp = task_git::worktree_fingerprint(&wt.path).await.ok();
+        let after_target = self.resolve_task_target_head(&task).await;
         match outcome {
             Ok((code, tail)) => {
                 let passed = code == Some(0);
@@ -4531,6 +4618,18 @@ impl TaskEngine {
                 light.exit_code = code;
                 // The tail only matters when the light is red.
                 light.output_tail = (!passed && !tail.is_empty()).then_some(tail);
+                if passed {
+                    // Bind the green light only when both source worktree and target
+                    // branch could be fingerprinted and stayed unchanged across the run.
+                    light.worktree_fingerprint = match (&before_fp, &after_fp) {
+                        (Some(before), Some(after)) if before == after => Some(after.clone()),
+                        _ => None,
+                    };
+                    light.target_head = match (&before_target, &after_target) {
+                        (Some(before), Some(after)) if before == after => Some(after.clone()),
+                        _ => None,
+                    };
+                }
             }
             Err(e) => {
                 light.status = "failed".to_string();
@@ -4665,8 +4764,26 @@ impl TaskEngine {
         let settings = work_task_service::settings_get_effective(&self.db.conn, task.folder_id)
             .await
             .unwrap_or_default();
-        let clear_light =
-            preflight_configured(&settings) && (stats_changed || content_may_have_changed);
+        let configured = preflight_configured(&settings);
+        let (clear_light, rerun_preflight) =
+            if configured && (stats_changed || content_may_have_changed) {
+                (true, true)
+            } else if configured {
+                let stale_passed = match task.preflight.as_deref() {
+                    None => false,
+                    Some(raw) => match serde_json::from_str::<WorkTaskPreflight>(raw) {
+                        Ok(p) if p.status == "passed" => self
+                            .verify_live_preflight(&task, &settings, &wt.path, None)
+                            .await
+                            .is_err(),
+                        Ok(_) => false,
+                        Err(_) => true,
+                    },
+                };
+                (stale_passed, false)
+            } else {
+                (false, false)
+            };
         if !stats_changed && !clear_light {
             return none;
         }
@@ -4687,6 +4804,7 @@ impl TaskEngine {
                     stats,
                     stats_changed,
                     light_cleared: clear_light,
+                    rerun_preflight,
                 }
             }
             Ok(false) => none, // left review meanwhile — its own settle owns the row
@@ -4706,7 +4824,7 @@ impl TaskEngine {
     /// (see [`Self::spawn_post_review`]: preflight first, then the pump, so
     /// the sweep never reads a light that is not there yet).
     fn after_content_refresh(self: &Arc<Self>, task_id: i32, refresh: ContentRefresh) {
-        if refresh.wrote && (refresh.stats_changed || refresh.light_cleared) {
+        if refresh.wrote && (refresh.stats_changed || refresh.rerun_preflight) {
             self.spawn_post_review(task_id, refresh.run_seq);
         }
     }
@@ -5096,6 +5214,13 @@ impl TaskEngine {
         let instructions = instructions
             .map(|i| i.trim().to_string())
             .filter(|i| !i.is_empty());
+        let (root, _wt, base_branch, work_branch) = self.merge_coordinates(&task).await?;
+
+        // Dispatch under the per-folder git lock: one merge per project at a
+        // time, with the settings and base state validated right before the CAS.
+        let lock = self.folder_lock(task.folder_id).await;
+        let _guard = lock.lock().await;
+
         let settings = work_task_service::settings_get_effective(&self.db.conn, task.folder_id)
             .await
             .unwrap_or_default();
@@ -5105,23 +5230,21 @@ impl TaskEngine {
             "squash"
         }
         .to_string();
-        let (root, _wt, base_branch, work_branch) = self.merge_coordinates(&task).await?;
-
-        // Dispatch under the per-folder git lock: one merge per project at a
-        // time, with the base state validated right before the CAS.
-        let lock = self.folder_lock(task.folder_id).await;
-        let _guard = lock.lock().await;
 
         // An unattended landing re-checks its eligibility here, under the lock
         // every content refresh writes under: the sweep read the row before
         // this lock, and a refresh in between may have cleared the green light
-        // it went by (the content changed under it — #1166). Landing on that
-        // light would merge work no preflight ever ran on.
+        // it went by (the content changed under it — #1166), or the user may
+        // have switched auto-merge off while waiting on the lock.
+        let mut auto_fresh: Option<crate::db::entities::work_task::Model> = None;
         if auto {
             let fresh = work_task_service::get_model(&self.db.conn, task_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            if fresh.run_seq != task.run_seq || !auto_merge_candidate(&fresh, &settings) {
+            if fresh.status != WorkTaskStatus::Review
+                || fresh.run_seq != task.run_seq
+                || !auto_merge_candidate(&fresh, &settings)
+            {
                 return Err(AUTO_MERGE_NO_LONGER_ELIGIBLE.to_string());
             }
             // Someone is still working in the task's session or worktree — a
@@ -5137,6 +5260,10 @@ impl TaskEngine {
             {
                 return Err(AUTO_MERGE_NO_LONGER_ELIGIBLE.to_string());
             }
+            if !settings.auto_merge {
+                return Err(AUTO_MERGE_DISABLED.to_string());
+            }
+            auto_fresh = Some(fresh);
         }
 
         let another_merging =
@@ -5210,12 +5337,33 @@ impl TaskEngine {
         let pre_merge_head = task_git::rev_parse(&root.path, "HEAD")
             .await
             .map_err(|e| e.to_string())?;
-        // An unattended landing of a task its personal assistant accepts
-        // lands the version accepted, read again here under the folder lock
-        // (personal agent 7.5): the generation is the one `begin_merge` binds
-        // to below, the worktree's fingerprint must still be the one checked.
+        // An unattended landing verifies live preflight attestation (when
+        // configured) and personal-assistant acceptance under the folder lock
+        // against the exact worktree and target commit being landed.
         if auto {
-            crate::work_task::acceptance_gates::merge_gate(&self.db, &task, &_wt.path).await?;
+            let current = auto_fresh.as_ref().unwrap_or(&task);
+            if preflight_configured(&settings) {
+                if let Err(err) = self
+                    .verify_live_preflight(current, &settings, &_wt.path, Some(&pre_merge_head))
+                    .await
+                {
+                    if let Some(raw) = current.preflight.as_deref() {
+                        if work_task_service::clear_preflight_if_matches(
+                            &self.db.conn,
+                            task_id,
+                            current.run_seq,
+                            raw,
+                        )
+                        .await
+                        .unwrap_or(false)
+                        {
+                            self.emit_upsert(task_id);
+                        }
+                    }
+                    return Err(err.into_message(&base_branch));
+                }
+            }
+            crate::work_task::acceptance_gates::merge_gate(&self.db, current, &_wt.path).await?;
         }
 
         let state = WorkTaskMergeState {
@@ -8326,12 +8474,102 @@ fn auto_merge_candidate(
             .preflight
             .as_deref()
             .and_then(|s| serde_json::from_str::<WorkTaskPreflight>(s).ok())
-            .is_some_and(|p| p.status == "passed");
+            .is_some_and(|p| preflight_matches_task_and_settings(&p, task, settings));
         if !passed {
             return false;
         }
     }
     true
+}
+
+fn preflight_command_digest(command_line: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(command_line.trim().as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn preflight_matches_task_and_settings(
+    preflight: &WorkTaskPreflight,
+    task: &crate::db::entities::work_task::Model,
+    settings: &WorkTaskFolderSettings,
+) -> bool {
+    if preflight.status != "passed" {
+        return false;
+    }
+    if preflight.run_seq != Some(task.run_seq) {
+        return false;
+    }
+    if preflight
+        .worktree_fingerprint
+        .as_deref()
+        .is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    if preflight.target_head.as_deref().is_none_or(str::is_empty) {
+        return false;
+    }
+    if task.base_branch.is_none() || preflight.target_branch != task.base_branch {
+        return false;
+    }
+    let custom = settings
+        .preflight_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    match custom {
+        Some(cmd) => {
+            preflight.command_id.is_none()
+                && preflight.command_digest.as_deref()
+                    == Some(preflight_command_digest(cmd).as_str())
+        }
+        None => {
+            settings.preflight_command_id.is_some()
+                && preflight.command_id == settings.preflight_command_id
+                && preflight
+                    .command_digest
+                    .as_deref()
+                    .is_some_and(|d| !d.is_empty())
+        }
+    }
+}
+
+enum PreflightLiveError {
+    InvalidOrIncomplete,
+    CommandChanged,
+    WorktreeUnreadable(String),
+    WorktreeChanged,
+    TargetUnreadable,
+    TargetMoved(String),
+}
+
+impl PreflightLiveError {
+    fn into_message(self, base_branch: &str) -> String {
+        match self {
+            PreflightLiveError::InvalidOrIncomplete => {
+                "preflight result is missing verification metadata — re-run preflight before merging"
+                    .to_string()
+            }
+            PreflightLiveError::CommandChanged => {
+                "preflight is stale: the configured preflight command changed — re-run preflight before merging"
+                    .to_string()
+            }
+            PreflightLiveError::WorktreeUnreadable(e) => {
+                format!("preflight cannot be verified: failed to read worktree fingerprint ({e}) — re-run preflight before merging")
+            }
+            PreflightLiveError::WorktreeChanged => {
+                "preflight is stale: worktree contents changed since preflight ran — re-run preflight before merging"
+                    .to_string()
+            }
+            PreflightLiveError::TargetUnreadable => {
+                format!("preflight cannot be verified: could not resolve target branch '{base_branch}' — re-run preflight before merging")
+            }
+            PreflightLiveError::TargetMoved(branch) => {
+                format!("preflight is stale: target branch '{branch}' moved since preflight ran — re-run preflight before merging")
+            }
+        }
+    }
 }
 
 /// Whether the folder's settings would make `run_preflight` attempt a command
@@ -8377,6 +8615,7 @@ fn is_benign_merge_race(error: &str) -> bool {
         || error.contains("left review")
         || error.contains("already merging")
         || error == AUTO_MERGE_NO_LONGER_ELIGIBLE
+        || error == AUTO_MERGE_DISABLED
         || is_queued_merge_superseded(error)
         // Waiting on its personal assistant's acceptance: not a failure, and
         // its card (not the board's banner) says what changed.
@@ -8389,6 +8628,9 @@ fn is_benign_merge_race(error: &str) -> bool {
 /// once the preflight has spoken.
 const AUTO_MERGE_NO_LONGER_ELIGIBLE: &str =
     "the task changed since the auto-merge sweep read it — skipping this landing";
+
+const AUTO_MERGE_DISABLED: &str =
+    "auto-merge was turned off before this landing could start";
 
 /// The one benign race the drain cannot simply step over: the user withdrew or
 /// edited the very merge it was dispatching (see [`missed_queue_cas`]). Their
@@ -10448,7 +10690,21 @@ mod tests {
                 Some(format!(r#"{{"status":"{status}","command":"pnpm test"}}"#));
             assert!(!auto_merge_candidate(&task, &gated), "{status} light");
         }
+        // A legacy passed light lacking command/worktree/target attestation is
+        // rejected fail-closed; only a fully bound light qualifies.
         task.preflight = Some(r#"{"status":"passed","command":"pnpm test"}"#.into());
+        assert!(!auto_merge_candidate(&task, &gated));
+        let bound_light = WorkTaskPreflight {
+            status: "passed".into(),
+            command: "pnpm test".into(),
+            command_digest: Some(preflight_command_digest("pnpm test")),
+            run_seq: Some(task.run_seq),
+            worktree_fingerprint: Some("wt-fp-1".into()),
+            target_branch: task.base_branch.clone(),
+            target_head: Some("head-sha-1".into()),
+            ..Default::default()
+        };
+        task.preflight = Some(serde_json::to_string(&bound_light).unwrap());
         assert!(auto_merge_candidate(&task, &gated));
         assert!(!preflight_configured(&WorkTaskFolderSettings {
             preflight_command: Some("  ".into()),
@@ -10564,6 +10820,7 @@ mod tests {
         assert!(is_queued_merge_superseded(&superseded));
         assert!(!is_queued_merge_superseded("task is not in review"));
         assert!(!is_queued_merge_superseded(&missed_queue_cas(None)));
+        assert!(is_benign_merge_race(AUTO_MERGE_DISABLED));
         assert!(is_benign_merge_race(
             "another task of this project is already merging — wait for it"
         ));
@@ -15791,14 +16048,35 @@ mod tests {
 
     async fn set_light(f: &Delivery, status: &str) {
         use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+        let task = row(&f.engine, f.task_id).await;
+        let settings = work_task_service::settings_get_effective(&f.engine.db.conn, task.folder_id)
+            .await
+            .unwrap_or_default();
+        let command = settings
+            .preflight_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .unwrap_or("tests")
+            .to_string();
+        let worktree_fingerprint = task_git::worktree_fingerprint(f.worktree.to_str().unwrap())
+            .await
+            .ok();
+        let target_head = f.engine.resolve_task_target_head(&task).await;
         let light = WorkTaskPreflight {
             status: status.to_string(),
-            command: "tests".to_string(),
+            command_digest: Some(preflight_command_digest(&command)),
+            command,
             exit_code: Some(0),
             output_tail: None,
             run_id: None,
+            command_id: None,
+            run_seq: Some(task.run_seq),
+            worktree_fingerprint,
+            target_branch: task.base_branch.clone(),
+            target_head,
         };
-        let mut active = row(&f.engine, f.task_id).await.into_active_model();
+        let mut active = task.into_active_model();
         active.preflight = Set(Some(serde_json::to_string(&light).expect("light")));
         active.update(&f.engine.db.conn).await.expect("light");
     }
@@ -16079,6 +16357,200 @@ mod tests {
                 .is_some(),
             "…and so does its branch"
         );
+    }
+
+    #[tokio::test]
+    async fn review_stale_preflight_same_diff_stats() {
+        let f = delivery_fixture(FakeForge::default()).await;
+        stale_empty_review_row(&f, None).await;
+        with_preflight(&f, "exit 0").await;
+        f.engine.refresh_review_task(f.task_id, false).await;
+        let task = row(&f.engine, f.task_id).await;
+        assert_eq!(counters(&task), (Some(1), Some(1), Some(0)));
+        f.engine.run_preflight(f.task_id, task.run_seq).await;
+        let green = row(&f.engine, f.task_id).await;
+        let settings = work_task_service::settings_get_effective(&f.engine.db.conn, task.folder_id)
+            .await
+            .unwrap();
+        assert!(auto_merge_candidate(&green, &settings));
+
+        // A commit outside Codeg changes the content, but the diff from base
+        // still has exactly one added line in a.txt. Exercise the boot path.
+        std::fs::write(f.worktree.join("a.txt"), "one\nnew\n").unwrap();
+        git_run(&f.worktree, &["commit", "-qam", "different content"]);
+        let changed = task_git::rev_parse(f.worktree.to_str().unwrap(), "HEAD")
+            .await
+            .unwrap();
+        assert_ne!(changed, f.head);
+        f.engine.refresh_review_diff_stats().await;
+        let current = row(&f.engine, f.task_id).await;
+        assert_eq!(counters(&current), counters(&green));
+        assert!(
+            current.preflight != green.preflight || !auto_merge_candidate(&current, &settings),
+            "the boot pass retained the old passing result on a different commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_stale_preflight() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+        let f = delivery_fixture(FakeForge::default()).await;
+        stale_empty_review_row(&f, None).await;
+        with_preflight(&f, "exit 0").await;
+        let mut active = row(&f.engine, f.task_id).await.into_active_model();
+        active.files_changed = Set(Some(1));
+        active.update(&f.engine.db.conn).await.unwrap();
+        let task = row(&f.engine, f.task_id).await;
+        f.engine.run_preflight(f.task_id, task.run_seq).await;
+        let conn = &f.engine.db.conn;
+        let before = work_task_service::settings_get_effective(conn, task.folder_id)
+            .await
+            .unwrap();
+        assert!(auto_merge_candidate(&row(&f.engine, f.task_id).await, &before));
+        let updated = WorkTaskFolderSettings {
+            auto_merge: true,
+            preflight_command: Some("exit 1".into()),
+            ..before
+        };
+        work_task_service::settings_set(conn, task.folder_id, &updated)
+            .await
+            .unwrap();
+        let after = work_task_service::settings_get_effective(conn, task.folder_id)
+            .await
+            .unwrap();
+        let current = row(&f.engine, f.task_id).await;
+        assert!(
+            !auto_merge_candidate(&current, &after),
+            "old result should not qualify: active={:?}, stored={:?}",
+            after.preflight_command,
+            current.preflight
+        );
+    }
+
+    #[tokio::test]
+    async fn an_auto_merge_succeeds_preflight_recheck_when_inputs_are_unchanged() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+        let f = delivery_fixture(FakeForge::default()).await;
+        stale_empty_review_row(&f, None).await;
+        let mut active = row(&f.engine, f.task_id).await.into_active_model();
+        active.files_changed = Set(Some(1));
+        active.update(&f.engine.db.conn).await.unwrap();
+        let folder_id = row(&f.engine, f.task_id).await.folder_id;
+        work_task_service::settings_set(
+            &f.engine.db.conn,
+            folder_id,
+            &WorkTaskFolderSettings {
+                auto_merge: true,
+                preflight_command: Some("exit 0".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let task = row(&f.engine, f.task_id).await;
+        f.engine.run_preflight(f.task_id, task.run_seq).await;
+        let fresh = row(&f.engine, f.task_id).await;
+        let settings = work_task_service::settings_get_effective(&f.engine.db.conn, folder_id)
+            .await
+            .unwrap();
+        assert!(auto_merge_candidate(&fresh, &settings));
+        let pre_merge_head = task_git::rev_parse(f.root.to_str().unwrap(), "HEAD")
+            .await
+            .unwrap();
+        assert!(f
+            .engine
+            .verify_live_preflight(
+                &fresh,
+                &settings,
+                f.worktree.to_str().unwrap(),
+                Some(&pre_merge_head)
+            )
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_auto_merge_stops_if_auto_merge_was_disabled_or_target_moved() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+        // 1) Turning off auto_merge before acquiring the folder lock blocks landing.
+        let f = delivery_fixture(FakeForge::default()).await;
+        stale_empty_review_row(&f, None).await;
+        let mut active = row(&f.engine, f.task_id).await.into_active_model();
+        active.files_changed = Set(Some(1));
+        active.update(&f.engine.db.conn).await.unwrap();
+        let folder_id = row(&f.engine, f.task_id).await.folder_id;
+        work_task_service::settings_set(
+            &f.engine.db.conn,
+            folder_id,
+            &WorkTaskFolderSettings {
+                auto_merge: false,
+                preflight_command: Some("exit 0".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let task = row(&f.engine, f.task_id).await;
+        f.engine.run_preflight(f.task_id, task.run_seq).await;
+        let disabled = f
+            .engine
+            .merge_task(f.task_id, None, true, None, true)
+            .await
+            .expect_err("auto_merge=false should refuse unattended landing");
+        assert_eq!(disabled, AUTO_MERGE_DISABLED);
+        assert_eq!(row(&f.engine, f.task_id).await.status, WorkTaskStatus::Review);
+
+        // 2) Advancing target branch after preflight invalidates the green light under lock.
+        work_task_service::settings_set(
+            &f.engine.db.conn,
+            folder_id,
+            &WorkTaskFolderSettings {
+                auto_merge: true,
+                preflight_command: Some("exit 0".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        std::fs::write(f.root.join("other.txt"), "base moved\n").unwrap();
+        git_run(&f.root, &["add", "other.txt"]);
+        git_run(&f.root, &["commit", "-q", "-m", "advance main"]);
+        let moved = f
+            .engine
+            .merge_task(f.task_id, None, true, None, true)
+            .await
+            .expect_err("moved target branch must invalidate preflight");
+        assert!(moved.contains("target branch 'main' moved"), "{moved}");
+        let after = row(&f.engine, f.task_id).await;
+        assert_eq!(after.status, WorkTaskStatus::Review);
+        assert!(after.preflight.is_none(), "stale green light must be cleared");
+    }
+
+    #[tokio::test]
+    async fn a_preflight_that_mutates_its_worktree_cannot_auto_merge() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+        let f = delivery_fixture(FakeForge::default()).await;
+        stale_empty_review_row(&f, None).await;
+        let mut active = row(&f.engine, f.task_id).await.into_active_model();
+        active.files_changed = Set(Some(1));
+        active.update(&f.engine.db.conn).await.unwrap();
+        let folder_id = row(&f.engine, f.task_id).await.folder_id;
+        let settings = WorkTaskFolderSettings {
+            auto_merge: true,
+            preflight_command: Some("echo dirty > preflight-dirty.txt".into()),
+            ..Default::default()
+        };
+        work_task_service::settings_set(&f.engine.db.conn, folder_id, &settings)
+            .await
+            .unwrap();
+        let task = row(&f.engine, f.task_id).await;
+        f.engine.run_preflight(f.task_id, task.run_seq).await;
+        let current = row(&f.engine, f.task_id).await;
+        let light: WorkTaskPreflight =
+            serde_json::from_str(current.preflight.as_deref().unwrap()).unwrap();
+        assert_eq!(light.status, "passed");
+        assert!(light.worktree_fingerprint.is_none());
+        assert!(!auto_merge_candidate(&current, &settings));
     }
 
     /// The sweep reads the row before the folder lock; a content refresh in

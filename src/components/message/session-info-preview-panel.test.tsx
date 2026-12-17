@@ -395,7 +395,7 @@ describe("SessionInfoPreviewPanel", () => {
     ).not.toBeInTheDocument()
   })
 
-  it("toggles between transcript preview and plain raw output with copy", async () => {
+  it("toggles between live session preview and assistant snapshot with copy", async () => {
     const rawOutput =
       "The tool's output was truncated.\nSession #209 (antigravity)\n="
     mockGetFolderConversation.mockResolvedValue(makeDetail())
@@ -403,8 +403,20 @@ describe("SessionInfoPreviewPanel", () => {
     renderPanel({ rawOutput })
 
     await screen.findByText("Mesh Convergence Study Analysis")
-    const rawBtn = screen.getByRole("button", { name: "Raw output" })
+    const txBtn = screen.getByRole("button", { name: "Current session" })
+    const rawBtn = screen.getByRole("button", { name: "Sent to assistant" })
+    expect(txBtn).toHaveAttribute("aria-pressed", "true")
+    expect(rawBtn).toHaveAttribute("aria-pressed", "false")
+    expect(screen.getByTestId("session-preview-live-hint")).toHaveTextContent(
+      enMessages.Folder.chat.codegMcpTool.sessionPreviewLiveHint
+    )
+
     fireEvent.click(rawBtn)
+    expect(txBtn).toHaveAttribute("aria-pressed", "false")
+    expect(rawBtn).toHaveAttribute("aria-pressed", "true")
+    expect(
+      screen.queryByTestId("session-preview-live-hint")
+    ).not.toBeInTheDocument()
 
     const pre = screen.getByTestId("session-preview-raw-output")
     expect(pre.tagName).toBe("PRE")
@@ -416,26 +428,33 @@ describe("SessionInfoPreviewPanel", () => {
     })
     expect(await screen.findByText("Copied")).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole("button", { name: "Session preview" }))
+    fireEvent.click(txBtn)
+    expect(txBtn).toHaveAttribute("aria-pressed", "true")
+    expect(rawBtn).toHaveAttribute("aria-pressed", "false")
     expect(
       screen.queryByTestId("session-preview-raw-output")
     ).not.toBeInTheDocument()
+    expect(screen.getByTestId("session-preview-live-hint")).toBeInTheDocument()
     expect(screen.getAllByTestId("preview-turn-parts")).toHaveLength(2)
   })
 
-  it("defaults to Raw output when the tool call errored and rawOutput exists", async () => {
+  it("defaults to Sent to assistant when the tool call errored and rawOutput exists", async () => {
     mockGetFolderConversation.mockResolvedValue(makeDetail())
 
     renderPanel({ rawOutput: "Tool timed out", isError: true })
 
     const pre = await screen.findByTestId("session-preview-raw-output")
     expect(pre.textContent).toBe("Tool timed out")
+    expect(
+      screen.getByRole("button", { name: "Sent to assistant" })
+    ).toHaveAttribute("aria-pressed", "true")
 
-    fireEvent.click(screen.getByRole("button", { name: "Session preview" }))
+    fireEvent.click(screen.getByRole("button", { name: "Current session" }))
     expect(await screen.findAllByTestId("preview-turn-parts")).toHaveLength(2)
+    expect(screen.getByTestId("session-preview-live-hint")).toBeInTheDocument()
   })
 
-  it("shows fetch error with fallback action to view raw output", async () => {
+  it("shows fetch error with fallback action to view assistant snapshot", async () => {
     mockGetFolderConversation.mockRejectedValue(new Error("Session not found"))
 
     renderPanel({ rawOutput: "Session #209 raw summary" })
@@ -446,9 +465,12 @@ describe("SessionInfoPreviewPanel", () => {
     expect(
       screen.queryByRole("button", { name: "Open session" })
     ).not.toBeInTheDocument()
+    expect(
+      screen.queryByTestId("session-preview-live-hint")
+    ).not.toBeInTheDocument()
 
     const fallbackButtons = screen.getAllByRole("button", {
-      name: "Raw output",
+      name: "Sent to assistant",
     })
     fireEvent.click(fallbackButtons[fallbackButtons.length - 1])
     expect(screen.getByTestId("session-preview-raw-output").textContent).toBe(
