@@ -28,6 +28,7 @@ concurrency:
 jobs:
   frontend:
     name: Frontend (lint + vitest + build)
+    if: github.repository == 'spacering-net/codeg'
     # Frontend tests are OS-independent (jsdom + pure TS), keep on Linux
     # to save CI minutes.
     runs-on: ubuntu-22.04
@@ -73,6 +74,7 @@ jobs:
 
   rust:
     name: Rust ${{ matrix.mode }} on ${{ matrix.os }}
+    if: github.repository == 'spacering-net/codeg'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
