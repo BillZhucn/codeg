@@ -3990,6 +3990,8 @@
         "kindFallbackTool": "도구",
         "kindNetwork": "네트워크",
         "command": "명령",
+        "copyCommand": "명령 복사",
+        "copied": "복사됨",
         "cwd": "작업 디렉터리: {cwd}",
         "filesSummary": "파일: {count}",
         "moreFiles": "+{count}개 파일 더",

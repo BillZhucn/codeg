@@ -3990,6 +3990,8 @@
         "kindFallbackTool": "أداة",
         "kindNetwork": "شبكة",
         "command": "أمر",
+        "copyCommand": "نسخ الأمر",
+        "copied": "تم النسخ",
         "cwd": "دليل العمل: {cwd}",
         "filesSummary": "الملفات: {count}",
         "moreFiles": "+{count} ملف إضافي",

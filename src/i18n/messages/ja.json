@@ -3990,6 +3990,8 @@
         "kindFallbackTool": "ツール",
         "kindNetwork": "ネットワーク",
         "command": "コマンド",
+        "copyCommand": "コマンドをコピー",
+        "copied": "コピーしました",
         "cwd": "作業ディレクトリ: {cwd}",
         "filesSummary": "ファイル: {count}",
         "moreFiles": "+{count} 件の追加ファイル",

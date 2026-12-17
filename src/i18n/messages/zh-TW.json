@@ -3990,6 +3990,8 @@
         "kindFallbackTool": "工具",
         "kindNetwork": "網路",
         "command": "命令",
+        "copyCommand": "複製指令",
+        "copied": "已複製",
         "cwd": "工作目錄：{cwd}",
         "filesSummary": "檔案：{count}",
         "moreFiles": "+{count} 個更多檔案",
