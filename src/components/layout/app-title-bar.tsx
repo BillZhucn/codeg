@@ -56,9 +56,20 @@ export function AppTitleBar({
           rowClassName
         )}
       >
-        <div className="min-w-0 flex-1">{left}</div>
+        <div
+          data-tauri-drag-region
+          className="flex h-full min-w-0 flex-1 items-center"
+        >
+          {left}
+        </div>
         {right ? (
-          <div className={cn("ml-auto shrink-0", usesRightControls && "mr-4")}>
+          <div
+            data-tauri-drag-region
+            className={cn(
+              "ml-auto flex h-full shrink-0 items-center",
+              usesRightControls && "mr-4"
+            )}
+          >
             {right}
           </div>
         ) : null}

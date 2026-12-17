@@ -286,6 +286,7 @@ export function FileWorkspaceTabBar() {
       axis="x"
       values={fileTabs}
       onReorder={handleReorder}
+      data-tauri-drag-region
       // Tabs shrink browser-style and sit flush (`gap-0`) so their hairline
       // separators read as dividers (see FileWorkspaceTabItem); no scrollbar
       // (`overflow-hidden` still scrolls programmatically) and no bottom padding
@@ -362,6 +363,7 @@ export function FileWorkspaceTabBar() {
           this wrapper, and a full-width border-bottom would show through under
           that foot. */}
       <div
+        data-tauri-drag-region
         data-adjacent-active={lastTabActive ? "after" : undefined}
         className="relative flex h-full flex-1 items-stretch ws-strip-line"
       >

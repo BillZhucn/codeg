@@ -69,7 +69,10 @@ export function RightEdgeChrome() {
     >
       {/* Empty head is a window-drag region; buttons stay flush right. */}
       <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
-      <div className="flex items-center gap-1 pr-3">
+      <div
+        data-tauri-drag-region
+        className="flex h-full items-center gap-1 pr-3"
+      >
         {/* Extension workspace actions (plan §8.5); nothing while extensions
             are off. */}
         {isConversations && <ExtensionWorkspaceActions />}
