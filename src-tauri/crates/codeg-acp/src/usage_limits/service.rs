@@ -1395,21 +1395,37 @@ fn hydrate_claude_entry(
     endpoint_retry_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) {
-    let active_retry = cached.retry_at.filter(|until| *until > now);
+    let max_until = now + Duration::seconds(super::backoff::CLAUDE_429_MAX_SECS);
+    let login_matches = match live_fingerprint {
+        Some(Some(live_fp)) => cached.fingerprint.as_deref() == Some(live_fp),
+        Some(None) => false,
+        None => true,
+    };
+    let active_retry = cached
+        .retry_at
+        .filter(|until| *until > now)
+        .map(|until| until.min(max_until));
+    let strikes = if active_retry.is_some() && login_matches {
+        cached.claude_429_strikes
+    } else {
+        0
+    };
     entry.gate.restore_claude_gate(
         cached.last_attempt,
         active_retry,
-        cached.claude_429_strikes,
+        strikes,
+        now,
     );
-    if let Some(ep) = endpoint_retry_at.filter(|until| *until > now) {
+    if let Some(ep) = endpoint_retry_at
+        .filter(|until| *until > now)
+        .map(|until| until.min(max_until))
+    {
         entry.gate.enforce_retry_at(ep);
     }
     entry.report.retry_at = entry.gate.retry_at;
 
-    if let Some(live_fp) = live_fingerprint {
-        if live_fp.is_none() || cached.fingerprint.as_deref() != live_fp {
-            return;
-        }
+    if !login_matches {
+        return;
     }
 
     entry.fingerprint = cached.fingerprint.clone();
@@ -1424,7 +1440,10 @@ fn hydrate_claude_entry(
         .map(|(k, v)| (k.clone(), *v))
         .collect();
 
-    entry.report.state = if let Some(until) = cached.rate_limited_until.filter(|until| *until > now)
+    entry.report.state = if let Some(until) = cached
+        .rate_limited_until
+        .filter(|until| *until > now)
+        .map(|until| until.min(max_until))
     {
         UsageState::Unavailable {
             problem: UsageProblem::RateLimited { until },
@@ -1773,16 +1792,19 @@ pub async fn init(conn: &sea_orm::DatabaseConnection) {
     let mut state = lock();
     state.settings = Some(settings);
     state.db_conn = Some(conn.clone());
-    state.claude_endpoint_cooldown =
-        claude_cache
-            .endpoint_retry_at
-            .filter(|until| *until > now)
-            .map(|until| ClaudeEndpointCooldown {
-                until,
-                set_at: claude_cache.endpoint_retry_set_at.unwrap_or(now),
-                source_id: claude_cache.endpoint_retry_source_id.clone(),
-                source_fingerprint: claude_cache.endpoint_retry_source_fingerprint.clone(),
-            });
+    let max_until = now + Duration::seconds(super::backoff::CLAUDE_429_MAX_SECS);
+    state.claude_endpoint_cooldown = claude_cache
+        .endpoint_retry_at
+        .filter(|until| *until > now)
+        .map(|until| ClaudeEndpointCooldown {
+            until: until.min(max_until),
+            set_at: claude_cache
+                .endpoint_retry_set_at
+                .map(|t| t.min(now))
+                .unwrap_or(now),
+            source_id: claude_cache.endpoint_retry_source_id.clone(),
+            source_fingerprint: claude_cache.endpoint_retry_source_fingerprint.clone(),
+        });
     state.claude_cache = claude_cache;
     state.last_persisted_claude_cache_json = raw_cache;
 }
@@ -1870,6 +1892,49 @@ pub async fn codex_binding(
     })
 }
 
+fn maybe_persist_claude_cache_for_binding(
+    state: &mut State,
+    binding: &PassiveBinding,
+    changed: bool,
+) -> Option<(sea_orm::DatabaseConnection, String, u64)> {
+    if changed
+        && state
+            .entries
+            .get(&binding.report_id)
+            .is_some_and(|entry| entry.target.is_claude())
+    {
+        persist_claude_cache_if_changed(state)
+    } else {
+        None
+    }
+}
+
+fn apply_observe_claude(
+    state: &mut State,
+    binding: &PassiveBinding,
+    conversation_id: Option<i32>,
+    info: &Value,
+    now: DateTime<Utc>,
+) -> (bool, Option<(sea_orm::DatabaseConnection, String, u64)>) {
+    let Some(window) = sources::claude::stream_window(info) else {
+        return (false, None);
+    };
+    // A rejection is kept with the conversation that was turned away.
+    let rejected =
+        (info.get("status").and_then(Value::as_str) == Some("rejected")).then_some(conversation_id);
+    // Switched off since the session started — all of it, or this agent.
+    if !state
+        .settings
+        .as_ref()
+        .is_some_and(|s| s.enabled && !s.disabled_agents.contains(&binding.agent))
+    {
+        return (false, None);
+    }
+    let changed = apply_passive(state, binding, window, rejected, false, now);
+    let persist_task = maybe_persist_claude_cache_for_binding(state, binding, changed);
+    (changed, persist_task)
+}
+
 /// A session's `SDKRateLimitInfo`, from a `usage_update` or a failed prompt.
 pub fn observe_claude(
     binding: &PassiveBinding,
@@ -1877,24 +1942,11 @@ pub fn observe_claude(
     info: &Value,
     emitter: &EventEmitter,
 ) {
-    let Some(window) = sources::claude::stream_window(info) else {
-        return;
-    };
-    // A rejection is kept with the conversation that was turned away.
-    let rejected =
-        (info.get("status").and_then(Value::as_str) == Some("rejected")).then_some(conversation_id);
-    let changed = {
+    let (changed, persist_task) = {
         let mut state = lock();
-        // Switched off since the session started — all of it, or this agent.
-        if !state
-            .settings
-            .as_ref()
-            .is_some_and(|s| s.enabled && !s.disabled_agents.contains(&binding.agent))
-        {
-            return;
-        }
-        apply_passive(&mut state, binding, window, rejected, false, Utc::now())
+        apply_observe_claude(&mut state, binding, conversation_id, info, Utc::now())
     };
+    spawn_persist_claude_cache(persist_task);
     if changed {
         emit(emitter);
     }
@@ -1965,16 +2017,7 @@ fn observe_quota(
             };
             changed |= apply_passive(&mut state, binding, window, None, true, now);
         }
-        let persist_task = if changed
-            && state
-                .entries
-                .get(&binding.report_id)
-                .is_some_and(|entry| entry.target.is_claude())
-        {
-            persist_claude_cache_if_changed(&mut state)
-        } else {
-            None
-        };
+        let persist_task = maybe_persist_claude_cache_for_binding(&mut state, binding, changed);
         (changed, persist_task)
     };
     spawn_persist_claude_cache(persist_task);
@@ -4052,5 +4095,94 @@ mod tests {
         assert_eq!(pruned.entries.len(), CLAUDE_CACHE_MAX_ENTRIES);
         assert!(!pruned.entries.contains_key("claude:0"));
         assert!(pruned.entries.contains_key("claude:10"));
+    }
+
+    #[test]
+    fn hydrate_resets_expired_or_mismatched_strikes_and_clamps_skewed_cooldowns() {
+        let cached = PersistedClaudeEntry {
+            fingerprint: Some("fp-1".into()),
+            figures: None,
+            account_label: None,
+            plan_label: None,
+            checked_at: Some(at(100)),
+            succeeded_at: Some(at(100)),
+            live_at: Some(at(150)),
+            last_attempt: Some(at(10_000)),
+            retry_at: Some(at(200)),
+            claude_429_strikes: 4,
+            rate_limited_until: Some(at(200)),
+            passive_window_updates: BTreeMap::new(),
+        };
+
+        // Expired retry_at resets strikes back to 0.
+        let mut expired_entry = claude_entry();
+        hydrate_claude_entry(&mut expired_entry, &cached, Some(Some("fp-1")), None, at(300));
+        assert_eq!(expired_entry.gate.claude_429_strikes(), 0);
+        assert_eq!(expired_entry.gate.last_attempt, None);
+
+        // Far-future cached retry_at / endpoint_retry_at get clamped to max cooldown window.
+        let skewed_cached = PersistedClaudeEntry {
+            retry_at: Some(at(100_000)),
+            rate_limited_until: Some(at(100_000)),
+            ..cached.clone()
+        };
+        let mut skewed_entry = claude_entry();
+        hydrate_claude_entry(
+            &mut skewed_entry,
+            &skewed_cached,
+            Some(Some("fp-1")),
+            Some(at(100_000)),
+            at(1000),
+        );
+        let max_expected = at(1000 + super::super::backoff::CLAUDE_429_MAX_SECS);
+        assert_eq!(skewed_entry.gate.retry_at, Some(max_expected));
+        assert_eq!(skewed_entry.report.retry_at, Some(max_expected));
+        assert_eq!(skewed_entry.gate.claude_429_strikes(), 4);
+
+        // Mismatched login does not carry over previous login's strikes.
+        let mut switched_entry = claude_entry();
+        hydrate_claude_entry(
+            &mut switched_entry,
+            &skewed_cached,
+            Some(Some("fp-other")),
+            None,
+            at(1000),
+        );
+        assert_eq!(switched_entry.gate.claude_429_strikes(), 0);
+    }
+
+    #[test]
+    fn observe_claude_updates_cache_snapshot_like_observe_quota() {
+        let binding = PassiveBinding {
+            agent: AgentType::ClaudeCode,
+            report_id: "claude:1".into(),
+            fingerprint: Some("fp-1".into()),
+        };
+        let mut state = State {
+            settings: Some(UsageLimitsSettings::default()),
+            ..State::default()
+        };
+        let mut entry = claude_entry();
+        entry.fingerprint = Some("fp-1".into());
+        state.entries.insert("claude:1".into(), entry);
+        let payload = serde_json::json!({
+            "rateLimitType": "five_hour",
+            "utilization": 0.5,
+            "resetsAt": 1_800_003_600
+        });
+        let (changed, _persist_task) =
+            apply_observe_claude(&mut state, &binding, None, &payload, at(100));
+        assert!(changed);
+        let cache = build_persisted_claude_cache(&state);
+        let saved = cache.entries.get("claude:1").expect("cached entry updated");
+        assert!(saved.live_at.is_some());
+        assert_eq!(
+            saved
+                .figures
+                .as_ref()
+                .and_then(|f| f.windows.first())
+                .map(|w| w.used_percent),
+            Some(50.0)
+        );
     }
 }

@@ -94,6 +94,8 @@ struct RefreshedTokens {
 struct RefreshLockGuard {
     path: PathBuf,
     owner_path: PathBuf,
+    token: String,
+    owner_written: bool,
 }
 
 impl RefreshLockGuard {
@@ -102,10 +104,13 @@ impl RefreshLockGuard {
         let owner_path = config_dir.join(OAUTH_REFRESH_OWNER_NAME);
         match std::fs::create_dir(&lock_path) {
             Ok(()) => {
-                write_lock_owner_best_effort(config_dir, &owner_path);
+                let token = uuid::Uuid::new_v4().simple().to_string();
+                let owner_written = write_lock_owner_best_effort(config_dir, &owner_path, &token);
                 Ok(Some(Self {
                     path: lock_path,
                     owner_path,
+                    token,
+                    owner_written,
                 }))
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
@@ -116,6 +121,20 @@ impl RefreshLockGuard {
 
 impl Drop for RefreshLockGuard {
     fn drop(&mut self) {
+        // Release only if we still own the lock: if another process reclaimed an
+        // expired lock and replaced `.owner` (or removed it when Claude CLI
+        // took over), never remove their active lock.
+        let still_ours = if self.owner_written {
+            matches!(
+                read_lock_owner(&self.owner_path),
+                Some((_, Some(ref tok))) if tok == &self.token
+            )
+        } else {
+            !self.owner_path.exists()
+        };
+        if !still_ours {
+            return;
+        }
         let _ = std::fs::remove_file(&self.owner_path);
         let _ = std::fs::remove_dir(&self.path);
     }
@@ -129,30 +148,37 @@ impl Drop for ReclaimLockGuard {
     }
 }
 
-fn write_lock_owner_best_effort(config_dir: &Path, owner_path: &Path) {
+fn write_lock_owner_best_effort(config_dir: &Path, owner_path: &Path, token: &str) -> bool {
     let payload = serde_json::json!({
         "pid": std::process::id(),
         "acquiredAt": Utc::now().timestamp_millis(),
+        "token": token,
     })
     .to_string();
     let Ok(mut tmp) = tempfile::NamedTempFile::new_in(config_dir) else {
-        return;
+        return false;
     };
     use std::io::Write;
     if tmp.as_file_mut().write_all(payload.as_bytes()).is_ok() {
-        let _ = tmp.persist(owner_path);
+        return tmp.persist(owner_path).is_ok();
     }
+    false
 }
 
-fn read_lock_owner_pid(owner_path: &Path) -> Option<u32> {
+fn read_lock_owner(owner_path: &Path) -> Option<(u32, Option<String>)> {
     let raw = std::fs::read_to_string(owner_path).ok()?;
     let trimmed = raw.trim();
     if let Ok(pid) = trimmed.parse::<u32>() {
-        return Some(pid);
+        return Some((pid, None));
     }
     let value: Value = serde_json::from_str(trimmed).ok()?;
     let raw_pid = value.get("pid").and_then(Value::as_u64)?;
-    u32::try_from(raw_pid).ok()
+    let pid = u32::try_from(raw_pid).ok()?;
+    let token = value
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some((pid, token))
 }
 
 fn safe_probe_pid(
@@ -177,18 +203,34 @@ fn lock_is_abandoned(
     pid_probe: fn(u32) -> crate::acp::scratch_dir::PidState,
 ) -> bool {
     let lock_path = config_dir.join(OAUTH_REFRESH_LOCK_NAME);
-    if std::fs::metadata(&lock_path).is_err() {
+    let Ok(lock_meta) = std::fs::metadata(&lock_path) else {
         return false;
-    }
-    let age = dir_age(&lock_path);
+    };
+    let lock_modified = lock_meta.modified().ok();
+    let age = lock_modified.and_then(|m| std::time::SystemTime::now().duration_since(m).ok());
     let owner_path = config_dir.join(OAUTH_REFRESH_OWNER_NAME);
-    if let Some(pid) = read_lock_owner_pid(&owner_path) {
-        match safe_probe_pid(pid, pid_probe) {
-            crate::acp::scratch_dir::PidState::Dead => return true,
-            crate::acp::scratch_dir::PidState::Alive => {
-                return age.is_some_and(|elapsed| elapsed >= stale_ttl);
+    // An `.owner` file written strictly before the current `.oauth_refresh.lock`
+    // directory is leftover from a previous crashed lock holder (Claude CLI
+    // does not write `.owner`). Ignore it so we never steal Claude CLI's fresh lock.
+    let owner_matches_current_lock = match (
+        lock_modified,
+        std::fs::metadata(&owner_path)
+            .ok()
+            .and_then(|m| m.modified().ok()),
+    ) {
+        (Some(lock_m), Some(owner_m)) => owner_m >= lock_m,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if owner_matches_current_lock {
+        if let Some((pid, _)) = read_lock_owner(&owner_path) {
+            match safe_probe_pid(pid, pid_probe) {
+                crate::acp::scratch_dir::PidState::Dead => return true,
+                crate::acp::scratch_dir::PidState::Alive => {
+                    return age.is_some_and(|elapsed| elapsed >= stale_ttl);
+                }
+                crate::acp::scratch_dir::PidState::Unknown => {}
             }
-            crate::acp::scratch_dir::PidState::Unknown => {}
         }
     }
     age.is_some_and(|elapsed| elapsed >= stale_ttl)
@@ -646,21 +688,29 @@ where
     if expired.refresh_token.is_none() || !can_refresh().await {
         return None;
     }
-    let config_dir = cred_path.parent()?;
+    let config_dir = cred_path.parent()?.to_path_buf();
     let mut lock_guard = None;
     for attempt in 0..wait.attempts {
-        match RefreshLockGuard::try_acquire(config_dir) {
+        let dir = config_dir.clone();
+        let acquired = tokio::task::spawn_blocking(move || match RefreshLockGuard::try_acquire(&dir) {
+            Ok(Some(guard)) => Ok(Some(guard)),
+            Ok(None) => {
+                if try_reclaim_abandoned_lock(&dir, wait.stale_ttl, wait.pid_probe) {
+                    RefreshLockGuard::try_acquire(&dir)
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(err) => Err(err),
+        })
+        .await
+        .ok()?;
+        match acquired {
             Ok(Some(guard)) => {
                 lock_guard = Some(guard);
                 break;
             }
             Ok(None) => {
-                if try_reclaim_abandoned_lock(config_dir, wait.stale_ttl, wait.pid_probe) {
-                    if let Ok(Some(guard)) = RefreshLockGuard::try_acquire(config_dir) {
-                        lock_guard = Some(guard);
-                        break;
-                    }
-                }
                 if attempt + 1 < wait.attempts {
                     tokio::time::sleep(wait.step).await;
                     if let Some(fresh) = read_credentials_from_file(cred_path).await {
@@ -673,66 +723,83 @@ where
             Err(_) => return None,
         }
     }
-    let Some(_guard) = lock_guard else {
+    let Some(guard) = lock_guard else {
         return read_credentials_from_file(cred_path)
             .await
             .filter(|fresh| fresh.expires_at.is_none_or(|at| at > now));
     };
 
-    let latest = read_credentials_from_file(cred_path).await?;
-    if latest.expires_at.is_none_or(|at| at > now) {
-        return Some(latest);
-    }
-    if !can_refresh().await {
-        return None;
-    }
-    let expected_access_token = latest.access_token;
-    let scopes = latest.scopes;
-    let refresh_token = latest.refresh_token?;
-    let cooldown_key = digest(&[
-        "claude-refresh-fail",
-        &cred_path.to_string_lossy(),
-        &refresh_token,
-    ]);
-    if is_refresh_cooled_down(&cooldown_key, now) {
-        return None;
-    }
-
-    match exchange(refresh_token.clone(), scopes, now).await {
-        Ok(tokens) => match merge_and_write_credentials_atomically(
-            cred_path,
+    let result = async {
+        let latest = read_credentials_from_file(cred_path).await?;
+        if latest.expires_at.is_none_or(|at| at > now) {
+            return Some(latest);
+        }
+        if !can_refresh().await {
+            return None;
+        }
+        let expected_access_token = latest.access_token;
+        let scopes = latest.scopes;
+        let refresh_token = latest.refresh_token?;
+        let cooldown_key = digest(&[
+            "claude-refresh-fail",
+            &cred_path.to_string_lossy(),
             &refresh_token,
-            &expected_access_token,
-            &tokens,
-        ) {
-            Ok(updated) => {
-                clear_refresh_failure(&cooldown_key);
-                tracing::info!(
-                    target: "codeg_lib::usage_limits::sources::claude",
-                    "refreshed expired Claude OAuth token"
-                );
-                Some(updated)
+        ]);
+        if is_refresh_cooled_down(&cooldown_key, now) {
+            return None;
+        }
+
+        match exchange(refresh_token.clone(), scopes, now).await {
+            Ok(tokens) => {
+                let write_path = cred_path.to_path_buf();
+                let write_refresh_token = refresh_token.clone();
+                let write_expected_access = expected_access_token.clone();
+                let merged = tokio::task::spawn_blocking(move || {
+                    merge_and_write_credentials_atomically(
+                        &write_path,
+                        &write_refresh_token,
+                        &write_expected_access,
+                        &tokens,
+                    )
+                })
+                .await
+                .map_err(|err| format!("failed to join credential write task: {err}"))
+                .and_then(|res| res);
+                match merged {
+                    Ok(updated) => {
+                        clear_refresh_failure(&cooldown_key);
+                        tracing::info!(
+                            target: "codeg_lib::usage_limits::sources::claude",
+                            "refreshed expired Claude OAuth token"
+                        );
+                        Some(updated)
+                    }
+                    Err(err) => {
+                        record_refresh_failure(&cooldown_key, now);
+                        tracing::warn!(
+                            target: "codeg_lib::usage_limits::sources::claude",
+                            error = %err,
+                            "failed to persist refreshed Claude OAuth token"
+                        );
+                        None
+                    }
+                }
             }
             Err(err) => {
                 record_refresh_failure(&cooldown_key, now);
                 tracing::warn!(
                     target: "codeg_lib::usage_limits::sources::claude",
                     error = %err,
-                    "failed to persist refreshed Claude OAuth token"
+                    "Claude OAuth token refresh failed"
                 );
                 None
             }
-        },
-        Err(err) => {
-            record_refresh_failure(&cooldown_key, now);
-            tracing::warn!(
-                target: "codeg_lib::usage_limits::sources::claude",
-                error = %err,
-                "Claude OAuth token refresh failed"
-            );
-            None
         }
     }
+    .await;
+
+    let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+    result
 }
 
 /// The account a login belongs to, from Claude Code's global config.
@@ -2060,5 +2127,41 @@ mod tests {
                 "client_id": OAUTH_CLIENT_ID,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn stale_owner_older_than_lock_dir_is_not_reclaimed_and_stale_guard_does_not_drop_new_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_dir = dir.path().join(OAUTH_REFRESH_LOCK_NAME);
+        let owner_file = dir.path().join(OAUTH_REFRESH_OWNER_NAME);
+
+        // Stale `.owner` written before a fresh `.oauth_refresh.lock` directory.
+        std::fs::write(&owner_file, r#"{"pid":424242,"token":"old-token"}"#).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        std::fs::create_dir(&lock_dir).unwrap();
+        assert!(
+            !lock_is_abandoned(dir.path(), Duration::from_secs(60), |_| {
+                crate::acp::scratch_dir::PidState::Dead
+            }),
+            "must not steal a newer lock based on an older .owner leftover"
+        );
+        let _ = std::fs::remove_dir(&lock_dir);
+        let _ = std::fs::remove_file(&owner_file);
+
+        // Guard whose lock was reclaimed by a newer holder must not remove the new holder's lock.
+        let guard_a = RefreshLockGuard::try_acquire(dir.path()).unwrap().unwrap();
+        let token_a = guard_a.token.clone();
+        std::fs::remove_file(&owner_file).unwrap();
+        std::fs::remove_dir(&lock_dir).unwrap();
+        let guard_b = RefreshLockGuard::try_acquire(dir.path()).unwrap().unwrap();
+        assert_ne!(token_a, guard_b.token);
+
+        drop(guard_a);
+        assert!(lock_dir.exists(), "expired guard must not delete newer holder lock");
+        assert!(owner_file.exists(), "expired guard must not delete newer holder owner file");
+
+        drop(guard_b);
+        assert!(!lock_dir.exists(), "current holder drop cleans up its own lock");
+        assert!(!owner_file.exists(), "current holder drop cleans up its own owner file");
     }
 }

@@ -10,6 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 /// minutes (capped at 2 hours) so automatic retries do not prolong the block.
 const CLAUDE_429_FLOOR_MINS: [i64; 4] = [15, 30, 60, 120];
 const CLAUDE_429_MAX_MINS: i64 = 120;
+pub const CLAUDE_429_MAX_SECS: i64 = CLAUDE_429_MAX_MINS * 60;
 const FIRST_FAILURE_WAIT_SECS: i64 = 30;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -28,9 +29,10 @@ impl Gate {
         if self.retry_at.is_some_and(|until| until > now) {
             return false;
         }
-        !self
-            .last_attempt
-            .is_some_and(|last| now - last < min_interval)
+        !self.last_attempt.is_some_and(|last| {
+            let elapsed = now - last;
+            elapsed >= Duration::zero() && elapsed < min_interval
+        })
     }
 
     /// Manual / post-turn retry gate: ignores a local-only failure wait (e.g.
@@ -43,9 +45,10 @@ impl Gate {
         min_interval: Duration,
     ) -> bool {
         if self.last_failure_local {
-            return !self
-                .last_attempt
-                .is_some_and(|last| now - last < min_interval);
+            return !self.last_attempt.is_some_and(|last| {
+                let elapsed = now - last;
+                elapsed >= Duration::zero() && elapsed < min_interval
+            });
         }
         self.may_attempt(now, min_interval)
     }
@@ -115,16 +118,26 @@ impl Gate {
     }
 
     /// Restore persisted Claude gate timing and 429 strike count across
-    /// restarts without resetting an active endpoint cooldown.
+    /// restarts without resetting an active endpoint cooldown, clamping any
+    /// future clock-skewed values against `now`.
     pub fn restore_claude_gate(
         &mut self,
         last_attempt: Option<DateTime<Utc>>,
         retry_at: Option<DateTime<Utc>>,
         claude_429_strikes: u32,
+        now: DateTime<Utc>,
     ) {
-        self.last_attempt = last_attempt;
-        self.retry_at = retry_at;
-        self.claude_429_strikes = claude_429_strikes;
+        let max_until = now + Duration::seconds(CLAUDE_429_MAX_SECS);
+        self.last_attempt = last_attempt.filter(|&at| at <= now);
+        let active_retry = retry_at
+            .filter(|&until| until > now)
+            .map(|until| until.min(max_until));
+        self.retry_at = active_retry;
+        self.claude_429_strikes = if active_retry.is_some() {
+            claude_429_strikes
+        } else {
+            0
+        };
         self.last_failure_local = false;
     }
 
@@ -209,7 +222,7 @@ mod tests {
     #[test]
     fn restore_claude_gate_and_enforce_retry_at_preserve_cooldowns() {
         let mut gate = Gate::default();
-        gate.restore_claude_gate(Some(at(100)), Some(at(1000)), 2);
+        gate.restore_claude_gate(Some(at(100)), Some(at(1000)), 2, at(200));
         assert_eq!(gate.last_attempt, Some(at(100)));
         assert_eq!(gate.retry_at, Some(at(1000)));
         assert_eq!(gate.claude_429_strikes(), 2);
@@ -230,5 +243,28 @@ mod tests {
         local_gate.enforce_retry_at(at(900));
         assert_eq!(local_gate.retry_at, Some(at(900)));
         assert!(!local_gate.may_attempt_after_local_failure(at(899), Duration::zero()));
+    }
+
+    #[test]
+    fn backward_clock_jump_and_clamped_restore_do_not_stall_retries() {
+        let mut gate = Gate::default();
+        gate.started(at(500));
+        gate.succeeded();
+        // If wall clock moved backward before last_attempt, min_interval must not lock out.
+        assert!(gate.may_attempt(at(100), Duration::minutes(5)));
+        assert!(gate.may_attempt_after_local_failure(at(100), Duration::minutes(5)));
+
+        // Future last_attempt is dropped and retry_at is clamped to CLAUDE_429_MAX_SECS.
+        let mut skewed = Gate::default();
+        skewed.restore_claude_gate(Some(at(500)), Some(at(100_000)), 3, at(200));
+        assert_eq!(skewed.last_attempt, None);
+        assert_eq!(skewed.retry_at, Some(at(200 + CLAUDE_429_MAX_SECS)));
+        assert_eq!(skewed.claude_429_strikes(), 3);
+
+        // Expired retry_at clears stale 429 strikes on restore.
+        let mut expired = Gate::default();
+        expired.restore_claude_gate(Some(at(50)), Some(at(150)), 4, at(200));
+        assert_eq!(expired.retry_at, None);
+        assert_eq!(expired.claude_429_strikes(), 0);
     }
 }

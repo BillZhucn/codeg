@@ -340,15 +340,28 @@ fn spawn_lock_for(key: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 // ─── Path handling ──────────────────────────────────────────────────────
 
-/// Canonical registry key for a file. Case-folded on Windows so the same file
-/// referenced with different casing collapses to one watch.
+const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
+
+/// Canonical registry key for a file. Case-folded on Windows and stripped of
+/// extended-length (`\\?\` / `\\?\UNC\`) and trailing-slash differences so the
+/// same path resolves consistently whether or not `canonicalize()` succeeded.
 fn watch_key(canonical: &Path) -> String {
-    let s = canonical.to_string_lossy().replace('\\', "/");
+    let mut s = canonical.to_string_lossy().replace('\\', "/");
     if cfg!(windows) {
-        s.to_lowercase()
-    } else {
-        s
+        if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("//?/UNC/")) {
+            s = format!("//{}", &s[8..]);
+        } else if let Some(rest) = s.strip_prefix("//?/") {
+            s = rest.to_string();
+        }
+        s = s.to_lowercase();
     }
+    while s.len() > 1 && s.ends_with('/') {
+        if cfg!(windows) && s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    s
 }
 
 /// Resolve `rel_path` against `root_path`, canonicalize, confine to the root,
@@ -476,17 +489,6 @@ async fn await_ready(port: u16, stdout: ChildStdout, timeout: Duration) -> Resul
     }
 }
 
-/// Drain a killed child's stderr (best-effort, time-boxed) for diagnostics.
-async fn drain_stderr(child: &mut Child) -> String {
-    use tokio::io::AsyncReadExt;
-    let Some(mut err) = child.stderr.take() else {
-        return String::new();
-    };
-    let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_millis(500), err.read_to_end(&mut buf)).await;
-    String::from_utf8_lossy(&buf).trim().to_string()
-}
-
 // ─── Public API: start / stop / introspection ───────────────────────────
 
 /// Ensure a watch server is running for `path` (relative to `root_path`) and
@@ -560,7 +562,33 @@ async fn start_within(
 
     // Park the child where quitting can reach it while it comes up.
     let stdout = child.stdout.take();
+    // Always drain stderr in the background for the child's entire lifetime: on
+    // Windows a 4 KiB stderr pipe fills quickly and would deadlock a running
+    // `officecli watch` if left unread after startup.
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_task = child.stderr.take().map(|mut err| {
+        let buf = Arc::clone(&stderr_buf);
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match err.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut guard = buf.lock().unwrap_or_else(|p| p.into_inner());
+                        let remaining = MAX_STDERR_CAPTURE_BYTES.saturating_sub(guard.len());
+                        if remaining > 0 {
+                            guard.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                    }
+                }
+            }
+        })
+    });
     let Some(parked) = StartingChild::park(child) else {
+        if let Some(handle) = stderr_task {
+            handle.abort();
+        }
         return Err(WatchError::StartFailed("the app is quitting".to_string()));
     };
     let ready = match stdout {
@@ -571,15 +599,21 @@ async fn start_within(
         None => Err(WatchError::StartFailed("no stdout pipe".to_string())),
     };
     if let Err(ready_err) = ready {
-        let stderr = match parked.take() {
-            Some(mut child) => {
-                let _ = child.start_kill();
-                let stderr = drain_stderr(&mut child).await;
-                reap(child);
-                stderr
+        if let Some(child) = parked.take() {
+            reap(child);
+        }
+        if let Some(handle) = stderr_task {
+            let abort = handle.abort_handle();
+            if tokio::time::timeout(Duration::from_millis(500), handle)
+                .await
+                .is_err()
+            {
+                abort.abort();
             }
-            // Quitting killed it already.
-            None => String::new(),
+        }
+        let stderr = {
+            let guard = stderr_buf.lock().unwrap_or_else(|p| p.into_inner());
+            String::from_utf8_lossy(&guard).trim().to_string()
         };
         return Err(ready_err.with_stderr(&stderr));
     }
@@ -1013,11 +1047,20 @@ fn take_starting_children() -> Vec<Child> {
 pub fn stop_office_watches_under_root(root_path: &str) -> usize {
     let root = PathBuf::from(root_path);
     let root_canonical = std::fs::canonicalize(&root).unwrap_or(root);
+    let root_key = watch_key(&root_canonical);
+    let root_prefix = if root_key.ends_with('/') {
+        root_key.clone()
+    } else {
+        format!("{root_key}/")
+    };
 
     let mut watches = lock_watches();
     let keys: Vec<String> = watches
         .iter()
-        .filter(|(_, e)| e.file_canonical.starts_with(&root_canonical))
+        .filter(|(_, e)| {
+            let entry_key = watch_key(&e.file_canonical);
+            entry_key == root_key || entry_key.starts_with(&root_prefix)
+        })
         .map(|(k, _)| k.clone())
         .collect();
 
@@ -1385,13 +1428,47 @@ mod tests {
 
     #[test]
     fn watch_key_folds_and_normalizes() {
-        // Slashes are normalized; case-folding only on Windows.
+        // Slashes are normalized; case-folding and extended-length prefix stripping only on Windows.
         let p = PathBuf::from("/Users/a/Reports/Q1.docx");
         let key = watch_key(&p);
         if cfg!(windows) {
             assert_eq!(key, "/users/a/reports/q1.docx");
+            assert_eq!(
+                watch_key(Path::new(r"\\?\C:\Users\A\Reports\Q1.docx")),
+                "c:/users/a/reports/q1.docx"
+            );
+            assert_eq!(
+                watch_key(Path::new(r"\\?\UNC\server\Share\Reports\Q1.docx")),
+                "//server/share/reports/q1.docx"
+            );
         } else {
             assert_eq!(key, "/Users/a/Reports/Q1.docx");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_watches_under_root_handles_trailing_slash_and_avoids_sibling_prefix() {
+        let pid = std::process::id();
+        let target = PathBuf::from(format!("/tmp/codeg-root-{pid}/sub/a.docx"));
+        let sibling = PathBuf::from(format!("/tmp/codeg-root-{pid}-sibling/a.docx"));
+        let k1 = watch_key(&target);
+        let k2 = watch_key(&sibling);
+        let p1 = allocate_free_port().unwrap();
+        let p2 = allocate_free_port().unwrap();
+        {
+            let mut w = lock_watches();
+            w.insert(k1.clone(), entry(sleeper(), p1, "cap-1", target));
+            w.insert(k2.clone(), entry(sleeper(), p2, "cap-2", sibling));
+        }
+        let stopped = stop_office_watches_under_root(&format!("/tmp/codeg-root-{pid}/"));
+        assert_eq!(stopped, 1);
+        let mut w = lock_watches();
+        assert!(!w.contains_key(&k1));
+        assert!(w.contains_key(&k2));
+        if let Some(sib) = w.remove(&k2) {
+            drop(w);
+            reap(sib.child);
         }
     }
 
