@@ -500,25 +500,32 @@ struct RemoteEndpoint {
 
 /// Extract `(scheme, host, effective_port)` from a git remote URL.
 ///
-/// Handles both HTTPS/HTTP URLs (preserving non-default ports while normalizing
-/// omitted default ports via [`url::Url::port_or_known_default`]) and SCP-style
-/// SSH URLs (`git@github.com:user/repo.git` → host `github.com`).
+/// Handles HTTP/HTTPS URLs (preserving non-default ports while normalizing
+/// omitted default ports via [`url::Url::port_or_known_default`]), `ssh://`
+/// URLs (ignoring the SSH transport port), and SCP-style SSH URLs
+/// (`git@github.com:user/repo.git` → host `github.com`).
 fn extract_endpoint(remote_url: &str) -> Option<RemoteEndpoint> {
     let trimmed = remote_url.trim();
     if trimmed.contains("://") {
         let parsed = url::Url::parse(trimmed).ok()?;
         let scheme = parsed.scheme().to_ascii_lowercase();
-        if scheme != "https" && scheme != "http" {
+        if scheme != "https" && scheme != "http" && scheme != "ssh" {
             return None;
         }
         let host = parsed.host_str()?.to_ascii_lowercase();
         if host.is_empty() {
             return None;
         }
+        // SSH URLs carry an SSH transport port, unrelated to the configured account's HTTP(S) API port.
+        let port = if scheme == "ssh" {
+            None
+        } else {
+            parsed.port_or_known_default()
+        };
         return Some(RemoteEndpoint {
             scheme: Some(scheme),
             host,
-            port: parsed.port_or_known_default(),
+            port,
         });
     }
 
@@ -547,7 +554,11 @@ fn parse_account_endpoint(server_url: &str) -> Option<RemoteEndpoint> {
         return None;
     }
     if trimmed.contains("://") {
-        return extract_endpoint(trimmed);
+        let ep = extract_endpoint(trimmed)?;
+        if !matches!(ep.scheme.as_deref(), Some("http" | "https")) {
+            return None;
+        }
+        return Some(ep);
     }
     if trimmed.contains(['/', '@', '?', '#', '\\']) || trimmed.chars().any(char::is_whitespace) {
         return None;
@@ -1421,6 +1432,63 @@ mod tests {
             Some("bare-custom")
         );
         assert!(find_matching_account(&accounts, "https://bare.example.com/org/repo.git").is_none());
+    }
+
+    #[test]
+    fn find_matching_account_preserves_ssh_urls_with_ports() {
+        let make_account = |id: &str, server_url: &str, is_default: bool| GitHubAccount {
+            id: id.into(),
+            server_url: server_url.into(),
+            username: format!("user-{id}"),
+            scopes: vec![],
+            avatar_url: None,
+            is_default,
+            created_at: String::new(),
+            provider: None,
+        };
+
+        assert_eq!(
+            extract_host("ssh://git@github.com:22/org/repo.git"),
+            Some("github.com".to_string())
+        );
+        assert_eq!(
+            extract_host("ssh://git@github.com/org/repo.git"),
+            Some("github.com".to_string())
+        );
+        assert_eq!(
+            extract_host("ssh://evil.com/x@github.com/repo.git"),
+            Some("evil.com".to_string())
+        );
+
+        let accounts = vec![
+            make_account("gh-default", "https://github.com", true),
+            make_account("gitea-http", "http://gitea.local:3000", false),
+            make_account("svc-8443", "https://git.internal:8443", true),
+            make_account("svc-9443", "https://git.internal:9443", false),
+            make_account("ssh-only", "ssh://git@ssh-only.example", false),
+        ];
+
+        assert_eq!(
+            find_matching_account(&accounts, "ssh://git@github.com:22/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("gh-default")
+        );
+        assert_eq!(
+            find_matching_account(&accounts, "ssh://git@github.com/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("gh-default")
+        );
+        assert_eq!(
+            find_matching_account(&accounts, "ssh://git@gitea.local:2222/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("gitea-http")
+        );
+        assert_eq!(
+            find_matching_account(&accounts, "ssh://git@git.internal:2222/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("svc-8443")
+        );
+        assert!(find_matching_account(&accounts, "ssh://git@ssh-only.example/org/repo.git").is_none());
     }
 
     #[test]
