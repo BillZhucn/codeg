@@ -1005,6 +1005,40 @@ describe("computeTurnMetadataPatches — a user turn's rewind point", () => {
       { index: 0, source_turn_id: "turn-6", agent_message_id: "uuid-1" },
     ])
   })
+
+  it("backfills source_turn_id on client-generated live user turns without agent_message_id and agent_message_id on closed replies", () => {
+    const patches = computeTurnMetadataPatches({
+      localTurns: [
+        prompt("optimistic-1", "first question"),
+        live("live-1"),
+        prompt("optimistic-2", "second question"),
+        live("live-2"),
+      ],
+      parsedTurns: [
+        prompt("agy-0-user", "first question"),
+        asst({ id: "agy-1", agent_message_id: "step-1" }),
+        prompt("agy-2-user", "second question"),
+        asst({ id: "agy-3", agent_message_id: "step-3" }),
+      ],
+      persistedAssistantCount: 0,
+      parseOpensAtBatch: true,
+      parseEndsWithAssistant: true,
+    })
+
+    expect(patches).toEqual([
+      {
+        index: 1,
+        usage: undefined,
+        duration_ms: undefined,
+        model: undefined,
+        completed_at: undefined,
+        source_turn_id: "agy-1",
+        agent_message_id: "step-1",
+      },
+      { index: 0, source_turn_id: "agy-0-user" },
+      { index: 2, source_turn_id: "agy-2-user" },
+    ])
+  })
 })
 
 describe("computeTurnMetadataPatches — a tab's replies get their names", () => {
@@ -1670,6 +1704,67 @@ describe("truncateAtTurn — an edited message's cut", () => {
       "turn-1",
     ])
     expect(session()?.localTurns).toEqual([])
+  })
+
+  it("cuts from turn 0 when editing the first message without agentMessageId", () => {
+    seedDetail([user("turn-0"), asst({ id: "turn-1" }), user("turn-2")])
+    const { actions } = useConversationRuntimeStore.getState()
+    actions.appendOptimisticTurn(
+      CID,
+      {
+        id: "optimistic-v2",
+        role: "user",
+        blocks: [{ type: "text", text: "rewritten first message" }],
+        timestamp: "2026-01-01T00:05:00Z",
+      },
+      "tok-edit-0"
+    )
+    const cut = actions.truncateAtTurn(CID, {
+      turnId: "turn-0",
+      agentMessageId: null,
+      keepFromTurnId: "optimistic-v2",
+      staleLiveTurnIds: [],
+    })
+    expect(cut).toBe(true)
+    expect(session()?.detail?.turns).toEqual([])
+    expect(session()?.optimisticTurns.map((t) => t.id)).toEqual([
+      "optimistic-v2",
+    ])
+    expect(session()?.batchBoundaryIndex).toBe(0)
+  })
+
+  it("never collides when agentMessageId is null across multiple user turns", () => {
+    seedDetail([
+      user("turn-0"),
+      asst({ id: "turn-1" }),
+      user("turn-2"),
+      asst({ id: "turn-3" }),
+    ])
+    const { actions } = useConversationRuntimeStore.getState()
+    actions.appendOptimisticTurn(
+      CID,
+      {
+        id: "optimistic-edit-2",
+        role: "user",
+        blocks: [{ type: "text", text: "edited second prompt" }],
+        timestamp: "2026-01-01T00:05:00Z",
+      },
+      "tok-edit-2"
+    )
+    const cut = actions.truncateAtTurn(CID, {
+      turnId: "turn-2",
+      agentMessageId: null,
+      keepFromTurnId: "optimistic-edit-2",
+      staleLiveTurnIds: [],
+    })
+    expect(cut).toBe(true)
+    expect(session()?.detail?.turns.map((t) => t.id)).toEqual([
+      "turn-0",
+      "turn-1",
+    ])
+    expect(session()?.optimisticTurns.map((t) => t.id)).toEqual([
+      "optimistic-edit-2",
+    ])
   })
 })
 

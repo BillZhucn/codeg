@@ -206,6 +206,7 @@ function makeConnState(overrides: Partial<ConnectionState>): ConnectionState {
     promptCapabilities: { image: false, audio: false, embedded_context: false },
     supportsFork: false,
     supportsRewind: false,
+    supportsBranchEdit: false,
     selectorsReady: true,
     sessionId: null,
     modes: null,

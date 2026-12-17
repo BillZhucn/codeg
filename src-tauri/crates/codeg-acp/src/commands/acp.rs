@@ -14033,19 +14033,21 @@ pub async fn acp_prompt(
     // An edited message: cut the session back to just before the message it
     // replaces, in the same step (see `crate::acp::rewind`).
     rewind: Option<crate::acp::rewind::RewindTarget>,
+    // A lossless branching edit (`< 1 / 2 >`), mutually exclusive with `rewind`.
+    branch_edit: Option<crate::acp::edit_branch::BranchEditTarget>,
     // A queued prompt sent by the one-shot handle its admission left (plan
     // §7.3); `blocks` is then ignored.
     prompt_handle: Option<crate::acp::types::PromptHandle>,
     db: State<'_, crate::db::AppDatabase>,
     manager: State<'_, ConnectionManager>,
 ) -> Result<crate::acp::types::PromptSendOutcome, AcpError> {
-    let outcome = match (rewind, prompt_handle) {
-        (Some(_), Some(_)) => {
+    let outcome = match (rewind, branch_edit, prompt_handle) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
             return Err(AcpError::protocol(
-                "a prompt handle cannot carry an edited message's rewind".to_string(),
+                "only one of rewind, branch_edit, or prompt_handle may be provided".to_string(),
             ));
         }
-        (Some(rewind), None) => {
+        (Some(rewind), None, None) => {
             manager
                 .send_prompt_linked_rewinding(
                     &db,
@@ -14058,7 +14060,20 @@ pub async fn acp_prompt(
                 )
                 .await?
         }
-        (None, Some(handle)) => {
+        (None, Some(branch_edit), None) => {
+            manager
+                .send_prompt_linked_branch_editing(
+                    &db,
+                    &connection_id,
+                    blocks,
+                    folder_id,
+                    conversation_id,
+                    client_message_id,
+                    branch_edit,
+                )
+                .await?
+        }
+        (None, None, Some(handle)) => {
             manager
                 .send_prompt_by_handle(
                     &db,
@@ -14070,7 +14085,7 @@ pub async fn acp_prompt(
                 )
                 .await?
         }
-        (None, None) => {
+        (None, None, None) => {
             manager
                 .send_prompt_linked_with_message_id(
                     &db,
@@ -14275,6 +14290,57 @@ pub async fn acp_fork(
             fork_from_turn_id,
         )
         .await
+}
+
+#[codeg_macros::boxed_async]
+pub async fn acp_get_conversation_branches_core(
+    manager: &ConnectionManager,
+    db: &AppDatabase,
+    conversation_id: i32,
+) -> Result<crate::db::service::conversation_branch_service::ConversationBranchState, AcpError> {
+    manager.get_conversation_branches(db, conversation_id).await
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn acp_get_conversation_branches(
+    conversation_id: i32,
+    db: State<'_, AppDatabase>,
+    manager: State<'_, ConnectionManager>,
+) -> Result<crate::db::service::conversation_branch_service::ConversationBranchState, AcpError> {
+    acp_get_conversation_branches_core(&manager, &db, conversation_id).await
+}
+
+#[codeg_macros::boxed_async]
+pub async fn acp_switch_conversation_branch_core(
+    manager: &ConnectionManager,
+    db: &AppDatabase,
+    conversation_id: i32,
+    branch_id: &str,
+    connection_id: Option<&str>,
+) -> Result<crate::db::service::conversation_branch_service::ConversationBranchState, AcpError> {
+    manager
+        .switch_conversation_branch(db, conversation_id, branch_id, connection_id)
+        .await
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn acp_switch_conversation_branch(
+    conversation_id: i32,
+    branch_id: String,
+    connection_id: Option<String>,
+    db: State<'_, AppDatabase>,
+    manager: State<'_, ConnectionManager>,
+) -> Result<crate::db::service::conversation_branch_service::ConversationBranchState, AcpError> {
+    acp_switch_conversation_branch_core(
+        &manager,
+        &db,
+        conversation_id,
+        &branch_id,
+        connection_id.as_deref(),
+    )
+    .await
 }
 
 /// Stop one AIR async task. `Ok(false)` = the adapter declined (unknown,

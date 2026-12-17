@@ -109,6 +109,7 @@ import {
   ListTodo,
 } from "lucide-react"
 import { useCreateTaskFromMessage } from "./use-create-task-from-message"
+import { BranchSwitcher } from "./branch-switcher"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { useTranslations } from "next-intl"
@@ -121,6 +122,7 @@ import type {
   AsyncTaskRecord,
   AvailableCommandInfo,
   BackgroundOutstandingTask,
+  BranchSwitcherInfo,
   ConnectionStatus,
   MessageTurn,
   PlanEntryInfo,
@@ -282,20 +284,25 @@ interface MessageListViewProps {
   onForkFromTurn?: (turnId: string) => void
   /**
    * Edit one of the user's sent messages and send it again in its place
-   * ("edit and resend": the session is cut back to just before it, see
-   * `PromptRewindTarget`). Resolves whether it went through, so the inline editor
-   * knows to close. Undefined hides the affordance — pass it only where the
-   * connection can rewind (`supportsRewind`).
+   * ("edit and resend": the session either branches at the edit point when
+   * `editMode === "branch"` or rewinds when `editMode === "rewind"`). Resolves
+   * whether it went through, so the inline editor knows to close. Undefined
+   * hides the affordance — pass it only where the connection supports one of
+   * those edit modes.
    *
    * Like fork, a turn in flight greys the button out rather than hiding it.
    */
   onEditUserTurn?: (turnId: string, text: string) => Promise<boolean>
-  /**
-   * When the agent has no native `_session/rewind` capability but supports
-   * `session/fork` (e.g. Antigravity), user turns after the first can still
-   * be edited via fork-from-prior-assistant-turn even without `agent_message_id`.
-   */
-  editFallbackViaFork?: boolean
+  /** How message edits are executed (`"branch"` vs `"rewind"`). */
+  editMode?: "branch" | "rewind" | null
+  /** Branch version switchers (`< 1 / 2 >`) along the active branch path. */
+  branchSwitchers?: readonly BranchSwitcherInfo[]
+  /** Switch the conversation to another version branch id. */
+  onSwitchBranch?: (branchId: string) => void | Promise<void>
+  /** True while switching is temporarily unavailable (turn in flight / editing). */
+  branchSwitchDisabled?: boolean
+  /** Branch id currently switching, used to show a spinner on the arrow. */
+  switchingBranchId?: string | null
   /**
    * The connection's work that can outlive a turn, for the "N running" chip
    * on the live activity row above the composer (see `LiveRunsChip`). Every
@@ -1517,6 +1524,99 @@ export function isEditableUserTurn(
   return allowForkFallback || !!turn.agent_message_id
 }
 
+export interface BranchEditableTimelineEntry {
+  turn: MessageTurn
+  phase?: "persisted" | "local" | "optimistic" | "streaming"
+}
+
+const BRANCH_EDITABLE_AGENTS = new Set<AgentType>([
+  "claude_code",
+  "codex",
+  "deepseek",
+  "antigravity",
+])
+
+/**
+ * Whether a user message can initiate a lossless `< 1 / 2 >` edit branch:
+ * - Turn 0 (`isFirstUserTurn`) is always editable once sent (opens `session/new`).
+ * - Later user turns require a settled, non-live preceding assistant turn that
+ *   the agent's point-fork resolver can name (an explicit `agent_message_id` on
+ *   Antigravity, or either `agent_message_id` or non-empty text on Claude Code /
+ *   Codex / DeepSeek).
+ */
+export function isBranchEditableUserTurn(
+  timelineTurns: readonly BranchEditableTimelineEntry[],
+  targetIndex: number,
+  agentType: AgentType,
+  isFirstUserTurn: boolean
+): boolean {
+  if (targetIndex < 0 || targetIndex >= timelineTurns.length) return false
+  const target = timelineTurns[targetIndex]
+  if (!target || target.turn.role !== "user") return false
+  if (target.phase === "optimistic") return false
+  if (!BRANCH_EDITABLE_AGENTS.has(agentType)) return false
+  if (isFirstUserTurn) return true
+
+  for (let i = targetIndex - 1; i >= 0; i -= 1) {
+    const entry = timelineTurns[i]
+    if (entry.turn.role !== "assistant") continue
+    if (
+      entry.phase === "streaming" ||
+      entry.phase === "optimistic" ||
+      (entry.turn.source_turn_id == null && isLiveTurnId(entry.turn.id))
+    ) {
+      return false
+    }
+    const hasAgentId = Boolean(entry.turn.agent_message_id?.trim())
+    if (agentType === "antigravity") {
+      return hasAgentId
+    }
+    if (hasAgentId) return true
+    return entry.turn.blocks.some(
+      (block) => block.type === "text" && block.text.trim().length > 0
+    )
+  }
+  return false
+}
+
+/**
+ * Match a backend-computed branch switcher onto a rendered user turn.
+ * Matches by stable `agentMessageId` first, then `turnId` (when agent ids do
+ * not conflict), and falls back to positional `forkUserIndex` when the window
+ * starts at offset 0.
+ */
+export function findBranchSwitcherForTurn(
+  switchers: readonly BranchSwitcherInfo[] | undefined,
+  turn: MessageTurn | null | undefined,
+  userIndex: number,
+  turnsOffset = 0
+): BranchSwitcherInfo | undefined {
+  if (!switchers || switchers.length === 0 || !turn || turn.role !== "user") {
+    return undefined
+  }
+  if (turn.agent_message_id) {
+    const byAgentId = switchers.find(
+      (s) =>
+        s.agentMessageId != null && s.agentMessageId === turn.agent_message_id
+    )
+    if (byAgentId) return byAgentId
+  }
+  const byTurnId = switchers.find(
+    (s) =>
+      s.turnId != null &&
+      (s.turnId === turn.id ||
+        (turn.source_turn_id != null && s.turnId === turn.source_turn_id)) &&
+      (!s.agentMessageId ||
+        !turn.agent_message_id ||
+        s.agentMessageId === turn.agent_message_id)
+  )
+  if (byTurnId) return byTurnId
+  if (turnsOffset === 0 && userIndex >= 0) {
+    return switchers.find((s) => s.forkUserIndex === userIndex)
+  }
+  return undefined
+}
+
 const UserMessageEditButton = memo(function UserMessageEditButton({
   disabled,
   onClick,
@@ -1547,11 +1647,13 @@ const UserMessageEditButton = memo(function UserMessageEditButton({
 function UserMessageEditor({
   initialText,
   disabled,
+  editMode,
   onCancel,
   onSubmit,
 }: {
   initialText: string
   disabled: boolean
+  editMode?: "branch" | "rewind" | null
   onCancel: () => void
   onSubmit: (text: string) => Promise<void>
 }) {
@@ -1602,7 +1704,9 @@ function UserMessageEditor({
       />
       <div className="flex items-center justify-end gap-2">
         <span className="mr-auto text-xs text-muted-foreground">
-          {t("editMessageHint")}
+          {t(
+            editMode === "branch" ? "editMessageBranchHint" : "editMessageHint"
+          )}
         </span>
         <Button variant="ghost" size="sm" onClick={onCancel} disabled={pending}>
           {t("editMessageCancel")}
@@ -1666,6 +1770,11 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   onEditUserTurn,
   editable = false,
   editDisabled = false,
+  editMode = null,
+  branchSwitcher,
+  onSwitchBranch,
+  branchSwitchDisabled = false,
+  switchingBranchId = null,
 }: {
   group: ResolvedMessageGroup
   dimmed?: boolean
@@ -1693,6 +1802,11 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   editable?: boolean
   /** A turn is in flight: the edit button greys out. */
   editDisabled?: boolean
+  editMode?: "branch" | "rewind" | null
+  branchSwitcher?: BranchSwitcherInfo
+  onSwitchBranch?: (branchId: string) => void | Promise<void>
+  branchSwitchDisabled?: boolean
+  switchingBranchId?: string | null
 }) {
   // A message the user has just sent rises into the thread. Decided once, as
   // it mounts on its way (`dimmed`): the virtual list bringing a stored one
@@ -1750,6 +1864,7 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
               extractTextFromParts(group.parts)
             )}
             disabled={editDisabled}
+            editMode={editMode}
             onCancel={() => setEditing(false)}
             onSubmit={async (text) => {
               if (await onEditUserTurn(editTurn.id, text)) setEditing(false)
@@ -1784,6 +1899,18 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
         )}
         {group.role === "user" && group.resources.length > 0 ? (
           <UserResourceLinks resources={group.resources} className="self-end" />
+        ) : null}
+        {group.role === "user" &&
+        !editing &&
+        branchSwitcher &&
+        onSwitchBranch ? (
+          <BranchSwitcher
+            switcher={branchSwitcher}
+            disabled={branchSwitchDisabled}
+            switchingBranchId={switchingBranchId}
+            onSelectBranch={onSwitchBranch}
+            className="self-end"
+          />
         ) : null}
       </Message>
       {checks && replyText ? (
@@ -1962,7 +2089,11 @@ export function MessageListView({
   onSaveNoteSelection,
   onForkFromTurn,
   onEditUserTurn,
-  editFallbackViaFork = false,
+  editMode = null,
+  branchSwitchers,
+  onSwitchBranch,
+  branchSwitchDisabled = false,
+  switchingBranchId = null,
   liveRuns = null,
 }: MessageListViewProps) {
   const t = useTranslations("Folder.chat.messageList")
@@ -2364,13 +2495,44 @@ export function MessageListView({
   // The conversation's first user message is the one no rewind can reach.
   // Only knowable while the window starts at the top: a paged window's first
   // user turn is not the conversation's.
+  const turnsOffset = isWindowedDetail(detail) ? detail.turns_offset : 0
   const firstUserTurnId = useMemo(() => {
     if (!onEditUserTurn) return null
-    if (isWindowedDetail(detail) && detail.turns_offset > 0) return null
+    if (turnsOffset > 0) return null
     return (
       timelineTurns.find((entry) => entry.turn.role === "user")?.turn.id ?? null
     )
-  }, [onEditUserTurn, detail, timelineTurns])
+  }, [onEditUserTurn, turnsOffset, timelineTurns])
+
+  const userTurnMetaById = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        timelineIndex: number
+        isFirstUserTurn: boolean
+        branchSwitcher?: BranchSwitcherInfo
+      }
+    >()
+    let userIndex = 0
+    for (let i = 0; i < timelineTurns.length; i += 1) {
+      const entry = timelineTurns[i]
+      if (entry.turn.role !== "user") continue
+      const isFirstUserTurn = turnsOffset === 0 && userIndex === 0
+      const branchSwitcher = findBranchSwitcherForTurn(
+        branchSwitchers,
+        entry.turn,
+        userIndex,
+        turnsOffset
+      )
+      map.set(entry.turn.id, {
+        timelineIndex: i,
+        isFirstUserTurn,
+        branchSwitcher,
+      })
+      userIndex += 1
+    }
+    return map
+  }, [timelineTurns, turnsOffset, branchSwitchers])
 
   const renderThreadItem = useCallback(
     (item: ThreadRenderItem) => {
@@ -2381,6 +2543,26 @@ export function MessageListView({
             item.group.role === "user" && userTurnHeader
               ? userTurnHeader(item.group)
               : null
+          const editTurn =
+            item.group.role === "user" && item.sourceTurns?.length
+              ? item.sourceTurns[0]
+              : undefined
+          const userMeta = editTurn
+            ? userTurnMetaById.get(editTurn.id)
+            : undefined
+          const editable =
+            editTurn != null && userMeta != null
+              ? editMode === "branch"
+                ? isBranchEditableUserTurn(
+                    timelineTurns,
+                    userMeta.timelineIndex,
+                    agentType,
+                    userMeta.isFirstUserTurn
+                  )
+                : editMode === "rewind"
+                  ? isEditableUserTurn(editTurn, firstUserTurnId)
+                  : false
+              : false
           return (
             <div style={pt > 0 ? { paddingTop: pt } : undefined}>
               {phaseLabel ? (
@@ -2409,15 +2591,13 @@ export function MessageListView({
                 previousUserGroup={item.previousUserGroup}
                 checkKey={item.key}
                 onEditUserTurn={onEditUserTurn}
-                editable={
-                  item.group.role === "user" &&
-                  isEditableUserTurn(
-                    item.sourceTurns?.[0],
-                    firstUserTurnId,
-                    editFallbackViaFork
-                  )
-                }
+                editable={editable}
                 editDisabled={forkBusy}
+                editMode={editMode}
+                branchSwitcher={userMeta?.branchSwitcher}
+                onSwitchBranch={onSwitchBranch}
+                branchSwitchDisabled={branchSwitchDisabled}
+                switchingBranchId={switchingBranchId}
               />
               {item.group.role === "user" && userTurnFooter
                 ? userTurnFooter(item.group)
@@ -2460,8 +2640,14 @@ export function MessageListView({
       onForkFromTurn,
       forkBusy,
       onEditUserTurn,
+      editMode,
+      timelineTurns,
+      agentType,
       firstUserTurnId,
-      editFallbackViaFork,
+      userTurnMetaById,
+      onSwitchBranch,
+      branchSwitchDisabled,
+      switchingBranchId,
     ]
   )
 

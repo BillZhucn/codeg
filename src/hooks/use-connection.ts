@@ -1,7 +1,7 @@
 "use client"
 
 import { useCallback, useMemo, useRef, useSyncExternalStore } from "react"
-import type { PromptRewindTarget } from "@/lib/api"
+import type { PromptBranchEditTarget, PromptRewindTarget } from "@/lib/api"
 import {
   useAcpActions,
   useConnectionStore,
@@ -77,6 +77,8 @@ export interface UseConnectionReturn {
   supportsFork: boolean
   /** See `ConnectionState.supportsRewind`. */
   supportsRewind: boolean
+  /** See `ConnectionState.supportsBranchEdit`. */
+  supportsBranchEdit: boolean
   selectorsReady: boolean
   /** The composer's pending mode pick recorded on this connection (see
    *  `ConnectionState.composerModeId`), or `null`. */
@@ -170,6 +172,7 @@ export interface UseConnectionReturn {
       conversationId?: number | null
       clientMessageId?: string | null
       rewind?: PromptRewindTarget | null
+      branchEdit?: PromptBranchEditTarget | null
       /** A held prompt's handle, sent instead of `blocks`. */
       promptHandle?: PromptHandle | null
       /** See `AcpActions.sendPrompt`. */
@@ -318,6 +321,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
     connection?.promptCapabilities ?? DEFAULT_PROMPT_CAPABILITIES
   const supportsFork = connection?.supportsFork ?? false
   const supportsRewind = connection?.supportsRewind ?? false
+  const supportsBranchEdit = connection?.supportsBranchEdit ?? false
   const selectorsReady = connection?.selectorsReady ?? false
   const composerModeId = connection?.composerModeId ?? null
   const selectorsLocked = connection?.selectorsLocked ?? false
@@ -392,6 +396,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
         conversationId?: number | null
         clientMessageId?: string | null
         rewind?: PromptRewindTarget | null
+        branchEdit?: PromptBranchEditTarget | null
         promptHandle?: PromptHandle | null
         onDispatch?: () => void
       }
@@ -463,6 +468,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       promptCapabilities,
       supportsFork,
       supportsRewind,
+      supportsBranchEdit,
       selectorsReady,
       composerModeId,
       selectorsLocked,
@@ -517,6 +523,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       promptCapabilities,
       supportsFork,
       supportsRewind,
+      supportsBranchEdit,
       selectorsReady,
       composerModeId,
       selectorsLocked,

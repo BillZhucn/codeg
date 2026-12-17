@@ -1539,6 +1539,14 @@ pub fn build_router_with_srn(
         .route("/acp_cancel", post(handlers::acp::acp_cancel))
         .route("/acp_fork", post(handlers::acp::acp_fork))
         .route(
+            "/acp_get_conversation_branches",
+            post(handlers::acp::acp_get_conversation_branches),
+        )
+        .route(
+            "/acp_switch_conversation_branch",
+            post(handlers::acp::acp_switch_conversation_branch),
+        )
+        .route(
             "/acp_stop_async_task",
             post(handlers::acp::acp_stop_async_task),
         )

@@ -524,7 +524,7 @@ type Action =
       /** The edited message: its id, or the agent's id for it (a reload may
        *  have renamed a message this session sent to its parser id). */
       turnId: string
-      agentMessageId: string
+      agentMessageId?: string | null
       /** The edited message's own prompt (its client message id), already
        *  sent: it and whatever followed it are kept. */
       keepFromTurnId: string
@@ -752,15 +752,21 @@ function batchStartCapture(
  *  `localTurns`, by its id or by the agent's id for it. */
 function locateCutTarget(
   session: ConversationRuntimeSession,
-  cut: { turnId: string; agentMessageId: string }
+  cut: { turnId: string; agentMessageId?: string | null }
 ): { where: "detail" | "local"; index: number; timestamp: string } | null {
   // The agent's id names the message wherever it now sits; a turn id alone
   // only counts on a turn that names no other message (a parse reuses its
   // positional ids — the edited message's replacement can be `turn-2` too).
+  const wantedAgentId =
+    cut.agentMessageId && cut.agentMessageId.length > 0
+      ? cut.agentMessageId
+      : null
   const matches = (t: MessageTurn) =>
     t.role === "user" &&
-    (t.agent_message_id === cut.agentMessageId ||
-      (t.id === cut.turnId && t.agent_message_id == null))
+    (wantedAgentId !== null
+      ? t.agent_message_id === wantedAgentId ||
+        (t.id === cut.turnId && t.agent_message_id == null)
+      : t.id === cut.turnId && t.agent_message_id == null)
   const turns = session.detail?.turns ?? []
   const inDetail = turns.findIndex(matches)
   if (inDetail !== -1) {
@@ -1232,6 +1238,12 @@ export function steeredTurnId(conversationId: number, noteId: string): string {
  */
 export function isLiveTurnId(id: string): boolean {
   return id.startsWith(LIVE_TURN_ID_PREFIX)
+}
+
+function isClientGeneratedUserTurnId(id: string | undefined): boolean {
+  return (
+    typeof id === "string" && (id.startsWith("optimistic-") || isLiveTurnId(id))
+  )
 }
 
 /**
@@ -2229,6 +2241,7 @@ export function computeTurnMetadataPatches(params: {
   // runs, only the round's last run is named.
   const patches: TurnMetadataPatch[] = []
   const names = new Map<number, string>()
+  const assistantAgentIds = new Map<number, string>()
   const userNames: { index: number; parsed: MessageTurn }[] = []
   if (pairing?.proven) {
     const localUsers = turnsOfRole(localTurns, "user")
@@ -2254,7 +2267,11 @@ export function computeTurnMetadataPatches(params: {
         for (const [localRun, parsedRun] of pairs) {
           const at = lastForkablePosition(localTurns, localRun)
           const to = lastForkablePosition(sessionTurns, parsedRun)
-          if (at !== null && to !== null) names.set(at, sessionTurns[to].id)
+          if (at !== null && to !== null) {
+            names.set(at, sessionTurns[to].id)
+            const parsedAgentId = sessionTurns[to].agent_message_id?.trim()
+            if (parsedAgentId) assistantAgentIds.set(at, parsedAgentId)
+          }
         }
       }
       // A user turn's agent id is what "edit and resend" cuts the agent's
@@ -2276,6 +2293,7 @@ export function computeTurnMetadataPatches(params: {
     if (turn.role !== "assistant") return
     const turnStats = stats.get(index)
     const sourceTurnId = names.get(index)
+    const agentMessageId = assistantAgentIds.get(index)
     // `source_turn_id` counts as something worth emitting on its own: a turn
     // the parser recorded with no stats at all (a plain codex reply carries no
     // per-turn usage) still needs its name, or "fork from here" on it stays
@@ -2285,7 +2303,8 @@ export function computeTurnMetadataPatches(params: {
       !turnStats?.duration_ms &&
       !turnStats?.model &&
       !turnStats?.completed_at &&
-      !sourceTurnId
+      !sourceTurnId &&
+      !agentMessageId
     ) {
       return
     }
@@ -2296,16 +2315,23 @@ export function computeTurnMetadataPatches(params: {
       model: turnStats?.model,
       completed_at: turnStats?.completed_at,
       source_turn_id: sourceTurnId,
+      ...(agentMessageId ? { agent_message_id: agentMessageId } : {}),
     })
   })
 
   for (const { index, parsed } of userNames) {
-    if (!parsed.agent_message_id) continue
-    patches.push({
-      index,
-      source_turn_id: parsed.id,
-      agent_message_id: parsed.agent_message_id,
-    })
+    if (parsed.agent_message_id) {
+      patches.push({
+        index,
+        source_turn_id: parsed.id,
+        agent_message_id: parsed.agent_message_id,
+      })
+    } else if (isClientGeneratedUserTurnId(localTurns[index]?.id)) {
+      patches.push({
+        index,
+        source_turn_id: parsed.id,
+      })
+    }
   }
 
   return patches
@@ -4198,7 +4224,7 @@ export interface RuntimeActions {
     conversationId: number,
     cut: {
       turnId: string
-      agentMessageId: string
+      agentMessageId?: string | null
       keepFromTurnId: string
       /** The live turns that predate the cut, dropped by the next load when
        *  the message is not found to cut at. */
