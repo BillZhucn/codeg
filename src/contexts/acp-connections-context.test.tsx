@@ -5842,6 +5842,26 @@ describe("AcpConnectionsProvider Grok cross-agent-type model switch", () => {
       expect(h.toastInfo).not.toHaveBeenCalled()
       expect(h.acpConnect).not.toHaveBeenCalled()
     })
+
+    it("formats structured backend error objects when trusting a folder fails", async () => {
+      const { options } = await refusedCursorConnection()
+      h.acpCursorTrustWorkspace.mockRejectedValue({
+        code: "permission_denied",
+        message: "disk read-only",
+      })
+      h.acpConnect.mockClear()
+      h.toastError.mockClear()
+
+      act(() => options.action!.onClick())
+      await settle()
+
+      expect(h.toastError).toHaveBeenCalledWith(
+        "cursorTrust.failed",
+        expect.objectContaining({
+          description: "disk read-only",
+        })
+      )
+    })
   })
 
   it("reports a rejected pick, and only when the backend says so", async () => {

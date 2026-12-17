@@ -2091,5 +2091,109 @@ describe("AntigravityConfigPanel", () => {
         },
       })
     })
+
+    it("clears dirty state after save so subsequent external agent updates re-seed the panel", async () => {
+      const view = renderPanel({
+        env: { AGY_AUTH_METHOD: "oauth-personal", AGY_SANDBOX: "0" },
+      })
+      await waitFor(() =>
+        expect(
+          screen.getByRole("switch", { name: m.highRiskGuardLabel })
+        ).not.toBeDisabled()
+      )
+
+      const sandboxSwitch = screen.getByRole("switch", { name: m.sandboxLabel })
+      fireEvent.click(sandboxSwitch)
+      expect(sandboxSwitch).toHaveAttribute("aria-checked", "true")
+
+      fireEvent.click(screen.getByRole("button", { name: m.save }))
+      await waitFor(() => expect(view.onSaved).toHaveBeenCalledTimes(1))
+
+      // Parent refetches the saved row (`AGY_SANDBOX: "1"`), then another
+      // external change flips it back to `"0"` — because save cleared dirty,
+      // the panel must accept the external reset.
+      view.rerender({
+        env: { AGY_AUTH_METHOD: "oauth-personal", AGY_SANDBOX: "1" },
+      })
+      view.rerender({
+        env: { AGY_AUTH_METHOD: "oauth-personal", AGY_SANDBOX: "0" },
+      })
+      await waitFor(() =>
+        expect(
+          screen.getByRole("switch", { name: m.sandboxLabel })
+        ).toHaveAttribute("aria-checked", "false")
+      )
+    })
+
+    it("disables policy guard toggle while initial policy load is pending", async () => {
+      let resolvePolicy!: (value: {
+        high_risk_guard: boolean
+        workspaces: []
+      }) => void
+      vi.mocked(acpAntigravityGetPolicy).mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolvePolicy = res
+          })
+      )
+
+      renderPanel({ env: { AGY_AUTH_METHOD: "oauth-personal" } })
+      const guardSwitch = screen.getByRole("switch", {
+        name: m.highRiskGuardLabel,
+      })
+      expect(guardSwitch).toBeDisabled()
+
+      resolvePolicy({ high_risk_guard: false, workspaces: [] })
+      await waitFor(() => expect(guardSwitch).not.toBeDisabled())
+      expect(guardSwitch).toHaveAttribute("aria-checked", "false")
+    })
+
+    it("rolls back structured settings and env when policy update fails", async () => {
+      vi.mocked(acpAntigravityGetPolicy).mockResolvedValueOnce({
+        high_risk_guard: true,
+        workspaces: [],
+      })
+      vi.mocked(acpAntigravityUpdatePolicy).mockRejectedValueOnce(
+        new Error("policy write failed")
+      )
+
+      const onSaveEnv = vi.fn().mockResolvedValue(0)
+      renderPanel({
+        env: { AGY_AUTH_METHOD: "oauth-personal" },
+        antigravitySettings: {
+          permissions_allow: ["command(git status)"],
+          permissions_ask: [],
+          permissions_deny: [],
+          tool_permission: "request-review",
+          allow_non_workspace_access: false,
+        },
+        onSaveEnv,
+      })
+
+      await waitFor(() =>
+        expect(
+          screen.getByRole("switch", { name: m.highRiskGuardLabel })
+        ).not.toBeDisabled()
+      )
+
+      fireEvent.click(
+        screen.getByRole("switch", { name: m.allowNonWorkspaceLabel })
+      )
+      fireEvent.click(
+        screen.getByRole("switch", { name: m.highRiskGuardLabel })
+      )
+      fireEvent.click(screen.getByRole("button", { name: m.save }))
+
+      await waitFor(() => expect(toast.error).toHaveBeenCalled())
+      // First call saved allowNonWorkspaceAccess=true; second call rolled it back to false.
+      expect(acpUpdateAgentConfig).toHaveBeenNthCalledWith(1, "antigravity", {
+        antigravity_structured: { allowNonWorkspaceAccess: true },
+      })
+      expect(acpUpdateAgentConfig).toHaveBeenNthCalledWith(2, "antigravity", {
+        antigravity_structured: { allowNonWorkspaceAccess: false },
+      })
+      // Env was saved on step 1 then rolled back on step 3 failure.
+      expect(onSaveEnv).toHaveBeenCalledTimes(2)
+    })
   })
 })

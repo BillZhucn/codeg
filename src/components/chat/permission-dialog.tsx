@@ -1,6 +1,6 @@
 "use client"
 
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import {
   ChevronRight,
@@ -194,6 +194,12 @@ export function PermissionDialog({
   const [jsonOpenRequestId, setJsonOpenRequestId] = useState<string | null>(
     null
   )
+  const latestRequestIdRef = useRef<string | null>(
+    permission?.request_id ?? null
+  )
+  useEffect(() => {
+    latestRequestIdRef.current = permission?.request_id ?? null
+  }, [permission?.request_id])
 
   if (!permission) return null
 
@@ -264,6 +270,7 @@ export function PermissionDialog({
     const targetBucket = override?.bucket ?? ruleBucket
     const targetScope = override?.scope ?? ruleScope
     const trimmed = (override?.rule ?? ruleDraft).trim()
+    const requestId = permission.request_id
     if (!trimmed || savingRule) return
     if (targetScope === "session" && !connectionId) return
     if (targetScope === "project" && !workspacePath) return
@@ -288,16 +295,18 @@ export function PermissionDialog({
                 })
               : t("saveRuleSuccess")
       toast.success(res.added ? successMsg : t("saveRuleDuplicate"))
-      setRuleState({
-        requestId: currentRequestId,
-        open: false,
-        scope: targetScope,
-        bucket: targetBucket,
-        draft: trimmed,
-        edited: true,
-      })
-      if (settleOptionId) {
-        onRespond(permission.request_id, settleOptionId)
+      if (latestRequestIdRef.current === requestId) {
+        setRuleState({
+          requestId,
+          open: false,
+          scope: targetScope,
+          bucket: targetBucket,
+          draft: trimmed,
+          edited: true,
+        })
+        if (settleOptionId) {
+          onRespond(requestId, settleOptionId)
+        }
       }
     } catch (error) {
       toast.error(`${t("saveRuleFailed")}: ${toErrorMessage(error)}`)
@@ -874,6 +883,7 @@ export function PermissionDialog({
               key={opt.option_id}
               variant={emphasized ? "default" : "outline"}
               className="h-auto min-h-9 whitespace-normal break-words text-left"
+              disabled={savingRule}
               onClick={() => onRespond(permission.request_id, opt.option_id)}
             >
               {opt.name}
@@ -926,6 +936,7 @@ export function PermissionDialog({
         {canSaveAntigravityRule && (
           <Button
             className="h-auto min-h-9 gap-1.5"
+            disabled={savingRule}
             onClick={() =>
               setRuleState({
                 requestId: currentRequestId,

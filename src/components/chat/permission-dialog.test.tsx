@@ -1103,4 +1103,80 @@ describe("PermissionDialog", () => {
     ).toBeInTheDocument()
     expect(screen.getAllByText("git status")).toHaveLength(1)
   })
+
+  it("disables primary option buttons while saving a rule and drops stale responses if request_id changes", async () => {
+    let resolveSave!: (value: {
+      added: boolean
+      rule: string
+      bucket: "allow"
+      scope: "session"
+      settings_path: string
+      affected_sessions: number
+    }) => void
+    vi.mocked(acpAntigravityAddPermissionRule).mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveSave = res
+        })
+    )
+    const onRespond = vi.fn()
+    const first: PendingPermission = {
+      request_id: "req-1",
+      tool_call: {
+        title: "ls",
+        kind: "execute",
+        rawInput: { CommandLine: "ls" },
+      },
+      options: baseOptions,
+    }
+    const second: PendingPermission = {
+      request_id: "req-2",
+      tool_call: {
+        title: "pwd",
+        kind: "execute",
+        rawInput: { CommandLine: "pwd" },
+      },
+      options: baseOptions,
+    }
+
+    const { rerender } = renderWithIntl(
+      <PermissionDialog
+        permission={first}
+        onRespond={onRespond}
+        agentType="antigravity"
+        connectionId="conn-1"
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "Allow for session" }))
+    expect(screen.getByRole("button", { name: "Allow once" })).toBeDisabled()
+    expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled()
+
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <PermissionDialog
+          permission={second}
+          onRespond={onRespond}
+          agentType="antigravity"
+          connectionId="conn-1"
+        />
+      </NextIntlClientProvider>
+    )
+
+    resolveSave({
+      added: true,
+      rule: "command(ls)",
+      bucket: "allow",
+      scope: "session",
+      settings_path: "/tmp/settings.json",
+      affected_sessions: 0,
+    })
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Allow once" })
+      ).not.toBeDisabled()
+    )
+    expect(onRespond).not.toHaveBeenCalled()
+  })
 })

@@ -69,7 +69,11 @@ interface FileSessionGroup {
   isCurrent: boolean
   isUngrouped: boolean
   tabs: FileWorkspaceTab[]
+  sessionTabIds: readonly string[]
+  otherSessionTabIds: readonly string[]
 }
+
+const EMPTY_TAB_IDS: readonly string[] = []
 
 function convGroupKey(tab: TabItem): string {
   return tab.conversationId != null
@@ -82,12 +86,55 @@ function useFileTabSessionGroups(fileTabs: readonly FileWorkspaceTab[]) {
   const conversationTabs = useTabStore((s) => s.tabs)
   const rawConversationTabs = useTabStore((s) => s.rawTabs)
   const activeConvTabId = useTabStore((s) => s.activeTabId)
-  const conversations = useAppWorkspaceStore((s) => s.conversations)
+
+  const convTabById = useMemo(() => {
+    const map = new Map<string, TabItem>()
+    for (const ct of rawConversationTabs) map.set(ct.id, ct)
+    for (const ct of conversationTabs) map.set(ct.id, ct)
+    return map
+  }, [rawConversationTabs, conversationTabs])
+
+  const unresolvedConvIds = useMemo(() => {
+    const ids = new Set<number>()
+    for (const tab of fileTabs) {
+      const hasOriginTab =
+        tab.openedByTabId != null && convTabById.has(tab.openedByTabId)
+      if (!hasOriginTab && tab.openedByConversationId != null) {
+        ids.add(tab.openedByConversationId)
+      }
+    }
+    return ids
+  }, [fileTabs, convTabById])
+
+  // Subscribe only to conversations referenced by restored file tabs that lack
+  // an open origin conversation tab, so unrelated conversation mutations never
+  // re-render the file tab bar.
+  const resolvedConvKey = useAppWorkspaceStore((s) => {
+    if (unresolvedConvIds.size === 0) return ""
+    const rows: string[] = []
+    for (const c of s.conversations) {
+      if (unresolvedConvIds.has(c.id)) {
+        rows.push(`${c.id}\u0000${c.agent_type}\u0000${c.title ?? ""}`)
+      }
+    }
+    return rows.join("\u0001")
+  })
 
   return useMemo(() => {
-    const convTabById = new Map<string, TabItem>()
-    for (const ct of rawConversationTabs) convTabById.set(ct.id, ct)
-    for (const ct of conversationTabs) convTabById.set(ct.id, ct)
+    const resolvedConvs: Array<{
+      id: number
+      agent_type: string
+      title: string
+    }> = resolvedConvKey
+      ? resolvedConvKey.split("\u0001").map((row) => {
+          const [idStr, agentType, ...titleParts] = row.split("\u0000")
+          return {
+            id: Number(idStr),
+            agent_type: agentType ?? "",
+            title: titleParts.join("\u0000"),
+          }
+        })
+      : []
 
     const activeConvTab = activeConvTabId
       ? (convTabById.get(activeConvTabId) ?? null)
@@ -111,7 +158,7 @@ function useFileTabSessionGroups(fileTabs: readonly FileWorkspaceTab[]) {
           originTab.title || tab.openedBySessionTitle || t("ungroupedFiles")
         isUngrouped = false
       } else if (tab.openedByConversationId != null) {
-        const dbConv = conversations.find(
+        const dbConv = resolvedConvs.find(
           (c) =>
             c.id === tab.openedByConversationId &&
             (!tab.openedByAgentType || c.agent_type === tab.openedByAgentType)
@@ -137,6 +184,8 @@ function useFileTabSessionGroups(fileTabs: readonly FileWorkspaceTab[]) {
           isCurrent: !isUngrouped && key === currentKey,
           isUngrouped,
           tabs: [],
+          sessionTabIds: EMPTY_TAB_IDS,
+          otherSessionTabIds: EMPTY_TAB_IDS,
         }
         groupsMap.set(key, group)
       }
@@ -150,15 +199,18 @@ function useFileTabSessionGroups(fileTabs: readonly FileWorkspaceTab[]) {
       return 0
     })
 
+    for (const group of groups) {
+      if (group.isUngrouped) continue
+      const sessionIds = group.tabs.map((item) => item.id)
+      const sessionIdSet = new Set(sessionIds)
+      group.sessionTabIds = sessionIds
+      group.otherSessionTabIds = fileTabs
+        .filter((item) => !sessionIdSet.has(item.id))
+        .map((item) => item.id)
+    }
+
     return { groups, groupByTabId }
-  }, [
-    fileTabs,
-    conversationTabs,
-    rawConversationTabs,
-    activeConvTabId,
-    conversations,
-    t,
-  ])
+  }, [fileTabs, convTabById, activeConvTabId, resolvedConvKey, t])
 }
 
 // Rendered only inside the desktop file-column title strip (embedded). The old
@@ -259,13 +311,9 @@ export function FileWorkspaceTabBar() {
       {fileTabs.map((tab, index) => {
         const group = groupByTabId.get(tab.id)
         const sessionTabIds =
-          group && !group.isUngrouped ? group.tabs.map((item) => item.id) : []
+          group && !group.isUngrouped ? group.sessionTabIds : EMPTY_TAB_IDS
         const otherSessionTabIds =
-          group && !group.isUngrouped
-            ? fileTabs
-                .filter((item) => !sessionTabIds.includes(item.id))
-                .map((item) => item.id)
-            : []
+          group && !group.isUngrouped ? group.otherSessionTabIds : EMPTY_TAB_IDS
         return (
           <FileWorkspaceTabItem
             key={tab.id}
