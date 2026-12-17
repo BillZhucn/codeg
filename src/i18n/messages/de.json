@@ -1246,6 +1246,14 @@
       "workspaceOverridesEmpty": "Noch keine Projekt-Überschreibungen konfiguriert. Für alle Workspaces gelten die globalen settings.json-Regeln.",
       "removeWorkspaceAria": "Projekt-Überschreibung entfernen",
       "nativePermissionsHint": "Native Antigravity-CLI-Einstellungen (`settings.json` und Start-Flags). Änderungen gelten nach einem Neustart laufender Antigravity-Sitzungen.",
+      "policyLoadFailed": "Die gespeicherten Projekt-Berechtigungsregeln konnten nicht gelesen werden und werden ausgeblendet, damit sie nicht überschrieben werden: {error}",
+      "policyRetry": "Erneut versuchen",
+      "policyReset": "Projektregeln zurücksetzen…",
+      "policyResetConfirmTitle": "Antigravity-Projektregeln von Codeg zurücksetzen?",
+      "policyResetConfirmBody": "Die gespeicherten Regeln sind nicht lesbar. Beim Zurücksetzen werden sie durch einen leeren Regelsatz ersetzt (Hochrisiko-Bestätigung an); derzeit unlesbare Regeln gehen verloren.",
+      "policyResetConfirmAction": "Zurücksetzen",
+      "policyResetCancel": "Abbrechen",
+      "policyResetDone": "Projekt-Berechtigungsregeln zurückgesetzt",
       "runtimePermissionsTitle": "Codeg-Laufzeitberechtigungen (Antigravity)",
       "runtimePermissionsHint": "Werden von Codeg lokal im Speicher/DB ausgewertet, ohne Dateien in Repositories zu schreiben. Sitzungsregeln enden beim Trennen; Projektregeln greifen sofort ohne Neustart."
     },
@@ -4018,7 +4026,7 @@
         "ruleGranularityLabel": "Regel-Granularität",
         "ruleKind": {
           "subcommand": "Unterbefehls-Präfix",
-          "command": "Befehls-Präfix",
+          "command": "Ganzer Befehl, beliebige Argumente (weit gefasst)",
           "exact": "Exakter Befehl",
           "mcp_tool": "Einzelnes MCP-Tool",
           "mcp_server": "Gesamter MCP-Server",

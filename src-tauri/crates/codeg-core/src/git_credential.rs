@@ -100,6 +100,12 @@ exec {binary} --credential-helper --data-dir {data_dir} < /dev/stdin
 
     #[cfg(windows)]
     {
+        if binary_str.contains(['\r', '\n', '"']) || data_dir_str.contains(['\r', '\n', '"']) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "credential helper paths must not contain quotes or line breaks",
+            ));
+        }
         let script_path = app_data_dir.join("git-credential-codeg.bat");
         let content = format!(
             r#"@echo off
@@ -113,6 +119,32 @@ if not "%~1"=="get" exit /b 0
             std::fs::write(&script_path, &content)?;
         }
         Ok(script_path)
+    }
+}
+
+/// Run the `GIT_ASKPASS` responder mode (invoked when `CODEG_INTERNAL_GIT_ASKPASS=1`).
+///
+/// Git passes the prompt string as argv[1]. Responds only to username or password
+/// prompts from `CODEG_GIT_USERNAME` / `CODEG_GIT_PASSWORD` and refuses values
+/// containing newlines.
+pub fn run_git_askpass() {
+    let prompt = std::env::args()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if prompt.contains("username") {
+        if let Ok(user) = std::env::var("CODEG_GIT_USERNAME") {
+            if !user.contains(['\r', '\n']) {
+                println!("{user}");
+            }
+        }
+    } else if prompt.contains("password") {
+        if let Ok(pass) = std::env::var("CODEG_GIT_PASSWORD") {
+            if !pass.contains(['\r', '\n']) {
+                println!("{pass}");
+            }
+        }
     }
 }
 
@@ -144,10 +176,9 @@ pub fn run_credential_helper() {
     // genuine errors (DB connection failure, runtime build failure) are
     // surfaced. This avoids polluting the agent's terminal output and
     // leaking the local data-dir path on every GitLab/enterprise URL.
-    let host = read_host_from_stdin();
-    if host.is_empty() {
+    let Some((protocol, host)) = read_credential_request_from_stdin() else {
         return;
-    }
+    };
 
     // Prefer the path passed by the helper script; only fall back to the
     // hardcoded Tauri-style location for stale scripts written before the
@@ -169,8 +200,16 @@ pub fn run_credential_helper() {
         }
     };
 
-    match rt.block_on(lookup_credential(&app_data_dir, &host)) {
+    match rt.block_on(lookup_credential_for_protocol(
+        &app_data_dir,
+        &protocol,
+        &host,
+    )) {
         Ok(Some((username, token))) => {
+            if username.contains(['\r', '\n']) || token.contains(['\r', '\n']) {
+                tracing::warn!(target: "codeg_lib::git_credential", "[codeg credential-helper] refusing credential containing line breaks");
+                return;
+            }
             println!("username={username}");
             println!("password={token}");
         }
@@ -182,10 +221,10 @@ pub fn run_credential_helper() {
     }
 }
 
-/// Read host from git's credential protocol on stdin. Returns empty string
-/// on EOF or if no `host=` line was provided.
-fn read_host_from_stdin() -> String {
+/// Read and validate `(protocol, host)` from git's credential protocol on stdin.
+fn read_credential_request_from_stdin() -> Option<(String, String)> {
     use std::io::BufRead;
+    let mut protocol: Option<String> = None;
     let mut host = String::new();
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
@@ -196,11 +235,33 @@ fn read_host_from_stdin() -> String {
         if line.is_empty() {
             break;
         }
-        if let Some(value) = line.strip_prefix("host=") {
+        if let Some(value) = line.strip_prefix("protocol=") {
+            protocol = Some(value.to_string());
+        } else if let Some(value) = line.strip_prefix("host=") {
             host = value.to_string();
         }
     }
-    host
+    parse_credential_request_fields(protocol.as_deref(), &host)
+}
+
+fn parse_credential_request_fields(
+    protocol: Option<&str>,
+    host: &str,
+) -> Option<(String, String)> {
+    let proto = match protocol.map(str::trim) {
+        None | Some("") => "https".to_string(),
+        Some(p) if p.eq_ignore_ascii_case("https") => "https".to_string(),
+        Some(p) if p.eq_ignore_ascii_case("http") => "http".to_string(),
+        Some(_) => return None,
+    };
+    let trimmed_host = host.trim();
+    if trimmed_host.is_empty()
+        || trimmed_host.contains(['/', '@', '?', '#', '\\', '\r', '\n'])
+        || trimmed_host.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some((proto, trimmed_host.to_string()))
 }
 
 /// Look up a (username, token) pair for the given host using the codeg
@@ -223,6 +284,17 @@ pub async fn lookup_credential(
     app_data_dir: &Path,
     host: &str,
 ) -> Result<Option<(String, String)>, String> {
+    lookup_credential_for_protocol(app_data_dir, "https", host).await
+}
+
+async fn lookup_credential_for_protocol(
+    app_data_dir: &Path,
+    protocol: &str,
+    host: &str,
+) -> Result<Option<(String, String)>, String> {
+    let Some((protocol, host)) = parse_credential_request_fields(Some(protocol), host) else {
+        return Ok(None);
+    };
     let db_path = app_data_dir.join(crate::db::database_file_name());
     if !db_path.exists() {
         return Ok(None);
@@ -247,7 +319,7 @@ pub async fn lookup_credential(
         None => return Ok(None),
     };
 
-    let remote_url = format!("https://{host}");
+    let remote_url = format!("{protocol}://{host}");
     let account = match find_matching_account(&settings.accounts, &remote_url) {
         Some(a) => a,
         None => return Ok(None),
@@ -299,41 +371,55 @@ fn resolve_app_data_dir() -> Option<std::path::PathBuf> {
 pub fn ensure_askpass_script(app_data_dir: &Path) -> std::io::Result<PathBuf> {
     #[cfg(unix)]
     {
-        let script_path = app_data_dir.join("git-askpass.sh");
-        if !script_path.exists() {
-            let content = r#"#!/bin/sh
+        let askpass_path = app_data_dir.join("git-askpass.sh");
+        let content = r#"#!/bin/sh
 case "$1" in
-*[Uu]sername*) echo "$CODEG_GIT_USERNAME" ;;
-*[Pp]assword*) echo "$CODEG_GIT_PASSWORD" ;;
+*[Uu]sername*) printf '%s\n' "$CODEG_GIT_USERNAME" ;;
+*[Pp]assword*) printf '%s\n' "$CODEG_GIT_PASSWORD" ;;
 esac
 "#;
-            std::fs::write(&script_path, content)?;
-            // Make executable
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+        if std::fs::read_to_string(&askpass_path).ok().as_deref() != Some(content) {
+            std::fs::write(&askpass_path, content)?;
         }
-        Ok(script_path)
+        use std::os::unix::fs::PermissionsExt;
+        let needs_chmod = std::fs::metadata(&askpass_path)
+            .map(|m| (m.permissions().mode() & 0o777) != 0o700)
+            .unwrap_or(true);
+        if needs_chmod {
+            std::fs::set_permissions(&askpass_path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(askpass_path)
     }
 
     #[cfg(windows)]
     {
-        let script_path = app_data_dir.join("git-askpass.bat");
-        if !script_path.exists() {
-            let content = r#"@echo off
-echo %1 | findstr /i "username" >nul
-if %errorlevel% equ 0 (
-    echo %CODEG_GIT_USERNAME%
-    exit /b
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) {
+                if stem.eq_ignore_ascii_case("codeg")
+                    || stem.eq_ignore_ascii_case("codeg-server")
+                {
+                    return Ok(exe);
+                }
+            }
+        }
+        let askpass_path = app_data_dir.join("git-askpass.bat");
+        let content = r#"@echo off
+setlocal EnableExtensions EnableDelayedExpansion
+set "CODEG_ASKPASS_PROMPT=%~1"
+if not defined CODEG_ASKPASS_PROMPT exit /b 0
+if /i not "!CODEG_ASKPASS_PROMPT:username=!"=="!CODEG_ASKPASS_PROMPT!" (
+    echo(!CODEG_GIT_USERNAME!
+    exit /b 0
 )
-echo %1 | findstr /i "password" >nul
-if %errorlevel% equ 0 (
-    echo %CODEG_GIT_PASSWORD%
-    exit /b
+if /i not "!CODEG_ASKPASS_PROMPT:password=!"=="!CODEG_ASKPASS_PROMPT!" (
+    echo(!CODEG_GIT_PASSWORD!
+    exit /b 0
 )
 "#;
-            std::fs::write(&script_path, content)?;
+        if std::fs::read_to_string(&askpass_path).ok().as_deref() != Some(content) {
+            std::fs::write(&askpass_path, content)?;
         }
-        Ok(script_path)
+        Ok(askpass_path)
     }
 }
 
@@ -352,6 +438,7 @@ pub fn inject_credentials(
         .env("GIT_CONFIG_KEY_0", "credential.helper")
         .env("GIT_CONFIG_VALUE_0", "")
         .env("GIT_ASKPASS", askpass_path)
+        .env("CODEG_INTERNAL_GIT_ASKPASS", "1")
         .env("CODEG_GIT_USERNAME", username)
         .env("CODEG_GIT_PASSWORD", token)
         .env("GIT_TERMINAL_PROMPT", "0");
@@ -404,40 +491,111 @@ pub async fn get_remote_url_by_name(repo_path: &str, remote_name: &str) -> Optio
     }
 }
 
-/// Extract the hostname from a git remote URL.
-///
-/// Handles both HTTPS and SSH URLs:
-/// - `https://github.com/user/repo.git` → `github.com`
-/// - `git@github.com:user/repo.git` → `github.com`
-fn extract_host(remote_url: &str) -> Option<String> {
-    let url = remote_url.trim();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteEndpoint {
+    scheme: Option<String>,
+    host: String,
+    port: Option<u16>,
+}
 
-    // HTTPS: https://github.com/...
-    if let Some(after_scheme) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    {
-        // Strip optional user@ prefix (e.g. https://user@github.com/...)
-        let after_at = after_scheme
-            .find('@')
-            .map(|i| &after_scheme[i + 1..])
-            .unwrap_or(after_scheme);
-        return after_at.split('/').next().map(|h| h.to_lowercase());
+/// Extract `(scheme, host, effective_port)` from a git remote URL.
+///
+/// Handles HTTP/HTTPS URLs (preserving non-default ports while normalizing
+/// omitted default ports via [`url::Url::port_or_known_default`]), `ssh://`
+/// URLs (ignoring the SSH transport port), and SCP-style SSH URLs
+/// (`git@github.com:user/repo.git` → host `github.com`).
+fn extract_endpoint(remote_url: &str) -> Option<RemoteEndpoint> {
+    let trimmed = remote_url.trim();
+    if trimmed.contains("://") {
+        let parsed = url::Url::parse(trimmed).ok()?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        if scheme != "https" && scheme != "http" && scheme != "ssh" {
+            return None;
+        }
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        // SSH URLs carry an SSH transport port, unrelated to the configured account's HTTP(S) API port.
+        let port = if scheme == "ssh" {
+            None
+        } else {
+            parsed.port_or_known_default()
+        };
+        return Some(RemoteEndpoint {
+            scheme: Some(scheme),
+            host,
+            port,
+        });
     }
 
     // SSH: git@github.com:user/repo.git
-    if let Some(at_pos) = url.find('@') {
-        let after_at = &url[at_pos + 1..];
-        return after_at.split(':').next().map(|h| h.to_lowercase());
+    if let Some((user_part, after_at)) = trimmed.split_once('@') {
+        if !user_part.is_empty() && !user_part.contains(['/', '?', '#', ' ', '\t']) {
+            if let Some((host, _rest)) = after_at.split_once(':') {
+                let host = host.trim().to_ascii_lowercase();
+                if !host.is_empty() && !host.contains(['/', '?', '#', ' ', '\t']) {
+                    return Some(RemoteEndpoint {
+                        scheme: None,
+                        host,
+                        port: None,
+                    });
+                }
+            }
+        }
     }
 
     None
 }
 
+fn parse_account_endpoint(server_url: &str) -> Option<RemoteEndpoint> {
+    let trimmed = server_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        let ep = extract_endpoint(trimmed)?;
+        if !matches!(ep.scheme.as_deref(), Some("http" | "https")) {
+            return None;
+        }
+        return Some(ep);
+    }
+    if trimmed.contains(['/', '@', '?', '#', '\\']) || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let parsed = url::Url::parse(&format!("https://{trimmed}")).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some(RemoteEndpoint {
+        scheme: None,
+        host,
+        port: parsed.port_or_known_default(),
+    })
+}
+
+fn extract_host(remote_url: &str) -> Option<String> {
+    extract_endpoint(remote_url).map(|ep| ep.host)
+}
+
+fn redact_url_for_log(remote_url: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(remote_url.trim()) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("***");
+            let _ = parsed.set_password(None);
+        }
+        return parsed.to_string();
+    }
+    remote_url.trim().to_string()
+}
+
 /// Find the best matching account for a given remote URL.
 ///
-/// Only returns an account whose server_url hostname matches the remote URL host.
-/// When multiple accounts match the same hostname, prefers the one marked `is_default`.
+/// Only returns an account whose server_url hostname matches the remote URL host
+/// (parsed strictly from the URL authority, never across path/query `@`).
+/// Refuses to downgrade an `https://` account onto a cleartext `http://` remote.
+/// When multiple accounts match, prefers the one marked `is_default`.
 /// Does NOT fall back to unrelated accounts — if no hostname matches, returns None
 /// so the caller can fall back to git config defaults.
 pub fn find_matching_account<'a>(
@@ -448,14 +606,27 @@ pub fn find_matching_account<'a>(
         return None;
     }
 
-    let remote_host = extract_host(remote_url)?;
+    let remote = extract_endpoint(remote_url)?;
 
     let matching: Vec<&GitHubAccount> = accounts
         .iter()
         .filter(|a| {
-            let account_host = extract_host(&a.server_url)
-                .unwrap_or_else(|| a.server_url.trim().trim_end_matches('/').to_lowercase());
-            account_host == remote_host
+            let Some(account) = parse_account_endpoint(&a.server_url) else {
+                return false;
+            };
+            if account.host != remote.host {
+                return false;
+            }
+            if let Some(remote_port) = remote.port {
+                if account.port != Some(remote_port) {
+                    return false;
+                }
+            }
+            match remote.scheme.as_deref() {
+                Some("http") => account.scheme.as_deref() == Some("http"),
+                Some("https") => account.scheme.as_deref() != Some("http"),
+                _ => true,
+            }
         })
         .collect();
 
@@ -547,9 +718,11 @@ pub async fn try_inject_for_repo_remote(
         }
     };
 
-    // Only inject for HTTPS URLs (SSH uses keys, not tokens)
+    let redacted_remote = redact_url_for_log(&remote_url);
+
+    // Only inject for HTTPS/HTTP URLs (SSH uses keys, not tokens)
     if !remote_url.starts_with("https://") && !remote_url.starts_with("http://") {
-        tracing::warn!(target: "codeg_lib::git_credential", "[GIT_CRED] skipping non-HTTPS URL: {}", remote_url);
+        tracing::warn!(target: "codeg_lib::git_credential", "[GIT_CRED] skipping non-HTTPS URL: {}", redacted_remote);
         return false;
     }
 
@@ -558,7 +731,7 @@ pub async fn try_inject_for_repo_remote(
         None => {
             tracing::info!(target: "codeg_lib::git_credential", 
                 "[GIT_CRED] no matching account for remote {}. Available hosts: {}",
-                remote_url,
+                redacted_remote,
                 settings
                     .accounts
                     .iter()
@@ -588,7 +761,7 @@ pub async fn try_inject_for_repo_remote(
 
     tracing::info!(target: "codeg_lib::git_credential", 
         "[GIT_CRED] injecting credentials for {} (user: {})",
-        remote_url, account.username
+        redacted_remote, account.username
     );
     inject_credentials(cmd, git_username_for(account), &token, &askpass);
     true
@@ -1123,5 +1296,210 @@ mod tests {
         assert!(updated.contains("codeg-bin-2"), "got:\n{updated}");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_host_rejects_at_sign_host_spoofing_and_http_downgrade() {
+        assert_eq!(
+            extract_host("https://evil.com/x@github.com/repo.git"),
+            Some("evil.com".to_string())
+        );
+        assert_eq!(
+            extract_host("https://evil.com?a=@github.com"),
+            Some("evil.com".to_string())
+        );
+        assert_eq!(
+            extract_host("git@evil.com/x@github.com:repo.git"),
+            None
+        );
+
+        let accounts = vec![
+            GitHubAccount {
+                id: "1".into(),
+                server_url: "https://github.com".into(),
+                username: "octocat".into(),
+                scopes: vec![],
+                avatar_url: None,
+                is_default: true,
+                created_at: String::new(),
+                provider: None,
+            },
+            GitHubAccount {
+                id: "2".into(),
+                server_url: "http://gitea.local:3000".into(),
+                username: "local".into(),
+                scopes: vec![],
+                avatar_url: None,
+                is_default: false,
+                created_at: String::new(),
+                provider: None,
+            },
+        ];
+
+        // Path/query @ spoofing must not match github.com.
+        assert!(find_matching_account(&accounts, "https://evil.com/x@github.com/repo.git").is_none());
+        assert!(find_matching_account(&accounts, "https://evil.com?a=@github.com").is_none());
+        // HTTPS account must not leak over cleartext HTTP.
+        assert!(find_matching_account(&accounts, "http://github.com/org/repo.git").is_none());
+        // Explicit HTTP account still matches HTTP remote.
+        assert_eq!(
+            find_matching_account(&accounts, "http://gitea.local:3000/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("2")
+        );
+    }
+
+    #[test]
+    fn credential_request_fields_reject_malformed_hosts_and_protocols() {
+        assert_eq!(
+            parse_credential_request_fields(Some("https"), "github.com"),
+            Some(("https".to_string(), "github.com".to_string()))
+        );
+        assert_eq!(
+            parse_credential_request_fields(None, "gitea.local:3000"),
+            Some(("https".to_string(), "gitea.local:3000".to_string()))
+        );
+        assert_eq!(
+            parse_credential_request_fields(Some("ftp"), "github.com"),
+            None
+        );
+        assert_eq!(
+            parse_credential_request_fields(Some("https"), "evil.com/x@github.com"),
+            None
+        );
+        assert_eq!(
+            parse_credential_request_fields(Some("https"), "evil.com?a=1"),
+            None
+        );
+    }
+
+    #[test]
+    fn find_matching_account_preserves_port_and_normalizes_default_ports() {
+        let make_account = |id: &str, server_url: &str, is_default: bool| GitHubAccount {
+            id: id.into(),
+            server_url: server_url.into(),
+            username: format!("user-{id}"),
+            scopes: vec![],
+            avatar_url: None,
+            is_default,
+            created_at: String::new(),
+            provider: None,
+        };
+
+        let accounts = vec![
+            make_account("svc-8443", "https://git.internal:8443", true),
+            make_account("svc-9443", "https://git.internal:9443", false),
+            make_account("gh-default", "https://github.com", true),
+            make_account("gitea-http", "http://gitea.local", false),
+            make_account("bare-custom", "bare.example.com:8443", false),
+        ];
+
+        assert_eq!(
+            find_matching_account(&accounts, "https://git.internal:8443/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("svc-8443")
+        );
+        assert_eq!(
+            find_matching_account(&accounts, "https://git.internal:9443/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("svc-9443")
+        );
+        // Same host with default HTTPS port (443) or different port must not match :8443/:9443.
+        assert!(find_matching_account(&accounts, "https://git.internal/org/repo.git").is_none());
+        assert!(find_matching_account(&accounts, "https://git.internal:7443/org/repo.git").is_none());
+
+        // Omitted default ports match explicit default ports, and reject custom ports.
+        assert_eq!(
+            find_matching_account(&accounts, "https://github.com:443/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("gh-default")
+        );
+        assert!(find_matching_account(&accounts, "https://github.com:8443/org/repo.git").is_none());
+        assert_eq!(
+            find_matching_account(&accounts, "http://gitea.local:80/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("gitea-http")
+        );
+        assert!(find_matching_account(&accounts, "http://gitea.local:3000/org/repo.git").is_none());
+
+        // Explicit http:// account must not match https:// remote on same port.
+        assert!(find_matching_account(&accounts, "https://gitea.local:80/org/repo.git").is_none());
+
+        // Schemeless account with custom port preserves its port too.
+        assert_eq!(
+            find_matching_account(&accounts, "https://bare.example.com:8443/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("bare-custom")
+        );
+        assert!(find_matching_account(&accounts, "https://bare.example.com/org/repo.git").is_none());
+    }
+
+    #[test]
+    fn find_matching_account_preserves_ssh_urls_with_ports() {
+        let make_account = |id: &str, server_url: &str, is_default: bool| GitHubAccount {
+            id: id.into(),
+            server_url: server_url.into(),
+            username: format!("user-{id}"),
+            scopes: vec![],
+            avatar_url: None,
+            is_default,
+            created_at: String::new(),
+            provider: None,
+        };
+
+        assert_eq!(
+            extract_host("ssh://git@github.com:22/org/repo.git"),
+            Some("github.com".to_string())
+        );
+        assert_eq!(
+            extract_host("ssh://git@github.com/org/repo.git"),
+            Some("github.com".to_string())
+        );
+        assert_eq!(
+            extract_host("ssh://evil.com/x@github.com/repo.git"),
+            Some("evil.com".to_string())
+        );
+
+        let accounts = vec![
+            make_account("gh-default", "https://github.com", true),
+            make_account("gitea-http", "http://gitea.local:3000", false),
+            make_account("svc-8443", "https://git.internal:8443", true),
+            make_account("svc-9443", "https://git.internal:9443", false),
+            make_account("ssh-only", "ssh://git@ssh-only.example", false),
+        ];
+
+        assert_eq!(
+            find_matching_account(&accounts, "ssh://git@github.com:22/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("gh-default")
+        );
+        assert_eq!(
+            find_matching_account(&accounts, "ssh://git@github.com/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("gh-default")
+        );
+        assert_eq!(
+            find_matching_account(&accounts, "ssh://git@gitea.local:2222/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("gitea-http")
+        );
+        assert_eq!(
+            find_matching_account(&accounts, "ssh://git@git.internal:2222/org/repo.git")
+                .map(|a| a.id.as_str()),
+            Some("svc-8443")
+        );
+        assert!(find_matching_account(&accounts, "ssh://git@ssh-only.example/org/repo.git").is_none());
+    }
+
+    #[test]
+    fn redact_url_for_log_hides_embedded_credentials() {
+        assert_eq!(
+            redact_url_for_log("https://user:secret_pat@github.com/org/repo.git"),
+            "https://***@github.com/org/repo.git"
+        );
+        assert_eq!(
+            redact_url_for_log("https://github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
     }
 }

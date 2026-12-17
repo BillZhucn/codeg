@@ -656,7 +656,18 @@ impl OwnedGroup {
                 std::io::Error::other("the process was reaped before it could be put in a job")
             })?;
             let job = job::Job::kill_on_close()?;
-            job.assign(process)?;
+            if let Err(err) = job.assign(process) {
+                // A child that exits right after CreateProcess enters
+                // `STATUS_PROCESS_IS_TERMINATING` before `AssignProcessToJobObject`
+                // runs, causing Windows to reject the assignment with
+                // `ERROR_ACCESS_DENIED` (5). Tolerate it when the process has
+                // already terminated so callers receive the real exit status.
+                if !(err.raw_os_error() == Some(job::ERROR_ACCESS_DENIED)
+                    && job::process_has_exited(process))
+                {
+                    return Err(err);
+                }
+            }
             Ok(Self {
                 root_pid,
                 job: std::sync::Arc::new(job),
@@ -751,6 +762,12 @@ mod job {
     /// The exit code the processes of a terminated job get.
     const TERMINATED_EXIT_CODE: u32 = 1;
 
+    /// Win32 `ERROR_ACCESS_DENIED` returned when assigning a terminating process.
+    pub(super) const ERROR_ACCESS_DENIED: i32 = 5;
+
+    /// Win32 `STILL_ACTIVE` sentinel from `GetExitCodeProcess`.
+    const STILL_ACTIVE: u32 = 259;
+
     /// `IO_COUNTERS`.
     // Written for the system to read; Codeg reads none of it back.
     #[allow(dead_code)]
@@ -818,6 +835,14 @@ mod job {
         ) -> i32;
         fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> i32;
         fn TerminateJobObject(job: HANDLE, exit_code: u32) -> i32;
+        fn GetExitCodeProcess(process: HANDLE, exit_code: *mut u32) -> i32;
+    }
+
+    pub(super) fn process_has_exited(process: HANDLE) -> bool {
+        let mut exit_code = 0u32;
+        // SAFETY: `process` is a live process handle owned by the child and
+        // `exit_code` points to valid stack memory.
+        unsafe { GetExitCodeProcess(process, &mut exit_code) != 0 && exit_code != STILL_ACTIVE }
     }
 
     /// A job handle, closed when dropped. Closing the last handle of a job
@@ -1313,5 +1338,18 @@ mod tests {
             .await
             .expect("closing the job ended the process left in it")
             .expect("read");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn spawn_owned_tolerates_immediately_exiting_child() {
+        for _ in 0..20 {
+            let mut child = super::spawn_owned(shell("exit 7")).expect("spawn");
+            let status = tokio::time::timeout(PATIENCE, child.wait())
+                .await
+                .expect("fast child exits")
+                .expect("wait");
+            assert_eq!(status.code(), Some(7));
+        }
     }
 }

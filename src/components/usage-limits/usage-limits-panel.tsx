@@ -13,7 +13,12 @@ import { usageLimitsRefresh } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { getAgentLabel } from "@/lib/custom-agents"
 import type { AgentUsageRow } from "@/lib/types"
-import { refreshWait, sortReports, timeAgo } from "@/lib/usage-limits/format"
+import {
+  latestTimestamp,
+  refreshWait,
+  sortReports,
+  timeAgo,
+} from "@/lib/usage-limits/format"
 import { useNow } from "@/lib/usage-limits/use-now"
 import { useUsageViewPrefs } from "@/lib/usage-limits/view-prefs"
 import { useUsageLimitsStore } from "@/stores/usage-limits-store"
@@ -79,11 +84,9 @@ export function UsageLimitsPanel() {
     [snapshot]
   )
   const without = rows.filter((row) => row.status.kind !== "report")
-  const updates = reports
-    .map((r) => r.live_at ?? r.succeeded_at)
-    .filter((at): at is string => at !== null)
-    .sort()
-  const lastUpdate = updates[updates.length - 1]
+  const lastUpdate = latestTimestamp(
+    ...reports.flatMap((r) => [r.succeeded_at, r.live_at])
+  )
   const anyFetching = reports.some((r) => r.fetching)
 
   if (!snapshot) {

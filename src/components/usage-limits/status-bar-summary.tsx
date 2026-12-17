@@ -23,6 +23,7 @@ import {
 } from "@/lib/types"
 import {
   figuresOf,
+  latestTimestamp,
   maskAccount,
   orderWindows,
   refreshWait,
@@ -390,11 +391,9 @@ export function UsageLimitsStatusSummary() {
       </button>
     )
   }
-  const updates = reports
-    .map((r) => r.live_at ?? r.succeeded_at)
-    .filter((at): at is string => at !== null)
-    .sort()
-  const lastUpdate = updates[updates.length - 1]
+  const lastUpdate = latestTimestamp(
+    ...reports.flatMap((r) => [r.succeeded_at, r.live_at])
+  )
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -586,7 +585,7 @@ export function UsageLimitsStatusSummary() {
             ]
               .filter(Boolean)
               .join(" · ")
-            const lastAt = report.succeeded_at ?? report.live_at
+            const lastAt = latestTimestamp(report.succeeded_at, report.live_at)
             const note =
               report.state.kind === "unavailable"
                 ? figures && lastAt

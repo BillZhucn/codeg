@@ -11,7 +11,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -184,11 +183,21 @@ enum RpcOutcome {
 }
 
 struct Rpc {
-    child: tokio::process::Child,
+    child: crate::process_tree::OwnedChild,
     stdin: tokio::process::ChildStdin,
     lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     stderr: Arc<Mutex<String>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
     deadline: Instant,
+}
+
+impl Drop for Rpc {
+    fn drop(&mut self) {
+        let _ = self.child.group().kill();
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl Rpc {
@@ -284,14 +293,8 @@ async fn spawn(location: &CodexLocation) -> Result<Rpc, String> {
     } else {
         std::env::temp_dir()
     };
-    command
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command
-        .spawn()
+    command.current_dir(cwd);
+    let mut child = crate::process_tree::spawn_owned(command)
         .map_err(|error| format!("could not start codex app-server: {error}"))?;
     let stdin = child.stdin.take().ok_or("codex app-server has no input")?;
     let stdout = child
@@ -299,7 +302,7 @@ async fn spawn(location: &CodexLocation) -> Result<Rpc, String> {
         .take()
         .ok_or("codex app-server has no output")?;
     let stderr = Arc::new(Mutex::new(String::new()));
-    if let Some(mut pipe) = child.stderr.take() {
+    let stderr_task = child.stderr.take().map(|mut pipe| {
         let sink = Arc::clone(&stderr);
         tokio::spawn(async move {
             let mut buf = [0u8; 4096];
@@ -313,13 +316,14 @@ async fn spawn(location: &CodexLocation) -> Result<Rpc, String> {
                     }
                 }
             }
-        });
-    }
+        })
+    });
     Ok(Rpc {
         child,
         stdin,
         lines: BufReader::new(stdout).lines(),
         stderr,
+        stderr_task,
         deadline: Instant::now() + RPC_TIMEOUT,
     })
 }
@@ -327,7 +331,11 @@ async fn spawn(location: &CodexLocation) -> Result<Rpc, String> {
 async fn app_server(location: &CodexLocation) -> Result<Fetched, RpcOutcome> {
     let mut rpc = spawn(location).await.map_err(RpcOutcome::NotAsked)?;
     let outcome = converse(&mut rpc).await;
-    let _ = rpc.child.kill().await;
+    let _ = rpc.child.group().kill();
+    let _ = tokio::time::timeout(Duration::from_millis(200), rpc.child.wait()).await;
+    if let Some(handle) = rpc.stderr_task.take() {
+        handle.abort();
+    }
     outcome
 }
 

@@ -1458,6 +1458,103 @@ describe("AntigravityConfigPanel", () => {
       )
     })
 
+    describe("unreadable stored policy", () => {
+      const storedPolicy = {
+        high_risk_guard: true,
+        workspaces: [
+          {
+            workspace: "C:/work/demo-repo",
+            allow: ["command(pnpm test)"],
+            ask: [],
+            deny: [],
+          },
+        ],
+      }
+
+      it("shows the read error with Retry instead of an empty editor", async () => {
+        vi.mocked(acpAntigravityGetPolicy)
+          .mockRejectedValueOnce(new Error("invalid policy JSON"))
+          .mockResolvedValueOnce(storedPolicy)
+        renderPanel({ env: { AGY_AUTH_METHOD: "oauth-personal" } })
+
+        expect(
+          await screen.findByText(/invalid policy JSON/)
+        ).toBeInTheDocument()
+        // Nothing to edit (and later save) on top of rules that never loaded.
+        expect(
+          screen.queryByRole("switch", { name: m.highRiskGuardLabel })
+        ).toBeNull()
+        expect(
+          screen.queryByPlaceholderText(m.customWorkspacePlaceholder)
+        ).toBeNull()
+
+        fireEvent.click(screen.getByRole("button", { name: m.policyRetry }))
+        await waitFor(() =>
+          expect(screen.getByText("C:/work/demo-repo")).toBeInTheDocument()
+        )
+        expect(screen.queryByText(/invalid policy JSON/)).toBeNull()
+      })
+
+      it("replaces the stored policy only after the reset is confirmed", async () => {
+        vi.mocked(acpAntigravityGetPolicy).mockRejectedValueOnce(
+          new Error("invalid policy JSON")
+        )
+        vi.mocked(acpAntigravityUpdatePolicy).mockResolvedValueOnce({
+          high_risk_guard: true,
+          workspaces: [],
+        })
+        renderPanel({ env: { AGY_AUTH_METHOD: "oauth-personal" } })
+        await screen.findByText(/invalid policy JSON/)
+
+        fireEvent.click(screen.getByRole("button", { name: m.policyReset }))
+        expect(acpAntigravityUpdatePolicy).not.toHaveBeenCalled()
+        fireEvent.click(
+          await screen.findByRole("button", {
+            name: m.policyResetConfirmAction,
+          })
+        )
+
+        await waitFor(() =>
+          expect(acpAntigravityUpdatePolicy).toHaveBeenCalledWith({
+            high_risk_guard: true,
+            workspaces: [],
+            replace: true,
+          })
+        )
+        await waitFor(() =>
+          expect(
+            screen.getByRole("switch", { name: m.highRiskGuardLabel })
+          ).toBeInTheDocument()
+        )
+      })
+
+      it("aborts a save when the stored policy cannot be re-read", async () => {
+        vi.mocked(acpAntigravityGetPolicy)
+          .mockResolvedValueOnce(storedPolicy)
+          .mockRejectedValueOnce(new Error("database is locked"))
+        renderPanel({ env: { AGY_AUTH_METHOD: "oauth-personal" } })
+        await waitFor(() =>
+          expect(screen.getByText("C:/work/demo-repo")).toBeInTheDocument()
+        )
+
+        fireEvent.click(
+          screen.getByRole("switch", { name: m.highRiskGuardLabel })
+        )
+        fireEvent.change(
+          screen.getByPlaceholderText(m.customWorkspacePlaceholder),
+          { target: { value: "C:/work/custom-repo" } }
+        )
+        fireEvent.click(
+          screen.getByRole("button", { name: m.addWorkspaceOverride })
+        )
+        fireEvent.click(screen.getByRole("button", { name: m.save }))
+
+        await waitFor(() => expect(toast.error).toHaveBeenCalled())
+        // No partial workspace list may reach the backend.
+        expect(acpAntigravityUpdatePolicy).not.toHaveBeenCalled()
+      })
+    })
+
     it("loads and persists highRiskGuard, toolPermission, and workspace overrides", async () => {
       const initialPolicy = {
         high_risk_guard: true,

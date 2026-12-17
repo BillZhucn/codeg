@@ -1246,6 +1246,14 @@
       "workspaceOverridesEmpty": "لا توجد تخصيصات للمشاريع بعد. تسري قواعد settings.json العامة على الجميع.",
       "removeWorkspaceAria": "إزالة تخصيص المشروع",
       "nativePermissionsHint": "إعدادات Antigravity CLI الأصلية (`settings.json` وخيارات التشغيل). تسري التغييرات بعد إعادة تشغيل الجلسات الجارية.",
+      "policyLoadFailed": "تعذّرت قراءة قواعد أذونات المشروع المحفوظة، لذا أُخفيت لتجنّب الكتابة فوقها: {error}",
+      "policyRetry": "إعادة المحاولة",
+      "policyReset": "إعادة تعيين قواعد المشروع…",
+      "policyResetConfirmTitle": "هل تريد إعادة تعيين قواعد مشروع Antigravity في Codeg؟",
+      "policyResetConfirmBody": "لا يمكن قراءة القواعد المحفوظة. ستستبدلها إعادة التعيين بمجموعة قواعد فارغة (مع إبقاء تأكيد المخاطر العالية مفعّلاً)، وستُفقد القواعد التي تتعذّر قراءتها الآن.",
+      "policyResetConfirmAction": "إعادة تعيين",
+      "policyResetCancel": "إلغاء",
+      "policyResetDone": "تمت إعادة تعيين قواعد أذونات المشروع",
       "runtimePermissionsTitle": "أذونات وقت التشغيل في Codeg (Antigravity)",
       "runtimePermissionsHint": "تُقيَّم محلياً داخل Codeg دون إضافة أي ملفات لمستودعاتك. تُمسح قواعد الجلسة عند قطع الاتصال؛ وتُطبَّق قواعد المشروع فوراً دون إعادة تشغيل."
     },
@@ -4018,7 +4026,7 @@
         "ruleGranularityLabel": "دقة القاعدة",
         "ruleKind": {
           "subcommand": "بادئة أمر فرعي",
-          "command": "بادئة أمر",
+          "command": "الأمر كاملًا بأي وسائط (واسع)",
           "exact": "الأمر الدقيق",
           "mcp_tool": "أداة MCP واحدة",
           "mcp_server": "خادم MCP بالكامل",

@@ -27339,10 +27339,17 @@ async fn handle_quota_status_update(
     emitter: &EventEmitter,
     notif: QuotaStatusUpdateNotification,
 ) {
-    if !matches!(agent_type, AgentType::ClaudeCode | AgentType::Codex) {
+    let (prompt_usage_mode, binding) = {
+        let st = state.read().await;
+        (st.prompt_usage_mode, st.usage_limits_binding.clone())
+    };
+    if agent_type.is_extension_agent()
+        || (!matches!(agent_type, AgentType::ClaudeCode | AgentType::Codex)
+            && prompt_usage_mode == crate::acp::reported_usage::PromptUsageMode::Unsupported)
+    {
         return;
     }
-    let Some(binding) = state.read().await.usage_limits_binding.clone() else {
+    let Some(binding) = binding else {
         return;
     };
     let status = serde_json::Value::Object(notif.status);

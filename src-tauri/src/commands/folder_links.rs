@@ -292,35 +292,21 @@ fn create_dir_symlink(target: &Path, link: &Path) -> Result<(), AppCommandError>
 fn create_dir_symlink(target: &Path, link: &Path) -> Result<(), AppCommandError> {
     // A real symlink needs SeCreateSymbolicLinkPrivilege, which an unelevated
     // process only has with Developer Mode on. Fall back to a directory
-    // junction, which needs no privilege and behaves the same for local
-    // absolute paths (which is all we ever link).
+    // junction created directly via Win32 reparse-point ioctls (`junction`
+    // crate) rather than spawning `cmd /C mklink /J`, which needs no privilege,
+    // behaves the same for local absolute paths, and avoids shell metacharacter
+    // evaluation on paths containing `&` or `%`.
     match std::os::windows::fs::symlink_dir(target, link) {
         Ok(()) => Ok(()),
-        Err(symlink_err) => {
-            let output = crate::process::std_command("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
-                .output();
-            match output {
-                Ok(out) if out.status.success() => Ok(()),
-                Ok(out) => Err(AppCommandError::io_error(
-                    "Failed to create the folder link. Enable Developer Mode in Windows settings, \
-                     or run the app as administrator.",
-                )
-                .with_detail(format!(
-                    "symlink_dir: {symlink_err}; mklink /J: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ))),
-                Err(spawn_err) => Err(AppCommandError::io_error(
-                    "Failed to create the folder link. Enable Developer Mode in Windows settings, \
-                     or run the app as administrator.",
-                )
-                .with_detail(format!(
-                    "symlink_dir: {symlink_err}; mklink /J: {spawn_err}"
-                ))),
-            }
-        }
+        Err(symlink_err) => junction::create(target, link).map_err(|junction_err| {
+            AppCommandError::io_error(
+                "Failed to create the folder link. Enable Developer Mode in Windows settings, \
+                 or run the app as administrator.",
+            )
+            .with_detail(format!(
+                "symlink_dir: {symlink_err}; junction::create: {junction_err}"
+            ))
+        }),
     }
 }
 
@@ -1421,5 +1407,35 @@ mod lifecycle_tests {
             !crate::folder_links::is_allowed(&canonical_b, &canonical_target.join("secret.txt")),
             "another workspace's link must not grant access here"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn create_dir_symlink_handles_cmd_metacharacters_without_shell() {
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let target = sandbox.path().join("R&D %TEMP%");
+        std::fs::create_dir(&target).expect("mkdir target");
+        let marker = sandbox.path().join("pwned.txt");
+        let link = sandbox.path().join("api&echo pwned");
+
+        create_dir_symlink(&target, &link).expect("link creation should succeed without shell");
+
+        assert!(
+            !marker.exists(),
+            "junction creation must never invoke a shell that evaluates `&` or `%`"
+        );
+        assert_eq!(
+            std::fs::canonicalize(&link).expect("canon link"),
+            std::fs::canonicalize(&target).expect("canon target")
+        );
+        assert_eq!(
+            remove_link_entry(&link).expect("remove link"),
+            LinkRemoval::Removed
+        );
+        assert!(target.exists(), "removing link must keep target intact");
     }
 }

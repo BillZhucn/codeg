@@ -7448,6 +7448,9 @@ export interface AntigravityCodegPolicy {
 export interface AntigravityCodegPolicyPatch {
   high_risk_guard?: boolean
   workspaces?: AntigravityWorkspacePolicy[]
+  /** Write both fields as the whole policy without reading the stored one
+   * (explicit reset of an unreadable policy only). */
+  replace?: boolean
 }
 
 export interface AntigravitySessionRulesSnapshot {
