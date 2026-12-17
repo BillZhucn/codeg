@@ -32,8 +32,8 @@ vi.mock("@/components/layout/status-bar-update", () => ({
 vi.mock("@/components/layout/command-dropdown", () => ({
   CommandDropdown: () => null,
 }))
-vi.mock("@/components/layout/status-bar-srn", () => ({
-  StatusBarSrn: () => <span data-testid="srn" />,
+vi.mock("@/components/layout/status-bar-quick-actions", () => ({
+  StatusBarQuickActions: () => <span data-testid="quick-actions" />,
 }))
 vi.mock("@/components/layout/status-bar-web-service", () => ({
   StatusBarWebService: () => null,

@@ -1,7 +1,16 @@
-import { fireEvent, render, screen } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
+vi.mock("@/lib/api", () => ({
+  acpAntigravityAddPermissionRule: vi.fn(),
+}))
+vi.mock("sonner", () => ({
+  toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
+}))
+
+import { toast } from "sonner"
+import { acpAntigravityAddPermissionRule } from "@/lib/api"
 import { PermissionDialog } from "./permission-dialog"
 import enMessages from "@/i18n/messages/en.json"
 import type { PendingPermission } from "@/contexts/acp-connections-context"
@@ -31,6 +40,9 @@ const baseOptions = [
 ]
 
 describe("PermissionDialog", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
   // `deepseek-acp` hardcodes its approval buttons in Simplified Chinese and has
   // no locale switch, so the dialog re-labels them from the option ids.
   it("localises an agent's hardcoded approval labels, keeping the ids it answers with", () => {
@@ -573,5 +585,522 @@ describe("PermissionDialog", () => {
     )
     expect(screen.queryByText(/Something new/)).toBeNull()
     expect(screen.getByText("Allow once")).toBeInTheDocument()
+  })
+
+  it("renders _meta.antigravity.autoReview with trigger and generic fallback", () => {
+    const withTrigger: PendingPermission = {
+      request_id: "req-agy-1",
+      tool_call: {
+        title: "git push",
+        kind: "execute",
+        rawInput: { CommandLine: "git push" },
+        _meta: {
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "auto",
+              trigger: "unsandboxed_command",
+            },
+          },
+        },
+      },
+      options: baseOptions,
+    }
+    const { rerender } = renderWithIntl(
+      <PermissionDialog
+        permission={withTrigger}
+        onRespond={() => {}}
+        agentType="antigravity"
+      />
+    )
+    expect(
+      screen.getByText("Escalated from Auto mode: unsandboxed command")
+    ).toBeInTheDocument()
+
+    const withoutTrigger: PendingPermission = {
+      request_id: "req-agy-2",
+      tool_call: {
+        title: "File .env",
+        kind: "edit",
+        _meta: {
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "accept-edits",
+            },
+          },
+        },
+      },
+      options: baseOptions,
+    }
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <PermissionDialog
+          permission={withoutTrigger}
+          onRespond={() => {}}
+          agentType="antigravity"
+        />
+      </NextIntlClientProvider>
+    )
+    expect(
+      screen.getByText("Escalated from Accept Edits mode for manual review.")
+    ).toBeInTheDocument()
+
+    const approved: PendingPermission = {
+      request_id: "req-agy-3",
+      tool_call: {
+        title: "git status",
+        kind: "execute",
+        _meta: {
+          antigravity: {
+            autoReview: {
+              decision: "approved",
+              mode: "auto",
+            },
+          },
+        },
+      },
+      options: baseOptions,
+    }
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <PermissionDialog
+          permission={approved}
+          onRespond={() => {}}
+          agentType="antigravity"
+        />
+      </NextIntlClientProvider>
+    )
+    expect(screen.queryByText(/Escalated from/)).toBeNull()
+  })
+
+  it("shows Save rule only for Antigravity and promotes edited rules via Save & Allow", async () => {
+    vi.mocked(acpAntigravityAddPermissionRule).mockResolvedValue({
+      added: true,
+      rule: "command(git)",
+      bucket: "allow",
+      settings_path: "/home/u/.gemini/antigravity-cli/settings.json",
+      affected_sessions: 1,
+    })
+
+    const permission: PendingPermission = {
+      request_id: "req-agy-save",
+      tool_call: {
+        title: "git status -sb",
+        kind: "execute",
+        rawInput: { CommandLine: "git status -sb" },
+      },
+      options: baseOptions,
+    }
+
+    const { rerender } = renderWithIntl(
+      <PermissionDialog
+        permission={permission}
+        onRespond={() => {}}
+        agentType="codex"
+      />
+    )
+    expect(screen.queryByRole("button", { name: "Save rule" })).toBeNull()
+
+    const onRespond = vi.fn()
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <PermissionDialog
+          permission={permission}
+          onRespond={onRespond}
+          agentType="antigravity"
+        />
+      </NextIntlClientProvider>
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }))
+    const input = screen.getByLabelText(
+      "e.g. command(git status) or mcp(codeg-mcp/*)"
+    ) as HTMLInputElement
+    expect(input.value).toBe("command(git status)")
+
+    fireEvent.change(input, { target: { value: "command(git)" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save & Allow" }))
+
+    await waitFor(() => {
+      expect(acpAntigravityAddPermissionRule).toHaveBeenCalledWith(
+        "allow",
+        "command(git)"
+      )
+    })
+    expect(onRespond).toHaveBeenCalledWith("req-agy-save", "allow")
+    expect(toast.success).toHaveBeenCalledWith(
+      "Rule saved to Antigravity settings.json (restart 1 active session(s) to apply)"
+    )
+  })
+
+  it("keeps drawer open and does not respond when saving a rule fails", async () => {
+    vi.mocked(acpAntigravityAddPermissionRule).mockRejectedValue(
+      new Error("disk full")
+    )
+    const onRespond = vi.fn()
+    const permission: PendingPermission = {
+      request_id: "req-agy-err",
+      tool_call: {
+        title: "Run mcp_codeg-mcp_check_user_feedback",
+        kind: "other",
+        rawInput: {},
+      },
+      options: baseOptions,
+    }
+    renderWithIntl(
+      <PermissionDialog
+        permission={permission}
+        onRespond={onRespond}
+        agentType="antigravity"
+      />
+    )
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }))
+    expect(
+      (
+        screen.getByLabelText(
+          "e.g. command(git status) or mcp(codeg-mcp/*)"
+        ) as HTMLInputElement
+      ).value
+    ).toBe("mcp(codeg-mcp/check_user_feedback)")
+
+    fireEvent.click(screen.getByRole("button", { name: "Save & Allow" }))
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalled()
+    })
+    expect(onRespond).not.toHaveBeenCalled()
+    expect(screen.getByRole("button", { name: "Save & Allow" })).toBeVisible()
+  })
+
+  it("renders high-risk guard banner, emphasizes Reject, and hides quick session/project allow buttons", () => {
+    const permission: PendingPermission = {
+      request_id: "req-agy-hr",
+      tool_call: {
+        title: "rm -rf /tmp/build",
+        kind: "execute",
+        rawInput: { CommandLine: "rm -rf /tmp/build" },
+        _meta: {
+          codeg: {
+            highRiskGuard: {
+              code: "destructive_delete",
+              reason:
+                "Recursive forced `rm` deletion requires manual confirmation.",
+            },
+          },
+        },
+      },
+      options: baseOptions,
+    }
+    renderWithIntl(
+      <PermissionDialog
+        permission={permission}
+        onRespond={() => {}}
+        agentType="antigravity"
+        connectionId="conn-1"
+        workspacePath="C:/work/demo-repo"
+      />
+    )
+    expect(
+      screen.getByText("High-risk operation requires manual confirmation")
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        "Recursive forced `rm` deletion requires manual confirmation."
+      )
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole("button", { name: "Allow for session" })
+    ).toBeNull()
+    expect(
+      screen.queryByRole("button", { name: "Allow for project" })
+    ).toBeNull()
+    expect(
+      screen.getByRole("button", { name: "Reject" }).className
+    ).not.toContain("border-input")
+  })
+
+  it("supports one-click Allow for session and Allow for project and multi-granularity chips", async () => {
+    vi.mocked(acpAntigravityAddPermissionRule).mockResolvedValue({
+      added: true,
+      rule: "command(git status)",
+      bucket: "allow",
+      scope: "session",
+      settings_path: "",
+      affected_sessions: 0,
+    })
+    const onRespond = vi.fn()
+    const permission: PendingPermission = {
+      request_id: "req-agy-quick",
+      tool_call: {
+        title: "git status -sb",
+        kind: "execute",
+        rawInput: { CommandLine: "git status -sb" },
+      },
+      options: baseOptions,
+    }
+    renderWithIntl(
+      <PermissionDialog
+        permission={permission}
+        onRespond={onRespond}
+        agentType="antigravity"
+        connectionId="conn-9"
+        workspacePath="C:/work/demo-repo"
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "Allow for session" }))
+    await waitFor(() => {
+      expect(acpAntigravityAddPermissionRule).toHaveBeenCalledWith(
+        "allow",
+        "command(git status)",
+        {
+          scope: "session",
+          connectionId: "conn-9",
+          workspace: "C:/work/demo-repo",
+        }
+      )
+    })
+    expect(onRespond).toHaveBeenCalledWith("req-agy-quick", "allow")
+
+    fireEvent.click(screen.getByRole("button", { name: "Allow for project" }))
+    await waitFor(() => {
+      expect(acpAntigravityAddPermissionRule).toHaveBeenCalledWith(
+        "allow",
+        "command(git status)",
+        {
+          scope: "project",
+          connectionId: "conn-9",
+          workspace: "C:/work/demo-repo",
+        }
+      )
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }))
+    fireEvent.click(screen.getByRole("button", { name: "command(git)" }))
+    const input = screen.getByLabelText(
+      "e.g. command(git status) or mcp(codeg-mcp/*)"
+    ) as HTMLInputElement
+    expect(input.value).toBe("command(git)")
+  })
+
+  it("lets parent containers own outer margins and fills container width", () => {
+    const permission: PendingPermission = {
+      request_id: "req-layout",
+      tool_call: { title: "ls", kind: "execute" },
+      options: baseOptions,
+    }
+    const { container } = renderWithIntl(
+      <PermissionDialog permission={permission} onRespond={() => {}} />
+    )
+    const root = container.firstElementChild as HTMLElement
+    expect(root).toHaveClass("w-full", "min-w-0")
+    expect(root).not.toHaveClass("mx-4", "mb-3")
+  })
+
+  it("shows Antigravity run_command toolSummary, _meta.prompt, extra flags, and collapsible JSON", () => {
+    const command =
+      'gh release download v0.54.7 --repo BillZhucn/codeg -p "codeg_0.54.7_x64-setup.exe"'
+    const makePermission = (requestId: string): PendingPermission => ({
+      request_id: requestId,
+      tool_call: {
+        toolCallId: `call-${requestId}`,
+        kind: "execute",
+        title: command,
+        rawInput: {
+          CommandLine: command,
+          BypassSandbox: true,
+          WaitMsBeforeAsync: 5000,
+          NotificationTimeoutSeconds: 60,
+          toolSummary: "Download release installer",
+        },
+        _meta: {
+          prompt: "Download Windows installer and checksums",
+          antigravity: {
+            autoReview: {
+              decision: "escalated",
+              mode: "auto",
+            },
+          },
+        },
+      },
+      options: baseOptions,
+    })
+
+    const { container, rerender } = renderWithIntl(
+      <PermissionDialog
+        permission={makePermission("req-agy-extra-1")}
+        onRespond={() => {}}
+        agentType="antigravity"
+      />
+    )
+
+    expect(screen.getByText("Download release installer")).toBeInTheDocument()
+    expect(
+      screen.getByText("Download Windows installer and checksums")
+    ).toBeInTheDocument()
+    expect(screen.getByText(command)).toBeInTheDocument()
+
+    const list = container.querySelector("dl")!
+    const rows = Array.from(list.querySelectorAll("dt")).map((dt) => [
+      dt.textContent,
+      dt.nextElementSibling?.textContent,
+    ])
+    expect(rows).toEqual([
+      ["BypassSandbox", "true"],
+      ["WaitMsBeforeAsync", "5000"],
+      ["NotificationTimeoutSeconds", "60"],
+    ])
+
+    const jsonButton = screen.getByRole("button", { name: "JSON" })
+    expect(jsonButton).toHaveAttribute("aria-expanded", "false")
+    expect(screen.queryByTestId("permission-json-preview")).toBeNull()
+
+    fireEvent.click(jsonButton)
+    expect(jsonButton).toHaveAttribute("aria-expanded", "true")
+    const jsonPre = screen.getByTestId("permission-json-preview")
+    expect(jsonPre.textContent).toContain("autoReview")
+    expect(jsonPre.textContent).toContain("BypassSandbox")
+
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <PermissionDialog
+          permission={makePermission("req-agy-extra-2")}
+          onRespond={() => {}}
+          agentType="antigravity"
+        />
+      </NextIntlClientProvider>
+    )
+    expect(screen.getByRole("button", { name: "JSON" })).toHaveAttribute(
+      "aria-expanded",
+      "false"
+    )
+    expect(screen.queryByTestId("permission-json-preview")).toBeNull()
+  })
+
+  it("renders non-duplicate contentText alongside a command and suppresses duplicates", () => {
+    const distinctPermission: PendingPermission = {
+      request_id: "req-content-distinct",
+      tool_call: {
+        kind: "execute",
+        title: "git push",
+        rawInput: {
+          command: "git push",
+          description: "Push branch",
+        },
+        content: [
+          {
+            type: "content",
+            content: {
+              type: "text",
+              text: "Uploads local commits to origin/main",
+            },
+          },
+        ],
+      },
+      options: baseOptions,
+    }
+    const { rerender } = renderWithIntl(
+      <PermissionDialog permission={distinctPermission} onRespond={() => {}} />
+    )
+    expect(screen.getByTestId("markdown-response")).toHaveTextContent(
+      "Uploads local commits to origin/main"
+    )
+
+    const duplicatePermission: PendingPermission = {
+      request_id: "req-content-dup",
+      tool_call: {
+        kind: "execute",
+        title: "git push",
+        rawInput: {
+          command: "git push",
+          description: "Push branch",
+        },
+        content: [
+          {
+            type: "content",
+            content: {
+              type: "text",
+              text: "Push branch",
+            },
+          },
+        ],
+      },
+      options: baseOptions,
+    }
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <PermissionDialog
+          permission={duplicatePermission}
+          onRespond={() => {}}
+        />
+      </NextIntlClientProvider>
+    )
+    expect(screen.queryByTestId("markdown-response")).toBeNull()
+  })
+
+  it("renders file paths and extra range fields when a file request has no diff", () => {
+    const permission: PendingPermission = {
+      request_id: "req-read-env",
+      tool_call: {
+        kind: "read",
+        title: "Read .env",
+        locations: [{ path: "C:\\work\\demo-repo\\.env" }],
+        rawInput: {
+          Path: "C:\\work\\demo-repo\\.env",
+          StartLine: 1,
+          EndLine: 25,
+        },
+      },
+      options: baseOptions,
+    }
+    const { container } = renderWithIntl(
+      <PermissionDialog
+        permission={permission}
+        onRespond={() => {}}
+        agentType="antigravity"
+      />
+    )
+    expect(screen.getByText("Files: 1")).toBeInTheDocument()
+    expect(screen.getByText("C:\\work\\demo-repo\\.env")).toBeInTheDocument()
+    const list = container.querySelector("dl")!
+    const rows = Array.from(list.querySelectorAll("dt")).map((dt) => [
+      dt.textContent,
+      dt.nextElementSibling?.textContent,
+    ])
+    expect(rows).toEqual([
+      ["StartLine", "1"],
+      ["EndLine", "25"],
+    ])
+  })
+
+  it("does not repeat the command as subtitle when _meta.prompt equals the command", () => {
+    const permission: PendingPermission = {
+      request_id: "req-prompt-eq-cmd",
+      tool_call: {
+        kind: "execute",
+        title: "git status",
+        rawInput: {
+          CommandLine: "git status",
+          toolSummary: "Check repository status",
+        },
+        _meta: {
+          prompt: "git status",
+        },
+      },
+      options: baseOptions,
+    }
+    renderWithIntl(
+      <PermissionDialog
+        permission={permission}
+        onRespond={() => {}}
+        agentType="antigravity"
+      />
+    )
+    expect(screen.getByText("Check repository status")).toBeInTheDocument()
+    expect(
+      screen.getByText("Agent requests permission to continue this turn.")
+    ).toBeInTheDocument()
+    expect(screen.getAllByText("git status")).toHaveLength(1)
   })
 })

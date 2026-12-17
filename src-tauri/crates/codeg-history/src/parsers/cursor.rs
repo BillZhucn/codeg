@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeZone, Utc};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::models::{
@@ -138,23 +138,31 @@ impl CursorParser {
         }
     }
 
-    fn build_summary(&self, chat_dir: &Path, chat_id: &str) -> Option<ConversationSummary> {
-        let conn = open_store(&chat_dir.join("store.db"))?;
-        let meta = read_chat_meta(&conn)?;
+    fn try_build_summary_from_conn(
+        &self,
+        chat_dir: &Path,
+        chat_id: &str,
+        conn: &Connection,
+    ) -> Result<Option<ConversationSummary>, ParseError> {
+        let Some(meta) = try_read_chat_meta(conn).map_err(sqlite_err)? else {
+            return Ok(None);
+        };
         // Sub-agent transcripts are children of a main chat; only top-level
         // chats are listed (mirrors the other parsers).
         if meta.is_subagent {
-            return None;
+            return Ok(None);
         }
-        let state = meta
-            .latest_root_blob_id
-            .as_deref()
-            .and_then(|id| read_blob(&conn, id))
-            .map(|bytes| decode_state(&bytes))?;
+        let Some(root_id) = meta.latest_root_blob_id.as_deref() else {
+            return Ok(None);
+        };
+        let Some(root_bytes) = try_read_blob(conn, root_id).map_err(sqlite_err)? else {
+            return Ok(None);
+        };
+        let state = decode_state(&root_bytes);
         // A chat that never got a turn (e.g. `create-chat`, or an ACP session
         // opened without a prompt) is metadata-only — not listed.
         if state.turn_blob_ids.is_empty() {
-            return None;
+            return Ok(None);
         }
         let sidecar = read_sidecar_meta(chat_dir);
         let title = meta
@@ -162,11 +170,23 @@ impl CursorParser {
             .clone()
             .or_else(|| sidecar.title.clone())
             .or_else(|| {
-                first_user_text(&conn, &state)
+                first_user_text(conn, &state)
                     .as_deref()
                     .map(title_from_user_text)
             });
-        Some(summary_from(chat_id, &meta, &state, &sidecar, title))
+        Ok(Some(summary_from(chat_id, &meta, &state, &sidecar, title)))
+    }
+
+    fn parse_summary_for_cache(
+        &self,
+        chat_dir: &Path,
+        chat_id: &str,
+        db_path: &Path,
+    ) -> Result<Option<ConversationSummary>, ParseError> {
+        super::sqlite_ro::with_read_tx(db_path, probe_store_meta, |conn| {
+            self.try_build_summary_from_conn(chat_dir, chat_id, conn)
+        })
+        .ok_or_else(|| ParseError::Io(std::io::Error::other("cursor store unavailable")))?
     }
 
     fn build_detail(&self, chat_dir: &Path, chat_id: &str) -> Option<ConversationDetail> {
@@ -258,10 +278,17 @@ impl CursorParser {
         else {
             return;
         };
-        if !chat_dir.join("store.db").is_file() {
+        let db_path = chat_dir.join("store.db");
+        if !db_path.is_file() {
             return;
         }
-        if let Some(summary) = self.build_summary(chat_dir, &chat_id) {
+        let meta_path = chat_dir.join("meta.json");
+        if let Ok(Some(summary)) = super::summary_cache::get_or_parse_sqlite_with_companions(
+            AgentType::Cursor,
+            &db_path,
+            &[&meta_path],
+            || self.parse_summary_for_cache(chat_dir, &chat_id, &db_path),
+        ) {
             out.push(summary);
         }
     }
@@ -367,34 +394,18 @@ struct ChatMeta {
     is_subagent: bool,
 }
 
-fn open_store(path: &Path) -> Option<Connection> {
-    // Prefer a read-only handle — codeg never mutates cursor's stores.
-    if let Some(conn) =
-        try_open_store(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-    {
-        return Some(conn);
-    }
-    // The CLI keeps live stores in WAL mode with most data in `-wal`; after a
-    // CLI crash the wal-index can need recovery, which a read-only connection
-    // is not allowed to run (SQLITE_READONLY_RECOVERY). Fall back to a
-    // read-write handle (no CREATE) — recovery rebuilds the index without
-    // altering database content, exactly as the CLI's own next open would.
-    try_open_store(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
+fn sqlite_err(err: rusqlite::Error) -> ParseError {
+    ParseError::Io(std::io::Error::other(err.to_string()))
 }
 
-fn try_open_store(path: &Path, flags: OpenFlags) -> Option<Connection> {
-    let conn = Connection::open_with_flags(path, flags).ok()?;
-    // The CLI may hold the store open while codeg lists sessions; give reads a
-    // short grace period instead of failing on a transient lock.
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
-    // Opening is lazy — probe so a handle that cannot actually read (stale WAL
-    // index, foreign schema) reports failure here instead of yielding no rows.
-    conn.query_row("SELECT count(*) FROM meta", [], |row| row.get::<_, i64>(0))
-        .ok()?;
-    Some(conn)
+fn probe_store_meta(conn: &Connection) -> bool {
+    conn.query_row("SELECT 1 FROM meta LIMIT 1", [], |_| Ok(()))
+        .optional()
+        .is_ok()
+}
+
+fn open_store(path: &Path) -> Option<Connection> {
+    super::sqlite_ro::open_snapshot(path, probe_store_meta)
 }
 
 /// Sidecar `meta.json` beside an ACP session's `store.db`
@@ -426,12 +437,7 @@ fn read_sidecar_meta(chat_dir: &Path) -> SidecarMeta {
     }
 }
 
-fn read_chat_meta(conn: &Connection) -> Option<ChatMeta> {
-    let raw: String = conn
-        .query_row("SELECT value FROM meta WHERE key = '0'", [], |row| {
-            row.get(0)
-        })
-        .ok()?;
+fn parse_chat_meta_raw(raw: String) -> Option<ChatMeta> {
     // The value is hex-encoded UTF-8 JSON; tolerate a plain-JSON variant
     // defensively (older stores).
     let json_text = if raw.trim_start().starts_with('{') {
@@ -462,6 +468,19 @@ fn read_chat_meta(conn: &Connection) -> Option<ChatMeta> {
     })
 }
 
+fn try_read_chat_meta(conn: &Connection) -> Result<Option<ChatMeta>, rusqlite::Error> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = '0'", [], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(raw.and_then(parse_chat_meta_raw))
+}
+
+fn read_chat_meta(conn: &Connection) -> Option<ChatMeta> {
+    try_read_chat_meta(conn).ok().flatten()
+}
+
 /// Accept `createdAt` as epoch-ms number or RFC3339 string.
 fn json_ms(v: Option<&Value>) -> Option<u64> {
     let v = v?;
@@ -474,13 +493,17 @@ fn json_ms(v: Option<&Value>) -> Option<u64> {
         .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
 }
 
-fn read_blob(conn: &Connection, id: &[u8]) -> Option<Vec<u8>> {
+fn try_read_blob(conn: &Connection, id: &[u8]) -> Result<Option<Vec<u8>>, rusqlite::Error> {
     conn.query_row(
         "SELECT data FROM blobs WHERE id = ?1",
         [hex_encode(id)],
         |row| row.get::<_, Vec<u8>>(0),
     )
-    .ok()
+    .optional()
+}
+
+fn read_blob(conn: &Connection, id: &[u8]) -> Option<Vec<u8>> {
+    try_read_blob(conn, id).ok().flatten()
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -3981,5 +4004,174 @@ mod tests {
                 other => panic!("ToolCall field {no} decoded to {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn list_conversations_cache_hit_does_not_touch_dormant_wal_shm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (chats, chat_id) = build_fixture(tmp.path());
+        let db_path = chats
+            .join("d41d8cd98f00b204e9800998ecf8427e")
+            .join(&chat_id)
+            .join("store.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        }
+        let wal_path = db_path.with_file_name("store.db-wal");
+        std::fs::write(&wal_path, []).unwrap();
+
+        let parser = CursorParser::with_base_dir(chats);
+        let first = parser.list_conversations().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, chat_id);
+
+        let shm_path = db_path.with_file_name("store.db-shm");
+        let sentinel_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&shm_path).unwrap();
+            file.write_all(&[0u8; 32]).unwrap();
+            file.flush().unwrap();
+            file.set_modified(sentinel_time).unwrap();
+        }
+
+        let second = parser.list_conversations().unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, chat_id);
+        let shm_mtime_after = std::fs::metadata(&shm_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            shm_mtime_after, sentinel_time,
+            "summary_cache hit on dormant Cursor store.db must not touch .db-shm"
+        );
+    }
+
+    #[test]
+    fn list_conversations_invalidates_cache_on_meta_json_or_wal_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        build_acp_fixture(tmp.path(), "acp-cache-1", None);
+        let chats = tmp.path().join("chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let session_dir = tmp.path().join("acp-sessions").join("acp-cache-1");
+        let db_path = session_dir.join("store.db");
+        let meta_path = session_dir.join("meta.json");
+
+        let parser = CursorParser::with_base_dir(chats);
+        let first = parser.list_conversations().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].title.as_deref(), Some("Sidecar Title"));
+
+        // Updating companion meta.json invalidates summary_cache.
+        std::fs::write(
+            &meta_path,
+            r#"{"schemaVersion":1,"cwd":"/Users/me/acp-proj","title":"Updated Sidecar Title"}"#,
+        )
+        .unwrap();
+        let second = parser.list_conversations().unwrap();
+        assert_eq!(second[0].title.as_deref(), Some("Updated Sidecar Title"));
+
+        // Appending a store change via uncheckpointed WAL invalidates summary_cache.
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        let raw: String = conn
+            .query_row("SELECT value FROM meta WHERE key = '0'", [], |r| r.get(0))
+            .unwrap();
+        let json_str = String::from_utf8(hex_decode(raw.trim()).unwrap()).unwrap();
+        let mut meta_val: Value = serde_json::from_str(&json_str).unwrap();
+        meta_val["name"] = Value::String("WAL Store Name".to_string());
+        let new_hex = hex_encode(serde_json::to_string(&meta_val).unwrap().as_bytes());
+        conn.execute("UPDATE meta SET value = ?1 WHERE key = '0'", [new_hex])
+            .unwrap();
+
+        let third = parser.list_conversations().unwrap();
+        assert_eq!(third[0].title.as_deref(), Some("WAL Store Name"));
+    }
+
+    #[test]
+    fn list_conversations_invalidates_cache_on_same_mtime_in_place_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        build_acp_fixture(tmp.path(), "acp-inplace-1", Some("Name AAA"));
+        let chats = tmp.path().join("chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let db_path = tmp
+            .path()
+            .join("acp-sessions")
+            .join("acp-inplace-1")
+            .join("store.db");
+
+        let sentinel_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let pin_mtime = || {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&db_path)
+                .unwrap();
+            f.set_modified(sentinel_time).unwrap();
+        };
+        pin_mtime();
+
+        let parser = CursorParser::with_base_dir(chats);
+        let first = parser.list_conversations().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].title.as_deref(), Some("Name AAA"));
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let raw: String = conn
+                .query_row("SELECT value FROM meta WHERE key = '0'", [], |r| r.get(0))
+                .unwrap();
+            let json_str = String::from_utf8(hex_decode(raw.trim()).unwrap()).unwrap();
+            let mut meta_val: Value = serde_json::from_str(&json_str).unwrap();
+            meta_val["name"] = Value::String("Name BBB".to_string());
+            let new_hex = hex_encode(serde_json::to_string(&meta_val).unwrap().as_bytes());
+            conn.execute("UPDATE meta SET value = ?1 WHERE key = '0'", [new_hex])
+                .unwrap();
+        }
+        pin_mtime();
+
+        let second = parser.list_conversations().unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].title.as_deref(), Some("Name BBB"));
+    }
+
+    #[test]
+    fn try_build_summary_from_conn_propagates_lock_error_without_poisoning_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        build_acp_fixture(tmp.path(), "acp-lock-1", Some("Lock Safe"));
+        let chats = tmp.path().join("chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let session_dir = tmp.path().join("acp-sessions").join("acp-lock-1");
+        let db_path = session_dir.join("store.db");
+
+        let parser = CursorParser::with_base_dir(chats);
+        let ro_conn = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        ro_conn
+            .busy_timeout(std::time::Duration::from_millis(0))
+            .unwrap();
+
+        let writer = Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let err = parser.try_build_summary_from_conn(&session_dir, "acp-lock-1", &ro_conn);
+        assert!(
+            err.is_err(),
+            "post-probe SQLite lock failure must propagate as Err, never Ok(None)"
+        );
+
+        drop(ro_conn);
+        drop(writer);
+
+        let listed = parser.list_conversations().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "acp-lock-1");
     }
 }

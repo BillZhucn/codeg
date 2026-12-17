@@ -1049,6 +1049,72 @@ describe("parseAskQuestionOutcome", () => {
       answers: [],
     })
   })
+
+  it("unwraps JSON output and MCP text content wrappers", () => {
+    const structured = JSON.stringify({
+      output: JSON.stringify({
+        answers: [{ header: "Go", question: "Start?", selected: ["Yes"] }],
+        declined: false,
+      }),
+    })
+    expect(parseAskQuestionOutcome(structured)).toEqual({
+      declined: false,
+      answers: [{ header: "Go", question: "Start?", selected: ["Yes"] }],
+    })
+
+    const plainTextWrapped = JSON.stringify({
+      output: "The user answered your question(s):\n1. [Go] Start?\n   → Yes\n",
+    })
+    expect(parseAskQuestionOutcome(plainTextWrapped)).toEqual({
+      declined: false,
+      answers: [{ header: "Go", question: "Start?", selected: ["Yes"] }],
+    })
+
+    const mcpContentWrapped = JSON.stringify({
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            answers: [{ header: "Lang", question: "Pick", selected: ["Rust"] }],
+            declined: false,
+          }),
+        },
+      ],
+    })
+    expect(parseAskQuestionOutcome(mcpContentWrapped)).toEqual({
+      declined: false,
+      answers: [{ header: "Lang", question: "Pick", selected: ["Rust"] }],
+    })
+
+    const mcpDeclinedWrapped = JSON.stringify({
+      content: [
+        {
+          type: "text",
+          text: "The user dismissed the question(s) without choosing an answer.",
+        },
+      ],
+    })
+    expect(parseAskQuestionOutcome(mcpDeclinedWrapped)).toEqual({
+      declined: true,
+      answers: [],
+    })
+
+    // Depth-bounded at 2 wraps: a 3rd nested wrapper returns empty/unparsed instead of looping.
+    const deep = JSON.stringify({
+      output: JSON.stringify({
+        output: JSON.stringify({
+          output: JSON.stringify({
+            answers: [{ header: "H", question: "Q", selected: ["A"] }],
+            declined: false,
+          }),
+        }),
+      }),
+    })
+    expect(parseAskQuestionOutcome(deep)).toEqual({
+      declined: false,
+      answers: [],
+    })
+  })
 })
 
 describe("matchSelections", () => {

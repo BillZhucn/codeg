@@ -214,6 +214,8 @@ pub enum ContentBlock {
     /// the failure the adapter reported (`parsers::turn_error_message`).
     TurnError {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<String>,
     },
 }
 

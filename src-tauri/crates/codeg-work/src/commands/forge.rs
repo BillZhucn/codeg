@@ -1272,6 +1272,32 @@ pub async fn forge_change_files_core(
     })
 }
 
+/// Pull/merge request reviews (verdicts + summaries) and line-anchored review
+/// threads. Asked on demand when opening a PR/MR detail sheet.
+#[codeg_macros::boxed_async]
+pub async fn forge_change_reviews_core(
+    db: &AppDatabase,
+    folder_id: i32,
+    query: forge::ChangeQuery,
+) -> Result<forge::ForgeReviewActivity, AppCommandError> {
+    let number = query.resolve().map_err(AppCommandError::from)?;
+    let (remote, auth) = resolve_folder_repo(db, folder_id, query.account_id.as_deref()).await?;
+    Ok(match remote.provider {
+        ForgeProvider::GitHub => {
+            forge::github::change_reviews(&auth, &remote.owner_repo, number).await?
+        }
+        ForgeProvider::GitLab => {
+            forge::gitlab::change_reviews(&auth, &remote.owner_repo, number).await?
+        }
+        ForgeProvider::Gitea => {
+            forge::gitea::change_reviews(&auth, &remote.owner_repo, number).await?
+        }
+        ForgeProvider::Cnb => {
+            forge::cnb::change_reviews(&auth, &remote.owner_repo, number).await?
+        }
+    })
+}
+
 /// Who a comment on this folder's repository would be posted as.
 ///
 /// The same resolution every write here goes through, answered instead of
@@ -2362,6 +2388,16 @@ pub async fn forge_change_files(
     query: forge::ChangeFilesQuery,
 ) -> Result<forge::ForgeChangedFileList, AppCommandError> {
     forge_change_files_core(&db, folder_id, query).await
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn forge_change_reviews(
+    db: tauri::State<'_, AppDatabase>,
+    folder_id: i32,
+    query: forge::ChangeQuery,
+) -> Result<forge::ForgeReviewActivity, AppCommandError> {
+    forge_change_reviews_core(&db, folder_id, query).await
 }
 
 #[cfg(feature = "tauri-runtime")]

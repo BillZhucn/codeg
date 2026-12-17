@@ -1640,6 +1640,35 @@ describe("AcpConnectionsProvider failed-turn line", () => {
     ])
   })
 
+  it("drops Go agy acp ⚠ echoed reply chunks via echoed_reply_text and keeps details", async () => {
+    const handlers = await promptingOwner()
+    const raw =
+      "agent executor error: generating and executing: Output retries exhausted"
+    const title = `Agent execution error: ${raw}`
+    const details =
+      "Model: gemini-flash-worker-agy\nStop reason: STOP_REASON_ERROR (13)"
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "content_delta",
+      text: `\n⚠ ${raw}\n`,
+    })
+    emitAcpEvent(handlers, {
+      seq: 3,
+      connection_id: "spawned-conn",
+      type: "session_failure",
+      record: {
+        ...failureRecord(1, "error", title),
+        details,
+        echoed_in_reply: true,
+        echoed_reply_text: `⚠ ${raw}`,
+      },
+    })
+    expect(h.store!.getConnection(TAB)!.liveMessage!.content).toEqual([
+      { type: "turn_error", message: title, details, fromAgent: true },
+    ])
+  })
+
   // An AIR adapter's own record carries no such mark: prose that happens to
   // say the same words is the model's, and stays.
   it("keeps reply text an unmarked record merely repeats", async () => {
@@ -2212,14 +2241,20 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
     expect(h.store!.getConnection(TAB)?.connectionId).toBe("respawned-conn")
   })
 
-  it("gives the button back when the in-flight connect never answers", async () => {
+  it("preempts an in-flight connect that never answers and rebuilds", async () => {
     vi.useFakeTimers()
     try {
       h.acpFindConnectionForConversation.mockResolvedValue(null)
       await mountProvider()
-      // Never resolves: a wedged IPC, which is a state users click Reconnect
-      // from. Waiting on it unbounded would spin the button forever.
-      h.acpConnect.mockImplementationOnce(() => new Promise<string>(() => {}))
+      // Never answers on its own: a wedged spawn, which is a state users click
+      // Reconnect from. Waiting on it would spin the button and change nothing.
+      let answerHung: (connectionId: string) => void = () => {}
+      h.acpConnect.mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            answerHung = resolve
+          })
+      )
       await act(async () => {
         void h
           .actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
@@ -2227,20 +2262,32 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
         await Promise.resolve()
       })
 
+      h.acpConnect.mockResolvedValue("rebuilt-conn")
       let settled: boolean | undefined
       const pending = h.actions!.reconnect(TAB).then((r) => {
         settled = r
         return r
       })
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(15_000)
+        await vi.advanceTimersByTimeAsync(3_000)
       })
       await act(async () => {
         await pending
       })
 
-      // Reports "nothing happened" rather than hanging — the user can retry.
-      expect(settled).toBe(false)
+      // A short grace, then the hung attempt is preempted and the rebuild runs.
+      expect(settled).toBe(true)
+      expect(h.acpConnect).toHaveBeenCalledTimes(2)
+      expect(h.store!.getConnection(TAB)?.connectionId).toBe("rebuilt-conn")
+
+      // The hung attempt finally answers: what it brought back is discarded,
+      // never registered over the rebuilt connection.
+      await act(async () => {
+        answerHung("late-conn")
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(h.acpDisconnect).toHaveBeenCalledWith("late-conn")
+      expect(h.store!.getConnection(TAB)?.connectionId).toBe("rebuilt-conn")
     } finally {
       vi.useRealTimers()
     }
@@ -8023,7 +8070,7 @@ describe("desktop: hydrating a connection another surface already routes", () =>
     })
     await act(async () => {})
     await act(async () => {
-      await h.actions!.connect(TAB, "claude_code", "/tmp/next", "sess-2", 43)
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-2", 43)
     })
     try {
       view.unmount()
@@ -8598,6 +8645,78 @@ describe("a `prompting` state whose connection is gone can always recover", () =
     expect(info!.sessionId).toBe("sess-1")
   })
 
+  it("Stop settles the state when the backend cannot be reached at all", async () => {
+    await seedPromptingTab()
+    // A dead remote link: the Stop gets no answer, nor does the liveness ask.
+    h.acpCancel.mockRejectedValue(new Error("Request timed out"))
+    h.acpTouchConnection.mockRejectedValue(new Error("Request timed out"))
+
+    await act(async () => {
+      await h.actions!.cancel(TAB)
+    })
+
+    expect(h.store!.getConnection(TAB)!.status).toBe("disconnected")
+    expect(h.actions!.getReconnectInfo(TAB)?.sessionId).toBe("sess-1")
+  })
+
+  it("Stop still reports a failure while the backend holds the connection", async () => {
+    await seedPromptingTab()
+    h.acpCancel.mockRejectedValue(new Error("cancel refused"))
+    h.acpTouchConnection.mockResolvedValue(true)
+
+    await act(async () => {
+      await expect(h.actions!.cancel(TAB)).rejects.toThrow("cancel refused")
+    })
+
+    expect(h.store!.getConnection(TAB)!.status).toBe("prompting")
+  })
+
+  it("settles a turn whose backend stops answering for several probes", async () => {
+    vi.useFakeTimers()
+    try {
+      await seedPromptingTab()
+      act(() => h.actions!.registerLiveSurfaceKeys("canvas", new Set([TAB])))
+      h.acpTouchConnection.mockRejectedValue(new Error("network down"))
+
+      // One unanswered probe is inconclusive: the turn stays on screen.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CONNECTION_KEEPALIVE_INTERVAL_MS)
+      })
+      expect(h.store!.getConnection(TAB)?.status).toBe("prompting")
+
+      // Several in a row while it still reads "responding": give it up.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4 * CONNECTION_KEEPALIVE_INTERVAL_MS)
+      })
+      expect(h.store!.getConnection(TAB)?.status).toBe("disconnected")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("a probe that answers again resets the unanswered count", async () => {
+    vi.useFakeTimers()
+    try {
+      await seedPromptingTab()
+      act(() => h.actions!.registerLiveSurfaceKeys("canvas", new Set([TAB])))
+      h.acpTouchConnection.mockRejectedValue(new Error("network blip"))
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3 * CONNECTION_KEEPALIVE_INTERVAL_MS)
+      })
+      h.acpTouchConnection.mockResolvedValue(true)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CONNECTION_KEEPALIVE_INTERVAL_MS)
+      })
+      h.acpTouchConnection.mockRejectedValue(new Error("network blip"))
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3 * CONNECTION_KEEPALIVE_INTERVAL_MS)
+      })
+      expect(h.store!.getConnection(TAB)?.status).toBe("prompting")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("spawns instead of stranding a viewer when the connection dies mid-attach", async () => {
     // Discovery saw a live connection, but by the time the snapshot request
     // landed the owner had torn it down: `acp_get_session_snapshot` answers
@@ -9146,7 +9265,7 @@ describe("connect() teardown races", () => {
     // A same-parameter connect re-fires (the auto-connect effect does this on
     // any dep change) and parks on its preflight.
     let resolvePreflight: (v: unknown) => void = () => {}
-    h.acpGetAgentStatus.mockImplementation(
+    h.acpGetAgentStatus.mockImplementationOnce(
       () =>
         new Promise((res) => {
           resolvePreflight = res
@@ -9158,28 +9277,19 @@ describe("connect() teardown races", () => {
     })
 
     // The user hits "restart to apply" on top of it. `reapplyConfig` tears the
-    // entry down — which abandons the parked generation — then asks for the
-    // SAME connection back. That request can only be queued, because the
-    // abandoned generation still holds the key.
+    // entry down — which preempts the parked generation immediately — and
+    // establishes the replacement connection right away without waiting for
+    // the hung preflight.
     h.acpConnect.mockResolvedValue("replacement-conn")
     let reapply: Promise<boolean> | undefined
     await act(async () => {
       reapply = h.actions!.reapplyConfig(TAB)
       await reapply
     })
-    expect(h.store!.getConnection(TAB)).toBeUndefined()
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("replacement-conn")
 
-    // Let the abandoned generation finish. Its finalizer used to drop the
-    // queued request as a "duplicate" of the connection it never established,
-    // leaving the tab with nothing at all.
-    h.acpGetAgentStatus.mockImplementation(async () => ({
-      agent_type: "claude_code",
-      enabled: true,
-      available: true,
-      installed_version: "1.0.0",
-      host_tools_agent_mode: false,
-      is_acp_adapter: true,
-    }))
+    // Let the preempted generation finish and confirm it leaves the
+    // replacement connection untouched.
     await act(async () => {
       resolvePreflight({
         agent_type: "claude_code",
@@ -9191,7 +9301,6 @@ describe("connect() teardown races", () => {
       })
       await inflight
     })
-    // The re-dispatch runs on a microtask, then awaits its own preflight.
     await act(async () => {
       await new Promise((r) => setTimeout(r, 0))
     })
@@ -9818,52 +9927,99 @@ describe("connect() is observable while it is still in flight", () => {
 describe("a switch that lands while another agent is still connecting", () => {
   // The composer's agent row stays clickable for the whole `connecting`
   // window, so a second pick can arrive while the first agent is still
-  // spawning. The user asked for the NEWEST one: `connect()` must park that
-  // request, kill what the abandoned attempt spawned, and never let it reach
-  // the store — otherwise a stale agent claims the tab and the switch the user
+  // spawning — a spawn that can hang for minutes. The user asked for the
+  // NEWEST one: `connect()` must start it at once (not wait the old spawn out),
+  // kill what each abandoned attempt brings back, and never let one reach the
+  // store — otherwise a stale agent claims the tab and the switch the user
   // watched happen silently reverts.
-  it("kills the abandoned spawn and runs the agent picked last", async () => {
+  it("preempts the abandoned spawns and runs the agent picked last", async () => {
     await mountProvider()
-    const spawns: Array<() => void> = []
+    const spawns = new Map<string, () => void>()
     h.acpConnect.mockImplementation(
       (agentType: string) =>
         new Promise<string>((res) => {
-          spawns.push(() => res(`${agentType}-conn`))
+          spawns.set(agentType, () => res(`${agentType}-conn`))
         })
     )
 
     let first: Promise<void> | undefined
     let second: Promise<void> | undefined
+    let third: Promise<void> | undefined
     await act(async () => {
       first = h.actions!.connect(TAB, "claude_code", "/tmp/x")
-      await h.actions!.connect(TAB, "codex", "/tmp/x")
-      second = h.actions!.connect(TAB, "gemini", "/tmp/x")
+    })
+    await act(async () => {
+      second = h.actions!.connect(TAB, "codex", "/tmp/x")
+    })
+    await act(async () => {
+      third = h.actions!.connect(TAB, "gemini", "/tmp/x")
     })
 
-    // Parked, not racing: exactly one agent is being spawned.
-    expect(h.acpConnect).toHaveBeenCalledTimes(1)
-    expect(h.acpConnect.mock.calls[0]![0]).toBe("claude_code")
+    // Not parked behind the hung spawns: the newest pick is spawning now.
+    expect(h.acpConnect.mock.calls.map((call) => call[0])).toEqual([
+      "claude_code",
+      "codex",
+      "gemini",
+    ])
     expect(h.store!.getConnectPending(TAB)?.agentType).toBe("gemini")
 
+    // An abandoned spawn answering while the newest is still connecting is
+    // held until that one settles (it could have been handed the same
+    // connection), and never registered.
     await act(async () => {
-      spawns[0]!()
+      spawns.get("claude_code")!()
       await first
     })
-    await act(async () => {})
-
-    // The abandoned attempt is torn down and never registered...
-    expect(h.acpDisconnect).toHaveBeenCalledWith("claude_code-conn")
     expect(h.store!.getConnection(TAB)).toBeUndefined()
-    // ...and the newest request is the one actually connecting now.
-    expect(h.acpConnect).toHaveBeenCalledTimes(2)
-    expect(h.acpConnect.mock.calls[1]![0]).toBe("gemini")
+    expect(h.acpDisconnect).not.toHaveBeenCalledWith("claude_code-conn")
 
     await act(async () => {
-      spawns[1]!()
+      spawns.get("gemini")!()
+      await third
+    })
+    expect(h.store!.getConnection(TAB)?.agentType).toBe("gemini")
+    expect(h.acpDisconnect).toHaveBeenCalledWith("claude_code-conn")
+
+    await act(async () => {
+      spawns.get("codex")!()
       await second
     })
-
+    expect(h.acpDisconnect).toHaveBeenCalledWith("codex-conn")
+    expect(h.acpDisconnect).not.toHaveBeenCalledWith("gemini-conn")
     expect(h.store!.getConnection(TAB)?.agentType).toBe("gemini")
+  })
+
+  it("frees the key at once when the surface lets go of a hung connect", async () => {
+    await mountProvider()
+    let answerHung: (connectionId: string) => void = () => {}
+    h.acpConnect.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          answerHung = resolve
+        })
+    )
+    let hung: Promise<void> | undefined
+    await act(async () => {
+      hung = h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
+    })
+    await act(async () => {
+      await h.actions!.disconnect(TAB)
+    })
+    expect(h.store!.getConnectPending(TAB)).toBeUndefined()
+
+    // The next connect on the key runs now, not after the hung spawn.
+    h.acpConnect.mockResolvedValue("next-conn")
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1")
+    })
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("next-conn")
+
+    await act(async () => {
+      answerHung("late-conn")
+      await hung
+    })
+    expect(h.acpDisconnect).toHaveBeenCalledWith("late-conn")
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("next-conn")
   })
 
   it("replaces a registered connection before its startup finishes", async () => {
@@ -9909,6 +10065,56 @@ describe("a switch that lands while another agent is still connecting", () => {
     expect(h.store!.getConnectError(TAB)).toBeUndefined()
     expect(h.recordAlert).not.toHaveBeenCalled()
     expect(h.toastError).not.toHaveBeenCalled()
+  })
+
+  it("does not tear down a preempting connect when the previous agent's acpDisconnect settles late", async () => {
+    await mountProvider()
+    h.acpConnect.mockResolvedValueOnce("claude-conn")
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x")
+    })
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("claude-conn")
+    expect(h.attach).toHaveBeenCalledTimes(1)
+    const claudeDetach = vi.mocked(
+      h.attach.mock.results[0]!.value.detach as Mock
+    )
+
+    // Switching to codex disconnects claude-conn and hangs on acpDisconnect.
+    let releaseDisconnect!: () => void
+    h.acpDisconnect.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          releaseDisconnect = () => resolve(true)
+        })
+    )
+    h.acpConnect.mockResolvedValueOnce("gemini-conn")
+
+    let codexConnect: Promise<void> | undefined
+    await act(async () => {
+      codexConnect = h.actions!.connect(TAB, "codex", "/tmp/x")
+    })
+    expect(claudeDetach).toHaveBeenCalledTimes(1)
+    expect(h.store!.getConnection(TAB)).toBeUndefined()
+
+    // Before acpDisconnect("claude-conn") resolves, switch again to gemini.
+    await act(async () => {
+      await h.actions!.connect(TAB, "gemini", "/tmp/x")
+    })
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("gemini-conn")
+    const geminiDetach = vi.mocked(
+      h.attach.mock.results[1]!.value.detach as Mock
+    )
+
+    // Now the stale acpDisconnect settles; it must NOT spawn codex or tear
+    // down gemini's attach subscription or store entry.
+    await act(async () => {
+      releaseDisconnect()
+      await codexConnect
+    })
+
+    expect(geminiDetach).not.toHaveBeenCalled()
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("gemini-conn")
+    expect(h.acpConnect).toHaveBeenCalledTimes(2)
   })
 })
 
@@ -11289,8 +11495,8 @@ describe("AcpConnectionsProvider conversation attention index", () => {
   }
 
   it("drops the mark once the connection holding the prompt is gone", async () => {
-    // Leaving a turn clears question and plan cards, but a permission survives
-    // the settle to `disconnected`; a dead prompt must not keep the row marked.
+    // Settling to `disconnected` clears pending asks (including permission
+    // cards) and removes the conversation's attention mark.
     const handlers = await connectOwner()
     emitAcpEvent(handlers, {
       seq: 1,
@@ -11308,7 +11514,7 @@ describe("AcpConnectionsProvider conversation attention index", () => {
       type: "status_changed",
       status: "disconnected",
     })
-    expect(h.store!.getConnection(TAB)?.pendingPermission).not.toBeNull()
+    expect(h.store!.getConnection(TAB)?.pendingPermission).toBeNull()
     expect(index().size).toBe(0)
   })
 
@@ -11643,7 +11849,7 @@ describe("AcpConnectionsProvider permission answer settlement", () => {
   it("keeps the card on any other failure, as before", async () => {
     await connectWithPermission()
     vi.mocked(acpRespondPermission).mockRejectedValueOnce(
-      "connection not found: spawned-conn"
+      new Error("Request timed out")
     )
     const error = vi.spyOn(console, "error").mockImplementation(() => {})
     await act(async () => {
@@ -11655,6 +11861,18 @@ describe("AcpConnectionsProvider permission answer settlement", () => {
     expect(h.store!.getConnection(TAB)?.pendingPermission?.request_id).toBe(
       "req-1"
     )
+    expect(h.toastWarning).not.toHaveBeenCalled()
+  })
+
+  it("clears the card and settles the connection when the backend reports it gone", async () => {
+    await connectWithPermission()
+    vi.mocked(acpRespondPermission).mockRejectedValueOnce(
+      "connection not found: spawned-conn"
+    )
+    await act(async () => {
+      await h.actions!.respondPermission(TAB, "req-1", "allow-once")
+    })
+    expect(h.store!.getConnection(TAB)?.pendingPermission).toBeNull()
     expect(h.toastWarning).not.toHaveBeenCalled()
   })
 })

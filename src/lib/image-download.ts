@@ -43,7 +43,9 @@ export async function downloadImage(opts: {
   document.body.append(link)
   link.click()
   link.remove()
-  URL.revokeObjectURL(url)
+  // Defer revocation so mobile browsers finish handing the blob to their
+  // download manager before the object URL becomes invalid.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
   return true
 }
 

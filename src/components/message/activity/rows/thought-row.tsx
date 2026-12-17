@@ -5,7 +5,10 @@ import { useTranslations } from "next-intl"
 
 import { ReasoningMarkdown } from "@/components/ai-elements/reasoning"
 import { ShimmerText } from "@/components/ui/shimmer-text"
-import { thoughtBodyWithoutTitle } from "@/lib/activity/thought"
+import {
+  collapseRepeatedThoughtParagraphs,
+  thoughtBodyWithoutTitle,
+} from "@/lib/activity/thought"
 import type { ActivityStep } from "@/lib/activity/types"
 import { cn } from "@/lib/utils"
 import { ActivityRow } from "../activity-row"
@@ -29,7 +32,10 @@ export const ThoughtRow = memo(function ThoughtRow({
   const t = useTranslations("Folder.chat.activity")
   const statusText = useStatusText()
   const body = useMemo(
-    () => thoughtBodyWithoutTitle(step.part.content, step.title).trim(),
+    () =>
+      collapseRepeatedThoughtParagraphs(
+        thoughtBodyWithoutTitle(step.part.content, step.title)
+      ).trim(),
     [step.part.content, step.title]
   )
   const [open, setOpen] = useDisclosure(step.key, { defaultOpen: false })

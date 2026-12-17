@@ -41,6 +41,7 @@ vi.mock("@/lib/api", () => ({
   forgeListComments: vi.fn(() => new Promise(() => {})),
   forgeChangeDetail: vi.fn(() => new Promise(() => {})),
   forgeChangeFiles: vi.fn(() => new Promise(() => {})),
+  forgeChangeReviews: vi.fn(() => new Promise(() => {})),
   forgeIdentity: vi.fn(() => new Promise(() => {})),
   forgeCreateComment: vi.fn(),
   forgeSetItemState: vi.fn(),

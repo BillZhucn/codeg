@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent,
   type ComponentProps,
   type ReactNode,
 } from "react"
@@ -143,8 +144,20 @@ import type { MessageNavEntry } from "@/components/message/conversation-message-
 import type { MessageScrollContextValue } from "@/components/message/message-scroll-context"
 import {
   buildMessageNavEntries,
+  indexOutlineSubAgents,
   type LoadedMessageSubAgents,
 } from "@/components/message/message-nav-entries"
+import {
+  EMPTY_SUB_AGENT_ITEMS,
+  extractOutlineSwarmEntries,
+  extractPartsSubAgents,
+  extractTranscriptSwarmEntries,
+  isDelegationSubAgent,
+  mergeConversationSubAgents,
+  mergeTranscriptSwarmSummaries,
+  subAgentItemKey,
+  type SessionSubAgentItem,
+} from "@/lib/session-subagents"
 import { useMessageNavJump } from "@/components/message/use-message-nav-jump"
 import { useConversationOutline } from "@/hooks/use-conversation-outline"
 import {
@@ -159,6 +172,7 @@ import { useModelLabels } from "@/hooks/use-model-labels"
 import { useChatAnimationsEnabled } from "@/hooks/use-appearance"
 import { usePageHandoffName } from "@/lib/browser/use-page-handoff-name"
 import { unescapeComposerText } from "@/lib/composer-copy-text"
+import { extractKatexSelectionText } from "@/lib/selection-text"
 import { useStickToBottomContext } from "use-stick-to-bottom"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { MarkdownImageProvider } from "@/components/ai-elements/markdown-local-image"
@@ -276,6 +290,12 @@ interface MessageListViewProps {
    * Like fork, a turn in flight greys the button out rather than hiding it.
    */
   onEditUserTurn?: (turnId: string, text: string) => Promise<boolean>
+  /**
+   * When the agent has no native `_session/rewind` capability but supports
+   * `session/fork` (e.g. Antigravity), user turns after the first can still
+   * be edited via fork-from-prior-assistant-turn even without `agent_message_id`.
+   */
+  editFallbackViaFork?: boolean
   /**
    * The connection's work that can outlive a turn, for the "N running" chip
    * on the live activity row above the composer (see `LiveRunsChip`). Every
@@ -806,6 +826,166 @@ export function extractMessageDelegationSources(
   }
 }
 
+const subAgentsByGroup = new WeakMap<
+  ResolvedMessageGroup,
+  Map<string, readonly SessionSubAgentItem[]>
+>()
+
+function groupSubAgents(
+  group: ResolvedMessageGroup,
+  agentType: AgentType,
+  runningBackgroundAgents?: ReadonlySet<string>
+): readonly SessionSubAgentItem[] {
+  const hasLiveBg =
+    runningBackgroundAgents != null && runningBackgroundAgents.size > 0
+  if (!hasLiveBg) {
+    const cached = subAgentsByGroup.get(group)?.get(agentType)
+    if (cached) return cached
+  }
+  const extracted = extractPartsSubAgents(
+    group.parts,
+    agentType,
+    runningBackgroundAgents
+  )
+  const items = extracted.length > 0 ? extracted : EMPTY_SUB_AGENT_ITEMS
+  if (!hasLiveBg) {
+    let byAgent = subAgentsByGroup.get(group)
+    if (!byAgent) {
+      byAgent = new Map()
+      subAgentsByGroup.set(group, byAgent)
+    }
+    byAgent.set(agentType, items)
+  }
+  return items
+}
+
+class MessageSubAgentList {
+  readonly items: SessionSubAgentItem[] = []
+  private readonly indexByKey = new Map<string, number>()
+  private readonly indexBySession = new Map<string, number>()
+  private readonly listedTaskIds = new Set<string>()
+
+  add(item: SessionSubAgentItem): void {
+    if (isDelegationSubAgent(item)) {
+      const resumedTaskId = item.taskIdHint ?? null
+      if (resumedTaskId == null) {
+        const startedTaskId = startedTaskIdOf(item)
+        if (startedTaskId) this.listedTaskIds.add(startedTaskId)
+      }
+      const existing = this.indexByKey.get(item.parentToolUseId)
+      if (existing != null) {
+        this.items[existing] = item
+        return
+      }
+      if (resumedTaskId != null) {
+        if (this.listedTaskIds.has(resumedTaskId)) return
+        this.listedTaskIds.add(resumedTaskId)
+      }
+      this.indexByKey.set(item.parentToolUseId, this.items.length)
+      this.items.push(item)
+      return
+    }
+
+    if (item.kind === "agentSession") {
+      const sessionKey = `${item.agentType}:${item.sessionId}`
+      const existing = this.indexBySession.get(sessionKey)
+      if (existing != null) {
+        const prev = this.items[existing]
+        if (
+          prev &&
+          !isDelegationSubAgent(prev) &&
+          prev.kind === "agentSession"
+        ) {
+          const preferDesc =
+            prev.description?.startsWith("#") &&
+            item.description &&
+            !item.description.startsWith("#")
+          const status =
+            item.status !== "unknown" && item.status !== "launched"
+              ? item.status
+              : prev.status
+          this.items[existing] = {
+            ...prev,
+            subagentType: prev.subagentType ?? item.subagentType,
+            description: preferDesc
+              ? item.description
+              : (prev.description ?? item.description),
+            prompt: prev.prompt ?? item.prompt,
+            status,
+            live: prev.live || item.live,
+          }
+        }
+        return
+      }
+      this.indexBySession.set(sessionKey, this.items.length)
+      this.indexByKey.set(subAgentItemKey(item), this.items.length)
+      this.items.push(item)
+      return
+    }
+
+    const key = subAgentItemKey(item)
+    const existing = this.indexByKey.get(key)
+    if (existing != null) {
+      this.items[existing] = item
+      return
+    }
+    this.indexByKey.set(key, this.items.length)
+    this.items.push(item)
+  }
+}
+
+export function extractMessageSubAgents(
+  items: readonly ThreadRenderItem[],
+  agentType: AgentType,
+  runningBackgroundAgents?: ReadonlySet<string>
+): LoadedMessageSubAgents & { all: readonly SessionSubAgentItem[] } {
+  const lists = new Map<string, MessageSubAgentList>()
+  let leading: MessageSubAgentList | null = null
+  const flat: SessionSubAgentItem[] = []
+  let currentTurnId: string | null = null
+  let current: MessageSubAgentList | null = null
+
+  for (const item of items) {
+    if (item.kind !== "turn") continue
+    if (item.group.role === "user") {
+      currentTurnId = item.group.id
+      current = lists.get(currentTurnId) ?? null
+      continue
+    }
+    if (item.group.role !== "assistant") continue
+    const groupItems = groupSubAgents(
+      item.group,
+      agentType,
+      runningBackgroundAgents
+    )
+    if (groupItems.length === 0) continue
+    if (!current) {
+      current = new MessageSubAgentList()
+      if (currentTurnId == null) leading = current
+      else lists.set(currentTurnId, current)
+    }
+    for (const subAgent of groupItems) {
+      current.add(subAgent)
+      flat.push(subAgent)
+    }
+  }
+
+  const byUserTurnId = new Map<string, readonly SessionSubAgentItem[]>()
+  for (const [turnId, list] of lists) {
+    if (list.items.length > 0) byUserTurnId.set(turnId, list.items)
+  }
+  const all =
+    flat.length > 0 ? mergeConversationSubAgents(flat) : EMPTY_SUB_AGENT_ITEMS
+  return {
+    byUserTurnId,
+    leading:
+      leading && leading.items.length > 0
+        ? leading.items
+        : EMPTY_SUB_AGENT_ITEMS,
+    all,
+  }
+}
+
 /**
  * The user message the transcript is showing, for the navigator's highlight:
  * the one whose prompt — or whose reply — is at the top of the viewport, or
@@ -1329,11 +1509,12 @@ export function markThreadTail(items: ThreadRenderItem[]): void {
  */
 export function isEditableUserTurn(
   turn: MessageTurn | null | undefined,
-  firstUserTurnId: string | null
+  firstUserTurnId: string | null,
+  allowForkFallback = false
 ): boolean {
   if (!turn || turn.role !== "user") return false
   if (turn.id === firstUserTurnId) return false
-  return !!turn.agent_message_id
+  return allowForkFallback || !!turn.agent_message_id
 }
 
 const UserMessageEditButton = memo(function UserMessageEditButton({
@@ -1781,6 +1962,7 @@ export function MessageListView({
   onSaveNoteSelection,
   onForkFromTurn,
   onEditUserTurn,
+  editFallbackViaFork = false,
   liveRuns = null,
 }: MessageListViewProps) {
   const t = useTranslations("Folder.chat.messageList")
@@ -2229,7 +2411,11 @@ export function MessageListView({
                 onEditUserTurn={onEditUserTurn}
                 editable={
                   item.group.role === "user" &&
-                  isEditableUserTurn(item.sourceTurns?.[0], firstUserTurnId)
+                  isEditableUserTurn(
+                    item.sourceTurns?.[0],
+                    firstUserTurnId,
+                    editFallbackViaFork
+                  )
                 }
                 editDisabled={forkBusy}
               />
@@ -2275,6 +2461,7 @@ export function MessageListView({
       forkBusy,
       onEditUserTurn,
       firstUserTurnId,
+      editFallbackViaFork,
     ]
   )
 
@@ -2397,6 +2584,32 @@ export function MessageListView({
     []
   )
 
+  const handleTranscriptCopy = useCallback(
+    (event: ClipboardEvent<HTMLDivElement>) => {
+      if (event.defaultPrevented || !event.clipboardData) return
+      const target = event.target
+      if (
+        target instanceof Element &&
+        target.closest("input, textarea, [contenteditable='true']")
+      ) {
+        return
+      }
+      const container = selectionBoxRef.current
+      if (!container) return
+      const selection = window.getSelection()
+      if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+        return
+      }
+      const range = selection.getRangeAt(0)
+      if (!container.contains(range.commonAncestorContainer)) return
+      const katexText = extractKatexSelectionText(range)
+      if (katexText == null) return
+      event.clipboardData.setData("text/plain", katexText)
+      event.preventDefault()
+    },
+    []
+  )
+
   // The loaded user messages: how many, and where each renders. Cheap — no
   // diff parsing — so the message count and the jumps can use it while
   // streaming.
@@ -2424,21 +2637,52 @@ export function MessageListView({
     ? (windowedDetail?.user_turns_before_offset ?? 0)
     : 0
   const userMessageCount = earlierUserCount + loadedUserMessages.count
+  const backgroundTasks = liveRuns?.backgroundTasks ?? EMPTY_BACKGROUND_TASKS
+  const runningBackgroundAgents = useMemo<ReadonlySet<string>>(
+    () =>
+      new Set(
+        backgroundTasks.flatMap((task) =>
+          task.kind === "agent" && task.tool_use_id ? [task.tool_use_id] : []
+        )
+      ),
+    [backgroundTasks]
+  )
+
   const earlierOutline = useConversationOutline({
     fetchId: session?.dbConversationId ?? conversationId,
     offset: windowedDetail?.turns_offset ?? 0,
     prefixHash: windowedDetail?.prefix_hash ?? null,
-    enabled: navDemanded && earlierUserCount > 0,
+    enabled: (navDemanded || sessionDetailsShowing) && earlierUserCount > 0,
   })
   const earlierOutlineState = earlierOutline.state
 
-  // The sub-agents each loaded message's round ran, from the same sources its
-  // delegation cards draw. Only while the rows are shown, like the rows.
-  const loadedSubAgents = useMemo<LoadedMessageSubAgents | undefined>(
+  // The sub-agents each loaded message's round ran (delegations, standalone
+  // sessions, inline runs, workflows). Computed whenever this transcript
+  // publishes sidebar insights so the Session Details "Sub-agents" section is
+  // populated even while the message navigator itself is collapsed.
+  const loadedSubAgents = useMemo(
     () =>
-      navDemanded ? extractMessageDelegationSources(threadItems) : undefined,
-    [navDemanded, threadItems]
+      insightsInSidebar
+        ? extractMessageSubAgents(
+            threadItems,
+            agentType,
+            runningBackgroundAgents
+          )
+        : undefined,
+    [insightsInSidebar, threadItems, agentType, runningBackgroundAgents]
   )
+
+  const conversationSubAgents = useMemo<readonly SessionSubAgentItem[]>(() => {
+    if (!insightsInSidebar) return EMPTY_SUB_AGENT_ITEMS
+    const loadedAll = loadedSubAgents?.all ?? EMPTY_SUB_AGENT_ITEMS
+    const earlierAll =
+      earlierOutlineState.status === "ready"
+        ? indexOutlineSubAgents(earlierOutlineState.turns, agentType)
+        : EMPTY_SUB_AGENT_ITEMS
+    if (earlierAll.length === 0) return loadedAll
+    if (loadedAll.length === 0) return mergeConversationSubAgents(earlierAll)
+    return mergeConversationSubAgents([...earlierAll, ...loadedAll])
+  }, [insightsInSidebar, loadedSubAgents, earlierOutlineState, agentType])
 
   // One entry per user message — including ones with no edits (placeholders).
   // Computed lazily: only while the side panel shows the rows, since grouping
@@ -2456,6 +2700,7 @@ export function MessageListView({
       loadedTurns: timelineTurns.map((item) => item.turn),
       threadIndexByTurnId: loadedUserMessages.threadIndexByTurnId,
       loadedSubAgents,
+      agentType,
     })
     return entries.length > 0 ? entries : EMPTY_NAV_ENTRIES
   }, [
@@ -2465,6 +2710,7 @@ export function MessageListView({
     timelineTurns,
     loadedUserMessages,
     loadedSubAgents,
+    agentType,
   ])
 
   // The message the transcript is showing, which the navigator highlights:
@@ -2518,9 +2764,10 @@ export function MessageListView({
   const insightsActions = useMemo<TranscriptInsightsActions>(
     () => ({
       selectNavEntry: navJump.select,
+      revealTurn: navJump.revealTurn,
       retryEarlierNav: earlierOutline.retry,
     }),
-    [navJump.select, earlierOutline.retry]
+    [navJump.select, navJump.revealTurn, earlierOutline.retry]
   )
   const navEarlier =
     earlierOutlineState.status === "loading" ||
@@ -2547,6 +2794,36 @@ export function MessageListView({
     () => (runningUserTurn ? { turnId: runningUserTurn.id } : null),
     [runningUserTurn]
   )
+  const loadedTranscriptSwarm = useMemo(() => {
+    if (!insightsInSidebar || agentType !== "antigravity") return null
+    let acc = null as ReturnType<typeof extractTranscriptSwarmEntries>
+    for (const item of threadItems) {
+      if (item.kind !== "turn" || item.group.role !== "assistant") continue
+      const next = extractTranscriptSwarmEntries(item.group.parts)
+      if (next) acc = mergeTranscriptSwarmSummaries(acc, next)
+    }
+    return acc
+  }, [insightsInSidebar, agentType, threadItems])
+  const earlierTranscriptSwarm = useMemo(() => {
+    if (
+      !insightsInSidebar ||
+      agentType !== "antigravity" ||
+      earlierOutlineState.status !== "ready"
+    ) {
+      return null
+    }
+    return extractOutlineSwarmEntries(earlierOutlineState.turns)
+  }, [insightsInSidebar, agentType, earlierOutlineState])
+  const conversationTranscriptSwarm = useMemo(
+    () =>
+      agentType === "antigravity"
+        ? mergeTranscriptSwarmSummaries(
+            earlierTranscriptSwarm,
+            loadedTranscriptSwarm
+          )
+        : undefined,
+    [agentType, earlierTranscriptSwarm, loadedTranscriptSwarm]
+  )
   const transcriptInsights = useMemo<TranscriptInsights | null>(
     () =>
       insightsInSidebar
@@ -2560,6 +2837,10 @@ export function MessageListView({
               running: runningRound,
             },
             plan: { entries: sidebarPlanEntries, streaming: replyStreaming },
+            subAgents: conversationSubAgents,
+            ...(agentType === "antigravity"
+              ? { swarm: conversationTranscriptSwarm ?? null }
+              : {}),
             actions: insightsActions,
           }
         : null,
@@ -2573,6 +2854,9 @@ export function MessageListView({
       runningRound,
       sidebarPlanEntries,
       replyStreaming,
+      conversationSubAgents,
+      agentType,
+      conversationTranscriptSwarm,
       insightsActions,
     ]
   )
@@ -2615,16 +2899,6 @@ export function MessageListView({
         ? delegation.bindingsForParent(runsConnectionId)
         : EMPTY_BINDINGS,
     [delegation, runsConnectionId]
-  )
-  const backgroundTasks = liveRuns?.backgroundTasks ?? EMPTY_BACKGROUND_TASKS
-  const runningBackgroundAgents = useMemo<ReadonlySet<string>>(
-    () =>
-      new Set(
-        backgroundTasks.flatMap((task) =>
-          task.kind === "agent" && task.tool_use_id ? [task.tool_use_id] : []
-        )
-      ),
-    [backgroundTasks]
   )
   // A background sub-agent's row takes its title from its launch card. The
   // thread is only searched while there is one, so the list is not rebuilt on
@@ -2688,7 +2962,7 @@ export function MessageListView({
 
   if (detailLoading && !hasRenderableContent) {
     return (
-      <SessionViewerHost>
+      <SessionViewerHost conversationId={conversationId}>
         <div className="flex h-full min-h-0 flex-col">
           <div className="flex min-h-0 flex-1 items-center justify-center">
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -2718,7 +2992,7 @@ export function MessageListView({
     const showActions = Boolean(onReload || onNewSession)
     const reloading = detailLoading
     return (
-      <SessionViewerHost>
+      <SessionViewerHost conversationId={conversationId}>
         <div className="flex h-full min-h-0 flex-col">
           <div
             role="alert"
@@ -2783,9 +3057,10 @@ export function MessageListView({
     // the virtualizer instead of sitting inside it — and it covers the
     // inline SubAgentOverlay's rows too. (The Session Details side panel's
     // sub-agent rows sit in another tree and bring their own host.)
-    <SessionViewerHost>
+    <SessionViewerHost conversationId={conversationId}>
       <div
         ref={selectionBoxRef}
+        onCopy={handleTranscriptCopy}
         className="chat-motion-scope relative flex h-full min-h-0 flex-col"
       >
         <MessageThread

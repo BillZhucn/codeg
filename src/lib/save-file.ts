@@ -58,6 +58,8 @@ export async function saveTextFile(opts: {
   document.body.append(link)
   link.click()
   link.remove()
-  URL.revokeObjectURL(url)
+  // Defer revocation: mobile browsers (notably iOS Safari) can cancel the
+  // download if the object URL is revoked synchronously right after click().
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
   return "saved"
 }

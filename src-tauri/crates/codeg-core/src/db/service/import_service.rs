@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use sea_orm::{
@@ -10,7 +10,10 @@ use crate::db::entities::conversation;
 use crate::db::error::DbError;
 use crate::db::service::{agent_setting_service, conversation_service};
 use crate::models::{AgentType, ConversationSummary, ImportResult};
-use crate::parsers::{build_agent_parser, path_eq_for_matching, AgentEnv, AgentEnvs, AgentParser};
+use crate::parsers::{
+    build_agent_parser, normalize_path_for_matching, path_eq_for_matching, AgentEnv, AgentEnvs,
+    AgentParser,
+};
 
 /// Every locally-parsable agent, in the canonical parser order.
 const ALL_PARSER_AGENTS: [AgentType; 20] = [
@@ -284,14 +287,216 @@ pub async fn import_local_conversations(
     let counted_elsewhere =
         claude_sessions_counted_elsewhere(conn, &crate::paths::codeg_acp_transcripts_root())
             .await?;
-    import_summaries(
+    let empty_live = HashSet::new();
+    import_summaries_with_pass(
         conn,
         folder_id,
         &matched,
         DeletedPolicy::Skip,
         &counted_elsewhere,
+        ImportPass::BackgroundSync {
+            active_live_sessions: &empty_live,
+        },
     )
     .await
+}
+
+/// Aggregated outcome of a single-pass background sync across multiple open
+/// folders.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BatchAutoSyncResult {
+    pub imported: u32,
+    pub updated: u32,
+    pub skipped: u32,
+    pub failed: u32,
+    pub touched_folder_ids: Vec<i32>,
+    pub updated_conversation_ids: Vec<i32>,
+}
+
+/// Load every configured agent launch environment and run all local session
+/// parsers ONCE concurrently.
+#[codeg_macros::boxed_async]
+pub async fn collect_all_local_summaries_once(
+    conn: &DatabaseConnection,
+) -> Vec<(AgentType, ConversationSummary)> {
+    let envs = agent_setting_service::load_agent_envs(conn).await;
+    collect_local_summaries(&envs, |_, _, _, _| {}).await
+}
+
+/// Reconcile an already-collected slice of local session summaries across all
+/// `folders` (`(folder_id, folder_path)`) in a single pass.
+///
+/// Unlike per-folder loops that re-scan every agent's disk store once per open
+/// folder, callers pass `summaries` from [`collect_all_local_summaries_once`]
+/// (scanning disk once) and `active_live_sessions` from `ConnectionManager` so
+/// brand-new or unlinked live ACP sessions — and 0-message placeholder files —
+/// are never inserted as ghost rows. Converged existing rows execute zero
+/// SQLite writes.
+#[codeg_macros::boxed_async]
+pub async fn auto_sync_summaries_for_folders(
+    conn: &DatabaseConnection,
+    folders: &[(i32, String)],
+    summaries: &[(AgentType, ConversationSummary)],
+    active_live_sessions: &HashSet<(AgentType, String)>,
+) -> Result<BatchAutoSyncResult, DbError> {
+    let mut folder_by_norm_path: HashMap<String, i32> = HashMap::with_capacity(folders.len());
+    for (folder_id, path) in folders {
+        let norm = normalize_path_for_matching(path);
+        if !norm.is_empty() {
+            folder_by_norm_path.entry(norm).or_insert(*folder_id);
+        }
+    }
+    if folder_by_norm_path.is_empty() || summaries.is_empty() {
+        return Ok(BatchAutoSyncResult::default());
+    }
+
+    let mut matched: Vec<(i32, &AgentType, &ConversationSummary)> = Vec::new();
+    for (agent_type, summary) in summaries {
+        let Some(raw_path) = summary.folder_path.as_deref() else {
+            continue;
+        };
+        let norm = normalize_path_for_matching(raw_path);
+        if let Some(&folder_id) = folder_by_norm_path.get(&norm) {
+            matched.push((folder_id, agent_type, summary));
+        }
+    }
+    if matched.is_empty() {
+        return Ok(BatchAutoSyncResult::default());
+    }
+
+    let counted_elsewhere =
+        claude_sessions_counted_elsewhere(conn, &crate::paths::codeg_acp_transcripts_root())
+            .await?;
+    let pass = ImportPass::BackgroundSync {
+        active_live_sessions,
+    };
+
+    let mut out = BatchAutoSyncResult::default();
+    for (folder_id, agent_type, summary) in matched {
+        match import_one_with_pass(
+            conn,
+            folder_id,
+            agent_type,
+            summary,
+            DeletedPolicy::Skip,
+            &counted_elsewhere,
+            pass,
+        )
+        .await
+        {
+            Ok(ImportOutcome::Imported) => {
+                out.imported = out.imported.saturating_add(1);
+                if !out.touched_folder_ids.contains(&folder_id) {
+                    out.touched_folder_ids.push(folder_id);
+                }
+            }
+            Ok(ImportOutcome::Updated(id)) => {
+                out.updated = out.updated.saturating_add(1);
+                out.updated_conversation_ids.push(id);
+                if !out.touched_folder_ids.contains(&folder_id) {
+                    out.touched_folder_ids.push(folder_id);
+                }
+            }
+            Ok(ImportOutcome::Restored) => {
+                out.updated = out.updated.saturating_add(1);
+                if !out.touched_folder_ids.contains(&folder_id) {
+                    out.touched_folder_ids.push(folder_id);
+                }
+            }
+            Ok(ImportOutcome::Skipped) => {
+                out.skipped = out.skipped.saturating_add(1);
+            }
+            Err(e) => {
+                out.failed = out.failed.saturating_add(1);
+                tracing::warn!(target: "codeg_lib::db::service::import_service",
+                    folder_id,
+                    session_id = %summary.id,
+                    agent = %agent_type,
+                    error = %e,
+                    "[auto_sync] failed to sync external session"
+                );
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Convenience entry point that scans all local agent summaries once and
+/// reconciles them across `folders` via [`auto_sync_summaries_for_folders`].
+#[codeg_macros::boxed_async]
+pub async fn import_local_conversations_for_folders(
+    conn: &DatabaseConnection,
+    folders: &[(i32, String)],
+    active_live_sessions: &HashSet<(AgentType, String)>,
+) -> Result<BatchAutoSyncResult, DbError> {
+    if folders.is_empty() {
+        return Ok(BatchAutoSyncResult::default());
+    }
+    let summaries = collect_all_local_summaries_once(conn).await;
+    auto_sync_summaries_for_folders(conn, folders, &summaries, active_live_sessions).await
+}
+
+#[derive(Clone, Copy)]
+enum ImportPass<'a> {
+    /// Explicit user-selected sessions (the import picker): always invalidates
+    /// the token-usage stamp on existing live rows and imports selected items
+    /// regardless of message count.
+    ExplicitSelection,
+    /// Whole-folder sweep or periodic background sync: skips 0-message files
+    /// and active live ACP sessions when inserting new rows, leaves
+    /// `InProgress` rows untouched, and only invalidates `token_usage_sync`
+    /// when the row actually changed so converged scans perform zero DB writes.
+    BackgroundSync {
+        active_live_sessions: &'a HashSet<(AgentType, String)>,
+    },
+}
+
+async fn import_summaries_with_pass(
+    conn: &DatabaseConnection,
+    folder_id: i32,
+    items: &[(AgentType, ConversationSummary)],
+    deleted: DeletedPolicy,
+    counted_elsewhere: &HashSet<String>,
+    pass: ImportPass<'_>,
+) -> Result<(ImportResult, Vec<i32>), DbError> {
+    let mut imported = 0u32;
+    let mut updated = 0u32;
+    let mut skipped = 0u32;
+    let mut restored = 0u32;
+    let mut updated_ids: Vec<i32> = Vec::new();
+
+    for (agent_type, summary) in items {
+        match import_one_with_pass(
+            conn,
+            folder_id,
+            agent_type,
+            summary,
+            deleted,
+            counted_elsewhere,
+            pass,
+        )
+        .await?
+        {
+            ImportOutcome::Imported => imported += 1,
+            ImportOutcome::Updated(id) => {
+                updated += 1;
+                updated_ids.push(id);
+            }
+            ImportOutcome::Restored => restored += 1,
+            ImportOutcome::Skipped => skipped += 1,
+        }
+    }
+
+    Ok((
+        ImportResult {
+            imported,
+            updated,
+            skipped,
+            restored,
+        },
+        updated_ids,
+    ))
 }
 
 /// Outcome of reconciling a single parsed session against the DB.
@@ -531,6 +736,27 @@ async fn import_one(
     deleted: DeletedPolicy,
     counted_elsewhere: &HashSet<String>,
 ) -> Result<ImportOutcome, DbError> {
+    import_one_with_pass(
+        conn,
+        folder_id,
+        agent_type,
+        summary,
+        deleted,
+        counted_elsewhere,
+        ImportPass::ExplicitSelection,
+    )
+    .await
+}
+
+async fn import_one_with_pass(
+    conn: &DatabaseConnection,
+    folder_id: i32,
+    agent_type: &AgentType,
+    summary: &ConversationSummary,
+    deleted: DeletedPolicy,
+    counted_elsewhere: &HashSet<String>,
+    pass: ImportPass<'_>,
+) -> Result<ImportOutcome, DbError> {
     let at_str = agent_type_db_str(agent_type);
 
     let exists = conversation::Entity::find()
@@ -554,6 +780,13 @@ async fn import_one(
         // A delegation child is never a sidebar row, so it is left completely
         // alone whatever the policy — including no token-usage invalidation.
         if existing.parent_id.is_some() {
+            return Ok(ImportOutcome::Skipped);
+        }
+
+        // Never race an in-progress live turn during background sync.
+        if matches!(pass, ImportPass::BackgroundSync { .. })
+            && existing.status == conversation::ConversationStatus::InProgress
+        {
             return Ok(ImportOutcome::Skipped);
         }
 
@@ -588,29 +821,54 @@ async fn import_one(
                 existing.status = conversation::ConversationStatus::PendingReview;
             }
         }
-        // The user just pointed at this session's file on disk, which is the
-        // one moment we know its transcript may have grown in the agent's own
-        // CLI since we last read it. `refresh_existing` only bumps `updated_at`
-        // when the parsed activity time is strictly newer, and a title refresh
-        // deliberately never bumps it at all, so the token-usage stamp would
-        // otherwise keep reporting the conversation as already counted. Mark it
-        // for re-parse; a failure is non-fatal (the import is the user's goal,
-        // and "Rebuild all" still recovers).
-        //
-        // This deliberately sits HERE and not inside [`refresh_existing`],
-        // which the whole-machine re-scan also calls: that path's cheapness
-        // rests on a converged conversation costing zero statements, and an
-        // unconditional invalidation would be one write per row per scan.
-        if let Err(e) =
-            crate::db::service::token_usage_service::mark_stale_for_reparse(conn, existing.id).await
+
+        let mut wrote = refresh_existing(conn, &existing, summary).await?;
+        // When a parser reports no `ended_at`, `refresh_existing` cannot detect
+        // new external turns via timestamp comparison; bump `message_count`
+        // monotonically so background sync detects growth once and then
+        // converges to zero writes on later scans.
+        if !wrote
+            && matches!(pass, ImportPass::BackgroundSync { .. })
+            && summary.ended_at.is_none()
+            && (summary.message_count as i32) > existing.message_count
         {
-            tracing::warn!(target: "codeg_lib::db::service::import_service", 
-                conversation_id = existing.id,
-                error = %e,
-                "import: failed to invalidate the token-usage stamp"
-            );
+            use sea_orm::sea_query::Expr;
+            let res = conversation::Entity::update_many()
+                .col_expr(
+                    conversation::Column::MessageCount,
+                    Expr::value(summary.message_count as i32),
+                )
+                .filter(conversation::Column::Id.eq(existing.id))
+                .filter(conversation::Column::DeletedAt.is_null())
+                .filter(conversation::Column::ParentId.is_null())
+                .filter(conversation::Column::MessageCount.lt(summary.message_count as i32))
+                .exec(conn)
+                .await?;
+            wrote |= res.rows_affected > 0;
         }
-        let wrote = refresh_existing(conn, &existing, summary).await?;
+
+        // Explicit picker re-imports always invalidate the token-usage stamp
+        // because the user pointed directly at this session's file on disk.
+        // Background syncs MUST NOT invalidate converged rows unconditionally,
+        // or every 120s sweep writes one UPDATE per existing row across the
+        // entire database.
+        let should_invalidate_usage = match pass {
+            ImportPass::ExplicitSelection => true,
+            ImportPass::BackgroundSync { .. } => won_restore || wrote,
+        };
+        if should_invalidate_usage {
+            if let Err(e) =
+                crate::db::service::token_usage_service::mark_stale_for_reparse(conn, existing.id)
+                    .await
+            {
+                tracing::warn!(target: "codeg_lib::db::service::import_service",
+                    conversation_id = existing.id,
+                    error = %e,
+                    "import: failed to invalidate the token-usage stamp"
+                );
+            }
+        }
+
         // A restore subsumes whatever the refresh did: the row came back, which
         // is the outcome the user asked for and the one worth reporting.
         return Ok(if won_restore {
@@ -620,6 +878,17 @@ async fn import_one(
         } else {
             ImportOutcome::Skipped
         });
+    }
+
+    if let ImportPass::BackgroundSync {
+        active_live_sessions,
+    } = pass
+    {
+        if summary.message_count == 0
+            || active_live_sessions.contains(&(*agent_type, summary.id.clone()))
+        {
+            return Ok(ImportOutcome::Skipped);
+        }
     }
 
     let created_at = summary.started_at;
@@ -657,6 +926,141 @@ async fn import_one(
     };
     conv.insert(conn).await?;
     Ok(ImportOutcome::Imported)
+}
+
+/// One-time migration marker recorded in `app_metadata` once the Codex
+/// activity-timestamp reconciliation has completed without error.
+pub const CODEX_ACTIVITY_RECONCILE_KEY: &str = "fork.codex_activity_reconciled_v1";
+
+/// Restore `updated_at` to each settled root Codex conversation's true
+/// transcript activity time (`ended_at.unwrap_or(started_at)`) when the DB
+/// row is more than 5 seconds ahead of disk history (inflated by passive tail
+/// events like `thread_settings_applied` or read-time `bind_external_id`).
+pub async fn reconcile_codex_inflated_timestamps_from_summaries(
+    conn: &DatabaseConnection,
+    summaries: &[ConversationSummary],
+) -> Result<(u32, Vec<i32>), DbError> {
+    use sea_orm::sea_query::Expr;
+
+    let mut true_end_by_id: std::collections::HashMap<&str, chrono::DateTime<chrono::Utc>> =
+        std::collections::HashMap::new();
+    for summary in summaries {
+        if summary.agent_type != AgentType::Codex || summary.parent_id.is_some() {
+            continue;
+        }
+        let true_end = summary.ended_at.unwrap_or(summary.started_at);
+        true_end_by_id
+            .entry(summary.id.as_str())
+            .and_modify(|existing| {
+                if true_end > *existing {
+                    *existing = true_end;
+                }
+            })
+            .or_insert(true_end);
+    }
+
+    if true_end_by_id.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+
+    let rows = conversation::Entity::find()
+        .filter(conversation::Column::AgentType.eq(agent_type_db_str(&AgentType::Codex)))
+        .filter(conversation::Column::DeletedAt.is_null())
+        .filter(conversation::Column::ParentId.is_null())
+        .filter(conversation::Column::Status.ne(conversation::ConversationStatus::InProgress))
+        .filter(conversation::Column::ExternalId.is_not_null())
+        .all(conn)
+        .await?;
+
+    let slack = chrono::Duration::seconds(5);
+    let mut healed: u32 = 0;
+    let mut touched_folder_ids: Vec<i32> = Vec::new();
+
+    for row in rows {
+        let Some(external_id) = row.external_id.as_deref() else {
+            continue;
+        };
+        let Some(&true_end) = true_end_by_id.get(external_id) else {
+            continue;
+        };
+        if row.updated_at <= true_end + slack {
+            continue;
+        }
+        let res = conversation::Entity::update_many()
+            .col_expr(conversation::Column::UpdatedAt, Expr::value(true_end))
+            .filter(conversation::Column::Id.eq(row.id))
+            .filter(conversation::Column::DeletedAt.is_null())
+            .filter(conversation::Column::ParentId.is_null())
+            .filter(conversation::Column::Status.ne(conversation::ConversationStatus::InProgress))
+            .filter(conversation::Column::UpdatedAt.eq(row.updated_at))
+            .exec(conn)
+            .await?;
+        if res.rows_affected > 0 {
+            healed = healed.saturating_add(1);
+            if !touched_folder_ids.contains(&row.folder_id) {
+                touched_folder_ids.push(row.folder_id);
+            }
+        }
+    }
+
+    Ok((healed, touched_folder_ids))
+}
+
+/// Run the Codex activity-timestamp reconciliation with an explicit
+/// `scan_complete` flag. [`CODEX_ACTIVITY_RECONCILE_KEY`] is only recorded as
+/// `"true"` when `scan_complete` is `true` so an unmounted/incomplete Codex
+/// directory leaves reconciliation retryable on future startups while preserving
+/// zero DB writes once marked complete.
+pub async fn reconcile_codex_inflated_timestamps_with_scan(
+    conn: &DatabaseConnection,
+    summaries: &[ConversationSummary],
+    scan_complete: bool,
+) -> Result<Option<(u32, Vec<i32>)>, DbError> {
+    if crate::db::service::app_metadata_service::get_value(conn, CODEX_ACTIVITY_RECONCILE_KEY)
+        .await?
+        .as_deref()
+        == Some("true")
+    {
+        return Ok(None);
+    }
+
+    let result = reconcile_codex_inflated_timestamps_from_summaries(conn, summaries).await?;
+    if scan_complete {
+        crate::db::service::app_metadata_service::upsert_value(
+            conn,
+            CODEX_ACTIVITY_RECONCILE_KEY,
+            "true",
+        )
+        .await?;
+    }
+
+    Ok(Some(result))
+}
+
+/// Run the one-shot Codex activity-timestamp reconciliation unless
+/// [`CODEX_ACTIVITY_RECONCILE_KEY`] is already marked `"true"` in `app_metadata`.
+/// Returns `Ok(None)` when skipped because it already completed previously.
+pub async fn reconcile_codex_inflated_timestamps_once(
+    conn: &DatabaseConnection,
+) -> Result<Option<(u32, Vec<i32>)>, DbError> {
+    if crate::db::service::app_metadata_service::get_value(conn, CODEX_ACTIVITY_RECONCILE_KEY)
+        .await?
+        .as_deref()
+        == Some("true")
+    {
+        return Ok(None);
+    }
+
+    let codex_env = agent_setting_service::load_agent_env(conn, AgentType::Codex).await;
+    let (summaries, scan_complete) = tokio::task::spawn_blocking(move || {
+        crate::parsers::codex::CodexParser::for_env(&codex_env)
+            .list_conversations_with_completeness()
+    })
+    .await
+    .map_err(|e| DbError::Io(std::io::Error::other(e.to_string())))?
+    .map_err(|e| DbError::Io(std::io::Error::other(e.to_string())))?;
+
+    reconcile_codex_inflated_timestamps_with_scan(conn, &summaries, scan_complete).await
 }
 
 #[cfg(test)]
@@ -1651,5 +2055,419 @@ mod tests {
             import("counted", DeletedPolicy::Skip).await,
             ImportOutcome::Imported
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_codex_inflated_timestamps_heals_settled_root_rows_only() {
+        use sea_orm::sea_query::Expr;
+
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-codex-reconcile").await;
+        let other_folder = seed_folder(&db, "/tmp/codeg-codex-reconcile-other").await;
+
+        let now = Utc::now();
+        let old_end = now - Duration::days(30);
+        let within_slack_end = now - Duration::seconds(3);
+
+        let codex_sum = |id: &str, ended_at: DateTime<Utc>| ConversationSummary {
+            agent_type: AgentType::Codex,
+            ..timed_summary(id, Some(id), ended_at, 5)
+        };
+        let insert_row = |fid: i32,
+                          at: AgentType,
+                          ext: &str,
+                          status: conversation::ConversationStatus,
+                          kind: conversation::ConversationKind,
+                          parent_id: Option<i32>,
+                          updated_at: DateTime<Utc>,
+                          deleted_at: Option<DateTime<Utc>>| {
+            let conn = db.conn.clone();
+            let ext = ext.to_string();
+            async move {
+                conversation::ActiveModel {
+                    id: NotSet,
+                    folder_id: Set(fid),
+                    title: Set(Some(ext.clone())),
+                    title_locked: Set(false),
+                    agent_type: Set(agent_type_db_str(&at)),
+                    status: Set(status),
+                    kind: Set(kind),
+                    model: Set(None),
+                    git_branch: Set(None),
+                    external_id: Set(Some(ext)),
+                    parent_id: Set(parent_id),
+                    parent_tool_use_id: Set(None),
+                    delegation_call_id: Set(None),
+                    message_count: Set(5),
+                    created_at: Set(old_end - Duration::hours(1)),
+                    updated_at: Set(updated_at),
+                    deleted_at: Set(deleted_at),
+                    pinned_at: Set(None),
+                    origin_cwd: Set(None),
+                    assistant_id: Set(None),
+                    assistant_snapshot: Set(None),
+                    bot_uid: Set(None),
+                    source: Set(None),
+                    selector_state: Set(None),
+                }
+                .insert(&conn)
+                .await
+                .expect("insert row")
+            }
+        };
+
+        let inflated = insert_row(
+            folder,
+            AgentType::Codex,
+            "codex-inflated",
+            conversation::ConversationStatus::PendingReview,
+            conversation::ConversationKind::Regular,
+            None,
+            now,
+            None,
+        )
+        .await;
+        let slack_row = insert_row(
+            other_folder,
+            AgentType::Codex,
+            "codex-slack",
+            conversation::ConversationStatus::PendingReview,
+            conversation::ConversationKind::Regular,
+            None,
+            now,
+            None,
+        )
+        .await;
+        let in_progress = insert_row(
+            other_folder,
+            AgentType::Codex,
+            "codex-running",
+            conversation::ConversationStatus::InProgress,
+            conversation::ConversationKind::Regular,
+            None,
+            now,
+            None,
+        )
+        .await;
+        let deleted = insert_row(
+            other_folder,
+            AgentType::Codex,
+            "codex-deleted",
+            conversation::ConversationStatus::PendingReview,
+            conversation::ConversationKind::Regular,
+            None,
+            now,
+            Some(now),
+        )
+        .await;
+        let child = insert_row(
+            other_folder,
+            AgentType::Codex,
+            "codex-child",
+            conversation::ConversationStatus::Completed,
+            conversation::ConversationKind::Delegate,
+            Some(inflated.id),
+            now,
+            None,
+        )
+        .await;
+        let claude = insert_row(
+            other_folder,
+            AgentType::ClaudeCode,
+            "claude-inflated",
+            conversation::ConversationStatus::PendingReview,
+            conversation::ConversationKind::Regular,
+            None,
+            now,
+            None,
+        )
+        .await;
+
+        let summaries = vec![
+            codex_sum("codex-inflated", old_end),
+            codex_sum("codex-slack", within_slack_end),
+            codex_sum("codex-running", old_end),
+            codex_sum("codex-deleted", old_end),
+            codex_sum("codex-child", old_end),
+            timed_summary("claude-inflated", Some("claude-inflated"), old_end, 5),
+        ];
+
+        // Force exact timestamps to rule out default-value ambiguity.
+        conversation::Entity::update_many()
+            .col_expr(conversation::Column::UpdatedAt, Expr::value(now))
+            .filter(conversation::Column::Id.is_in([
+                inflated.id,
+                slack_row.id,
+                in_progress.id,
+                deleted.id,
+                child.id,
+                claude.id,
+            ]))
+            .exec(&db.conn)
+            .await
+            .expect("set updated_at");
+
+        let (healed, folders) = reconcile_codex_inflated_timestamps_from_summaries(&db.conn, &summaries)
+            .await
+            .expect("reconcile");
+        assert_eq!(healed, 1);
+        assert_eq!(folders, vec![folder]);
+
+        assert_eq!(find_row(&db.conn, "codex-inflated").await.updated_at, old_end);
+        assert_eq!(find_row(&db.conn, "codex-slack").await.updated_at, now);
+        assert_eq!(find_row(&db.conn, "codex-running").await.updated_at, now);
+        assert_eq!(find_row(&db.conn, "codex-deleted").await.updated_at, now);
+        assert_eq!(find_row(&db.conn, "codex-child").await.updated_at, now);
+        assert_eq!(find_row(&db.conn, "claude-inflated").await.updated_at, now);
+    }
+
+    #[tokio::test]
+    async fn reconcile_codex_inflated_timestamps_once_skips_when_already_marked() {
+        let db = fresh_in_memory_db().await;
+        crate::db::service::app_metadata_service::upsert_value(
+            &db.conn,
+            CODEX_ACTIVITY_RECONCILE_KEY,
+            "true",
+        )
+        .await
+        .expect("mark reconciled");
+
+        let outcome = reconcile_codex_inflated_timestamps_once(&db.conn)
+            .await
+            .expect("reconcile once");
+        assert_eq!(outcome, None, "must skip once app_metadata marker is true");
+    }
+
+    #[tokio::test]
+    async fn auto_sync_summaries_for_folders_routes_once_and_skips_ghosts_and_live_sessions() {
+        let db = fresh_in_memory_db().await;
+        let folder_a = seed_folder(&db, "/tmp/codeg-autosync-a").await;
+        let folder_b = seed_folder(&db, "/tmp/codeg-autosync-b").await;
+
+        let mut sum_a = summary("claude-real-a", Some("Real A"));
+        sum_a.folder_path = Some("/tmp/codeg-autosync-a".to_string());
+        sum_a.message_count = 3;
+
+        let mut sum_b = summary("codex-real-b", Some("Real B"));
+        sum_b.agent_type = AgentType::Codex;
+        sum_b.folder_path = Some("/tmp/codeg-autosync-b/".to_string());
+        sum_b.message_count = 2;
+
+        let mut sum_zero = summary("codex-zero-ghost", None);
+        sum_zero.agent_type = AgentType::Codex;
+        sum_zero.folder_path = Some("/tmp/codeg-autosync-a".to_string());
+        sum_zero.message_count = 0;
+
+        let mut sum_live = summary("codex-live-unlinked", Some("First turn in flight"));
+        sum_live.agent_type = AgentType::Codex;
+        sum_live.folder_path = Some("/tmp/codeg-autosync-a".to_string());
+        sum_live.message_count = 1;
+
+        let mut sum_other = summary("unopened-folder-session", Some("Unopened"));
+        sum_other.folder_path = Some("/tmp/codeg-unopened".to_string());
+        sum_other.message_count = 4;
+
+        let mut active_live = HashSet::new();
+        active_live.insert((AgentType::Codex, "codex-live-unlinked".to_string()));
+
+        let folders = vec![
+            (folder_a, "/tmp/codeg-autosync-a".to_string()),
+            (folder_b, "/tmp/codeg-autosync-b".to_string()),
+        ];
+        let summaries = vec![
+            (AgentType::ClaudeCode, sum_a),
+            (AgentType::Codex, sum_b),
+            (AgentType::Codex, sum_zero),
+            (AgentType::Codex, sum_live),
+            (AgentType::ClaudeCode, sum_other),
+        ];
+
+        let result = auto_sync_summaries_for_folders(&db.conn, &folders, &summaries, &active_live)
+            .await
+            .expect("batch auto sync");
+
+        assert_eq!(result.imported, 2);
+        assert_eq!(result.updated, 0);
+        assert_eq!(result.skipped, 2);
+        assert_eq!(result.failed, 0);
+        assert_eq!(result.touched_folder_ids, vec![folder_a, folder_b]);
+
+        assert_eq!(find_row(&db.conn, "claude-real-a").await.folder_id, folder_a);
+        assert_eq!(find_row(&db.conn, "codex-real-b").await.folder_id, folder_b);
+        assert_eq!(
+            conversation::Entity::find()
+                .filter(conversation::Column::ExternalId.eq("codex-zero-ghost"))
+                .one(&db.conn)
+                .await
+                .expect("query"),
+            None,
+            "0-message placeholder session must not be inserted by background sync"
+        );
+        assert_eq!(
+            conversation::Entity::find()
+                .filter(conversation::Column::ExternalId.eq("codex-live-unlinked"))
+                .one(&db.conn)
+                .await
+                .expect("query"),
+            None,
+            "active live ACP session must not be inserted as a background ghost row"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_sync_summaries_for_folders_only_invalidates_token_usage_when_row_changes() {
+        use crate::db::service::token_usage_service::{
+            self as usage, replace_conversation_facts, UsageFact,
+        };
+
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-autosync-usage").await;
+        let folders = vec![(folder, "/tmp/codeg-autosync-usage".to_string())];
+        let active_live = HashSet::new();
+
+        let t0 = Utc::now() - Duration::minutes(10);
+        let mut initial = timed_summary("ext-bg-usage", Some("Initial"), t0, 3);
+        initial.folder_path = Some("/tmp/codeg-autosync-usage".to_string());
+
+        let first = auto_sync_summaries_for_folders(
+            &db.conn,
+            &folders,
+            &[(AgentType::ClaudeCode, initial.clone())],
+            &active_live,
+        )
+        .await
+        .expect("initial sync");
+        assert_eq!(first.imported, 1);
+
+        let id = find_id(&db.conn, "ext-bg-usage").await;
+        let row = find_row(&db.conn, "ext-bg-usage").await;
+        replace_conversation_facts(
+            &db.conn,
+            id,
+            row.updated_at,
+            &[UsageFact {
+                turn_key: "t1".into(),
+                occurred_at: t0,
+                model: None,
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+                duration_ms: 0,
+            }],
+        )
+        .await
+        .expect("record usage");
+        assert!(!usage::list_sync_candidates(&db.conn).await.expect("c")[0].is_stale());
+
+        // Converged re-scan with no external changes MUST NOT invalidate the
+        // token-usage stamp (zero SQLite writes).
+        let converged = auto_sync_summaries_for_folders(
+            &db.conn,
+            &folders,
+            &[(AgentType::ClaudeCode, initial)],
+            &active_live,
+        )
+        .await
+        .expect("converged sync");
+        assert_eq!(converged.imported, 0);
+        assert_eq!(converged.updated, 0);
+        assert_eq!(converged.skipped, 1);
+        assert!(
+            !usage::list_sync_candidates(&db.conn).await.expect("c")[0].is_stale(),
+            "converged background scan must not mark token-usage stamp stale"
+        );
+
+        // External CLI continuation bumps ended_at/title -> updates the row AND
+        // invalidates the token-usage stamp so the new turn is parsed.
+        let t1 = t0 + Duration::minutes(5);
+        let mut grown = timed_summary("ext-bg-usage", Some("Updated Title"), t1, 5);
+        grown.folder_path = Some("/tmp/codeg-autosync-usage".to_string());
+
+        let refreshed = auto_sync_summaries_for_folders(
+            &db.conn,
+            &folders,
+            &[(AgentType::ClaudeCode, grown)],
+            &active_live,
+        )
+        .await
+        .expect("refreshed sync");
+        assert_eq!(refreshed.updated, 1);
+        assert_eq!(refreshed.updated_conversation_ids, vec![id]);
+        assert!(
+            usage::list_sync_candidates(&db.conn).await.expect("c")[0].is_stale(),
+            "changed background scan must invalidate token-usage stamp"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_codex_inflated_timestamps_defers_marker_until_scan_complete() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-codex-reconcile-defer").await;
+        let true_end = Utc::now() - Duration::hours(2);
+        let inflated = Utc::now() - Duration::minutes(1);
+
+        let mut summary = timed_summary("codex-thread-defer", Some("Codex"), true_end, 2);
+        summary.agent_type = AgentType::Codex;
+        summary.folder_path = Some("/tmp/codeg-codex-reconcile-defer".to_string());
+
+        let first = import_one_skip(&db.conn, folder, &AgentType::Codex, &summary)
+            .await
+            .expect("seed codex");
+        assert_eq!(first, ImportOutcome::Imported);
+
+        let id = find_id(&db.conn, "codex-thread-defer").await;
+        conversation::Entity::update_many()
+            .col_expr(
+                conversation::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(inflated),
+            )
+            .filter(conversation::Column::Id.eq(id))
+            .exec(&db.conn)
+            .await
+            .expect("inflate updated_at");
+
+        // Incomplete scan (e.g. unmounted history dir) must NOT mark completion.
+        let incomplete = reconcile_codex_inflated_timestamps_with_scan(&db.conn, &[], false)
+            .await
+            .expect("incomplete scan");
+        assert_eq!(incomplete, Some((0, Vec::new())));
+        assert_eq!(
+            crate::db::service::app_metadata_service::get_value(
+                &db.conn,
+                CODEX_ACTIVITY_RECONCILE_KEY
+            )
+            .await
+            .expect("meta"),
+            None
+        );
+
+        // Once the history dir becomes available (complete scan), the inflated
+        // timestamp heals and the completion marker is recorded.
+        let healed = reconcile_codex_inflated_timestamps_with_scan(
+            &db.conn,
+            std::slice::from_ref(&summary),
+            true,
+        )
+        .await
+        .expect("complete scan");
+        assert_eq!(healed, Some((1, vec![folder])));
+        assert_eq!(
+            crate::db::service::app_metadata_service::get_value(
+                &db.conn,
+                CODEX_ACTIVITY_RECONCILE_KEY
+            )
+            .await
+            .expect("meta"),
+            Some("true".to_string())
+        );
+        let row = find_row(&db.conn, "codex-thread-defer").await;
+        assert_eq!(row.updated_at.timestamp(), true_end.timestamp());
+
+        // Subsequent startups skip immediately with zero writes.
+        let third = reconcile_codex_inflated_timestamps_with_scan(&db.conn, &[summary], true)
+            .await
+            .expect("already done");
+        assert_eq!(third, None);
     }
 }

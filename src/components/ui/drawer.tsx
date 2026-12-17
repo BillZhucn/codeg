@@ -10,6 +10,14 @@ import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { XIcon } from "lucide-react"
 import { acquireNativeSurfaceOcclusion } from "@/lib/browser/native-surface-occlusion"
+import {
+  getSidePanelWidth,
+  MAX_SIDE_PANEL_WIDTH,
+  MIN_SIDE_PANEL_WIDTH,
+  resetSidePanelWidth,
+  setSidePanelWidth,
+  useSidePanelWidth,
+} from "@/lib/side-panel-width"
 
 type DrawerContextProps = {
   hasSnapPoints: boolean
@@ -109,7 +117,7 @@ function useDrawerLease() {
  * `w-(--drawer-content-width,auto)` in favour of this one.
  */
 const SIDE_PANEL_CONTENT_CLASS =
-  "flex w-[calc(100%-1rem)] flex-col gap-0 p-0 sm:max-w-[36rem]"
+  "flex w-[calc(100%-1rem)] flex-col gap-0 p-0 sm:max-w-[var(--side-panel-width,36rem)]"
 
 function useDrawer() {
   const context = React.useContext(DrawerContext)
@@ -341,12 +349,17 @@ function DrawerSwipeHandle({
   )
 }
 
+const RESIZE_DRAG_THRESHOLD_PX = 2
+
 function DrawerContent({
   className,
   children,
   closeButtonClassName,
   showCloseButton = true,
   nativeSurfaceHost = false,
+  resizable,
+  resizeLabel = "Resize panel (double-click to reset)",
+  style,
   ref,
   ...props
 }: DrawerPrimitive.Popup.Props & {
@@ -356,11 +369,28 @@ function DrawerContent({
    *  browser viewer): it must not take the lease that would hide it, and the
    *  drawers it is stacked on give theirs up while it is open. */
   nativeSurfaceHost?: boolean
+  /** Allow dragging the left edge to resize the shared right-side drawer stack.
+   *  Defaults to true for right-swipe drawers using `SIDE_PANEL_CONTENT_CLASS`
+   *  unless the caller fixes a custom `style.width`. */
+  resizable?: boolean
+  resizeLabel?: string
 }) {
   const { hasSnapPoints, modal, showSwipeHandle, swipeDirection, attachPopup } =
     useDrawer()
   const swipeAxis =
     swipeDirection === "down" || swipeDirection === "up" ? "y" : "x"
+  const hasSidePanelClass =
+    typeof className === "string" && className.includes("--side-panel-width")
+  const hasFixedWidth =
+    typeof style === "object" && style != null && style.width != null
+  const isResizable =
+    resizable ??
+    (swipeDirection === "right" && hasSidePanelClass && !hasFixedWidth)
+  const sidePanelWidth = useSidePanelWidth()
+  const [resizing, setResizing] = React.useState(false)
+  const [dragging, setDragging] = React.useState(false)
+  const popupRef = React.useRef<HTMLDivElement | null>(null)
+  const dragCleanupRef = React.useRef<(() => void) | null>(null)
   // The host surface this drawer was opened from is hidden-but-mounted (the
   // workbench does that to the conversation surface when a full-page route
   // takes over). We portal to the body, so nothing the host did to its own
@@ -373,18 +403,123 @@ function DrawerContent({
   // the portal host pointing at a detached node.
   const setPopupRef = React.useCallback(
     (node: HTMLDivElement | null) => {
+      popupRef.current = node
       setPopup(node)
       const detach = attachRef(ref, node)
       // The drawer's occlusion lease follows the popup's DOM.
       const detachLease = node ? attachPopup(nativeSurfaceHost) : undefined
       return () => {
         detachLease?.()
+        popupRef.current = null
         setPopup(null)
         detach()
       }
     },
     [ref, nativeSurfaceHost, attachPopup]
   )
+
+  React.useEffect(() => () => dragCleanupRef.current?.(), [])
+
+  const startResize = React.useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      if (!isResizable || event.button !== 0) return
+      event.stopPropagation()
+      event.preventDefault()
+      dragCleanupRef.current?.()
+
+      const startX = event.clientX
+      const rectWidth = popupRef.current?.getBoundingClientRect().width ?? 0
+      const startWidth = rectWidth > 0 ? rectWidth : getSidePanelWidth()
+      let latest = startWidth
+      let moved = false
+
+      const prevCursor = document.body.style.cursor
+      const prevUserSelect = document.body.style.userSelect
+      document.body.style.cursor = "col-resize"
+      document.body.style.userSelect = "none"
+      setResizing(true)
+
+      const onMove = (moveEvent: PointerEvent) => {
+        if (
+          !moved &&
+          Math.abs(moveEvent.clientX - startX) < RESIZE_DRAG_THRESHOLD_PX
+        ) {
+          return
+        }
+        if (!moved) {
+          moved = true
+          setDragging(true)
+        }
+        latest = setSidePanelWidth(startWidth + (startX - moveEvent.clientX), {
+          persist: false,
+        })
+      }
+
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove)
+        window.removeEventListener("pointerup", onEnd)
+        window.removeEventListener("pointercancel", onEnd)
+        document.body.style.cursor = prevCursor
+        document.body.style.userSelect = prevUserSelect
+        dragCleanupRef.current = null
+        setDragging(false)
+        setResizing(false)
+      }
+
+      const onEnd = () => {
+        cleanup()
+        if (moved) {
+          setSidePanelWidth(latest, { persist: true })
+        }
+      }
+
+      dragCleanupRef.current = cleanup
+      window.addEventListener("pointermove", onMove)
+      window.addEventListener("pointerup", onEnd)
+      window.addEventListener("pointercancel", onEnd)
+    },
+    [isResizable]
+  )
+
+  const handleResetWidth = React.useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      if (!isResizable) return
+      event.stopPropagation()
+      resetSidePanelWidth()
+    },
+    [isResizable]
+  )
+
+  const handleResizeKeyDown = React.useCallback(
+    (event: React.KeyboardEvent<HTMLDivElement>) => {
+      if (!isResizable) return
+      const step = event.shiftKey ? 64 : 24
+      if (event.key === "ArrowLeft") {
+        event.preventDefault()
+        setSidePanelWidth(getSidePanelWidth() + step, { persist: true })
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault()
+        setSidePanelWidth(getSidePanelWidth() - step, { persist: true })
+      } else if (event.key === "Home") {
+        event.preventDefault()
+        resetSidePanelWidth()
+      }
+    },
+    [isResizable]
+  )
+
+  const popupStyle: DrawerPrimitive.Popup.Props["style"] = !isResizable
+    ? style
+    : typeof style === "function"
+      ? (state) =>
+          ({
+            ...style(state),
+            "--side-panel-width": `${sidePanelWidth}px`,
+          }) as React.CSSProperties
+      : ({
+          ...style,
+          "--side-panel-width": `${sidePanelWidth}px`,
+        } as React.CSSProperties)
 
   return (
     <DrawerPortal data-slot="drawer-portal">
@@ -418,6 +553,7 @@ function DrawerContent({
           data-swipe-axis={swipeAxis}
           data-snap-points={hasSnapPoints ? "" : undefined}
           ref={setPopupRef}
+          style={popupStyle}
           className={cn(
             // Base. Upstream draws its edge with `border-popover` (plus
             // `dark:border-border`), which is invisible in light mode — there
@@ -450,10 +586,42 @@ function DrawerContent({
             "data-[swipe-direction=left]:left-0 data-[swipe-direction=left]:origin-left data-[swipe-direction=left]:[--closed-transform:translate3d(calc(-100%-var(--drawer-inset,0px)-2px),0,0)] data-[swipe-direction=left]:[--translate-x:calc(var(--drawer-swipe-movement-x)+var(--stack-peek-offset)+(var(--stack-shrink)*100%))]",
             // Direction: right.
             "data-[swipe-direction=right]:right-0 data-[swipe-direction=right]:origin-right data-[swipe-direction=right]:[--closed-transform:translate3d(calc(100%+var(--drawer-inset,0px)+2px),0,0)] data-[swipe-direction=right]:[--translate-x:calc(var(--drawer-swipe-movement-x)-var(--stack-peek-offset)-(var(--stack-shrink)*100%))]",
-            className
+            className,
+            // Popup must stay `fixed` inside the viewport so caller utilities
+            // (e.g. `relative`) cannot break edge anchoring (`right-0`,
+            // `inset-y-0`) or viewport-bounded scroll height.
+            "fixed",
+            resizing && "transition-none"
           )}
           {...props}
         >
+          {isResizable && (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={resizeLabel}
+              aria-valuemin={MIN_SIDE_PANEL_WIDTH}
+              aria-valuemax={MAX_SIDE_PANEL_WIDTH}
+              aria-valuenow={sidePanelWidth}
+              tabIndex={0}
+              data-slot="drawer-resize-handle"
+              onPointerDown={startResize}
+              onTouchStart={(e) => e.stopPropagation()}
+              onDoubleClick={handleResetWidth}
+              onKeyDown={handleResizeKeyDown}
+              className={cn(
+                "group/resize absolute inset-y-4 left-0 z-20 hidden w-2.5 touch-none cursor-col-resize items-center justify-center select-none outline-none sm:flex",
+                "group-data-nested-drawer-open/drawer-popup:pointer-events-none group-data-nested-drawer-open/drawer-popup:opacity-0"
+              )}
+            >
+              <span
+                className={cn(
+                  "h-10 w-0.5 rounded-full bg-border/80 opacity-0 transition-opacity group-hover/resize:opacity-100 group-focus-visible/resize:opacity-100",
+                  resizing && "bg-primary opacity-100"
+                )}
+              />
+            </div>
+          )}
           {showSwipeHandle && <DrawerSwipeHandle />}
           <DrawerPrimitive.Content
             data-slot="drawer-content"
@@ -482,6 +650,13 @@ function DrawerContent({
             )}
           </DrawerPrimitive.Content>
         </DrawerPrimitive.Popup>
+        {isResizable && dragging && (
+          <div
+            aria-hidden="true"
+            data-slot="drawer-resize-overlay"
+            className="pointer-events-auto fixed inset-0 z-[60] cursor-col-resize"
+          />
+        )}
       </DrawerPrimitive.Viewport>
     </DrawerPortal>
   )

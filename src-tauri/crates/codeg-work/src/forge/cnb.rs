@@ -42,9 +42,9 @@ use super::{
     normalize_repo, sanitize_web_url, truncate_chars, urlencode_query, validate_state_filter,
     web_origin, ForgeChangeDetail, ForgeChangedFile, ForgeChangedFileList, ForgeCheckList,
     ForgeComment, ForgeCommentList, ForgeError, ForgeFileStatus, ForgeIssueList, ForgeIssueRow,
-    ForgeItemKind, ForgeLabel, ForgeLabelList, ForgeMergeMethod, ForgeMergeOptions, ForgeSort,
-    ForgeStateAction, ForgeTab, ListIssuesRequest, OpenItemsScan, ResolvedNewIssue, ScanCursor,
-    BODY_CAP, LABEL_PAGE_SIZE, SCAN_MAX_PAGES,
+    ForgeItemKind, ForgeLabel, ForgeLabelList, ForgeMergeMethod, ForgeMergeOptions,
+    ForgeReviewActivity, ForgeSort, ForgeStateAction, ForgeTab, ListIssuesRequest, OpenItemsScan,
+    ResolvedNewIssue, ScanCursor, BODY_CAP, LABEL_PAGE_SIZE, SCAN_MAX_PAGES,
 };
 
 // ── reads ───────────────────────────────────────────────────────────────────
@@ -497,6 +497,18 @@ pub async fn list_change_files(
         per_page,
         has_next: total > skip.saturating_add(per_page as usize),
     })
+}
+
+/// CNB's OpenAPI exposes no PR review verdicts or inline thread state that
+/// maps onto [`ForgeReviewActivity`]; validate coordinates and return empty.
+pub async fn change_reviews(
+    _auth: &ResolvedAuth,
+    owner_repo: &str,
+    number: i64,
+) -> Result<ForgeReviewActivity, ForgeError> {
+    let _repo = repo_ref(owner_repo)?;
+    require_number(number)?;
+    Ok(ForgeReviewActivity::default())
 }
 
 /// CNB publishes no repository-settings endpoint for merge styles, so the menu

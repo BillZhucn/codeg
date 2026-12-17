@@ -135,6 +135,27 @@ pub async fn get_conversation(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GetAntigravitySwarmBoardParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub posts_limit: Option<usize>,
+}
+
+pub async fn get_antigravity_swarm_board(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<GetAntigravitySwarmBoardParams>,
+) -> Result<Json<Option<crate::parsers::antigravity::AntigravitySwarmBoard>>, AppCommandError> {
+    let result = conv_commands::get_antigravity_swarm_board_core(
+        &state.db.conn,
+        params.session_id,
+        params.posts_limit,
+    )
+    .await?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GetFolderConversationParams {
     pub conversation_id: i32,
     /// Optional turn-window selectors (mutually exclusive). Absent = legacy
@@ -372,6 +393,27 @@ pub async fn detach_ask_conversation(
     )
     .await?;
     Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachAskConversationParams {
+    pub conversation_id: i32,
+    pub parent_conversation_id: i32,
+}
+
+pub async fn attach_ask_conversation(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AttachAskConversationParams>,
+) -> Result<Json<Option<i32>>, AppCommandError> {
+    let parent_id = conv_commands::attach_ask_conversation_core(
+        &state.emitter,
+        &state.db.conn,
+        params.conversation_id,
+        params.parent_conversation_id,
+    )
+    .await?;
+    Ok(Json(parent_id))
 }
 
 #[derive(Deserialize)]

@@ -91,3 +91,72 @@ export function thoughtBodyWithoutTitle(
     .join("\n")
     .replace(/^\s*\n/, "")
 }
+
+/**
+ * Collapse consecutive identical non-fenced thought paragraphs into one
+ * paragraph annotated with `(×N)` so retried model boilerplate does not
+ * spam the expanded thought drawer.
+ */
+export function collapseRepeatedThoughtParagraphs(content: string): string {
+  const normalized = content.replace(/\r\n/g, "\n")
+  if (!normalized.trim()) return content
+
+  interface RawBlock {
+    lines: string[]
+    hasFence: boolean
+  }
+
+  const blocks: RawBlock[] = []
+  let current: RawBlock | null = null
+  let inFence = false
+
+  for (const line of normalized.split("\n")) {
+    const isFenceLine = /^\s*(?:```|~~~)/.test(line)
+    if (!inFence && line.trim().length === 0) {
+      if (current && current.lines.length > 0) {
+        blocks.push(current)
+        current = null
+      }
+      continue
+    }
+    if (!current) {
+      current = { lines: [], hasFence: false }
+    }
+    if (isFenceLine) {
+      current.hasFence = true
+      inFence = !inFence
+    }
+    current.lines.push(line)
+  }
+  if (current && current.lines.length > 0) {
+    blocks.push(current)
+  }
+
+  if (blocks.length <= 1) return content
+
+  interface CollapsedBlock {
+    raw: string
+    norm: string
+    hasFence: boolean
+    count: number
+  }
+
+  const collapsed: CollapsedBlock[] = []
+  for (const block of blocks) {
+    const raw = block.lines.join("\n").trim()
+    if (!raw) continue
+    const norm = raw.replace(/\s+/g, " ").trim()
+    const prev = collapsed[collapsed.length - 1]
+    if (!block.hasFence && prev && !prev.hasFence && prev.norm === norm) {
+      prev.count += 1
+    } else {
+      collapsed.push({ raw, norm, hasFence: block.hasFence, count: 1 })
+    }
+  }
+
+  if (collapsed.every((item) => item.count === 1)) return content
+
+  return collapsed
+    .map((item) => (item.count > 1 ? `${item.raw} (×${item.count})` : item.raw))
+    .join("\n\n")
+}

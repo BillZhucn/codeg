@@ -3,11 +3,15 @@
 //! `providers/claude`, t3code `claudeUsageLimits.ts`), with the login Claude
 //! Code stored — the macOS keychain item, else `.credentials.json`.
 //!
-//! The token is never refreshed here: Claude rotates refresh tokens, so a
-//! refresh by anyone but the CLI would sign the CLI out. An expired token is
-//! reported as such and the CLI renews it the next time it runs.
+//! The token is normally renewed by the Claude CLI when it runs. When no
+//! Claude session is active in Codeg and no external `claude` CLI process is
+//! running, Codeg may safely refresh an expired file-based credential under the
+//! same `.oauth_refresh.lock` directory lock the CLI uses, double-checking on
+//! disk inside the lock and merging tokens back atomically.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -27,15 +31,211 @@ use super::{
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const HOSTS: &[&str] = &["api.anthropic.com"];
+const OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+const OAUTH_TOKEN_HOSTS: &[&str] = &["platform.claude.com"];
+const OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const OAUTH_REFRESH_LOCK_NAME: &str = ".oauth_refresh.lock";
+const OAUTH_REFRESH_OWNER_NAME: &str = ".oauth_refresh.lock.owner";
+const OAUTH_REFRESH_RECLAIM_LOCK_NAME: &str = ".oauth_refresh.reclaim.lock";
+const OAUTH_LOCK_STALE_SECS: u64 = 60;
+const OAUTH_REFRESH_FAILURE_COOLDOWN_SECS: i64 = 5 * 60;
+const OAUTH_LOCK_WAIT_ATTEMPTS: usize = 8;
+const OAUTH_LOCK_WAIT_STEP: Duration = Duration::from_millis(250);
+const PROCESS_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const OAUTH_BETA: &str = "oauth-2025-04-20";
-/// Without a Claude Code user agent the endpoint answers 429 much sooner
-/// (orca `claude-oauth-usage-request.ts`).
-const USER_AGENT: &str = "claude-code/2.1.0";
+/// Anthropic's OAuth token endpoint (`/v1/oauth/token`) rejects
+/// `claude-code/*` user agents with HTTP 429 (`rate_limit_error`), whereas
+/// Claude Code CLI's native `claude-cli/... (external, cli)` user agent passes
+/// both token refresh and `/api/oauth/usage`.
+const USER_AGENT: &str = "claude-cli/2.1.339 (external, cli)";
 const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 const KEYCHAIN_FALLBACK_ACCOUNT: &str = "claude-code-user";
 #[cfg(target_os = "macos")]
 const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+static REFRESH_FAILURE_COOLDOWN: LazyLock<Mutex<HashMap<String, DateTime<Utc>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CredentialOrigin {
+    #[allow(dead_code)]
+    Keychain,
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LockWait {
+    attempts: usize,
+    step: Duration,
+    stale_ttl: Duration,
+    pid_probe: fn(u32) -> crate::acp::scratch_dir::PidState,
+}
+
+impl Default for LockWait {
+    fn default() -> Self {
+        Self {
+            attempts: OAUTH_LOCK_WAIT_ATTEMPTS,
+            step: OAUTH_LOCK_WAIT_STEP,
+            stale_ttl: Duration::from_secs(OAUTH_LOCK_STALE_SECS),
+            pid_probe: crate::acp::scratch_dir::probe_pid,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RefreshedTokens {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_at: Option<DateTime<Utc>>,
+    scopes: Option<Vec<String>>,
+}
+
+struct RefreshLockGuard {
+    path: PathBuf,
+    owner_path: PathBuf,
+}
+
+impl RefreshLockGuard {
+    fn try_acquire(config_dir: &Path) -> std::io::Result<Option<Self>> {
+        let lock_path = config_dir.join(OAUTH_REFRESH_LOCK_NAME);
+        let owner_path = config_dir.join(OAUTH_REFRESH_OWNER_NAME);
+        match std::fs::create_dir(&lock_path) {
+            Ok(()) => {
+                write_lock_owner_best_effort(config_dir, &owner_path);
+                Ok(Some(Self {
+                    path: lock_path,
+                    owner_path,
+                }))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl Drop for RefreshLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.owner_path);
+        let _ = std::fs::remove_dir(&self.path);
+    }
+}
+
+struct ReclaimLockGuard(PathBuf);
+
+impl Drop for ReclaimLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+fn write_lock_owner_best_effort(config_dir: &Path, owner_path: &Path) {
+    let payload = serde_json::json!({
+        "pid": std::process::id(),
+        "acquiredAt": Utc::now().timestamp_millis(),
+    })
+    .to_string();
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(config_dir) else {
+        return;
+    };
+    use std::io::Write;
+    if tmp.as_file_mut().write_all(payload.as_bytes()).is_ok() {
+        let _ = tmp.persist(owner_path);
+    }
+}
+
+fn read_lock_owner_pid(owner_path: &Path) -> Option<u32> {
+    let raw = std::fs::read_to_string(owner_path).ok()?;
+    let trimmed = raw.trim();
+    if let Ok(pid) = trimmed.parse::<u32>() {
+        return Some(pid);
+    }
+    let value: Value = serde_json::from_str(trimmed).ok()?;
+    let raw_pid = value.get("pid").and_then(Value::as_u64)?;
+    u32::try_from(raw_pid).ok()
+}
+
+fn safe_probe_pid(
+    pid: u32,
+    pid_probe: fn(u32) -> crate::acp::scratch_dir::PidState,
+) -> crate::acp::scratch_dir::PidState {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return crate::acp::scratch_dir::PidState::Unknown;
+    }
+    pid_probe(pid)
+}
+
+fn dir_age(path: &Path) -> Option<Duration> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    std::time::SystemTime::now().duration_since(modified).ok()
+}
+
+fn lock_is_abandoned(
+    config_dir: &Path,
+    stale_ttl: Duration,
+    pid_probe: fn(u32) -> crate::acp::scratch_dir::PidState,
+) -> bool {
+    let lock_path = config_dir.join(OAUTH_REFRESH_LOCK_NAME);
+    if std::fs::metadata(&lock_path).is_err() {
+        return false;
+    }
+    let age = dir_age(&lock_path);
+    let owner_path = config_dir.join(OAUTH_REFRESH_OWNER_NAME);
+    if let Some(pid) = read_lock_owner_pid(&owner_path) {
+        match safe_probe_pid(pid, pid_probe) {
+            crate::acp::scratch_dir::PidState::Dead => return true,
+            crate::acp::scratch_dir::PidState::Alive => {
+                return age.is_some_and(|elapsed| elapsed >= stale_ttl);
+            }
+            crate::acp::scratch_dir::PidState::Unknown => {}
+        }
+    }
+    age.is_some_and(|elapsed| elapsed >= stale_ttl)
+}
+
+fn try_reclaim_abandoned_lock(
+    config_dir: &Path,
+    stale_ttl: Duration,
+    pid_probe: fn(u32) -> crate::acp::scratch_dir::PidState,
+) -> bool {
+    if !lock_is_abandoned(config_dir, stale_ttl, pid_probe) {
+        return false;
+    }
+    let reclaim_path = config_dir.join(OAUTH_REFRESH_RECLAIM_LOCK_NAME);
+    match std::fs::create_dir(&reclaim_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if dir_age(&reclaim_path).is_some_and(|elapsed| elapsed >= stale_ttl) {
+                let _ = std::fs::remove_dir(&reclaim_path);
+                if std::fs::create_dir(&reclaim_path).is_err() {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    let _reclaim_guard = ReclaimLockGuard(reclaim_path);
+    if !lock_is_abandoned(config_dir, stale_ttl, pid_probe) {
+        return false;
+    }
+    let owner_path = config_dir.join(OAUTH_REFRESH_OWNER_NAME);
+    let lock_path = config_dir.join(OAUTH_REFRESH_LOCK_NAME);
+    let _ = std::fs::remove_file(&owner_path);
+    match std::fs::remove_dir(&lock_path) {
+        Ok(()) => {
+            tracing::info!(
+                target: "codeg_lib::usage_limits::sources::claude",
+                "reclaimed abandoned Claude OAuth refresh lock"
+            );
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
 
 /// Where one Claude login lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +318,7 @@ pub struct ClaudeCredentials {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
+    pub scopes: Vec<String>,
     pub subscription_type: Option<String>,
     pub rate_limit_tier: Option<String>,
 }
@@ -134,10 +335,24 @@ pub fn parse_credentials(raw: &str) -> Option<ClaudeCredentials> {
             .filter(|v| !v.is_empty())
             .map(str::to_string)
     };
+    let scopes = oauth
+        .get("scopes")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     Some(ClaudeCredentials {
         access_token: text("accessToken")?,
         refresh_token: text("refreshToken"),
         expires_at: time(oauth.get("expiresAt")),
+        scopes,
         subscription_type: text("subscriptionType"),
         rate_limit_tier: text("rateLimitTier"),
     })
@@ -169,20 +384,355 @@ async fn keychain_read(service: &str, account: Option<&str>) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// The login at `location`: the keychain item (with the account, then
-/// without, as Claude Code itself falls back), else the credentials file.
-pub async fn read_credentials(location: &ClaudeLocation) -> Option<ClaudeCredentials> {
+async fn read_credentials_from_file(path: &Path) -> Option<ClaudeCredentials> {
+    let raw = tokio::fs::read_to_string(path).await.ok()?;
+    parse_credentials(&raw)
+}
+
+async fn read_credentials_with_origin(
+    location: &ClaudeLocation,
+) -> Option<(ClaudeCredentials, CredentialOrigin)> {
     #[cfg(target_os = "macos")]
     for account in [Some(location.keychain_account.as_str()), None] {
         if let Some(raw) = keychain_read(&location.keychain_service, account).await {
             if let Some(credentials) = parse_credentials(&raw) {
-                return Some(credentials);
+                return Some((credentials, CredentialOrigin::Keychain));
             }
         }
     }
     let path = location.config_dir.join(".credentials.json");
-    let raw = tokio::fs::read_to_string(&path).await.ok()?;
-    parse_credentials(&raw)
+    let credentials = read_credentials_from_file(&path).await?;
+    Some((credentials, CredentialOrigin::File(path)))
+}
+
+/// The login at `location`: the keychain item (with the account, then
+/// without, as Claude Code itself falls back), else the credentials file.
+pub async fn read_credentials(location: &ClaudeLocation) -> Option<ClaudeCredentials> {
+    read_credentials_with_origin(location)
+        .await
+        .map(|(credentials, _)| credentials)
+}
+
+#[cfg(target_os = "windows")]
+async fn has_running_claude_process() -> bool {
+    let mut cmd = crate::process::tokio_command("tasklist");
+    cmd.args(["/FI", "IMAGENAME eq claude.exe", "/FO", "CSV", "/NH"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(PROCESS_CHECK_TIMEOUT, cmd.output()).await else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.to_ascii_lowercase().contains("claude.exe")
+}
+
+#[cfg(unix)]
+async fn has_running_claude_process() -> bool {
+    let mut cmd = crate::process::tokio_command("pgrep");
+    cmd.args(["-x", "claude"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(PROCESS_CHECK_TIMEOUT, cmd.status()).await {
+        Ok(Ok(status)) => status.code() != Some(1),
+        _ => true,
+    }
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+async fn has_running_claude_process() -> bool {
+    true
+}
+
+fn is_refresh_cooled_down(key: &str, now: DateTime<Utc>) -> bool {
+    let mut map = REFRESH_FAILURE_COOLDOWN
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    match map.get(key).copied() {
+        Some(until) if until > now => true,
+        Some(_) => {
+            map.remove(key);
+            false
+        }
+        None => false,
+    }
+}
+
+fn record_refresh_failure(key: &str, now: DateTime<Utc>) {
+    let mut map = REFRESH_FAILURE_COOLDOWN
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.insert(
+        key.to_string(),
+        now + chrono::Duration::seconds(OAUTH_REFRESH_FAILURE_COOLDOWN_SECS),
+    );
+}
+
+fn clear_refresh_failure(key: &str) {
+    let mut map = REFRESH_FAILURE_COOLDOWN
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.remove(key);
+}
+
+fn parse_refresh_response(raw: &str, now: DateTime<Utc>) -> Option<RefreshedTokens> {
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let access_token = text("access_token")?;
+    let refresh_token = text("refresh_token");
+    let expires_at = number(value.get("expires_in"))
+        .filter(|secs| *secs > 0.0)
+        .map(|secs| now + chrono::Duration::seconds(secs.floor() as i64));
+    let scopes = text("scope").map(|raw_scope| {
+        raw_scope
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    });
+    Some(RefreshedTokens {
+        access_token,
+        refresh_token,
+        expires_at,
+        scopes: scopes.filter(|list| !list.is_empty()),
+    })
+}
+
+fn merge_and_write_credentials_atomically(
+    path: &Path,
+    expected_refresh_token: &str,
+    expected_access_token: &str,
+    refreshed: &RefreshedTokens,
+) -> Result<ClaudeCredentials, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read failed: {e}"))?;
+    let current = parse_credentials(&raw)
+        .ok_or_else(|| "on-disk credentials changed or became invalid".to_string())?;
+    if current.refresh_token.as_deref() != Some(expected_refresh_token)
+        || current.access_token != expected_access_token
+    {
+        return Err("on-disk credentials changed while OAuth refresh was in flight".to_string());
+    }
+    let mut root: Value =
+        serde_json::from_str(raw.trim()).map_err(|e| format!("parse failed: {e}"))?;
+    let Some(oauth) = root
+        .get_mut("claudeAiOauth")
+        .and_then(Value::as_object_mut)
+    else {
+        return Err("missing claudeAiOauth object".to_string());
+    };
+    oauth.insert(
+        "accessToken".to_string(),
+        Value::String(refreshed.access_token.clone()),
+    );
+    if let Some(rt) = &refreshed.refresh_token {
+        oauth.insert("refreshToken".to_string(), Value::String(rt.clone()));
+    }
+    if let Some(exp) = refreshed.expires_at {
+        oauth.insert(
+            "expiresAt".to_string(),
+            Value::Number(exp.timestamp_millis().into()),
+        );
+    } else {
+        oauth.remove("expiresAt");
+    }
+    if let Some(scopes) = &refreshed.scopes {
+        oauth.insert(
+            "scopes".to_string(),
+            Value::Array(scopes.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    let updated = parse_credentials(&serde_json::to_string(&root).unwrap_or_default())
+        .ok_or_else(|| "refreshed credentials missing expected fields".to_string())?;
+    let serialized =
+        serde_json::to_string_pretty(&root).map_err(|e| format!("serialize failed: {e}"))?;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "credentials path has no parent directory".to_string())?;
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("temp file failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("set permissions failed: {e}"))?;
+    }
+    {
+        use std::io::Write;
+        tmp.as_file_mut()
+            .write_all(serialized.as_bytes())
+            .and_then(|()| tmp.as_file().sync_all())
+            .map_err(|e| format!("write failed: {e}"))?;
+    }
+    tmp.persist(path)
+        .map_err(|e| format!("persist failed: {}", e.error))?;
+    Ok(updated)
+}
+
+fn build_oauth_refresh_request_body(refresh_token: &str, scopes: &[String]) -> Value {
+    let mut body = serde_json::json!({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": OAUTH_CLIENT_ID,
+    });
+    let joined_scopes = scopes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !joined_scopes.is_empty() {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("scope".to_string(), Value::String(joined_scopes));
+        }
+    }
+    body
+}
+
+async fn request_oauth_refresh(
+    refresh_token: &str,
+    scopes: &[String],
+    now: DateTime<Utc>,
+) -> Result<RefreshedTokens, String> {
+    let body = build_oauth_refresh_request_body(refresh_token, scopes).to_string();
+    let headers = [
+        ("Content-Type", "application/json".to_string()),
+        ("Accept", "application/json".to_string()),
+        ("User-Agent", USER_AGENT.to_string()),
+    ];
+    let answer = http::send(
+        reqwest::Method::POST,
+        OAUTH_TOKEN_URL,
+        OAUTH_TOKEN_HOSTS,
+        &headers,
+        Some(body),
+        refresh_token,
+        REQUEST_TIMEOUT,
+    )
+    .await
+    .map_err(|problem| format!("{problem:?}"))?;
+    if let Some(problem) = http::status_problem(&answer, refresh_token) {
+        return Err(format!("{problem:?}"));
+    }
+    parse_refresh_response(&answer.body, now)
+        .ok_or_else(|| "OAuth refresh response did not contain a valid access token".to_string())
+}
+
+async fn try_refresh_expired_credentials_with<C, CFut, F, Fut>(
+    cred_path: &Path,
+    expired: &ClaudeCredentials,
+    now: DateTime<Utc>,
+    wait: LockWait,
+    mut can_refresh: C,
+    exchange: F,
+) -> Option<ClaudeCredentials>
+where
+    C: FnMut() -> CFut,
+    CFut: std::future::Future<Output = bool>,
+    F: FnOnce(String, Vec<String>, DateTime<Utc>) -> Fut,
+    Fut: std::future::Future<Output = Result<RefreshedTokens, String>>,
+{
+    if expired.refresh_token.is_none() || !can_refresh().await {
+        return None;
+    }
+    let config_dir = cred_path.parent()?;
+    let mut lock_guard = None;
+    for attempt in 0..wait.attempts {
+        match RefreshLockGuard::try_acquire(config_dir) {
+            Ok(Some(guard)) => {
+                lock_guard = Some(guard);
+                break;
+            }
+            Ok(None) => {
+                if try_reclaim_abandoned_lock(config_dir, wait.stale_ttl, wait.pid_probe) {
+                    if let Ok(Some(guard)) = RefreshLockGuard::try_acquire(config_dir) {
+                        lock_guard = Some(guard);
+                        break;
+                    }
+                }
+                if attempt + 1 < wait.attempts {
+                    tokio::time::sleep(wait.step).await;
+                    if let Some(fresh) = read_credentials_from_file(cred_path).await {
+                        if fresh.expires_at.is_none_or(|at| at > now) {
+                            return Some(fresh);
+                        }
+                    }
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let Some(_guard) = lock_guard else {
+        return read_credentials_from_file(cred_path)
+            .await
+            .filter(|fresh| fresh.expires_at.is_none_or(|at| at > now));
+    };
+
+    let latest = read_credentials_from_file(cred_path).await?;
+    if latest.expires_at.is_none_or(|at| at > now) {
+        return Some(latest);
+    }
+    if !can_refresh().await {
+        return None;
+    }
+    let expected_access_token = latest.access_token;
+    let scopes = latest.scopes;
+    let refresh_token = latest.refresh_token?;
+    let cooldown_key = digest(&[
+        "claude-refresh-fail",
+        &cred_path.to_string_lossy(),
+        &refresh_token,
+    ]);
+    if is_refresh_cooled_down(&cooldown_key, now) {
+        return None;
+    }
+
+    match exchange(refresh_token.clone(), scopes, now).await {
+        Ok(tokens) => match merge_and_write_credentials_atomically(
+            cred_path,
+            &refresh_token,
+            &expected_access_token,
+            &tokens,
+        ) {
+            Ok(updated) => {
+                clear_refresh_failure(&cooldown_key);
+                tracing::info!(
+                    target: "codeg_lib::usage_limits::sources::claude",
+                    "refreshed expired Claude OAuth token"
+                );
+                Some(updated)
+            }
+            Err(err) => {
+                record_refresh_failure(&cooldown_key, now);
+                tracing::warn!(
+                    target: "codeg_lib::usage_limits::sources::claude",
+                    error = %err,
+                    "failed to persist refreshed Claude OAuth token"
+                );
+                None
+            }
+        },
+        Err(err) => {
+            record_refresh_failure(&cooldown_key, now);
+            tracing::warn!(
+                target: "codeg_lib::usage_limits::sources::claude",
+                error = %err,
+                "Claude OAuth token refresh failed"
+            );
+            None
+        }
+    }
 }
 
 /// The account a login belongs to, from Claude Code's global config.
@@ -298,13 +848,34 @@ pub async fn fetch(location: &ClaudeLocation, now: DateTime<Utc>) -> Attempt {
 }
 
 async fn read_once(location: &ClaudeLocation, now: DateTime<Utc>) -> Attempt {
-    let Some(credentials) = read_credentials(location).await else {
+    let Some((mut credentials, origin)) = read_credentials_with_origin(location).await else {
         return Attempt {
             fingerprint: None,
             result: Err(Failure::new(UsageProblem::NotSignedIn)),
         };
     };
     let account = read_account(&location.global_config).await;
+    if credentials.expires_at.is_some_and(|at| at <= now) {
+        if let CredentialOrigin::File(cred_path) = &origin {
+            if credentials.refresh_token.is_some() {
+                if let Some(refreshed) = try_refresh_expired_credentials_with(
+                    cred_path,
+                    &credentials,
+                    now,
+                    LockWait::default(),
+                    || async {
+                        !crate::usage_limits::service::has_active_claude_session()
+                            && !has_running_claude_process().await
+                    },
+                    |rt, scopes, t| async move { request_oauth_refresh(&rt, &scopes, t).await },
+                )
+                .await
+                {
+                    credentials = refreshed;
+                }
+            }
+        }
+    }
     let fingerprint = Some(fingerprint_of(&credentials, &account));
     if credentials.expires_at.is_some_and(|at| at <= now) {
         return Attempt {
@@ -837,10 +1408,20 @@ mod tests {
 
     #[test]
     fn credentials_and_plan_labels_parse() {
-        let raw = r#"{"claudeAiOauth":{"accessToken":"at","refreshToken":"rt","expiresAt":1800000000000,"subscriptionType":"max","rateLimitTier":"default_claude_max_5x"}}"#;
+        let raw = r#"{"claudeAiOauth":{"accessToken":"at","refreshToken":"rt","expiresAt":1800000000000,"scopes":["user:profile"," user:inference ",""],"subscriptionType":"max","rateLimitTier":"default_claude_max_5x"}}"#;
         let credentials = parse_credentials(raw).unwrap();
         assert_eq!(credentials.access_token, "at");
         assert_eq!(credentials.expires_at.unwrap().timestamp(), 1_800_000_000);
+        assert_eq!(
+            credentials.scopes,
+            vec!["user:profile".to_string(), "user:inference".to_string()]
+        );
+        assert_eq!(
+            parse_credentials(r#"{"claudeAiOauth":{"accessToken":"at"}}"#)
+                .unwrap()
+                .scopes,
+            Vec::<String>::new()
+        );
         assert_eq!(
             plan_label(
                 credentials.subscription_type.as_deref(),
@@ -868,6 +1449,7 @@ mod tests {
             access_token: token.into(),
             refresh_token: Some(format!("r-{token}")),
             expires_at: None,
+            scopes: Vec::new(),
             subscription_type: None,
             rate_limit_tier: None,
         };
@@ -1046,5 +1628,426 @@ mod tests {
         assert!(quota_windows(&json!({"pools": []})).is_empty());
         assert!(quota_windows(&json!({"pools": "none"})).is_empty());
         assert!(quota_windows(&json!({})).is_empty());
+    }
+
+    fn write_sample_credentials_file(
+        dir: &Path,
+        access_token: &str,
+        refresh_token: &str,
+        expires_at_ms: i64,
+    ) -> PathBuf {
+        let path = dir.join(".credentials.json");
+        let payload = json!({
+            "claudeAiOauth": {
+                "accessToken": access_token,
+                "refreshToken": refresh_token,
+                "expiresAt": expires_at_ms,
+                "scopes": ["user:profile", "user:inference"],
+                "subscriptionType": "max",
+                "rateLimitTier": "default_claude_max_5x"
+            },
+            "mcpOAuth": {
+                "preserved": true
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn parse_refresh_response_parses_tokens_and_rejects_empty_access_token() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let parsed = parse_refresh_response(
+            r#"{"access_token":"new-acc","refresh_token":"new-rt","expires_in":28800,"scope":"user:profile user:inference"}"#,
+            now,
+        )
+        .unwrap();
+        assert_eq!(parsed.access_token, "new-acc");
+        assert_eq!(parsed.refresh_token.as_deref(), Some("new-rt"));
+        assert_eq!(parsed.expires_at.unwrap().timestamp(), 1_800_028_800);
+        assert_eq!(
+            parsed.scopes,
+            Some(vec!["user:profile".to_string(), "user:inference".to_string()])
+        );
+        assert!(parse_refresh_response(r#"{"access_token":"   "}"#, now).is_none());
+    }
+
+    #[test]
+    fn merge_and_write_credentials_atomically_preserves_metadata_and_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_sample_credentials_file(dir.path(), "old-acc", "old-rt", 1_700_000_000_000);
+        let refreshed = RefreshedTokens {
+            access_token: "fresh-acc".into(),
+            refresh_token: Some("fresh-rt".into()),
+            expires_at: Some(DateTime::from_timestamp(1_800_028_800, 0).unwrap()),
+            scopes: None,
+        };
+        let updated =
+            merge_and_write_credentials_atomically(&path, "old-rt", "old-acc", &refreshed)
+                .unwrap();
+        assert_eq!(updated.access_token, "fresh-acc");
+        assert_eq!(updated.refresh_token.as_deref(), Some("fresh-rt"));
+        assert_eq!(updated.subscription_type.as_deref(), Some("max"));
+        assert_eq!(updated.rate_limit_tier.as_deref(), Some("default_claude_max_5x"));
+
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["mcpOAuth"]["preserved"], json!(true));
+        assert_eq!(
+            saved["claudeAiOauth"]["scopes"],
+            json!(["user:profile", "user:inference"])
+        );
+        assert_eq!(saved["claudeAiOauth"]["expiresAt"], json!(1_800_028_800_000i64));
+    }
+
+    #[tokio::test]
+    async fn refresh_skips_when_can_refresh_is_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let path = write_sample_credentials_file(dir.path(), "old-acc", "old-rt", (now.timestamp() - 60) * 1000);
+        let expired = read_credentials_from_file(&path).await.unwrap();
+
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_inner = std::sync::Arc::clone(&called);
+        let out = try_refresh_expired_credentials_with(
+            &path,
+            &expired,
+            now,
+            LockWait {
+                attempts: 2,
+                step: Duration::from_millis(5),
+                ..LockWait::default()
+            },
+            || async { false },
+            move |_, _, _| async move {
+                called_inner.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err("should not run".into())
+            },
+        )
+        .await;
+        assert!(out.is_none());
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn refresh_respects_existing_lock_and_picks_up_concurrent_cli_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let path = write_sample_credentials_file(dir.path(), "old-acc", "rt-lock", (now.timestamp() - 60) * 1000);
+        let expired = read_credentials_from_file(&path).await.unwrap();
+        let lock_dir = dir.path().join(OAUTH_REFRESH_LOCK_NAME);
+        std::fs::create_dir(&lock_dir).unwrap();
+
+        let out_locked = try_refresh_expired_credentials_with(
+            &path,
+            &expired,
+            now,
+            LockWait {
+                attempts: 2,
+                step: Duration::from_millis(5),
+                ..LockWait::default()
+            },
+            || async { true },
+            |_, _, _| async { panic!("must not call exchange while locked") },
+        )
+        .await;
+        assert!(out_locked.is_none());
+        assert!(lock_dir.exists(), "must never delete foreign lock");
+
+        write_sample_credentials_file(dir.path(), "cli-acc", "cli-rt", (now.timestamp() + 3600) * 1000);
+        let out_cli_renewed = try_refresh_expired_credentials_with(
+            &path,
+            &expired,
+            now,
+            LockWait {
+                attempts: 2,
+                step: Duration::from_millis(5),
+                ..LockWait::default()
+            },
+            || async { true },
+            |_, _, _| async { panic!("must adopt fresh file instead of calling exchange") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_cli_renewed.access_token, "cli-acc");
+        assert!(lock_dir.exists(), "still must not remove foreign lock");
+    }
+
+    #[tokio::test]
+    async fn refresh_reclaims_abandoned_lock_when_owner_exited_or_ttl_elapsed() {
+        fn dead_probe(_pid: u32) -> crate::acp::scratch_dir::PidState {
+            crate::acp::scratch_dir::PidState::Dead
+        }
+        fn alive_probe(_pid: u32) -> crate::acp::scratch_dir::PidState {
+            crate::acp::scratch_dir::PidState::Alive
+        }
+
+        // Case 1: Dead owner PID in `.oauth_refresh.lock.owner` -> immediately reclaimed,
+        // whereas live owner PID is still respected.
+        let dir = tempfile::tempdir().unwrap();
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let path = write_sample_credentials_file(dir.path(), "old-acc", "rt-stale-1", (now.timestamp() - 60) * 1000);
+        let expired = read_credentials_from_file(&path).await.unwrap();
+        let lock_dir = dir.path().join(OAUTH_REFRESH_LOCK_NAME);
+        let owner_file = dir.path().join(OAUTH_REFRESH_OWNER_NAME);
+        std::fs::create_dir(&lock_dir).unwrap();
+        std::fs::write(&owner_file, r#"{"pid":424242,"acquiredAt":1700000000000}"#).unwrap();
+
+        let live_held = try_refresh_expired_credentials_with(
+            &path,
+            &expired,
+            now,
+            LockWait {
+                attempts: 1,
+                step: Duration::from_millis(5),
+                stale_ttl: Duration::from_secs(60),
+                pid_probe: alive_probe,
+            },
+            || async { true },
+            |_, _, _| async { panic!("must respect live owner lock within TTL") },
+        )
+        .await;
+        assert!(live_held.is_none());
+        assert!(lock_dir.exists());
+
+        let recovered = try_refresh_expired_credentials_with(
+            &path,
+            &expired,
+            now,
+            LockWait {
+                attempts: 1,
+                step: Duration::from_millis(5),
+                stale_ttl: Duration::from_secs(60),
+                pid_probe: dead_probe,
+            },
+            || async { true },
+            |_rt, _scopes, ts| async move {
+                Ok(RefreshedTokens {
+                    access_token: "recovered-acc".into(),
+                    refresh_token: Some("rt-stale-2".into()),
+                    expires_at: Some(ts + chrono::Duration::hours(8)),
+                    scopes: None,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.access_token, "recovered-acc");
+        assert!(!lock_dir.exists());
+        assert!(!owner_file.exists());
+
+        // Case 2: Orphaned lock directory without owner file past stale TTL -> reclaimed.
+        let dir2 = tempfile::tempdir().unwrap();
+        let path2 = write_sample_credentials_file(dir2.path(), "old-acc", "rt-ttl-1", (now.timestamp() - 60) * 1000);
+        let expired2 = read_credentials_from_file(&path2).await.unwrap();
+        let lock_dir2 = dir2.path().join(OAUTH_REFRESH_LOCK_NAME);
+        std::fs::create_dir(&lock_dir2).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let recovered2 = try_refresh_expired_credentials_with(
+            &path2,
+            &expired2,
+            now,
+            LockWait {
+                attempts: 1,
+                step: Duration::from_millis(5),
+                stale_ttl: Duration::from_millis(10),
+                pid_probe: alive_probe,
+            },
+            || async { true },
+            |_rt, _scopes, ts| async move {
+                Ok(RefreshedTokens {
+                    access_token: "recovered-ttl-acc".into(),
+                    refresh_token: Some("rt-ttl-2".into()),
+                    expires_at: Some(ts + chrono::Duration::hours(8)),
+                    scopes: None,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered2.access_token, "recovered-ttl-acc");
+        assert!(!lock_dir2.exists());
+    }
+
+    #[tokio::test]
+    async fn refresh_acquires_and_releases_lock_and_applies_token_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let path = write_sample_credentials_file(dir.path(), "old-acc", "rt-fail-1", (now.timestamp() - 60) * 1000);
+        let expired_fail = read_credentials_from_file(&path).await.unwrap();
+        let lock_dir = dir.path().join(OAUTH_REFRESH_LOCK_NAME);
+        let owner_file = dir.path().join(OAUTH_REFRESH_OWNER_NAME);
+
+        let err_out = try_refresh_expired_credentials_with(
+            &path,
+            &expired_fail,
+            now,
+            LockWait {
+                attempts: 2,
+                step: Duration::from_millis(5),
+                ..LockWait::default()
+            },
+            || async { true },
+            |_, _, _| async { Err("invalid_grant".into()) },
+        )
+        .await;
+        assert!(err_out.is_none());
+        assert!(!lock_dir.exists(), "lock must be released after failure");
+        assert!(!owner_file.exists(), "owner file must be released after failure");
+
+        let cooled = try_refresh_expired_credentials_with(
+            &path,
+            &expired_fail,
+            now + chrono::Duration::seconds(30),
+            LockWait {
+                attempts: 2,
+                step: Duration::from_millis(5),
+                ..LockWait::default()
+            },
+            || async { true },
+            |_, _, _| async { panic!("same refresh_token is in failure cooldown") },
+        )
+        .await;
+        assert!(cooled.is_none());
+
+        // New refresh_token written externally bypasses old token's cooldown and cleans lock on success.
+        write_sample_credentials_file(dir.path(), "old-acc-2", "rt-good-2", (now.timestamp() - 60) * 1000);
+        let expired_new = read_credentials_from_file(&path).await.unwrap();
+        let refreshed = try_refresh_expired_credentials_with(
+            &path,
+            &expired_new,
+            now + chrono::Duration::seconds(30),
+            LockWait {
+                attempts: 2,
+                step: Duration::from_millis(5),
+                ..LockWait::default()
+            },
+            || async { true },
+            |rt, scopes, ts| async move {
+                assert_eq!(rt, "rt-good-2");
+                assert_eq!(
+                    scopes,
+                    vec!["user:profile".to_string(), "user:inference".to_string()]
+                );
+                Ok(RefreshedTokens {
+                    access_token: "fresh-acc-2".into(),
+                    refresh_token: Some("rt-good-3".into()),
+                    expires_at: Some(ts + chrono::Duration::hours(8)),
+                    scopes: None,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(refreshed.access_token, "fresh-acc-2");
+        assert!(!lock_dir.exists(), "lock must be released after success");
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_write_if_credentials_changed_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let path = write_sample_credentials_file(
+            dir.path(),
+            "old-acc",
+            "old-rt",
+            (now.timestamp() - 60) * 1000,
+        );
+        let expired = read_credentials_from_file(&path).await.unwrap();
+        let lock_dir = dir.path().join(OAUTH_REFRESH_LOCK_NAME);
+
+        // Direct merge helper rejects mismatched refresh_token or access_token without touching disk.
+        let stale_tokens = RefreshedTokens {
+            access_token: "stale-new-acc".into(),
+            refresh_token: Some("stale-new-rt".into()),
+            expires_at: Some(now + chrono::Duration::hours(8)),
+            scopes: None,
+        };
+        assert!(merge_and_write_credentials_atomically(
+            &path,
+            "different-rt",
+            "old-acc",
+            &stale_tokens,
+        )
+        .is_err());
+        assert!(merge_and_write_credentials_atomically(
+            &path,
+            "old-rt",
+            "different-acc",
+            &stale_tokens,
+        )
+        .is_err());
+        assert_eq!(
+            read_credentials_from_file(&path).await.unwrap().access_token,
+            "old-acc"
+        );
+
+        // Simulate another login overwriting `.credentials.json` while OAuth exchange is in flight.
+        let path_for_exchange = path.clone();
+        let replaced_expires_ms = (now.timestamp() + 7200) * 1000;
+        let out = try_refresh_expired_credentials_with(
+            &path,
+            &expired,
+            now,
+            LockWait {
+                attempts: 2,
+                step: Duration::from_millis(5),
+                ..LockWait::default()
+            },
+            || async { true },
+            move |_rt, _scopes, ts| async move {
+                write_sample_credentials_file(
+                    path_for_exchange.parent().unwrap(),
+                    "replacement-acc",
+                    "replacement-rt",
+                    replaced_expires_ms,
+                );
+                Ok(RefreshedTokens {
+                    access_token: "stale-refreshed-acc".into(),
+                    refresh_token: Some("stale-refreshed-rt".into()),
+                    expires_at: Some(ts + chrono::Duration::hours(8)),
+                    scopes: None,
+                })
+            },
+        )
+        .await;
+        assert!(out.is_none());
+        assert!(!lock_dir.exists(), "lock must be released after mismatch");
+
+        let on_disk = read_credentials_from_file(&path).await.unwrap();
+        assert_eq!(on_disk.access_token, "replacement-acc");
+        assert_eq!(on_disk.refresh_token.as_deref(), Some("replacement-rt"));
+    }
+
+    #[test]
+    fn oauth_refresh_request_uses_claude_cli_ua_and_preserves_scopes() {
+        assert!(
+            USER_AGENT.starts_with("claude-cli/"),
+            "token refresh endpoint rate-limits claude-code/* UAs"
+        );
+        let with_scopes = build_oauth_refresh_request_body(
+            "rt-1",
+            &["user:profile".to_string(), " user:inference ".to_string()],
+        );
+        assert_eq!(
+            with_scopes,
+            json!({
+                "grant_type": "refresh_token",
+                "refresh_token": "rt-1",
+                "client_id": OAUTH_CLIENT_ID,
+                "scope": "user:profile user:inference",
+            })
+        );
+
+        let without_scopes = build_oauth_refresh_request_body("rt-2", &["  ".to_string()]);
+        assert_eq!(
+            without_scopes,
+            json!({
+                "grant_type": "refresh_token",
+                "refresh_token": "rt-2",
+                "client_id": OAUTH_CLIENT_ID,
+            })
+        );
     }
 }

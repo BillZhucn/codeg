@@ -1529,9 +1529,16 @@ export function buildStreamingTurnsFromLiveMessage(
     // turn of its own holding the `turn_error` block — what a reload draws
     // from the agent's record of the failure.
     if (block.type === "turn_error") {
+      const details = block.details?.trim()
       groups.push({
         role: "system",
-        blocks: [{ type: "turn_error", message: block.message }],
+        blocks: [
+          {
+            type: "turn_error",
+            message: block.message,
+            ...(details ? { details } : {}),
+          },
+        ],
       })
       groups.push({ role: "assistant", blocks: [] })
       currentGroupHasCompletedTool = false
@@ -2515,7 +2522,9 @@ function upsertExternalIdIndex(
   conversationId: number
 ): Map<string, number> {
   const next = new Map(index)
-  if (previousExternalId) {
+  // Release the old id only while it still points at this session; another
+  // session may have claimed it since.
+  if (previousExternalId && next.get(previousExternalId) === conversationId) {
     next.delete(previousExternalId)
   }
   if (nextExternalId) {
@@ -3595,17 +3604,29 @@ function reducer(
     }
 
     case "MARK_OPTIMISTIC_UNSENT":
-      return updateSessionInState(state, action.conversationId, (s) =>
-        s.optimisticTurns.some((t) => t.id === action.id)
-          ? {
-              ...s,
-              unsentOptimisticIds: [
-                ...(s.unsentOptimisticIds ?? []),
-                action.id,
-              ],
-            }
-          : s
-      )
+      return updateSessionInState(state, action.conversationId, (s) => {
+        if (!s.optimisticTurns.some((t) => t.id === action.id)) return s
+        const unsentOptimisticIds = (s.unsentOptimisticIds ?? []).includes(
+          action.id
+        )
+          ? (s.unsentOptimisticIds ?? [])
+          : [...(s.unsentOptimisticIds ?? []), action.id]
+        // A turn that never went out has nothing to persist. Once every
+        // optimistic turn left is such a turn, nothing is in flight: settle out
+        // of `awaiting_persist`, or the queue's auto-flush (gated on it) stays
+        // shut for good and every later message only ever queues.
+        const anyInFlight = s.optimisticTurns.some(
+          (t) => !unsentOptimisticIds.includes(t.id)
+        )
+        return {
+          ...s,
+          unsentOptimisticIds,
+          syncState:
+            !anyInFlight && s.syncState === "awaiting_persist"
+              ? "idle"
+              : s.syncState,
+        }
+      })
 
     case "REQUEST_BATCH_REBASE":
       return updateSessionInState(state, action.conversationId, (s) => ({
@@ -4080,7 +4101,13 @@ function reducer(
       const nextByConversationId = new Map(state.byConversationId)
       nextByConversationId.delete(action.conversationId)
       const nextExternalIndex = new Map(state.conversationIdByExternalId)
-      if (current.externalId) {
+      // Only drop the entry this session owns. A view remounted on the tab's
+      // row id can claim the same agent session before the departing virtual
+      // session is released; an unguarded delete would unmap the live one.
+      if (
+        current.externalId &&
+        nextExternalIndex.get(current.externalId) === action.conversationId
+      ) {
         nextExternalIndex.delete(current.externalId)
       }
       return {
@@ -4568,6 +4595,119 @@ export function sessionHoldsActiveTurns(
  * used both as a `useConversationRuntimeStore` selector body
  * (`selectTimelineTurns`) and via `getState()` in callbacks (`getTimelineTurns`).
  */
+const DUPLICATE_ASSISTANT_TEXT_WINDOW_MS = 120_000
+
+interface AssistantTurnFingerprint {
+  sig: string
+  ts: number
+  sourceTurnId: string | null
+  nonTextCount: number
+  toolIds: Set<string>
+}
+
+function assistantTextSignature(turn: MessageTurn): string | null {
+  if (turn.role !== "assistant") return null
+  const text = turn.blocks
+    .flatMap((block) => (block.type === "text" ? [block.text] : []))
+    .join("\n")
+    .trim()
+    .replace(/\s+/g, " ")
+  return text.length > 0 ? text : null
+}
+
+function parseTurnTimestampMs(timestamp: string): number {
+  if (!timestamp) return 0
+  const parsed = Date.parse(timestamp)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
+}
+
+function assistantToolIdentifiers(blocks: MessageTurn["blocks"]): Set<string> {
+  const ids = new Set<string>()
+  let positional = 0
+  for (const block of blocks) {
+    if (block.type === "tool_use") {
+      const id = block.tool_use_id?.trim()
+      ids.add(
+        id ? `tool_use:${id}` : `tool_use:#${positional}:${block.tool_name}`
+      )
+      positional += 1
+    } else if (block.type === "tool_result") {
+      const id = block.tool_use_id?.trim()
+      ids.add(id ? `tool_result:${id}` : `tool_result:#${positional}`)
+      positional += 1
+    }
+  }
+  return ids
+}
+
+function countNonTextBlocks(blocks: MessageTurn["blocks"]): number {
+  let count = 0
+  for (const block of blocks) {
+    if (block.type !== "text") count += 1
+  }
+  return count
+}
+
+function extractAssistantFingerprint(
+  turn: MessageTurn
+): AssistantTurnFingerprint | null {
+  const sig = assistantTextSignature(turn)
+  if (!sig) return null
+  return {
+    sig,
+    ts: parseTurnTimestampMs(turn.timestamp),
+    sourceTurnId: turn.source_turn_id?.trim() || null,
+    nonTextCount: countNonTextBlocks(turn.blocks),
+    toolIds: assistantToolIdentifiers(turn.blocks),
+  }
+}
+
+function isDuplicateBackgroundAssistantTurn(
+  bg: AssistantTurnFingerprint,
+  local: AssistantTurnFingerprint
+): boolean {
+  if (local.sig !== bg.sig) return false
+  if (bg.ts <= 0 || local.ts <= 0) return false
+  if (Math.abs(bg.ts - local.ts) > DUPLICATE_ASSISTANT_TEXT_WINDOW_MS) {
+    return false
+  }
+  if (
+    bg.sourceTurnId &&
+    local.sourceTurnId &&
+    bg.sourceTurnId !== local.sourceTurnId
+  ) {
+    return false
+  }
+  if (bg.nonTextCount > local.nonTextCount) return false
+  for (const toolId of bg.toolIds) {
+    if (!local.toolIds.has(toolId)) return false
+  }
+  return true
+}
+
+/**
+ * Guard against double-rendering an assistant reply present in both live
+ * `localTurns` and watcher `backgroundTurns` (different turn ids, same prose
+ * within a tight window). Empty/tool-only turns return `null` and never drop.
+ */
+function filterDuplicateBackgroundTurns(
+  local: ConversationTimelineTurn[],
+  background: ConversationTimelineTurn[]
+): ConversationTimelineTurn[] {
+  if (local.length === 0 || background.length === 0) return background
+  const localAssistants = local
+    .map((entry) => extractAssistantFingerprint(entry.turn))
+    .filter((entry): entry is AssistantTurnFingerprint => entry !== null)
+  if (localAssistants.length === 0) return background
+  return background.filter((entry) => {
+    const bg = extractAssistantFingerprint(entry.turn)
+    if (!bg) return true
+    return !localAssistants.some((localEntry) =>
+      isDuplicateBackgroundAssistantTurn(bg, localEntry)
+    )
+  })
+}
+
 /**
  * Stable two-list merge by turn timestamp (both inputs are already in
  * chronological order within themselves). Ties keep the LEFT list's entry
@@ -5015,10 +5155,11 @@ function computeTimelinePrefix(
       phase: "persisted" as const,
     })
   )
+  const dedupedBackground = filterDuplicateBackgroundTurns(local, background)
   const localAndBackground =
-    background.length === 0
+    dedupedBackground.length === 0
       ? local
-      : mergeTimelineByTimestamp(local, background)
+      : mergeTimelineByTimestamp(local, dedupedBackground)
 
   // Phase 3: Optimistic turns (pending user messages)
   const optimistic: ConversationTimelineTurn[] = session.optimisticTurns.map(

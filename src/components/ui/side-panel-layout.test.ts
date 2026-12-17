@@ -28,6 +28,11 @@ const SIDE_PANELS = [
   "src/components/files/file-viewer-drawer.tsx",
 ]
 
+const ALL_RIGHT_SIDE_PANELS = [
+  ...SIDE_PANELS,
+  "src/components/conversations/ask-conversation-drawer.tsx",
+]
+
 /** The `<DrawerContent …>` opening tag — where a width would be declared. */
 function drawerContentTag(source: string): string {
   const match = source.match(/<DrawerContent\b[\s\S]*?>/)
@@ -50,8 +55,19 @@ describe("side panel width", () => {
   it("declares that width in exactly one place", () => {
     const drawer = read("src/components/ui/drawer.tsx")
     expect(drawer).toContain("const SIDE_PANEL_CONTENT_CLASS")
-    expect(drawer.match(/sm:max-w-\[[\d.]+rem\]/g)).toHaveLength(1)
+    expect(
+      drawer.match(/sm:max-w-\[var\(--side-panel-width,[\d.]+rem\)\]/g)
+    ).toHaveLength(1)
   })
+
+  it.each(ALL_RIGHT_SIDE_PANELS)(
+    "does not pass a conflicting position class to DrawerContent: %s",
+    (path) => {
+      const tag = drawerContentTag(read(path))
+      expect(tag).not.toBe("")
+      expect(tag).not.toMatch(/\b(?:relative|absolute|static|sticky)\b/)
+    }
+  )
 })
 
 describe("transcript inside a side panel", () => {

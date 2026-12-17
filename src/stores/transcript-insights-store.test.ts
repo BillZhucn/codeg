@@ -276,7 +276,11 @@ describe("mergeTranscriptInsights", () => {
     const [before] = prev.nav.entries
     const [after] = next.nav.entries
     expect(after).not.toBe(before)
-    expect(after.subAgents[1].state).toBe("output-available")
+    const secondSubAgent = after.subAgents[1]
+    if (!secondSubAgent || "kind" in secondSubAgent) {
+      throw new Error("Expected delegation subagent card source")
+    }
+    expect(secondSubAgent.state).toBe("output-available")
     // The rows that didn't change keep their objects, and their render.
     expect(after.subAgents[0]).toBe(before.subAgents[0])
     expect(after.files).toBe(before.files)

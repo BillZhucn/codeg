@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import { Unlink } from "lucide-react"
+import { Columns2, Link2, Maximize2, Minimize2, Unlink } from "lucide-react"
 import { AgentIcon } from "@/components/agent-icon"
 import { CanvasConversationSurface } from "@/components/canvas/canvas-conversation-surface"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
@@ -33,6 +33,7 @@ import {
   type AskConversationDrawerTarget,
 } from "@/stores/ask-conversation-drawer-store"
 import { useDetachAskConversation } from "./use-detach-ask-conversation"
+import { useAttachAskConversation } from "./use-attach-ask-conversation"
 
 /** Where the drawer's surfaces register their connection key, so the idle
  *  sweep leaves the agent of the ask on show alone. */
@@ -109,6 +110,8 @@ export function AskConversationDrawer() {
     }
   }, [conversationId])
 
+  const [expanded, setExpanded] = useState(false)
+
   const handleOpenChange = useCallback(
     (open: boolean) => {
       if (!open && !close()) toast.warning(t("pendingFirstMessage"))
@@ -123,11 +126,21 @@ export function AskConversationDrawer() {
       swipeDirection="right"
     >
       <DrawerContent
+        resizable={!expanded}
+        resizeLabel={t("resizeDrawer")}
         closeButtonClassName="top-2.5 right-3"
-        className={SIDE_PANEL_CONTENT_CLASS}
+        className={cn(
+          SIDE_PANEL_CONTENT_CLASS,
+          expanded && "sm:max-w-[min(1200px,calc(100vw-1.5rem))]"
+        )}
       >
         {target ? (
-          <AskDrawerBody key={target.contextKey} target={target} />
+          <AskDrawerBody
+            key={target.contextKey}
+            target={target}
+            expanded={expanded}
+            onToggleExpand={() => setExpanded((prev) => !prev)}
+          />
         ) : (
           // The drawer animates out after `target` is gone; keep its
           // accessible name through that.
@@ -143,7 +156,15 @@ export function AskConversationDrawer() {
   )
 }
 
-function AskDrawerBody({ target }: { target: AskConversationDrawerTarget }) {
+function AskDrawerBody({
+  target,
+  expanded,
+  onToggleExpand,
+}: {
+  target: AskConversationDrawerTarget
+  expanded: boolean
+  onToggleExpand: () => void
+}) {
   const t = useTranslations("Folder.askConversations")
   const tCheck = useTranslations("Folder.checkConversations")
   const setCreated = useAskConversationDrawerStore((s) => s.setCreated)
@@ -183,8 +204,19 @@ function AskDrawerBody({ target }: { target: AskConversationDrawerTarget }) {
   const status = summary?.status as ConversationStatus | undefined
   const title = summary?.title ? formatConversationTitle(summary.title) : ""
   const detach = useDetachAskConversation()
+  const attach = useAttachAskConversation()
 
   const runFolderId = summary?.folder_id ?? folderId
+  const handleOpenSplitTab = useCallback(() => {
+    if (conversationId == null) return
+    const { openTab, splitTab } = useTabStore.getState()
+    openTab(runFolderId, conversationId, agentType, true, title || undefined)
+    const openedTabId = useTabStore.getState().activeTabId
+    if (openedTabId) {
+      splitTab(openedTabId, "right", { move: true })
+    }
+    useAskConversationDrawerStore.getState().close()
+  }, [agentType, conversationId, runFolderId, title])
   // The ask runs in its folder (a new one in the main conversation's, which is
   // where the backend creates it); `draftTarget` is also how the surface finds
   // that folder for a row the workspace list doesn't carry.
@@ -246,9 +278,9 @@ function AskDrawerBody({ target }: { target: AskConversationDrawerTarget }) {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* `pr-12` clears the close button; the unlink action sits just inside
-          it, so the two read as one cluster. */}
-      <div className="flex items-center gap-2 border-b border-border px-4 py-2.5 pr-12">
+      {/* `pr-12` clears the close button; drawer actions sit just inside it,
+          so the cluster reads cleanly. */}
+      <div className="flex items-center gap-1.5 border-b border-border px-4 py-2.5 pr-12">
         <AgentIcon agentType={agentType} className="size-4 shrink-0" />
         {status && (
           <ConversationStatusDot
@@ -267,6 +299,17 @@ function AskDrawerBody({ target }: { target: AskConversationDrawerTarget }) {
             ? tCheck("drawerDescription")
             : t("drawerDescription")}
         </DrawerDescription>
+        {conversationId != null && (
+          <button
+            type="button"
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
+            aria-label={t("openInSplitTab")}
+            title={t("openInSplitTab")}
+            onClick={handleOpenSplitTab}
+          >
+            <Columns2 className="size-4" />
+          </button>
+        )}
         {listed && (
           <button
             type="button"
@@ -278,6 +321,34 @@ function AskDrawerBody({ target }: { target: AskConversationDrawerTarget }) {
             <Unlink className="size-4" />
           </button>
         )}
+        {!listed &&
+          unlinked &&
+          conversationId != null &&
+          parentConversationId != null &&
+          kind === "ask" && (
+            <button
+              type="button"
+              className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
+              aria-label={t("relinkToParent")}
+              title={t("relinkToParent")}
+              onClick={() => void attach(conversationId, parentConversationId)}
+            >
+              <Link2 className="size-4" />
+            </button>
+          )}
+        <button
+          type="button"
+          className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
+          aria-label={expanded ? t("restoreDrawer") : t("expandDrawer")}
+          title={expanded ? t("restoreDrawer") : t("expandDrawer")}
+          onClick={onToggleExpand}
+        >
+          {expanded ? (
+            <Minimize2 className="size-4" />
+          ) : (
+            <Maximize2 className="size-4" />
+          )}
+        </button>
       </div>
       <CanvasConversationSurface
         contextKey={contextKey}

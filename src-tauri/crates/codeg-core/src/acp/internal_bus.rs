@@ -24,52 +24,136 @@ use std::sync::Arc;
 
 use tokio::sync::broadcast;
 
-use crate::acp::types::EventEnvelope;
+use crate::acp::types::{AcpEvent, ConnectionStatus, EventEnvelope};
 
-/// Capacity of the broadcast channel. Sized to the same headroom as
-/// `WebEventBroadcaster` (4096) — they observe the same emit rate so the
-/// burst tolerance is identical.
+/// Capacity of the broadcast channels. Sized to the same headroom as
+/// `WebEventBroadcaster` (4096).
 const BUS_CAPACITY: usize = 4096;
+
+/// Events needed by `lifecycle_subscriber_task` (DB lifecycle persistence,
+/// selector persistence, delegation tool-call correlation, and blocking prompt
+/// wakeups). High-frequency streaming payloads (`ContentDelta`, `Thinking`,
+/// `UsageUpdate`, `Plan`, non-metadata `ToolCallUpdate` output chunks, etc.)
+/// are excluded before entering the dedicated lifecycle broadcast ring so
+/// token floods can never cause `RecvError::Lagged` on lifecycle writes.
+pub fn is_lifecycle_channel_event(event: &AcpEvent) -> bool {
+    match event {
+        AcpEvent::SessionStarted { .. }
+        | AcpEvent::TurnComplete { .. }
+        | AcpEvent::ConversationLinked { .. }
+        | AcpEvent::SessionModes { .. }
+        | AcpEvent::ModeChanged { .. }
+        | AcpEvent::SessionConfigOptions { .. }
+        | AcpEvent::SelectorsReady
+        | AcpEvent::ComposerModeChanged { .. }
+        | AcpEvent::NativeSessionTitle { .. }
+        | AcpEvent::TranscriptRolledOver { .. }
+        | AcpEvent::ToolApproval { .. }
+        | AcpEvent::StatusChanged {
+            status: ConnectionStatus::Disconnected,
+        }
+        | AcpEvent::Error { .. }
+        | AcpEvent::PermissionRequest { .. }
+        | AcpEvent::PermissionResolved { .. }
+        | AcpEvent::QuestionRequest { .. }
+        | AcpEvent::QuestionResolved { .. }
+        | AcpEvent::PlanApprovalRequest { .. }
+        | AcpEvent::PlanApprovalResolved { .. }
+        | AcpEvent::ToolCall { .. } => true,
+        AcpEvent::ToolCallUpdate {
+            status,
+            title,
+            raw_input,
+            ..
+        } => {
+            matches!(status.as_deref(), Some("completed" | "failed"))
+                || title.is_some()
+                || raw_input.is_some()
+        }
+        _ => false,
+    }
+}
 
 /// Process-wide bus delivering ACP envelopes to in-process consumers.
 ///
-/// Subscribers (lifecycle / pet / chat-channel) call `subscribe()` once at
-/// startup and hold the receiver for the lifetime of the process.
-/// `emit_with_state` calls `send()` after the per-connection stream so the
-/// envelope arrives in lockstep with the WS attach delivery.
+/// General subscribers (pet / chat-channel) call `subscribe()`; the DB
+/// lifecycle dispatcher calls `subscribe_lifecycle()`, which receives only
+/// [`is_lifecycle_channel_event`] envelopes on an isolated 4096-slot ring.
 #[derive(Debug)]
 pub struct InternalEventBus {
     sender: broadcast::Sender<Arc<EventEnvelope>>,
+    lifecycle_sender: broadcast::Sender<Arc<EventEnvelope>>,
     metrics: Arc<EventBusMetrics>,
 }
 
 impl InternalEventBus {
     pub fn new(metrics: Arc<EventBusMetrics>) -> Self {
         let (sender, _) = broadcast::channel(BUS_CAPACITY);
-        Self { sender, metrics }
+        let (lifecycle_sender, _) = broadcast::channel(BUS_CAPACITY);
+        Self {
+            sender,
+            lifecycle_sender,
+            metrics,
+        }
     }
 
-    /// Broadcast `envelope` to every subscriber. No-op if there are none —
-    /// avoids `SendError` allocation on the hot emit path.
+    /// Broadcast `envelope` to general subscribers and, when
+    /// [`is_lifecycle_channel_event`] holds, to the isolated lifecycle ring.
+    /// No-op if neither ring has active receivers.
     pub fn send(&self, envelope: Arc<EventEnvelope>) {
-        if self.sender.receiver_count() == 0 {
+        let has_general = self.sender.receiver_count() > 0;
+        let send_lifecycle = self.lifecycle_sender.receiver_count() > 0
+            && is_lifecycle_channel_event(&envelope.payload);
+        if !has_general && !send_lifecycle {
             return;
         }
-        // SendError can only fire when receiver_count() == 0, which we just
-        // checked under the same lock-free atomic. The race window is narrow
-        // (a subscriber dropping between the check and the send) and a
-        // dropped envelope in that exact window is benign — there's no one
-        // to deliver to anyway.
-        let _ = self.sender.send(envelope);
+        if send_lifecycle {
+            let _ = self.lifecycle_sender.send(Arc::clone(&envelope));
+        }
+        if has_general {
+            let _ = self.sender.send(envelope);
+        }
         self.metrics.emitted_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Subscribe to the bus. The returned receiver buffers up to
-    /// `BUS_CAPACITY` events behind the slowest subscriber; if it falls
-    /// further behind, the next `recv()` returns `RecvError::Lagged(n)`
-    /// and bumps `lagged_count`.
+    /// Broadcast `envelope` ONLY to general subscribers (`subscribe()`),
+    /// skipping the lifecycle ring. Paired with [`Self::send_lifecycle_only`]
+    /// in `emit_with_state` when pre-filtering at the emit site.
+    pub fn send_general_only(&self, envelope: Arc<EventEnvelope>) -> bool {
+        if self.sender.receiver_count() == 0 {
+            return false;
+        }
+        let _ = self.sender.send(envelope);
+        true
+    }
+
+    /// Broadcast `envelope` ONLY to lifecycle subscribers
+    /// (`subscribe_lifecycle()`). Caller should gate with
+    /// [`is_lifecycle_channel_event`].
+    pub fn send_lifecycle_only(&self, envelope: Arc<EventEnvelope>) -> bool {
+        if self.lifecycle_sender.receiver_count() == 0
+            || !is_lifecycle_channel_event(&envelope.payload)
+        {
+            return false;
+        }
+        let _ = self.lifecycle_sender.send(envelope);
+        true
+    }
+
+    /// Record one logical emit when using [`Self::send_general_only`] /
+    /// [`Self::send_lifecycle_only`] directly.
+    pub fn record_emitted(&self) {
+        self.metrics.emitted_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Subscribe to the full ACP event firehose (pet / chat-channel).
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<EventEnvelope>> {
         self.sender.subscribe()
+    }
+
+    /// Subscribe to the isolated, pre-filtered lifecycle channel (capacity 4096).
+    pub fn subscribe_lifecycle(&self) -> broadcast::Receiver<Arc<EventEnvelope>> {
+        self.lifecycle_sender.subscribe()
     }
 
     pub fn metrics(&self) -> &Arc<EventBusMetrics> {
@@ -203,5 +287,40 @@ mod tests {
         assert_eq!(snap.emitted_count, 42);
         assert_eq!(snap.lagged_count, 3);
         assert_eq!(snap.snapshot_fallback_count, 1);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_channel_is_isolated_from_content_delta_floods() {
+        let metrics = Arc::new(EventBusMetrics::default());
+        let bus = InternalEventBus::new(metrics);
+        let mut lifecycle_rx = bus.subscribe_lifecycle();
+        let _general_rx = bus.subscribe();
+
+        bus.send(Arc::new(EventEnvelope {
+            seq: 1,
+            connection_id: "c1".into(),
+            payload: AcpEvent::SessionStarted {
+                session_id: "s-1".into(),
+            },
+        }));
+        // Flood > 2x BUS_CAPACITY streaming chunks; lifecycle_rx must not lag!
+        for seq in 2..(BUS_CAPACITY as u64 * 2 + 10) {
+            bus.send(fake_envelope(seq));
+        }
+        bus.send(Arc::new(EventEnvelope {
+            seq: 99999,
+            connection_id: "c1".into(),
+            payload: AcpEvent::TurnComplete {
+                origin: Default::default(),
+                session_id: "s-1".into(),
+                stop_reason: "end_turn".into(),
+                agent_type: "claude_code".into(),
+            },
+        }));
+
+        let first = lifecycle_rx.recv().await.expect("SessionStarted preserved");
+        assert_eq!(first.seq, 1);
+        let second = lifecycle_rx.recv().await.expect("TurnComplete preserved without Lagged");
+        assert_eq!(second.seq, 99999);
     }
 }

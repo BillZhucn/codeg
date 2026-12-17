@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::{
@@ -47,6 +48,30 @@ fn apply_cleanup_signal(
 // clients (web / remote desktop) continue to work while transports migrate.
 // Phase 4 will retire this channel.
 const WS_READY_CHANNEL: &str = "__ready__";
+const WS_LAGGED_CHANNEL: &str = "__lagged__";
+
+/// Raise frame and message ceilings above tungstenite's 16 MiB / 64 MiB
+/// defaults so large conversation snapshots or tool-output replay batches do
+/// not abruptly reset the WebSocket stream.
+const WS_MAX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Bound every `socket.send(...)` so a half-open mobile / Tailscale TCP flow
+/// with a full send window cannot wedge `handle_ws_connection` indefinitely.
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Periodic server-initiated WS Ping cadence and dead-peer silence ceiling.
+/// Keeps NAT / reverse-proxy / Tailscale idle mappings warm (<60 s) and tears
+/// down half-open sockets when a mobile browser suspends without sending FIN.
+const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+const WS_SILENCE_LIMIT: Duration = Duration::from_secs(65);
+
+async fn send_ws_frame(socket: &mut WebSocket, msg: Message) -> Result<(), &'static str> {
+    match tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err("send error"),
+        Err(_) => Err("send timed out"),
+    }
+}
 
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
@@ -54,6 +79,8 @@ pub async fn ws_handler(
     Extension(shutdown_signal): Extension<Arc<ShutdownSignal>>,
 ) -> impl IntoResponse {
     ws.protocols([super::auth::WS_EVENT_PROTOCOL])
+        .max_frame_size(WS_MAX_MESSAGE_BYTES)
+        .max_message_size(WS_MAX_MESSAGE_BYTES)
         .on_upgrade(|socket| handle_ws_connection(socket, state, shutdown_signal))
 }
 
@@ -65,13 +92,14 @@ async fn handle_ws_connection(
     // Late handshake guard: if shutdown already fired before this task
     // even started, exit before subscribing to anything else.
     if shutdown_signal.is_triggered() {
-        let _ = socket.send(Message::Close(None)).await;
+        let _ = send_ws_frame(&mut socket, Message::Close(None)).await;
         return;
     }
 
-    // Legacy global firehose subscriber. Removed in Phase 4 once all
-    // transports use the attach protocol.
+    // Legacy global firehose subscriber (control/state side-channels) and
+    // isolated diagnostic log subscriber (`logs://appended`).
     let mut global_rx = state.event_broadcaster.subscribe();
+    let mut log_rx = state.event_broadcaster.subscribe_logs();
 
     // Outbound channel funnels every server-→-client frame through one
     // sender so the WS write side has a single owner. Per-attach forwarder
@@ -114,8 +142,8 @@ async fn handle_ws_connection(
     });
     match serde_json::to_string(&ready_payload) {
         Ok(text) => {
-            if let Err(e) = socket.send(Message::Text(text.into())).await {
-                tracing::warn!("[WS][WARN] failed to send __ready__ frame: {e}");
+            if let Err(reason) = send_ws_frame(&mut socket, Message::Text(text.into())).await {
+                tracing::warn!("[WS][WARN] failed to send __ready__ frame: {reason}");
                 return;
             }
         }
@@ -129,6 +157,10 @@ async fn handle_ws_connection(
     // reading behind a steady side-channel stream can't trickle near-duplicate
     // lines. Task-local: one instance per WS connection.
     let mut lag_throttle = LagLogThrottle::new(LAG_LOG_WINDOW);
+    let mut last_rx = tokio::time::Instant::now();
+    let mut ping_interval =
+        tokio::time::interval_at(last_rx + WS_PING_INTERVAL, WS_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -136,17 +168,43 @@ async fn handle_ws_connection(
             // subscriptions before closing so the client can decide
             // whether to retry on the next reconnect.
             _ = shutdown_signal.wait() => {
+                let mut send_failed = false;
                 for sub_id in subscriptions.keys() {
                     let frame = ServerMsg::Detached {
                         subscription_id: sub_id.clone(),
                         reason: DetachReason::ServerShutdown,
                     };
                     if let Ok(text) = serde_json::to_string(&frame) {
-                        let _ = socket.send(Message::Text(text.into())).await;
+                        if send_ws_frame(&mut socket, Message::Text(text.into()))
+                            .await
+                            .is_err()
+                        {
+                            send_failed = true;
+                            break;
+                        }
                     }
                 }
-                let _ = socket.send(Message::Close(None)).await;
+                if !send_failed {
+                    let _ = send_ws_frame(&mut socket, Message::Close(None)).await;
+                }
                 break;
+            }
+
+            // Keepalive Ping + dead-socket silence watchdog.
+            _ = ping_interval.tick() => {
+                if last_rx.elapsed() >= WS_SILENCE_LIMIT {
+                    tracing::warn!(
+                        "[WS][WARN] closing silent client socket (no inbound frame for >= {}s)",
+                        WS_SILENCE_LIMIT.as_secs()
+                    );
+                    break;
+                }
+                if send_ws_frame(&mut socket, Message::Ping(Vec::new().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
 
             // Forwarder self-cleanup: a per-attach task that exited (Lagged
@@ -168,7 +226,10 @@ async fn handle_ws_connection(
                     Some(msg) => {
                         match serde_json::to_string(&msg) {
                             Ok(text) => {
-                                if socket.send(Message::Text(text.into())).await.is_err() {
+                                if send_ws_frame(&mut socket, Message::Text(text.into()))
+                                    .await
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -184,14 +245,17 @@ async fn handle_ws_connection(
                 }
             }
 
-            // Legacy global firehose. Forwarded as-is (uses the old
-            // `WebEvent { channel, payload }` shape, not the attach
-            // protocol's `ServerMsg`).
+            // Global state/control firehose. Forwarded as-is (`WebEvent { channel, payload }`).
+            // If a slow client still overflows the 4096-slot control ring, emit
+            // `__lagged__` so the client re-reads conversations, tabs, and asks.
             result = global_rx.recv() => {
                 match result {
                     Ok(event) => {
                         if let Ok(msg) = serde_json::to_string(&event) {
-                            if socket.send(Message::Text(msg.into())).await.is_err() {
+                            if send_ws_frame(&mut socket, Message::Text(msg.into()))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -206,6 +270,18 @@ async fn handle_ws_connection(
                                 LAG_LOG_WINDOW.as_secs()
                             );
                         }
+                        let lagged_payload = serde_json::json!({
+                            "channel": WS_LAGGED_CHANNEL,
+                            "payload": null,
+                        });
+                        if let Ok(text) = serde_json::to_string(&lagged_payload) {
+                            if send_ws_frame(&mut socket, Message::Text(text.into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         break;
@@ -213,12 +289,35 @@ async fn handle_ws_connection(
                 }
             }
 
-            // Client-→-server messages. Text frames are parsed as
-            // `ClientMsg`; everything else is ignored (binary, ping/pong
-            // are handled by axum, close is handled by the None match arm).
+            // Isolated diagnostic log ring (`logs://appended`). Lag here only
+            // drops live log tail lines — never control state — so skipped
+            // entries are harmlessly ignored.
+            log_result = log_rx.recv() => {
+                match log_result {
+                    Ok(event) => {
+                        if let Ok(msg) = serde_json::to_string(&event) {
+                            if send_ws_frame(&mut socket, Message::Text(msg.into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        break;
+                    }
+                }
+            }
+
+            // Client-→-server messages. Every inbound non-close frame updates
+            // `last_rx` (including Pong responses to server Pings and JSON
+            // `{ action: "ping" }` frames).
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
+                        last_rx = tokio::time::Instant::now();
                         match serde_json::from_str::<ClientMsg>(&text) {
                             Ok(cmsg) => {
                                 handle_client_msg(
@@ -235,8 +334,12 @@ async fn handle_ws_connection(
                             }
                         }
                     }
+                    Some(Ok(Message::Close(_))) => {
+                        // Peer initiated close; next poll terminates the stream.
+                    }
                     Some(Ok(_)) => {
-                        // Binary / ping / pong: ignore.
+                        // Binary / Ping / Pong frames prove inbound liveness.
+                        last_rx = tokio::time::Instant::now();
                     }
                     _ => break,
                 }

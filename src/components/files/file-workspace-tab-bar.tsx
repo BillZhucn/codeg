@@ -6,6 +6,7 @@ import {
   Bot,
   FileText,
   GitCompare,
+  Layers,
   Maximize2,
   Minimize2,
   Plus,
@@ -14,6 +15,8 @@ import {
   Globe,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useTabStore, type TabItem } from "@/stores/tab-store"
 import {
   useWorkspaceActions,
   useWorkspaceFileTabs,
@@ -54,6 +57,109 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover"
+
+interface FileSessionGroup {
+  key: string
+  title: string
+  isCurrent: boolean
+  isUngrouped: boolean
+  tabs: FileWorkspaceTab[]
+}
+
+function convGroupKey(tab: TabItem): string {
+  return tab.conversationId != null
+    ? `conv:${tab.agentType}:${tab.conversationId}`
+    : `tab:${tab.id}`
+}
+
+function useFileTabSessionGroups(fileTabs: readonly FileWorkspaceTab[]) {
+  const t = useTranslations("Folder.fileWorkspace")
+  const conversationTabs = useTabStore((s) => s.tabs)
+  const rawConversationTabs = useTabStore((s) => s.rawTabs)
+  const activeConvTabId = useTabStore((s) => s.activeTabId)
+  const conversations = useAppWorkspaceStore((s) => s.conversations)
+
+  return useMemo(() => {
+    const convTabById = new Map<string, TabItem>()
+    for (const ct of rawConversationTabs) convTabById.set(ct.id, ct)
+    for (const ct of conversationTabs) convTabById.set(ct.id, ct)
+
+    const activeConvTab = activeConvTabId
+      ? (convTabById.get(activeConvTabId) ?? null)
+      : null
+    const currentKey = activeConvTab ? convGroupKey(activeConvTab) : null
+
+    const groupsMap = new Map<string, FileSessionGroup>()
+    const groupByTabId = new Map<string, FileSessionGroup>()
+
+    for (const tab of fileTabs) {
+      let key = "ungrouped"
+      let title = t("ungroupedFiles")
+      let isUngrouped = true
+
+      const originTab = tab.openedByTabId
+        ? convTabById.get(tab.openedByTabId)
+        : undefined
+      if (originTab) {
+        key = convGroupKey(originTab)
+        title =
+          originTab.title || tab.openedBySessionTitle || t("ungroupedFiles")
+        isUngrouped = false
+      } else if (tab.openedByConversationId != null) {
+        const dbConv = conversations.find(
+          (c) =>
+            c.id === tab.openedByConversationId &&
+            (!tab.openedByAgentType || c.agent_type === tab.openedByAgentType)
+        )
+        const agent = tab.openedByAgentType ?? dbConv?.agent_type ?? ""
+        key = `conv:${agent}:${tab.openedByConversationId}`
+        title =
+          dbConv?.title ||
+          tab.openedBySessionTitle ||
+          `#${tab.openedByConversationId}`
+        isUngrouped = false
+      } else if (tab.openedByTabId) {
+        key = `tab:${tab.openedByTabId}`
+        title = tab.openedBySessionTitle || t("ungroupedFiles")
+        isUngrouped = false
+      }
+
+      let group = groupsMap.get(key)
+      if (!group) {
+        group = {
+          key,
+          title,
+          isCurrent: !isUngrouped && key === currentKey,
+          isUngrouped,
+          tabs: [],
+        }
+        groupsMap.set(key, group)
+      }
+      group.tabs.push(tab)
+      groupByTabId.set(tab.id, group)
+    }
+
+    const groups = [...groupsMap.values()].sort((a, b) => {
+      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1
+      if (a.isUngrouped !== b.isUngrouped) return a.isUngrouped ? 1 : -1
+      return 0
+    })
+
+    return { groups, groupByTabId }
+  }, [
+    fileTabs,
+    conversationTabs,
+    rawConversationTabs,
+    activeConvTabId,
+    conversations,
+    t,
+  ])
+}
 
 // Rendered only inside the desktop file-column title strip (embedded). The old
 // standalone mobile variant is gone — mobile shows the FileWorkspaceHeader
@@ -68,13 +174,27 @@ export function FileWorkspaceTabBar() {
     closeFileTab,
     closeOtherFileTabs,
     closeAllFileTabs,
+    closeFileTabsByIds,
     reorderFileTabs,
     toggleFilesMaximized,
   } = useWorkspaceActions()
+  const { groups, groupByTabId } = useFileTabSessionGroups(fileTabs)
   const scrollRef = useRef<HTMLDivElement>(null)
   const isCoarsePointer = useIsCoarsePointer()
   const [touchSortingTabId, setTouchSortingTabId] = useState<string | null>(
     null
+  )
+
+  const handleCloseBatch = useCallback(
+    (tabIds: readonly string[]) => {
+      if (tabIds.length === 0) return
+      if (closeFileTabsByIds) {
+        closeFileTabsByIds(tabIds)
+        return
+      }
+      for (const id of tabIds) closeFileTab(id)
+    },
+    [closeFileTabsByIds, closeFileTab]
   )
 
   useEffect(() => {
@@ -136,36 +256,50 @@ export function FileWorkspaceTabBar() {
       // `ws-strip-line` reaches the group's right edge.
       className="pt-1.5 pl-2 flex h-full min-w-0 flex-1 items-stretch gap-0 overflow-hidden"
     >
-      {fileTabs.map((tab, index) => (
-        <FileWorkspaceTabItem
-          key={tab.id}
-          tab={tab}
-          active={tab.id === activeFileTabId}
-          adjacentActive={
-            activeFileIndex < 0
-              ? undefined
-              : index === activeFileIndex - 1
-                ? "before"
-                : index === activeFileIndex + 1
-                  ? "after"
-                  : undefined
-          }
-          embedded
-          previewing={previewFileTabIds.has(tab.id)}
-          closeLabel={t("closeFileTab")}
-          closeText={t("close")}
-          closeOthersText={t("closeOthers")}
-          closeAllText={t("closeAll")}
-          isCoarsePointer={isCoarsePointer}
-          isTouchSorting={touchSortingTabId === tab.id}
-          onSwitch={switchFileTab}
-          onClose={closeFileTab}
-          onCloseOthers={closeOtherFileTabs}
-          onCloseAll={closeAllFileTabs}
-          onTouchSortingStart={setTouchSortingTabId}
-          onTouchSortingEnd={handleTouchSortingEnd}
-        />
-      ))}
+      {fileTabs.map((tab, index) => {
+        const group = groupByTabId.get(tab.id)
+        const sessionTabIds =
+          group && !group.isUngrouped ? group.tabs.map((item) => item.id) : []
+        const otherSessionTabIds =
+          group && !group.isUngrouped
+            ? fileTabs
+                .filter((item) => !sessionTabIds.includes(item.id))
+                .map((item) => item.id)
+            : []
+        return (
+          <FileWorkspaceTabItem
+            key={tab.id}
+            tab={tab}
+            active={tab.id === activeFileTabId}
+            adjacentActive={
+              activeFileIndex < 0
+                ? undefined
+                : index === activeFileIndex - 1
+                  ? "before"
+                  : index === activeFileIndex + 1
+                    ? "after"
+                    : undefined
+            }
+            embedded
+            previewing={previewFileTabIds.has(tab.id)}
+            closeLabel={t("closeFileTab")}
+            closeText={t("close")}
+            closeOthersText={t("closeOthers")}
+            closeAllText={t("closeAll")}
+            sessionTabIds={sessionTabIds}
+            otherSessionTabIds={otherSessionTabIds}
+            isCoarsePointer={isCoarsePointer}
+            isTouchSorting={touchSortingTabId === tab.id}
+            onSwitch={switchFileTab}
+            onClose={closeFileTab}
+            onCloseOthers={closeOtherFileTabs}
+            onCloseAll={closeAllFileTabs}
+            onCloseBatch={handleCloseBatch}
+            onTouchSortingStart={setTouchSortingTabId}
+            onTouchSortingEnd={handleTouchSortingEnd}
+          />
+        )
+      })}
       {/* Trailing area: a drag spacer fills the leftover row (window-drag region)
           and, in fusion, a maximize/restore button sits flush right (it used to
           live in the file detail header). They are the group's own trailing
@@ -190,13 +324,23 @@ export function FileWorkspaceTabBar() {
             and squeeze this region, a grabbable window-drag gap always remains
             between the last tab and the maximize button. */}
         <div data-tauri-drag-region className="h-full min-w-10 flex-1" />
+        <FileTabsSessionPopover
+          groups={groups}
+          totalCount={fileTabs.length}
+          activeFileTabId={activeFileTabId}
+          previewFileTabIds={previewFileTabIds}
+          onSwitch={switchFileTab}
+          onCloseTab={closeFileTab}
+          onCloseBatch={handleCloseBatch}
+          onCloseAll={closeAllFileTabs}
+        />
         {mode === "fusion" && (
           <button
             type="button"
             onClick={toggleFilesMaximized}
             className={cn(
               STRIP_ICON_BTN,
-              "mr-1.5",
+              "mr-0.5",
               filesMaximized && "text-primary"
             )}
             aria-label={filesMaximized ? t("restore") : t("maximize")}
@@ -210,6 +354,16 @@ export function FileWorkspaceTabBar() {
             )}
           </button>
         )}
+        <button
+          type="button"
+          data-testid="file-tabs-close-all"
+          onClick={closeAllFileTabs}
+          className={cn(STRIP_ICON_BTN, "mr-1.5")}
+          aria-label={t("closeAllFileTabs")}
+          title={t("closeAllFileTabs")}
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
       </div>
     </Reorder.Group>
   )
@@ -345,6 +499,198 @@ function FileTabAddMenu() {
   )
 }
 
+function FileSessionPopoverRow({
+  tab,
+  active,
+  previewing,
+  closeLabel,
+  onSelect,
+  onClose,
+}: {
+  tab: FileWorkspaceTab
+  active: boolean
+  previewing: boolean
+  closeLabel: string
+  onSelect: () => void
+  onClose: () => void
+}) {
+  const label = useFileTabLabel(tab, previewing)
+  return (
+    <div
+      className={cn(
+        "group/row flex h-7 min-w-0 items-center gap-1 rounded-md px-1.5 text-xs",
+        active
+          ? "bg-accent text-foreground"
+          : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+      )}
+    >
+      <button
+        type="button"
+        title={label.displayHint}
+        onClick={onSelect}
+        className="flex min-w-0 flex-1 items-center gap-1.5 text-left outline-none"
+      >
+        <span className="shrink-0">
+          <FileTabIcon label={label} />
+        </span>
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate",
+            label.unloaded && "opacity-60"
+          )}
+        >
+          {label.displayTitle}
+          {label.isDirty ? " *" : ""}
+        </span>
+      </button>
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label={closeLabel}
+        title={closeLabel}
+        className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+      >
+        <X className="h-3 w-3" />
+      </button>
+    </div>
+  )
+}
+
+function FileTabsSessionPopover({
+  groups,
+  totalCount,
+  activeFileTabId,
+  previewFileTabIds,
+  onSwitch,
+  onCloseTab,
+  onCloseBatch,
+  onCloseAll,
+}: {
+  groups: readonly FileSessionGroup[]
+  totalCount: number
+  activeFileTabId: string | null
+  previewFileTabIds: ReadonlySet<string>
+  onSwitch: (tabId: string) => void
+  onCloseTab: (tabId: string) => void
+  onCloseBatch: (tabIds: readonly string[]) => void
+  onCloseAll: () => void
+}) {
+  const t = useTranslations("Folder.fileWorkspace")
+  const [open, setOpen] = useState(false)
+  const currentGroup = groups.find((g) => g.isCurrent) ?? null
+  const nonCurrentTabIds = currentGroup
+    ? groups
+        .filter((g) => g.key !== currentGroup.key)
+        .flatMap((g) => g.tabs.map((item) => item.id))
+    : []
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          data-testid="file-tabs-group-trigger"
+          aria-label={t("openFilesBySession", { count: totalCount })}
+          title={t("openFilesBySession", { count: totalCount })}
+          className={cn(
+            "flex h-7 shrink-0 items-center justify-center gap-1",
+            "self-start rounded-full px-2 text-xs text-muted-foreground",
+            "backdrop-blur-sm transition-colors hover:bg-foreground/10",
+            "hover:text-foreground mr-0.5"
+          )}
+        >
+          <Layers className="h-3.5 w-3.5" />
+          <span className="font-medium tabular-nums">{totalCount}</span>
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-80 gap-0 p-2.5">
+        <div className="mb-2 flex items-center gap-1.5">
+          <span className="min-w-0 flex-1 truncate text-xs font-semibold">
+            {t("openFilesBySession", { count: totalCount })}
+          </span>
+          {currentGroup && nonCurrentTabIds.length > 0 ? (
+            <button
+              type="button"
+              data-testid="file-tabs-keep-current"
+              onClick={() => {
+                onCloseBatch(nonCurrentTabIds)
+                setOpen(false)
+              }}
+              className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[0.6875rem] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              {t("keepCurrentSessionFiles")}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => {
+              onCloseAll()
+              setOpen(false)
+            }}
+            className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[0.6875rem] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            {t("closeAll")}
+          </button>
+        </div>
+        <div className="flex max-h-[60vh] flex-col gap-2 overflow-y-auto pr-0.5">
+          {groups.map((group) => (
+            <div
+              key={group.key}
+              data-testid="file-session-group"
+              className="rounded-lg border border-border/70 bg-muted/25 p-1.5"
+            >
+              <div className="mb-1 flex items-center gap-1 px-1">
+                <span
+                  className="min-w-0 flex-1 truncate text-[0.6875rem] font-medium text-foreground"
+                  title={group.title}
+                >
+                  {group.title}
+                </span>
+                {group.isCurrent ? (
+                  <span className="shrink-0 rounded bg-primary/15 px-1 text-[0.625rem] font-medium text-primary">
+                    {t("currentSessionBadge")}
+                  </span>
+                ) : null}
+                <span className="shrink-0 text-[0.6875rem] text-muted-foreground tabular-nums">
+                  ({group.tabs.length})
+                </span>
+                <button
+                  type="button"
+                  data-testid="close-file-session-group"
+                  aria-label={t("closeSessionGroup")}
+                  title={t("closeSessionGroup")}
+                  onClick={() =>
+                    onCloseBatch(group.tabs.map((item) => item.id))
+                  }
+                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+              <div className="space-y-0.5">
+                {group.tabs.map((item) => (
+                  <FileSessionPopoverRow
+                    key={item.id}
+                    tab={item}
+                    active={item.id === activeFileTabId}
+                    previewing={previewFileTabIds.has(item.id)}
+                    closeLabel={t("closeFileTab")}
+                    onSelect={() => {
+                      onSwitch(item.id)
+                      setOpen(false)
+                    }}
+                    onClose={() => onCloseTab(item.id)}
+                  />
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </PopoverContent>
+    </Popover>
+  )
+}
+
 interface FileWorkspaceTabItemProps {
   tab: FileWorkspaceTab
   active: boolean
@@ -360,12 +706,15 @@ interface FileWorkspaceTabItemProps {
   closeText: string
   closeOthersText: string
   closeAllText: string
+  sessionTabIds: readonly string[]
+  otherSessionTabIds: readonly string[]
   isCoarsePointer: boolean
   isTouchSorting: boolean
   onSwitch: (tabId: string) => void
   onClose: (tabId: string) => void
   onCloseOthers: (tabId: string) => void
   onCloseAll: () => void
+  onCloseBatch: (tabIds: readonly string[]) => void
   onTouchSortingStart: (tabId: string) => void
   onTouchSortingEnd: () => void
 }
@@ -380,15 +729,19 @@ const FileWorkspaceTabItem = memo(function FileWorkspaceTabItem({
   closeText,
   closeOthersText,
   closeAllText,
+  sessionTabIds,
+  otherSessionTabIds,
   isCoarsePointer,
   isTouchSorting,
   onSwitch,
   onClose,
   onCloseOthers,
   onCloseAll,
+  onCloseBatch,
   onTouchSortingStart,
   onTouchSortingEnd,
 }: FileWorkspaceTabItemProps) {
+  const t = useTranslations("Folder.fileWorkspace")
   const label = useFileTabLabel(tab, previewing)
   const { displayTitle, displayHint, isDirty, unloaded } = label
 
@@ -544,6 +897,23 @@ const FileWorkspaceTabItem = memo(function FileWorkspaceTabItem({
           <ContextMenuItem onSelect={() => onCloseOthers(tab.id)}>
             {closeOthersText}
           </ContextMenuItem>
+          {sessionTabIds.length > 0 && (
+            <>
+              <ContextMenuSeparator />
+              <ContextMenuItem onSelect={() => onCloseBatch(sessionTabIds)}>
+                {t("closeSessionFilesMenu", { count: sessionTabIds.length })}
+              </ContextMenuItem>
+              {otherSessionTabIds.length > 0 && (
+                <ContextMenuItem
+                  onSelect={() => onCloseBatch(otherSessionTabIds)}
+                >
+                  {t("closeOtherSessionFilesMenu", {
+                    count: otherSessionTabIds.length,
+                  })}
+                </ContextMenuItem>
+              )}
+            </>
+          )}
           <ContextMenuSeparator />
           <ContextMenuItem onSelect={onCloseAll}>
             {closeAllText}

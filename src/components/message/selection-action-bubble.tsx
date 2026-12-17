@@ -20,6 +20,7 @@ import {
 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { extractSelectionText } from "@/lib/selection-text"
 import { cn, copyTextToClipboard } from "@/lib/utils"
 
 /** Vertical gap between the selection box and the bubble. */
@@ -250,7 +251,7 @@ export function SelectionActionBubble({
     // lives in another tab / the composer) has a common ancestor above the
     // container, so it is correctly rejected.
     if (!container.contains(range.commonAncestorContainer)) return NO_SELECTION
-    const text = selection.toString()
+    const text = extractSelectionText(selection, range)
     if (!text.trim()) return NO_SELECTION
     const from = elementOf(range.startContainer)?.closest(CHECK_SELECTOR)
     const to = elementOf(range.endContainer)?.closest(CHECK_SELECTOR)

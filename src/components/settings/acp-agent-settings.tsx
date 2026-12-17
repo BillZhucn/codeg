@@ -12532,6 +12532,7 @@ base_url = "https://api.openai.com/v1"`}
                       )
                     }
                     onSaved={refreshAgents}
+                    onAffectedSessions={reportAffectedSessions}
                   />
                 ) : selectedAgent.agent_type === "grok" ? (
                   <AgentPanelGroup

@@ -39,6 +39,33 @@ export interface PermissionInputField {
   multiline: boolean
 }
 
+export interface AntigravityAutoReviewInfo {
+  decision: string | null
+  mode: string | null
+  trigger: string | null
+}
+
+export interface HighRiskGuardInfo {
+  code: string | null
+  reason: string
+}
+
+export type AntigravityRuleLabelKind =
+  | "subcommand"
+  | "command"
+  | "exact"
+  | "mcp_tool"
+  | "mcp_server"
+  | "file"
+  | "directory"
+  | "url"
+  | "url_host"
+
+export interface AntigravityRuleSuggestion {
+  rule: string
+  labelKind: AntigravityRuleLabelKind
+}
+
 export interface ParsedPermissionToolCall {
   title: string
   /**
@@ -106,13 +133,98 @@ export interface ParsedPermissionToolCall {
    * The card keeps the whole request's JSON one click away beside it.
    */
   inputFields: PermissionInputField[]
+  /**
+   * Parameters of the input that are not already shown verbatim by the
+   * structured sections above, so structured cards (command/diff/plan/web)
+   * never silently drop extra flags such as `BypassSandbox` or `StartLine`.
+   */
+  extraInputFields: PermissionInputField[]
   /** The agent's one-line account of the call (Antigravity's `_meta.prompt`). */
   inputNote: string | null
+  /** Antigravity 1.5.25+ `_meta.antigravity.autoReview` decision/mode/trigger. */
+  autoReview: AntigravityAutoReviewInfo | null
+  /** Codeg built-in high-risk guard notice (`_meta.codeg.highRiskGuard`). */
+  highRiskGuard: HighRiskGuardInfo | null
   jsonPreview: string
 }
 
 /** Claude Code's name for a sandbox's network request (see `networkHost`). */
 const SANDBOX_NETWORK_TOOL = "SandboxNetworkAccess"
+
+const COMMAND_DIRECT_KEYS = [
+  "command",
+  "commandLine",
+  "command_line",
+  "CommandLine",
+  "cmd",
+  "script",
+  "args",
+  "argv",
+  "command_args",
+] as const
+
+const CWD_KEYS = [
+  "cwd",
+  "Cwd",
+  "workdir",
+  "working_dir",
+  "working_directory",
+  "workingDirectory",
+] as const
+
+const HEADING_LABEL_KEYS = [
+  "description",
+  "Description",
+  "toolSummary",
+  "toolAction",
+] as const
+
+const FILE_PATH_KEYS = [
+  "file_path",
+  "filePath",
+  "path",
+  "Path",
+  "notebook_path",
+  "target_file",
+  "targetFile",
+  "TargetFile",
+] as const
+
+const DIRECT_EDIT_TEXT_KEYS = [
+  "old_string",
+  "oldString",
+  "old_text",
+  "oldText",
+  "new_string",
+  "newString",
+  "new_text",
+  "newText",
+  "content",
+  "text",
+  "new_source",
+  "start_line",
+  "_start_line",
+] as const
+
+const EXPLICIT_DIFF_KEYS = [
+  "patch",
+  "diff",
+  "unified_diff",
+  "unifiedDiff",
+] as const
+
+const PLAN_LIST_KEYS = ["plan", "entries", "steps", "todos"] as const
+const ALLOWED_PROMPTS_KEYS = ["allowedPrompts", "allowed_prompts"] as const
+const MODE_TARGET_KEYS = [
+  "mode_id",
+  "modeId",
+  "target_mode",
+  "targetMode",
+] as const
+
+function isKeyInList(list: readonly string[], key: string): boolean {
+  return list.includes(key)
+}
 
 function asObject(value: unknown): ObjectLike | null {
   if (!value) return null
@@ -134,7 +246,10 @@ function asArray(value: unknown): unknown[] | null {
   return Array.isArray(value) ? value : null
 }
 
-function pickValue(record: ObjectLike | null, keys: string[]): unknown {
+function pickValue(
+  record: ObjectLike | null,
+  keys: readonly string[]
+): unknown {
   if (!record) return null
   for (const key of keys) {
     if (!(key in record)) continue
@@ -144,7 +259,10 @@ function pickValue(record: ObjectLike | null, keys: string[]): unknown {
   return null
 }
 
-function pickString(record: ObjectLike | null, keys: string[]): string | null {
+function pickString(
+  record: ObjectLike | null,
+  keys: readonly string[]
+): string | null {
   const value = pickValue(record, keys)
   if (typeof value !== "string") return null
   const trimmed = value.trim()
@@ -408,15 +526,7 @@ function extractCommandFromUnknownValue(
   if (typeof value !== "object") return null
   const obj = value as ObjectLike
 
-  const directKeys = [
-    "command",
-    "cmd",
-    "script",
-    "args",
-    "argv",
-    "command_args",
-  ]
-  for (const key of directKeys) {
+  for (const key of COMMAND_DIRECT_KEYS) {
     const direct = extractCommandFromUnknownValue(obj[key], depth + 1, true)
     if (direct) return direct
   }
@@ -446,12 +556,9 @@ function extractDiffPreview(
 ): string | null {
   const candidates: unknown[] = [rawInput]
   if (rawInputObj) {
-    candidates.push(
-      rawInputObj.patch,
-      rawInputObj.diff,
-      rawInputObj.unified_diff,
-      rawInputObj.unifiedDiff
-    )
+    for (const key of EXPLICIT_DIFF_KEYS) {
+      candidates.push(rawInputObj[key])
+    }
   }
 
   for (const candidate of candidates) {
@@ -530,12 +637,14 @@ function parseChangeRecord(
   }
 }
 
-function extractRawInputFileChanges(
-  rawInputObj: ObjectLike | null
-): PermissionFileChange[] {
-  if (!rawInputObj) return []
+function extractRawInputFileChanges(rawInputObj: ObjectLike | null): {
+  changes: PermissionFileChange[]
+  hasDirectFileChange: boolean
+} {
+  if (!rawInputObj) return { changes: [], hasDirectFileChange: false }
 
   const changes: PermissionFileChange[] = []
+  let hasDirectFileChange = false
   const byChangesObject = asObject(rawInputObj.changes)
   if (byChangesObject) {
     for (const [path, value] of Object.entries(byChangesObject)) {
@@ -544,15 +653,7 @@ function extractRawInputFileChanges(
     }
   }
 
-  const directPath =
-    pickString(rawInputObj, [
-      "file_path",
-      "filePath",
-      "path",
-      "notebook_path",
-      "target_file",
-      "targetFile",
-    ]) ?? null
+  const directPath = pickString(rawInputObj, FILE_PATH_KEYS) ?? null
 
   if (directPath) {
     const oldText =
@@ -575,6 +676,7 @@ function extractRawInputFileChanges(
 
     if (oldText || newText || changes.length === 0) {
       const rawSl = rawInputObj._start_line ?? rawInputObj.start_line
+      hasDirectFileChange = true
       changes.push({
         path: directPath,
         oldText,
@@ -585,7 +687,7 @@ function extractRawInputFileChanges(
     }
   }
 
-  return changes
+  return { changes, hasDirectFileChange }
 }
 
 /** The line between two hunks of one file (`HUNK_SEPARATOR` in Rust). */
@@ -767,12 +869,7 @@ function parsePlanEntries(
 ): PermissionPlanEntry[] {
   if (!rawInputObj) return []
 
-  const candidates = [
-    pickValue(rawInputObj, ["plan"]),
-    pickValue(rawInputObj, ["entries"]),
-    pickValue(rawInputObj, ["steps"]),
-    pickValue(rawInputObj, ["todos"]),
-  ]
+  const candidates = PLAN_LIST_KEYS.map((key) => pickValue(rawInputObj, [key]))
 
   for (const candidate of candidates) {
     const list = asArray(candidate)
@@ -805,9 +902,7 @@ function parseAllowedPrompts(
   rawInputObj: ObjectLike | null
 ): PermissionAllowedPrompt[] {
   if (!rawInputObj) return []
-  const list = asArray(
-    pickValue(rawInputObj, ["allowedPrompts", "allowed_prompts"])
-  )
+  const list = asArray(pickValue(rawInputObj, ALLOWED_PROMPTS_KEYS))
   if (!list || list.length === 0) return []
 
   const prompts: PermissionAllowedPrompt[] = []
@@ -847,9 +942,207 @@ function shellCommandLabel(
   rawInputObj: ObjectLike | null,
   command: string
 ): string | null {
-  const label = pickString(rawInputObj, ["description"])
-  if (!label || label === command) return null
-  return label.slice(0, MAX_HEADING_CHARS)
+  for (const key of HEADING_LABEL_KEYS) {
+    const label = pickString(rawInputObj, [key])
+    if (label && label !== command) {
+      return label.slice(0, MAX_HEADING_CHARS)
+    }
+  }
+  return null
+}
+
+interface CollectExtraInputFieldsParams {
+  rawInputObj: ObjectLike | null
+  inputFields: PermissionInputField[]
+  displayedHeading: string
+  networkHost: string | null
+  command: string | null
+  cwd: string | null
+  combinedChanges: PermissionFileChange[]
+  rawInputHasDirectFileChange: boolean
+  contentDiffChanges: PermissionFileChange[]
+  explicitDiffPreview: string | null
+  diffPreview: string | null
+  planEntries: PermissionPlanEntry[]
+  planExplanation: string | null
+  planMarkdown: string | null
+  allowedPrompts: PermissionAllowedPrompt[]
+  modeTarget: string | null
+  url: string | null
+  query: string | null
+  prompt: string | null
+}
+
+function collectExtraInputFields({
+  rawInputObj,
+  inputFields,
+  displayedHeading,
+  networkHost,
+  command,
+  cwd,
+  combinedChanges,
+  rawInputHasDirectFileChange,
+  contentDiffChanges,
+  explicitDiffPreview,
+  diffPreview,
+  planEntries,
+  planExplanation,
+  planMarkdown,
+  allowedPrompts,
+  modeTarget,
+  url,
+  query,
+  prompt,
+}: CollectExtraInputFieldsParams): PermissionInputField[] {
+  if (inputFields.length === 0) return []
+
+  const consumedCommandKey =
+    command !== null && rawInputObj
+      ? (COMMAND_DIRECT_KEYS.find(
+          (key) =>
+            key in rawInputObj &&
+            extractCommandFromUnknownValue(rawInputObj[key], 1, true) ===
+              command
+        ) ?? null)
+      : null
+
+  const renderedFilePaths = new Set(combinedChanges.map((c) => c.path.trim()))
+  const hasChangesObject = asObject(rawInputObj?.changes) !== null
+  const headingTrimmed = displayedHeading.trim()
+  const hasWeb = url !== null || query !== null
+
+  return inputFields.filter((field) => {
+    const topKey = field.path[0]
+    const lastKey = field.path[field.path.length - 1]
+    const isTopLevel = field.path.length === 1
+    const trimmedValue = field.value.trim()
+
+    if (
+      isTopLevel &&
+      isKeyInList(HEADING_LABEL_KEYS, topKey) &&
+      ((headingTrimmed !== "" && trimmedValue === headingTrimmed) ||
+        (command !== null && trimmedValue === command))
+    ) {
+      return false
+    }
+
+    if (
+      networkHost !== null &&
+      isTopLevel &&
+      topKey === "host" &&
+      trimmedValue === networkHost
+    ) {
+      return false
+    }
+
+    if (command !== null) {
+      if (isTopLevel && topKey === consumedCommandKey) return false
+      if (
+        consumedCommandKey === null &&
+        field.path.length > 1 &&
+        isKeyInList(COMMAND_DIRECT_KEYS, lastKey) &&
+        trimmedValue === command
+      ) {
+        return false
+      }
+    }
+
+    if (
+      command !== null &&
+      cwd !== null &&
+      isTopLevel &&
+      isKeyInList(CWD_KEYS, topKey) &&
+      trimmedValue === cwd
+    ) {
+      return false
+    }
+
+    if (combinedChanges.length > 0) {
+      if (
+        isTopLevel &&
+        isKeyInList(FILE_PATH_KEYS, topKey) &&
+        renderedFilePaths.has(trimmedValue)
+      ) {
+        return false
+      }
+
+      if (diffPreview !== null) {
+        if (
+          explicitDiffPreview !== null &&
+          isTopLevel &&
+          isKeyInList(EXPLICIT_DIFF_KEYS, topKey) &&
+          looksLikeDiffPayload(field.value)
+        ) {
+          return false
+        }
+        if (hasChangesObject && topKey === "changes") {
+          return false
+        }
+        if (
+          rawInputHasDirectFileChange &&
+          isTopLevel &&
+          isKeyInList(DIRECT_EDIT_TEXT_KEYS, topKey)
+        ) {
+          return false
+        }
+        if (contentDiffChanges.length > 0) {
+          if (isTopLevel && (topKey === "Edits" || topKey === "edits")) {
+            return false
+          }
+          if (
+            isTopLevel &&
+            (topKey === "Content" ||
+              topKey === "content" ||
+              topKey === "Target" ||
+              topKey === "Replacement") &&
+            contentDiffChanges.some(
+              (c) =>
+                c.newText.trim() === trimmedValue ||
+                c.oldText.trim() === trimmedValue
+            )
+          ) {
+            return false
+          }
+          if (isTopLevel && topKey === "_start_line") {
+            return false
+          }
+        }
+      }
+    }
+
+    if (isTopLevel) {
+      if (planEntries.length > 0 && isKeyInList(PLAN_LIST_KEYS, topKey)) {
+        return false
+      }
+      if (planMarkdown !== null && topKey === "plan") return false
+      if (planExplanation !== null && topKey === "explanation") return false
+      if (
+        allowedPrompts.length > 0 &&
+        isKeyInList(ALLOWED_PROMPTS_KEYS, topKey)
+      ) {
+        return false
+      }
+      if (modeTarget !== null && isKeyInList(MODE_TARGET_KEYS, topKey)) {
+        return false
+      }
+      if (url !== null && topKey === "url" && trimmedValue === url) {
+        return false
+      }
+      if (query !== null && topKey === "query" && trimmedValue === query) {
+        return false
+      }
+      if (
+        hasWeb &&
+        prompt !== null &&
+        topKey === "prompt" &&
+        trimmedValue === prompt
+      ) {
+        return false
+      }
+    }
+
+    return true
+  })
 }
 
 function formatFallbackTitle(kind: string): string {
@@ -891,21 +1184,13 @@ export function parsePermissionToolCall(
     extractCommandFromUnknownValue(toolCallObj)
 
   const cwd =
-    pickString(rawInputObj, [
-      "cwd",
-      "workdir",
-      "working_directory",
-      "workingDirectory",
-    ]) ??
-    pickString(toolCallObj, [
-      "cwd",
-      "workdir",
-      "working_directory",
-      "workingDirectory",
-    ])
+    pickString(rawInputObj, CWD_KEYS) ?? pickString(toolCallObj, CWD_KEYS)
 
   const explicitDiffPreview = extractDiffPreview(rawInputValue, rawInputObj)
-  const rawInputFileChanges = extractRawInputFileChanges(rawInputObj)
+  const {
+    changes: rawInputFileChanges,
+    hasDirectFileChange: rawInputHasDirectFileChange,
+  } = extractRawInputFileChanges(rawInputObj)
   const contentDiffChanges = extractContentDiffChanges(toolCallObj)
   const locationPaths = collectLocationPaths(toolCallObj)
   const diffPaths = collectDiffPaths(explicitDiffPreview)
@@ -961,13 +1246,7 @@ export function parsePermissionToolCall(
 
   const allowedPrompts = parseAllowedPrompts(rawInputObj)
 
-  const modeTarget =
-    pickString(rawInputObj, [
-      "mode_id",
-      "modeId",
-      "target_mode",
-      "targetMode",
-    ]) ?? null
+  const modeTarget = pickString(rawInputObj, MODE_TARGET_KEYS) ?? null
 
   const url =
     pickString(rawInputObj, ["url"]) ?? pickString(toolCallObj, ["url"])
@@ -1017,7 +1296,9 @@ export function parsePermissionToolCall(
   const description =
     metaHeading !== null && command !== null && metaHeading === command
       ? (shellCommandLabel(rawInputObj, command) ?? metaHeading)
-      : metaHeading
+      : metaHeading === null && command !== null && title === command
+        ? shellCommandLabel(rawInputObj, command)
+        : metaHeading
 
   // Why the agent needs this approval, in its own words. codex-acp ≥1.7.0 puts
   // Codex's `reason` here; before 1.7.0 the same sentence WAS `toolCall.title`,
@@ -1043,6 +1324,32 @@ export function parsePermissionToolCall(
       ? pickString(rawInputObj, ["host"])
       : null
 
+  const autoReview = parseAntigravityAutoReview(metaObj)
+  const highRiskGuard = parseHighRiskGuard(metaObj)
+  const inputFields = collectInputFields(rawInputObj)
+  const displayedHeading = networkHost ? "" : (description ?? title)
+  const extraInputFields = collectExtraInputFields({
+    rawInputObj,
+    inputFields,
+    displayedHeading,
+    networkHost,
+    command,
+    cwd,
+    combinedChanges,
+    rawInputHasDirectFileChange,
+    contentDiffChanges,
+    explicitDiffPreview,
+    diffPreview,
+    planEntries,
+    planExplanation,
+    planMarkdown,
+    allowedPrompts,
+    modeTarget,
+    url,
+    query,
+    prompt,
+  })
+
   return {
     title,
     description,
@@ -1065,8 +1372,11 @@ export function parsePermissionToolCall(
     query,
     prompt,
     contentText,
-    inputFields: collectInputFields(rawInputObj),
+    inputFields,
+    extraInputFields,
     inputNote: pickString(metaObj, ["prompt"]),
+    autoReview,
+    highRiskGuard,
     jsonPreview: stringifyJson(toolCallObj ?? toolCall),
   }
 }
@@ -1220,4 +1530,476 @@ export function parsePermissionOptionChanges(
     })
   }
   return out
+}
+
+function parseAntigravityAutoReview(
+  metaObj: ObjectLike | null
+): AntigravityAutoReviewInfo | null {
+  const antigravity = asObject(pickValue(metaObj, ["antigravity"]))
+  const autoReview = asObject(pickValue(antigravity, ["autoReview"]))
+  if (!autoReview) return null
+
+  const cap = (value: string | null) =>
+    value ? value.slice(0, MAX_PERMISSION_CHANGE_CHARS) : null
+  const decision = cap(pickString(autoReview, ["decision"]))
+  const mode = cap(pickString(autoReview, ["mode"]))
+  const trigger = cap(
+    pickString(autoReview, ["trigger", "reason", "explanation"])
+  )
+  if (!decision && !mode && !trigger) return null
+  return { decision, mode, trigger }
+}
+
+function parseHighRiskGuard(
+  metaObj: ObjectLike | null
+): HighRiskGuardInfo | null {
+  const codeg = asObject(pickValue(metaObj, ["codeg"]))
+  const guard = asObject(pickValue(codeg, ["highRiskGuard"]))
+  if (!guard) return null
+  const reason = pickString(guard, ["reason", "message"])
+  const code = pickString(guard, ["code"])
+  if (!reason && !code) return null
+  return {
+    code: code ?? null,
+    reason: (reason ?? code ?? "").slice(0, MAX_PERMISSION_CHANGE_CHARS),
+  }
+}
+
+const SUBCOMMAND_CLIS = new Set([
+  "git",
+  "cargo",
+  "pnpm",
+  "npm",
+  "yarn",
+  "gh",
+  "docker",
+  "kubectl",
+  "go",
+  "rustup",
+  "pip",
+  "uv",
+  "python",
+  "python3",
+  "agy",
+])
+
+function sanitizeRuleArg(value: string): string | null {
+  const singleLine = value.trim()
+  if (
+    !singleLine ||
+    singleLine.includes("\n") ||
+    singleLine.includes("\r") ||
+    singleLine.includes(")")
+  ) {
+    return null
+  }
+  return singleLine
+}
+
+function commandBaseName(token: string): string {
+  const normalized = token.replace(/\\/g, "/")
+  const base = normalized.split("/").pop() ?? normalized
+  return base.replace(/\.(exe|cmd|bat)$/i, "")
+}
+
+function extractMcpRuleTarget(
+  toolCallObj: ObjectLike | null,
+  rawInputObj: ObjectLike | null,
+  normalizedKind: string
+): string | null {
+  const serverName = pickString(rawInputObj, [
+    "ServerName",
+    "serverName",
+    "server_name",
+  ])
+  const toolName = pickString(rawInputObj, [
+    "ToolName",
+    "toolName",
+    "tool_name",
+  ])
+  if (serverName && toolName) {
+    const safeServer = sanitizeRuleArg(serverName)
+    const safeTool = sanitizeRuleArg(toolName)
+    return safeServer && safeTool ? `${safeServer}/${safeTool}` : null
+  }
+
+  const isMcpCandidateKind =
+    normalizedKind === "other" ||
+    normalizedKind === "tool" ||
+    normalizedKind === "mcp" ||
+    normalizedKind === "execute"
+
+  if (!isMcpCandidateKind) return null
+
+  const metaObj = asObject(pickValue(toolCallObj, ["_meta"]))
+  const candidates = [
+    pickString(asObject(pickValue(metaObj, ["claudeCode"])), ["toolName"]),
+    pickString(asObject(pickValue(metaObj, ["permission"])), ["title"]),
+    pickString(toolCallObj, ["title", "tool_name", "toolName", "name"]),
+  ].filter((c): c is string => Boolean(c))
+
+  for (const rawCandidate of candidates) {
+    const stripped = rawCandidate.replace(/^run\s+/i, "").trim()
+    const claudeMatch = stripped.match(
+      /^mcp__([a-zA-Z0-9._-]+)__([a-zA-Z0-9._-]+)$/
+    )
+    if (claudeMatch) {
+      return `${claudeMatch[1]}/${claudeMatch[2]}`
+    }
+    const agyMatch = stripped.match(
+      /^mcp_([a-zA-Z0-9._-]+?)_([a-zA-Z0-9][a-zA-Z0-9._-]*)$/
+    )
+    if (agyMatch) {
+      return `${agyMatch[1]}/${agyMatch[2]}`
+    }
+    if (normalizedKind !== "execute") {
+      const colonMatch = stripped.match(
+        /^([a-zA-Z0-9._-]+):\s*([a-zA-Z0-9._-]+)$/
+      )
+      if (colonMatch) {
+        return `${colonMatch[1]}/${colonMatch[2]}`
+      }
+      const hyphenServerMatch = stripped.match(
+        /^([a-zA-Z0-9._-]+-[a-zA-Z0-9._-]+)_([a-zA-Z0-9._-]+)$/
+      )
+      if (hyphenServerMatch) {
+        return `${hyphenServerMatch[1]}/${hyphenServerMatch[2]}`
+      }
+    }
+  }
+  return null
+}
+
+function tokenizeShellWords(command: string): {
+  tokens: string[]
+  quoted: boolean[]
+} {
+  const tokens: string[] = []
+  const quoted: boolean[] = []
+  let i = 0
+  while (i < command.length) {
+    while (i < command.length && /\s/.test(command[i])) i += 1
+    if (i >= command.length) break
+    const quote = command[i] === '"' || command[i] === "'" ? command[i] : null
+    quoted.push(quote !== null)
+    let token = ""
+    if (quote) {
+      i += 1
+      while (i < command.length) {
+        if (quote === '"' && command[i] === "\\" && command[i + 1] === '"') {
+          token += '"'
+          i += 2
+          continue
+        }
+        if (quote === "'" && command[i] === "'" && command[i + 1] === "'") {
+          token += "'"
+          i += 2
+          continue
+        }
+        if (command[i] === quote) {
+          i += 1
+          break
+        }
+        token += command[i]
+        i += 1
+      }
+    } else {
+      while (i < command.length && !/\s/.test(command[i])) {
+        token += command[i]
+        i += 1
+      }
+    }
+    if (token) tokens.push(token)
+  }
+  return { tokens, quoted }
+}
+
+function hasUnquotedShellMetachars(command: string): boolean {
+  let inSingle = false
+  let inDouble = false
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]
+    if (inSingle) {
+      if (ch === "'") inSingle = false
+      continue
+    }
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < command.length) {
+        i += 1
+        continue
+      }
+      if (ch === '"') {
+        inDouble = false
+      } else if (ch === "`" || (ch === "$" && command[i + 1] === "(")) {
+        return true
+      }
+      continue
+    }
+    if (ch === "'") {
+      inSingle = true
+    } else if (ch === '"') {
+      inDouble = true
+    } else if (
+      ch === ";" ||
+      ch === "|" ||
+      ch === "&" ||
+      ch === ">" ||
+      ch === "<" ||
+      ch === "`" ||
+      ch === "\n" ||
+      ch === "\r"
+    ) {
+      return true
+    } else if (ch === "$" && command[i + 1] === "(") {
+      return true
+    } else if (ch === "\\" && i + 1 < command.length) {
+      i += 1
+    }
+  }
+  return false
+}
+
+function unwrapSingleShellWrapper(command: string): string | null {
+  const trimmed = command.trim()
+  if (!trimmed) return null
+  const { tokens, quoted } = tokenizeShellWords(trimmed)
+  if (tokens.length < 3) return null
+  const exe = commandBaseName(tokens[0]).toLowerCase()
+  let payloadIdx = -1
+
+  if (exe === "pwsh" || exe === "powershell") {
+    let idx = 1
+    while (idx < tokens.length) {
+      const flag = tokens[idx].toLowerCase()
+      if (flag === "-command" || flag === "-c") {
+        payloadIdx = idx + 1
+        break
+      }
+      if (
+        flag === "-executionpolicy" ||
+        flag === "-ep" ||
+        flag === "-inputformat" ||
+        flag === "-outputformat"
+      ) {
+        idx += 2
+        continue
+      }
+      if (flag.startsWith("-")) {
+        idx += 1
+        continue
+      }
+      return null
+    }
+  } else if (exe === "cmd") {
+    let idx = 1
+    while (idx < tokens.length) {
+      const flag = tokens[idx].toLowerCase()
+      if (flag === "/c" || flag === "/k") {
+        payloadIdx = idx + 1
+        break
+      }
+      if (flag.startsWith("/")) {
+        idx += 1
+        continue
+      }
+      return null
+    }
+  } else if (exe === "sh" || exe === "bash" || exe === "zsh") {
+    let idx = 1
+    while (idx < tokens.length) {
+      const flag = tokens[idx]
+      if (flag === "-c" || flag === "-lc") {
+        payloadIdx = idx + 1
+        break
+      }
+      if (flag.startsWith("-")) {
+        idx += 1
+        continue
+      }
+      return null
+    }
+  }
+
+  if (payloadIdx < 0 || payloadIdx >= tokens.length) return null
+  if (quoted[payloadIdx]) {
+    if (payloadIdx + 1 !== tokens.length) return null
+    return tokens[payloadIdx].trim() || null
+  }
+  return tokens.slice(payloadIdx).join(" ").trim() || null
+}
+
+function unwrapCommandForSuggestion(command: string): string {
+  let current = command.trim()
+  for (let i = 0; i < 2; i += 1) {
+    const inner = unwrapSingleShellWrapper(current)
+    if (!inner) break
+    current = inner
+  }
+  return current
+}
+
+function pushUniqueSuggestion(
+  out: AntigravityRuleSuggestion[],
+  seen: Set<string>,
+  rule: string,
+  labelKind: AntigravityRuleLabelKind
+) {
+  if (!rule || seen.has(rule)) return
+  seen.add(rule)
+  out.push({ rule, labelKind })
+}
+
+/**
+ * Suggest ordered multi-granularity Antigravity permission rules for a tool
+ * call (recommended rule first), safely unwrapping single-command shell
+ * wrappers and refusing chained commands.
+ */
+export function suggestAntigravityPermissionRules(
+  toolCall: unknown,
+  parsed?: ParsedPermissionToolCall
+): AntigravityRuleSuggestion[] {
+  const resolved = parsed ?? parsePermissionToolCall(toolCall)
+  const toolCallObj = asObject(toolCall)
+  const rawInputValue =
+    pickValue(toolCallObj, [
+      "rawInput",
+      "raw_input",
+      "input",
+      "arguments",
+      "params",
+      "payload",
+    ]) ?? null
+  const rawInputObj = asObject(rawInputValue)
+  const out: AntigravityRuleSuggestion[] = []
+  const seen = new Set<string>()
+
+  if (!resolved.command && resolved.fileChanges.length === 0) {
+    const mcpTarget = extractMcpRuleTarget(
+      toolCallObj,
+      rawInputObj,
+      resolved.normalizedKind
+    )
+    if (mcpTarget) {
+      pushUniqueSuggestion(out, seen, `mcp(${mcpTarget})`, "mcp_tool")
+      const slash = mcpTarget.indexOf("/")
+      if (slash > 0) {
+        pushUniqueSuggestion(
+          out,
+          seen,
+          `mcp(${mcpTarget.slice(0, slash)}/*)`,
+          "mcp_server"
+        )
+      }
+      return out
+    }
+  }
+
+  if (resolved.command) {
+    const rawTrimmed = resolved.command.trim()
+    if (!rawTrimmed || hasUnquotedShellMetachars(rawTrimmed)) {
+      return out
+    }
+    const effective = unwrapCommandForSuggestion(rawTrimmed)
+    if (
+      !effective ||
+      effective.includes("\n") ||
+      effective.includes("\r") ||
+      hasUnquotedShellMetachars(effective)
+    ) {
+      return out
+    }
+    const { tokens, quoted } = tokenizeShellWords(effective)
+    const first = tokens[0] ? commandBaseName(tokens[0]) : ""
+    if (
+      first &&
+      !/[;|&><$`"'()]/.test(first) &&
+      sanitizeRuleArg(first) !== null
+    ) {
+      const second = tokens[1]
+      const secondQuoted = quoted[1] ?? false
+      if (
+        SUBCOMMAND_CLIS.has(first.toLowerCase()) &&
+        second &&
+        !secondQuoted &&
+        !second.startsWith("-") &&
+        /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(second)
+      ) {
+        pushUniqueSuggestion(
+          out,
+          seen,
+          `command(${first} ${second})`,
+          "subcommand"
+        )
+      }
+      pushUniqueSuggestion(out, seen, `command(${first})`, "command")
+      const rest = effective.slice(tokens[0].length).trim()
+      const normalizedExact = rest ? `${first} ${rest}` : first
+      const safeExact = sanitizeRuleArg(normalizedExact)
+      if (safeExact && tokens.length > 1) {
+        pushUniqueSuggestion(out, seen, `command(${safeExact})`, "exact")
+      }
+      return out
+    }
+  }
+
+  const filePath =
+    resolved.fileChanges[0]?.path ??
+    collectLocationPaths(toolCallObj)[0] ??
+    pickString(rawInputObj, FILE_PATH_KEYS)
+  if (filePath) {
+    const safePath = sanitizeRuleArg(filePath.replace(/\\/g, "/"))
+    if (safePath) {
+      const action =
+        resolved.normalizedKind === "read"
+          ? "read_file"
+          : resolved.normalizedKind === "edit" ||
+              resolved.normalizedKind === "write" ||
+              resolved.normalizedKind === "delete" ||
+              resolved.normalizedKind === "move"
+            ? "write_file"
+            : null
+      if (action) {
+        pushUniqueSuggestion(out, seen, `${action}(${safePath})`, "file")
+        const lastSlash = safePath.lastIndexOf("/")
+        if (lastSlash > 0) {
+          const parent = safePath.slice(0, lastSlash + 1)
+          const isWindowsDriveRoot = /^[a-zA-Z]:\/$/.test(parent)
+          if (!isWindowsDriveRoot && parent !== "/") {
+            pushUniqueSuggestion(out, seen, `${action}(${parent})`, "directory")
+          }
+        }
+        return out
+      }
+    }
+  }
+
+  if (resolved.url) {
+    const safeUrl = sanitizeRuleArg(resolved.url)
+    if (safeUrl) {
+      pushUniqueSuggestion(out, seen, `read_url(${safeUrl})`, "url")
+      try {
+        const host = sanitizeRuleArg(new URL(resolved.url).hostname)
+        if (host) {
+          pushUniqueSuggestion(out, seen, `read_url(${host})`, "url_host")
+        }
+      } catch {
+        // Ignore unparseable URL when suggesting host rule.
+      }
+      return out
+    }
+  }
+
+  return out
+}
+
+/**
+ * Suggest a generalized Antigravity permission rule (`command(...)`, `mcp(...)`,
+ * `read_file(...)`, `write_file(...)`, `read_url(...)`) from a permission request's
+ * tool call so the user can review and persist it in one click.
+ */
+export function suggestAntigravityPermissionRule(
+  toolCall: unknown,
+  parsed?: ParsedPermissionToolCall
+): string | null {
+  return suggestAntigravityPermissionRules(toolCall, parsed)[0]?.rule ?? null
 }

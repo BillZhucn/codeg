@@ -449,6 +449,8 @@ describe("SessionDetailsTab", () => {
     expect(lastInsightsProps()).toEqual({
       conversationId: 7,
       dbConversationId: 7,
+      agentType: "claude_code",
+      externalId: "ext-abc",
       // A question asked from the panel starts on the conversation's agent,
       // in its folder.
       askTarget: {

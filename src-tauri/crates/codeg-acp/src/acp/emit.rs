@@ -123,8 +123,27 @@ where
     stream.send(Arc::clone(&envelope_arc));
 
     // In-process consumers (lifecycle, pet, chat-channel). Typed envelope —
-    // no JSON parse on the receiver side. Plus surface ring-buffer pressure
-    // and bus emit-rate via metrics so operators can see when things drift.
+    // no JSON parse on the receiver side. Lifecycle events are routed onto the
+    // dedicated pre-filtered lifecycle ring so token/thinking floods never
+    // displace lifecycle transitions.
+    let forward_to_bus = |bus: &crate::acp::InternalEventBus| {
+        let sent_lifecycle = if crate::acp::internal_bus::is_lifecycle_channel_event(
+            &envelope_arc.payload,
+        ) {
+            bus.send_lifecycle_only(Arc::clone(&envelope_arc))
+        } else {
+            false
+        };
+        let sent_general = bus.send_general_only(Arc::clone(&envelope_arc));
+        if sent_lifecycle || sent_general {
+            bus.record_emitted();
+        }
+        if evicted > 0 {
+            bus.metrics()
+                .ring_buffer_evict_count
+                .fetch_add(evicted as u64, Ordering::Relaxed);
+        }
+    };
     match emitter {
         #[cfg(feature = "tauri-runtime")]
         EventEmitter::Tauri(app) => {
@@ -133,21 +152,11 @@ where
             // (it subscribes via `app.listen`, not the WS attach protocol).
             let _ = app.emit("acp://event", envelope_arc.as_ref());
             if let Some(bus) = app.try_state::<Arc<crate::acp::InternalEventBus>>() {
-                bus.send(Arc::clone(&envelope_arc));
-                if evicted > 0 {
-                    bus.metrics()
-                        .ring_buffer_evict_count
-                        .fetch_add(evicted as u64, Ordering::Relaxed);
-                }
+                forward_to_bus(bus.as_ref());
             }
         }
         EventEmitter::WebOnly { bus, .. } => {
-            bus.send(Arc::clone(&envelope_arc));
-            if evicted > 0 {
-                bus.metrics()
-                    .ring_buffer_evict_count
-                    .fetch_add(evicted as u64, Ordering::Relaxed);
-            }
+            forward_to_bus(bus.as_ref());
         }
         EventEmitter::Noop => {}
     }
@@ -267,5 +276,64 @@ mod tests {
             rx.try_recv().is_err(),
             "non-status ACP events must not emit on conversation://changed"
         );
+    }
+
+    #[tokio::test]
+    async fn emit_with_state_isolates_lifecycle_ring_from_content_and_thinking_flood() {
+        let state = fresh_state();
+        let broadcaster = Arc::new(WebEventBroadcaster::new());
+        let emitter = EventEmitter::test_web_only(broadcaster);
+        let EventEmitter::WebOnly { ref bus, .. } = emitter else {
+            unreachable!()
+        };
+        let mut lifecycle_rx = bus.subscribe_lifecycle();
+
+        emit_with_state(
+            &state,
+            &emitter,
+            AcpEvent::SessionStarted {
+                session_id: "sess-iso".into(),
+            },
+        )
+        .await;
+        for _ in 0..5000 {
+            emit_with_state(
+                &state,
+                &emitter,
+                AcpEvent::ContentDelta {
+                    text: "chunk".into(),
+                    parent_tool_use_id: None,
+                },
+            )
+            .await;
+            emit_with_state(
+                &state,
+                &emitter,
+                AcpEvent::Thinking {
+                    text: "thought".into(),
+                    parent_tool_use_id: None,
+                },
+            )
+            .await;
+        }
+        emit_with_state(
+            &state,
+            &emitter,
+            AcpEvent::TurnComplete {
+                origin: Default::default(),
+                session_id: "sess-iso".into(),
+                stop_reason: "end_turn".into(),
+                agent_type: "claude_code".into(),
+            },
+        )
+        .await;
+
+        let e1 = lifecycle_rx.recv().await.expect("SessionStarted received");
+        assert!(matches!(e1.payload, AcpEvent::SessionStarted { .. }));
+        let e2 = lifecycle_rx
+            .recv()
+            .await
+            .expect("TurnComplete received without Lagged");
+        assert!(matches!(e2.payload, AcpEvent::TurnComplete { .. }));
     }
 }

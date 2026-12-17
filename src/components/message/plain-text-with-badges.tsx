@@ -1,7 +1,12 @@
 "use client"
 
-import { memo, useMemo } from "react"
+import { memo, useContext, useMemo } from "react"
 
+import { SessionLinkButton } from "@/components/ai-elements/session-link-button"
+import {
+  parseSessionLinkId,
+  SessionLinkOpenerContext,
+} from "@/components/ai-elements/session-link-opener"
 import { ReferenceBadge } from "@/components/chat/composer/badges/reference-badge"
 import { parseQuoteBlocks, type QuoteBlock } from "@/lib/message-quote"
 import { cn } from "@/lib/utils"
@@ -21,28 +26,41 @@ import { parseUserMessageSegments } from "./user-message-segments"
  */
 const TextRun = memo(function TextRun({ text }: { text: string }) {
   const knownInvocations = useKnownInvocations()
+  const openSession = useContext(SessionLinkOpenerContext)
   const segments = useMemo(
     () => parseUserMessageSegments(text, { knownInvocations }),
     [text, knownInvocations]
   )
   return (
     <>
-      {segments.map((segment, index) =>
-        segment.kind === "reference" ? (
-          segment.attrs.refType === "file" && segment.attrs.uri ? (
-            // Right-clicking a file badge opens its reveal / copy-path menu. A
-            // non-file reference (session, agent, commit, skill) has no path, so
-            // it stays a bare badge.
+      {segments.map((segment, index) => {
+        if (segment.kind !== "reference") {
+          return <span key={index}>{segment.text}</span>
+        }
+        if (segment.attrs.refType === "file" && segment.attrs.uri) {
+          // Right-clicking a file badge opens its reveal / copy-path menu. A
+          // non-file reference (agent, commit, skill, or non-numeric session)
+          // stays a bare badge; numeric session badges open when a workspace
+          // session opener is available.
+          return (
             <FileReferenceActions key={index} target={segment.attrs.uri}>
               <ReferenceBadge data={segment.attrs} />
             </FileReferenceActions>
-          ) : (
-            <ReferenceBadge key={index} data={segment.attrs} openable />
           )
-        ) : (
-          <span key={index}>{segment.text}</span>
-        )
-      )}
+        }
+        const sessionId = parseSessionLinkId(segment.attrs)
+        if (openSession && sessionId != null) {
+          return (
+            <SessionLinkButton
+              key={index}
+              reference={segment.attrs}
+              sessionId={sessionId}
+              openSession={openSession}
+            />
+          )
+        }
+        return <ReferenceBadge key={index} data={segment.attrs} openable />
+      })}
     </>
   )
 })

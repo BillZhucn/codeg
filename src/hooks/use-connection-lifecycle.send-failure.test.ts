@@ -239,4 +239,45 @@ describe("useConnectionLifecycle send-failure surfacing", () => {
     })
     expect(result.current.admitting).toBe(false)
   })
+
+  // A caller repairing a send left `awaiting_persist` must not mistake one
+  // still on its way (here: waiting for a mode switch, before dispatch) for
+  // one that was lost.
+  it("counts a send as pending from the call until it settles", async () => {
+    let releaseSetter: () => void = () => {}
+    const setter = new Promise<void>((resolve) => {
+      releaseSetter = resolve
+    })
+    sendPrompt.mockImplementation(async () => {
+      await setter
+      return true
+    })
+
+    const { result } = renderLifecycle()
+    expect(result.current.sendsPending).toBe(0)
+    let sent: Promise<void> = Promise.resolve()
+    await act(async () => {
+      sent = result.current.handleSend(draft())
+      await flush()
+    })
+    expect(result.current.sendsPending).toBe(1)
+
+    await act(async () => {
+      releaseSetter()
+      await sent
+    })
+    expect(result.current.sendsPending).toBe(0)
+  })
+
+  it("settles the pending count when the send fails", async () => {
+    sendPrompt.mockRejectedValue({ code: "network_error", message: "down" })
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {})
+
+    const { result } = renderLifecycle()
+    await act(async () => {
+      await result.current.handleSend(draft(), null, { onSendFailed: vi.fn() })
+    })
+    expect(result.current.sendsPending).toBe(0)
+    consoleError.mockRestore()
+  })
 })

@@ -12,8 +12,31 @@ import { act, render, screen } from "@testing-library/react"
 import { useState } from "react"
 import { describe, expect, it, vi } from "vitest"
 
+import type { AdaptedToolCallPart } from "@/lib/adapters/ai-elements-adapter"
+import type { AntigravitySwarmBoard, DbConversationSummary } from "@/lib/types"
 import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer"
 import { SessionViewerHost, useSessionViewerHost } from "./session-viewer-host"
+
+const { mockUseSwarmBoard } = vi.hoisted(() => ({
+  mockUseSwarmBoard: vi.fn<
+    (opts: unknown) => {
+      board: AntigravitySwarmBoard | null
+      loading: boolean
+      refreshing: boolean
+      error: string | null
+      refresh: () => Promise<void>
+    }
+  >(() => ({
+    board: null,
+    loading: false,
+    refreshing: false,
+    error: null,
+    refresh: vi.fn(async () => {}),
+  })),
+}))
+vi.mock("@/hooks/use-antigravity-swarm-board", () => ({
+  useAntigravitySwarmBoard: (opts: unknown) => mockUseSwarmBoard(opts),
+}))
 
 // Both viewers reach the runtime provider tree / the conversation API. Stub
 // them to sentinels that report what they were pointed at — this file is about
@@ -51,6 +74,44 @@ vi.mock("./subagent-session-dialog", () => ({
         data-testid="agent-session-viewer"
         data-session-id={sessionId}
         data-live={String(live)}
+      />
+    ) : null,
+}))
+vi.mock("./inline-subagent-session-dialog", () => ({
+  InlineSubagentSessionDialog: ({
+    open,
+    part,
+    agentType,
+  }: {
+    open: boolean
+    part: AdaptedToolCallPart
+    agentType: string
+  }) =>
+    open ? (
+      <div
+        data-testid="inline-agent-viewer"
+        data-call-id={part.toolCallId}
+        data-agent-type={agentType}
+        data-state={part.state}
+        data-output={part.output ?? ""}
+      />
+    ) : null,
+}))
+vi.mock("./swarm-board-drawer", () => ({
+  SwarmBoardDrawer: ({
+    open,
+    sessionId,
+    liveHint,
+  }: {
+    open: boolean
+    sessionId: string
+    liveHint?: boolean
+  }) =>
+    open ? (
+      <div
+        data-testid="swarm-board-viewer"
+        data-session-id={sessionId}
+        data-live={String(Boolean(liveHint))}
       />
     ) : null,
 }))
@@ -300,5 +361,410 @@ describe("SessionViewerHost", () => {
     }
     render(<Probe />)
     expect(screen.getByTestId("probe")).toHaveTextContent("none")
+  })
+
+  it("hosts childConversation and inlineAgent viewers too", () => {
+    const child = {
+      id: 160,
+      agent_type: "antigravity",
+      assistant_id: null,
+      assistant_name: "Workflow Translator",
+      bot_uid: null,
+    } as unknown as DbConversationSummary
+    const part: AdaptedToolCallPart = {
+      type: "tool-call",
+      toolCallId: "claude-inline-1",
+      toolName: "agent",
+      input: "{}",
+      state: "output-available",
+      output: "done",
+    }
+    function Openers() {
+      const host = useSessionViewerHost()
+      return (
+        <>
+          <button
+            type="button"
+            onClick={() =>
+              host?.open({ kind: "childConversation", conversation: child })
+            }
+          >
+            open db child
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              host?.open({
+                kind: "inlineAgent",
+                part,
+                agentType: "claude_code",
+              })
+            }
+          >
+            open inline
+          </button>
+        </>
+      )
+    }
+    render(
+      <Harness>
+        <Openers />
+      </Harness>
+    )
+    act(() => {
+      screen.getByText("open db child").click()
+    })
+    expect(screen.getByTestId("delegation-viewer")).toHaveAttribute(
+      "data-conversation-id",
+      "160"
+    )
+    act(() => {
+      screen.getByText("open inline").click()
+    })
+    expect(screen.queryByTestId("delegation-viewer")).not.toBeInTheDocument()
+    const inline = screen.getByTestId("inline-agent-viewer")
+    expect(inline).toHaveAttribute("data-call-id", "claude-inline-1")
+    expect(inline).toHaveAttribute("data-agent-type", "claude_code")
+  })
+
+  it("streams live part updates into an open inlineAgent viewer", async () => {
+    const { publishTranscriptInsights, retractTranscriptInsights } =
+      await import("@/stores/transcript-insights-store")
+    const initialPart: AdaptedToolCallPart = {
+      type: "tool-call",
+      toolCallId: "claude-live-1",
+      toolName: "agent",
+      input: '{"description":"Audit auth"}',
+      state: "input-available",
+    }
+    const updatedPart: AdaptedToolCallPart = {
+      ...initialPart,
+      state: "output-available",
+      output: "All auth checks verified",
+    }
+
+    function LiveInlineOpener() {
+      const host = useSessionViewerHost()
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            host?.open({
+              kind: "inlineAgent",
+              part: initialPart,
+              agentType: "claude_code",
+            })
+          }
+        >
+          open live inline
+        </button>
+      )
+    }
+
+    try {
+      render(
+        <SessionViewerHost conversationId={99}>
+          <LiveInlineOpener />
+        </SessionViewerHost>
+      )
+
+      act(() => {
+        screen.getByText("open live inline").click()
+      })
+      expect(screen.getByTestId("inline-agent-viewer")).toHaveAttribute(
+        "data-state",
+        "input-available"
+      )
+
+      act(() => {
+        publishTranscriptInsights(99, "owner-99", {
+          nav: {
+            count: 1,
+            entries: [],
+            earlier: null,
+            revealingTurnId: null,
+            currentTurnId: null,
+            running: null,
+          },
+          plan: { entries: [], streaming: false },
+          subAgents: [
+            {
+              kind: "inlineAgent",
+              key: "claude-live-1:inline",
+              parentToolUseId: "claude-live-1",
+              agentType: "claude_code",
+              subagentType: "Explore",
+              description: "Audit auth",
+              prompt: null,
+              status: "completed",
+              part: updatedPart,
+            },
+          ],
+          actions: {
+            selectNavEntry: vi.fn(),
+            retryEarlierNav: vi.fn(),
+          },
+        })
+      })
+
+      const inline = screen.getByTestId("inline-agent-viewer")
+      expect(inline).toHaveAttribute("data-state", "output-available")
+      expect(inline).toHaveAttribute("data-output", "All auth checks verified")
+    } finally {
+      act(() => retractTranscriptInsights(99, "owner-99"))
+    }
+  })
+
+  it("keeps the swarmBoard viewer open when the opener unmounts", () => {
+    function SwarmOpener() {
+      const host = useSessionViewerHost()
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            host?.open({
+              kind: "swarmBoard",
+              sessionId: "sw-sess-1",
+              liveHint: true,
+            })
+          }
+        >
+          open swarm
+        </button>
+      )
+    }
+
+    function Harness({ show }: { show: boolean }) {
+      return (
+        <SessionViewerHost>{show ? <SwarmOpener /> : null}</SessionViewerHost>
+      )
+    }
+
+    const { rerender } = render(<Harness show />)
+    act(() => {
+      screen.getByText("open swarm").click()
+    })
+    expect(screen.getByTestId("swarm-board-viewer")).toHaveAttribute(
+      "data-session-id",
+      "sw-sess-1"
+    )
+    expect(screen.getByTestId("swarm-board-viewer")).toHaveAttribute(
+      "data-live",
+      "true"
+    )
+
+    rerender(<Harness show={false} />)
+    expect(screen.getByTestId("swarm-board-viewer")).toHaveAttribute(
+      "data-session-id",
+      "sw-sess-1"
+    )
+  })
+
+  it("updates swarmBoard liveHint from transcript insights when the round ends", async () => {
+    const { publishTranscriptInsights, retractTranscriptInsights } =
+      await import("@/stores/transcript-insights-store")
+
+    function LiveSwarmOpener() {
+      const host = useSessionViewerHost()
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            host?.open({
+              kind: "swarmBoard",
+              sessionId: "sw-live-1",
+              liveHint: true,
+            })
+          }
+        >
+          open live swarm
+        </button>
+      )
+    }
+
+    try {
+      act(() => {
+        publishTranscriptInsights(101, "owner-101", {
+          nav: {
+            count: 1,
+            entries: [],
+            earlier: null,
+            revealingTurnId: null,
+            currentTurnId: null,
+            running: { turnId: "t1" },
+          },
+          plan: { entries: [], streaming: true },
+          actions: {
+            selectNavEntry: vi.fn(),
+            retryEarlierNav: vi.fn(),
+          },
+        })
+      })
+
+      render(
+        <SessionViewerHost conversationId={101}>
+          <LiveSwarmOpener />
+        </SessionViewerHost>
+      )
+
+      act(() => {
+        screen.getByText("open live swarm").click()
+      })
+      expect(screen.getByTestId("swarm-board-viewer")).toHaveAttribute(
+        "data-live",
+        "true"
+      )
+
+      act(() => {
+        publishTranscriptInsights(101, "owner-101", {
+          nav: {
+            count: 1,
+            entries: [],
+            earlier: null,
+            revealingTurnId: null,
+            currentTurnId: null,
+            running: null,
+          },
+          plan: { entries: [], streaming: false },
+          actions: {
+            selectNavEntry: vi.fn(),
+            retryEarlierNav: vi.fn(),
+          },
+        })
+      })
+      expect(screen.getByTestId("swarm-board-viewer")).toHaveAttribute(
+        "data-live",
+        "false"
+      )
+    } finally {
+      act(() => retractTranscriptInsights(101, "owner-101"))
+    }
+  })
+
+  it("updates directly opened swarm agentSession live flag when board status changes", () => {
+    const WORKER_ID = "worker-conv-1"
+    const SWARM_SESSION = "swarm-parent-1"
+
+    function DirectSwarmMemberOpener() {
+      const host = useSessionViewerHost()
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            host?.open({
+              kind: "agentSession",
+              sessionId: WORKER_ID,
+              agentType: "antigravity",
+              subagentType: "reviewer",
+              swarmSessionId: SWARM_SESSION,
+              live: true,
+            })
+          }
+        >
+          open member session
+        </button>
+      )
+    }
+
+    try {
+      mockUseSwarmBoard.mockReturnValue({
+        board: {
+          swarm_id: "sw-1",
+          title: "Swarm",
+          created_at: null,
+          backend: "file",
+          members: [
+            {
+              name: "reviewer",
+              conversation_id: WORKER_ID,
+              role: "worker",
+              added_by: "coordinator",
+              status: "working",
+              phase: "RUNNING",
+              desired_state: "RUNNING",
+              wake_mode: "working",
+              model: "gemini-4-neon",
+              workspace_mode: "share",
+              killed: false,
+              last_read_seq: 1,
+              wait_since: null,
+            },
+          ],
+          plan: null,
+          posts: [],
+          total_posts: 0,
+        },
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      const { rerender } = render(
+        <SessionViewerHost>
+          <DirectSwarmMemberOpener />
+        </SessionViewerHost>
+      )
+
+      act(() => {
+        screen.getByText("open member session").click()
+      })
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "true"
+      )
+
+      mockUseSwarmBoard.mockReturnValue({
+        board: {
+          swarm_id: "sw-1",
+          title: "Swarm",
+          created_at: null,
+          backend: "file",
+          members: [
+            {
+              name: "reviewer",
+              conversation_id: WORKER_ID,
+              role: "worker",
+              added_by: "coordinator",
+              status: "killed",
+              phase: "KILLED",
+              desired_state: "KILLED",
+              wake_mode: null,
+              model: "gemini-4-neon",
+              workspace_mode: "share",
+              killed: true,
+              last_read_seq: 1,
+              wait_since: null,
+            },
+          ],
+          plan: null,
+          posts: [],
+          total_posts: 0,
+        },
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      rerender(
+        <SessionViewerHost>
+          <DirectSwarmMemberOpener />
+        </SessionViewerHost>
+      )
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "false"
+      )
+    } finally {
+      mockUseSwarmBoard.mockReset()
+      mockUseSwarmBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+    }
   })
 })

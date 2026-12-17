@@ -23,6 +23,7 @@ import {
   SidebarConversationList,
   type SidebarConversationListHandle,
 } from "./sidebar-conversation-list"
+import { FOLDER_PREVIEW_SIZE } from "./sidebar-conversation-grouping"
 import type { DbConversationSummary, FolderDetail } from "@/lib/types"
 import type { SidebarSectionOrder } from "@/lib/sidebar-view-mode-storage"
 import type { TagFilter } from "@/lib/conversation-tags"
@@ -876,6 +877,72 @@ describe("SidebarConversationList — scrollToActive across a worktree merge", (
   })
 })
 
+describe("SidebarConversationList — scrollToActive across a collapsed folder group", () => {
+  const EXPANDED_KEY = "workspace:sidebar-folder-expanded"
+  const GROUP_EXPANDED_KEY = "workspace:sidebar-folder-group-expanded"
+  const SECTION_COLLAPSED_KEY = "workspace:sidebar-section-collapsed"
+
+  beforeEach(() => {
+    localStorage.removeItem(EXPANDED_KEY)
+    localStorage.removeItem(GROUP_EXPANDED_KEY)
+    localStorage.removeItem(SECTION_COLLAPSED_KEY)
+    const folders = [
+      { ...folder(1, "Grouped"), sort_order: 1, group_id: 7 },
+    ] as FolderDetail[]
+    useAppWorkspaceStore.setState({
+      folders,
+      allFolders: folders,
+      folderGroups: [{ id: 7, name: "Work", color: "inherit", sort_order: 1 }],
+      conversations: [conv(11, 1)],
+    })
+    store.activeTabId = "tab-11"
+    store.tabSpec = [
+      {
+        id: "tab-11",
+        conversationId: 11,
+        agentType: "claude_code",
+        folderId: 1,
+        title: "conv-11",
+        isPinned: false,
+      },
+    ]
+  })
+
+  afterEach(() => {
+    localStorage.removeItem(EXPANDED_KEY)
+    localStorage.removeItem(GROUP_EXPANDED_KEY)
+    localStorage.removeItem(SECTION_COLLAPSED_KEY)
+  })
+
+  it("expands a collapsed folder group and reveals the active conversation on scrollToActive", () => {
+    const ref = createRef<SidebarConversationListHandle>()
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList
+          showCompleted
+          showRecent={false}
+          sortMode="created"
+          ref={ref}
+        />
+      </NextIntlClientProvider>
+    )
+
+    act(() => {
+      ref.current?.collapseAll()
+    })
+    expect(document.querySelector('[data-folder-id="1"]')).toBeNull()
+    expect(virtuaCtl.scrollToIndex).not.toHaveBeenCalled()
+
+    act(() => {
+      ref.current?.scrollToActive()
+    })
+
+    expect(document.querySelector('[data-folder-id="1"]')).not.toBeNull()
+    expect(document.querySelector('[data-conversation-id="11"]')).not.toBeNull()
+    expect(virtuaCtl.scrollToIndex).toHaveBeenCalled()
+  })
+})
+
 describe("SidebarConversationList — folder ⋯ opens the same menu as right-click", () => {
   beforeEach(() => {
     probes.card = 0
@@ -1429,11 +1496,11 @@ describe("SidebarConversationList — Recent section", () => {
     const PAGE = 10
     const TOTAL = PAGE + 4
 
-    // Recent duplicates every canonical row, so total cards = canonical + recent
-    // slice. Counting the Recent slice alone keeps the assertions readable.
+    // Recent duplicates canonical rows while expanded folders cap their
+    // default preview at FOLDER_PREVIEW_SIZE.
     const recentRowCount = () =>
       Array.from(document.querySelectorAll("[data-conversation-id]")).length -
-      TOTAL
+      Math.min(TOTAL, FOLDER_PREVIEW_SIZE)
 
     const buttonWithText = (text: string) =>
       Array.from(document.querySelectorAll("button")).find((b) =>
@@ -1498,7 +1565,7 @@ describe("SidebarConversationList — Recent section", () => {
       })
       const recentRows = () =>
         Array.from(document.querySelectorAll("[data-conversation-id]")).length -
-        conversations.length
+        Math.min(conversations.length, FOLDER_PREVIEW_SIZE)
       expect(recentRows()).toBe(PAGE * 2)
       // Still more to reveal…
       expect(buttonWithText(showMoreLabel(PAGE))).toBeDefined()
@@ -2539,5 +2606,41 @@ describe("SidebarConversationList — Recent time grouping", () => {
       vi.advanceTimersByTime(60_000)
     })
     expect(groups()).toEqual(["yesterday"])
+  })
+})
+
+describe("SidebarConversationList — folder session preview & expand", () => {
+  beforeEach(() => {
+    localStorage.clear()
+    probes.card = 0
+    const folders = [folder(1, "Folder 1")]
+    useAppWorkspaceStore.setState({
+      folders,
+      allFolders: folders,
+      conversations: Array.from({ length: 7 }, (_, i) => conv(101 + i, 1)),
+    })
+  })
+
+  it("caps a folder to 5 recent sessions and toggles expand/collapse", () => {
+    const visibleCards = () =>
+      document.querySelectorAll("[data-conversation-id]")
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent={false} />
+      </NextIntlClientProvider>
+    )
+    expect(visibleCards()).toHaveLength(5)
+    const toggleBtn = screen.getByTestId("folder-more-1")
+    expect(toggleBtn).toHaveTextContent("Show more (2)")
+
+    fireEvent.click(toggleBtn)
+    expect(visibleCards()).toHaveLength(7)
+    expect(screen.getByTestId("folder-more-1")).toHaveTextContent("Show less")
+
+    fireEvent.click(screen.getByTestId("folder-more-1"))
+    expect(visibleCards()).toHaveLength(5)
+    expect(screen.getByTestId("folder-more-1")).toHaveTextContent(
+      "Show more (2)"
+    )
   })
 })

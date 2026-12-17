@@ -18,7 +18,9 @@ use serde_json::Value;
 
 pub use passive::PassiveBinding;
 pub use service::{
-    claude_binding, codex_binding, observe_claude, observe_claude_quota, observe_codex_quota,
+    claude_binding, codex_binding, notify_antigravity_turn_completed, notify_claude_turn_completed,
+    observe_claude, observe_claude_quota, observe_codex_quota, register_claude_session,
+    ClaudeSessionGuard,
     UPDATED_EVENT,
 };
 

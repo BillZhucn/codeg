@@ -32,6 +32,7 @@ interface AppI18nContextValue {
   appLocale: AppLocale
   languageSettings: SystemLanguageSettings
   languageSettingsLoaded: boolean
+  messages: AbstractIntlMessages
   setLanguageSettings: (settings: SystemLanguageSettings) => void
 }
 
@@ -85,6 +86,14 @@ export function useAppI18n() {
     throw new Error("useAppI18n must be used within AppI18nProvider")
   }
   return context
+}
+
+/**
+ * Read loaded translation messages when mounted under `AppI18nProvider`, or
+ * `null` in isolated unit tests that render components directly.
+ */
+export function useOptionalAppMessages(): AbstractIntlMessages | null {
+  return useContext(AppI18nContext)?.messages ?? null
 }
 
 interface AppI18nProviderProps {
@@ -269,9 +278,16 @@ export function AppI18nProvider({
       appLocale,
       languageSettings,
       languageSettingsLoaded,
+      messages,
       setLanguageSettings,
     }),
-    [appLocale, languageSettings, languageSettingsLoaded, setLanguageSettings]
+    [
+      appLocale,
+      languageSettings,
+      languageSettingsLoaded,
+      messages,
+      setLanguageSettings,
+    ]
   )
 
   return (

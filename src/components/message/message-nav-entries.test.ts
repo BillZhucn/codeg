@@ -327,7 +327,11 @@ describe("buildMessageNavEntries", () => {
     expect(entries[0].subAgents.map((s) => s.parentToolUseId)).toEqual([
       "exec-ran",
     ])
-    expect(entries[0].subAgents[0].input).toBe(input)
+    const firstSubAgent = entries[0].subAgents[0]
+    if (!firstSubAgent || "kind" in firstSubAgent) {
+      throw new Error("Expected delegation subagent card source")
+    }
+    expect(firstSubAgent.input).toBe(input)
   })
 
   it("collects a round's sub-agents across the window start", () => {

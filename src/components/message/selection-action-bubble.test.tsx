@@ -1,5 +1,6 @@
 import { useRef, useState } from "react"
 import { act, fireEvent, render, screen } from "@testing-library/react"
+import katex from "katex"
 import { NextIntlClientProvider } from "next-intl"
 import {
   afterEach,
@@ -984,5 +985,94 @@ describe("checking a selected sentence (10.3)", () => {
     select("one", "one", "The build")
     expect(screen.getByRole("toolbar")).toBeTruthy()
     expect(screen.queryByRole("button", { name: "Check" })).toBeNull()
+  })
+
+  it("extracts clean KaTeX TeX for Ask, Quote, and Copy", async () => {
+    const onQuote = vi.fn()
+    const onAsk = vi.fn()
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const mathHtml = katex.renderToString("\\alpha^*", { throwOnError: false })
+
+    function KatexHarness() {
+      const ref = useRef<HTMLDivElement>(null)
+      return (
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <div ref={ref} data-testid="box">
+            <p
+              data-testid="math-para"
+              dangerouslySetInnerHTML={{
+                __html: `全局复标量漂移（${mathHtml} 拟合）`,
+              }}
+            />
+            <SelectionActionBubble
+              containerRef={ref}
+              onQuote={onQuote}
+              renderAskComposer={(selection, close) => (
+                <StubAskComposer
+                  selection={selection}
+                  close={close}
+                  onAsk={onAsk}
+                />
+              )}
+            />
+          </div>
+        </NextIntlClientProvider>
+      )
+    }
+
+    const { container } = render(<KatexHarness />)
+    const box = container.querySelector<HTMLElement>("[data-testid=box]")!
+    const para = container.querySelector<HTMLElement>(
+      "[data-testid=math-para]"
+    )!
+    vi.spyOn(box, "getBoundingClientRect").mockReturnValue(BOX)
+
+    const range = document.createRange()
+    range.selectNodeContents(para)
+    vi.spyOn(range, "getBoundingClientRect").mockReturnValue(SELECTION_RECT)
+
+    const selection = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => range,
+      toString: () => "全局复标量漂移（α\n*\n*\n* 拟合）",
+      removeAllRanges,
+      addRange,
+    } as unknown as Selection
+    vi.spyOn(window, "getSelection").mockReturnValue(selection)
+    vi.spyOn(document, "getSelection").mockReturnValue(selection)
+
+    selectionChanged()
+
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Ask" }))
+    })
+    fireEvent.change(screen.getByLabelText("Question"), {
+      target: { value: "explain" },
+    })
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Send question" }))
+    })
+    expect(onAsk).toHaveBeenCalledWith(
+      "全局复标量漂移（$\\alpha^*$ 拟合）",
+      "explain"
+    )
+
+    selectionChanged()
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Quote" }))
+    })
+    expect(onQuote).toHaveBeenCalledWith("全局复标量漂移（$\\alpha^*$ 拟合）")
+
+    selectionChanged()
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy Text" }))
+    })
+    expect(writeText).toHaveBeenCalledWith("全局复标量漂移（$\\alpha^*$ 拟合）")
   })
 })

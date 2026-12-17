@@ -37,6 +37,7 @@ import type {
   CardClick,
   MessageCheck,
   AgentType,
+  AntigravitySwarmBoard,
   CliAccessStatus,
   CliToolStatus,
   AgentDelegationDefaults,
@@ -112,6 +113,7 @@ import type {
   ForgeMergeOptions,
   ForgePanelSettings,
   ForgeRemote,
+  ForgeReviewActivity,
   ForgeImage,
   ForgeSettingsStore,
   ForgeSort,
@@ -155,6 +157,13 @@ import type {
   GrokStructuredConfig,
   CodexSandboxStructuredConfig,
   CursorStructuredConfig,
+  AntigravityPermissionBucket,
+  AntigravityPermissionScope,
+  AntigravityCodegPolicy,
+  AntigravityCodegPolicyPatch,
+  AntigravitySessionRulesSnapshot,
+  AntigravityStructuredConfig,
+  AddAntigravityPermissionRuleResult,
   CursorAuthStatus,
   CursorModelsResult,
   QoderAuthStatus,
@@ -317,6 +326,16 @@ export async function getConversation(
   return getTransport().call("get_conversation", { agentType, conversationId })
 }
 
+export async function getAntigravitySwarmBoard(
+  sessionId: string,
+  postsLimit?: number
+): Promise<AntigravitySwarmBoard | null> {
+  return getTransport().call("get_antigravity_swarm_board", {
+    sessionId,
+    postsLimit: postsLimit ?? null,
+  })
+}
+
 export async function listFolders(): Promise<FolderInfo[]> {
   return getTransport().call("list_folders")
 }
@@ -342,14 +361,18 @@ export async function acpConnect(
    *  the new-conversation default (codeg#1179). */
   conversationId?: number | null
 ): Promise<string> {
-  return getTransport().call("acp_connect", {
-    agentType,
-    workingDir: workingDir ?? null,
-    sessionId: sessionId ?? null,
-    preferredModeId: preferredModeId ?? null,
-    preferredConfigValues: preferredConfigValues ?? null,
-    conversationId: conversationId ?? null,
-  })
+  return getTransport().call(
+    "acp_connect",
+    {
+      agentType,
+      workingDir: workingDir ?? null,
+      sessionId: sessionId ?? null,
+      preferredModeId: preferredModeId ?? null,
+      preferredConfigValues: preferredConfigValues ?? null,
+      conversationId: conversationId ?? null,
+    },
+    { timeoutMs: 120_000 }
+  )
 }
 
 /**
@@ -445,20 +468,24 @@ export async function acpPromptOutcome(
   } = {}
 ): Promise<PromptSendOutcome> {
   try {
-    const raw = await getTransport().call<unknown>("acp_prompt", {
-      connectionId,
-      // Strip in every mode where the prompt leaves through an HTTP body:
-      // pure web (`!isDesktop`) and desktop-attached-to-remote-workspace.
-      blocks: stripUploadedImagePayloads(
-        blocks,
-        !isDesktop() || getActiveRemoteConnectionId() !== null
-      ),
-      folderId: opts.folderId ?? null,
-      conversationId: opts.conversationId ?? null,
-      clientMessageId: opts.clientMessageId ?? null,
-      ...(opts.rewind ? { rewind: opts.rewind } : {}),
-      ...(opts.promptHandle ? { promptHandle: opts.promptHandle } : {}),
-    })
+    const raw = await getTransport().call<unknown>(
+      "acp_prompt",
+      {
+        connectionId,
+        // Strip in every mode where the prompt leaves through an HTTP body:
+        // pure web (`!isDesktop`) and desktop-attached-to-remote-workspace.
+        blocks: stripUploadedImagePayloads(
+          blocks,
+          !isDesktop() || getActiveRemoteConnectionId() !== null
+        ),
+        folderId: opts.folderId ?? null,
+        conversationId: opts.conversationId ?? null,
+        clientMessageId: opts.clientMessageId ?? null,
+        ...(opts.rewind ? { rewind: opts.rewind } : {}),
+        ...(opts.promptHandle ? { promptHandle: opts.promptHandle } : {}),
+      },
+      { timeoutMs: 120_000 }
+    )
     return readPromptOutcome(raw)
   } catch (e) {
     if (isTurnInProgressRejection(e)) throw new TurnBusyError()
@@ -545,12 +572,16 @@ export async function acpFork(
   forkFromTurnId?: string | null
 ): Promise<ForkResult> {
   try {
-    return await getTransport().call("acp_fork", {
-      connectionId,
-      conversationId: conversationId ?? null,
-      folderId: folderId ?? null,
-      forkFromTurnId: forkFromTurnId ?? null,
-    })
+    return await getTransport().call(
+      "acp_fork",
+      {
+        connectionId,
+        conversationId: conversationId ?? null,
+        folderId: folderId ?? null,
+        forkFromTurnId: forkFromTurnId ?? null,
+      },
+      { timeoutMs: 120_000 }
+    )
   } catch (e) {
     // A fork is serialized with prompts on the backend: it returns
     // TurnInProgress while a turn is in flight. Surface it as TurnBusyError so
@@ -724,11 +755,15 @@ export async function acpDownloadAgentBinary(
   taskId: string,
   version?: string | null
 ): Promise<void> {
-  return getTransport().call("acp_download_agent_binary", {
-    agentType,
-    version: version ?? null,
-    taskId,
-  })
+  return getTransport().call(
+    "acp_download_agent_binary",
+    {
+      agentType,
+      version: version ?? null,
+      taskId,
+    },
+    { timeoutMs: 600_000 }
+  )
 }
 
 /**
@@ -787,13 +822,17 @@ export async function acpPrepareNpxAgent(
   cleanFirst: boolean = false,
   version?: string | null
 ): Promise<string> {
-  return getTransport().call("acp_prepare_npx_agent", {
-    agentType,
-    registryVersion: registryVersion ?? null,
-    version: version ?? null,
-    cleanFirst,
-    taskId,
-  })
+  return getTransport().call(
+    "acp_prepare_npx_agent",
+    {
+      agentType,
+      registryVersion: registryVersion ?? null,
+      version: version ?? null,
+      cleanFirst,
+      taskId,
+    },
+    { timeoutMs: 600_000 }
+  )
 }
 
 export async function acpUninstallAgent(
@@ -886,6 +925,8 @@ export async function acpUpdateAgentConfig(
     /** Cursor structured controls (sandbox / permission rules); merged onto
      * the on-disk cli-config.json server-side. */
     cursor_structured?: CursorStructuredConfig | null
+    /** Antigravity structured permission controls; merged onto settings.json server-side. */
+    antigravity_structured?: AntigravityStructuredConfig | null
   }
 ): Promise<number> {
   return getTransport().call("acp_update_agent_config", {
@@ -902,6 +943,7 @@ export async function acpUpdateAgentConfig(
     grokStructured: params.grok_structured ?? null,
     cursorCliConfigJson: params.cursor_cli_config_json ?? null,
     cursorStructured: params.cursor_structured ?? null,
+    antigravityStructured: params.antigravity_structured ?? null,
   })
 }
 
@@ -1293,6 +1335,61 @@ export async function acpAntigravitySignOut(): Promise<void> {
     {},
     { timeoutMs: 180_000 }
   )
+}
+
+/**
+ * Append a permission rule into Antigravity's session memory, project DB
+ * policy, or global `settings.json`, hot-applying immediately in running
+ * sessions.
+ */
+export async function acpAntigravityAddPermissionRule(
+  bucket: AntigravityPermissionBucket,
+  rule: string,
+  options?: {
+    scope?: AntigravityPermissionScope
+    connectionId?: string | null
+    workspace?: string | null
+  }
+): Promise<AddAntigravityPermissionRuleResult> {
+  if (!options) {
+    return getTransport().call("acp_antigravity_add_permission_rule", {
+      bucket,
+      rule,
+    })
+  }
+  return getTransport().call("acp_antigravity_add_permission_rule", {
+    bucket,
+    rule,
+    scope: options.scope ?? null,
+    connectionId: options.connectionId ?? null,
+    workspace: options.workspace ?? null,
+  })
+}
+
+export async function acpAntigravityGetPolicy(): Promise<AntigravityCodegPolicy> {
+  return getTransport().call("acp_antigravity_get_policy")
+}
+
+export async function acpAntigravityUpdatePolicy(
+  patch: AntigravityCodegPolicyPatch
+): Promise<AntigravityCodegPolicy> {
+  return getTransport().call("acp_antigravity_update_policy", { patch })
+}
+
+export async function acpAntigravityGetSessionRules(
+  connectionId: string
+): Promise<AntigravitySessionRulesSnapshot> {
+  return getTransport().call("acp_antigravity_get_session_rules", {
+    connectionId,
+  })
+}
+
+export async function acpAntigravityClearSessionRules(
+  connectionId: string
+): Promise<void> {
+  return getTransport().call("acp_antigravity_clear_session_rules", {
+    connectionId,
+  })
 }
 
 /**
@@ -4907,6 +5004,18 @@ export async function detachAskConversation(
   return getTransport().call("detach_ask_conversation", { conversationId })
 }
 
+/** Re-link a previously unlinked conversation back under `parentConversationId`
+ *  as an ask conversation. Returns the resolved parent conversation id or null. */
+export async function attachAskConversation(
+  conversationId: number,
+  parentConversationId: number
+): Promise<number | null> {
+  return getTransport().call("attach_ask_conversation", {
+    conversationId,
+    parentConversationId,
+  })
+}
+
 /**
  * Create a folderless "chat mode" conversation. The backend lazily creates a
  * dated per-conversation scratch dir and a dedicated hidden chat folder
@@ -5814,6 +5923,17 @@ export function isEmptyAttachmentError(err: unknown): boolean {
   )
 }
 
+const UPLOAD_ATTACHMENT_TIMEOUT_MS = 180_000
+
+function isRemoteAuthenticationFailed(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "authentication_failed"
+  )
+}
+
 // Upload a single attachment to the server.
 //
 // Web mode: streams the file via multipart/form-data to the same origin the
@@ -5843,16 +5963,23 @@ export async function uploadAttachment(
     // a `RemoteDesktopTransport` is configured — we deliberately want the
     // local IPC here, not the proxy, because `remote_upload_attachment`
     // lives on this desktop binary.
-    return getShellTransport().call<UploadAttachmentResult>(
-      "remote_upload_attachment",
-      {
-        connectionId: remoteId,
-        fileName: file.name,
-        mimeType: file.type || null,
-        sessionId: sessionId ?? null,
-        dataBase64: arrayBufferToBase64(buf),
+    try {
+      return await getShellTransport().call<UploadAttachmentResult>(
+        "remote_upload_attachment",
+        {
+          connectionId: remoteId,
+          fileName: file.name,
+          mimeType: file.type || null,
+          sessionId: sessionId ?? null,
+          dataBase64: arrayBufferToBase64(buf),
+        }
+      )
+    } catch (err) {
+      if (isRemoteAuthenticationFailed(err)) {
+        notifyRemoteDesktopUnauthorized()
       }
-    )
+      throw err
+    }
   }
   if (isDesktop()) {
     const buf = await file.arrayBuffer()
@@ -5872,11 +5999,27 @@ export async function uploadAttachment(
   form.append("file", file, file.name)
   if (sessionId) form.append("session_id", sessionId)
 
-  const res = await fetch(`${window.location.origin}/api/upload_attachment`, {
-    method: "POST",
-    headers: codegAuthHeaders(token),
-    body: form,
-  })
+  const controller = new AbortController()
+  const timeout = window.setTimeout(
+    () => controller.abort(),
+    UPLOAD_ATTACHMENT_TIMEOUT_MS
+  )
+  let res: Response
+  try {
+    res = await fetch(`${window.location.origin}/api/upload_attachment`, {
+      method: "POST",
+      headers: codegAuthHeaders(token),
+      body: form,
+      signal: controller.signal,
+    })
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new Error("Request timed out")
+    }
+    throw err
+  } finally {
+    window.clearTimeout(timeout)
+  }
   if (res.status === 401) {
     notifyWebUnauthorized(
       unauthorizedSource(res.headers.get("www-authenticate"))
@@ -5922,13 +6065,23 @@ export async function uploadLocalPathToRemote(
     // floor here rather than send a zero-byte multipart upstream.
     throw new EmptyAttachmentError(file.fileName)
   }
-  return shell.call<UploadAttachmentResult>("remote_upload_attachment", {
-    connectionId: remoteId,
-    fileName: file.fileName,
-    mimeType: file.mimeType,
-    sessionId: sessionId ?? null,
-    dataBase64: file.dataBase64,
-  })
+  try {
+    return await shell.call<UploadAttachmentResult>(
+      "remote_upload_attachment",
+      {
+        connectionId: remoteId,
+        fileName: file.fileName,
+        mimeType: file.mimeType,
+        sessionId: sessionId ?? null,
+        dataBase64: file.dataBase64,
+      }
+    )
+  } catch (err) {
+    if (isRemoteAuthenticationFailed(err)) {
+      notifyRemoteDesktopUnauthorized()
+    }
+    throw err
+  }
 }
 
 // ─── Workspace file upload / download ───
@@ -6180,15 +6333,6 @@ export async function cancelWorkspaceTransfer(
   return getShellTransport().call<boolean>("remote_cancel_workspace_transfer", {
     transferId,
   })
-}
-
-function isRemoteAuthenticationFailed(err: unknown): boolean {
-  return (
-    typeof err === "object" &&
-    err !== null &&
-    "code" in err &&
-    (err as { code?: unknown }).code === "authentication_failed"
-  )
 }
 
 export function isUploadAbortError(err: unknown): boolean {
@@ -8033,6 +8177,18 @@ export async function forgeChangeFiles(
       perPage: query.perPage ?? DEFAULT_FORGE_FILES_PAGE_SIZE,
       accountId: query.accountId ?? null,
     },
+  })
+}
+
+/** Submitted reviews and line-anchored code review threads for a PR/MR. */
+export async function forgeChangeReviews(
+  folderId: number,
+  number: number,
+  accountId?: string | null
+): Promise<ForgeReviewActivity> {
+  return getTransport().call("forge_change_reviews", {
+    folderId,
+    query: { number, accountId: accountId ?? null },
   })
 }
 

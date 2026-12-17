@@ -1,0 +1,156 @@
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { NextIntlClientProvider } from "next-intl"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+vi.mock("@/components/agent-icon", () => ({
+  AgentIcon: () => <span data-testid="agent-icon" />,
+}))
+
+vi.mock("@/components/canvas/canvas-conversation-surface", () => ({
+  CanvasConversationSurface: () => (
+    <div data-testid="mock-canvas-surface" className="min-h-0 flex-1" />
+  ),
+}))
+
+vi.mock("@/contexts/acp-connections-context", () => ({
+  useAcpActions: () => ({
+    registerLiveSurfaceKeys: vi.fn(),
+    setActiveKey: vi.fn(),
+  }),
+}))
+
+vi.mock("@/hooks/use-ask-conversations", () => ({
+  useLinkedConversations: () => [
+    {
+      id: 42,
+      folder_id: 3,
+      parent_id: 1,
+      kind: "ask",
+      agent_type: "claude_code",
+      title: "Side question",
+      status: "completed",
+      created_at: "2026-12-15T00:00:00Z",
+      updated_at: "2026-12-15T00:00:00Z",
+    },
+  ],
+}))
+
+vi.mock("@/lib/platform", () => ({
+  subscribe: vi.fn().mockResolvedValue(() => {}),
+}))
+
+vi.mock("./use-detach-ask-conversation", () => ({
+  useDetachAskConversation: () => vi.fn(),
+}))
+
+vi.mock("./use-attach-ask-conversation", () => ({
+  useAttachAskConversation: () => vi.fn(),
+}))
+
+import { AskConversationDrawer } from "./ask-conversation-drawer"
+import enMessages from "@/i18n/messages/en.json"
+import {
+  __resetSidePanelWidthStoreForTests,
+  DEFAULT_SIDE_PANEL_WIDTH,
+} from "@/lib/side-panel-width"
+import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
+
+function renderDrawer() {
+  return render(
+    <NextIntlClientProvider locale="en" messages={enMessages}>
+      <AskConversationDrawer />
+    </NextIntlClientProvider>
+  )
+}
+
+describe("AskConversationDrawer", () => {
+  beforeEach(() => {
+    window.localStorage.clear()
+    __resetSidePanelWidthStoreForTests()
+    useAskConversationDrawerStore.setState({
+      target: null,
+      discardArmed: false,
+      creatingKey: null,
+    })
+  })
+
+  afterEach(() => {
+    cleanup()
+    useAskConversationDrawerStore.setState({
+      target: null,
+      discardArmed: false,
+      creatingKey: null,
+    })
+    window.localStorage.clear()
+    __resetSidePanelWidthStoreForTests()
+  })
+
+  it("stays fixed on the right edge with shared side-panel resize and toggles expand cleanly", () => {
+    renderDrawer()
+
+    act(() => {
+      useAskConversationDrawerStore.getState().openExisting({
+        kind: "ask",
+        parentConversationId: 1,
+        conversationId: 42,
+        agentType: "claude_code",
+        folderId: 3,
+        workingDir: "/repo",
+      })
+    })
+
+    const popup = document.querySelector<HTMLElement>(
+      "[data-slot='drawer-popup']"
+    )
+    expect(popup).not.toBeNull()
+    expect(popup).toHaveAttribute("data-swipe-direction", "right")
+    expect(popup).toHaveAttribute("data-swipe-axis", "x")
+
+    const initialClasses = popup!.className.split(/\s+/)
+    expect(initialClasses).toContain("fixed")
+    expect(initialClasses).not.toContain("relative")
+    expect(popup!.style.getPropertyValue("--side-panel-width")).toBe(
+      `${DEFAULT_SIDE_PANEL_WIDTH}px`
+    )
+
+    const resizeHandle = document.querySelector<HTMLElement>(
+      "[data-slot='drawer-resize-handle']"
+    )
+    expect(resizeHandle).not.toBeNull()
+    expect(resizeHandle).toHaveAttribute(
+      "aria-label",
+      enMessages.Folder.askConversations.resizeDrawer
+    )
+
+    const expandButton = screen.getByRole("button", {
+      name: enMessages.Folder.askConversations.expandDrawer,
+    })
+    act(() => {
+      fireEvent.click(expandButton)
+    })
+
+    expect(
+      document.querySelector("[data-slot='drawer-resize-handle']")
+    ).toBeNull()
+    const expandedClasses = popup!.className.split(/\s+/)
+    expect(expandedClasses).toContain("fixed")
+    expect(expandedClasses).not.toContain("relative")
+    expect(expandedClasses).toContain(
+      "sm:max-w-[min(1200px,calc(100vw-1.5rem))]"
+    )
+
+    const restoreButton = screen.getByRole("button", {
+      name: enMessages.Folder.askConversations.restoreDrawer,
+    })
+    act(() => {
+      fireEvent.click(restoreButton)
+    })
+
+    expect(
+      document.querySelector("[data-slot='drawer-resize-handle']")
+    ).not.toBeNull()
+    expect(popup!.style.getPropertyValue("--side-panel-width")).toBe(
+      `${DEFAULT_SIDE_PANEL_WIDTH}px`
+    )
+  })
+})

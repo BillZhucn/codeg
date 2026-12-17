@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => ({
   clear: vi.fn(),
   readConnection: vi.fn(),
   status: vi.fn(),
-  transport: { id: "remote-transport" },
+  transport: { id: "remote-transport", reconnectNow: vi.fn() },
 }))
 
 vi.mock("next/navigation", () => ({
@@ -74,7 +74,7 @@ describe("RemoteConnectionGate failure recovery", () => {
 
     act(() => config.onUnauthorized?.())
 
-    expect(screen.queryByText("Workspace stays open")).not.toBeInTheDocument()
+    expect(screen.getByText("Workspace stays open")).not.toBeVisible()
     expect(screen.queryByText("Remote status")).not.toBeInTheDocument()
     expect(screen.getByText(/expired/i)).toBeInTheDocument()
   })

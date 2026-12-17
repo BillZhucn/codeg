@@ -674,10 +674,23 @@ export function CanvasConversationSurface({
       // would leave the user looking at a message that was never delivered and
       // never rolled back.
       const alreadyPersisted = dbConversationIdRef.current != null
-      if (!alreadyPersisted && (creatingRef.current || !draftTarget)) return
+      // The composer cleared itself as the message left; a submit refused here
+      // goes back into it rather than vanishing.
+      const handBack = () =>
+        setComposerHandBacks((pending) => [
+          ...pending,
+          { handBack: draft.blocks },
+        ])
+      if (!alreadyPersisted && (creatingRef.current || !draftTarget)) {
+        handBack()
+        return
+      }
       // The composer already reads as not ready while the connection belongs
       // to another agent; this catches a submit that races the switch.
-      if (connIsForOtherAgent) return
+      if (connIsForOtherAgent) {
+        handBack()
+        return
+      }
 
       const optimisticTurn = buildOptimisticUserTurn(
         draft,
@@ -699,13 +712,27 @@ export function CanvasConversationSurface({
       // typing indicator, with `awaiting_persist` pinned so no refetch clears
       // it either. Both calls ignore a turn that isn't there, so this is
       // unconditional rather than a guess about which one won.
-      const onSendFailed = () => {
+      const rollBack = () => {
         removeOptimisticTurn(effectiveConversationId, optimisticTurn.id)
         const persistedId = dbConversationIdRef.current
         if (persistedId != null && persistedId !== effectiveConversationId) {
           removeOptimisticTurn(persistedId, optimisticTurn.id)
         }
       }
+      // Any other failure (network drop, timeout, 413, connection gone): the
+      // lifecycle hook already told the user why. Nothing was delivered, and
+      // the composer cleared itself when the message left — hand the draft back
+      // so a flaky link never costs the user what they wrote.
+      const onSendFailed = () => {
+        removeOptimisticTurn(effectiveConversationId, optimisticTurn.id)
+        const persistedId = dbConversationIdRef.current
+        if (persistedId != null && persistedId !== effectiveConversationId) {
+          removeOptimisticTurn(persistedId, optimisticTurn.id)
+        }
+        handBack()
+      }
+      // No connection to send on by the time the send reached it.
+      const onNotSent = onSendFailed
       // No message queue on this surface, so a send the backend bounces (a
       // turn already in flight) has nowhere to wait. The composer holds one
       // written while the card can SEE the agent answering; what lands here is
@@ -714,11 +741,8 @@ export function CanvasConversationSurface({
       // that happened, and the composer had cleared itself when it went out, so
       // it was simply gone, with no notice either. Hand it back instead.
       const onTurnInProgress = () => {
-        onSendFailed()
-        setComposerHandBacks((pending) => [
-          ...pending,
-          { handBack: draft.blocks },
-        ])
+        rollBack()
+        handBack()
         notify({
           level: "info",
           key: `held-while-responding:${contextKey}`,
@@ -729,7 +753,7 @@ export function CanvasConversationSurface({
       // (plan §7.3): nothing went out, so the draft goes back into the
       // composer; only a refusal is told about.
       const onPromptDenied = (error: PromptDeniedError) => {
-        onSendFailed()
+        rollBack()
         setComposerHandBacks((pending) => [
           ...pending,
           { handBack: deniedDraftBlocks(error, draft.blocks) },
@@ -752,6 +776,7 @@ export function CanvasConversationSurface({
           clientMessageId: optimisticTurn.id,
           onTurnInProgress,
           onSendFailed,
+          onNotSent,
           onPromptDenied,
         })
         return
@@ -832,6 +857,7 @@ export function CanvasConversationSurface({
             clientMessageId: optimisticTurn.id,
             onTurnInProgress,
             onSendFailed,
+            onNotSent,
             onPromptDenied,
           })
         } catch (e) {
@@ -843,10 +869,7 @@ export function CanvasConversationSurface({
           setSyncState(effectiveConversationId, "idle")
           // The composer cleared itself when the message went out; nothing was
           // delivered, so hand it back rather than lose what the user wrote.
-          setComposerHandBacks((pending) => [
-            ...pending,
-            { handBack: draft.blocks },
-          ])
+          handBack()
           notify({
             level: "error",
             key: `canvas-create-failed:${contextKey}`,
@@ -1107,6 +1130,7 @@ export function CanvasConversationSurface({
           onModeChange={handleModeChange}
           onConfigOptionChange={handleConfigOptionChange}
           agentType={agentType}
+          connectionId={conn.connectionId}
           availableCommands={connectionCommands ?? []}
           promptSuggestion={connIsForOtherAgent ? null : conn.promptSuggestion}
           draftStorageKey={`canvas-draft:${contextKey}`}

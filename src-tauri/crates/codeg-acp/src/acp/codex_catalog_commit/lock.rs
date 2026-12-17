@@ -160,26 +160,35 @@ pub async fn acquire(home: &Path, wait: Duration) -> Result<CodexHomeGuard, Lock
 /// for on this thread. The retired MCP commands write Codex's `mcp_servers`
 /// from synchronous code; everything else should use [`acquire`].
 pub fn acquire_blocking(home: &Path, wait: Duration) -> Result<CodexHomeGuard, LockError> {
-    let deadline = Instant::now() + wait;
-    let lock = process_lock(home);
-    let process = loop {
-        match lock.clone().try_lock_owned() {
-            Ok(guard) => break guard,
-            Err(_) => {
-                if Instant::now() >= deadline {
-                    return Err(LockError::Busy);
+    let run = || {
+        let deadline = Instant::now() + wait;
+        let lock = process_lock(home);
+        let process = loop {
+            match lock.clone().try_lock_owned() {
+                Ok(guard) => break guard,
+                Err(_) => {
+                    if Instant::now() >= deadline {
+                        return Err(LockError::Busy);
+                    }
+                    std::thread::sleep(POLL);
                 }
-                std::thread::sleep(POLL);
             }
-        }
+        };
+        let file = acquire_file(home, deadline)?;
+        Ok(CodexHomeGuard {
+            home: home.to_path_buf(),
+            _process: process,
+            _file: file.0,
+            fallback: file.1,
+        })
     };
-    let file = acquire_file(home, deadline)?;
-    Ok(CodexHomeGuard {
-        home: home.to_path_buf(),
-        _process: process,
-        _file: file.0,
-        fallback: file.1,
-    })
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(run)
+    } else {
+        run()
+    }
 }
 
 /// A held cross-process lock: the locked file, or — on a file system without

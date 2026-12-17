@@ -218,25 +218,34 @@ pub async fn acquire_at(path: &Path, wait: Duration) -> Result<McpWriteGuard, Mc
 /// [`acquire_at`] for a caller that cannot await — the settings writers are
 /// synchronous functions. Waits on this thread.
 pub fn acquire_blocking_at(path: &Path, wait: Duration) -> Result<McpWriteGuard, McpLockError> {
-    let deadline = Instant::now() + wait;
-    let lock = process_lock(path);
-    let process = loop {
-        match lock.clone().try_lock_owned() {
-            Ok(guard) => break guard,
-            Err(_) => {
-                if Instant::now() >= deadline {
-                    return Err(McpLockError::Busy);
+    let run = || {
+        let deadline = Instant::now() + wait;
+        let lock = process_lock(path);
+        let process = loop {
+            match lock.clone().try_lock_owned() {
+                Ok(guard) => break guard,
+                Err(_) => {
+                    if Instant::now() >= deadline {
+                        return Err(McpLockError::Busy);
+                    }
+                    std::thread::sleep(POLL);
                 }
-                std::thread::sleep(POLL);
             }
-        }
+        };
+        let file = acquire_file(path, deadline)?;
+        Ok(McpWriteGuard {
+            _process: process,
+            _file: file.0,
+            fallback: file.1,
+        })
     };
-    let file = acquire_file(path, deadline)?;
-    Ok(McpWriteGuard {
-        _process: process,
-        _file: file.0,
-        fallback: file.1,
-    })
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(run)
+    } else {
+        run()
+    }
 }
 
 /// The MCP write lock of this user, for an async caller.

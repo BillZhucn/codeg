@@ -25,11 +25,14 @@ import {
   Hand,
   MessageCircleQuestionMark,
   ShieldCheck,
+  Link2,
   Unlink,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { useImeGuard } from "@/hooks/use-ime-guard"
 import { useTabStore } from "@/contexts/tab-context"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useConversationRuntimeStore } from "@/stores/conversation-runtime-store"
 import { emitAttachSessionToSession } from "@/lib/session-attachment-events"
 import type { DbConversationSummary, ConversationStatus } from "@/lib/types"
 import { STATUS_ORDER } from "@/lib/types"
@@ -88,6 +91,7 @@ import { BotAvatar } from "@/components/personal-agent/bot-avatar"
 import { useBranchChip, useResolvedTags } from "@/hooks/use-conversation-tags"
 import type { BlockingPromptKind } from "@/lib/blocking-prompts"
 import { useDetachAskConversation } from "./use-detach-ask-conversation"
+import { useAttachAskConversation } from "./use-attach-ask-conversation"
 import { ExtensionSessionMenuItems } from "@/components/extensions/mounts/session-actions"
 
 /**
@@ -175,6 +179,42 @@ function resolveAttachTabId(): string | null {
   const activeTab = tabs.find((tab) => tab.id === activeTabId)
   if (!activeTab || activeTab.kind !== "conversation") return null
   return activeTab.id
+}
+
+function resolveLinkParentConversationId(selfId: number): number | null {
+  const { tabs, activeTabId } = useTabStore.getState()
+  const activeTab = tabs.find((tab) => tab.id === activeTabId)
+  if (
+    !activeTab ||
+    activeTab.kind !== "conversation" ||
+    activeTab.conversationId == null ||
+    activeTab.conversationId === selfId
+  ) {
+    return null
+  }
+  const candidateId = activeTab.conversationId
+  const parentById = new Map<number, number | null>()
+  for (const conv of useAppWorkspaceStore.getState().conversations) {
+    parentById.set(conv.id, conv.parent_id ?? null)
+  }
+  for (const session of useConversationRuntimeStore
+    .getState()
+    .byConversationId.values()) {
+    const summary = session.detail?.summary
+    if (summary && !parentById.has(summary.id)) {
+      parentById.set(summary.id, summary.parent_id ?? null)
+    }
+  }
+  const visited = new Set<number>()
+  let cursor: number | null = candidateId
+  while (cursor != null) {
+    if (cursor === selfId || visited.has(cursor)) {
+      return null
+    }
+    visited.add(cursor)
+    cursor = parentById.get(cursor) ?? null
+  }
+  return candidateId
 }
 
 /** Chips drawn inline — the branch chip included — before the rest fold into
@@ -294,6 +334,7 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
   const tAsk = useTranslations("Folder.askConversations")
   const tCheck = useTranslations("Folder.checkConversations")
   const detachAsk = useDetachAskConversation()
+  const attachAsk = useAttachAskConversation()
   const timeLabelClassName = cn(
     "relative shrink-0 tabular-nums text-[0.71875rem]",
     isSelected
@@ -305,6 +346,7 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [renameValue, setRenameValue] = useState("")
   const [attachTabId, setAttachTabId] = useState<string | null>(null)
+  const [linkParentId, setLinkParentId] = useState<number | null>(null)
   const [hoverOpen, setHoverOpen] = useState(false)
   const [newTagOpen, setNewTagOpen] = useState(false)
   // Subscribes to tag DEFINITIONS only (rare), and re-resolves only when this
@@ -351,13 +393,22 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
   // subscription — and a re-render on every tab switch — to each of them for a
   // value only the context menu reads. This snapshot drives the DISABLED STATE
   // only; the click re-resolves (see `handleAttachToSession`).
-  const handleMenuOpenChange = useCallback((open: boolean) => {
-    if (!open) return
-    // The context menu takes the row over; drop the details bubble so the two
-    // don't stack on the same spot.
-    setHoverOpen(false)
-    setAttachTabId(resolveAttachTabId())
-  }, [])
+  const handleMenuOpenChange = useCallback(
+    (open: boolean) => {
+      if (!open) return
+      // The context menu takes the row over; drop the details bubble so the two
+      // don't stack on the same spot.
+      setHoverOpen(false)
+      setAttachTabId(resolveAttachTabId())
+      setLinkParentId(
+        conversation.parent_id == null &&
+          (conversation.kind === "regular" || conversation.kind === "chat")
+          ? resolveLinkParentConversationId(conversation.id)
+          : null
+      )
+    },
+    [conversation.id, conversation.kind, conversation.parent_id]
+  )
 
   // See `isKeyboardFocus`: suppress Radix's open-on-focus unless the focus
   // really came from the keyboard, so clicking a row doesn't pop the bubble.
@@ -376,6 +427,12 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
     if (!tabId) return
     emitAttachSessionToSession({ tabId, conversation })
   }, [conversation])
+
+  const handleLinkToCurrentSession = useCallback(() => {
+    const parentId = resolveLinkParentConversationId(conversation.id)
+    if (!parentId) return
+    void attachAsk(conversation.id, parentId)
+  }, [attachAsk, conversation.id])
 
   const handleRenameOpen = useCallback(() => {
     setRenameValue(conversation.title || "")
@@ -851,6 +908,17 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                 {tAsk("convertToRegular")}
               </ContextMenuItem>
             )}
+            {!isSubsession &&
+              (conversation.kind === "regular" ||
+                conversation.kind === "chat") && (
+                <ContextMenuItem
+                  onSelect={handleLinkToCurrentSession}
+                  disabled={linkParentId == null}
+                >
+                  <Link2 className="h-4 w-4" />
+                  {tAsk("linkToCurrentSession")}
+                </ContextMenuItem>
+              )}
             <ContextMenuSeparator />
             {/* Sub-sessions opt out like they do of pinning: a sub-agent run
                 is not a conversation the user files away, and the sidebar

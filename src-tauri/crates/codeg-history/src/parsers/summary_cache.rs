@@ -24,9 +24,18 @@
 //! location and never mutates the cached entry, so it doesn't affect validity.
 //!
 //! A summary that is a pure function of a FIXED set of sibling files may route
-//! through [`get_or_parse_with_companions`], which folds every file's token
-//! into the fingerprint: Kiro's `<id>.jsonl` event log plus its `<id>.json`
-//! metadata, which are written at different moments of a turn.
+//! through [`get_or_parse_with_companions`], which folds every file's
+//! `(mtime, size)` token into the fingerprint (e.g. Kiro's `<id>.jsonl` event
+//! log plus `<id>.json` metadata).
+//!
+//! Mutable SQLite stores (Cursor's `store.db` + `meta.json` and Antigravity's
+//! trajectory `.db` + `.meta`) route through
+//! [`get_or_parse_sqlite_with_companions`], which folds
+//! [`sqlite_ro::SqliteHeaderFingerprint`](super::sqlite_ro::SqliteHeaderFingerprint)
+//! (main DB change counter, `version-valid-for`, WAL header + frame headers)
+//! plus companion file tokens into the key so same-mtime/same-size in-place
+//! updates and recycled WAL appends cannot leave stale summaries or `Ok(None)`
+//! entries behind.
 //!
 //! The key is namespaced by `AgentType`, not path alone: the cache is shared by
 //! every parser, and a value depends on WHICH parser produced it. If two agents'
@@ -71,18 +80,28 @@ use crate::models::{AgentType, ConversationSummary};
 /// size-only.
 type FileToken = (Option<SystemTime>, u64);
 
+/// Primary-file invalidation token: `(mtime, size)` for append-only files,
+/// or SQLite header + WAL frame fingerprint for mutable SQLite databases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrimaryToken {
+    File(FileToken),
+    Sqlite(super::sqlite_ro::SqliteHeaderFingerprint),
+}
+
 /// The keyed file's token plus one per companion file (`None` = the companion
 /// does not exist, which is itself a state a later write can change).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Fingerprint {
-    primary: FileToken,
+    primary: PrimaryToken,
     companions: Vec<Option<FileToken>>,
 }
 
 struct CacheEntry {
     fingerprint: Fingerprint,
-    /// Only positive summaries are stored — see `get_or_parse`.
-    summary: ConversationSummary,
+    /// `None` is only stored when the caller opted into `cache_none` via
+    /// [`get_or_parse_caching_none`] or
+    /// [`get_or_parse_sqlite_with_companions`].
+    summary: Option<ConversationSummary>,
 }
 
 /// Nested `AgentType → (path → entry)` so a lookup borrows `&Path` (no
@@ -103,9 +122,16 @@ fn file_token(path: &Path) -> Option<FileToken> {
 /// Stat the keyed file (and its companions) for the fingerprint. Returns `None`
 /// (⇒ bypass the cache) when the KEYED file can't be stat'd; a missing
 /// companion is recorded, not fatal.
-fn fingerprint(path: &Path, companions: &[&Path]) -> Option<Fingerprint> {
+fn file_fingerprint(path: &Path, companions: &[&Path]) -> Option<Fingerprint> {
     Some(Fingerprint {
-        primary: file_token(path)?,
+        primary: PrimaryToken::File(file_token(path)?),
+        companions: companions.iter().map(|c| file_token(c)).collect(),
+    })
+}
+
+fn sqlite_fingerprint(db_path: &Path, companions: &[&Path]) -> Option<Fingerprint> {
+    Some(Fingerprint {
+        primary: PrimaryToken::Sqlite(super::sqlite_ro::header_fingerprint(db_path)?),
         companions: companions.iter().map(|c| file_token(c)).collect(),
     })
 }
@@ -145,6 +171,26 @@ where
     get_or_parse_with_companions(agent_type, path, &[], parse)
 }
 
+/// Like [`get_or_parse`], but also caches a clean `Ok(None)` outcome keyed
+/// by the file's `(mtime, size)` fingerprint.
+///
+/// Callers MUST propagate transient open/read I/O errors as `Err(_)` rather
+/// than degrading them to `Ok(None)`, so unreadable files are never cached
+/// as empty. Used by parsers whose `Ok(None)` means the file was cleanly
+/// read and intentionally skipped (e.g. an unstarted Codex `attached_thread`
+/// side conversation), avoiding repeated reads on every background sync
+/// sweep while still invalidating immediately once the file grows.
+pub fn get_or_parse_caching_none<F>(
+    agent_type: AgentType,
+    path: &Path,
+    parse: F,
+) -> Result<Option<ConversationSummary>, ParseError>
+where
+    F: FnOnce() -> Result<Option<ConversationSummary>, ParseError>,
+{
+    get_or_parse_inner(agent_type, path, &[], true, file_fingerprint, parse)
+}
+
 /// [`get_or_parse`] for a summary that is a pure function of a FIXED SET of
 /// files rather than one: the entry is keyed by `path` and invalidated when
 /// `path` or any of `companions` changes (or appears, or disappears).
@@ -162,9 +208,49 @@ pub fn get_or_parse_with_companions<F>(
 where
     F: FnOnce() -> Result<Option<ConversationSummary>, ParseError>,
 {
-    // Can't fingerprint (file vanished, permission error, …) ⇒ bypass the cache:
-    // parse fresh and store nothing, since there's no token to validate against.
-    let Some(fp_before) = fingerprint(path, companions) else {
+    get_or_parse_inner(agent_type, path, companions, false, file_fingerprint, parse)
+}
+
+/// SQLite-backed variant of [`get_or_parse_with_companions`] that keys on
+/// [`sqlite_ro::SqliteHeaderFingerprint`](super::sqlite_ro::SqliteHeaderFingerprint)
+/// (plus companion files such as sidecar metadata) and also caches a clean
+/// `Ok(None)` outcome (e.g. a non-empty trajectory store that currently holds
+/// zero turns). Callers must still return `Err(_)` on transient open/lock
+/// failures so unreadable files are never cached as empty.
+pub fn get_or_parse_sqlite_with_companions<F>(
+    agent_type: AgentType,
+    db_path: &Path,
+    companions: &[&Path],
+    parse: F,
+) -> Result<Option<ConversationSummary>, ParseError>
+where
+    F: FnOnce() -> Result<Option<ConversationSummary>, ParseError>,
+{
+    get_or_parse_inner(
+        agent_type,
+        db_path,
+        companions,
+        true,
+        sqlite_fingerprint,
+        parse,
+    )
+}
+
+fn get_or_parse_inner<F, FP>(
+    agent_type: AgentType,
+    path: &Path,
+    companions: &[&Path],
+    cache_none: bool,
+    compute_fp: FP,
+    parse: F,
+) -> Result<Option<ConversationSummary>, ParseError>
+where
+    FP: Fn(&Path, &[&Path]) -> Option<Fingerprint>,
+    F: FnOnce() -> Result<Option<ConversationSummary>, ParseError>,
+{
+    // Can't fingerprint (file vanished, permission error, hot journal, …)
+    // ⇒ bypass the cache: parse fresh and store nothing.
+    let Some(fp_before) = compute_fp(path, companions) else {
         return parse();
     };
 
@@ -172,8 +258,8 @@ where
     // reading or parsing the file.
     if let Ok(map) = cache().lock() {
         if let Some(entry) = map.get(&agent_type).and_then(|m| m.get(path)) {
-            if entry.fingerprint == fp_before {
-                return Ok(Some(entry.summary.clone()));
+            if entry.fingerprint == fp_before && (entry.summary.is_some() || cache_none) {
+                return Ok(entry.summary.clone());
             }
         }
     }
@@ -181,21 +267,19 @@ where
     // Miss or stale: parse with the lock released.
     let parsed = parse()?;
 
-    // Cache only a positive result, and only if the file didn't change while we
-    // read it (`fingerprint(path) == fp_before`). A changed fingerprint means a
-    // concurrent write raced the read (or this is the streaming file); leave it
-    // uncached so the next list re-parses the settled content.
-    if let Some(summary) = &parsed {
-        if fingerprint(path, companions).as_ref() == Some(&fp_before) {
-            if let Ok(mut map) = cache().lock() {
-                map.entry(agent_type).or_default().insert(
-                    path.to_path_buf(),
-                    CacheEntry {
-                        fingerprint: fp_before,
-                        summary: summary.clone(),
-                    },
-                );
-            }
+    // Cache only when the outcome is cacheable and the file didn't change while
+    // we read it (`compute_fp(path, companions) == fp_before`).
+    if (parsed.is_some() || cache_none)
+        && compute_fp(path, companions).as_ref() == Some(&fp_before)
+    {
+        if let Ok(mut map) = cache().lock() {
+            map.entry(agent_type).or_default().insert(
+                path.to_path_buf(),
+                CacheEntry {
+                    fingerprint: fp_before,
+                    summary: parsed.clone(),
+                },
+            );
         }
     }
     Ok(parsed)
@@ -463,5 +547,148 @@ mod tests {
         std::fs::remove_file(&meta).unwrap();
         assert!(run().is_some());
         assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn sqlite_caches_none_and_invalidates_on_wal_or_companion_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("session.db");
+        let meta = dir.path().join("session.meta");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)", [])
+            .unwrap();
+
+        let calls = Cell::new(0);
+        let run = |has_turn: bool| {
+            get_or_parse_sqlite_with_companions(
+                AgentType::Antigravity,
+                &db,
+                &[&meta],
+                || {
+                    calls.set(calls.get() + 1);
+                    if has_turn {
+                        Ok(Some(dummy_agent(AgentType::Antigravity, "agy")))
+                    } else {
+                        Ok(None)
+                    }
+                },
+            )
+            .unwrap()
+        };
+
+        assert!(run(false).is_none());
+        assert!(run(false).is_none());
+        assert_eq!(calls.get(), 1, "clean Ok(None) should hit cache");
+
+        // Writing a row purely into -wal invalidates cached Ok(None).
+        conn.execute("INSERT INTO items (id, v) VALUES (1, 'turn-1')", [])
+            .unwrap();
+        assert_eq!(run(true).unwrap().id, "agy");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(run(true).unwrap().id, "agy");
+        assert_eq!(calls.get(), 2);
+
+        // Changing companion sidecar invalidates even when SQLite files are untouched.
+        write(&meta, b"{\"cwd\":\"/tmp\"}");
+        assert_eq!(run(true).unwrap().id, "agy");
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn sqlite_invalidates_on_same_mtime_in_place_update_and_skips_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("inplace.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)", [])
+                .unwrap();
+            conn.execute("INSERT INTO items (id, v) VALUES (1, 'aaaa')", [])
+                .unwrap();
+        }
+
+        let sentinel_time =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let pin_mtime = || {
+            let f = std::fs::OpenOptions::new().write(true).open(&db).unwrap();
+            f.set_modified(sentinel_time).unwrap();
+        };
+
+        let calls = Cell::new(0);
+        pin_mtime();
+        let res_err = get_or_parse_sqlite_with_companions(AgentType::Antigravity, &db, &[], || {
+            calls.set(calls.get() + 1);
+            Err(ParseError::Io(std::io::Error::other("busy")))
+        });
+        assert!(res_err.is_err());
+
+        let first = get_or_parse_sqlite_with_companions(AgentType::Antigravity, &db, &[], || {
+            calls.set(calls.get() + 1);
+            Ok(Some(dummy_agent(AgentType::Antigravity, "v1")))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(first.id, "v1");
+        assert_eq!(calls.get(), 2);
+
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute("UPDATE items SET v = 'bbbb' WHERE id = 1", [])
+                .unwrap();
+        }
+        pin_mtime();
+
+        let second = get_or_parse_sqlite_with_companions(AgentType::Antigravity, &db, &[], || {
+            calls.set(calls.get() + 1);
+            Ok(Some(dummy_agent(AgentType::Antigravity, "v2")))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(second.id, "v2");
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn get_or_parse_caching_none_caches_none_and_invalidates_on_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("attached-empty.jsonl");
+        write(&path, b"preamble\n");
+
+        let calls = Cell::new(0);
+        let run = |has_turn: bool| {
+            get_or_parse_caching_none(AgentType::Codex, &path, || {
+                calls.set(calls.get() + 1);
+                if has_turn {
+                    Ok(Some(dummy_agent(AgentType::Codex, "c")))
+                } else {
+                    Ok(None)
+                }
+            })
+            .unwrap()
+        };
+
+        assert!(run(false).is_none());
+        assert!(run(false).is_none());
+        assert_eq!(calls.get(), 1, "clean Ok(None) should hit cache");
+
+        append(&path, b"user turn\n");
+        let parsed = run(true).expect("appended file invalidates Ok(None)");
+        assert_eq!(parsed.id, "c");
+        assert_eq!(calls.get(), 2);
+
+        // Errors must never be cached as empty.
+        let err_path = dir.path().join("unreadable.jsonl");
+        write(&err_path, b"x\n");
+        let err_calls = Cell::new(0);
+        let run_err = || {
+            get_or_parse_caching_none(AgentType::Codex, &err_path, || {
+                err_calls.set(err_calls.get() + 1);
+                Err(ParseError::Io(std::io::Error::other("transient read error")))
+            })
+        };
+        assert!(run_err().is_err());
+        assert!(run_err().is_err());
+        assert_eq!(err_calls.get(), 2);
     }
 }

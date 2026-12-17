@@ -1,8 +1,37 @@
 "use client"
 
-import { useCallback, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import type { PromptDraft, PromptHandle } from "@/lib/types"
 import { randomUUID } from "@/lib/utils"
+
+/**
+ * Queues that outlive the view holding them, by the key the view passed.
+ *
+ * A conversation view remounts without its tab closing more often than it
+ * looks: the desktop/mobile layout swap at the 768px breakpoint, a split-pane
+ * reparent, a workbench route. A queue in component state died with each of
+ * those, taking every message the user had lined up with it. Keyed here, the
+ * remounted view picks the queue back up. Only non-empty queues are kept.
+ */
+const retainedQueues = new Map<string, QueuedMessage[]>()
+
+function retainQueue(key: string | undefined, next: QueuedMessage[]): void {
+  if (!key) return
+  if (next.length === 0) retainedQueues.delete(key)
+  else retainedQueues.set(key, next)
+}
+
+/** Forget the queue kept under `key` (its surface is gone for good). */
+export function discardRetainedMessageQueue(key: string): void {
+  retainedQueues.delete(key)
+}
+
+/** Test-only view of the retained queues. @internal */
+export function __retainedMessageQueueForTests(
+  key: string
+): QueuedMessage[] | undefined {
+  return retainedQueues.get(key)
+}
 
 export interface QueuedMessage {
   id: string
@@ -101,8 +130,26 @@ export interface UseMessageQueueReturn {
   cancelEditing: () => void
 }
 
-export function useMessageQueue(): UseMessageQueueReturn {
-  const [queue, setQueue] = useState<QueuedMessage[]>([])
+export interface UseMessageQueueOptions {
+  /**
+   * Keep the queue under this key across remounts of the view (see
+   * `retainedQueues`). Must be stable for the surface's lifetime — the tab id.
+   */
+  retainKey?: string
+  /**
+   * Asked on unmount: whether the surface still exists (its tab is open), so
+   * the queue is kept for the view that replaces it. Absent or false drops it.
+   */
+  retainOnUnmount?: () => boolean
+}
+
+export function useMessageQueue(
+  options: UseMessageQueueOptions = {}
+): UseMessageQueueReturn {
+  const { retainKey } = options
+  const [queue, setQueue] = useState<QueuedMessage[]>(() =>
+    retainKey ? (retainedQueues.get(retainKey) ?? []) : []
+  )
   const [editingItemId, setEditingItemId] = useState<string | null>(null)
   // Authoritative copy of the queue, updated SYNCHRONOUSLY by every mutation
   // (before the React state commit). Reads that must observe the same-tick
@@ -112,12 +159,29 @@ export function useMessageQueue(): UseMessageQueueReturn {
   // render). Without this, a bounce that re-queues a draft leaves a window
   // where a caller still sees an empty queue.
   const queueRef = useRef<QueuedMessage[]>(queue)
+  const retainKeyRef = useRef(retainKey)
+  const retainOnUnmountRef = useRef(options.retainOnUnmount)
+  useEffect(() => {
+    retainOnUnmountRef.current = options.retainOnUnmount
+  })
+  useEffect(() => {
+    const key = retainKeyRef.current
+    return () => {
+      if (!key) return
+      if (retainOnUnmountRef.current?.() === true) {
+        retainQueue(key, queueRef.current)
+      } else {
+        retainedQueues.delete(key)
+      }
+    }
+  }, [])
 
   // Update the authoritative ref first, then schedule the render. A plain value
   // (not a functional updater) is correct because `queueRef.current` is always
   // the latest committed value.
   const commit = useCallback((next: QueuedMessage[]) => {
     queueRef.current = next
+    retainQueue(retainKeyRef.current, next)
     setQueue(next)
   }, [])
 

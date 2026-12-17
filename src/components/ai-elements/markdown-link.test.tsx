@@ -186,24 +186,39 @@ describe("MarkdownLink", () => {
 
     it("opens a numeric session link where the page provides an opener, and nowhere else", () => {
       const open = vi.fn()
+      const outerClick = vi.fn()
       const { unmount } = render(
-        <SessionLinkOpenerContext.Provider value={open}>
-          <MarkdownLink href="codeg://session/88">Refactor parser</MarkdownLink>
-        </SessionLinkOpenerContext.Provider>
+        <div onClick={outerClick}>
+          <SessionLinkOpenerContext.Provider value={open}>
+            <MarkdownLink href="codeg://session/88">
+              Refactor parser
+            </MarkdownLink>
+          </SessionLinkOpenerContext.Provider>
+        </div>
       )
       const button = screen.getByRole("button")
       expect(button).toHaveAttribute("data-session-link", "88")
       expect(button.querySelector("[data-ref-type='session']")).not.toBeNull()
       fireEvent.click(button)
       expect(open).toHaveBeenCalledWith(88)
+      expect(outerClick).not.toHaveBeenCalled()
       unmount()
-      // A legacy id names no conversation of codeg's: the badge stays inert.
-      render(
-        <SessionLinkOpenerContext.Provider value={open}>
-          <MarkdownLink href="codeg://session/codex_abc">Old</MarkdownLink>
-        </SessionLinkOpenerContext.Provider>
-      )
-      expect(screen.queryByRole("button")).toBeNull()
+      // Legacy, zero, leading-zero, and out-of-range ids name no live
+      // 32-bit conversation row: the badge stays inert even with an opener.
+      for (const href of [
+        "codeg://session/codex_abc",
+        "codeg://session/0",
+        "codeg://session/042",
+        "codeg://session/9999999999999999",
+      ]) {
+        const view = render(
+          <SessionLinkOpenerContext.Provider value={open}>
+            <MarkdownLink href={href}>Old</MarkdownLink>
+          </SessionLinkOpenerContext.Provider>
+        )
+        expect(screen.queryByRole("button")).toBeNull()
+        view.unmount()
+      }
     })
 
     it("leaves a non-reference codeg uri as a normal link", () => {

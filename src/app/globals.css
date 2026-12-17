@@ -2066,6 +2066,7 @@
    表头的 sticky 以卡片为滚动容器，卡片不再竖向滚动后表头随表格一起滚走。 */
 [data-streamdown="table-fullscreen"] {
   overflow-y: auto;
+  padding-bottom: env(safe-area-inset-bottom);
 }
 /* flex: none——否则它在全屏层（flex 列）里会被压回 100% 高，表格溢出它，粘顶的工具条
    随它的底边一起滚走。 */
@@ -2081,6 +2082,9 @@
   top: 0;
   z-index: 20;
   background-color: var(--background);
+  padding-top: max(1rem, env(safe-area-inset-top));
+  padding-right: max(1rem, env(safe-area-inset-right));
+  padding-left: max(1rem, env(safe-area-inset-left));
 }
 [data-streamdown="table-fullscreen"]
   > [data-streamdown="table-wrapper"]

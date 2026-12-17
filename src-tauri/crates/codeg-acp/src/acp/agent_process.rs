@@ -47,6 +47,10 @@ type DebugCallback = Arc<dyn Fn(&str, LineDirection) + Send + Sync + 'static>;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_STDERR_CAPTURE_BYTES: usize = 1024 * 1024;
+/// Upper bound on waiting for `child_stderr` to reach EOF after the root agent
+/// process exits with a non-zero status. Surviving/re-parented descendants that
+/// inherited the stderr pipe could otherwise hold EOF open indefinitely.
+const STDERR_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Windows' extended-length spelling of a UNC path, e.g. what
 /// `fs::canonicalize` returns for `\\server\share`.
@@ -516,6 +520,15 @@ impl AcpAgent {
 struct ChildGuard {
     /// `None` once the child has been handed to the detached reaper in `drop`.
     child: Option<Child>,
+    /// OS pid captured at construction before `Child::wait` can clear `Child::id()`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    spawned_pid: Option<u32>,
+    /// Keeps the Windows process object open across `Child::wait` so
+    /// `kill_tree(spawned_pid)` can still walk and terminate surviving
+    /// descendants without PID-reuse ambiguity.
+    process_hold: Option<crate::process_tree::Held>,
+    /// Tracks whether `kill_tree` already ran for this launch.
+    tree_killed: bool,
     /// Fired exactly once, at the moment the child is *reaped* — see
     /// [`AcpAgent::on_exit`] for why that moment, and only that moment, is the
     /// one worth reporting.
@@ -527,12 +540,60 @@ struct ChildGuard {
 }
 
 impl ChildGuard {
+    fn new(
+        child: Child,
+        exit_callback: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
+        extension_hold: Option<crate::acp::ext_agent::ExtensionProcessHold>,
+    ) -> Self {
+        let spawned_pid = child.id();
+        let process_hold = Some(crate::process_tree::hold(spawned_pid));
+        Self {
+            child: Some(child),
+            spawned_pid,
+            process_hold,
+            tree_killed: false,
+            exit_callback,
+            extension_hold,
+        }
+    }
+
+    /// Terminate surviving descendants after the root `Child` itself has exited.
+    ///
+    /// On Windows, `.cmd` batch shims and adapter processes (`claude-agent-acp`,
+    /// `codex-acp`) often exit before their grandchildren (`node.exe`,
+    /// `claude.exe`, `codex app-server`, stdio MCP servers), leaving pipe
+    /// handles and session writer locks held unless swept while `process_hold`
+    /// still pins `spawned_pid`.
+    fn kill_descendants_after_root_exit(&mut self) {
+        #[cfg(windows)]
+        if !self.tree_killed && self.process_hold.is_some() {
+            if let Some(pid) = self.spawned_pid {
+                let _ = crate::process_tree::blocking::kill_tree_with_config(
+                    pid,
+                    &kill_tree::Config {
+                        include_target: false,
+                        ..Default::default()
+                    },
+                );
+                self.tree_killed = true;
+            }
+        }
+        if let Some(ref hold) = self.extension_hold {
+            let _ = hold.group().kill();
+        }
+    }
+
     async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let Some(child) = self.child.as_mut() else {
             return Err(std::io::Error::other("child already handed to the reaper"));
         };
         let status = child.wait().await;
         if status.is_ok() {
+            // Sweep surviving descendants BEFORE dropping `process_hold` or
+            // publishing `on_exit`, so inherited stdout/stderr pipes and
+            // session locks release immediately.
+            self.kill_descendants_after_root_exit();
+            self.process_hold = None;
             // `wait` succeeded, so the child has been reaped and its pid is
             // free for the OS to reassign.
             self.notify_exit();
@@ -554,13 +615,19 @@ impl Drop for ChildGuard {
             return;
         };
         let Some(pid) = child.id() else {
-            // Already reaped, so the pid is free — report the exit.
+            // Already reaped, so sweep any remaining held descendants on
+            // Windows, release the kernel handle, and report the exit.
+            self.kill_descendants_after_root_exit();
+            self.process_hold = None;
             let _ = child.start_kill();
             self.notify_exit();
             return;
         };
 
-        let _ = crate::process_tree::blocking::kill_tree(pid);
+        if !self.tree_killed {
+            let _ = crate::process_tree::blocking::kill_tree(pid);
+            self.tree_killed = true;
+        }
 
         // `kill_tree` only signals (SIGTERM on Unix) and does not wait, so the
         // process may well outlive this call. Keep OWNING the child until it is
@@ -572,12 +639,14 @@ impl Drop for ChildGuard {
         // unrelated process tree. Holding the child keeps the pid pinned — a
         // zombie on Unix, an open process handle on Windows — until we ourselves
         // observe the exit and say so.
+        let process_hold = self.process_hold.take();
         let exit_callback = self.exit_callback.take();
         // An extension agent's registration goes with the child to the reaper.
         let extension_hold = self.extension_hold.take();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
+                    let mut process_hold = process_hold;
                     // An extension agent's tree is owned as a group (Job on
                     // Windows): one that outlives the polite stop above is
                     // killed as a whole after the grace period, so a
@@ -605,9 +674,22 @@ impl Drop for ChildGuard {
                     // to observe would tell the host to stop tracking a pid
                     // whose process may still be running.
                     if reaped.is_ok() {
+                        #[cfg(windows)]
+                        if process_hold.is_some() {
+                            let _ = crate::process_tree::blocking::kill_tree_with_config(
+                                pid,
+                                &kill_tree::Config {
+                                    include_target: false,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        let _ = process_hold.take();
                         if let Some(callback) = exit_callback {
                             callback();
                         }
+                    } else {
+                        let _ = process_hold.take();
                     }
                     drop(extension_hold);
                 });
@@ -616,7 +698,9 @@ impl Drop for ChildGuard {
                 // Dropped outside a runtime, so there is nothing to reap on.
                 // Fall back to the previous behaviour and deliberately stay
                 // silent about an exit we cannot observe.
+                let mut process_hold = process_hold;
                 drop(child);
+                let _ = process_hold.take();
                 drop(extension_hold);
             }
         }
@@ -653,7 +737,10 @@ fn append_limited_utf8(output: &mut String, chunk: &str, limit: usize) -> bool {
 /// first read without being built ([`has_null_error_data`]), and a line is
 /// re-serialized only when a key actually went.
 fn omit_null_error_data(line: String) -> String {
-    if !line.contains("null") || has_null_error_data(&line) == Some(false) {
+    if !line.contains("null")
+        || (!line.contains("\"error\"") && !line.contains("\\u"))
+        || has_null_error_data(&line) == Some(false)
+    {
         return line;
     }
     let Ok(mut message) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -741,9 +828,117 @@ fn has_null_error_data(line: &str) -> Option<bool> {
 /// `ConnectTo::connect_to` promises a `Send` future and holds this one
 /// across an await: without the bound, a non-`Send` capture added here would be
 /// reported against that impl rather than against this function.
+#[derive(Default)]
+struct StderrCapture {
+    collected: String,
+    truncated: bool,
+}
+
+impl StderrCapture {
+    fn push_line(&mut self, line: &str) {
+        if !self.collected.is_empty() {
+            self.truncated |=
+                append_limited_utf8(&mut self.collected, "\n", MAX_STDERR_CAPTURE_BYTES);
+        }
+        self.truncated |= append_limited_utf8(&mut self.collected, line, MAX_STDERR_CAPTURE_BYTES);
+    }
+
+    fn take_formatted(&mut self) -> String {
+        let collected = std::mem::take(&mut self.collected);
+        let truncated = std::mem::replace(&mut self.truncated, false);
+        if truncated {
+            let prefix = "[stderr truncated to last 1 MiB]\n";
+            let mut marked = String::with_capacity(prefix.len() + collected.len());
+            marked.push_str(prefix);
+            marked.push_str(&collected);
+            marked
+        } else {
+            collected
+        }
+    }
+}
+
+/// Read newline-delimited JSON-RPC frames from `child_stdout` without tearing
+/// down the ACP transport on stray non-UTF-8 bytes (e.g. localized CP936/GBK
+/// diagnostic lines emitted by Windows `.cmd` wrappers or child tools).
+///
+/// - Valid UTF-8 lines pass straight through (`omit_null_error_data` applied).
+/// - Lines with invalid UTF-8 whose trimmed prefix starts with `{` or `[` are
+///   lossily decoded (`U+FFFD` replacement) with a warning so valid JSON-RPC
+///   envelopes carrying raw tool bytes still parse.
+/// - Non-UTF-8 lines that do not start with `{` or `[` cannot be JSON-RPC
+///   frames; they are logged as warnings and skipped so `Lines` never aborts
+///   the live session.
+fn read_stdout_lines<R>(
+    reader: R,
+    debug_callback: Option<DebugCallback>,
+) -> std::pin::Pin<Box<dyn futures::Stream<Item = std::io::Result<String>> + Send>>
+where
+    R: futures::AsyncRead + Unpin + Send + 'static,
+{
+    use futures::AsyncBufReadExt;
+    use futures::io::BufReader;
+
+    Box::pin(futures::stream::unfold(
+        (BufReader::new(reader), Vec::<u8>::new(), debug_callback),
+        async move |(mut reader, mut buf, debug_callback)| loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) => return None,
+                Err(err) => return Some((Err(err), (reader, buf, debug_callback))),
+                Ok(_) => {
+                    if buf.last() == Some(&b'\n') {
+                        buf.pop();
+                        if buf.last() == Some(&b'\r') {
+                            buf.pop();
+                        }
+                    }
+                    let raw = std::mem::take(&mut buf);
+                    match String::from_utf8(raw) {
+                        Ok(line) => {
+                            if let Some(ref callback) = debug_callback {
+                                callback(&line, LineDirection::Stdout);
+                            }
+                            return Some((
+                                Ok(omit_null_error_data(line)),
+                                (reader, Vec::new(), debug_callback),
+                            ));
+                        }
+                        Err(utf8_err) => {
+                            let bytes = utf8_err.into_bytes();
+                            let lossy = String::from_utf8_lossy(&bytes).into_owned();
+                            if let Some(ref callback) = debug_callback {
+                                callback(&lossy, LineDirection::Stdout);
+                            }
+                            let trimmed = lossy.trim_start();
+                            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                                tracing::warn!(
+                                    target: "codeg_lib::acp::agent_process",
+                                    byte_len = bytes.len(),
+                                    "[ACP] replaced non-UTF-8 bytes in JSON-RPC stdout frame with U+FFFD"
+                                );
+                                return Some((
+                                    Ok(omit_null_error_data(lossy)),
+                                    (reader, Vec::new(), debug_callback),
+                                ));
+                            }
+                            tracing::warn!(
+                                target: "codeg_lib::acp::agent_process",
+                                byte_len = bytes.len(),
+                                "[ACP] skipped non-UTF-8 non-JSON diagnostic line on agent stdout"
+                            );
+                        }
+                    }
+                }
+            }
+        },
+    ))
+}
+
 fn monitor_child(
     child: Child,
-    stderr_rx: tokio::sync::oneshot::Receiver<String>,
+    stderr_capture: Arc<std::sync::Mutex<StderrCapture>>,
+    stderr_done_rx: tokio::sync::oneshot::Receiver<()>,
     exit_callback: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     extension_hold: Option<crate::acp::ext_agent::ExtensionProcessHold>,
 ) -> impl Future<Output = Result<(), agent_client_protocol::Error>> + Send {
@@ -751,16 +946,13 @@ fn monitor_child(
     // future against the protocol driver; when that driver wins before the
     // child monitor's first poll, dropping the future must still drop a guard
     // that owns the child and starts the detached reap.
-    let guard = ChildGuard {
-        child: Some(child),
-        exit_callback,
-        extension_hold,
-    };
+    let guard = ChildGuard::new(child, exit_callback, extension_hold);
 
     async move {
         let mut guard = guard;
 
-        // Wait for the child to exit
+        // Wait for the child to exit (`ChildGuard::wait` also terminates
+        // surviving Windows descendants before returning).
         let status = guard.wait().await.map_err(|e| {
             agent_client_protocol::util::internal_error(format!("Failed to wait for process: {}", e))
         })?;
@@ -768,8 +960,14 @@ fn monitor_child(
         if status.success() {
             Ok(())
         } else {
-            // Get stderr content if available
-            let stderr = stderr_rx.await.unwrap_or_default();
+            // Bound the wait for stderr EOF so surviving/re-parented
+            // grandchildren holding the inherited pipe cannot deadlock crash
+            // reporting, while preserving all lines captured so far.
+            let _ = tokio::time::timeout(STDERR_DRAIN_TIMEOUT, stderr_done_rx).await;
+            let stderr = stderr_capture
+                .lock()
+                .map(|mut c| c.take_formatted())
+                .unwrap_or_default();
 
             let message = if stderr.is_empty() {
                 format!("Process exited with {}", status)
@@ -812,16 +1010,16 @@ impl<Counterpart: AcpAgentCounterpartRole> ConnectTo<Counterpart> for AcpAgent {
             }
         }
 
-        // Create a channel to collect stderr for error reporting
-        let (stderr_tx, stderr_rx) = tokio::sync::oneshot::channel::<String>();
+        // Create shared buffer + EOF signal to collect stderr for error reporting
+        let stderr_capture = Arc::new(std::sync::Mutex::new(StderrCapture::default()));
+        let (stderr_done_tx, stderr_done_rx) = tokio::sync::oneshot::channel::<()>();
 
         // Spawn a task to read stderr, optionally calling the debug callback
         let debug_callback = self.debug_callback.clone();
+        let stderr_capture_writer = Arc::clone(&stderr_capture);
         tokio::spawn(async move {
             let stderr_reader = BufReader::new(child_stderr.compat());
             let mut stderr_lines = stderr_reader.lines();
-            let mut collected = String::new();
-            let mut truncated = false;
             while let Some(line_result) = stderr_lines.next().await {
                 if let Ok(line) = line_result {
                     // Call debug callback if present
@@ -829,51 +1027,25 @@ impl<Counterpart: AcpAgentCounterpartRole> ConnectTo<Counterpart> for AcpAgent {
                         callback(&line, LineDirection::Stderr);
                     }
                     // Always collect for error reporting
-                    if !collected.is_empty() {
-                        truncated |= append_limited_utf8(
-                            &mut collected,
-                            "\n",
-                            MAX_STDERR_CAPTURE_BYTES,
-                        );
+                    if let Ok(mut guard) = stderr_capture_writer.lock() {
+                        guard.push_line(&line);
                     }
-                    truncated |=
-                        append_limited_utf8(&mut collected, &line, MAX_STDERR_CAPTURE_BYTES);
                 }
             }
-            if truncated {
-                let prefix = "[stderr truncated to last 1 MiB]\n";
-                let mut marked = String::with_capacity(prefix.len() + collected.len());
-                marked.push_str(prefix);
-                marked.push_str(&collected);
-                collected = marked;
-            }
-            let _ = stderr_tx.send(collected);
+            let _ = stderr_done_tx.send(());
         });
 
         // Create a future that monitors the child process for early exit
         let child_monitor = monitor_child(
             child,
-            stderr_rx,
+            stderr_capture,
+            stderr_done_rx,
             self.exit_callback.clone(),
             extension_hold,
         );
 
-        // Convert stdio to line streams with optional debug inspection
-        let incoming_lines = if let Some(callback) = self.debug_callback.clone() {
-            Box::pin(
-                BufReader::new(child_stdout.compat())
-                    .lines()
-                    .inspect(move |result| {
-                        if let Ok(line) = result {
-                            callback(line, LineDirection::Stdout);
-                        }
-                    }),
-            )
-                as std::pin::Pin<Box<dyn futures::Stream<Item = std::io::Result<String>> + Send>>
-        } else {
-            Box::pin(BufReader::new(child_stdout.compat()).lines())
-        };
-        let incoming_lines = incoming_lines.map(|line| line.map(omit_null_error_data));
+        // Convert stdout to a resilient line stream (tolerating non-UTF-8 bytes)
+        let incoming_lines = read_stdout_lines(child_stdout.compat(), self.debug_callback.clone());
 
         // Create a sink that writes lines (with newlines) to stdin with optional debug logging
         let outgoing_sink = if let Some(callback) = self.debug_callback.clone() {
@@ -1065,11 +1237,7 @@ mod tests {
                 .args(["-c", "exit 0"])
                 .spawn()
                 .expect("spawn sh");
-            let mut guard = ChildGuard {
-                child: Some(child),
-                exit_callback: Some(counting_callback(&calls)),
-                extension_hold: None,
-            };
+            let mut guard = ChildGuard::new(child, Some(counting_callback(&calls)), None);
             guard.wait().await.expect("wait");
             assert_eq!(
                 calls.load(Ordering::SeqCst),
@@ -1102,16 +1270,27 @@ mod tests {
             command.stderr(std::process::Stdio::piped());
             let mut child = command.spawn().expect("spawn sh");
             let stderr = child.stderr.take().expect("stderr");
-            let (stderr_tx, stderr_rx) = tokio::sync::oneshot::channel();
+            let stderr_capture = Arc::new(std::sync::Mutex::new(StderrCapture::default()));
+            let (stderr_done_tx, stderr_done_rx) = tokio::sync::oneshot::channel();
+            let capture_writer = Arc::clone(&stderr_capture);
             tokio::spawn(async move {
                 use tokio::io::AsyncReadExt;
                 let mut stderr = stderr;
                 let mut bytes = Vec::new();
                 let _ = stderr.read_to_end(&mut bytes).await;
-                let _ = stderr_tx.send(String::from_utf8_lossy(&bytes).into_owned());
+                if let Ok(mut guard) = capture_writer.lock() {
+                    guard.push_line(&String::from_utf8_lossy(&bytes));
+                }
+                let _ = stderr_done_tx.send(());
             });
 
-            let monitor = monitor_child(child, stderr_rx, Some(counting_callback(&calls)), None);
+            let monitor = monitor_child(
+                child,
+                stderr_capture,
+                stderr_done_rx,
+                Some(counting_callback(&calls)),
+                None,
+            );
             // Deliberately never poll it.
             drop(monitor);
 
@@ -1150,11 +1329,7 @@ mod tests {
                 .args(["-c", "sleep 30"])
                 .spawn()
                 .expect("spawn sh");
-            let guard = ChildGuard {
-                child: Some(child),
-                exit_callback: Some(counting_callback(&calls)),
-                extension_hold: None,
-            };
+            let guard = ChildGuard::new(child, Some(counting_callback(&calls)), None);
 
             drop(guard);
             assert_eq!(
@@ -1214,11 +1389,7 @@ mod tests {
                 .spawn()
                 .expect("spawn sh");
             let pid = child.id().expect("child has a pid").to_string();
-            let guard = ChildGuard {
-                child: Some(child),
-                exit_callback: Some(counting_callback(&calls)),
-                extension_hold: None,
-            };
+            let guard = ChildGuard::new(child, Some(counting_callback(&calls)), None);
 
             let mut trapped = false;
             for _ in 0..200 {
@@ -1488,11 +1659,7 @@ mod tests {
                 crate::acp::ext_agent::spawn_agent_child(Some(&spawn), cmd).expect("spawned");
             assert!(hold.is_some());
             assert_eq!(gate.in_flight(&activation), 1);
-            let mut guard = ChildGuard {
-                child: Some(child),
-                exit_callback: None,
-                extension_hold: hold,
-            };
+            let mut guard = ChildGuard::new(child, None, hold);
             assert!(guard.wait().await.expect("reaped").success());
             assert_eq!(gate.in_flight(&activation), 0);
         });
@@ -1588,5 +1755,88 @@ read -r _"#;
             .expect_err("the agent refused initialize");
         assert_eq!(error.data, None);
         assert_eq!(error.to_string(), "Authentication required");
+    }
+
+    #[test]
+    fn read_stdout_lines_skips_non_utf8_banner_and_recovers_json_frame() {
+        use futures::StreamExt;
+
+        let mut payload = Vec::new();
+        // Non-UTF-8 localized banner leaked by a `.cmd` wrapper (CP936 bytes for "系统找不到 warn")
+        let banner = &[
+            0xCF, 0xB5, 0xCD, 0xB3, 0xD5, 0xD2, 0xB2, 0xBB, 0xB5, 0xBD, b' ', b'w', b'a', b'r',
+            b'n', b'\r', b'\n',
+        ];
+        payload.extend_from_slice(banner);
+        // Valid UTF-8 JSON-RPC line with null error data
+        payload.extend_from_slice(
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Auth","data":null}}"#,
+        );
+        payload.push(b'\n');
+        // JSON-RPC frame carrying a raw non-UTF-8 byte inside a string field
+        payload.extend_from_slice(br#"{"jsonrpc":"2.0","method":"session/update","params":{"text":"hi"#);
+        payload.push(0xFF);
+        payload.extend_from_slice(br#""}}"#);
+        payload.push(b'\n');
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let lines: Vec<String> = rt.block_on(async {
+            read_stdout_lines(futures::io::Cursor::new(payload), None)
+                .map(|r| r.expect("stream must not abort on non-UTF-8 bytes"))
+                .collect()
+                .await
+        });
+
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Auth"}}"#
+        );
+        assert!(lines[1].starts_with(r#"{"jsonrpc":"2.0","method":"session/update""#));
+        assert!(lines[1].contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn monitor_child_does_not_hang_when_grandchild_holds_stderr_open() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let child = if cfg!(windows) {
+                tokio::process::Command::new("cmd")
+                    .args(["/C", "exit", "1"])
+                    .spawn()
+                    .expect("spawn cmd")
+            } else {
+                tokio::process::Command::new("/bin/sh")
+                    .args(["-c", "exit 1"])
+                    .spawn()
+                    .expect("spawn sh")
+            };
+            let stderr_capture = Arc::new(std::sync::Mutex::new(StderrCapture::default()));
+            stderr_capture
+                .lock()
+                .expect("lock")
+                .push_line("fatal startup error");
+            // Keep `_tx` alive forever to simulate an inherited stderr pipe
+            // held open by a surviving/re-parented descendant.
+            let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let started = std::time::Instant::now();
+            let err = monitor_child(child, stderr_capture, rx, None, None)
+                .await
+                .expect_err("non-zero exit must report an error");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "monitor_child hung waiting for stderr EOF"
+            );
+            assert!(
+                err.to_string().contains("fatal startup error"),
+                "captured stderr before crash must still be surfaced: {err}"
+            );
+        });
     }
 }

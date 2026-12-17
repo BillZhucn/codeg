@@ -339,11 +339,13 @@ struct SpawnDedupKey {
 }
 
 /// Default upper bound on how long `spawn_agent` will hold the per-session
-/// dedup lock waiting for `SessionStarted`. Picked to comfortably cover
-/// cold-start agents (claude-code/codex warm: <2s; npx-fetched cold: 10–30s)
-/// without deadlocking the next concurrent acp_connect when an agent is
-/// genuinely broken.
-pub const SPAWN_HANDSHAKE_TIMEOUT_SECS: u64 = 60;
+/// dedup lock waiting for `SessionStarted`. Sized slightly above
+/// `DEFAULT_SESSION_SETUP_TIMEOUT_SECS` (`90s`) while staying below the 120s
+/// HTTP `acp_connect` client timeout. Expiry releases only the dedup wait —
+/// actual handshake termination is governed by the phase-specific deadlines in
+/// `run_connection` (60s `initialize`, up to 300s desktop OAuth, 90s per
+/// `session/{resume,load,new}` RPC).
+pub const SPAWN_HANDSHAKE_TIMEOUT_SECS: u64 = 95;
 
 /// Whether the turn a steer was admitted against is no longer the turn now in
 /// flight — the guard `submit_feedback_native` applies across attachment
@@ -517,6 +519,9 @@ pub struct ConnectionManager {
     /// into each connection runtime so a setting update applies to existing
     /// model sessions as well as newly spawned ones.
     terminal_shell_config: TerminalShellRuntimeConfig,
+    /// Shared Antigravity runtime permission store (session, project, global
+    /// rules + high-risk guard) evaluated in-memory on incoming requests.
+    antigravity_permissions: crate::acp::antigravity_permissions::AntigravityPermissionRuntime,
     /// Delegation broker + token registry + UDS path installed during app
     /// bootstrap (`install_delegation`). When present, `spawn_agent` propagates
     /// the injection to `spawn_agent_connection`, which makes
@@ -699,8 +704,14 @@ fn teardown_blocker(
     now: chrono::DateTime<chrono::Utc>,
     child_live: impl Fn(&str) -> bool,
 ) -> Option<ConnectionBusy> {
-    if state.pending_permission.is_some() {
+    if state.pending_permission.is_some()
+        || state.pending_question.is_some()
+        || state.pending_plan_approval.is_some()
+    {
         return Some(ConnectionBusy::PendingPermission);
+    }
+    if state.goal_active {
+        return Some(ConnectionBusy::Goal);
     }
     if state.has_active_background_work(now) {
         return Some(ConnectionBusy::BackgroundWork);
@@ -786,6 +797,18 @@ pub struct SpawnOutcome {
     pub reused: bool,
 }
 
+/// Outcome returned by [`ConnectionManager::spawn_agent_for_conversation_outcome`].
+/// Carries `connection_id` even when a resumed session handshake ended early
+/// (`aborted_error: Some(...)`) so Desktop `acp_connect` can still route and
+/// replay buffered `SessionLoadFailed` / `Error` events while Web/CLI callers
+/// fail immediately with the recorded abort error.
+#[derive(Debug)]
+pub struct ConversationSpawnOutcome {
+    pub connection_id: String,
+    pub reused: bool,
+    pub aborted_error: Option<AcpError>,
+}
+
 impl Default for ConnectionManager {
     fn default() -> Self {
         Self::new()
@@ -801,6 +824,7 @@ impl ConnectionManager {
             spawn_locks: Arc::new(Mutex::new(HashMap::new())),
             spawn_handshake_timeout: spawn_handshake_timeout_from_env(),
             terminal_shell_config: TerminalShellRuntimeConfig::new(),
+            antigravity_permissions: crate::acp::antigravity_permissions::AntigravityPermissionRuntime::new(),
             delegation_injection: Arc::new(std::sync::OnceLock::new()),
             chat_channel: Arc::new(std::sync::OnceLock::new()),
             probe_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -822,6 +846,7 @@ impl ConnectionManager {
             spawn_locks: self.spawn_locks.clone(),
             spawn_handshake_timeout: self.spawn_handshake_timeout,
             terminal_shell_config: self.terminal_shell_config.clone(),
+            antigravity_permissions: self.antigravity_permissions.clone(),
             delegation_injection: self.delegation_injection.clone(),
             chat_channel: self.chat_channel.clone(),
             probe_locks: self.probe_locks.clone(),
@@ -898,6 +923,14 @@ impl ConnectionManager {
         self.terminal_shell_config.clone()
     }
 
+    /// Returns the shared Antigravity runtime permission store consumed by
+    /// live Antigravity connections and settings/rule commands.
+    pub fn antigravity_permissions(
+        &self,
+    ) -> crate::acp::antigravity_permissions::AntigravityPermissionRuntime {
+        self.antigravity_permissions.clone()
+    }
+
     /// Test-only constructor that overrides the spawn-handshake timeout.
     /// Production code should use `new()`.
     #[cfg(test)]
@@ -909,6 +942,7 @@ impl ConnectionManager {
             spawn_locks: Arc::new(Mutex::new(HashMap::new())),
             spawn_handshake_timeout: timeout,
             terminal_shell_config: TerminalShellRuntimeConfig::new(),
+            antigravity_permissions: crate::acp::antigravity_permissions::AntigravityPermissionRuntime::new(),
             delegation_injection: Arc::new(std::sync::OnceLock::new()),
             chat_channel: Arc::new(std::sync::OnceLock::new()),
             probe_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -955,6 +989,7 @@ impl ConnectionManager {
             owner_window_label: "test-window".to_string(),
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(tokio::sync::RwLock::new(state)),
             emitter,
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -998,6 +1033,7 @@ impl ConnectionManager {
             owner_window_label: "test-window".to_string(),
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(tokio::sync::RwLock::new(state)),
             emitter,
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1059,19 +1095,27 @@ impl ConnectionManager {
         preferred_mode_id: Option<String>,
         preferred_config_values: BTreeMap<String, String>,
     ) -> Result<SpawnOutcome, AcpError> {
-        self.spawn_agent_seeded(
-            purpose,
-            agent_type,
-            working_dir,
-            session_id,
-            runtime_env,
-            owner_window_label,
-            emitter,
-            preferred_mode_id,
-            preferred_config_values,
-            crate::acp::connection::SpawnSeed::default(),
-        )
-        .await
+        let outcome = self
+            .spawn_agent_seeded(
+                purpose,
+                agent_type,
+                working_dir,
+                session_id,
+                runtime_env,
+                owner_window_label,
+                emitter,
+                preferred_mode_id,
+                preferred_config_values,
+                crate::acp::connection::SpawnSeed::default(),
+            )
+            .await?;
+        if let Some(err) = outcome.aborted_error {
+            return Err(err);
+        }
+        Ok(SpawnOutcome {
+            connection_id: outcome.connection_id,
+            reused: outcome.reused,
+        })
     }
 
     /// [`Self::spawn_agent`] for a saved conversation being opened (a
@@ -1094,6 +1138,44 @@ impl ConnectionManager {
         conversation_id: Option<i32>,
         folder_id: Option<i32>,
     ) -> Result<String, AcpError> {
+        let outcome = self
+            .spawn_agent_for_conversation_outcome(
+                purpose,
+                agent_type,
+                working_dir,
+                session_id,
+                runtime_env,
+                owner_window_label,
+                emitter,
+                preferred_mode_id,
+                preferred_config_values,
+                conversation_id,
+                folder_id,
+            )
+            .await?;
+        if let Some(err) = outcome.aborted_error {
+            return Err(err);
+        }
+        Ok(outcome.connection_id)
+    }
+
+    /// Like [`Self::spawn_agent_for_conversation`], preserving `connection_id`
+    /// alongside `aborted_error` when a resumed session handshake ends early.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_agent_for_conversation_outcome(
+        &self,
+        purpose: crate::acp::ext_launch::LaunchPurpose,
+        agent_type: AgentType,
+        working_dir: Option<String>,
+        session_id: Option<String>,
+        runtime_env: BTreeMap<String, String>,
+        owner_window_label: String,
+        emitter: EventEmitter,
+        preferred_mode_id: Option<String>,
+        preferred_config_values: BTreeMap<String, String>,
+        conversation_id: Option<i32>,
+        folder_id: Option<i32>,
+    ) -> Result<ConversationSpawnOutcome, AcpError> {
         self.spawn_agent_seeded(
             purpose,
             agent_type,
@@ -1111,7 +1193,6 @@ impl ConnectionManager {
             },
         )
         .await
-        .map(|outcome| outcome.connection_id)
     }
 
     /// A fresh connection for the root of a `codeg-cli` run, marked as the
@@ -1131,23 +1212,27 @@ impl ConnectionManager {
         preferred_config_values: BTreeMap<String, String>,
         seed: crate::cli_run::RootSeed,
     ) -> Result<String, AcpError> {
-        self.spawn_agent_seeded(
-            purpose,
-            agent_type,
-            working_dir,
-            None,
-            runtime_env,
-            owner_window_label,
-            emitter,
-            preferred_mode_id,
-            preferred_config_values,
-            crate::acp::connection::SpawnSeed {
-                cli_root: Some(seed),
-                ..Default::default()
-            },
-        )
-        .await
-        .map(|outcome| outcome.connection_id)
+        let outcome = self
+            .spawn_agent_seeded(
+                purpose,
+                agent_type,
+                working_dir,
+                None,
+                runtime_env,
+                owner_window_label,
+                emitter,
+                preferred_mode_id,
+                preferred_config_values,
+                crate::acp::connection::SpawnSeed {
+                    cli_root: Some(seed),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if let Some(err) = outcome.aborted_error {
+            return Err(err);
+        }
+        Ok(outcome.connection_id)
     }
 
     /// A connection for the personal agent: marked as its own before its agent
@@ -1167,22 +1252,30 @@ impl ConnectionManager {
         preferred_mode_id: Option<String>,
         preferred_config_values: BTreeMap<String, String>,
     ) -> Result<SpawnOutcome, AcpError> {
-        self.spawn_agent_seeded(
-            purpose,
-            agent_type,
-            working_dir,
-            session_id,
-            runtime_env,
-            owner_window_label,
-            emitter,
-            preferred_mode_id,
-            preferred_config_values,
-            crate::acp::connection::SpawnSeed {
-                personal_agent: true,
-                ..Default::default()
-            },
-        )
-        .await
+        let outcome = self
+            .spawn_agent_seeded(
+                purpose,
+                agent_type,
+                working_dir,
+                session_id,
+                runtime_env,
+                owner_window_label,
+                emitter,
+                preferred_mode_id,
+                preferred_config_values,
+                crate::acp::connection::SpawnSeed {
+                    personal_agent: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if let Some(err) = outcome.aborted_error {
+            return Err(err);
+        }
+        Ok(SpawnOutcome {
+            connection_id: outcome.connection_id,
+            reused: outcome.reused,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1198,7 +1291,7 @@ impl ConnectionManager {
         preferred_mode_id: Option<String>,
         preferred_config_values: BTreeMap<String, String>,
         mut seed: crate::acp::connection::SpawnSeed,
-    ) -> Result<SpawnOutcome, AcpError> {
+    ) -> Result<ConversationSpawnOutcome, AcpError> {
         // Held for the whole establishment. A restore writing back to the
         // agents' own directories takes the write side, so it can never see an
         // empty connection list and then have one appear underneath it. Not
@@ -1250,9 +1343,10 @@ impl ConnectionManager {
                 existing,
                 session_id.as_deref().unwrap_or("")
             );
-            return Ok(SpawnOutcome {
+            return Ok(ConversationSpawnOutcome {
                 connection_id: existing,
                 reused: true,
+                aborted_error: None,
             });
         }
 
@@ -1292,7 +1386,7 @@ impl ConnectionManager {
         // installs the SessionStarted dedup signal on the state, registers
         // a cleanup hook, and returns the rx half of the signal. Any spawn
         // failure short-circuits before we touch the rx wait.
-        let session_started_rx = spawn_agent_connection(
+        let (session_started_rx, handshake_abort_reason) = spawn_agent_connection(
             connection_id.clone(),
             agent_type,
             working_dir,
@@ -1305,6 +1399,7 @@ impl ConnectionManager {
             preferred_config_values,
             self.delegation_snapshot(),
             self.terminal_shell_config.clone(),
+            self.antigravity_permissions.clone(),
             seed,
             Some(self.selection.clone()),
         )
@@ -1327,6 +1422,41 @@ impl ConnectionManager {
                 elapsed.as_millis(),
                 timeout.as_millis(),
             );
+            match outcome {
+                HandshakeWaitOutcome::Ready => {}
+                HandshakeWaitOutcome::Aborted => {
+                    let _ = self.disconnect(&connection_id).await;
+                    drop(dedup_lock);
+                    let reason = handshake_abort_reason
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take());
+                    let err = reason
+                        .map(AcpError::protocol)
+                        .unwrap_or(AcpError::ProcessExited);
+                    return Ok(ConversationSpawnOutcome {
+                        connection_id,
+                        reused: false,
+                        aborted_error: Some(err),
+                    });
+                }
+                HandshakeWaitOutcome::TimedOut => {
+                    // Release the dedup lock without disconnecting: `run_connection`
+                    // enforces phase-specific deadlines for every handshake step
+                    // (60s initialize, up to 300s desktop Antigravity Google sign-in,
+                    // 90s per session/{resume,load,new} RPC) and drops
+                    // `session_started_tx` (`Aborted`) if any phase fails or times
+                    // out. Returning `connection_id` here keeps `acp_connect` within
+                    // the 120s HTTP ceiling while allowing multi-phase or
+                    // interactive-auth handshakes to finish and stream events.
+                    tracing::warn!(target: "codeg_lib::acp::manager",
+                        "[ACP] dedup_wait exceeded {}s while handshake is still in progress; \
+                         releasing dedup lock without disconnecting connection_id={}",
+                        timeout.as_secs(),
+                        connection_id,
+                    );
+                }
+            }
         }
         // session_started_rx (in the no-dedup branch) is dropped here. tx
         // staying inside SessionState gets dropped naturally when the
@@ -1334,9 +1464,10 @@ impl ConnectionManager {
 
         drop(dedup_lock);
 
-        Ok(SpawnOutcome {
+        Ok(ConversationSpawnOutcome {
             connection_id,
             reused: false,
+            aborted_error: None,
         })
     }
 
@@ -1449,6 +1580,11 @@ impl ConnectionManager {
                     continue;
                 }
                 let elapsed = now.signed_duration_since(state.last_activity_at);
+                let settling_grace =
+                    chrono::Duration::seconds(SPAWN_HANDSHAKE_TIMEOUT_SECS as i64);
+                if !state.selectors_ready && state.selectors_settling && elapsed < settling_grace {
+                    continue;
+                }
                 if elapsed >= timeout {
                     victims.push(id.clone());
                 }
@@ -4047,8 +4183,9 @@ impl ConnectionManager {
 
                 // The re-pointed row is written only while this connection
                 // holds its selection write authority (`acp::selection`) —
-                // checked and written under the persister lock, so a newer
-                // writer cannot bind and save in between.
+                // checked and written under the per-row + persister locks, so a
+                // newer writer or in-flight `persist` cannot interleave.
+                let row_guard = selection.lock_row(conversation_id).await;
                 let owners = selection.lock().await;
                 let write_current = owners
                     .get(&conversation_id)
@@ -4063,6 +4200,7 @@ impl ConnectionManager {
                 )
                 .await;
                 drop(owners);
+                drop(row_guard);
                 let sibling_id = sibling_id?;
 
                 // Fork mutates the sidebar in two ways the rest of the system
@@ -4436,11 +4574,13 @@ impl ConnectionManager {
             // What prompt admission kept for this connection alone (plan
             // §7.3): its pulled notes' payloads, its unbound handles.
             crate::acp::prompt_admission::forget_connection(conn_id);
-            // First: a connection still in its handshake is not reading
-            // `cmd_tx`, and a full channel would hold the send below until it
-            // did. Cancelled, it stops and drops the receiver instead.
+            self.antigravity_permissions.clear_session_rules(conn_id);
+            // First: cancel both `handshake` and `shutdown` so connections still
+            // establishing a session OR blocked inside `run_conversation_loop`
+            // wake immediately even when `cmd_tx` is full (32 deep).
             conn.handshake.cancel();
-            let _ = conn.cmd_tx.send(ConnectionCommand::Disconnect).await;
+            conn.shutdown.cancel();
+            let _ = conn.cmd_tx.try_send(ConnectionCommand::Disconnect);
             Ok(true)
         } else {
             Err(AcpError::ConnectionNotFound(conn_id.into()))
@@ -4720,6 +4860,7 @@ impl ConnectionManager {
                     // the agents exiting, not exited.
                     self.park_draining(&conn).await;
                     conn.handshake.cancel();
+                    conn.shutdown.cancel();
                     txs.push(conn.cmd_tx);
                 }
             }
@@ -4728,7 +4869,7 @@ impl ConnectionManager {
 
         let disconnected = cmd_txs.len();
         for cmd_tx in cmd_txs {
-            let _ = cmd_tx.send(ConnectionCommand::Disconnect).await;
+            let _ = cmd_tx.try_send(ConnectionCommand::Disconnect);
         }
         tracing::info!(target: "codeg_lib::acp::manager", 
             "[ACP] disconnect by owner window owner_window={} count={}",
@@ -4846,6 +4987,7 @@ impl ConnectionManager {
                     // visible while it exits — and, here, to be swept below.
                     self.park_draining(&conn).await;
                     conn.handshake.cancel();
+                    conn.shutdown.cancel();
                     txs.push(conn.cmd_tx);
                 }
             }
@@ -4958,6 +5100,7 @@ impl ConnectionManager {
                     crate::agent_turn_files::end_turn(&id, false, std::time::SystemTime::now());
                     crate::acp::prompt_admission::forget_connection(&id);
                     conn.handshake.cancel();
+                    conn.shutdown.cancel();
                     (conn.cmd_tx, conn.child_pid)
                 })
                 .collect()
@@ -7603,6 +7746,7 @@ pub mod test_support {
             owner_window_label: "test-window".to_string(),
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(RwLock::new(state)),
             emitter: EventEmitter::Noop,
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -7643,6 +7787,7 @@ pub mod test_support {
             owner_window_label: "test-window".to_string(),
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(RwLock::new(state)),
             emitter: EventEmitter::Noop,
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -8194,6 +8339,7 @@ mod tests {
             owner_window_label: "test-window".to_string(),
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(RwLock::new(state)),
             emitter: EventEmitter::Noop,
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -8462,27 +8608,49 @@ mod tests {
             mgr: &ConnectionManager,
             id: &str,
             agent_type: AgentType,
-        ) -> tokio_util::sync::CancellationToken {
+        ) -> (
+            tokio_util::sync::CancellationToken,
+            tokio_util::sync::CancellationToken,
+        ) {
             mgr.insert_test_connection(id, agent_type, None, EventEmitter::Noop)
                 .await;
-            mgr.connections.lock().await[id].handshake.clone()
+            let conns = mgr.connections.lock().await;
+            (conns[id].handshake.clone(), conns[id].shutdown.clone())
         }
 
-        let closed_tab = connect(&mgr, "closed-tab", AgentType::Codex).await;
+        let (closed_tab_hs, closed_tab_sd) = connect(&mgr, "closed-tab", AgentType::Codex).await;
         mgr.disconnect("closed-tab").await.unwrap();
-        assert!(closed_tab.is_cancelled(), "disconnect");
+        assert!(closed_tab_hs.is_cancelled(), "disconnect handshake");
+        assert!(closed_tab_sd.is_cancelled(), "disconnect shutdown");
 
-        let closed_window = connect(&mgr, "closed-window", AgentType::Codex).await;
+        let (closed_window_hs, closed_window_sd) =
+            connect(&mgr, "closed-window", AgentType::Codex).await;
         mgr.disconnect_by_owner_window("test-window").await;
-        assert!(closed_window.is_cancelled(), "disconnect_by_owner_window");
+        assert!(
+            closed_window_hs.is_cancelled(),
+            "disconnect_by_owner_window handshake"
+        );
+        assert!(
+            closed_window_sd.is_cancelled(),
+            "disconnect_by_owner_window shutdown"
+        );
 
-        let signed_out = connect(&mgr, "signed-out", AgentType::Antigravity).await;
+        let (signed_out_hs, signed_out_sd) =
+            connect(&mgr, "signed-out", AgentType::Antigravity).await;
         mgr.disconnect_by_agent_type(AgentType::Antigravity).await;
-        assert!(signed_out.is_cancelled(), "disconnect_by_agent_type");
+        assert!(
+            signed_out_hs.is_cancelled(),
+            "disconnect_by_agent_type handshake"
+        );
+        assert!(
+            signed_out_sd.is_cancelled(),
+            "disconnect_by_agent_type shutdown"
+        );
 
-        let quit = connect(&mgr, "quit", AgentType::Codex).await;
+        let (quit_hs, quit_sd) = connect(&mgr, "quit", AgentType::Codex).await;
         mgr.disconnect_all().await;
-        assert!(quit.is_cancelled(), "disconnect_all");
+        assert!(quit_hs.is_cancelled(), "disconnect_all handshake");
+        assert!(quit_sd.is_cancelled(), "disconnect_all shutdown");
     }
 
     /// The case that made it matter: a draft switching agents disconnects the
@@ -9758,6 +9926,7 @@ mod tests {
             owner_window_label: "test-window".to_string(),
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(RwLock::new(state)),
             emitter: EventEmitter::Noop,
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -11421,6 +11590,76 @@ mod tests {
         assert_eq!(n, 1, "Remote Control started with the session is swept");
     }
 
+    #[tokio::test]
+    async fn sweep_idle_skips_goal_question_plan_approval_and_settling_selectors() {
+        let mgr = ConnectionManager::new();
+
+        // 1. Active goal loop blocks idle sweep.
+        insert_fake_connection(&mgr, "goal", AgentType::Codex, None, EventEmitter::Noop).await;
+        {
+            let state = mgr.get_state("goal").await.unwrap();
+            let mut s = state.write().await;
+            s.goal_active = true;
+            assert_eq!(
+                teardown_blocker(&s, chrono::Utc::now(), |_| false),
+                Some(ConnectionBusy::Goal)
+            );
+        }
+        backdate_last_activity(&mgr, "goal", 600).await;
+        assert_eq!(mgr.sweep_idle(Duration::from_secs(300)).await, 0);
+
+        // 2. Pending question blocks idle sweep.
+        insert_fake_connection(
+            &mgr,
+            "question",
+            AgentType::ClaudeCode,
+            None,
+            EventEmitter::Noop,
+        )
+        .await;
+        let _q = mgr.register_question("question", q_spec()).await.unwrap();
+        backdate_last_activity(&mgr, "question", 600).await;
+        assert_eq!(mgr.sweep_idle(Duration::from_secs(300)).await, 0);
+
+        // 3. Pending plan approval blocks idle sweep.
+        insert_fake_connection(&mgr, "plan", AgentType::Grok, None, EventEmitter::Noop).await;
+        let _p = mgr
+            .register_plan_approval("plan", "tc-plan".into(), "# Plan".into())
+            .await
+            .unwrap();
+        backdate_last_activity(&mgr, "plan", 600).await;
+        assert_eq!(mgr.sweep_idle(Duration::from_secs(300)).await, 0);
+
+        // 4. Connection still settling startup selectors within handshake grace is spared.
+        insert_fake_connection(
+            &mgr,
+            "settling",
+            AgentType::ClaudeCode,
+            None,
+            EventEmitter::Noop,
+        )
+        .await;
+        backdate_last_activity(&mgr, "settling", 20).await;
+        assert_eq!(
+            mgr.sweep_idle(Duration::from_secs(10)).await,
+            0,
+            "settling selectors within handshake window must not be reaped"
+        );
+        {
+            let state = mgr.get_state("settling").await.unwrap();
+            state
+                .write()
+                .await
+                .apply_event(&crate::acp::types::AcpEvent::SelectorsReady);
+        }
+        backdate_last_activity(&mgr, "settling", 20).await;
+        assert_eq!(
+            mgr.sweep_idle(Duration::from_secs(10)).await,
+            1,
+            "once SelectorsReady fires, idle sweep can reap"
+        );
+    }
+
     /// An async delegation outlives the turn that started it, so its parent
     /// sits idle while the child works — and ending the parent cancels every
     /// child it has in flight (`cancel_by_parent`). With its tab closed nothing
@@ -12370,6 +12609,7 @@ mod tests {
             owner_window_label: "test-window".to_string(),
             cmd_tx: tx,
             handshake: tokio_util::sync::CancellationToken::new(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(RwLock::new(state)),
             emitter: EventEmitter::Noop,
             prompt_lock: Arc::new(tokio::sync::Mutex::new(())),

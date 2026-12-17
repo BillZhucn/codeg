@@ -12,6 +12,7 @@ import {
   useState,
   type MouseEvent,
   type ReactElement,
+  type ReactNode,
   type RefObject,
 } from "react"
 import {
@@ -32,9 +33,11 @@ import {
 import { useLocale, useTranslations } from "next-intl"
 import { Virtualizer, type VirtualizerHandle } from "virtua"
 
+import { AgentIcon } from "@/components/agent-icon"
 import { CompactDiff } from "@/components/diff/compact-diff"
 import { ViewModeToggle } from "@/components/diff/unified-diff-preview"
 import { RailIcon } from "@/components/message/activity/rail-icon"
+import { StatusFigure } from "@/components/message/activity/step-visuals"
 import {
   DelegationIdentityGlyph,
   DelegationIdentityName,
@@ -52,6 +55,8 @@ import {
 } from "@/hooks/use-delegation-card-model"
 import { useMinuteNow } from "@/hooks/use-minute-now"
 import { useOpenFileTarget } from "@/hooks/use-open-file-target"
+import type { StepStatus } from "@/lib/activity/types"
+import { shortAgentId } from "@/lib/collab-tool"
 import type { DiffViewMode } from "@/lib/diff-view-mode-prefs"
 import { formatTimeAgo } from "@/lib/relative-time"
 import { formatRelative } from "@/components/conversations/sidebar-conversation-grouping"
@@ -62,8 +67,19 @@ import {
   normalizeSlashPath,
   toFolderRelativePath,
 } from "@/lib/file-path-display"
-import { useSessionDetailsDiffView } from "@/lib/session-details-prefs"
+import {
+  useSessionDetailsDiffView,
+  useSessionDetailsMessageNavFilesOpen,
+  type MessageNavOrder,
+} from "@/lib/session-details-prefs"
 import type { FileChangeStat } from "@/lib/session-files"
+import {
+  isDelegationSubAgent,
+  type AgentSessionSubAgentItem,
+  type InlineSubAgentItem,
+  type SessionSubAgentItem,
+  type SubAgentDisplayStatus,
+} from "@/lib/session-subagents"
 import { cn } from "@/lib/utils"
 
 /** One navigable user message. Present for every user turn, even when it made
@@ -87,13 +103,15 @@ export interface MessageNavEntry {
   /** The files the message's round changed, one per file. */
   files: readonly FileChangeStat[]
   /** The sub-agents its round started or brought back, in order. */
-  subAgents: readonly DelegationCardSource[]
+  subAgents: readonly SessionSubAgentItem[]
   hasChanges: boolean
 }
 
 interface MessageNavListProps {
   /** Per-message rows, in conversation order. */
   entries: readonly MessageNavEntry[]
+  /** Display order: newest first (`desc`, default) or chronological (`asc`). */
+  order?: MessageNavOrder
   /** Jump to a message: the transcript scrolls to a loaded one, or pages one
    *  above the loaded window in first. */
   onSelect: (entry: MessageNavEntry) => void
@@ -101,8 +119,7 @@ interface MessageNavListProps {
   revealingTurnId?: string | null
   /** The message the transcript is showing, highlighted. */
   currentTurnId?: string | null
-  /** The round the agent is on: its message is listed first while it runs,
-   *  and goes back to its place once it is done. */
+  /** The round the agent is on: highlighted in-place without reordering. */
   running?: { turnId: string } | null
   /** The messages above the loaded window aren't listed yet: their outline
    *  is loading, or failed to (offering `onRetryEarlier`). */
@@ -114,6 +131,12 @@ interface MessageNavListProps {
  *  to take. */
 const ROW_SIZE = 33
 
+/** Number of recent turns shown before offering a "show all" toggle. */
+const DEFAULT_VISIBLE_TURNS = 8
+
+/** Number of changed files shown per turn before offering a "show all" toggle. */
+const DEFAULT_VISIBLE_FILES = 5
+
 /** The height of the navigator's sticky section header, which covers the top
  *  of the scroll area: a row under it is out of view. */
 const STICKY_HEADER_PX = 36
@@ -121,7 +144,7 @@ const STICKY_HEADER_PX = 36
 const NO_OPEN_DIFFS: Readonly<Record<string, boolean>> = {}
 
 function hasDetails(entry: MessageNavEntry): boolean {
-  return entry.subAgents.length > 0 || entry.files.length > 0
+  return entry.files.length > 0
 }
 
 /**
@@ -155,6 +178,7 @@ function hasDetails(entry: MessageNavEntry): boolean {
  */
 export const MessageNavList = memo(function MessageNavList({
   entries,
+  order = "desc",
   onSelect,
   revealingTurnId = null,
   currentTurnId = null,
@@ -166,37 +190,30 @@ export const MessageNavList = memo(function MessageNavList({
   const { activeFolder: folder } = useActiveFolder()
   const openFileTarget = useOpenFileTarget()
   const [view, setView] = useSessionDetailsDiffView()
+  const [filesOpen, setFilesOpen] = useSessionDetailsMessageNavFilesOpen()
   const scrollElement = useContext(MessageNavScrollContext)
 
-  // The message showing its sub-agents and files: the one last clicked, or —
+  // The message showing its changed files: the one last clicked, or —
   // until one is — the latest. `{ turnId: null }` is "closed by hand".
   const [chosen, setChosen] = useState<{ turnId: string | null } | null>(null)
+  const [showAll, setShowAll] = useState(false)
+  const [expandedFileLists, setExpandedFileLists] = useState<
+    Record<string, boolean>
+  >({})
   const lastTurnId = entries[entries.length - 1]?.turnId ?? null
-  // The message being answered — the last one, as a rule — and the rest,
-  // listed under it while it runs.
   const runningTurnId = running?.turnId ?? null
-  const runningEntry = useMemo(() => {
-    if (runningTurnId == null) return null
-    const last = entries[entries.length - 1]
-    return last?.turnId === runningTurnId
-      ? last
-      : (entries.find((entry) => entry.turnId === runningTurnId) ?? null)
-  }, [entries, runningTurnId])
-  const listed = useMemo(
-    () =>
-      runningEntry
-        ? entries.filter((entry) => entry !== runningEntry)
-        : entries,
-    [entries, runningEntry]
+  const orderedEntries = useMemo(
+    () => (order === "desc" ? [...entries].reverse() : entries),
+    [entries, order]
   )
+  const hasCollapsedTurns = orderedEntries.length > DEFAULT_VISIBLE_TURNS
+  const visibleEntries = useMemo(() => {
+    if (!hasCollapsedTurns || showAll) return orderedEntries
+    return order === "desc"
+      ? orderedEntries.slice(0, DEFAULT_VISIBLE_TURNS)
+      : orderedEntries.slice(-DEFAULT_VISIBLE_TURNS)
+  }, [hasCollapsedTurns, showAll, orderedEntries, order])
   const openTurnId = chosen ? chosen.turnId : lastTurnId
-  const runningOpen =
-    runningEntry != null &&
-    runningEntry.turnId === openTurnId &&
-    hasDetails(runningEntry)
-  // The running message's place above the rows, for the button that brings
-  // the current message back when that is the one.
-  const pinnedRef = useRef<HTMLDivElement>(null)
   // Which files show their diff, by file id (unique to a conversation). Held
   // here, not in a row: a row scrolled out of view is unmounted.
   const [openDiffs, setOpenDiffs] = useState<Record<string, boolean>>({})
@@ -216,6 +233,9 @@ export const MessageNavList = memo(function MessageNavList({
   }, [])
   const toggleDiff = useCallback((fileId: string) => {
     setOpenDiffs((prev) => ({ ...prev, [fileId]: !prev[fileId] }))
+  }, [])
+  const toggleShowAllFiles = useCallback((turnId: string) => {
+    setExpandedFileLists((prev) => ({ ...prev, [turnId]: !prev[turnId] }))
   }, [])
   const openFile = useCallback(
     (path: string) => {
@@ -239,7 +259,7 @@ export const MessageNavList = memo(function MessageNavList({
   // list re-renders whenever the transcript's current message moves.
   const renderRow = (entry: MessageNavEntry) => {
     const open = entry.turnId === openTurnId && hasDetails(entry)
-    const isRunning = entry === runningEntry
+    const isRunning = entry.turnId === runningTurnId
     return (
       <MessageNavRow
         key={entry.turnId}
@@ -251,9 +271,13 @@ export const MessageNavList = memo(function MessageNavList({
         folderPath={folder?.path}
         openDiffs={open ? openDiffs : NO_OPEN_DIFFS}
         view={view}
+        filesOpen={filesOpen}
+        showAllFiles={expandedFileLists[entry.turnId] ?? false}
         onSelect={select}
         onToggleOpen={toggleOpen}
         onToggleDiff={toggleDiff}
+        onFilesOpenChange={setFilesOpen}
+        onToggleShowAllFiles={toggleShowAllFiles}
         onOpenFile={openFile}
         onOpenDiffInTab={openDiffInTab}
         onSwitchView={setView}
@@ -261,62 +285,85 @@ export const MessageNavList = memo(function MessageNavList({
     )
   }
 
+  const earlierBanner =
+    earlier === "loading" ? (
+      <div className="flex h-8 min-w-0 items-center gap-2 text-2xs text-muted-foreground">
+        <span className="flex w-5 shrink-0 justify-center">
+          <span aria-hidden="true" className="inline-flex animate-spin">
+            <Loader2 className="size-3" />
+          </span>
+        </span>
+        <span className="min-w-0 truncate">{t("loadingEarlier")}</span>
+      </div>
+    ) : earlier === "error" ? (
+      <button
+        type="button"
+        onClick={onRetryEarlier}
+        className="flex h-8 w-full min-w-0 items-center gap-2 rounded-lg text-start text-2xs text-muted-foreground outline-none transition-colors hover:text-primary focus-visible:ring-[3px] focus-visible:ring-ring/50"
+      >
+        <span className="flex w-5 shrink-0 justify-center">
+          <RotateCw aria-hidden="true" className="size-3" />
+        </span>
+        <span className="min-w-0 truncate">{t("loadEarlier")}</span>
+      </button>
+    ) : null
+
+  const showAllToggle = hasCollapsedTurns ? (
+    <button
+      type="button"
+      data-testid="nav-show-all-toggle"
+      onClick={() => setShowAll((prev) => !prev)}
+      className="mt-0.5 flex h-7 w-full min-w-0 items-center gap-2 rounded-lg text-start text-2xs font-medium text-muted-foreground outline-none transition-colors hover:text-primary focus-visible:ring-[3px] focus-visible:ring-ring/50"
+    >
+      <span className="flex w-5 shrink-0 justify-center">
+        <ChevronDown
+          aria-hidden="true"
+          className={cn(
+            "size-3.5 motion-safe:transition-transform",
+            showAll && "rotate-180"
+          )}
+        />
+      </span>
+      <span className="min-w-0 truncate">
+        {showAll
+          ? t("showRecent", { count: DEFAULT_VISIBLE_TURNS })
+          : t("showAll", { count: orderedEntries.length })}
+      </span>
+    </button>
+  ) : null
+
   return (
     <div className="ws-msg-scope min-w-0">
-      {earlier === "loading" && (
-        <div className="flex h-8 min-w-0 items-center gap-2 text-2xs text-muted-foreground">
-          <span className="flex w-5 shrink-0 justify-center">
-            <span aria-hidden="true" className="inline-flex animate-spin">
-              <Loader2 className="size-3" />
-            </span>
-          </span>
-          <span className="min-w-0 truncate">{t("loadingEarlier")}</span>
-        </div>
-      )}
-      {earlier === "error" && (
-        <button
-          type="button"
-          onClick={onRetryEarlier}
-          className="flex h-8 w-full min-w-0 items-center gap-2 rounded-lg text-start text-2xs text-muted-foreground outline-none transition-colors hover:text-primary focus-visible:ring-[3px] focus-visible:ring-ring/50"
-        >
-          <span className="flex w-5 shrink-0 justify-center">
-            <RotateCw aria-hidden="true" className="size-3" />
-          </span>
-          <span className="min-w-0 truncate">{t("loadEarlier")}</span>
-        </button>
-      )}
-      {runningEntry && (
-        // Set apart from the messages before it by a hairline — its own
-        // when it is open, whose round already ends in one: two would
-        // stack.
-        <div
-          ref={pinnedRef}
-          data-testid="nav-running"
-          className={cn(
-            listed.length > 0 &&
-              !runningOpen &&
-              "mb-1 border-b border-border/60 pb-1"
-          )}
-        >
-          {renderRow(runningEntry)}
-        </div>
+      {order === "asc" && (
+        <>
+          {earlierBanner}
+          {showAllToggle}
+        </>
       )}
       {scrollElement ? (
         <VirtualRows
           scrollElement={scrollElement}
-          entries={listed}
-          pinnedEntry={runningEntry}
-          pinnedRef={pinnedRef}
+          entries={visibleEntries}
+          allEntries={orderedEntries}
+          collapsedHidden={hasCollapsedTurns && !showAll}
+          order={order}
           currentTurnId={currentTurnId}
           openTurnId={openTurnId}
+          onRevealAll={() => setShowAll(true)}
           renderRow={renderRow}
         />
       ) : (
         <ol>
-          {listed.map((entry) => (
+          {visibleEntries.map((entry) => (
             <li key={entry.turnId}>{renderRow(entry)}</li>
           ))}
         </ol>
+      )}
+      {order === "desc" && (
+        <>
+          {showAllToggle}
+          {earlierBanner}
+        </>
       )}
     </div>
   )
@@ -360,26 +407,29 @@ function useStartMargin(
 /**
  * The rows, rendered only around what the scroll area shows, and — when the
  * transcript's current message is out of view — a button at the bottom of
- * the panel that brings it back. The current message may be the running one,
- * listed apart above the rows (`pinnedEntry`, drawn in `pinnedRef`).
+ * the panel that brings it back.
  */
 function VirtualRows({
   scrollElement,
   entries,
-  pinnedEntry,
-  pinnedRef,
+  allEntries,
+  collapsedHidden,
+  order,
   currentTurnId,
   openTurnId,
+  onRevealAll,
   renderRow,
 }: {
   scrollElement: HTMLElement
   entries: readonly MessageNavEntry[]
-  pinnedEntry: MessageNavEntry | null
-  pinnedRef: RefObject<HTMLElement | null>
+  allEntries: readonly MessageNavEntry[]
+  collapsedHidden: boolean
+  order: "asc" | "desc"
   currentTurnId: string | null
   /** The open message: opening one and closing another can move the
    *  current message without changing how tall the list is. */
   openTurnId: string | null
+  onRevealAll: () => void
   renderRow: (entry: MessageNavEntry) => ReactElement
 }) {
   const t = useTranslations("Folder.chat.messageNav")
@@ -387,38 +437,26 @@ function VirtualRows({
   const handleRef = useRef<VirtualizerHandle>(null)
   const scrollRef = useMemo(() => ({ current: scrollElement }), [scrollElement])
   const startMargin = useStartMargin(scrollElement, listRef)
-  const currentPinned =
-    pinnedEntry != null && pinnedEntry.turnId === currentTurnId
   const currentIndex = useMemo(
-    () =>
-      currentPinned
-        ? -1
-        : entries.findIndex((entry) => entry.turnId === currentTurnId),
-    [entries, currentTurnId, currentPinned]
+    () => entries.findIndex((entry) => entry.turnId === currentTurnId),
+    [entries, currentTurnId]
   )
+  const hiddenCurrent = useMemo(() => {
+    if (currentIndex >= 0 || !collapsedHidden || !currentTurnId) return null
+    return allEntries.find((entry) => entry.turnId === currentTurnId) ?? null
+  }, [currentIndex, collapsedHidden, currentTurnId, allEntries])
+  const pendingRevealScrollRef = useRef(false)
 
   // The current message's span in the scrolled content, or null when there
   // is none (or it isn't laid out).
   const locate = useCallback((): { top: number; size: number } | null => {
-    if (currentPinned) {
-      const element = pinnedRef.current
-      if (!element) return null
-      const rect = element.getBoundingClientRect()
-      return {
-        top:
-          rect.top -
-          scrollElement.getBoundingClientRect().top +
-          scrollElement.scrollTop,
-        size: rect.height,
-      }
-    }
     const handle = handleRef.current
     if (!handle || currentIndex < 0) return null
     return {
       top: startMargin + handle.getItemOffset(currentIndex),
       size: handle.getItemSize(currentIndex),
     }
-  }, [currentPinned, pinnedRef, scrollElement, startMargin, currentIndex])
+  }, [startMargin, currentIndex])
 
   // Where the current message is relative to the view: null while it is in
   // view (or there is none).
@@ -451,13 +489,33 @@ function VirtualRows({
     const observer = new ResizeObserver(schedule)
     observer.observe(scrollElement)
     if (listRef.current) observer.observe(listRef.current)
-    if (currentPinned && pinnedRef.current) observer.observe(pinnedRef.current)
     return () => {
       cancelAnimationFrame(frame)
       observer.disconnect()
       scrollElement.removeEventListener("scroll", check)
     }
-  }, [scrollElement, locate, currentPinned, pinnedRef, entries, openTurnId])
+  }, [scrollElement, locate, entries, openTurnId])
+
+  useEffect(() => {
+    if (!pendingRevealScrollRef.current) return
+    if (currentIndex < 0) {
+      if (!collapsedHidden) pendingRevealScrollRef.current = false
+      return
+    }
+    const frame = requestAnimationFrame(() => {
+      const span = locate()
+      if (!span) return
+      pendingRevealScrollRef.current = false
+      scrollElement.scrollTo({
+        top: Math.max(
+          0,
+          span.top - (scrollElement.clientHeight - span.size) / 2
+        ),
+        behavior: "smooth",
+      })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [currentIndex, collapsedHidden, locate, scrollElement])
 
   // Centre the current message in the scroll area. The scroll element is
   // scrolled directly rather than through the virtualizer's `scrollToIndex`,
@@ -465,18 +523,31 @@ function VirtualRows({
   // way are rendered as it scrolls.
   const scrollToCurrent = () => {
     const span = locate()
-    if (!span) return
-    scrollElement.scrollTo({
-      top: Math.max(0, span.top - (scrollElement.clientHeight - span.size) / 2),
-      behavior: "smooth",
-    })
+    if (span) {
+      scrollElement.scrollTo({
+        top: Math.max(
+          0,
+          span.top - (scrollElement.clientHeight - span.size) / 2
+        ),
+        behavior: "smooth",
+      })
+      return
+    }
+    if (hiddenCurrent) {
+      pendingRevealScrollRef.current = true
+      onRevealAll()
+    }
   }
 
-  const current = currentPinned
-    ? pinnedEntry
-    : currentIndex >= 0
-      ? entries[currentIndex]
-      : null
+  const current = currentIndex >= 0 ? entries[currentIndex] : hiddenCurrent
+  const effectiveAway: "above" | "below" | null =
+    currentIndex >= 0
+      ? away
+      : hiddenCurrent
+        ? order === "asc"
+          ? "above"
+          : "below"
+        : null
   return (
     <>
       <div ref={listRef}>
@@ -492,7 +563,7 @@ function VirtualRows({
           {renderRow}
         </Virtualizer>
       </div>
-      {away && current && (
+      {effectiveAway && current && (
         // Zero height, stuck to the bottom of the scroll area while the list
         // runs past it. Over a background image the fade into the page colour
         // would be an opaque band (`ws-no-fade` drops it), and the button
@@ -505,7 +576,7 @@ function VirtualRows({
               aria-label={t("scrollToCurrent", { ordinal: current.ordinal })}
               className="ws-msg-card pointer-events-auto flex h-7 items-center gap-1.5 rounded-full border border-border bg-background ps-2.5 pe-3 text-xs shadow-md outline-none backdrop-blur-md transition-colors hover:bg-muted focus-visible:ring-[3px] focus-visible:ring-ring/50"
             >
-              {away === "below" ? (
+              {effectiveAway === "below" ? (
                 <ArrowDown
                   aria-hidden="true"
                   className="size-3.5 text-muted-foreground"
@@ -676,25 +747,71 @@ function NavGroup({
   icon,
   label,
   aside,
+  open = true,
+  onToggle,
+  toggleTestId,
+  toggleTitle,
   children,
 }: {
   icon: ReactElement
   label: string
   aside?: ReactElement | null
-  children: ReactElement[]
+  open?: boolean
+  onToggle?: () => void
+  toggleTestId?: string
+  toggleTitle?: string
+  children: ReactNode
 }) {
+  const headerContent = (
+    <>
+      <span aria-hidden="true" className="flex w-5 shrink-0 justify-center">
+        {icon}
+      </span>
+      <span className="min-w-0 truncate font-medium">{label}</span>
+      {/* Ends where a file line's counts do, before its chevron
+          (`gap-2` + `size-5`). */}
+      {aside ? (
+        <span className={cn("ms-auto flex shrink-0", !onToggle && "me-7")}>
+          {aside}
+        </span>
+      ) : null}
+      {onToggle ? (
+        <span
+          aria-hidden="true"
+          className={cn(
+            "flex size-5 shrink-0 items-center justify-end text-muted-foreground transition-colors group-hover/navgroup:text-foreground",
+            !aside && "ms-auto"
+          )}
+        >
+          <ChevronDown
+            className={cn(
+              "size-3.5 motion-safe:transition-transform",
+              !open && "-rotate-90 rtl:rotate-90"
+            )}
+          />
+        </span>
+      ) : null}
+    </>
+  )
   return (
     <div className="mt-1 border-t border-border/50 pt-1">
-      <div className="flex h-6 min-w-0 items-center gap-2 text-2xs text-muted-foreground">
-        <span aria-hidden="true" className="flex w-5 shrink-0 justify-center">
-          {icon}
-        </span>
-        <span className="min-w-0 truncate font-medium">{label}</span>
-        {/* Ends where a file line's counts do, before its chevron
-            (`gap-2` + `size-5`). */}
-        {aside ? <span className="ms-auto me-7 flex">{aside}</span> : null}
-      </div>
-      {children}
+      {onToggle ? (
+        <button
+          type="button"
+          data-testid={toggleTestId}
+          aria-expanded={open}
+          title={toggleTitle}
+          onClick={onToggle}
+          className="group/navgroup flex h-6 w-full min-w-0 items-center gap-2 rounded-md text-start text-2xs text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        >
+          {headerContent}
+        </button>
+      ) : (
+        <div className="flex h-6 min-w-0 items-center gap-2 text-2xs text-muted-foreground">
+          {headerContent}
+        </div>
+      )}
+      {open && children}
     </div>
   )
 }
@@ -708,9 +825,13 @@ const MessageNavRow = memo(function MessageNavRow({
   folderPath,
   openDiffs,
   view,
+  filesOpen,
+  showAllFiles,
   onSelect,
   onToggleOpen,
   onToggleDiff,
+  onFilesOpenChange,
+  onToggleShowAllFiles,
   onOpenFile,
   onOpenDiffInTab,
   onSwitchView,
@@ -724,9 +845,13 @@ const MessageNavRow = memo(function MessageNavRow({
   folderPath: string | undefined
   openDiffs: Readonly<Record<string, boolean>>
   view: DiffViewMode
+  filesOpen: boolean
+  showAllFiles: boolean
   onSelect: (entry: MessageNavEntry) => void
   onToggleOpen: (entry: MessageNavEntry, open: boolean) => void
   onToggleDiff: (fileId: string) => void
+  onFilesOpenChange: (open: boolean) => void
+  onToggleShowAllFiles: (turnId: string) => void
   onOpenFile: (path: string) => void
   onOpenDiffInTab: (file: FileChangeStat, groupLabel: string) => void
   onSwitchView: (view: DiffViewMode) => void
@@ -734,7 +859,13 @@ const MessageNavRow = memo(function MessageNavRow({
   const t = useTranslations("Folder.chat.messageNav")
   const agentCount = entry.subAgents.length
   const fileCount = entry.files.length
-  const expandable = agentCount > 0 || fileCount > 0
+  const hasCollapsedFiles = fileCount > DEFAULT_VISIBLE_FILES
+  const visibleFiles =
+    hasCollapsedFiles && !showAllFiles
+      ? entry.files.slice(0, DEFAULT_VISIBLE_FILES)
+      : entry.files
+  const expandable = fileCount > 0
+  const hasSummaryCounts = agentCount > 0 || fileCount > 0
 
   const locale = useLocale()
   // The message's text, which tells one row's chevron from another's.
@@ -794,7 +925,7 @@ const MessageNavRow = memo(function MessageNavRow({
             </span>
           )}
         </span>
-        {expandable ? (
+        {hasSummaryCounts ? (
           <RowEnd agentCount={agentCount} fileCount={fileCount} />
         ) : sentAt != null ? (
           // Nothing to sum up or open: when it was sent, at the row's end,
@@ -853,16 +984,6 @@ const MessageNavRow = memo(function MessageNavRow({
           text on the message's; a hairline closes the round off from the
           messages after it. Fading in, so what opens reads as unfolding. */}
       <div className="mb-1 border-b border-border/50 pb-1.5 motion-safe:animate-in motion-safe:fade-in-0 motion-safe:duration-200">
-        {agentCount > 0 && (
-          <NavGroup
-            icon={<BotIcon className="size-3.5" />}
-            label={t("subAgentCount", { count: agentCount })}
-          >
-            {entry.subAgents.map((source) => (
-              <NavSubAgent key={source.parentToolUseId} source={source} />
-            ))}
-          </NavGroup>
-        )}
         {fileCount > 0 && (
           <NavGroup
             icon={<FileTextIcon className="size-3.5" />}
@@ -873,8 +994,12 @@ const MessageNavRow = memo(function MessageNavRow({
                 deletions={entry.deletions}
               />
             }
+            open={filesOpen}
+            onToggle={() => onFilesOpenChange(!filesOpen)}
+            toggleTestId="nav-files-toggle"
+            toggleTitle={filesOpen ? t("collapse") : t("expand")}
           >
-            {entry.files.map((file) => (
+            {visibleFiles.map((file) => (
               <NavFile
                 key={file.id}
                 file={file}
@@ -888,6 +1013,29 @@ const MessageNavRow = memo(function MessageNavRow({
                 onSwitchView={onSwitchView}
               />
             ))}
+            {hasCollapsedFiles && (
+              <button
+                type="button"
+                data-testid="nav-files-show-all-toggle"
+                onClick={() => onToggleShowAllFiles(entry.turnId)}
+                className="mt-0.5 flex h-6 w-full min-w-0 items-center gap-2 rounded-md text-start text-2xs font-medium text-muted-foreground outline-none transition-colors hover:text-primary focus-visible:ring-[3px] focus-visible:ring-ring/50"
+              >
+                <span className="flex w-5 shrink-0 justify-center">
+                  <ChevronDown
+                    aria-hidden="true"
+                    className={cn(
+                      "size-3.5 motion-safe:transition-transform",
+                      showAllFiles && "rotate-180"
+                    )}
+                  />
+                </span>
+                <span className="min-w-0 truncate">
+                  {showAllFiles
+                    ? t("showFewerFiles", { count: DEFAULT_VISIBLE_FILES })
+                    : t("showAllFiles", { count: fileCount })}
+                </span>
+              </button>
+            )}
           </NavGroup>
         )}
       </div>
@@ -911,16 +1059,30 @@ const DISCLOSURE =
 const tool =
   "flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
 
+export const SubAgentItemRow = memo(function SubAgentItemRow({
+  item,
+  onRevealTurn,
+}: {
+  item: SessionSubAgentItem
+  /** Optional fallback when an inline sub-agent sits in an unloaded outline
+   *  turn above the window (`part == null`): clicking reveals that turn. */
+  onRevealTurn?: (
+    turnId: string | null | undefined,
+    turnIndex?: number | null
+  ) => void
+}) {
+  if (isDelegationSubAgent(item)) {
+    return <NavDelegationSubAgent source={item} />
+  }
+  return <NavNativeSubAgent item={item} onRevealTurn={onRevealTurn} />
+})
+
 /**
- * A sub-agent of an open message, as the transcript's activity draws a
- * delegation: its logo in a status ring — turning while it works, amber
- * while it waits on the user, red once it failed — its name and how it is
- * doing in words, and its task under them. Once it has a conversation the
- * whole line opens it, the ↗ at its end saying so; hovering it turns its
- * name and the arrow the accent colour. Resolved through the same model as
- * the transcript's row, so the two never disagree.
+ * A `delegate_to_agent` sub-agent row, shared between the message navigator and
+ * the conversation-level Sub-agents section: its logo in a status ring, its
+ * name and status word, and its task under them.
  */
-const NavSubAgent = memo(function NavSubAgent({
+const NavDelegationSubAgent = memo(function NavDelegationSubAgent({
   source,
 }: {
   source: DelegationCardSource
@@ -998,6 +1160,164 @@ const NavSubAgent = memo(function NavSubAgent({
         data-testid="nav-sub-agent"
         title={t("openDetail")}
         onClick={() => viewerHost.open({ kind: "delegation", source })}
+        className={cn(
+          line,
+          "group/agent text-start outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        )}
+      >
+        {body}
+      </button>
+    )
+  }
+  return (
+    <div data-testid="nav-sub-agent" className={line}>
+      {body}
+    </div>
+  )
+})
+
+function nativeSubAgentStepStatus(status: SubAgentDisplayStatus): StepStatus {
+  switch (status) {
+    case "running":
+      return "running"
+    case "failed":
+      return "failed"
+    case "cancelled":
+      return "cancelled"
+    default:
+      return "succeeded"
+  }
+}
+
+const NavNativeSubAgent = memo(function NavNativeSubAgent({
+  item,
+  onRevealTurn,
+}: {
+  item: AgentSessionSubAgentItem | InlineSubAgentItem
+  onRevealTurn?: (
+    turnId: string | null | undefined,
+    turnIndex?: number | null
+  ) => void
+}) {
+  const t = useTranslations("Folder.chat.delegation")
+  const tActivity = useTranslations("Folder.chat.activity")
+  const tParts = useTranslations("Folder.chat.contentParts")
+  const viewerHost = useSessionViewerHost()
+
+  const subagentType = item.subagentType?.trim() || null
+  const description = item.description?.trim() || null
+  const title =
+    subagentType && description
+      ? `${subagentType}: ${description}`
+      : (description ??
+        subagentType ??
+        (item.kind === "agentSession"
+          ? `#${shortAgentId(item.sessionId)}`
+          : tParts("agentFallbackTitle")))
+
+  const promptLine = item.prompt?.replace(/\s+/g, " ").trim() || null
+  const canOpenViewer =
+    viewerHost != null && (item.kind === "agentSession" || item.part != null)
+  const canRevealOutlineTurn =
+    !canOpenViewer &&
+    item.kind === "inlineAgent" &&
+    Boolean(item.turnId) &&
+    onRevealTurn != null
+  const interactive = canOpenViewer || canRevealOutlineTurn
+
+  const statusWord =
+    item.status === "running" ? (
+      t("status.running")
+    ) : item.status === "failed" ? (
+      <StatusFigure status="failed" />
+    ) : item.status === "cancelled" ? (
+      <StatusFigure status="cancelled" />
+    ) : item.status === "launched" ? (
+      tActivity("metric.launched")
+    ) : item.status === "unknown" ? (
+      tActivity("metric.outcomeUnknown")
+    ) : (
+      tActivity("metric.done")
+    )
+
+  const handleClick = () => {
+    if (canOpenViewer && viewerHost) {
+      if (item.kind === "agentSession") {
+        viewerHost.open({
+          kind: "agentSession",
+          sessionId: item.sessionId,
+          agentType: item.agentType,
+          subagentType: item.subagentType,
+          description: item.description,
+          live: item.live,
+        })
+      } else if (item.part) {
+        viewerHost.open({
+          kind: "inlineAgent",
+          part: item.part,
+          agentType: item.agentType,
+        })
+      }
+      return
+    }
+    if (canRevealOutlineTurn && item.kind === "inlineAgent") {
+      onRevealTurn?.(item.turnId, item.turnIndex ?? null)
+    }
+  }
+
+  const body = (
+    <>
+      <span
+        aria-hidden="true"
+        className="flex h-5 w-5 shrink-0 items-center justify-center"
+      >
+        <RailIcon
+          glyph={<AgentIcon agentType={item.agentType} className="size-3.5" />}
+          status={nativeSubAgentStepStatus(item.status)}
+          label={tActivity("kind.agent")}
+        />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="flex h-5 min-w-0 items-center gap-1.5 text-xs">
+          <span
+            dir="auto"
+            className="min-w-0 truncate font-semibold text-foreground transition-colors group-hover/agent:text-primary"
+          >
+            {title}
+          </span>
+          <span className="ms-auto shrink-0 text-2xs text-muted-foreground">
+            {statusWord}
+          </span>
+          <span className="flex w-3.5 shrink-0 justify-center">
+            {interactive ? (
+              <ArrowUpRightIcon
+                aria-hidden="true"
+                className="size-3.5 text-muted-foreground transition-colors group-hover/agent:text-primary rtl:-scale-x-100"
+              />
+            ) : null}
+          </span>
+        </span>
+        {promptLine ? (
+          <span
+            dir="auto"
+            title={promptLine}
+            className="block truncate text-2xs leading-4 text-muted-foreground"
+          >
+            {promptLine}
+          </span>
+        ) : null}
+      </span>
+    </>
+  )
+
+  const line = "flex w-full min-w-0 items-start gap-2 rounded-lg py-1"
+  if (interactive) {
+    return (
+      <button
+        type="button"
+        data-testid="nav-sub-agent"
+        title={t("openDetail")}
+        onClick={handleClick}
         className={cn(
           line,
           "group/agent text-start outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"

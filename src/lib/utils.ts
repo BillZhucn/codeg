@@ -23,6 +23,15 @@ export function handleMiddleClickClose(
   onClose()
 }
 
+function isIOSWebKit(): boolean {
+  if (typeof navigator === "undefined") return false
+  const ua = navigator.userAgent ?? ""
+  if (/iPad|iPhone|iPod/.test(ua)) return true
+  return (
+    navigator.platform === "MacIntel" && (navigator.maxTouchPoints ?? 0) > 1
+  )
+}
+
 /**
  * Legacy clipboard copy: a hidden `<textarea>` + `document.execCommand("copy")`.
  * Works in non-secure contexts (HTTP over LAN) where the async Clipboard API is
@@ -34,9 +43,14 @@ function legacyCopyText(text: string): boolean {
     textarea.value = text
     textarea.setAttribute("readonly", "")
     textarea.setAttribute("aria-hidden", "true")
-    textarea.style.position = "absolute"
-    textarea.style.left = "-9999px"
-    textarea.style.top = `${window.pageYOffset || document.documentElement.scrollTop}px`
+    textarea.style.position = "fixed"
+    textarea.style.top = "0"
+    textarea.style.left = "0"
+    textarea.style.width = "1px"
+    textarea.style.height = "1px"
+    textarea.style.padding = "0"
+    textarea.style.border = "0"
+    textarea.style.fontSize = "16px"
     textarea.style.opacity = "0"
     textarea.style.pointerEvents = "none"
     const selectionApi = document.getSelection()
@@ -53,6 +67,25 @@ function legacyCopyText(text: string): boolean {
       ok = document.execCommand("copy")
     } catch {
       ok = false
+    }
+    if (!ok && isIOSWebKit()) {
+      // iOS Safari frequently ignores execCommand("copy") on a readonly
+      // textarea until contentEditable + a Range selection are used.
+      textarea.readOnly = false
+      textarea.contentEditable = "true"
+      textarea.textContent = text
+      const range = document.createRange()
+      range.selectNodeContents(textarea)
+      const selection = document.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+      textarea.setSelectionRange(0, text.length)
+      try {
+        ok = document.execCommand("copy")
+      } catch {
+        ok = false
+      }
+      selection?.removeAllRanges()
     }
     textarea.remove()
     if (previousRange) {

@@ -29,8 +29,10 @@ import type {
 } from "@/hooks/use-delegation-card-model"
 import {
   MessageNavList,
+  SubAgentItemRow,
   type MessageNavEntry,
 } from "./conversation-message-nav"
+import type { SessionSubAgentItem } from "@/lib/session-subagents"
 
 const { openFileTarget, models } = vi.hoisted(() => ({
   openFileTarget: vi.fn(async () => {}),
@@ -246,62 +248,23 @@ describe("MessageNavList", () => {
   describe("while the agent answers a message", () => {
     const running = { turnId: "u3" }
 
-    it("lists that message first", () => {
-      renderList({ running })
-      const pinned = screen.getByTestId("nav-running")
-      expect(pinned).toHaveTextContent("delete a file")
-      // First in the list, and listed once.
-      const labels = screen
-        .getAllByTestId("nav-message")
-        .map((row) => row.textContent)
-      expect(labels[0]).toContain("delete a file")
-      expect(
-        labels.filter((label) => label?.includes("delete a file"))
-      ).toHaveLength(1)
-      expect(labels.slice(1).map((l) => l?.replace(/\d+$/, ""))).toEqual([
-        expect.stringContaining("first message"),
-        expect.stringContaining("edit something"),
-      ])
-    })
+    it("highlights the running message in place without reordering on finish", () => {
+      const view = renderList({ running })
+      const labels = () =>
+        screen.getAllByTestId("nav-message").map((row) => row.textContent)
+      // Default order is newest-first: 3, 2, 1.
+      expect(labels()[0]).toContain("delete a file")
+      expect(labels()[1]).toContain("edit something")
+      expect(labels()[2]).toContain("first message")
 
-    // Open (it is the latest), its round ends in a hairline of its own:
-    // the place it is pinned to adds one only while it is closed.
-    it("sets it apart from the rest by one hairline", () => {
-      renderList({ running })
-      const pinned = screen.getByTestId("nav-running")
-      expect(toggleOf("delete a file")).toHaveAttribute("aria-expanded", "true")
-      expect(pinned).not.toHaveClass("border-b")
-      // The one there is: the round's, under the head.
-      const round = pinned.querySelector(".pb-px")!.lastElementChild
-      expect(round).toHaveClass("border-b")
-      expect(pinned.querySelectorAll(".border-b")).toHaveLength(1)
-      fireEvent.click(toggleOf("delete a file")!)
-      // Closed, the place's own hairline is the only one.
-      const closed = screen.getByTestId("nav-running")
-      expect(closed).toHaveClass("border-b")
-      expect(closed.querySelectorAll(".border-b")).toHaveLength(0)
-    })
-
-    // No clock: its row ends in what its round did so far, as any other's.
-    it("ends its row in its round's counts, not a clock", () => {
-      renderList({ running })
-      const pinned = screen.getByTestId("nav-running")
-      const row = within(pinned).getByTestId("nav-message")
-      expect(within(row).getByText("1 file")).toHaveClass("sr-only")
-      expect(row).not.toHaveTextContent(/\d+s\b/)
-    })
-
-    it("numbers it in the theme colour", () => {
-      renderList({ running })
-      const pill = within(
-        within(screen.getByTestId("nav-running")).getByTestId("nav-message")
-      ).getByText("3")
+      const row3 = messageButton("delete a file")
+      const pill = within(row3).getByText("3")
       expect(pill).toHaveClass("bg-primary/15", "text-primary")
       expect(pill.className).not.toMatch(/blue/)
-    })
+      expect(within(row3).getByText("1 file")).toHaveClass("sr-only")
+      expect(row3).not.toHaveTextContent(/\d+s\b/)
 
-    it("goes back to its place once it is done", () => {
-      const view = renderList({ running })
+      // Completing the turn keeps the exact same order.
       view.rerender(
         <NextIntlClientProvider locale="en" messages={enMessages}>
           <SessionViewerHostContext.Provider
@@ -313,17 +276,61 @@ describe("MessageNavList", () => {
           </SessionViewerHostContext.Provider>
         </NextIntlClientProvider>
       )
-      expect(screen.queryByTestId("nav-running")).not.toBeInTheDocument()
+      expect(labels()[0]).toContain("delete a file")
+      expect(
+        within(messageButton("delete a file")).getByText("3")
+      ).not.toHaveClass("bg-primary/15")
+    })
+
+    it("keeps natural order in chronological mode too (no teleport)", () => {
+      renderList({ running, order: "asc" })
       const labels = screen
         .getAllByTestId("nav-message")
         .map((row) => row.textContent)
+      expect(labels[0]).toContain("first message")
+      expect(labels[1]).toContain("edit something")
       expect(labels[2]).toContain("delete a file")
+      expect(within(messageButton("delete a file")).getByText("3")).toHaveClass(
+        "bg-primary/15",
+        "text-primary"
+      )
     })
+  })
 
-    it("lists nothing first for a message it doesn't hold", () => {
-      renderList({ running: { turnId: "elsewhere" } })
-      expect(screen.queryByTestId("nav-running")).not.toBeInTheDocument()
-    })
+  it("switches between newest-first and oldest-first order and caps long lists cleanly", () => {
+    const many: MessageNavEntry[] = Array.from({ length: 10 }, (_, idx) => ({
+      threadIndex: idx,
+      turnIndex: null,
+      turnId: `t-${idx + 1}`,
+      ordinal: idx + 1,
+      label: `turn ${idx + 1}`,
+      additions: 0,
+      deletions: 0,
+      files: [],
+      subAgents: [],
+      hasChanges: false,
+    }))
+    renderList({ entries: many })
+    expect(screen.getAllByTestId("nav-message")).toHaveLength(8)
+    expect(
+      screen.getAllByTestId("nav-message").map((row) => row.textContent)
+    ).toEqual([
+      expect.stringContaining("turn 10"),
+      expect.stringContaining("turn 9"),
+      expect.stringContaining("turn 8"),
+      expect.stringContaining("turn 7"),
+      expect.stringContaining("turn 6"),
+      expect.stringContaining("turn 5"),
+      expect.stringContaining("turn 4"),
+      expect.stringContaining("turn 3"),
+    ])
+    const toggle = screen.getByTestId("nav-show-all-toggle")
+    expect(toggle).toHaveTextContent("Show all 10 messages")
+    fireEvent.click(toggle)
+    expect(screen.getAllByTestId("nav-message")).toHaveLength(10)
+    expect(toggle).toHaveTextContent("Show latest 8")
+    fireEvent.click(toggle)
+    expect(screen.getAllByTestId("nav-message")).toHaveLength(8)
   })
 
   it("says when an open message was sent", () => {
@@ -536,7 +543,7 @@ describe("MessageNavList", () => {
       expect(screen.queryByTestId("nav-sub-agent")).not.toBeInTheDocument()
     })
 
-    it("opens a clicked message, closing the one open before", () => {
+    it("opens a clicked message, closing the one open before without duplicating sub-agents", () => {
       const onSelect = vi.fn()
       renderList({ onSelect })
       fireEvent.click(messageButton("edit something"))
@@ -547,8 +554,23 @@ describe("MessageNavList", () => {
       )
       expect(screen.getByText("a.ts")).toBeInTheDocument()
       expect(screen.getByText("b.ts")).toBeInTheDocument()
-      expect(screen.getAllByTestId("nav-sub-agent")).toHaveLength(1)
+      expect(screen.queryByTestId("nav-sub-agent")).not.toBeInTheDocument()
       expect(screen.queryByText("old.ts")).not.toBeInTheDocument()
+    })
+
+    it("keeps the sub-agent badge on sub-agent-only turns without making them expandable", () => {
+      renderList({
+        entries: [
+          {
+            ...entries[0],
+            subAgents: [source("tu-only")],
+          },
+        ],
+      })
+      const row = messageButton("first message")
+      expect(row).toHaveTextContent("1 sub-agent")
+      expect(toggleOf("first message")).toBeNull()
+      expect(screen.queryByTestId("nav-sub-agent")).not.toBeInTheDocument()
     })
 
     it("closes the open message when one with nothing to show is clicked", () => {
@@ -782,17 +804,116 @@ describe("MessageNavList", () => {
       expect(screen.getByTitle("Added")).toBeInTheDocument()
       expect(screen.getByTitle("Modified")).toBeInTheDocument()
     })
+
+    it("collapses and expands a turn's changed-file list with persistence", () => {
+      renderList()
+      const toggle = screen.getByTestId("nav-files-toggle")
+      expect(toggle).toHaveAttribute("aria-expanded", "true")
+      expect(screen.getByText("old.ts")).toBeInTheDocument()
+
+      fireEvent.click(toggle)
+      expect(screen.getByTestId("nav-files-toggle")).toHaveAttribute(
+        "aria-expanded",
+        "false"
+      )
+      expect(screen.queryByText("old.ts")).not.toBeInTheDocument()
+      expect(screen.getByTestId("nav-files-toggle")).toHaveTextContent("−4")
+      expect(
+        localStorage.getItem("workspace:session-details:message-nav-files-open")
+      ).toBe("closed")
+
+      // Switching to another turn keeps its file list collapsed too.
+      fireEvent.click(messageButton("edit something"))
+      expect(screen.getByTestId("nav-files-toggle")).toHaveAttribute(
+        "aria-expanded",
+        "false"
+      )
+      expect(screen.queryByText("a.ts")).not.toBeInTheDocument()
+
+      fireEvent.click(screen.getByTestId("nav-files-toggle"))
+      expect(screen.getByTestId("nav-files-toggle")).toHaveAttribute(
+        "aria-expanded",
+        "true"
+      )
+      expect(screen.getByText("a.ts")).toBeInTheDocument()
+      expect(screen.getByText("b.ts")).toBeInTheDocument()
+    })
+
+    it("caps long changed-file lists and toggles all files on demand", () => {
+      const manyFilesEntry: MessageNavEntry = {
+        threadIndex: 0,
+        turnIndex: null,
+        turnId: "many-files",
+        ordinal: 1,
+        label: "touch many files",
+        additions: 7,
+        deletions: 0,
+        files: Array.from({ length: 7 }, (_, idx) => ({
+          id: `mf-${idx + 1}`,
+          path: `/repo/src/file-${idx + 1}.ts`,
+          additions: 1,
+          deletions: 0,
+          diff: ADDED_DIFF,
+        })),
+        subAgents: [],
+        hasChanges: true,
+      }
+      renderList({ entries: [manyFilesEntry] })
+
+      expect(screen.getAllByTestId("nav-file")).toHaveLength(5)
+      expect(screen.getByText("file-1.ts")).toBeInTheDocument()
+      expect(screen.getByText("file-5.ts")).toBeInTheDocument()
+      expect(screen.queryByText("file-6.ts")).not.toBeInTheDocument()
+
+      const showAllToggle = screen.getByTestId("nav-files-show-all-toggle")
+      expect(showAllToggle).toHaveTextContent("Show all 7 files")
+      fireEvent.click(showAllToggle)
+      expect(screen.getAllByTestId("nav-file")).toHaveLength(7)
+      expect(screen.getByText("file-7.ts")).toBeInTheDocument()
+      expect(showAllToggle).toHaveTextContent("Show first 5 files")
+
+      fireEvent.click(showAllToggle)
+      expect(screen.getAllByTestId("nav-file")).toHaveLength(5)
+
+      fireEvent.click(screen.getByTestId("nav-files-toggle"))
+      expect(screen.queryAllByTestId("nav-file")).toHaveLength(0)
+      expect(
+        screen.queryByTestId("nav-files-show-all-toggle")
+      ).not.toBeInTheDocument()
+    })
   })
 
   describe("sub-agents", () => {
+    function renderSubAgents(items: SessionSubAgentItem[], host = true) {
+      const tree = (
+        <>
+          {items.map((item, idx) => (
+            <SubAgentItemRow key={idx} item={item} />
+          ))}
+        </>
+      )
+      return render(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          {host ? (
+            <SessionViewerHostContext.Provider
+              value={{ open: (request) => opened.push(request) }}
+            >
+              {tree}
+            </SessionViewerHostContext.Provider>
+          ) : (
+            tree
+          )}
+        </NextIntlClientProvider>
+      )
+    }
+
     it("opens a sub-agent's conversation from its card", () => {
       models.set("tu-1", {
         task: "Investigate the flaky test",
         childConversationId: 9,
         status: "running",
       })
-      renderList()
-      fireEvent.click(messageButton("edit something"))
+      renderSubAgents([entries[1].subAgents[0]])
       const agent = screen.getByTestId("nav-sub-agent")
       expect(agent).toHaveTextContent("Codex")
       expect(agent).toHaveTextContent("Investigate the flaky test")
@@ -810,12 +931,8 @@ describe("MessageNavList", () => {
         childConversationId: 9,
         status: "running",
       })
-      renderList()
-      fireEvent.click(messageButton("edit something"))
+      renderSubAgents([entries[1].subAgents[0]])
       const agent = screen.getByTestId("nav-sub-agent")
-      // A line, not a card: its logo in a status ring that turns while it
-      // works, how it is doing in words, and the ↗ that says the line opens
-      // its conversation.
       expect(agent).not.toHaveClass("border")
       const ring = agent.querySelector("[role=img]")!
       expect(ring.querySelector(".animate-spin")).not.toBeNull()
@@ -825,8 +942,7 @@ describe("MessageNavList", () => {
 
     it("only reports a sub-agent with no conversation to open", () => {
       models.set("tu-1", { childConversationId: null })
-      renderList()
-      fireEvent.click(messageButton("edit something"))
+      renderSubAgents([entries[1].subAgents[0]])
       const agent = screen.getByTestId("nav-sub-agent")
       expect(agent.tagName).not.toBe("BUTTON")
       expect(agent.querySelector(".lucide-arrow-up-right")).toBeNull()
@@ -834,25 +950,16 @@ describe("MessageNavList", () => {
 
     it("only reports a sub-agent when there is no viewer to open it in", () => {
       models.set("tu-1", { childConversationId: 9 })
-      renderList({}, { host: false })
-      fireEvent.click(messageButton("edit something"))
+      renderSubAgents([entries[1].subAgents[0]], false)
       expect(screen.getByTestId("nav-sub-agent").tagName).not.toBe("BUTTON")
     })
 
     it("words a failed sub-agent, and marks one brought back", () => {
       models.set("tu-1", { status: "err", errorCode: "timeout" })
       models.set("tu-r", { status: "running" })
-      renderList({
-        entries: [
-          {
-            ...entries[1],
-            subAgents: [source("tu-1"), source("tu-r", { taskIdHint: "t-1" })],
-          },
-        ],
-      })
+      renderSubAgents([source("tu-1"), source("tu-r", { taskIdHint: "t-1" })])
       const [failed, resumed] = screen.getAllByTestId("nav-sub-agent")
       expect(failed).toHaveTextContent("timeout")
-      // In the failure colour, its ring as well as its words.
       expect(within(failed).getByText("timeout")).toHaveClass(
         "text-tone-danger"
       )
@@ -861,6 +968,24 @@ describe("MessageNavList", () => {
       ).not.toBeNull()
       expect(within(failed).queryByTitle("Resumed")).not.toBeInTheDocument()
       expect(within(resumed).getByTitle("Resumed")).toBeInTheDocument()
+    })
+
+    it("falls back when native agent description is blank or whitespace", () => {
+      renderSubAgents([
+        {
+          kind: "agentSession",
+          key: "codex:empty-desc",
+          parentToolUseId: "sp-1",
+          agentType: "codex",
+          sessionId: "019f07aa-f57b-72a1-9980-4e3a2c11bb44",
+          subagentType: "worker",
+          description: "   ",
+          prompt: null,
+          status: "completed",
+          live: false,
+        },
+      ])
+      expect(screen.getByTestId("nav-sub-agent")).toHaveTextContent("worker")
     })
   })
 
@@ -895,11 +1020,11 @@ describe("MessageNavList", () => {
     })
 
     it("offers a way back to the current message while it is out of view", async () => {
-      // Message 3 starts at 66px; the area shows 0–60.
+      // In newest-first order, message #1 sits at index 2 (66px); the area shows 0–60.
       const area = scrollArea(60)
-      renderList({ currentTurnId: "u3" }, { scrollElement: area })
+      renderList({ currentTurnId: "u1" }, { scrollElement: area })
       const back = await screen.findByRole("button", {
-        name: "Scroll to the current message (#3)",
+        name: "Scroll to the current message (#1)",
       })
       expect(back).toHaveTextContent("Current message")
       fireEvent.click(back)
@@ -913,39 +1038,9 @@ describe("MessageNavList", () => {
       scrollTo(area, 200)
       expect(
         screen.getByRole("button", {
-          name: "Scroll to the current message (#3)",
+          name: "Scroll to the current message (#1)",
         })
       ).toBeInTheDocument()
-    })
-
-    // The running message is listed apart, above the virtualized rows.
-    it("offers a way back to the current message when it is the running one", () => {
-      const area = scrollArea(60)
-      renderList(
-        {
-          currentTurnId: "u3",
-          running: { turnId: "u3" },
-        },
-        { scrollElement: area }
-      )
-      // It sits 30px into the scrolled content, 40px tall.
-      const pinned = screen.getByTestId("nav-running")
-      pinned.getBoundingClientRect = () =>
-        ({ top: 30 - area.scrollTop, height: 40 }) as DOMRect
-      scrollTo(area, 200)
-      const back = screen.getByRole("button", {
-        name: "Scroll to the current message (#3)",
-      })
-      fireEvent.click(back)
-      expect(area.scrollTo).toHaveBeenCalledWith({
-        top: 30 - (60 - 40) / 2,
-        behavior: "smooth",
-      })
-      // Back at the top it is in view again.
-      scrollTo(area, 0)
-      expect(
-        screen.queryByRole("button", { name: /Scroll to the current message/ })
-      ).not.toBeInTheDocument()
     })
 
     it("checks again when the scroll area resizes, without a scroll", async () => {
@@ -961,7 +1056,7 @@ describe("MessageNavList", () => {
       } as unknown as typeof ResizeObserver
       try {
         const area = scrollArea(120)
-        renderList({ currentTurnId: "u3" }, { scrollElement: area })
+        renderList({ currentTurnId: "u1" }, { scrollElement: area })
         await act(
           () => new Promise((resolve) => requestAnimationFrame(resolve))
         )
@@ -971,13 +1066,13 @@ describe("MessageNavList", () => {
           })
         ).not.toBeInTheDocument()
 
-        // The panel shrinks: message 3 (66–99px) falls below the 60px view.
+        // The panel shrinks: message 1 (66–99px) falls below the 60px view.
         area.height = 60
         act(() => observers.forEach((notify) => notify()))
         await waitFor(() =>
           expect(
             screen.getByRole("button", {
-              name: "Scroll to the current message (#3)",
+              name: "Scroll to the current message (#1)",
             })
           ).toBeInTheDocument()
         )
@@ -989,9 +1084,9 @@ describe("MessageNavList", () => {
     it("fills nothing with an opaque colour a background image would not show through", async () => {
       models.set("tu-1", { childConversationId: 9 })
       const area = scrollArea(60)
-      renderList({ currentTurnId: "u3" }, { scrollElement: area })
+      renderList({ currentTurnId: "u1" }, { scrollElement: area })
       await screen.findByRole("button", {
-        name: "Scroll to the current message (#3)",
+        name: "Scroll to the current message (#1)",
       })
       fireEvent.click(messageButton("edit something"))
       fireEvent.click(
@@ -1026,7 +1121,7 @@ describe("MessageNavList", () => {
 
     it("offers nothing while the current message is in view", async () => {
       const area = scrollArea(120)
-      renderList({ currentTurnId: "u3" }, { scrollElement: area })
+      renderList({ currentTurnId: "u1" }, { scrollElement: area })
       // Wait out the first check, which runs after layout.
       await act(() => new Promise((resolve) => requestAnimationFrame(resolve)))
       expect(
@@ -1038,10 +1133,76 @@ describe("MessageNavList", () => {
       await waitFor(() =>
         expect(
           screen.getByRole("button", {
-            name: "Scroll to the current message (#3)",
+            name: "Scroll to the current message (#1)",
           })
         ).toBeInTheDocument()
       )
+    })
+
+    it("expands collapsed turns and scrolls to a hidden current message when desc", async () => {
+      const manyEntries: MessageNavEntry[] = Array.from(
+        { length: 10 },
+        (_, i) => ({
+          threadIndex: i,
+          turnIndex: null,
+          turnId: `t-${i + 1}`,
+          ordinal: i + 1,
+          label: `turn ${i + 1}`,
+          additions: 0,
+          deletions: 0,
+          files: [],
+          subAgents: [],
+          hasChanges: false,
+        })
+      )
+      const area = scrollArea(120)
+      renderList(
+        { entries: manyEntries, order: "desc", currentTurnId: "t-1" },
+        { scrollElement: area }
+      )
+
+      const locateButton = await screen.findByRole("button", {
+        name: "Scroll to the current message (#1)",
+      })
+      expect(screen.queryByText("turn 1")).not.toBeInTheDocument()
+
+      fireEvent.click(locateButton)
+
+      expect(await screen.findByText("turn 1")).toBeInTheDocument()
+      await waitFor(() => expect(area.scrollTo).toHaveBeenCalled())
+    })
+
+    it("expands collapsed turns and scrolls to a hidden current message when asc", async () => {
+      const manyEntries: MessageNavEntry[] = Array.from(
+        { length: 10 },
+        (_, i) => ({
+          threadIndex: i,
+          turnIndex: null,
+          turnId: `t-${i + 1}`,
+          ordinal: i + 1,
+          label: `turn ${i + 1}`,
+          additions: 0,
+          deletions: 0,
+          files: [],
+          subAgents: [],
+          hasChanges: false,
+        })
+      )
+      const area = scrollArea(120)
+      renderList(
+        { entries: manyEntries, order: "asc", currentTurnId: "t-1" },
+        { scrollElement: area }
+      )
+
+      const locateButton = await screen.findByRole("button", {
+        name: "Scroll to the current message (#1)",
+      })
+      expect(screen.queryByText("turn 1")).not.toBeInTheDocument()
+
+      fireEvent.click(locateButton)
+
+      expect(await screen.findByText("turn 1")).toBeInTheDocument()
+      await waitFor(() => expect(area.scrollTo).toHaveBeenCalled())
     })
   })
 })

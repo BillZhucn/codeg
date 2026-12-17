@@ -1,7 +1,7 @@
 import type { MouseEvent } from "react"
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { handleMiddleClickClose } from "./utils"
+import { copyTextToClipboard, handleMiddleClickClose } from "./utils"
 
 function mouseEventWithButton(button: number) {
   const preventDefault = vi.fn()
@@ -38,5 +38,45 @@ describe("handleMiddleClickClose", () => {
 
     expect(onClose).not.toHaveBeenCalled()
     expect(preventDefault).not.toHaveBeenCalled()
+  })
+})
+
+describe("copyTextToClipboard", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+    document.body.innerHTML = ""
+  })
+
+  it("falls back to execCommand when navigator.clipboard is unavailable", async () => {
+    vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Windows NT 10.0)" })
+    const execCommand = vi.fn().mockReturnValue(true)
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: execCommand,
+    })
+
+    await expect(copyTextToClipboard("| a |\n| --- |")).resolves.toBe(true)
+    expect(execCommand).toHaveBeenCalledWith("copy")
+  })
+
+  it("retries with contentEditable range selection on iOS WebKit when readonly copy returns false", async () => {
+    vi.stubGlobal("navigator", {
+      userAgent:
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
+      platform: "iPhone",
+      maxTouchPoints: 5,
+    })
+    const execCommand = vi
+      .fn()
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true)
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: execCommand,
+    })
+
+    await expect(copyTextToClipboard("hello ios")).resolves.toBe(true)
+    expect(execCommand).toHaveBeenCalledTimes(2)
   })
 })

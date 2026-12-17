@@ -58,7 +58,7 @@ export function QuestionDialog({ question, onAnswer }: QuestionDialogProps) {
   if (!question) return null
 
   return (
-    <div className="mx-4 mb-3 rounded-xl border border-blue-500/30 bg-card/95 p-3 shadow-sm">
+    <div className="w-full min-w-0 rounded-xl border border-blue-500/30 bg-card/95 p-3 shadow-sm">
       <div className="flex items-center gap-1.5 text-sm font-medium">
         <MessageCircleQuestion className="h-4 w-4 shrink-0 text-blue-500" />
         <span>{t("title")}</span>

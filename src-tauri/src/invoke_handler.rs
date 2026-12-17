@@ -144,6 +144,7 @@ mod group_02 {
     command_group! {
         crate::commands::conversations::list_conversations,
         crate::commands::conversations::get_conversation,
+        crate::commands::conversations::get_antigravity_swarm_board,
         crate::commands::conversations::list_all_conversations,
         crate::commands::conversations::list_child_conversations,
         crate::commands::conversations::list_opened_tabs,
@@ -162,6 +163,7 @@ mod group_02 {
         crate::commands::conversations::list_ask_conversations,
         crate::commands::conversations::list_check_conversations,
         crate::commands::conversations::detach_ask_conversation,
+        crate::commands::conversations::attach_ask_conversation,
         crate::commands::conversations::create_chat_conversation,
         crate::commands::conversations::create_chat_dir,
         crate::commands::conversations::update_conversation_status,
@@ -515,6 +517,7 @@ mod group_11 {
 mod group_12 {
     command_group! {
         crate::commands::app_update::app_update_state,
+        crate::commands::app_update::check_fork_updates,
         crate::commands::app_update::perform_app_update,
         crate::commands::app_update::restart_app,
         crate::commands::project_boot::detect_package_manager,
@@ -663,6 +666,11 @@ mod group_15 {
         crate::commands::acp::acp_antigravity_login_finish,
         crate::commands::acp::acp_antigravity_login_cancel,
         crate::commands::acp::acp_antigravity_sign_out,
+        crate::commands::acp::acp_antigravity_add_permission_rule,
+        crate::commands::acp::acp_antigravity_get_policy,
+        crate::commands::acp::acp_antigravity_update_policy,
+        crate::commands::acp::acp_antigravity_get_session_rules,
+        crate::commands::acp::acp_antigravity_clear_session_rules,
         crate::commands::acp::acp_pi_project_trust_state,
         crate::commands::acp::acp_pi_set_project_trust,
         crate::commands::acp::acp_pi_acknowledge_project_trust,
@@ -856,6 +864,7 @@ mod group_20 {
         crate::commands::forge::forge_check_summaries,
         crate::commands::forge::forge_approve_workflows,
         crate::commands::forge::forge_change_files,
+        crate::commands::forge::forge_change_reviews,
         crate::commands::forge::forge_identity,
         crate::commands::forge::forge_merge_options,
         crate::commands::forge::forge_merge_change,

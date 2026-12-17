@@ -31,17 +31,17 @@ use serde::Deserialize;
 
 use super::auth::ResolvedAuth;
 use super::{
-    sanitize_web_url, scan_timestamp, truncate_chars, urlencode_query, validate_state_filter,
-    ForgeApproveFailure, ForgeApproveResult, ForgeCheckCounts, ForgeCheckSummary,
-    ForgeCheckSummaryList, ForgeCheckVerdict, ForgePendingRun, ForgeWorkflowApproval,
-    APPROVE_AMBIGUOUS_I18N_KEY, APPROVE_FORBIDDEN_I18N_KEY, APPROVE_HEAD_CHANGED_I18N_KEY,
-    APPROVE_NOT_OPEN_I18N_KEY,
-    ForgeChangeDetail, ForgeChangedFile, ForgeChangedFileList, ForgeCheck, ForgeCheckList,
-    ForgeCheckState, ForgeComment, ForgeCommentList, ForgeError, ForgeFileStatus, ForgeIssueList,
-    ForgeIssueRow, ForgeItemKind, ForgeLabel, ForgeLabelList, ForgeMergeMethod, ForgeMergeOptions,
-    ForgeMergeStrategy, ForgeProvider, ForgeStateAction, ForgeTab, ListIssuesRequest,
-    OpenItemsScan, ResolvedNewIssue, ScanCursor, BODY_CAP, LABEL_PAGE_SIZE, SCAN_MAX_PAGES,
-    SCAN_PAGE_SIZE,
+    cap_diff_hunk, sanitize_web_url, scan_timestamp, truncate_chars, urlencode_query,
+    validate_state_filter, ForgeApproveFailure, ForgeApproveResult, ForgeChangeDetail,
+    ForgeChangedFile, ForgeChangedFileList, ForgeCheck, ForgeCheckCounts, ForgeCheckList,
+    ForgeCheckState, ForgeCheckSummary, ForgeCheckSummaryList, ForgeCheckVerdict, ForgeComment,
+    ForgeCommentList, ForgeError, ForgeFileStatus, ForgeIssueList, ForgeIssueRow, ForgeItemKind,
+    ForgeLabel, ForgeLabelList, ForgeMergeMethod, ForgeMergeOptions, ForgeMergeStrategy,
+    ForgePendingRun, ForgeProvider, ForgeReview, ForgeReviewActivity, ForgeReviewComment,
+    ForgeReviewThread, ForgeReviewVerdict, ForgeStateAction, ForgeTab, ForgeWorkflowApproval,
+    ListIssuesRequest, OpenItemsScan, ResolvedNewIssue, ScanCursor, APPROVE_AMBIGUOUS_I18N_KEY,
+    APPROVE_FORBIDDEN_I18N_KEY, APPROVE_HEAD_CHANGED_I18N_KEY, APPROVE_NOT_OPEN_I18N_KEY, BODY_CAP,
+    LABEL_PAGE_SIZE, SCAN_MAX_PAGES, SCAN_PAGE_SIZE,
 };
 
 /// How deep search pagination goes, per GitHub's documented limit. Beyond this
@@ -401,6 +401,532 @@ pub async fn list_labels(
             .collect(),
         truncated,
     })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlReviewPageInfo {
+    #[serde(default)]
+    has_next_page: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlReviewActor {
+    #[serde(default)]
+    login: String,
+    #[serde(default)]
+    avatar_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlReviewRef {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    database_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlReviewNode {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    database_id: Option<i64>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    submitted_at: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    author: Option<GqlReviewActor>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlReviewConnection {
+    #[serde(default)]
+    page_info: Option<GqlReviewPageInfo>,
+    #[serde(default)]
+    nodes: Vec<Option<GqlReviewNode>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlReviewCommentNode {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    database_id: Option<i64>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    diff_hunk: Option<String>,
+    #[serde(default)]
+    author: Option<GqlReviewActor>,
+    #[serde(default)]
+    pull_request_review: Option<GqlReviewRef>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlReviewCommentConnection {
+    #[serde(default)]
+    page_info: Option<GqlReviewPageInfo>,
+    #[serde(default)]
+    nodes: Vec<Option<GqlReviewCommentNode>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlResolvedBy {
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlReviewThreadNode {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    is_resolved: bool,
+    #[serde(default)]
+    is_outdated: bool,
+    #[serde(default)]
+    resolved_by: Option<GqlResolvedBy>,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    line: Option<i64>,
+    #[serde(default)]
+    start_line: Option<i64>,
+    #[serde(default)]
+    original_line: Option<i64>,
+    #[serde(default)]
+    diff_side: Option<String>,
+    #[serde(default)]
+    comments: Option<GqlReviewCommentConnection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlReviewThreadConnection {
+    #[serde(default)]
+    page_info: Option<GqlReviewPageInfo>,
+    #[serde(default)]
+    nodes: Vec<Option<GqlReviewThreadNode>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlPullReviews {
+    #[serde(default)]
+    reviews: Option<GqlReviewConnection>,
+    #[serde(default)]
+    review_threads: Option<GqlReviewThreadConnection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGhReview {
+    id: i64,
+    #[serde(default)]
+    user: Option<RawCommentUser>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    submitted_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGhPullComment {
+    id: i64,
+    #[serde(default)]
+    pull_request_review_id: Option<i64>,
+    #[serde(default)]
+    in_reply_to_id: Option<i64>,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    line: Option<i64>,
+    #[serde(default)]
+    start_line: Option<i64>,
+    #[serde(default)]
+    original_line: Option<i64>,
+    #[serde(default)]
+    side: Option<String>,
+    #[serde(default)]
+    diff_hunk: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    user: Option<RawCommentUser>,
+}
+
+fn gh_review_verdict(state: &str) -> Option<ForgeReviewVerdict> {
+    match state {
+        "APPROVED" => Some(ForgeReviewVerdict::Approved),
+        "CHANGES_REQUESTED" => Some(ForgeReviewVerdict::ChangesRequested),
+        "COMMENTED" => Some(ForgeReviewVerdict::Commented),
+        "DISMISSED" => Some(ForgeReviewVerdict::Dismissed),
+        _ => None,
+    }
+}
+
+fn gh_diff_side(raw: Option<&str>) -> Option<String> {
+    match raw {
+        Some("LEFT") => Some("left".to_string()),
+        Some("RIGHT") => Some("right".to_string()),
+        _ => None,
+    }
+}
+
+fn gql_id_or_db_id(database_id: Option<i64>, node_id: &str) -> Option<String> {
+    database_id
+        .map(|id| id.to_string())
+        .or_else(|| (!node_id.is_empty()).then(|| node_id.to_string()))
+}
+
+const CHANGE_REVIEWS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { \
+    repository(owner: $owner, name: $name) { \
+        pullRequest(number: $number) { \
+            reviews(first: 100) { \
+                pageInfo { hasNextPage } \
+                nodes { id databaseId state body submittedAt url author { login avatarUrl } } \
+            } \
+            reviewThreads(first: 100) { \
+                pageInfo { hasNextPage } \
+                nodes { \
+                    id isResolved isOutdated resolvedBy { login } path line startLine originalLine diffSide \
+                    comments(first: 50) { \
+                        pageInfo { hasNextPage } \
+                        nodes { \
+                            id databaseId body createdAt updatedAt url diffHunk \
+                            author { login avatarUrl } \
+                            pullRequestReview { id databaseId } \
+                        } \
+                    } \
+                } \
+            } \
+        } \
+    } \
+}";
+
+async fn change_reviews_graphql(
+    auth: &ResolvedAuth,
+    owner: &str,
+    name: &str,
+    number: i64,
+) -> Result<Option<ForgeReviewActivity>, ForgeError> {
+    let url = graphql_url(&auth.api_base);
+    let payload = serde_json::json!({
+        "query": CHANGE_REVIEWS_QUERY,
+        "variables": { "owner": owner, "name": name, "number": number },
+    });
+    let value: serde_json::Value = api_post(auth, &url, &payload)
+        .await?
+        .json()
+        .await
+        .map_err(|e| ForgeError::Network(format!("bad graphql reviews payload: {e}")))?;
+    if value
+        .get("errors")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|errs| !errs.is_empty())
+    {
+        return Ok(None);
+    }
+    let Some(pr_value) = value
+        .pointer("/data/repository/pullRequest")
+        .filter(|v| v.is_object())
+    else {
+        return Ok(None);
+    };
+    let pr: GqlPullReviews = serde_json::from_value(pr_value.clone())
+        .map_err(|e| ForgeError::Network(format!("bad graphql reviews payload: {e}")))?;
+
+    let mut partial = false;
+    let mut reviews = Vec::new();
+    if let Some(conn) = pr.reviews {
+        if conn.page_info.is_some_and(|p| p.has_next_page) {
+            partial = true;
+        }
+        for node in conn.nodes.into_iter().flatten() {
+            let Some(verdict) = gh_review_verdict(&node.state) else {
+                continue;
+            };
+            let Some(id) = gql_id_or_db_id(node.database_id, &node.id) else {
+                continue;
+            };
+            let (author, author_avatar) = match node.author {
+                Some(actor) => (
+                    ForgeComment::author_name(Some(actor.login)),
+                    actor.avatar_url.as_deref().and_then(sanitize_web_url),
+                ),
+                None => (None, None),
+            };
+            reviews.push(ForgeReview {
+                id,
+                author,
+                author_avatar,
+                verdict,
+                body: truncate_chars(node.body.as_deref().unwrap_or_default(), BODY_CAP),
+                submitted_at: node.submitted_at,
+                html_url: node.url.as_deref().and_then(sanitize_web_url),
+            });
+        }
+    }
+
+    let mut threads = Vec::new();
+    if let Some(conn) = pr.review_threads {
+        if conn.page_info.is_some_and(|p| p.has_next_page) {
+            partial = true;
+        }
+        for node in conn.nodes.into_iter().flatten() {
+            if node.path.trim().is_empty() {
+                continue;
+            }
+            let Some(comment_conn) = node.comments else {
+                continue;
+            };
+            if comment_conn.page_info.is_some_and(|p| p.has_next_page) {
+                partial = true;
+            }
+            let mut comments = Vec::new();
+            for c in comment_conn.nodes.into_iter().flatten() {
+                let Some(cid) = gql_id_or_db_id(c.database_id, &c.id) else {
+                    continue;
+                };
+                let (author, author_avatar) = match c.author {
+                    Some(actor) => (
+                        ForgeComment::author_name(Some(actor.login)),
+                        actor.avatar_url.as_deref().and_then(sanitize_web_url),
+                    ),
+                    None => (None, None),
+                };
+                let review_id = c
+                    .pull_request_review
+                    .and_then(|r| gql_id_or_db_id(r.database_id, &r.id));
+                let diff_hunk = c
+                    .diff_hunk
+                    .as_deref()
+                    .map(cap_diff_hunk)
+                    .filter(|s| !s.is_empty());
+                comments.push(ForgeReviewComment {
+                    id: cid,
+                    author,
+                    author_avatar,
+                    body: truncate_chars(c.body.as_deref().unwrap_or_default(), BODY_CAP),
+                    updated_at: ForgeComment::edited_at(c.created_at.as_deref(), c.updated_at),
+                    created_at: c.created_at,
+                    html_url: c.url.as_deref().and_then(sanitize_web_url),
+                    review_id,
+                    diff_hunk,
+                });
+            }
+            if comments.is_empty() {
+                continue;
+            }
+            let diff_hunk = comments.iter().find_map(|c| c.diff_hunk.clone());
+            let review_id = comments.iter().find_map(|c| c.review_id.clone());
+            let resolved_by = node
+                .resolved_by
+                .and_then(|u| ForgeComment::author_name(Some(u.login)));
+            let thread_id = if node.id.is_empty() {
+                format!("thread-{}", comments[0].id)
+            } else {
+                node.id
+            };
+            threads.push(ForgeReviewThread {
+                id: thread_id,
+                path: node.path,
+                line: node.line,
+                start_line: node.start_line,
+                original_line: node.original_line,
+                side: gh_diff_side(node.diff_side.as_deref()),
+                is_resolved: node.is_resolved,
+                resolved_by,
+                is_outdated: node.is_outdated,
+                diff_hunk,
+                review_id,
+                comments,
+            });
+        }
+    }
+
+    Ok(Some(ForgeReviewActivity {
+        reviews,
+        threads,
+        partial,
+    }))
+}
+
+async fn change_reviews_rest(
+    auth: &ResolvedAuth,
+    repo: &str,
+    number: i64,
+) -> Result<ForgeReviewActivity, ForgeError> {
+    let reviews_url = format!(
+        "{}/repos/{repo}/pulls/{number}/reviews?per_page=100&page=1",
+        auth.api_base
+    );
+    let reviews_resp = api_get(auth, &reviews_url).await?;
+    let reviews_has_next = has_next_link(reviews_resp.headers());
+    let raw_reviews: Vec<RawGhReview> = reviews_resp
+        .json()
+        .await
+        .map_err(|e| ForgeError::Network(format!("bad reviews payload: {e}")))?;
+
+    let comments_url = format!(
+        "{}/repos/{repo}/pulls/{number}/comments?per_page=100&page=1",
+        auth.api_base
+    );
+    let comments_resp = api_get(auth, &comments_url).await?;
+    let comments_has_next = has_next_link(comments_resp.headers());
+    let raw_comments: Vec<RawGhPullComment> = comments_resp
+        .json()
+        .await
+        .map_err(|e| ForgeError::Network(format!("bad review comments payload: {e}")))?;
+
+    let reviews = raw_reviews
+        .into_iter()
+        .filter_map(|r| {
+            let verdict = gh_review_verdict(&r.state)?;
+            let (author, author_avatar) = match r.user {
+                Some(user) => (
+                    ForgeComment::author_name(Some(user.login)),
+                    user.avatar_url.as_deref().and_then(sanitize_web_url),
+                ),
+                None => (None, None),
+            };
+            Some(ForgeReview {
+                id: r.id.to_string(),
+                author,
+                author_avatar,
+                verdict,
+                body: truncate_chars(r.body.as_deref().unwrap_or_default(), BODY_CAP),
+                submitted_at: r.submitted_at,
+                html_url: r.html_url.as_deref().and_then(sanitize_web_url),
+            })
+        })
+        .collect();
+
+    let mut threads: Vec<ForgeReviewThread> = Vec::new();
+    let mut threads_by_root: HashMap<i64, usize> = HashMap::new();
+    let mut comment_to_root: HashMap<i64, i64> = HashMap::new();
+
+    for c in raw_comments {
+        if c.path.trim().is_empty() {
+            continue;
+        }
+        let (author, author_avatar) = match c.user {
+            Some(user) => (
+                ForgeComment::author_name(Some(user.login)),
+                user.avatar_url.as_deref().and_then(sanitize_web_url),
+            ),
+            None => (None, None),
+        };
+        let review_id = c.pull_request_review_id.map(|id| id.to_string());
+        let diff_hunk = c
+            .diff_hunk
+            .as_deref()
+            .map(cap_diff_hunk)
+            .filter(|s| !s.is_empty());
+        let mapped = ForgeReviewComment {
+            id: c.id.to_string(),
+            author,
+            author_avatar,
+            body: truncate_chars(c.body.as_deref().unwrap_or_default(), BODY_CAP),
+            updated_at: ForgeComment::edited_at(c.created_at.as_deref(), c.updated_at),
+            created_at: c.created_at,
+            html_url: c.html_url.as_deref().and_then(sanitize_web_url),
+            review_id: review_id.clone(),
+            diff_hunk: diff_hunk.clone(),
+        };
+        let existing_root = c.in_reply_to_id.and_then(|parent| {
+            comment_to_root
+                .get(&parent)
+                .copied()
+                .or_else(|| threads_by_root.contains_key(&parent).then_some(parent))
+        });
+        if let Some((root_id, idx)) = existing_root.and_then(|root_id| {
+            threads_by_root
+                .get(&root_id)
+                .copied()
+                .map(|idx| (root_id, idx))
+        }) {
+            threads[idx].comments.push(mapped);
+            comment_to_root.insert(c.id, root_id);
+            continue;
+        }
+        let idx = threads.len();
+        threads_by_root.insert(c.id, idx);
+        comment_to_root.insert(c.id, c.id);
+        threads.push(ForgeReviewThread {
+            id: format!("rest-thread-{}", c.id),
+            path: c.path,
+            line: c.line,
+            start_line: c.start_line,
+            original_line: c.original_line,
+            side: gh_diff_side(c.side.as_deref()),
+            is_resolved: false,
+            resolved_by: None,
+            is_outdated: c.line.is_none(),
+            diff_hunk,
+            review_id,
+            comments: vec![mapped],
+        });
+    }
+
+    Ok(ForgeReviewActivity {
+        reviews,
+        threads,
+        partial: reviews_has_next || comments_has_next,
+    })
+}
+
+/// Pull request reviews (verdicts + summaries) and line-anchored review threads.
+///
+/// Uses a single GitHub GraphQL request so `isResolved`, `resolvedBy`, and
+/// `isOutdated` come back with the threads; falls back to REST (`/reviews` and
+/// `/pulls/{n}/comments` grouped by `in_reply_to_id`) if GraphQL is unavailable
+/// or refused.
+pub async fn change_reviews(
+    auth: &ResolvedAuth,
+    owner_repo: &str,
+    number: i64,
+) -> Result<ForgeReviewActivity, ForgeError> {
+    let repo = super::normalize_repo(owner_repo)
+        .ok_or_else(|| ForgeError::Invalid(format!("bad repository path: {owner_repo}")))?;
+    if number <= 0 {
+        return Err(ForgeError::Invalid(format!("bad work item number: {number}")));
+    }
+    let Some((owner, name)) = repo.split_once('/') else {
+        return Err(ForgeError::Invalid(format!("bad repository path: {owner_repo}")));
+    };
+    if let Ok(Some(activity)) = change_reviews_graphql(auth, owner, name, number).await {
+        return Ok(activity);
+    }
+    change_reviews_rest(auth, &repo, number).await
 }
 
 /// One page of an item's conversation.
@@ -4081,5 +4607,254 @@ mod checks_and_approval_tests {
         let numbers = q.resolve();
         assert_eq!(&numbers[..2], &[3, 1]);
         assert_eq!(numbers.len(), super::super::MAX_PER_PAGE as usize);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::body::Bytes;
+    use axum::http::{Method, StatusCode, Uri};
+    use axum::response::IntoResponse;
+    use axum::Json;
+
+    use super::*;
+
+    type Reply = (u16, serde_json::Value, Option<String>);
+    type Seen = Arc<Mutex<Vec<(String, String, serde_json::Value)>>>;
+    type Responder = Arc<dyn Fn(&str, &str, &serde_json::Value) -> Reply + Send + Sync>;
+
+    fn auth_for(api_base: String) -> ResolvedAuth {
+        ResolvedAuth {
+            provider: ForgeProvider::GitHub,
+            server_host: "github.test".into(),
+            api_base,
+            account_id: "acc-test".into(),
+            username: "alice".into(),
+            avatar_url: None,
+            token: "tok-test".into(),
+            scopes: vec!["repo".into()],
+        }
+    }
+
+    async fn serve(responder: Responder) -> (ResolvedAuth, Seen) {
+        let seen: Seen = Arc::default();
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri, body: Bytes| {
+            let responder = responder.clone();
+            let log = log.clone();
+            async move {
+                let path = uri
+                    .path_and_query()
+                    .map(|p| p.as_str().to_string())
+                    .unwrap_or_default();
+                let json: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                log.lock()
+                    .unwrap()
+                    .push((method.to_string(), path.clone(), json.clone()));
+                let (status, value, link) = responder(method.as_str(), &path, &json);
+                let mut response =
+                    (StatusCode::from_u16(status).unwrap(), Json(value)).into_response();
+                if let Some(link) = link {
+                    response.headers_mut().insert("link", link.parse().unwrap());
+                }
+                response
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (auth_for(format!("http://{addr}")), seen)
+    }
+
+    #[tokio::test]
+    async fn graphql_reads_reviews_and_resolved_threads_in_one_request() {
+        let (auth, seen) = serve(Arc::new(|method, path, _| {
+            assert_eq!((method, path), ("POST", "/graphql"));
+            (
+                200,
+                serde_json::json!({
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "reviews": {
+                                    "pageInfo": { "hasNextPage": false },
+                                    "nodes": [
+                                        {
+                                            "id": "PRR_1",
+                                            "databaseId": 101,
+                                            "state": "CHANGES_REQUESTED",
+                                            "body": "Fix the race condition.",
+                                            "submittedAt": "2026-12-10T10:00:00Z",
+                                            "url": "https://github.com/acme/app/pull/7#pullrequestreview-101",
+                                            "author": { "login": "bob", "avatarUrl": "https://avatars.test/bob.png" }
+                                        },
+                                        {
+                                            "id": "PRR_2",
+                                            "databaseId": 102,
+                                            "state": "APPROVED",
+                                            "body": "LGTM",
+                                            "submittedAt": "2026-12-10T12:00:00Z",
+                                            "url": "https://github.com/acme/app/pull/7#pullrequestreview-102",
+                                            "author": { "login": "carol", "avatarUrl": "javascript:alert(1)" }
+                                        },
+                                        {
+                                            "id": "PRR_3",
+                                            "databaseId": 103,
+                                            "state": "PENDING",
+                                            "body": "Draft",
+                                            "submittedAt": null,
+                                            "url": null,
+                                            "author": { "login": "alice", "avatarUrl": null }
+                                        }
+                                    ]
+                                },
+                                "reviewThreads": {
+                                    "pageInfo": { "hasNextPage": true },
+                                    "nodes": [
+                                        {
+                                            "id": "PRRT_1",
+                                            "isResolved": true,
+                                            "isOutdated": true,
+                                            "resolvedBy": { "login": "alice" },
+                                            "path": "src/main.rs",
+                                            "line": null,
+                                            "startLine": null,
+                                            "originalLine": 42,
+                                            "diffSide": "RIGHT",
+                                            "comments": {
+                                                "pageInfo": { "hasNextPage": false },
+                                                "nodes": [
+                                                    {
+                                                        "id": "PRRC_1",
+                                                        "databaseId": 201,
+                                                        "body": "Use saturating_add here.",
+                                                        "createdAt": "2026-12-10T09:59:00Z",
+                                                        "updatedAt": "2026-12-10T09:59:00Z",
+                                                        "url": "https://github.com/acme/app/pull/7#discussion_r201",
+                                                        "diffHunk": "@@ -40,3 +40,3 @@\n-old\n+new",
+                                                        "author": { "login": "bob", "avatarUrl": "https://avatars.test/bob.png" },
+                                                        "pullRequestReview": { "id": "PRR_1", "databaseId": 101 }
+                                                    },
+                                                    {
+                                                        "id": "PRRC_2",
+                                                        "databaseId": 202,
+                                                        "body": "Fixed in latest commit.",
+                                                        "createdAt": "2026-12-10T11:00:00Z",
+                                                        "updatedAt": "2026-12-10T11:05:00Z",
+                                                        "url": "https://github.com/acme/app/pull/7#discussion_r202",
+                                                        "diffHunk": "@@ -40,3 +40,3 @@\n-old\n+new",
+                                                        "author": { "login": "alice", "avatarUrl": null },
+                                                        "pullRequestReview": { "id": "PRR_4", "databaseId": 104 }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }),
+                None,
+            )
+        }))
+        .await;
+
+        let activity = change_reviews(&auth, "Acme/App", 7).await.expect("reviews");
+        assert!(activity.partial, "thread pageInfo.hasNextPage=true sets partial");
+        assert_eq!(activity.reviews.len(), 2, "PENDING draft review is skipped");
+        assert_eq!(activity.reviews[0].id, "101");
+        assert_eq!(activity.reviews[0].verdict, ForgeReviewVerdict::ChangesRequested);
+        assert_eq!(activity.reviews[1].verdict, ForgeReviewVerdict::Approved);
+        assert_eq!(activity.reviews[1].author_avatar, None, "non-http avatar sanitized");
+
+        assert_eq!(activity.threads.len(), 1);
+        let thread = &activity.threads[0];
+        assert_eq!(thread.id, "PRRT_1");
+        assert!(thread.is_resolved);
+        assert!(thread.is_outdated);
+        assert_eq!(thread.resolved_by.as_deref(), Some("alice"));
+        assert_eq!(thread.original_line, Some(42));
+        assert_eq!(thread.side.as_deref(), Some("right"));
+        assert_eq!(thread.review_id.as_deref(), Some("101"));
+        assert_eq!(thread.comments.len(), 2);
+        assert_eq!(thread.comments[0].updated_at, None);
+        assert_eq!(
+            thread.comments[1].updated_at.as_deref(),
+            Some("2026-12-10T11:05:00Z")
+        );
+
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rest_fallback_groups_replies_when_graphql_errors() {
+        let (auth, seen) = serve(Arc::new(|method, path, _| match (method, path) {
+            ("POST", "/graphql") => (
+                200,
+                serde_json::json!({ "errors": [{ "message": "GraphQL unavailable" }] }),
+                None,
+            ),
+            ("GET", "/repos/acme/app/pulls/7/reviews?per_page=100&page=1") => (
+                200,
+                serde_json::json!([
+                    {
+                        "id": 55,
+                        "user": { "login": "bob" },
+                        "body": "See inline note",
+                        "state": "COMMENTED",
+                        "submitted_at": "2026-12-10T10:00:00Z",
+                        "html_url": "https://github.com/acme/app/pull/7#pullrequestreview-55"
+                    }
+                ]),
+                None,
+            ),
+            ("GET", "/repos/acme/app/pulls/7/comments?per_page=100&page=1") => (
+                200,
+                serde_json::json!([
+                    {
+                        "id": 1001,
+                        "pull_request_review_id": 55,
+                        "path": "src/lib.rs",
+                        "line": 18,
+                        "side": "RIGHT",
+                        "diff_hunk": "@@ -15,4 +15,4 @@\n+added",
+                        "body": "Root comment",
+                        "created_at": "2026-12-10T09:59:00Z",
+                        "updated_at": "2026-12-10T09:59:00Z",
+                        "user": { "login": "bob" }
+                    },
+                    {
+                        "id": 1002,
+                        "pull_request_review_id": 56,
+                        "in_reply_to_id": 1001,
+                        "path": "src/lib.rs",
+                        "line": 18,
+                        "side": "RIGHT",
+                        "body": "Follow-up reply",
+                        "created_at": "2026-12-10T10:02:00Z",
+                        "updated_at": "2026-12-10T10:02:00Z",
+                        "user": { "login": "alice" }
+                    }
+                ]),
+                None,
+            ),
+            _ => (404, serde_json::json!({}), None),
+        }))
+        .await;
+
+        let activity = change_reviews(&auth, "acme/app", 7).await.expect("fallback");
+        assert!(!activity.partial);
+        assert_eq!(activity.reviews.len(), 1);
+        assert_eq!(activity.reviews[0].verdict, ForgeReviewVerdict::Commented);
+        assert_eq!(activity.threads.len(), 1);
+        assert_eq!(activity.threads[0].comments.len(), 2);
+        assert_eq!(activity.threads[0].comments[0].body, "Root comment");
+        assert_eq!(activity.threads[0].comments[1].body, "Follow-up reply");
+        assert_eq!(activity.threads[0].review_id.as_deref(), Some("55"));
+        assert_eq!(seen.lock().unwrap().len(), 3);
     }
 }

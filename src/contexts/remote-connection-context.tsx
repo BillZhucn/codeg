@@ -9,7 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react"
-import { Loader2, Monitor } from "lucide-react"
+import { Loader2, Monitor, RefreshCw } from "lucide-react"
 import { useSearchParams } from "next/navigation"
 import { useTranslations } from "next-intl"
 import { Button } from "@/components/ui/button"
@@ -88,11 +88,42 @@ export function useResetBackendScopedStoresOnIdentityChange(
  *
  * Desktop only: a web client has no local workspace window to bring up.
  */
-function RemoteConnectionDeadEnd({ message }: { message: string }) {
+function RemoteConnectionDeadEnd({
+  message,
+  onRetry,
+  retrying = false,
+  retryError = null,
+}: {
+  message: string
+  onRetry?: () => void
+  retrying?: boolean
+  retryError?: string | null
+}) {
+  const tWeb = useTranslations("WebConnection")
   return (
     <div className="flex h-screen flex-col items-center justify-center gap-3 bg-background p-6 text-center text-sm">
       <p className="text-destructive">{message}</p>
-      {isDesktop() && <OpenLocalWorkspaceButton />}
+      <div className="flex flex-col items-center gap-2">
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {onRetry && (
+            <Button
+              variant="default"
+              size="sm"
+              onClick={onRetry}
+              disabled={retrying}
+            >
+              {retrying ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+              {tWeb("reconnectNow")}
+            </Button>
+          )}
+          {isDesktop() && <OpenLocalWorkspaceButton />}
+        </div>
+      </div>
+      {retryError !== null && (
+        <p role="status" className="text-xs text-muted-foreground">
+          {retryError}
+        </p>
+      )}
     </div>
   )
 }
@@ -142,6 +173,8 @@ export function RemoteConnectionGate({ children }: { children: ReactNode }) {
     error: null,
     expired: false,
   })
+  const [retrying, setRetrying] = useState(false)
+  const [retryError, setRetryError] = useState<string | null>(null)
 
   useEffect(() => {
     if (remoteConnectionId === null || !Number.isFinite(remoteConnectionId)) {
@@ -258,21 +291,58 @@ export function RemoteConnectionGate({ children }: { children: ReactNode }) {
     )
   }
 
-  if (expired) {
-    return (
-      <RemoteConnectionDeadEnd
-        message={t("connectionExpired", { name: connection?.name ?? "" })}
-      />
-    )
+  const handleRetryExpired = () => {
+    if (
+      remoteConnectionId === null ||
+      !Number.isFinite(remoteConnectionId) ||
+      retrying
+    ) {
+      return
+    }
+    setRetrying(true)
+    setRetryError(null)
+    getRemoteWorkspaceConnection(remoteConnectionId)
+      .then((next) => {
+        setState({
+          connection: next,
+          loadedId: remoteConnectionId,
+          loadedWindowId: remoteWindowId,
+          error: null,
+          expired: false,
+        })
+        const transport = getTransport() as Partial<RemoteDesktopTransport>
+        transport.reconnectNow?.()
+      })
+      .catch((err) => {
+        setRetryError(toErrorMessage(err))
+      })
+      .finally(() => {
+        setRetrying(false)
+      })
   }
 
   return (
     <RemoteConnectionContext.Provider value={value}>
-      {children}
-      {hasRemoteConnection && (
-        <RemoteConnectionStatus
-          transport={getTransport() as RemoteDesktopTransport}
+      <div
+        hidden={expired}
+        aria-hidden={expired || undefined}
+        className={expired ? "hidden" : "contents"}
+      >
+        {children}
+      </div>
+      {expired ? (
+        <RemoteConnectionDeadEnd
+          message={t("connectionExpired", { name: connection?.name ?? "" })}
+          onRetry={handleRetryExpired}
+          retrying={retrying}
+          retryError={retryError}
         />
+      ) : (
+        hasRemoteConnection && (
+          <RemoteConnectionStatus
+            transport={getTransport() as RemoteDesktopTransport}
+          />
+        )
       )}
     </RemoteConnectionContext.Provider>
   )

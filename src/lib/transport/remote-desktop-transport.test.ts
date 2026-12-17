@@ -392,4 +392,20 @@ describe("remote desktop event recovery", () => {
     expect(settled).toHaveBeenCalledTimes(1)
     await subscription
   })
+
+  it("fires reconnect callbacks on __lagged__ while staying connected", async () => {
+    const t = transport()
+    const resync = vi.fn()
+    t.onReconnect(resync)
+    const sub = t.subscribe("conversation://changed", vi.fn())
+    await flush()
+    ready()
+    await sub
+    expect(resync).not.toHaveBeenCalled()
+
+    emit({ channel: "__lagged__", payload: null })
+
+    expect(resync).toHaveBeenCalledTimes(1)
+    expect(t.getConnectionSnapshot()).toBe("connected")
+  })
 })

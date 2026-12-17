@@ -106,6 +106,7 @@ import { WorkspaceOpenFolderListener } from "@/components/workspace/workspace-op
 import { WorkbenchRouteConversationSync } from "@/components/workspace/workbench-route-conversation-sync"
 import { PersonalAgentOpenBridge } from "@/components/personal-agent/open-bridge"
 import { WorkspaceRestoreNotices } from "@/components/workspace/workspace-restore-notices"
+import { SessionLinkOpenerProvider } from "@/components/workspace/session-link-opener-provider"
 import { HeavyPluginsWarmup } from "@/components/ai-elements/heavy-plugins-warmup"
 import {
   ResizableHandle,
@@ -1594,39 +1595,41 @@ function WorkspaceLayoutInner({ children }: { children: React.ReactNode }) {
                                               window opened on. */}
                                           <DeepLinkBootstrap />
                                           <PetFocusBridge />
-                                          {/* The task editor a message's "create
-                                              task" opens over the page it is on:
-                                              a transcript shows in a tab, a canvas
-                                              card or a drawer on any route, and
-                                              none of them keeps one of its own. */}
-                                          <TaskFromMessageHost />
-                                          {/* Inside WorkbenchRouteProvider: the
-                                              listener calls openConversations() to
-                                              surface a launcher-opened folder. */}
-                                          <WorkspaceOpenFolderListener />
-                                          {/* Another window's "open the
-                                              assistants page's settings". */}
-                                          <PersonalAgentOpenBridge />
-                                          {/* Inside the assistants' provider:
-                                              the web's title counts them. */}
-                                          <WorkspaceDocumentTitle />
-                                          {/* An "Open in Codeg" link for a Harness
-                                              item opens it here, inside the route
-                                              and the Harness view it needs: the
-                                              page's own ?harness=, or the address
-                                              PetFocusBridge claimed. */}
-                                          <HarnessLinkBootstrap />
-                                          {/* Inside WorkbenchRouteProvider and
-                                              the aux panel's provider: an
-                                              extension's "open panel" and a
-                                              notification's "open" act through
-                                              both. Both do nothing while
-                                              "Experimental: Extensions" is off. */}
-                                          <ExtensionUiEvents />
-                                          <CommandPaletteHost />
-                                          <FolderLayoutShell>
-                                            {children}
-                                          </FolderLayoutShell>
+                                          <SessionLinkOpenerProvider>
+                                            {/* The task editor a message's "create
+                                                task" opens over the page it is on:
+                                                a transcript shows in a tab, a canvas
+                                                card or a drawer on any route, and
+                                                none of them keeps one of its own. */}
+                                            <TaskFromMessageHost />
+                                            {/* Inside WorkbenchRouteProvider: the
+                                                listener calls openConversations() to
+                                                surface a launcher-opened folder. */}
+                                            <WorkspaceOpenFolderListener />
+                                            {/* Another window's "open the
+                                                assistants page's settings". */}
+                                            <PersonalAgentOpenBridge />
+                                            {/* Inside the assistants' provider:
+                                                the web's title counts them. */}
+                                            <WorkspaceDocumentTitle />
+                                            {/* An "Open in Codeg" link for a Harness
+                                                item opens it here, inside the route
+                                                and the Harness view it needs: the
+                                                page's own ?harness=, or the address
+                                                PetFocusBridge claimed. */}
+                                            <HarnessLinkBootstrap />
+                                            {/* Inside WorkbenchRouteProvider and
+                                                the aux panel's provider: an
+                                                extension's "open panel" and a
+                                                notification's "open" act through
+                                                both. Both do nothing while
+                                                "Experimental: Extensions" is off. */}
+                                            <ExtensionUiEvents />
+                                            <CommandPaletteHost />
+                                            <FolderLayoutShell>
+                                              {children}
+                                            </FolderLayoutShell>
+                                          </SessionLinkOpenerProvider>
                                         </WorkbenchRouteProvider>
                                       </PersonalAgentViewScope>
                                     </PersonalAgentProvider>

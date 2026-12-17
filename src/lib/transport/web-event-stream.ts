@@ -41,6 +41,8 @@ type ServerAttachFrame =
     }
   | { type: "pong" }
 
+export const WS_CLIENT_PING_FRAME = { action: "ping" } as const
+
 /**
  * Hook the EventStream needs from its host transport. Decoupled so the
  * stream doesn't reach into WebTransport internals.
@@ -59,6 +61,11 @@ export interface AttachTransportHost {
    * (initial connect and every reconnect). Returns an unsubscribe fn.
    */
   onWsReady(callback: () => void): () => void
+  /**
+   * Optional liveness hook notified on every recognized attach-protocol
+   * server frame (including `pong`).
+   */
+  recordInboundActivity?: () => void
 }
 
 interface ActiveSub {
@@ -112,6 +119,7 @@ export class WebEventStream implements EventStream {
    */
   handleServerFrame(frame: unknown): void {
     if (!isAttachFrame(frame)) return
+    this.host.recordInboundActivity?.()
     if (frame.type === "pong") return
 
     const sub = this.subs.get(frame.subscription_id)

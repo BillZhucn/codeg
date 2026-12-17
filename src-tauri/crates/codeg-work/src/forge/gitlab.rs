@@ -33,13 +33,14 @@ use super::auth::ResolvedAuth;
 use super::deliver::{ForgePr, NewPullRequest};
 use super::{
     count_diff_lines, sanitize_web_url, scan_timestamp, truncate_chars, urlencode_path,
-    ForgeCheckSummary, ForgeCheckSummaryList, ForgeCheckVerdict,
     urlencode_query, validate_state_filter, web_origin, ForgeChangeDetail, ForgeChangedFile,
-    ForgeChangedFileList, ForgeCheck, ForgeCheckList, ForgeCheckState, ForgeComment,
-    ForgeCommentList, ForgeError, ForgeFileStatus, ForgeIssueList, ForgeIssueRow, ForgeItemKind,
-    ForgeLabel, ForgeLabelList, ForgeMergeMethod, ForgeMergeOptions, ForgeMergeStrategy,
-    ForgeSort, ForgeStateAction, ListIssuesRequest, OpenItemsScan, ResolvedNewIssue, ScanCursor,
-    BODY_CAP, LABEL_PAGE_SIZE, SCAN_MAX_PAGES, SCAN_PAGE_SIZE,
+    ForgeChangedFileList, ForgeCheck, ForgeCheckList, ForgeCheckState, ForgeCheckSummary,
+    ForgeCheckSummaryList, ForgeCheckVerdict, ForgeComment, ForgeCommentList, ForgeError,
+    ForgeFileStatus, ForgeIssueList, ForgeIssueRow, ForgeItemKind, ForgeLabel, ForgeLabelList,
+    ForgeMergeMethod, ForgeMergeOptions, ForgeMergeStrategy, ForgeReview, ForgeReviewActivity,
+    ForgeReviewComment, ForgeReviewThread, ForgeReviewVerdict, ForgeSort, ForgeStateAction,
+    ListIssuesRequest, OpenItemsScan, ResolvedNewIssue, ScanCursor, BODY_CAP, LABEL_PAGE_SIZE,
+    SCAN_MAX_PAGES, SCAN_PAGE_SIZE,
 };
 
 // ── reads ───────────────────────────────────────────────────────────────────
@@ -734,6 +735,241 @@ pub async fn change_detail(
         // this panel can act on.
         workflow_approval: None,
         review,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDiscussionUser {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    avatar_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDiscussionPosition {
+    #[serde(default)]
+    new_path: Option<String>,
+    #[serde(default)]
+    old_path: Option<String>,
+    #[serde(default)]
+    new_line: Option<i64>,
+    #[serde(default)]
+    old_line: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDiscussionNote {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    system: bool,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    resolvable: bool,
+    #[serde(default)]
+    resolved: bool,
+    #[serde(default)]
+    resolved_by: Option<RawDiscussionUser>,
+    #[serde(default)]
+    author: Option<RawDiscussionUser>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    position: Option<RawDiscussionPosition>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDiscussion {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    notes: Vec<RawDiscussionNote>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawMrApprovals {
+    #[serde(default)]
+    approved_by: Vec<RawMrApprover>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawMrApprover {
+    #[serde(default)]
+    user: Option<RawDiscussionUser>,
+}
+
+/// Merge request approvals and diff-note discussions (`DiffNote` threads with
+/// resolved status).
+pub async fn change_reviews(
+    auth: &ResolvedAuth,
+    owner_repo: &str,
+    iid: i64,
+) -> Result<ForgeReviewActivity, ForgeError> {
+    let repo = super::normalize_repo(owner_repo)
+        .ok_or_else(|| ForgeError::Invalid(format!("bad repository path: {owner_repo}")))?;
+    let project = project_ref(owner_repo)?;
+    if iid <= 0 {
+        return Err(ForgeError::Invalid(format!("bad work item number: {iid}")));
+    }
+
+    let url = format!(
+        "{}/projects/{project}/merge_requests/{iid}/discussions?per_page=100&page=1",
+        auth.api_base
+    );
+    let resp = api_get(auth, &url).await?;
+    let mut partial = header_str(resp.headers(), "x-next-page")
+        .is_some_and(|v| !v.trim().is_empty());
+    let discussions: Vec<RawDiscussion> = resp
+        .json()
+        .await
+        .map_err(|e| ForgeError::Network(format!("bad discussions payload: {e}")))?;
+
+    let origin = web_origin(auth);
+    let mut threads = Vec::new();
+    for discussion in discussions {
+        let non_system: Vec<RawDiscussionNote> = discussion
+            .notes
+            .into_iter()
+            .filter(|note| !note.system)
+            .collect();
+        let diff_pos = non_system.iter().find_map(|note| {
+            if note.kind.as_deref() == Some("DiffNote") {
+                note.position.as_ref()
+            } else {
+                None
+            }
+        });
+        let Some(pos) = diff_pos else {
+            continue;
+        };
+        let path = pos
+            .new_path
+            .clone()
+            .or_else(|| pos.old_path.clone())
+            .unwrap_or_default();
+        if path.trim().is_empty() {
+            continue;
+        }
+        let line = pos.new_line.or(pos.old_line);
+        let side = if pos.new_line.is_some() {
+            Some("right".to_string())
+        } else if pos.old_line.is_some() {
+            Some("left".to_string())
+        } else {
+            None
+        };
+        let resolvable: Vec<&RawDiscussionNote> =
+            non_system.iter().filter(|n| n.resolvable).collect();
+        let is_resolved = !resolvable.is_empty() && resolvable.iter().all(|n| n.resolved);
+        let resolved_by = if is_resolved {
+            resolvable.iter().find_map(|n| {
+                n.resolved_by
+                    .as_ref()
+                    .and_then(|u| ForgeComment::author_name(Some(u.username.clone())))
+            })
+        } else {
+            None
+        };
+
+        let comments: Vec<ForgeReviewComment> = non_system
+            .into_iter()
+            .map(|note| {
+                let (author, author_avatar) = match note.author {
+                    Some(user) => (
+                        ForgeComment::author_name(Some(user.username)),
+                        user.avatar_url.as_deref().and_then(sanitize_web_url),
+                    ),
+                    None => (None, None),
+                };
+                ForgeReviewComment {
+                    id: note.id.to_string(),
+                    author,
+                    author_avatar,
+                    body: truncate_chars(note.body.as_deref().unwrap_or_default(), BODY_CAP),
+                    updated_at: ForgeComment::edited_at(
+                        note.created_at.as_deref(),
+                        note.updated_at,
+                    ),
+                    created_at: note.created_at,
+                    html_url: Some(format!(
+                        "{origin}/{repo}/-/merge_requests/{iid}#note_{}",
+                        note.id
+                    )),
+                    review_id: None,
+                    diff_hunk: None,
+                }
+            })
+            .collect();
+        if comments.is_empty() {
+            continue;
+        }
+        let thread_id = if discussion.id.is_empty() {
+            format!("gl-thread-{}", comments[0].id)
+        } else {
+            discussion.id
+        };
+        threads.push(ForgeReviewThread {
+            id: thread_id,
+            path,
+            line,
+            start_line: None,
+            original_line: line,
+            side,
+            is_resolved,
+            resolved_by,
+            is_outdated: false,
+            diff_hunk: None,
+            review_id: None,
+            comments,
+        });
+    }
+
+    let mut reviews = Vec::new();
+    let approvals_url = format!(
+        "{}/projects/{project}/merge_requests/{iid}/approvals",
+        auth.api_base
+    );
+    match api_get(auth, &approvals_url).await {
+        Ok(resp) => {
+            if let Ok(approvals) = resp.json::<RawMrApprovals>().await {
+                for entry in approvals.approved_by {
+                    let Some(user) = entry.user else {
+                        continue;
+                    };
+                    let Some(name) = ForgeComment::author_name(Some(user.username)) else {
+                        continue;
+                    };
+                    reviews.push(ForgeReview {
+                        id: format!("approval:{name}"),
+                        author: Some(name),
+                        author_avatar: user.avatar_url.as_deref().and_then(sanitize_web_url),
+                        verdict: ForgeReviewVerdict::Approved,
+                        body: String::new(),
+                        submitted_at: None,
+                        html_url: None,
+                    });
+                }
+            } else {
+                partial = true;
+            }
+        }
+        Err(ForgeError::NotFound) => {}
+        Err(ForgeError::Auth(_)) | Err(ForgeError::Api { status: 400..=499, .. }) => {
+            partial = true;
+        }
+        Err(err) => return Err(err),
+    }
+
+    Ok(ForgeReviewActivity {
+        reviews,
+        threads,
+        partial,
     })
 }
 
@@ -3593,5 +3829,112 @@ mod check_summary_tests {
         }))
         .await;
         assert!(!check_summaries(&auth, "group/app", &[1]).await.available);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Json;
+
+    use super::*;
+
+    fn auth_for(api_base: String) -> ResolvedAuth {
+        ResolvedAuth {
+            provider: super::super::ForgeProvider::GitLab,
+            server_host: "gitlab.test".into(),
+            api_base,
+            account_id: "acc-test".into(),
+            username: "alice".into(),
+            avatar_url: None,
+            token: "tok-test".into(),
+            scopes: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn discussions_extract_diff_note_threads_and_approvals() {
+        let app = axum::Router::new()
+            .route(
+                "/gitlab/api/v4/projects/group%2Fapp/merge_requests/7/discussions",
+                get(|| async {
+                    let mut headers = axum::http::HeaderMap::new();
+                    headers.insert("x-next-page", "".parse().unwrap());
+                    (
+                        headers,
+                        Json(serde_json::json!([
+                            {
+                                "id": "disc-plain",
+                                "notes": [
+                                    {
+                                        "id": 10,
+                                        "body": "General discussion",
+                                        "system": false,
+                                        "type": null,
+                                        "resolvable": false,
+                                        "resolved": false
+                                    }
+                                ]
+                            },
+                            {
+                                "id": "disc-diff",
+                                "notes": [
+                                    {
+                                        "id": 20,
+                                        "body": "Please rename this helper",
+                                        "system": false,
+                                        "type": "DiffNote",
+                                        "resolvable": true,
+                                        "resolved": true,
+                                        "resolved_by": { "username": "alice" },
+                                        "author": {
+                                            "username": "bob",
+                                            "avatar_url": "https://gitlab.test/bob.png"
+                                        },
+                                        "created_at": "2026-12-10T10:00:00Z",
+                                        "updated_at": "2026-12-10T10:00:00Z",
+                                        "position": {
+                                            "new_path": "src/app.rs",
+                                            "new_line": 14
+                                        }
+                                    }
+                                ]
+                            }
+                        ])),
+                    )
+                }),
+            )
+            .route(
+                "/gitlab/api/v4/projects/group%2Fapp/merge_requests/7/approvals",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "approved_by": [
+                                { "user": { "username": "carol", "avatar_url": "https://gitlab.test/carol.png" } }
+                            ]
+                        })),
+                    )
+                        .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let auth = auth_for(format!("http://{addr}/gitlab/api/v4"));
+
+        let activity = change_reviews(&auth, "group/app", 7).await.expect("reviews");
+        assert!(!activity.partial);
+        assert_eq!(activity.reviews.len(), 1);
+        assert_eq!(activity.reviews[0].verdict, ForgeReviewVerdict::Approved);
+        assert_eq!(activity.reviews[0].author.as_deref(), Some("carol"));
+        assert_eq!(activity.threads.len(), 1);
+        assert_eq!(activity.threads[0].id, "disc-diff");
+        assert_eq!(activity.threads[0].path, "src/app.rs");
+        assert_eq!(activity.threads[0].line, Some(14));
+        assert!(activity.threads[0].is_resolved);
+        assert_eq!(activity.threads[0].resolved_by.as_deref(), Some("alice"));
     }
 }

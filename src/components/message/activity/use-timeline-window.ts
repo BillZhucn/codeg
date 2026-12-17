@@ -104,6 +104,8 @@ export interface ListMetrics {
 const OVERSCAN_VIEWPORTS = 0.75
 /** …and never less than this (px). */
 const MIN_OVERSCAN_PX = 320
+/** Margin beyond overscan before already-drawn rows retire (hysteresis). */
+const SHRINK_HYSTERESIS_PX = 160
 /** Rows drawn before the first measure places the list. */
 const INITIAL_ROWS = 40
 /** Rows drawn either side of one revealed (`reveal`) until the view settles. */
@@ -308,6 +310,22 @@ function heldAbove(
   return false
 }
 
+/**
+ * Whether this hook should adjust `port.scrollTop` to keep the view still:
+ * only when the browser isn't anchoring `port`, the view isn't resting at the
+ * bottom (which `use-stick-to-bottom` pins), and no enclosing row/virtua owns
+ * scroll compensation for it.
+ */
+function shouldAdjustScroll(
+  list: Element,
+  port: HTMLElement | null,
+  view: { top: number; bottom: number }
+): boolean {
+  if (!port || !holdsViewIn(port)) return false
+  const atBottom = port.scrollHeight - port.scrollTop - port.clientHeight < 2
+  return !atBottom && !heldAbove(list, view)
+}
+
 export function useTimelineWindow<T extends WindowRow>({
   listRef,
   scope,
@@ -376,9 +394,23 @@ export function useTimelineWindow<T extends WindowRow>({
 
   // The latest of what the listeners below read, mirrored after each commit:
   // they run on scroll and resize, outside render.
-  const latest = useRef({ rows, start, end, heightOf, metrics })
+  const latest = useRef({
+    rows,
+    start,
+    end,
+    placed: range !== null,
+    heightOf,
+    metrics,
+  })
   useLayoutEffect(() => {
-    latest.current = { rows, start, end, heightOf, metrics }
+    latest.current = {
+      rows,
+      start,
+      end,
+      placed: range !== null,
+      heightOf,
+      metrics,
+    }
   })
 
   /** A drawn row in view as the window moves up, and where it was: the view
@@ -389,39 +421,64 @@ export function useTimelineWindow<T extends WindowRow>({
 
   const update = useCallback(() => {
     const list = listRef.current
-    const { rows, start, end, heightOf, metrics } = latest.current
+    const { rows, start, end, placed, heightOf, metrics } = latest.current
     if (!list || !rows || rows.length === 0) return
     const listRect = list.getBoundingClientRect()
     // Not laid out (a tab kept alive out of sight): nothing to place it by.
     if (listRect.height === 0) return
-    const view = viewOf(scrollPortOf(list))
+    const port = scrollPortOf(list)
+    const view = viewOf(port)
     const listTop = listRect.top + metrics.padTop
     const overscan = Math.max(MIN_OVERSCAN_PX, view.height * OVERSCAN_VIEWPORTS)
     const from = view.top - listTop - overscan
     const to = view.bottom - listTop + overscan
+    const keepFrom = from - SHRINK_HYSTERESIS_PX
+    const keepTo = to + SHRINK_HYSTERESIS_PX
     const total = rows.length
-    let first = -1
-    let last = total
+    let expandFirst = -1
+    let expandLast = total
+    let keepFirst = -1
+    let keepLast = total
     let offset = 0
     for (let i = 0; i < total; i++) {
       const height = heightOf(rows[i]!)
-      if (first < 0 && offset + height >= from) first = i
-      if (offset > to) {
-        last = i
+      if (keepFirst < 0 && offset + height >= keepFrom) keepFirst = i
+      if (expandFirst < 0 && offset + height >= from) expandFirst = i
+      if (expandLast === total && offset > to) expandLast = i
+      if (offset > keepTo) {
+        keepLast = i
         break
       }
       offset += height + metrics.gap
     }
-    if (first < 0) first = total - 1
-    if (last <= first) last = first + 1
+    if (expandFirst < 0) expandFirst = total - 1
+    if (expandLast <= expandFirst) expandLast = expandFirst + 1
+    if (keepFirst < 0) keepFirst = total - 1
+    if (keepLast <= keepFirst) keepLast = keepFirst + 1
+
+    let first = expandFirst
+    let last = expandLast
+    if (placed) {
+      first = Math.min(expandFirst, Math.max(start, keepFirst))
+      last = Math.max(expandLast, Math.min(end, keepLast))
+      if (last <= first) last = first + 1
+    }
     if (first === start && last === end) return
-    if (first < start) {
+
+    const drawn = rowElements(list, rows, start, end)
+    // Snapshot drawn row heights before retiring any stretch so spacers never
+    // fall back to stale estimates and ping-pong list height across frames.
+    for (const [key, elements] of drawn) {
+      const extent = extentOf(elements)
+      if (extent > 0) rememberHeight(`${scope}\u0000${key}`, extent)
+    }
+
+    if (first < start && shouldAdjustScroll(list, port, view)) {
       // Rows come in above what is drawn — the view moving up — at their own
       // height, which may not be what the spacer stood for: hold on to the
       // first drawn row in view, to keep it where it is once they have.
       // (Moving down, rows go above at the height they were drawn at, and
       // virtua may be moving the view for the reply itself.)
-      const drawn = rowElements(list, rows, start, end)
       for (let i = start; i < end; i++) {
         const elements = drawn.get(rows[i]!.key)
         if (!elements) continue
@@ -433,7 +490,7 @@ export function useTimelineWindow<T extends WindowRow>({
       }
     }
     setRange({ start: first, end: last, total })
-  }, [listRef])
+  }, [listRef, scope])
 
   // Once a move is drawn: the view back against its anchor, or onto the row
   // `reveal` asked for.
@@ -458,7 +515,9 @@ export function useTimelineWindow<T extends WindowRow>({
     if (!held) return
     anchor.current = null
     const elements = rowElements(list, rows, start, end).get(held.key)
-    if (!elements || !port || !holdsViewIn(port)) return
+    if (!elements || !port || !shouldAdjustScroll(list, port, viewOf(port))) {
+      return
+    }
     const moved = elements[0]!.getBoundingClientRect().top - held.top
     if (Math.abs(moved) >= 0.5) port.scrollTop += moved
   }, [listRef, rows, start, end])
@@ -560,9 +619,7 @@ export function useTimelineWindow<T extends WindowRow>({
       }
       const port = scrollPortOf(list)
       const view = viewOf(port)
-      const atBottom =
-        !port || port.scrollHeight - port.scrollTop - port.clientHeight < 2
-      const moves = !atBottom && !heldAbove(list, view)
+      const moves = shouldAdjustScroll(list, port, view)
       const changed: { rect: DOMRect; was: number | undefined }[] = []
       for (const entry of entries) {
         const element = entry.target

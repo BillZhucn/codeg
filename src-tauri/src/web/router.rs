@@ -91,6 +91,10 @@ pub fn build_router_with_srn(
             post(handlers::conversations::get_conversation),
         )
         .route(
+            "/get_antigravity_swarm_board",
+            post(handlers::conversations::get_antigravity_swarm_board),
+        )
+        .route(
             "/list_all_conversations",
             post(handlers::conversations::list_all_conversations),
         )
@@ -128,7 +132,8 @@ pub fn build_router_with_srn(
         )
         .route(
             "/submit_session_feedback",
-            post(handlers::feedback::submit_session_feedback),
+            post(handlers::feedback::submit_session_feedback)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
             "/exchange_session_feedback_handle",
@@ -310,6 +315,10 @@ pub fn build_router_with_srn(
         .route(
             "/detach_ask_conversation",
             post(handlers::conversations::detach_ask_conversation),
+        )
+        .route(
+            "/attach_ask_conversation",
+            post(handlers::conversations::attach_ask_conversation),
         )
         .route(
             "/create_chat_conversation",
@@ -1054,9 +1063,14 @@ pub fn build_router_with_srn(
         )
         .route(
             "/save_file_content",
-            post(handlers::files::save_file_content),
+            post(handlers::files::save_file_content)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
-        .route("/save_file_copy", post(handlers::files::save_file_copy))
+        .route(
+            "/save_file_copy",
+            post(handlers::files::save_file_copy)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route(
             "/rename_file_tree_entry",
             post(handlers::files::rename_file_tree_entry),
@@ -1495,7 +1509,11 @@ pub fn build_router_with_srn(
             "/acp_touch_connection",
             post(handlers::acp::acp_touch_connection),
         )
-        .route("/acp_prompt", post(handlers::acp::acp_prompt))
+        .route(
+            "/acp_prompt",
+            post(handlers::acp::acp_prompt)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route(
             "/acp_get_prompt_original",
             post(handlers::acp::acp_get_prompt_original),
@@ -1639,6 +1657,26 @@ pub fn build_router_with_srn(
         .route(
             "/acp_antigravity_sign_out",
             post(handlers::acp::acp_antigravity_sign_out),
+        )
+        .route(
+            "/acp_antigravity_add_permission_rule",
+            post(handlers::acp::acp_antigravity_add_permission_rule),
+        )
+        .route(
+            "/acp_antigravity_get_policy",
+            post(handlers::acp::acp_antigravity_get_policy),
+        )
+        .route(
+            "/acp_antigravity_update_policy",
+            post(handlers::acp::acp_antigravity_update_policy),
+        )
+        .route(
+            "/acp_antigravity_get_session_rules",
+            post(handlers::acp::acp_antigravity_get_session_rules),
+        )
+        .route(
+            "/acp_antigravity_clear_session_rules",
+            post(handlers::acp::acp_antigravity_clear_session_rules),
         )
         .route(
             "/acp_pi_project_trust_state",
@@ -2245,11 +2283,13 @@ pub fn build_router_with_srn(
         )
         .route(
             "/work_task_create",
-            post(handlers::work_task::work_task_create),
+            post(handlers::work_task::work_task_create)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
             "/work_task_update",
-            post(handlers::work_task::work_task_update),
+            post(handlers::work_task::work_task_update)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
             "/work_task_reorder",
@@ -2335,6 +2375,10 @@ pub fn build_router_with_srn(
         .route(
             "/forge_change_files",
             post(handlers::forge::forge_change_files),
+        )
+        .route(
+            "/forge_change_reviews",
+            post(handlers::forge::forge_change_reviews),
         )
         .route("/forge_identity", post(handlers::forge::forge_identity))
         .route(

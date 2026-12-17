@@ -203,4 +203,199 @@ describe("UsageLimitsStatusSummary", () => {
     ).not.toBeInTheDocument()
     expect(h.refresh).not.toHaveBeenCalled()
   })
+
+  it("keeps stale figures, shows 4 windows, and toggles readout/refresh", async () => {
+    const base = snapshotWith(true)
+    const agyReport: UsageReport = {
+      ...report("antigravity:1", "antigravity", [
+        { ...win("w1", 29), kind: "weekly", label: "Gemini 4 · Weekly" },
+        { ...win("w2", 2), kind: "session", label: "Gemini 4 · 5-hour" },
+        { ...win("w3", 10), kind: "weekly", label: "Claude · Weekly" },
+        { ...win("w4", 0), kind: "session", label: "Claude · 5-hour" },
+      ]),
+      state: {
+        kind: "unavailable",
+        problem: { kind: "rate_limited", until: "2099-01-01T00:00:00Z" },
+        last: {
+          windows: [
+            { ...win("w1", 29), kind: "weekly", label: "Gemini 4 · Weekly" },
+            { ...win("w2", 2), kind: "session", label: "Gemini 4 · 5-hour" },
+            { ...win("w3", 10), kind: "weekly", label: "Claude · Weekly" },
+            { ...win("w4", 0), kind: "session", label: "Claude · 5-hour" },
+          ],
+          balances: [
+            {
+              id: "credits",
+              label: "Credits",
+              unit: { kind: "credits" },
+              used: null,
+              remaining: 55437,
+              limit: null,
+              topped_up: null,
+              granted: null,
+            },
+          ],
+          reset_credits: 1,
+        },
+      },
+    }
+    const snap = { ...base, reports: [...base.reports, agyReport] }
+    h.snapshot.mockResolvedValue(snap)
+    h.refresh.mockResolvedValue(snap)
+    renderSummary()
+    const summary = await screen.findByTestId("usage-limits-status-summary")
+    await waitFor(() =>
+      expect(screen.getAllByTestId("usage-limits-summary-item")).toHaveLength(4)
+    )
+    expect(summary).toHaveTextContent("AGY")
+
+    await userEvent.click(summary)
+    const accounts = screen.getAllByTestId("usage-limits-summary-account")
+    expect(accounts[3]).toHaveTextContent("1 reset credit available")
+    expect(accounts[3]).toHaveTextContent("Credits 55,437")
+    expect(
+      accounts[3].querySelectorAll('[data-testid="usage-window"]')
+    ).toHaveLength(4)
+
+    await userEvent.click(
+      screen.getByTestId("usage-limits-summary-readout-toggle")
+    )
+    expect(useUsageViewPrefs.getState().readout).toBe("left")
+
+    await userEvent.click(screen.getByTestId("usage-limits-summary-refresh"))
+    expect(h.refresh).toHaveBeenCalledWith({ manual: true })
+  })
+
+  it("distinguishes 5h and 7d (all-week) windows in both bar and popover", async () => {
+    const dualSnap: UsageLimitsSnapshot = {
+      ...snapshotWith(true),
+      reports: [
+        report("codex:1", "codex", [
+          win("five_hour", 12),
+          {
+            ...win("weekly", 41),
+            kind: "weekly",
+            label: "Weekly",
+            duration_mins: 10080,
+          },
+        ]),
+      ],
+    }
+    h.snapshot.mockResolvedValue(dualSnap)
+    h.refresh.mockResolvedValue(dualSnap)
+    renderSummary()
+
+    const summary = await screen.findByTestId("usage-limits-status-summary")
+    const items = await screen.findAllByTestId("usage-limits-summary-item")
+    expect(items).toHaveLength(1)
+    expect(items[0]).toHaveTextContent("5h")
+    expect(items[0]).toHaveTextContent("12%")
+    expect(items[0]).toHaveTextContent("7d")
+    expect(items[0]).toHaveTextContent("41%")
+
+    await userEvent.click(summary)
+    const account = screen.getByTestId("usage-limits-summary-account")
+    expect(account).toHaveTextContent("5h")
+    expect(account).toHaveTextContent("All week")
+  })
+
+  it("keeps a compact single Gemini-focused AGY pill in the bar while grouping both pools in the popover", async () => {
+    const agySplitSnap: UsageLimitsSnapshot = {
+      ...snapshotWith(true),
+      reports: [
+        report("antigravity:1", "antigravity", [
+          {
+            ...win("agy:claude-gpt-5h", 9),
+            kind: "session",
+            label: "Claude and GPT · 5-hour",
+            scope_label: "Claude and GPT",
+            duration_mins: 300,
+          },
+          {
+            ...win("agy:claude-gpt-weekly", 54),
+            kind: "weekly",
+            label: "Claude and GPT · Weekly",
+            scope_label: "Claude and GPT",
+            duration_mins: 10080,
+          },
+          {
+            ...win("agy:gemini-5h", 18),
+            kind: "session",
+            label: "Gemini · 5-hour",
+            scope_label: "Gemini",
+            duration_mins: 300,
+          },
+          {
+            ...win("agy:gemini-weekly", 31),
+            kind: "weekly",
+            label: "Gemini · Weekly",
+            scope_label: "Gemini",
+            duration_mins: 10080,
+          },
+        ]),
+      ],
+    }
+    h.snapshot.mockResolvedValue(agySplitSnap)
+    h.refresh.mockResolvedValue(agySplitSnap)
+    renderSummary()
+
+    const summary = await screen.findByTestId("usage-limits-status-summary")
+    const items = await screen.findAllByTestId("usage-limits-summary-item")
+    expect(items).toHaveLength(1)
+
+    expect(items[0]).toHaveTextContent("AGY")
+    expect(items[0]).toHaveTextContent("5h")
+    expect(items[0]).toHaveTextContent("18%")
+    expect(items[0]).toHaveTextContent("7d")
+    expect(items[0]).toHaveTextContent("31%")
+    expect(items[0]).not.toHaveTextContent("AGY·Gemini")
+    expect(items[0]).not.toHaveTextContent("AGY·Claude/GPT")
+    expect(items[0]).not.toHaveTextContent("54%")
+
+    await userEvent.click(summary)
+    const account = screen.getByTestId("usage-limits-summary-account")
+    const rows = Array.from(
+      account.querySelectorAll('[data-testid="usage-window"]')
+    )
+    expect(rows).toHaveLength(4)
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining("5 hours · Gemini"),
+      expect.stringContaining("Weekly · Gemini"),
+      expect.stringContaining("5 hours · Claude and GPT"),
+      expect.stringContaining("Weekly · Claude and GPT"),
+    ])
+  })
+
+  it("falls back to the first Antigravity pool when Gemini windows are absent", async () => {
+    const agyFallbackSnap: UsageLimitsSnapshot = {
+      ...snapshotWith(true),
+      reports: [
+        report("antigravity:1", "antigravity", [
+          {
+            ...win("agy:claude-gpt-5h", 9),
+            kind: "session",
+            label: "Claude and GPT · 5-hour",
+            scope_label: "Claude and GPT",
+            duration_mins: 300,
+          },
+          {
+            ...win("agy:other-weekly", 22),
+            kind: "weekly",
+            label: "Other · Weekly",
+            scope_label: "Other",
+            duration_mins: 10080,
+          },
+        ]),
+      ],
+    }
+    h.snapshot.mockResolvedValue(agyFallbackSnap)
+    h.refresh.mockResolvedValue(agyFallbackSnap)
+    renderSummary()
+
+    const items = await screen.findAllByTestId("usage-limits-summary-item")
+    expect(items).toHaveLength(1)
+    expect(items[0]).toHaveTextContent("AGY")
+    expect(items[0]).toHaveTextContent("5h")
+    expect(items[0]).toHaveTextContent("9%")
+  })
 })

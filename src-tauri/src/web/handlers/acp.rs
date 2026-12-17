@@ -884,6 +884,8 @@ pub struct AcpUpdateAgentConfigParams {
     pub grok_structured: Option<crate::acp::types::GrokStructuredConfig>,
     pub cursor_cli_config_json: Option<String>,
     pub cursor_structured: Option<crate::acp::types::CursorStructuredConfig>,
+    #[serde(default)]
+    pub antigravity_structured: Option<crate::acp::types::AntigravityStructuredConfig>,
 }
 
 pub async fn acp_update_agent_config(
@@ -905,6 +907,7 @@ pub async fn acp_update_agent_config(
         params.grok_structured,
         params.cursor_cli_config_json,
         params.cursor_structured,
+        params.antigravity_structured,
         &state.db,
         &state.connection_manager,
         &state.data_dir,
@@ -1271,6 +1274,104 @@ pub async fn acp_antigravity_sign_out(
     acp_commands::acp_antigravity_sign_out_core(&state.db, &state.connection_manager)
         .await
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAntigravityAddPermissionRuleParams {
+    pub bucket: crate::acp::types::AntigravityPermissionBucket,
+    pub rule: String,
+    #[serde(default)]
+    pub scope: Option<crate::acp::types::AntigravityPermissionScope>,
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+pub async fn acp_antigravity_add_permission_rule(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpAntigravityAddPermissionRuleParams>,
+) -> Result<Json<crate::acp::types::AddAntigravityPermissionRuleResult>, AppCommandError> {
+    let emitter = state.emitter.clone();
+    let result = acp_commands::acp_antigravity_add_permission_rule_core(
+        params.bucket,
+        params.rule,
+        params.scope,
+        params.connection_id,
+        params.workspace,
+        &state.db,
+        &state.connection_manager,
+        &state.data_dir,
+        &emitter,
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(result))
+}
+
+pub async fn acp_antigravity_get_policy(
+    Extension(state): Extension<Arc<AppState>>,
+) -> Result<Json<crate::acp::types::AntigravityCodegPolicy>, AppCommandError> {
+    let result =
+        acp_commands::acp_antigravity_get_policy_core(&state.db, &state.connection_manager)
+            .await
+            .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAntigravityUpdatePolicyParams {
+    pub patch: crate::acp::types::AntigravityCodegPolicyPatch,
+}
+
+pub async fn acp_antigravity_update_policy(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpAntigravityUpdatePolicyParams>,
+) -> Result<Json<crate::acp::types::AntigravityCodegPolicy>, AppCommandError> {
+    let emitter = state.emitter.clone();
+    let result = acp_commands::acp_antigravity_update_policy_core(
+        params.patch,
+        &state.db,
+        &state.connection_manager,
+        &emitter,
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAntigravitySessionRulesParams {
+    pub connection_id: String,
+}
+
+pub async fn acp_antigravity_get_session_rules(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpAntigravitySessionRulesParams>,
+) -> Result<Json<crate::acp::types::AntigravitySessionRulesSnapshot>, AppCommandError> {
+    let result = acp_commands::acp_antigravity_get_session_rules_core(
+        params.connection_id,
+        &state.connection_manager,
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(result))
+}
+
+pub async fn acp_antigravity_clear_session_rules(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpAntigravitySessionRulesParams>,
+) -> Result<Json<()>, AppCommandError> {
+    acp_commands::acp_antigravity_clear_session_rules_core(
+        params.connection_id,
+        &state.connection_manager,
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
     Ok(Json(()))
 }
 

@@ -169,8 +169,14 @@ pub fn turn_end_blocker(
     now: DateTime<Utc>,
     child_live: impl Fn(&str) -> bool,
 ) -> Option<ConnectionBusy> {
-    if state.pending_permission.is_some() {
+    if state.pending_permission.is_some()
+        || state.pending_question.is_some()
+        || state.pending_plan_approval.is_some()
+    {
         return Some(ConnectionBusy::PendingPermission);
+    }
+    if state.goal_active {
+        return Some(ConnectionBusy::Goal);
     }
     if agent_resumes_after_background_work(agent_type)
         && background_work_running(state, agent_type, now)
@@ -1098,5 +1104,55 @@ mod tests {
         let probe = manager.turn_end_probe(CONN).await.expect("probe");
         assert_eq!(probe.last_turn, Some((ended, Some("done".to_string()))));
         assert_eq!(probe.turn_ended_at(), ended);
+    }
+
+    #[tokio::test]
+    async fn active_goal_question_and_plan_approval_block_turn_end_settlement() {
+        let manager = connection(AgentType::Codex).await;
+        {
+            let state = manager.get_state(CONN).await.expect("state");
+            state.write().await.goal_active = true;
+        }
+        let probe = should_hold(&manager, CONN, "end_turn").await.expect("goal holds");
+        assert_eq!(probe.blocker, Some(ConnectionBusy::Goal));
+        {
+            let state = manager.get_state(CONN).await.expect("state");
+            state.write().await.goal_active = false;
+        }
+
+        apply(
+            &manager,
+            AcpEvent::QuestionRequest {
+                question_id: "q-hold".into(),
+                questions: vec![],
+            },
+        )
+        .await;
+        let probe = should_hold(&manager, CONN, "end_turn")
+            .await
+            .expect("pending question holds");
+        assert_eq!(probe.blocker, Some(ConnectionBusy::PendingPermission));
+        apply(
+            &manager,
+            AcpEvent::QuestionResolved {
+                question_id: "q-hold".into(),
+                resolution: None,
+            },
+        )
+        .await;
+
+        apply(
+            &manager,
+            AcpEvent::PlanApprovalRequest {
+                approval_id: "p-hold".into(),
+                tool_call_id: "tc-1".into(),
+                plan_markdown: "# Plan".into(),
+            },
+        )
+        .await;
+        let probe = should_hold(&manager, CONN, "end_turn")
+            .await
+            .expect("pending plan approval holds");
+        assert_eq!(probe.blocker, Some(ConnectionBusy::PendingPermission));
     }
 }

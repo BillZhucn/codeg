@@ -1,6 +1,10 @@
 import { describe, it, expect } from "vitest"
 import { act, renderHook } from "@testing-library/react"
-import { useMessageQueue } from "./use-message-queue"
+import {
+  __retainedMessageQueueForTests,
+  discardRetainedMessageQueue,
+  useMessageQueue,
+} from "./use-message-queue"
 import type { PromptDraft } from "@/lib/types"
 
 function draft(text: string): PromptDraft {
@@ -155,5 +159,65 @@ describe("useMessageQueue bounce FIFO ordering", () => {
     // use the authoritative edited A (by id), only applying the requested order.
     act(() => result.current.reorder([b, a]))
     expect(texts(result.current.queue)).toEqual(["B", "A-edited"])
+  })
+})
+
+describe("useMessageQueue retained across remounts", () => {
+  it("hands the queue to the view that replaces an unmounted one", () => {
+    const key = "tab-retain-1"
+    const first = renderHook(() =>
+      useMessageQueue({ retainKey: key, retainOnUnmount: () => true })
+    )
+    act(() => {
+      first.result.current.enqueue(draft("A"), null)
+      first.result.current.enqueue(draft("B"), "plan")
+    })
+    // The 768px layout swap / a split reparent: the view unmounts, the tab
+    // stays open.
+    first.unmount()
+    expect(texts(__retainedMessageQueueForTests(key) ?? [])).toEqual(["A", "B"])
+
+    const second = renderHook(() =>
+      useMessageQueue({ retainKey: key, retainOnUnmount: () => true })
+    )
+    expect(texts(second.result.current.queue)).toEqual(["A", "B"])
+    expect(second.result.current.getQueueLength()).toBe(2)
+
+    let sent: ReturnType<typeof second.result.current.dequeue>
+    act(() => {
+      sent = second.result.current.dequeue()
+    })
+    expect(sent?.draft.displayText).toBe("A")
+    expect(texts(__retainedMessageQueueForTests(key) ?? [])).toEqual(["B"])
+    second.unmount()
+    discardRetainedMessageQueue(key)
+  })
+
+  it("drops the queue when its surface is gone for good", () => {
+    const key = "tab-retain-2"
+    const view = renderHook(() =>
+      useMessageQueue({ retainKey: key, retainOnUnmount: () => false })
+    )
+    act(() => view.result.current.enqueue(draft("A"), null))
+    view.unmount()
+
+    expect(__retainedMessageQueueForTests(key)).toBeUndefined()
+    const reopened = renderHook(() => useMessageQueue({ retainKey: key }))
+    expect(reopened.result.current.queue).toEqual([])
+    reopened.unmount()
+  })
+
+  it("keeps nothing for an emptied queue", () => {
+    const key = "tab-retain-3"
+    const view = renderHook(() =>
+      useMessageQueue({ retainKey: key, retainOnUnmount: () => true })
+    )
+    act(() => view.result.current.enqueue(draft("A"), null))
+    act(() => {
+      view.result.current.dequeue()
+    })
+    expect(__retainedMessageQueueForTests(key)).toBeUndefined()
+    view.unmount()
+    expect(__retainedMessageQueueForTests(key)).toBeUndefined()
   })
 })
