@@ -1,0 +1,1983 @@
+import { execFileSync, spawnSync } from "node:child_process"
+import fs from "node:fs"
+import path from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+import {
+  CliError,
+  DEFAULT_FORK_GH_USER,
+  GIT_CREDENTIAL_HELPER_ARGS,
+  buildChildEnv,
+  resolveToken,
+} from "./with-fork-gh.mjs"
+
+export const FORK_OWNER = "BillZhucn"
+export const FORK_REPO = "codeg"
+export const FORK_FULL_REPO = `${FORK_OWNER}/${FORK_REPO}`
+export const FORK_BASE_BRANCH = "fork/personal"
+export const FORK_GH_USER = DEFAULT_FORK_GH_USER
+export const REQUIRED_CHECKS = [
+  "Frontend checks (Linux)",
+  "Rust checks (Linux)",
+]
+export const CODEX_BOT_LOGIN = "chatgpt-codex-connector[bot]"
+export const NOREPLY_EMAIL_RE =
+  /^(?:\d+\+)?billzhucn@users\.noreply\.github\.com$/i
+
+export const FORK_ORIGIN_URL_RE =
+  /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)BillZhucn\/codeg(?:\.git)?\/?$/i
+export const UPSTREAM_ORIGIN_URL_RE =
+  /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)spacering-net\/codeg(?:\.git)?\/?$/i
+export const GIT_SAFE_CONFIG_ARGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+]
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
+
+export function resolveDefaultRepoRoot({
+  scriptDir = SCRIPT_DIR,
+  cwd = process.cwd(),
+  existsSync = fs.existsSync,
+} = {}) {
+  const parentDir = path.resolve(scriptDir, "..")
+  if (existsSync(path.join(parentDir, ".git"))) {
+    return parentDir
+  }
+  return path.resolve(cwd)
+}
+
+const GRAPHQL_PR_THREADS_QUERY = `query($owner:String!, $name:String!, $number:Int!, $after:String) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$number) {
+      isDraft
+      mergeable
+      mergeStateStatus
+      reviewThreads(first:50, after:$after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isResolved
+          isOutdated
+          comments(first:10) {
+            nodes {
+              databaseId
+              author { login }
+              body
+              path
+              line
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+const GRAPHQL_RESOLVE_THREAD_MUTATION = `mutation ResolveThread($id: ID!) {
+  resolveReviewThread(input: {threadId: $id}) {
+    thread { id isResolved }
+  }
+}`
+
+export function formatUsage() {
+  return [
+    "Usage: node scripts/fork-pr-workflow.mjs <subcommand> [options]",
+    "",
+    "Hard-scoped PR review-first-then-CI workflow helper for BillZhucn/codeg.",
+    "",
+    "Subcommands:",
+    "  status [--dir <dir>]                                   Inspect repo/worktree & identity",
+    "  branch <branch>                                        Create fork/* branch from origin/fork/personal",
+    "  worktree-add <topic> <branch>                          Create sibling ../codeg-wt/<topic> worktree",
+    "  commit (--message <msg> | --message-file <path>)",
+    "         (--all-modified | --files <path...>) [--dir <dir>]",
+    "  push [--dir <dir>] [branch]                            Non-force push topic branch with noreply check",
+    "  create --title <title> --body-file <path> [--head <branch>] [--dir <dir>] [--ready]",
+    "  poll <pr>                                              Fetch CI, Codex state & review threads",
+    "  review <pr>                                            Comment @codex review on an open PR",
+    "  resolve <pr> (--all | <threadId...>)                   Resolve PR review threads via GraphQL",
+    "  ready <pr> [--skip-review-check]                       Mark Draft PR ready for full CI",
+    "  draft <pr>                                             Convert PR back to Draft before fixing",
+    "  rerun-failed <pr>                                      Rerun failed Fork CI jobs on head commit",
+    "  merge <pr>                                             Squash-merge after all Codex & CI gates pass",
+    "  sync [--remove-worktree <topic>] [--delete-branch <branch>] [--pr <pr>]",
+  ].join("\n")
+}
+
+export function parsePrNumber(raw) {
+  if (typeof raw !== "string" && typeof raw !== "number") {
+    throw new CliError(`Invalid PR number: ${JSON.stringify(raw)}`)
+  }
+  const str = String(raw)
+  if (!/^[1-9]\d*$/.test(str)) {
+    throw new CliError(
+      `Invalid PR number ${JSON.stringify(raw)}; expected a positive integer.`
+    )
+  }
+  const value = Number(str)
+  if (!Number.isSafeInteger(value)) {
+    throw new CliError(`PR number out of safe integer range: ${str}`)
+  }
+  return value
+}
+
+export function validateTopicBranch(branch) {
+  if (typeof branch !== "string" || branch.length === 0) {
+    throw new CliError("Topic branch name is required.")
+  }
+  if (branch === FORK_BASE_BRANCH) {
+    throw new CliError(
+      `Refusing to use protected base branch '${FORK_BASE_BRANCH}' as a topic branch.`
+    )
+  }
+  if (
+    !/^fork\/[a-z0-9][a-z0-9._/-]*$/.test(branch) ||
+    branch.includes("..") ||
+    branch.includes("//") ||
+    branch.includes("/.") ||
+    branch.includes("@{") ||
+    branch.endsWith("/") ||
+    branch.endsWith(".") ||
+    branch.endsWith(".lock")
+  ) {
+    throw new CliError(
+      `Invalid topic branch '${branch}'. Must be lowercase 'fork/<topic>' without '..', '//', trailing '.', '/', or '.lock'.`
+    )
+  }
+  const segments = branch.split("/")
+  if (
+    segments.some(
+      (seg) =>
+        !seg ||
+        seg === "." ||
+        seg === ".." ||
+        seg.startsWith(".") ||
+        seg.endsWith(".lock")
+    )
+  ) {
+    throw new CliError(`Invalid branch path segment in '${branch}'.`)
+  }
+  return branch
+}
+
+export function validateWorktreeTopic(topic) {
+  if (
+    typeof topic !== "string" ||
+    !/^[a-z0-9][a-z0-9._-]*$/.test(topic) ||
+    topic === "." ||
+    topic === ".." ||
+    topic.endsWith(".") ||
+    topic.endsWith(".lock")
+  ) {
+    throw new CliError(
+      `Invalid worktree topic '${String(topic)}'. Expected a single lowercase slug like 'feat-foo'.`
+    )
+  }
+  return topic
+}
+
+export function validateThreadId(id) {
+  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(id)) {
+    throw new CliError(`Invalid GitHub review thread ID: ${JSON.stringify(id)}`)
+  }
+  return id
+}
+
+function normalizeForCompare(targetPath, caseInsensitive) {
+  const norm = path.normalize(targetPath).replace(/[\\/]+$/, "")
+  return caseInsensitive ? norm.toLowerCase() : norm
+}
+
+export function resolveAllowedRepoDir(
+  dirArg,
+  repoRoot = resolveDefaultRepoRoot(),
+  options = {}
+) {
+  const {
+    existsSync = fs.existsSync,
+    realpathSync = fs.realpathSync,
+    statSync = fs.statSync,
+    requireExists = false,
+    caseInsensitive = process.platform === "win32",
+  } = options
+
+  const canonicalize = (targetPath) => {
+    const resolved = path.resolve(targetPath)
+    if (existsSync(resolved)) {
+      return realpathSync(resolved)
+    }
+    return resolved
+  }
+
+  const canonicalRoot = canonicalize(repoRoot)
+  const normRoot = normalizeForCompare(canonicalRoot, caseInsensitive)
+
+  if (dirArg === undefined || dirArg === null || dirArg === "") {
+    if (
+      requireExists &&
+      (!existsSync(canonicalRoot) || !statSync(canonicalRoot).isDirectory())
+    ) {
+      throw new CliError(
+        `Repository directory does not exist: ${canonicalRoot}`
+      )
+    }
+    return canonicalRoot
+  }
+
+  if (
+    typeof dirArg !== "string" ||
+    dirArg.trim() !== dirArg ||
+    dirArg.includes("\0") ||
+    dirArg.startsWith("-")
+  ) {
+    throw new CliError(`Invalid --dir value: ${JSON.stringify(dirArg)}`)
+  }
+
+  const candidateResolved = path.resolve(canonicalRoot, dirArg)
+  const canonicalCandidate = canonicalize(candidateResolved)
+  const normCandidate = normalizeForCompare(canonicalCandidate, caseInsensitive)
+
+  if (normCandidate === normRoot) {
+    if (
+      requireExists &&
+      (!existsSync(canonicalCandidate) ||
+        !statSync(canonicalCandidate).isDirectory())
+    ) {
+      throw new CliError(
+        `Repository directory does not exist: ${canonicalCandidate}`
+      )
+    }
+    return canonicalCandidate
+  }
+
+  const wtParent = path.join(path.dirname(canonicalRoot), "codeg-wt")
+  const canonicalWtBase = canonicalize(wtParent)
+  const normWtBase = normalizeForCompare(canonicalWtBase, caseInsensitive)
+
+  const rel = path.relative(normWtBase, normCandidate)
+  const parts = rel.split(/[\\/]/).filter((p) => p.length > 0)
+  if (
+    !rel ||
+    rel === "." ||
+    rel.startsWith("..") ||
+    path.isAbsolute(rel) ||
+    parts.length !== 1
+  ) {
+    throw new CliError(
+      `Disallowed --dir '${dirArg}': must be the repo root or a direct child of ../codeg-wt/.`
+    )
+  }
+
+  validateWorktreeTopic(parts[0])
+
+  if (
+    requireExists &&
+    (!existsSync(canonicalCandidate) ||
+      !statSync(canonicalCandidate).isDirectory())
+  ) {
+    throw new CliError(
+      `Worktree directory does not exist: ${canonicalCandidate}`
+    )
+  }
+
+  return canonicalCandidate
+}
+
+export function parseGitIdent(raw) {
+  const trimmed = String(raw ?? "").trim()
+  const match = trimmed.match(/^(.+?)\s+<([^<>\s]+)>\s+\d+\s+[+-]\d{4}$/)
+  if (!match) {
+    throw new CliError(
+      `Unable to parse git ident output: ${JSON.stringify(trimmed)}`
+    )
+  }
+  const name = match[1].trim()
+  const email = match[2].trim()
+  return {
+    name,
+    email,
+    noreplyOk: NOREPLY_EMAIL_RE.test(email),
+    raw: trimmed,
+  }
+}
+
+export function validateTextInputFile(filePath, fsImpl = fs) {
+  if (typeof filePath !== "string" || !filePath.trim()) {
+    throw new CliError(`Invalid file path: ${JSON.stringify(filePath)}`)
+  }
+  const base = path.basename(filePath).toLowerCase()
+  if (
+    base === ".env" ||
+    base.startsWith(".env") ||
+    /\.(exe|msi|pem|key|p12|pfx)$/i.test(base)
+  ) {
+    throw new CliError(
+      `Refusing sensitive/binary input file '${path.basename(filePath)}'.`
+    )
+  }
+  if (!fsImpl.existsSync(filePath)) {
+    throw new CliError(`Input file does not exist: ${filePath}`)
+  }
+  if (!fsImpl.statSync(filePath).isFile()) {
+    throw new CliError(`Input path is not a regular file: ${filePath}`)
+  }
+  const text = fsImpl.readFileSync(filePath, "utf8")
+  if (!text.trim()) {
+    throw new CliError(`Input file is empty: ${filePath}`)
+  }
+  return text
+}
+
+export function validateStagedRelativePaths(paths) {
+  if (!Array.isArray(paths) || paths.length === 0) {
+    throw new CliError("At least one relative file path must be specified.")
+  }
+
+  const validated = []
+  for (const rawPath of paths) {
+    if (
+      typeof rawPath !== "string" ||
+      rawPath.length === 0 ||
+      rawPath.trim() !== rawPath ||
+      rawPath.includes("\0")
+    ) {
+      throw new CliError(`Invalid file path: ${JSON.stringify(rawPath)}`)
+    }
+    if (rawPath.startsWith("-")) {
+      throw new CliError(
+        `Refusing option-like file path '${rawPath}' during staging.`
+      )
+    }
+    if (
+      rawPath.startsWith("/") ||
+      rawPath.startsWith("\\") ||
+      /^[A-Za-z]:/.test(rawPath)
+    ) {
+      throw new CliError(
+        `Refusing absolute path '${rawPath}'; pass repo-relative paths.`
+      )
+    }
+    const posixPath = rawPath.replace(/\\/g, "/")
+    const segments = posixPath.split("/")
+    if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
+      throw new CliError(
+        `Refusing relative path with empty/'.'/'..' segments: '${rawPath}'`
+      )
+    }
+    const lower = posixPath.toLowerCase()
+    if (lower === "dist" || lower.startsWith("dist/")) {
+      throw new CliError(`Refusing to commit path under dist/: '${rawPath}'`)
+    }
+    const base = segments[segments.length - 1].toLowerCase()
+    if (base === ".env" || base.startsWith(".env")) {
+      throw new CliError(`Refusing to commit sensitive .env file: '${rawPath}'`)
+    }
+    if (/\.(exe|msi|pem|key)$/i.test(base)) {
+      throw new CliError(
+        `Refusing to commit sensitive or binary file '${rawPath}'.`
+      )
+    }
+    validated.push(posixPath)
+  }
+
+  return validated
+}
+
+export function extractLatestCodexState(comments) {
+  if (!Array.isArray(comments)) {
+    return null
+  }
+  let latestState = null
+  for (const comment of comments) {
+    if (comment?.user?.login !== CODEX_BOT_LOGIN) {
+      continue
+    }
+    const body = typeof comment.body === "string" ? comment.body : ""
+    const match = body.match(
+      /<!--\s*codex-review-state:v1\s*(\{[\s\S]*?\})\s*-->/
+    )
+    if (!match) {
+      continue
+    }
+    try {
+      const parsed = JSON.parse(match[1])
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        latestState = parsed
+      }
+    } catch {
+      // Ignore malformed state comment payloads
+    }
+  }
+  return latestState
+}
+
+export function summarizeCheckRuns(checkRuns) {
+  const byName = new Map()
+  if (Array.isArray(checkRuns)) {
+    for (const run of checkRuns) {
+      const name = typeof run?.name === "string" ? run.name : ""
+      if (!name) continue
+      const existing = byName.get(name)
+      const runId = typeof run?.id === "number" ? run.id : null
+      if (
+        !existing ||
+        runId === null ||
+        existing.id === null ||
+        runId >= existing.id
+      ) {
+        const status = run?.status ?? null
+        const conclusion = run?.conclusion ?? null
+        byName.set(name, {
+          id: runId,
+          name,
+          status,
+          conclusion,
+          ok: status === "completed" && conclusion === "success",
+          htmlUrl: run?.html_url ?? null,
+        })
+      }
+    }
+  }
+
+  const latest = Array.from(byName.values())
+  const requiredChecks = REQUIRED_CHECKS.map((name) => {
+    const entry = byName.get(name)
+    if (!entry) {
+      return {
+        name,
+        present: false,
+        id: null,
+        status: "missing",
+        conclusion: null,
+        ok: false,
+      }
+    }
+    return {
+      name,
+      present: true,
+      id: entry.id,
+      status: entry.status,
+      conclusion: entry.conclusion,
+      ok: entry.ok,
+    }
+  })
+
+  const allRequiredChecksPassed = requiredChecks.every((c) => c.ok)
+  const hasPendingCheckRuns = latest.some((c) => c.status !== "completed")
+  const failedCheckRuns = latest.filter(
+    (c) =>
+      c.status === "completed" &&
+      c.conclusion !== "success" &&
+      c.conclusion !== "skipped" &&
+      c.conclusion !== "neutral"
+  )
+
+  return {
+    latest,
+    requiredChecks,
+    allRequiredChecksPassed,
+    hasPendingCheckRuns,
+    failedCheckRuns,
+  }
+}
+
+export function evaluatePrGates(snapshot) {
+  const pr = snapshot?.pr ?? {}
+  const headSha = pr.head?.sha ?? snapshot?.headSha ?? null
+  const isOpen = pr.state === "open"
+  const isDraft = Boolean(pr.draft ?? snapshot?.isDraft)
+  const baseOk = pr.base?.ref === FORK_BASE_BRANCH
+
+  const codexState = extractLatestCodexState(snapshot?.comments ?? [])
+  const codeReview = codexState?.code_review ?? null
+  const securityReview = codexState?.security_review ?? null
+
+  const codexReviewedHead = Boolean(
+    headSha && codeReview && codeReview.commit_sha === headSha
+  )
+  const codexStatus = codeReview?.status ?? null
+  const codexHasUnresolvedFindings = codeReview?.has_unresolved_findings ?? null
+  const securityReviewBlocked = Boolean(
+    securityReview &&
+    securityReview.status &&
+    (securityReview.status !== "completed" ||
+      securityReview.has_unresolved_findings === true ||
+      (securityReview.commit_sha &&
+        headSha &&
+        securityReview.commit_sha === headSha &&
+        securityReview.has_unresolved_findings !== false))
+  )
+
+  const codexClean = Boolean(
+    codexReviewedHead &&
+    codexStatus === "completed" &&
+    codexHasUnresolvedFindings === false &&
+    !securityReviewBlocked
+  )
+
+  const reviewThreads = Array.isArray(snapshot?.reviewThreads)
+    ? snapshot.reviewThreads
+    : []
+  const unresolvedThreadCount = reviewThreads.filter(
+    (t) => !t?.isResolved
+  ).length
+
+  const checksSummary = summarizeCheckRuns(snapshot?.checkRuns ?? [])
+  const workflowRuns = Array.isArray(snapshot?.workflowRuns)
+    ? snapshot.workflowRuns
+    : []
+  const hasPendingWorkflowRuns = workflowRuns.some(
+    (r) => r?.status !== "completed"
+  )
+
+  const mergeable =
+    snapshot?.mergeable ??
+    (pr.mergeable === true
+      ? "MERGEABLE"
+      : pr.mergeable === false
+        ? "CONFLICTING"
+        : "UNKNOWN")
+  const mergeConflict = mergeable === "CONFLICTING" || pr.mergeable === false
+
+  const blockers = []
+  if (!isOpen) {
+    blockers.push(`PR is not open (state=${pr.state ?? "unknown"}).`)
+  }
+  if (!baseOk) {
+    blockers.push(
+      `Base branch is '${pr.base?.ref ?? "unknown"}', expected '${FORK_BASE_BRANCH}'.`
+    )
+  }
+  if (isDraft) {
+    blockers.push("PR is still in Draft status.")
+  }
+  if (!headSha) {
+    blockers.push("PR head commit SHA is missing.")
+  }
+  if (!codexState) {
+    blockers.push("Codex review state comment has not appeared yet.")
+  } else {
+    if (!codexReviewedHead) {
+      blockers.push(
+        `Codex reviewed commit '${codeReview?.commit_sha ?? "none"}' instead of current head '${headSha ?? "unknown"}'.`
+      )
+    }
+    if (codexStatus !== "completed") {
+      blockers.push(
+        `Codex code review status is '${codexStatus ?? "none"}', expected 'completed'.`
+      )
+    }
+    if (codexHasUnresolvedFindings !== false) {
+      blockers.push(
+        `Codex has_unresolved_findings is ${JSON.stringify(codexHasUnresolvedFindings)}, expected false.`
+      )
+    }
+    if (securityReviewBlocked) {
+      blockers.push(
+        `Codex security review is blocked (status=${securityReview?.status}, has_unresolved_findings=${securityReview?.has_unresolved_findings}).`
+      )
+    }
+  }
+  if (unresolvedThreadCount > 0) {
+    blockers.push(
+      `${unresolvedThreadCount} unresolved review thread(s) remain.`
+    )
+  }
+  if (checksSummary.hasPendingCheckRuns) {
+    blockers.push("One or more check runs are still pending.")
+  }
+  if (hasPendingWorkflowRuns) {
+    blockers.push("One or more workflow runs on head commit are still pending.")
+  }
+  for (const reqCheck of checksSummary.requiredChecks) {
+    if (!reqCheck.ok) {
+      blockers.push(
+        `Required check '${reqCheck.name}' not passed (status=${reqCheck.status}, conclusion=${reqCheck.conclusion}).`
+      )
+    }
+  }
+  const requiredNames = new Set(REQUIRED_CHECKS)
+  for (const failed of checksSummary.failedCheckRuns) {
+    if (!requiredNames.has(failed.name)) {
+      blockers.push(
+        `Check run '${failed.name}' finished with conclusion '${failed.conclusion}'.`
+      )
+    }
+  }
+  if (mergeConflict) {
+    blockers.push("PR has merge conflicts.")
+  }
+
+  const readyToMarkReady = Boolean(
+    isOpen && baseOk && headSha && codexClean && unresolvedThreadCount === 0
+  )
+  const readyToMerge = Boolean(
+    isOpen &&
+    !isDraft &&
+    baseOk &&
+    headSha &&
+    codexClean &&
+    unresolvedThreadCount === 0 &&
+    checksSummary.allRequiredChecksPassed &&
+    !checksSummary.hasPendingCheckRuns &&
+    !hasPendingWorkflowRuns &&
+    checksSummary.failedCheckRuns.length === 0 &&
+    !mergeConflict
+  )
+
+  return {
+    isOpen,
+    isDraft,
+    baseOk,
+    codexReviewedHead,
+    codexStatus,
+    codexHasUnresolvedFindings,
+    securityReviewBlocked,
+    codexClean,
+    unresolvedThreadCount,
+    requiredChecks: checksSummary.requiredChecks,
+    allRequiredChecksPassed: checksSummary.allRequiredChecksPassed,
+    hasPendingCheckRuns: checksSummary.hasPendingCheckRuns,
+    hasPendingWorkflowRuns,
+    failedCheckRuns: checksSummary.failedCheckRuns,
+    mergeable,
+    readyToMarkReady,
+    readyToMerge,
+    blockers,
+  }
+}
+
+function buildPlainSubprocessEnv(baseEnv = process.env) {
+  const env = {
+    ...baseEnv,
+    NO_COLOR: "1",
+    CLICOLOR: "0",
+    GIT_PAGER: "cat",
+    GIT_TERMINAL_PROMPT: "0",
+  }
+  delete env.CLICOLOR_FORCE
+  delete env.GH_FORCE_TTY
+  return env
+}
+
+function defaultExecCapture(bin, args, opts) {
+  return execFileSync(bin, args, {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    ...opts,
+  })
+}
+
+function defaultSpawnInherit(bin, args, opts) {
+  return spawnSync(bin, args, {
+    stdio: "inherit",
+    ...opts,
+  })
+}
+
+function formatExecError(bin, err) {
+  const stderr = typeof err?.stderr === "string" ? err.stderr.trim() : ""
+  const stdout = typeof err?.stdout === "string" ? err.stdout.trim() : ""
+  const detail =
+    stderr || stdout || (err instanceof Error ? err.message : String(err))
+  return `Command '${bin}' failed: ${detail}`
+}
+
+function runGitCapture(dir, gitArgs, { env, execFile, token = null }) {
+  const args = token
+    ? [
+        ...GIT_SAFE_CONFIG_ARGS,
+        ...GIT_CREDENTIAL_HELPER_ARGS,
+        "-C",
+        dir,
+        ...gitArgs,
+      ]
+    : [...GIT_SAFE_CONFIG_ARGS, "-C", dir, ...gitArgs]
+  const childEnv = token
+    ? buildChildEnv(buildPlainSubprocessEnv(env), token)
+    : buildPlainSubprocessEnv(env)
+  try {
+    return execFile("git", args, { cwd: dir, env: childEnv })
+  } catch (err) {
+    throw new CliError(formatExecError("git", err))
+  }
+}
+
+function runGitInherit(dir, gitArgs, { env, spawn, token = null }) {
+  const args = token
+    ? [
+        ...GIT_SAFE_CONFIG_ARGS,
+        ...GIT_CREDENTIAL_HELPER_ARGS,
+        "-C",
+        dir,
+        ...gitArgs,
+      ]
+    : [...GIT_SAFE_CONFIG_ARGS, "-C", dir, ...gitArgs]
+  const childEnv = token
+    ? buildChildEnv(buildPlainSubprocessEnv(env), token)
+    : buildPlainSubprocessEnv(env)
+  const result = spawn("git", args, { cwd: dir, env: childEnv })
+  if (result.error) {
+    throw new CliError(`Failed to execute 'git': ${result.error.message}`)
+  }
+  if (result.signal) {
+    throw new CliError(`Command 'git' terminated by signal ${result.signal}.`)
+  }
+  if (result.status !== 0) {
+    throw new CliError(
+      `git ${gitArgs[0] ?? ""} exited with status ${result.status}.`
+    )
+  }
+}
+
+function runGhJson(ghArgs, { repoRoot, env, execFile, token }) {
+  const childEnv = buildChildEnv(buildPlainSubprocessEnv(env), token)
+  let raw
+  try {
+    raw = execFile("gh", ghArgs, { cwd: repoRoot, env: childEnv })
+  } catch (err) {
+    throw new CliError(formatExecError("gh", err))
+  }
+  try {
+    return JSON.parse(raw)
+  } catch (err) {
+    throw new CliError(
+      `Failed to parse JSON output from gh ${ghArgs.join(" ")}: ${err.message}`
+    )
+  }
+}
+
+function runGhCapture(ghArgs, { repoRoot, env, execFile, token }) {
+  const childEnv = buildChildEnv(buildPlainSubprocessEnv(env), token)
+  try {
+    return execFile("gh", ghArgs, { cwd: repoRoot, env: childEnv })
+  } catch (err) {
+    throw new CliError(formatExecError("gh", err))
+  }
+}
+
+function verifyGitIdentity(dir, ctx) {
+  const authorRaw = runGitCapture(dir, ["var", "GIT_AUTHOR_IDENT"], ctx)
+  const committerRaw = runGitCapture(dir, ["var", "GIT_COMMITTER_IDENT"], ctx)
+  const author = parseGitIdent(authorRaw)
+  const committer = parseGitIdent(committerRaw)
+  if (!author.noreplyOk) {
+    throw new CliError(
+      `Refusing operation: GIT_AUTHOR_IDENT email '${author.email}' is not ${FORK_OWNER}'s GitHub noreply address.`
+    )
+  }
+  if (!committer.noreplyOk) {
+    throw new CliError(
+      `Refusing operation: GIT_COMMITTER_IDENT email '${committer.email}' is not ${FORK_OWNER}'s GitHub noreply address.`
+    )
+  }
+  return { author, committer }
+}
+
+export function verifyForkOriginRemote(dir, ctx) {
+  let remoteUrl = ""
+  try {
+    remoteUrl = runGitCapture(dir, ["remote", "get-url", "origin"], ctx).trim()
+  } catch (err) {
+    throw new CliError(
+      `Refusing operation in '${dir}': unable to read 'origin' remote (${err.message}).`
+    )
+  }
+  if (!FORK_ORIGIN_URL_RE.test(remoteUrl)) {
+    throw new CliError(
+      `Refusing operation in '${dir}': remote 'origin' (${remoteUrl || "missing"}) does not point to ${FORK_FULL_REPO}.`
+    )
+  }
+  return remoteUrl
+}
+
+export function getVerifiedUpstreamExcludeRefs(dir, ctx) {
+  let remoteUrl = ""
+  try {
+    remoteUrl = runGitCapture(
+      dir,
+      ["remote", "get-url", "upstream"],
+      ctx
+    ).trim()
+  } catch {
+    return []
+  }
+  if (!UPSTREAM_ORIGIN_URL_RE.test(remoteUrl)) {
+    return []
+  }
+  let refsRaw = ""
+  try {
+    refsRaw = runGitCapture(
+      dir,
+      ["for-each-ref", "--format=%(refname)", "refs/remotes/upstream"],
+      ctx
+    )
+  } catch {
+    return []
+  }
+  return refsRaw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(
+      (ref) =>
+        ref.startsWith("refs/remotes/upstream/") &&
+        ref !== "refs/remotes/upstream/HEAD"
+    )
+    .map((ref) => `^${ref}`)
+}
+
+function verifyCommitHistoryNoreply(dir, ctx) {
+  let hasOriginBase = true
+  try {
+    runGitCapture(
+      dir,
+      [
+        "show-ref",
+        "--verify",
+        "--quiet",
+        `refs/remotes/origin/${FORK_BASE_BRANCH}`,
+      ],
+      ctx
+    )
+  } catch {
+    hasOriginBase = false
+  }
+  const upstreamExcludes = getVerifiedUpstreamExcludeRefs(dir, ctx)
+  const logArgs = hasOriginBase
+    ? [
+        "log",
+        "--format=%H%x09%ae%x09%ce",
+        "HEAD",
+        `^origin/${FORK_BASE_BRANCH}`,
+        ...upstreamExcludes,
+      ]
+    : [
+        "log",
+        "-n",
+        "1",
+        "--format=%H%x09%ae%x09%ce",
+        "HEAD",
+        ...upstreamExcludes,
+      ]
+  const raw = runGitCapture(dir, logArgs, ctx)
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  for (const line of lines) {
+    const [sha, ae, ce] = line.split("\t")
+    if (!NOREPLY_EMAIL_RE.test(ae || "") || !NOREPLY_EMAIL_RE.test(ce || "")) {
+      throw new CliError(
+        `Refusing push: commit ${sha} has non-noreply author/committer email (${ae} / ${ce}). If syncing upstream commits, verify the 'upstream' remote points to spacering-net/codeg and run 'git fetch upstream'.`
+      )
+    }
+  }
+}
+
+function parseWorktreeList(porcelainText) {
+  const entries = []
+  let current = null
+  for (const line of porcelainText.split(/\r?\n/)) {
+    if (!line.trim()) {
+      if (current) {
+        entries.push(current)
+        current = null
+      }
+      continue
+    }
+    if (line.startsWith("worktree ")) {
+      current = { path: line.slice("worktree ".length).trim(), branch: null }
+    } else if (current && line.startsWith("branch ")) {
+      current.branch = line
+        .slice("branch ".length)
+        .trim()
+        .replace(/^refs\/heads\//, "")
+    } else if (current && line === "detached") {
+      current.detached = true
+    }
+  }
+  if (current) entries.push(current)
+  return entries
+}
+
+function ghPaginateArray(apiPath, ctx) {
+  const all = []
+  const sep = apiPath.includes("?") ? "&" : "?"
+  for (let page = 1; page <= 50; page += 1) {
+    const pageData = runGhJson(
+      ["api", `${apiPath}${sep}per_page=100&page=${page}`],
+      ctx
+    )
+    if (!Array.isArray(pageData)) {
+      throw new CliError(`Expected array response from gh api ${apiPath}`)
+    }
+    all.push(...pageData)
+    if (pageData.length < 100) {
+      break
+    }
+  }
+  return all
+}
+
+function ghPaginateEnvelope(apiPath, listKey, ctx) {
+  const all = []
+  const sep = apiPath.includes("?") ? "&" : "?"
+  for (let page = 1; page <= 50; page += 1) {
+    const data = runGhJson(
+      ["api", `${apiPath}${sep}per_page=100&page=${page}`],
+      ctx
+    )
+    const batch = Array.isArray(data?.[listKey]) ? data[listKey] : []
+    all.push(...batch)
+    const totalCount =
+      typeof data?.total_count === "number" ? data.total_count : null
+    if (batch.length === 0 || batch.length < 100) {
+      break
+    }
+    if (totalCount !== null && all.length >= totalCount) {
+      break
+    }
+  }
+  return all
+}
+
+function fetchGraphqlPrData(prNumber, ctx) {
+  const threads = []
+  let after = null
+  let isDraft = null
+  let mergeable = null
+  let mergeStateStatus = null
+
+  for (let page = 0; page < 50; page += 1) {
+    const args = [
+      "api",
+      "graphql",
+      "-F",
+      `owner=${FORK_OWNER}`,
+      "-F",
+      `name=${FORK_REPO}`,
+      "-F",
+      `number=${prNumber}`,
+      "-f",
+      `query=${GRAPHQL_PR_THREADS_QUERY}`,
+    ]
+    if (after) {
+      args.push("-F", `after=${after}`)
+    }
+    const gql = runGhJson(args, ctx)
+    const prNode = gql?.data?.repository?.pullRequest
+    if (!prNode) {
+      throw new CliError(`Pull request #${prNumber} not found in GraphQL.`)
+    }
+    isDraft = prNode.isDraft
+    mergeable = prNode.mergeable
+    mergeStateStatus = prNode.mergeStateStatus
+    const rt = prNode.reviewThreads
+    if (Array.isArray(rt?.nodes)) {
+      threads.push(...rt.nodes)
+    }
+    if (!rt?.pageInfo?.hasNextPage || !rt?.pageInfo?.endCursor) {
+      break
+    }
+    after = rt.pageInfo.endCursor
+  }
+
+  return { isDraft, mergeable, mergeStateStatus, reviewThreads: threads }
+}
+
+function pollPrSnapshot(prNumber, ctx) {
+  const pr = runGhJson(
+    ["api", `repos/${FORK_FULL_REPO}/pulls/${prNumber}`],
+    ctx
+  )
+  const headSha = pr?.head?.sha
+  if (!headSha) {
+    throw new CliError(`PR #${prNumber} is missing head.sha.`)
+  }
+  const checkRuns = ghPaginateEnvelope(
+    `repos/${FORK_FULL_REPO}/commits/${headSha}/check-runs`,
+    "check_runs",
+    ctx
+  )
+  const workflowRuns = ghPaginateEnvelope(
+    `repos/${FORK_FULL_REPO}/actions/runs?head_sha=${headSha}`,
+    "workflow_runs",
+    ctx
+  )
+  const comments = ghPaginateArray(
+    `repos/${FORK_FULL_REPO}/issues/${prNumber}/comments`,
+    ctx
+  )
+  const reviews = ghPaginateArray(
+    `repos/${FORK_FULL_REPO}/pulls/${prNumber}/reviews`,
+    ctx
+  )
+  const reviewComments = ghPaginateArray(
+    `repos/${FORK_FULL_REPO}/pulls/${prNumber}/comments`,
+    ctx
+  )
+  const gql = fetchGraphqlPrData(prNumber, ctx)
+
+  const snapshot = {
+    pr,
+    headSha,
+    isDraft: gql.isDraft,
+    mergeable: gql.mergeable,
+    mergeStateStatus: gql.mergeStateStatus,
+    checkRuns,
+    workflowRuns,
+    comments,
+    reviews,
+    reviewComments,
+    reviewThreads: gql.reviewThreads,
+  }
+  const gate = evaluatePrGates(snapshot)
+  const codexState = extractLatestCodexState(comments)
+  const checksSummary = summarizeCheckRuns(checkRuns)
+
+  const botTriggerComments = comments
+    .filter((c) => typeof c?.body === "string" && /@codex\b/i.test(c.body))
+    .map((c) => ({
+      id: c.id,
+      user: c.user?.login ?? null,
+      createdAt: c.created_at ?? null,
+      eyes: c.reactions?.eyes ?? 0,
+      preview: c.body.slice(0, 120),
+    }))
+
+  const latestBotReviews = reviews
+    .filter((r) => r?.user?.login === CODEX_BOT_LOGIN)
+    .map((r) => ({
+      id: r.id,
+      state: r.state,
+      commitId: r.commit_id,
+      submittedAt: r.submitted_at ?? null,
+      preview: (r.body || "").slice(0, 160),
+    }))
+
+  return {
+    snapshot,
+    report: {
+      pr: {
+        number: pr.number ?? prNumber,
+        url: pr.html_url ?? null,
+        title: pr.title ?? null,
+        state: pr.state,
+        draft: Boolean(pr.draft ?? gql.isDraft),
+        headRef: pr.head?.ref ?? null,
+        headSha,
+        baseRef: pr.base?.ref ?? null,
+        mergeable: gql.mergeable,
+        mergeStateStatus: gql.mergeStateStatus,
+      },
+      gate,
+      codex: {
+        state: codexState,
+        triggerComments: botTriggerComments,
+        reviews: latestBotReviews,
+      },
+      checkRuns: checksSummary.latest,
+      workflowRuns: workflowRuns.map((w) => ({
+        id: w.id,
+        name: w.name,
+        event: w.event,
+        status: w.status,
+        conclusion: w.conclusion,
+        htmlUrl: w.html_url ?? null,
+        createdAt: w.created_at ?? null,
+      })),
+      unresolvedThreads: gql.reviewThreads
+        .filter((t) => !t?.isResolved)
+        .map((t) => ({
+          id: t.id,
+          isOutdated: Boolean(t.isOutdated),
+          comments: (t.comments?.nodes ?? []).map((c) => ({
+            databaseId: c.databaseId,
+            user: c.author?.login ?? null,
+            path: c.path ?? null,
+            line: c.line ?? null,
+            body: c.body ?? "",
+          })),
+        })),
+      reviewComments: reviewComments.map((rc) => ({
+        id: rc.id,
+        user: rc.user?.login ?? null,
+        path: rc.path ?? null,
+        line: rc.line ?? null,
+        commitId: rc.commit_id ?? null,
+        body: rc.body ?? "",
+      })),
+    },
+  }
+}
+
+export function parseFlagArgs(args, spec) {
+  const values = {}
+  const positionals = []
+  let i = 0
+  while (i < args.length) {
+    const arg = args[i]
+    if (arg === "--") {
+      positionals.push(...args.slice(i + 1))
+      break
+    }
+    if (!arg.startsWith("-")) {
+      positionals.push(arg)
+      i += 1
+      continue
+    }
+    const boolFlag = spec.booleans?.includes(arg)
+    if (boolFlag) {
+      values[arg] = true
+      i += 1
+      continue
+    }
+    const multiFlag = spec.multi?.includes(arg)
+    if (multiFlag) {
+      const items = []
+      i += 1
+      while (i < args.length && !args[i].startsWith("-")) {
+        items.push(args[i])
+        i += 1
+      }
+      if (items.length === 0) {
+        throw new CliError(`Expected at least one value after ${arg}.`)
+      }
+      values[arg] = (values[arg] ?? []).concat(items)
+      continue
+    }
+    const singleFlag = spec.strings?.includes(arg)
+    if (singleFlag) {
+      if (i + 1 >= args.length) {
+        throw new CliError(`Missing value after ${arg}.`)
+      }
+      values[arg] = args[i + 1]
+      i += 2
+      continue
+    }
+    throw new CliError(`Unknown option: ${arg}`)
+  }
+  return { values, positionals }
+}
+
+function resolveRepoDirWithDeps(dirArg, deps, requireExists = true) {
+  return resolveAllowedRepoDir(dirArg, deps.repoRoot, {
+    existsSync: deps.fs.existsSync,
+    statSync: deps.fs.statSync,
+    realpathSync: deps.fs.realpathSync ?? fs.realpathSync,
+    requireExists,
+    ...deps.pathOpts,
+  })
+}
+
+function handleStatus(args, deps) {
+  const { values, positionals } = parseFlagArgs(args, { strings: ["--dir"] })
+  if (positionals.length > 0) {
+    throw new CliError(`Unexpected positional argument(s) for status.`)
+  }
+  const dir = resolveRepoDirWithDeps(values["--dir"], deps, true)
+  verifyForkOriginRemote(dir, deps)
+  const branch = runGitCapture(
+    dir,
+    ["rev-parse", "--abbrev-ref", "HEAD"],
+    deps
+  ).trim()
+  const statusOut = runGitCapture(dir, ["status", "--porcelain"], deps)
+  const clean = statusOut.trim().length === 0
+  let identOk = false
+  let author = null
+  let committer = null
+  let identError = null
+  try {
+    const idents = verifyGitIdentity(dir, deps)
+    identOk = true
+    author = idents.author
+    committer = idents.committer
+  } catch (err) {
+    identError = err.message
+  }
+  const wtRaw = runGitCapture(dir, ["worktree", "list", "--porcelain"], deps)
+  return {
+    dir,
+    branch,
+    clean,
+    identOk,
+    author,
+    committer,
+    identError,
+    worktrees: parseWorktreeList(wtRaw),
+  }
+}
+
+function handleBranch(args, deps) {
+  const { positionals } = parseFlagArgs(args, {})
+  if (positionals.length !== 1) {
+    throw new CliError("Usage: branch <branch>")
+  }
+  const branch = validateTopicBranch(positionals[0])
+  const dir = resolveRepoDirWithDeps(undefined, deps, true)
+  verifyForkOriginRemote(dir, deps)
+  const statusOut = runGitCapture(dir, ["status", "--porcelain"], deps)
+  if (statusOut.trim().length > 0) {
+    throw new CliError(
+      `Refusing to create branch: main repository has uncommitted changes.`
+    )
+  }
+  const current = runGitCapture(
+    dir,
+    ["rev-parse", "--abbrev-ref", "HEAD"],
+    deps
+  ).trim()
+  if (current !== FORK_BASE_BRANCH) {
+    throw new CliError(
+      `Main repository must be on '${FORK_BASE_BRANCH}' before creating a branch (found '${current}').`
+    )
+  }
+  const token = deps.resolveToken(FORK_GH_USER, {
+    env: deps.env,
+    execFile: deps.execFile,
+  })
+  runGitInherit(dir, ["fetch", "origin", FORK_BASE_BRANCH], { ...deps, token })
+  runGitInherit(
+    dir,
+    ["checkout", "-b", branch, `origin/${FORK_BASE_BRANCH}`],
+    deps
+  )
+  return { ok: true, dir, branch, base: `origin/${FORK_BASE_BRANCH}` }
+}
+
+function handleWorktreeAdd(args, deps) {
+  const { positionals } = parseFlagArgs(args, {})
+  if (positionals.length !== 2) {
+    throw new CliError("Usage: worktree-add <topic> <branch>")
+  }
+  const topic = validateWorktreeTopic(positionals[0])
+  const branch = validateTopicBranch(positionals[1])
+  const repoDir = resolveRepoDirWithDeps(undefined, deps, true)
+  verifyForkOriginRemote(repoDir, deps)
+  const relWtDir = path.join("..", "codeg-wt", topic)
+  const targetDir = resolveRepoDirWithDeps(relWtDir, deps, false)
+  if (deps.fs.existsSync(targetDir)) {
+    throw new CliError(`Worktree target already exists: ${targetDir}`)
+  }
+  deps.fs.mkdirSync(path.dirname(targetDir), { recursive: true })
+  const token = deps.resolveToken(FORK_GH_USER, {
+    env: deps.env,
+    execFile: deps.execFile,
+  })
+  runGitInherit(repoDir, ["fetch", "origin", FORK_BASE_BRANCH], {
+    ...deps,
+    token,
+  })
+  runGitInherit(
+    repoDir,
+    ["worktree", "add", targetDir, "-b", branch, `origin/${FORK_BASE_BRANCH}`],
+    deps
+  )
+  return { ok: true, topic, branch, dir: targetDir }
+}
+
+function handleCommit(args, deps) {
+  const { values, positionals } = parseFlagArgs(args, {
+    strings: ["--message", "--message-file", "--dir"],
+    booleans: ["--all-modified"],
+    multi: ["--files"],
+  })
+  if (positionals.length > 0) {
+    throw new CliError(`Unexpected positional argument(s) for commit.`)
+  }
+  const hasMsg = typeof values["--message"] === "string"
+  const hasMsgFile = typeof values["--message-file"] === "string"
+  if (hasMsg === hasMsgFile) {
+    throw new CliError(
+      "Specify exactly one of --message <msg> or --message-file <path>."
+    )
+  }
+  const hasAllModified = Boolean(values["--all-modified"])
+  const hasFiles = Array.isArray(values["--files"])
+  if (hasAllModified === hasFiles) {
+    throw new CliError(
+      "Specify exactly one of --all-modified or --files <path...>."
+    )
+  }
+
+  const dir = resolveRepoDirWithDeps(values["--dir"], deps, true)
+  verifyForkOriginRemote(dir, deps)
+  const branch = runGitCapture(
+    dir,
+    ["rev-parse", "--abbrev-ref", "HEAD"],
+    deps
+  ).trim()
+  validateTopicBranch(branch)
+  verifyGitIdentity(dir, deps)
+
+  let commitMessage = values["--message"]
+  let msgFileAbs = null
+  if (hasMsgFile) {
+    msgFileAbs = path.resolve(dir, values["--message-file"])
+    commitMessage = validateTextInputFile(msgFileAbs, deps.fs)
+  }
+  if (!commitMessage || !commitMessage.trim()) {
+    throw new CliError("Commit message must not be empty.")
+  }
+
+  if (hasFiles) {
+    const cleanFiles = validateStagedRelativePaths(values["--files"])
+    runGitInherit(dir, ["add", "--", ...cleanFiles], deps)
+  } else {
+    const unstagedRaw = runGitCapture(dir, ["diff", "--name-only"], deps)
+    const cachedBeforeRaw = runGitCapture(
+      dir,
+      ["diff", "--cached", "--name-only"],
+      deps
+    )
+    const candidates = Array.from(
+      new Set(
+        [...unstagedRaw.split(/\r?\n/), ...cachedBeforeRaw.split(/\r?\n/)]
+          .map((line) => line.trim())
+          .filter(Boolean)
+      )
+    )
+    if (candidates.length > 0) {
+      validateStagedRelativePaths(candidates)
+    }
+    runGitInherit(dir, ["add", "-u"], deps)
+  }
+
+  const stagedRaw = runGitCapture(
+    dir,
+    ["diff", "--cached", "--name-only"],
+    deps
+  )
+  const stagedFiles = stagedRaw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  if (stagedFiles.length === 0) {
+    throw new CliError("No staged changes to commit.")
+  }
+  validateStagedRelativePaths(stagedFiles)
+
+  if (hasMsgFile) {
+    runGitInherit(dir, ["commit", "--file", msgFileAbs], deps)
+  } else {
+    runGitInherit(dir, ["commit", "-m", commitMessage], deps)
+  }
+
+  const headSha = runGitCapture(dir, ["rev-parse", "HEAD"], deps).trim()
+  return { ok: true, dir, branch, headSha, committedFiles: stagedFiles }
+}
+
+function handlePush(args, deps) {
+  const { values, positionals } = parseFlagArgs(args, { strings: ["--dir"] })
+  if (positionals.length > 1) {
+    throw new CliError("Usage: push [--dir <dir>] [branch]")
+  }
+  const dir = resolveRepoDirWithDeps(values["--dir"], deps, true)
+  verifyForkOriginRemote(dir, deps)
+  const currentBranch = runGitCapture(
+    dir,
+    ["rev-parse", "--abbrev-ref", "HEAD"],
+    deps
+  ).trim()
+  validateTopicBranch(currentBranch)
+  if (positionals[0] && positionals[0] !== currentBranch) {
+    throw new CliError(
+      `Requested branch '${positionals[0]}' does not match checked-out branch '${currentBranch}'.`
+    )
+  }
+  verifyGitIdentity(dir, deps)
+  verifyCommitHistoryNoreply(dir, deps)
+
+  const token = deps.resolveToken(FORK_GH_USER, {
+    env: deps.env,
+    execFile: deps.execFile,
+  })
+  runGitInherit(
+    dir,
+    ["push", "-u", "origin", `HEAD:refs/heads/${currentBranch}`],
+    { ...deps, token }
+  )
+  const headSha = runGitCapture(dir, ["rev-parse", "HEAD"], deps).trim()
+  return { ok: true, dir, branch: currentBranch, headSha }
+}
+
+function handleCreate(args, deps) {
+  const { values, positionals } = parseFlagArgs(args, {
+    strings: ["--title", "--body-file", "--head", "--dir"],
+    booleans: ["--ready"],
+  })
+  if (positionals.length > 0) {
+    throw new CliError("Unexpected positional argument(s) for create.")
+  }
+  const title =
+    typeof values["--title"] === "string" ? values["--title"].trim() : ""
+  if (!title) {
+    throw new CliError("Missing required --title <title>.")
+  }
+  if (
+    typeof values["--body-file"] !== "string" ||
+    !values["--body-file"].trim()
+  ) {
+    throw new CliError("Missing required --body-file <path>.")
+  }
+
+  const dir = resolveRepoDirWithDeps(values["--dir"], deps, true)
+  verifyForkOriginRemote(dir, deps)
+  const bodyFileAbs = path.resolve(dir, values["--body-file"])
+  validateTextInputFile(bodyFileAbs, deps.fs)
+
+  const currentBranch = runGitCapture(
+    dir,
+    ["rev-parse", "--abbrev-ref", "HEAD"],
+    deps
+  ).trim()
+  const headBranch = values["--head"] ? values["--head"] : currentBranch
+  validateTopicBranch(headBranch)
+
+  const token = deps.resolveToken(FORK_GH_USER, {
+    env: deps.env,
+    execFile: deps.execFile,
+  })
+  const ctx = { ...deps, token }
+  const ghArgs = [
+    "pr",
+    "create",
+    "--repo",
+    FORK_FULL_REPO,
+    "--base",
+    FORK_BASE_BRANCH,
+    "--head",
+    headBranch,
+    "--title",
+    title,
+    "--body-file",
+    bodyFileAbs,
+  ]
+  const draft = !values["--ready"]
+  if (draft) {
+    ghArgs.push("--draft")
+  }
+  const out = runGhCapture(ghArgs, ctx).trim()
+  const prMatch = out.match(/\/pull\/(\d+)\b/)
+  const viewed = runGhJson(
+    [
+      "pr",
+      "view",
+      prMatch ? prMatch[1] : headBranch,
+      "--repo",
+      FORK_FULL_REPO,
+      "--json",
+      "number,url,isDraft,headRefName,baseRefName",
+    ],
+    ctx
+  )
+  return {
+    pr: viewed.number ?? (prMatch ? Number(prMatch[1]) : null),
+    url: viewed.url ?? out,
+    draft: Boolean(viewed.isDraft ?? draft),
+    head: viewed.headRefName ?? headBranch,
+    base: viewed.baseRefName ?? FORK_BASE_BRANCH,
+  }
+}
+
+function handlePoll(args, deps) {
+  const { positionals } = parseFlagArgs(args, {})
+  if (positionals.length !== 1) {
+    throw new CliError("Usage: poll <pr>")
+  }
+  const prNumber = parsePrNumber(positionals[0])
+  const token = deps.resolveToken(FORK_GH_USER, {
+    env: deps.env,
+    execFile: deps.execFile,
+  })
+  const { report } = pollPrSnapshot(prNumber, { ...deps, token })
+  return report
+}
+
+function handleReview(args, deps) {
+  const { positionals } = parseFlagArgs(args, {})
+  if (positionals.length !== 1) {
+    throw new CliError("Usage: review <pr>")
+  }
+  const prNumber = parsePrNumber(positionals[0])
+  const token = deps.resolveToken(FORK_GH_USER, {
+    env: deps.env,
+    execFile: deps.execFile,
+  })
+  const ctx = { ...deps, token }
+  const pr = runGhJson(
+    ["api", `repos/${FORK_FULL_REPO}/pulls/${prNumber}`],
+    ctx
+  )
+  if (pr.state !== "open" || pr.base?.ref !== FORK_BASE_BRANCH) {
+    throw new CliError(
+      `Refusing review comment: PR #${prNumber} must be open targeting '${FORK_BASE_BRANCH}'.`
+    )
+  }
+  const res = runGhJson(
+    [
+      "api",
+      `repos/${FORK_FULL_REPO}/issues/${prNumber}/comments`,
+      "-X",
+      "POST",
+      "-f",
+      "body=@codex review",
+    ],
+    ctx
+  )
+  return {
+    pr: prNumber,
+    commentId: res.id ?? null,
+    url: res.html_url ?? null,
+    createdAt: res.created_at ?? null,
+  }
+}
+
+function handleResolve(args, deps) {
+  const { values, positionals } = parseFlagArgs(args, { booleans: ["--all"] })
+  if (positionals.length < 1) {
+    throw new CliError("Usage: resolve <pr> (--all | <threadId...>)")
+  }
+  const prNumber = parsePrNumber(positionals[0])
+  const explicitIds = positionals.slice(1)
+  if (Boolean(values["--all"]) === explicitIds.length > 0) {
+    throw new CliError(
+      "Specify either --all or one or more <threadId> arguments."
+    )
+  }
+  for (const id of explicitIds) {
+    validateThreadId(id)
+  }
+
+  const token = deps.resolveToken(FORK_GH_USER, {
+    env: deps.env,
+    execFile: deps.execFile,
+  })
+  const ctx = { ...deps, token }
+  const pr = runGhJson(
+    ["api", `repos/${FORK_FULL_REPO}/pulls/${prNumber}`],
+    ctx
+  )
+  if (pr.state !== "open" || pr.base?.ref !== FORK_BASE_BRANCH) {
+    throw new CliError(
+      `Refusing thread resolution: PR #${prNumber} must be open targeting '${FORK_BASE_BRANCH}'.`
+    )
+  }
+  const gql = fetchGraphqlPrData(prNumber, ctx)
+  const threadById = new Map(gql.reviewThreads.map((t) => [t.id, t]))
+
+  let targetIds
+  if (values["--all"]) {
+    targetIds = gql.reviewThreads.filter((t) => !t.isResolved).map((t) => t.id)
+  } else {
+    for (const id of explicitIds) {
+      if (!threadById.has(id)) {
+        throw new CliError(
+          `Review thread '${id}' does not belong to PR #${prNumber}.`
+        )
+      }
+    }
+    targetIds = explicitIds
+  }
+
+  const resolved = []
+  const alreadyResolved = []
+  for (const id of targetIds) {
+    const thread = threadById.get(id)
+    if (thread?.isResolved) {
+      alreadyResolved.push(id)
+      continue
+    }
+    runGhJson(
+      [
+        "api",
+        "graphql",
+        "-f",
+        `query=${GRAPHQL_RESOLVE_THREAD_MUTATION}`,
+        "-F",
+        `id=${id}`,
+      ],
+      ctx
+    )
+    resolved.push(id)
+  }
+  return { pr: prNumber, resolved, alreadyResolved }
+}
+
+function handleReady(args, deps) {
+  const { values, positionals } = parseFlagArgs(args, {
+    booleans: ["--skip-review-check"],
+  })
+  if (positionals.length !== 1) {
+    throw new CliError("Usage: ready <pr> [--skip-review-check]")
+  }
+  const prNumber = parsePrNumber(positionals[0])
+  const token = deps.resolveToken(FORK_GH_USER, {
+    env: deps.env,
+    execFile: deps.execFile,
+  })
+  const ctx = { ...deps, token }
+  const { snapshot, report } = pollPrSnapshot(prNumber, ctx)
+  const gate = report.gate
+  if (!gate.isOpen || !gate.baseOk) {
+    throw new CliError(
+      `Cannot mark PR #${prNumber} ready: ${gate.blockers.join(" ")}`
+    )
+  }
+  if (!gate.isDraft) {
+    return { pr: prNumber, alreadyReady: true, headSha: snapshot.headSha, gate }
+  }
+  if (!values["--skip-review-check"]) {
+    if (!gate.readyToMarkReady || gate.failedCheckRuns.length > 0) {
+      const reviewBlockers = []
+      if (!gate.codexClean) {
+        reviewBlockers.push(
+          "Codex review is not completed cleanly on current head commit."
+        )
+      }
+      if (gate.unresolvedThreadCount > 0) {
+        reviewBlockers.push(
+          `${gate.unresolvedThreadCount} unresolved review thread(s) remain.`
+        )
+      }
+      for (const f of gate.failedCheckRuns) {
+        reviewBlockers.push(
+          `Draft guardrail check '${f.name}' failed (${f.conclusion}).`
+        )
+      }
+      throw new CliError(
+        `Refusing to mark PR #${prNumber} ready for heavy CI: ${reviewBlockers.join(" ")}`
+      )
+    }
+  }
+  runGhCapture(["pr", "ready", String(prNumber), "--repo", FORK_FULL_REPO], ctx)
+  return {
+    pr: prNumber,
+    alreadyReady: false,
+    markedReady: true,
+    headSha: snapshot.headSha,
+  }
+}
+
+function handleDraft(args, deps) {
+  const { positionals } = parseFlagArgs(args, {})
+  if (positionals.length !== 1) {
+    throw new CliError("Usage: draft <pr>")
+  }
+  const prNumber = parsePrNumber(positionals[0])
+  const token = deps.resolveToken(FORK_GH_USER, {
+    env: deps.env,
+    execFile: deps.execFile,
+  })
+  const ctx = { ...deps, token }
+  const pr = runGhJson(
+    ["api", `repos/${FORK_FULL_REPO}/pulls/${prNumber}`],
+    ctx
+  )
+  if (pr.state !== "open" || pr.base?.ref !== FORK_BASE_BRANCH) {
+    throw new CliError(
+      `Cannot convert PR #${prNumber} to Draft: must be open targeting '${FORK_BASE_BRANCH}'.`
+    )
+  }
+  if (pr.draft === true) {
+    return { pr: prNumber, alreadyDraft: true }
+  }
+  runGhCapture(
+    ["pr", "ready", "--undo", String(prNumber), "--repo", FORK_FULL_REPO],
+    ctx
+  )
+  return { pr: prNumber, alreadyDraft: false, convertedToDraft: true }
+}
+
+function handleRerunFailed(args, deps) {
+  const { positionals } = parseFlagArgs(args, {})
+  if (positionals.length !== 1) {
+    throw new CliError("Usage: rerun-failed <pr>")
+  }
+  const prNumber = parsePrNumber(positionals[0])
+  const token = deps.resolveToken(FORK_GH_USER, {
+    env: deps.env,
+    execFile: deps.execFile,
+  })
+  const ctx = { ...deps, token }
+  const pr = runGhJson(
+    ["api", `repos/${FORK_FULL_REPO}/pulls/${prNumber}`],
+    ctx
+  )
+  if (pr.state !== "open" || pr.draft || pr.base?.ref !== FORK_BASE_BRANCH) {
+    throw new CliError(
+      `Refusing rerun-failed: PR #${prNumber} must be open, non-draft, and target '${FORK_BASE_BRANCH}'.`
+    )
+  }
+  const runs = ghPaginateEnvelope(
+    `repos/${FORK_FULL_REPO}/actions/runs?head_sha=${pr.head.sha}`,
+    "workflow_runs",
+    ctx
+  )
+  const latestByWorkflow = new Map()
+  for (const run of runs) {
+    const key = run.workflow_id ?? run.name ?? String(run.id)
+    const existing = latestByWorkflow.get(key)
+    const runId = typeof run.id === "number" ? run.id : null
+    const existingId = typeof existing?.id === "number" ? existing.id : null
+    if (
+      !existing ||
+      runId === null ||
+      existingId === null ||
+      runId >= existingId
+    ) {
+      latestByWorkflow.set(key, run)
+    }
+  }
+  const failedRuns = Array.from(latestByWorkflow.values()).filter(
+    (r) =>
+      r.status === "completed" &&
+      ["failure", "timed_out", "startup_failure", "cancelled"].includes(
+        r.conclusion
+      )
+  )
+  if (failedRuns.length === 0) {
+    throw new CliError(
+      `No failed workflow runs found for PR #${prNumber} head ${pr.head.sha}.`
+    )
+  }
+  const rerunIds = []
+  for (const run of failedRuns) {
+    runGhCapture(
+      ["run", "rerun", String(run.id), "--failed", "--repo", FORK_FULL_REPO],
+      ctx
+    )
+    rerunIds.push(run.id)
+  }
+  return { pr: prNumber, headSha: pr.head.sha, rerunIds }
+}
+
+function handleMerge(args, deps) {
+  const { positionals } = parseFlagArgs(args, {})
+  if (positionals.length !== 1) {
+    throw new CliError("Usage: merge <pr>")
+  }
+  const prNumber = parsePrNumber(positionals[0])
+  const token = deps.resolveToken(FORK_GH_USER, {
+    env: deps.env,
+    execFile: deps.execFile,
+  })
+  const ctx = { ...deps, token }
+  const { snapshot, report } = pollPrSnapshot(prNumber, ctx)
+  if (!report.gate.readyToMerge) {
+    throw new CliError(
+      `Refusing to merge PR #${prNumber}:\n- ${report.gate.blockers.join("\n- ")}`
+    )
+  }
+  runGhCapture(
+    [
+      "pr",
+      "merge",
+      String(prNumber),
+      "--repo",
+      FORK_FULL_REPO,
+      "--squash",
+      "--delete-branch",
+      "--match-head-commit",
+      snapshot.headSha,
+    ],
+    ctx
+  )
+  return { pr: prNumber, merged: true, headSha: snapshot.headSha }
+}
+
+function handleSync(args, deps) {
+  const { values, positionals } = parseFlagArgs(args, {
+    strings: ["--remove-worktree", "--delete-branch", "--pr"],
+  })
+  if (positionals.length > 0) {
+    throw new CliError("Unexpected positional argument(s) for sync.")
+  }
+
+  const removeTopic = values["--remove-worktree"]
+    ? validateWorktreeTopic(values["--remove-worktree"])
+    : null
+  const deleteBranch = values["--delete-branch"]
+    ? validateTopicBranch(values["--delete-branch"])
+    : null
+  const prNumber = values["--pr"] ? parsePrNumber(values["--pr"]) : null
+
+  const dir = resolveRepoDirWithDeps(undefined, deps, true)
+  verifyForkOriginRemote(dir, deps)
+  const statusOut = runGitCapture(dir, ["status", "--porcelain"], deps)
+  if (statusOut.trim().length > 0) {
+    throw new CliError(
+      "Refusing sync: main repository has uncommitted changes."
+    )
+  }
+
+  const currentBranch = runGitCapture(
+    dir,
+    ["rev-parse", "--abbrev-ref", "HEAD"],
+    deps
+  ).trim()
+  if (currentBranch !== FORK_BASE_BRANCH) {
+    validateTopicBranch(currentBranch)
+    runGitInherit(dir, ["checkout", FORK_BASE_BRANCH], deps)
+  }
+
+  const token = deps.resolveToken(FORK_GH_USER, {
+    env: deps.env,
+    execFile: deps.execFile,
+  })
+  const ctx = { ...deps, token }
+  runGitInherit(dir, ["pull", "--ff-only", "origin", FORK_BASE_BRANCH], ctx)
+
+  let removedWorktree = null
+  if (removeTopic) {
+    const wtDir = resolveRepoDirWithDeps(
+      path.join("..", "codeg-wt", removeTopic),
+      { ...deps, repoRoot: dir },
+      true
+    )
+    runGitInherit(dir, ["worktree", "remove", wtDir], deps)
+    removedWorktree = wtDir
+  }
+
+  let deletedBranch = null
+  if (deleteBranch) {
+    let branchExists = true
+    try {
+      runGitCapture(
+        dir,
+        ["show-ref", "--verify", "--quiet", `refs/heads/${deleteBranch}`],
+        deps
+      )
+    } catch {
+      branchExists = false
+    }
+
+    if (branchExists) {
+      const localSha = runGitCapture(
+        dir,
+        ["rev-parse", `refs/heads/${deleteBranch}`],
+        deps
+      ).trim()
+      try {
+        runGitInherit(dir, ["branch", "-d", deleteBranch], deps)
+        deletedBranch = { branch: deleteBranch, mode: "-d" }
+      } catch (err) {
+        if (!prNumber) {
+          throw new CliError(
+            `git branch -d '${deleteBranch}' failed; re-run with --pr <number> to verify squash-merge before -D (${err.message})`
+          )
+        }
+        const pr = runGhJson(
+          ["api", `repos/${FORK_FULL_REPO}/pulls/${prNumber}`],
+          ctx
+        )
+        const mergeVerified =
+          Boolean(pr.merged_at) &&
+          pr.base?.ref === FORK_BASE_BRANCH &&
+          pr.head?.ref === deleteBranch &&
+          pr.head?.sha === localSha
+        if (!mergeVerified) {
+          throw new CliError(
+            `Refusing branch -D '${deleteBranch}': PR #${prNumber} does not match merged head ${localSha}.`
+          )
+        }
+        runGitInherit(dir, ["branch", "-D", deleteBranch], deps)
+        deletedBranch = { branch: deleteBranch, mode: "-D", pr: prNumber }
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    dir,
+    branch: FORK_BASE_BRANCH,
+    removedWorktree,
+    deletedBranch,
+  }
+}
+
+export function runForkPrWorkflow(argv, injected = {}) {
+  const fsImpl = injected.fs ?? fs
+  const deps = {
+    repoRoot:
+      injected.repoRoot ??
+      resolveDefaultRepoRoot({
+        cwd: process.cwd(),
+        existsSync: fsImpl.existsSync,
+      }),
+    env: injected.env ?? process.env,
+    execFile: injected.execFile ?? defaultExecCapture,
+    spawn: injected.spawn ?? defaultSpawnInherit,
+    fs: fsImpl,
+    pathOpts: injected.pathOpts ?? {},
+    resolveToken: injected.resolveToken ?? resolveToken,
+    stdout: injected.stdout ?? process.stdout,
+    stderr: injected.stderr ?? process.stderr,
+  }
+
+  if (!Array.isArray(argv) || argv.length === 0) {
+    throw new CliError(`Missing subcommand.\n${formatUsage()}`)
+  }
+
+  const [subcommand, ...rest] = argv
+  if (subcommand === "-h" || subcommand === "--help") {
+    deps.stdout.write(`${formatUsage()}\n`)
+    return 0
+  }
+
+  const handlers = {
+    status: handleStatus,
+    branch: handleBranch,
+    "worktree-add": handleWorktreeAdd,
+    commit: handleCommit,
+    push: handlePush,
+    create: handleCreate,
+    poll: handlePoll,
+    review: handleReview,
+    resolve: handleResolve,
+    ready: handleReady,
+    draft: handleDraft,
+    "rerun-failed": handleRerunFailed,
+    merge: handleMerge,
+    sync: handleSync,
+  }
+
+  const handler = handlers[subcommand]
+  if (!handler) {
+    throw new CliError(`Unknown subcommand '${subcommand}'.\n${formatUsage()}`)
+  }
+  if (rest.includes("-h") || rest.includes("--help")) {
+    deps.stdout.write(`${formatUsage()}\n`)
+    return 0
+  }
+
+  const result = handler(rest, deps)
+  deps.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+  return 0
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false
+  try {
+    return (
+      fs.realpathSync(fileURLToPath(import.meta.url)) ===
+      fs.realpathSync(path.resolve(process.argv[1]))
+    )
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+  }
+}
+
+if (isMainModule()) {
+  try {
+    process.exitCode = runForkPrWorkflow(process.argv.slice(2))
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    process.stderr.write(`${msg}\n`)
+    process.exitCode = err instanceof CliError ? 2 : 1
+  }
+}
