@@ -510,6 +510,7 @@ const ConversationTabView = memo(function ConversationTabView({
     noteSteerRewrite,
     refetchDetail,
     syncTurnMetadata,
+    clearBackgroundOverlay,
     setAcpLoadError,
     setDbConversationId,
     setExternalId,
@@ -2534,6 +2535,7 @@ const ConversationTabView = memo(function ConversationTabView({
         if (!mountedRef.current || dbConvIdRef.current !== persistedId) return
         branchFetchSeqRef.current += 1
         setBranchRecord({ conversationId: persistedId, state: nextState })
+        clearBackgroundOverlay(effectiveConversationId)
         if (nextState.activeExternalId) {
           sessionIdRef.current = nextState.activeExternalId
           setExternalId(effectiveConversationId, nextState.activeExternalId)
@@ -2554,6 +2556,7 @@ const ConversationTabView = memo(function ConversationTabView({
       }
     },
     [
+      clearBackgroundOverlay,
       conn.connectionId,
       effectiveConversationId,
       refetchDetail,

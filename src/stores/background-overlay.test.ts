@@ -1079,3 +1079,94 @@ describe("APPLY_BACKGROUND_TASK_PROGRESS", () => {
     expect(timeline.map((item) => item.turn.id)).toEqual(["live-1", "bg-100-0"])
   })
 })
+
+describe("branch switch background overlay clearing", () => {
+  it("clears previous branch overlay and settlements before fetching a shorter branch", async () => {
+    mockGetFolderConversation.mockResolvedValueOnce(
+      detail({
+        summary: { ...detail().summary, external_id: "branch-a" },
+        transcript_watermark: 1000,
+        turns: [turn("t-a1", "branch A persisted")],
+      })
+    )
+    actions().fetchDetail(7)
+    await flushMicrotasks()
+
+    actions().applyBackgroundActivity(
+      7,
+      [turn("bg-a", "async activity on branch A")],
+      1500
+    )
+    actions().resolveBackgroundTask(7, {
+      toolUseId: "tool-1",
+      agent: "codex",
+      status: "completed",
+      summary: "done",
+    })
+    expect(session(7)?.backgroundTurns).toHaveLength(1)
+    expect(session(7)?.pendingBackgroundSettlements).toHaveLength(1)
+
+    // Switch to a shorter branch whose transcript_watermark is smaller than 1500.
+    actions().clearBackgroundOverlay(7)
+    actions().setExternalId(7, "branch-b")
+    mockGetFolderConversation.mockResolvedValueOnce(
+      detail({
+        summary: { ...detail().summary, external_id: "branch-b" },
+        transcript_watermark: 400,
+        turns: [turn("t-b1", "shorter branch B persisted")],
+      })
+    )
+    actions().refetchDetail(7, { preserveLive: false })
+    await flushMicrotasks()
+
+    expect(session(7)?.backgroundTurns).toEqual([])
+    expect(session(7)?.pendingBackgroundSettlements).toEqual([])
+    const timeline = selectTimelineTurns(
+      useConversationRuntimeStore.getState(),
+      7
+    )
+    expect(timeline.map((item) => item.turn.id)).toEqual(["t-b1"])
+  })
+
+  it("clears overlay when setExternalId transitions between distinct non-null ids, but preserves initial/same bindings", async () => {
+    actions().applyBackgroundActivity(
+      7,
+      [turn("bg-init", "pre-open activity")],
+      300
+    )
+    // Initial binding (null -> branch-a) must preserve pre-open overlay.
+    actions().setExternalId(7, "branch-a")
+    expect(session(7)?.backgroundTurns).toHaveLength(1)
+
+    // Re-binding the same id must preserve the overlay.
+    actions().setExternalId(7, "branch-a")
+    expect(session(7)?.backgroundTurns).toHaveLength(1)
+
+    // Switching to another branch id clears the stale overlay.
+    actions().setExternalId(7, "branch-b")
+    expect(session(7)?.backgroundTurns).toEqual([])
+    expect(session(7)?.pendingBackgroundSettlements).toEqual([])
+  })
+
+  it("clears stale overlay on FETCH_DETAIL_SUCCESS when summary.external_id changes", async () => {
+    actions().setExternalId(7, "branch-a")
+    actions().applyBackgroundActivity(
+      7,
+      [turn("bg-a2", "activity on branch A")],
+      2000
+    )
+
+    mockGetFolderConversation.mockResolvedValueOnce(
+      detail({
+        summary: { ...detail().summary, external_id: "branch-b" },
+        transcript_watermark: 100,
+        turns: [turn("t-b2", "branch B turn")],
+      })
+    )
+    actions().refetchDetail(7, { preserveLive: false })
+    await flushMicrotasks()
+
+    expect(session(7)?.externalId).toBe("branch-b")
+    expect(session(7)?.backgroundTurns).toEqual([])
+  })
+})

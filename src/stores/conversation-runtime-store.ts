@@ -584,6 +584,10 @@ type Action =
       externalId: string | null
     }
   | {
+      type: "CLEAR_BACKGROUND_OVERLAY"
+      conversationId: number
+    }
+  | {
       type: "SET_DB_CONVERSATION_ID"
       conversationId: number
       dbConversationId: number | null
@@ -3013,11 +3017,17 @@ function reducer(
       // window). Equal / unparseable timestamps keep the overlay: the failure
       // direction is a recoverable transient duplicate, never a vanished
       // message.
-      const nextBackgroundTurns = retireCoveredBackgroundTurns(
-        current.backgroundTurns,
-        action.detail.transcript_watermark ?? null,
-        action.detail.uncovered_prefix_max_ts ?? null
-      )
+      const switchedExternalId =
+        current.externalId !== null &&
+        nextExternalId !== null &&
+        current.externalId !== nextExternalId
+      const nextBackgroundTurns = switchedExternalId
+        ? []
+        : retireCoveredBackgroundTurns(
+            current.backgroundTurns,
+            action.detail.transcript_watermark ?? null,
+            action.detail.uncovered_prefix_max_ts ?? null
+          )
 
       const nextSession: ConversationRuntimeSession = {
         ...current,
@@ -3033,6 +3043,7 @@ function reducer(
         externalId: nextExternalId ?? current.externalId,
         sessionStats: action.detail.session_stats ?? current.sessionStats,
         backgroundTurns: nextBackgroundTurns,
+        ...(switchedExternalId ? { pendingBackgroundSettlements: [] } : {}),
         ...(isActivelyInteracting
           ? keepAllLiveBuffers
             ? {}
@@ -3923,13 +3934,36 @@ function reducer(
       }))
     }
 
+    case "CLEAR_BACKGROUND_OVERLAY": {
+      const current = state.byConversationId.get(action.conversationId)
+      if (
+        !current ||
+        (current.backgroundTurns.length === 0 &&
+          current.pendingBackgroundSettlements.length === 0)
+      ) {
+        return state
+      }
+      return updateSessionInState(state, action.conversationId, (s) => ({
+        ...s,
+        backgroundTurns: [],
+        pendingBackgroundSettlements: [],
+      }))
+    }
+
     case "SET_EXTERNAL_ID": {
       const current =
         state.byConversationId.get(action.conversationId) ??
         createEmptySession(action.conversationId)
+      const switchedExternalId =
+        current.externalId !== null &&
+        action.externalId !== null &&
+        current.externalId !== action.externalId
       const nextSession: ConversationRuntimeSession = {
         ...current,
         externalId: action.externalId,
+        ...(switchedExternalId
+          ? { backgroundTurns: [], pendingBackgroundSettlements: [] }
+          : {}),
       }
       const nextByConversationId = new Map(state.byConversationId)
       nextByConversationId.set(action.conversationId, nextSession)
@@ -4257,6 +4291,9 @@ export interface RuntimeActions {
     turns: MessageTurn[],
     watermark: number
   ) => void
+  /** Drop any out-of-turn watcher overlay and pending settlements for this
+   *  session (e.g. when switching edit branches onto a different transcript). */
+  clearBackgroundOverlay: (conversationId: number) => void
   resolveBackgroundTask: (
     conversationId: number,
     settlement: PendingBackgroundSettlement
@@ -6331,6 +6368,11 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
         conversationId,
         turns,
         watermark,
+      }),
+    clearBackgroundOverlay: (conversationId) =>
+      dispatch({
+        type: "CLEAR_BACKGROUND_OVERLAY",
+        conversationId,
       }),
     resolveBackgroundTask: (conversationId, settlement) =>
       dispatch({
