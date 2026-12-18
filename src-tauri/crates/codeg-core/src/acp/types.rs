@@ -585,6 +585,9 @@ pub enum AcpEvent {
     /// Whether the agent offers `_session/rewind` (the "edit and resend" of a
     /// user message; see `crate::acp::rewind`).
     RewindSupported { supported: bool },
+    /// Whether the agent supports lossless branching edits (`< 1 / 2 >`
+    /// version branches via `session/fork` + `session/new` for turn 0).
+    BranchEditSupported { supported: bool },
     /// The usage-limits report this session's own login draws on (the
     /// session's passive binding, `usage_limits::claude_binding` /
     /// `codex_binding`): the

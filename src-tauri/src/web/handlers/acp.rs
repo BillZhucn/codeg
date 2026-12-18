@@ -205,6 +205,9 @@ pub struct AcpPromptParams {
     /// An edited message's rewind (see the Tauri command of the same name).
     #[serde(default)]
     pub rewind: Option<crate::acp::rewind::RewindTarget>,
+    /// A lossless branching edit (`< 1 / 2 >`), mutually exclusive with `rewind`.
+    #[serde(default)]
+    pub branch_edit: Option<crate::acp::edit_branch::BranchEditTarget>,
     /// A queued prompt sent by the one-shot handle its admission left (plan
     /// §7.3); `blocks` is then ignored (see the Tauri command).
     #[serde(default)]
@@ -216,11 +219,13 @@ pub async fn acp_prompt(
     Json(params): Json<AcpPromptParams>,
 ) -> Result<Json<crate::acp::types::PromptSendOutcome>, AppCommandError> {
     let manager = &state.connection_manager;
-    let sent = match (params.rewind, params.prompt_handle) {
-        (Some(_), Some(_)) => Err(AcpError::protocol(
-            "a prompt handle cannot carry an edited message's rewind".to_string(),
-        )),
-        (Some(rewind), None) => {
+    let sent = match (params.rewind, params.branch_edit, params.prompt_handle) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
+            Err(AcpError::protocol(
+                "only one of rewind, branchEdit, or promptHandle may be provided".to_string(),
+            ))
+        }
+        (Some(rewind), None, None) => {
             manager
                 .send_prompt_linked_rewinding(
                     &state.db,
@@ -233,7 +238,20 @@ pub async fn acp_prompt(
                 )
                 .await
         }
-        (None, Some(handle)) => {
+        (None, Some(branch_edit), None) => {
+            manager
+                .send_prompt_linked_branch_editing(
+                    &state.db,
+                    &params.connection_id,
+                    params.blocks,
+                    params.folder_id,
+                    params.conversation_id,
+                    params.client_message_id,
+                    branch_edit,
+                )
+                .await
+        }
+        (None, None, Some(handle)) => {
             manager
                 .send_prompt_by_handle(
                     &state.db,
@@ -245,7 +263,7 @@ pub async fn acp_prompt(
                 )
                 .await
         }
-        (None, None) => {
+        (None, None, None) => {
             manager
                 .send_prompt_linked_with_message_id(
                     &state.db,
@@ -634,6 +652,64 @@ pub async fn acp_fork(
                 _ => AppCommandError::task_execution_failed(message),
             }
         })?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpGetConversationBranchesParams {
+    pub conversation_id: i32,
+}
+
+pub async fn acp_get_conversation_branches(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpGetConversationBranchesParams>,
+) -> Result<
+    Json<crate::db::service::conversation_branch_service::ConversationBranchState>,
+    AppCommandError,
+> {
+    let result = acp_commands::acp_get_conversation_branches_core(
+        &state.connection_manager,
+        &state.db,
+        params.conversation_id,
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSwitchConversationBranchParams {
+    pub conversation_id: i32,
+    pub branch_id: String,
+    #[serde(default)]
+    pub connection_id: Option<String>,
+}
+
+pub async fn acp_switch_conversation_branch(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpSwitchConversationBranchParams>,
+) -> Result<
+    Json<crate::db::service::conversation_branch_service::ConversationBranchState>,
+    AppCommandError,
+> {
+    let result = acp_commands::acp_switch_conversation_branch_core(
+        &state.connection_manager,
+        &state.db,
+        params.conversation_id,
+        &params.branch_id,
+        params.connection_id.as_deref(),
+    )
+    .await
+    .map_err(|e| {
+        let message = e.to_string();
+        match e {
+            AcpError::TurnInProgress => AppCommandError::new(AppErrorCode::TurnInProgress, message),
+            AcpError::RewindRefused(_) => AppCommandError::new(AppErrorCode::InvalidInput, message),
+            _ => AppCommandError::task_execution_failed(message),
+        }
+    })?;
     Ok(Json(result))
 }
 

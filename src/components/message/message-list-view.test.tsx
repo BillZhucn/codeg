@@ -7,8 +7,10 @@ import {
   dedupeCompactionItems,
   extractDelegationSources,
   extractMessageDelegationSources,
+  findBranchSwitcherForTurn,
   groupDelegationSources,
   hoistedCompaction,
+  isBranchEditableUserTurn,
   isEditableUserTurn,
   isForkPointUnnamed,
   markThreadTail,
@@ -25,7 +27,7 @@ import type {
   AdaptedToolCallPart,
 } from "@/lib/adapters/ai-elements-adapter"
 import { buildDelegationStatusIndex } from "@/lib/delegation-status-index"
-import type { MessageTurn } from "@/lib/types"
+import type { BranchSwitcherInfo, MessageTurn } from "@/lib/types"
 
 function turn(id: string): MessageTurn {
   return { id, role: "assistant", blocks: [], timestamp: "" }
@@ -971,6 +973,250 @@ describe("isEditableUserTurn", () => {
   it("withholds assistant turns", () => {
     expect(isEditableUserTurn(turn("turn-1"), null)).toBe(false)
     expect(isEditableUserTurn(null, null)).toBe(false)
+  })
+})
+
+describe("isBranchEditableUserTurn", () => {
+  const userEntry = (
+    id: string,
+    opts?: { phase?: "persisted" | "local" | "optimistic"; agentId?: string }
+  ) => ({
+    turn: {
+      id,
+      role: "user" as const,
+      blocks: [{ type: "text" as const, text: "hello" }],
+      timestamp: "",
+      ...(opts?.agentId ? { agent_message_id: opts.agentId } : {}),
+    },
+    ...(opts?.phase ? { phase: opts.phase } : {}),
+  })
+
+  const assistantEntry = (
+    id: string,
+    opts?: {
+      phase?: "persisted" | "local" | "streaming"
+      agentId?: string
+      sourceTurnId?: string
+      text?: string
+    }
+  ) => ({
+    turn: {
+      id,
+      role: "assistant" as const,
+      blocks:
+        opts?.text !== undefined
+          ? opts.text
+            ? [{ type: "text" as const, text: opts.text }]
+            : []
+          : [{ type: "text" as const, text: "reply" }],
+      timestamp: "",
+      ...(opts?.agentId ? { agent_message_id: opts.agentId } : {}),
+      ...(opts?.sourceTurnId ? { source_turn_id: opts.sourceTurnId } : {}),
+    },
+    ...(opts?.phase ? { phase: opts.phase } : {}),
+  })
+
+  it("allows editing turn 0 once sent across supported agents unless optimistic or unsupported", () => {
+    const turns = [userEntry("turn-0")]
+    expect(isBranchEditableUserTurn(turns, 0, "claude_code", true)).toBe(true)
+    expect(isBranchEditableUserTurn(turns, 0, "codex", true)).toBe(true)
+    expect(isBranchEditableUserTurn(turns, 0, "deepseek", true)).toBe(true)
+    expect(isBranchEditableUserTurn(turns, 0, "antigravity", true)).toBe(true)
+    expect(isBranchEditableUserTurn(turns, 0, "grok", true)).toBe(false)
+    expect(
+      isBranchEditableUserTurn(
+        [userEntry("optimistic-0", { phase: "optimistic" })],
+        0,
+        "claude_code",
+        true
+      )
+    ).toBe(false)
+  })
+
+  it("requires a non-live preceding assistant turn with agent_message_id for Antigravity", () => {
+    const unnamed = [
+      userEntry("agy-0"),
+      assistantEntry("agy-1"),
+      userEntry("agy-2"),
+    ]
+    expect(isBranchEditableUserTurn(unnamed, 2, "antigravity", false)).toBe(
+      false
+    )
+
+    const live = [
+      userEntry("agy-0"),
+      assistantEntry("live-1", { agentId: "step-1" }),
+      userEntry("agy-2"),
+    ]
+    expect(isBranchEditableUserTurn(live, 2, "antigravity", false)).toBe(false)
+
+    const streaming = [
+      userEntry("agy-0"),
+      assistantEntry("agy-1", { phase: "streaming", agentId: "step-1" }),
+      userEntry("agy-2"),
+    ]
+    expect(isBranchEditableUserTurn(streaming, 2, "antigravity", false)).toBe(
+      false
+    )
+
+    const named = [
+      userEntry("agy-0"),
+      assistantEntry("agy-1", { agentId: "step-1" }),
+      userEntry("agy-2"),
+    ]
+    expect(isBranchEditableUserTurn(named, 2, "antigravity", false)).toBe(true)
+
+    const backfilledLive = [
+      userEntry("optimistic-0", { phase: "local" }),
+      assistantEntry("live-1", {
+        phase: "local",
+        sourceTurnId: "agy-1",
+        agentId: "step-1",
+      }),
+      userEntry("optimistic-2", { phase: "local" }),
+    ]
+    expect(
+      isBranchEditableUserTurn(backfilledLive, 2, "antigravity", false)
+    ).toBe(true)
+  })
+
+  it("allows text-backed settled preceding assistant turns on Claude Code, Codex, and DeepSeek", () => {
+    const withTextOnly = [
+      userEntry("turn-0"),
+      assistantEntry("turn-1", { text: "settled reply" }),
+      userEntry("turn-2"),
+    ]
+    expect(
+      isBranchEditableUserTurn(withTextOnly, 2, "claude_code", false)
+    ).toBe(true)
+    expect(isBranchEditableUserTurn(withTextOnly, 2, "codex", false)).toBe(true)
+    expect(isBranchEditableUserTurn(withTextOnly, 2, "deepseek", false)).toBe(
+      true
+    )
+
+    const emptyReply = [
+      userEntry("turn-0"),
+      assistantEntry("turn-1", { text: "" }),
+      userEntry("turn-2"),
+    ]
+    expect(isBranchEditableUserTurn(emptyReply, 2, "claude_code", false)).toBe(
+      false
+    )
+  })
+})
+
+describe("findBranchSwitcherForTurn", () => {
+  const userTurnWith = (
+    id: string,
+    agentMessageId?: string | null,
+    sourceTurnId?: string | null
+  ): MessageTurn => ({
+    id,
+    role: "user",
+    blocks: [{ type: "text", text: "msg" }],
+    timestamp: "",
+    ...(agentMessageId !== undefined
+      ? { agent_message_id: agentMessageId }
+      : {}),
+    ...(sourceTurnId !== undefined ? { source_turn_id: sourceTurnId } : {}),
+  })
+
+  const makeSwitcher = (
+    overrides: Partial<BranchSwitcherInfo>
+  ): BranchSwitcherInfo => ({
+    forkUserIndex: 0,
+    turnId: "turn-0",
+    agentMessageId: "uuid-0",
+    currentIndex: 0,
+    total: 2,
+    versions: [
+      {
+        branchId: "b-root",
+        externalId: "s1",
+        labelPreview: "orig",
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        branchId: "b-2",
+        externalId: "s2",
+        labelPreview: "edited",
+        createdAt: "2026-01-01T00:01:00Z",
+      },
+    ],
+    ...overrides,
+  })
+
+  it("matches by agentMessageId even in paged windows, then by turnId, and positional index only at offset 0", () => {
+    const switchers = [
+      makeSwitcher({
+        forkUserIndex: 5,
+        turnId: "turn-10",
+        agentMessageId: "uuid-5",
+      }),
+      makeSwitcher({
+        forkUserIndex: 0,
+        turnId: "turn-0",
+        agentMessageId: null,
+      }),
+    ]
+
+    // Windowed detail shifts positional turnId ("turn-0") while agentMessageId stays stable.
+    expect(
+      findBranchSwitcherForTurn(
+        switchers,
+        userTurnWith("turn-0", "uuid-5"),
+        0,
+        8
+      )?.forkUserIndex
+    ).toBe(5)
+
+    // Antigravity turn without agent_message_id matches by turnId or backfilled source_turn_id.
+    expect(
+      findBranchSwitcherForTurn(switchers, userTurnWith("turn-0", null), 0, 0)
+        ?.forkUserIndex
+    ).toBe(0)
+    expect(
+      findBranchSwitcherForTurn(
+        switchers,
+        userTurnWith("optimistic-0", null, "turn-0"),
+        0,
+        8
+      )?.forkUserIndex
+    ).toBe(0)
+
+    // Conflicting agent_message_id never falls back to a coincidental turnId match.
+    expect(
+      findBranchSwitcherForTurn(
+        [
+          makeSwitcher({
+            forkUserIndex: 0,
+            turnId: "turn-0",
+            agentMessageId: "uuid-other",
+          }),
+        ],
+        userTurnWith("turn-0", "uuid-mine"),
+        0,
+        8
+      )
+    ).toBeUndefined()
+
+    // Optimistic turn without turnId/agentMessageId matches forkUserIndex only at offset 0.
+    expect(
+      findBranchSwitcherForTurn(
+        switchers,
+        userTurnWith("optimistic-9", null),
+        5,
+        0
+      )?.forkUserIndex
+    ).toBe(5)
+    expect(
+      findBranchSwitcherForTurn(
+        switchers,
+        userTurnWith("optimistic-9", null),
+        5,
+        10
+      )
+    ).toBeUndefined()
   })
 })
 

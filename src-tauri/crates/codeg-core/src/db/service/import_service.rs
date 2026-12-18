@@ -8,7 +8,7 @@ use sea_orm::{
 
 use crate::db::entities::conversation;
 use crate::db::error::DbError;
-use crate::db::service::{agent_setting_service, conversation_service};
+use crate::db::service::{agent_setting_service, conversation_branch_service, conversation_service};
 use crate::models::{AgentType, ConversationSummary, ImportResult};
 use crate::parsers::{
     build_agent_parser, normalize_path_for_matching, path_eq_for_matching, AgentEnv, AgentEnvs,
@@ -175,15 +175,18 @@ pub async fn import_summaries(
     let mut skipped = 0u32;
     let mut restored = 0u32;
     let mut updated_ids: Vec<i32> = Vec::new();
+    let hidden_branches = conversation_branch_service::load_all_hidden_branch_sessions(conn).await?;
 
     for (agent_type, summary) in items {
-        match import_one(
+        match import_one_with_pass(
             conn,
             folder_id,
             agent_type,
             summary,
             deleted,
             counted_elsewhere,
+            &hidden_branches,
+            ImportPass::ExplicitSelection,
         )
         .await?
         {
@@ -221,15 +224,28 @@ pub async fn import_summaries_resilient(
     let mut restored = 0u32;
     let mut failed = 0u32;
     let mut updated_ids: Vec<i32> = Vec::new();
+    let hidden_branches = match conversation_branch_service::load_all_hidden_branch_sessions(conn).await {
+        Ok(set) => set,
+        Err(e) => {
+            tracing::warn!(
+                target: "codeg_lib::db::service::import_service",
+                error = %e,
+                "failed to load hidden branch sessions before resilient import"
+            );
+            HashSet::new()
+        }
+    };
 
     for (agent_type, summary) in items {
-        match import_one(
+        match import_one_with_pass(
             conn,
             folder_id,
             agent_type,
             summary,
             deleted,
             counted_elsewhere,
+            &hidden_branches,
+            ImportPass::ExplicitSelection,
         )
         .await
         {
@@ -287,6 +303,8 @@ pub async fn import_local_conversations(
     let counted_elsewhere =
         claude_sessions_counted_elsewhere(conn, &crate::paths::codeg_acp_transcripts_root())
             .await?;
+    let hidden_branches =
+        conversation_branch_service::load_all_hidden_branch_sessions(conn).await?;
     let empty_live = HashSet::new();
     import_summaries_with_pass(
         conn,
@@ -294,6 +312,7 @@ pub async fn import_local_conversations(
         &matched,
         DeletedPolicy::Skip,
         &counted_elsewhere,
+        &hidden_branches,
         ImportPass::BackgroundSync {
             active_live_sessions: &empty_live,
         },
@@ -367,6 +386,8 @@ pub async fn auto_sync_summaries_for_folders(
     let counted_elsewhere =
         claude_sessions_counted_elsewhere(conn, &crate::paths::codeg_acp_transcripts_root())
             .await?;
+    let hidden_branches =
+        conversation_branch_service::load_all_hidden_branch_sessions(conn).await?;
     let pass = ImportPass::BackgroundSync {
         active_live_sessions,
     };
@@ -380,6 +401,7 @@ pub async fn auto_sync_summaries_for_folders(
             summary,
             DeletedPolicy::Skip,
             &counted_elsewhere,
+            &hidden_branches,
             pass,
         )
         .await
@@ -458,6 +480,7 @@ async fn import_summaries_with_pass(
     items: &[(AgentType, ConversationSummary)],
     deleted: DeletedPolicy,
     counted_elsewhere: &HashSet<String>,
+    hidden_branches: &HashSet<(String, String)>,
     pass: ImportPass<'_>,
 ) -> Result<(ImportResult, Vec<i32>), DbError> {
     let mut imported = 0u32;
@@ -474,6 +497,7 @@ async fn import_summaries_with_pass(
             summary,
             deleted,
             counted_elsewhere,
+            hidden_branches,
             pass,
         )
         .await?
@@ -728,6 +752,7 @@ pub async fn sync_imported_sessions(
 /// [`DeletedPolicy`]), and only then refreshed like any other existing row.
 /// `counted_elsewhere` holds the Claude Code sessions other conversations
 /// already count ([`claude_sessions_counted_elsewhere`]).
+#[cfg(test)]
 async fn import_one(
     conn: &DatabaseConnection,
     folder_id: i32,
@@ -736,6 +761,7 @@ async fn import_one(
     deleted: DeletedPolicy,
     counted_elsewhere: &HashSet<String>,
 ) -> Result<ImportOutcome, DbError> {
+    let empty_hidden = HashSet::new();
     import_one_with_pass(
         conn,
         folder_id,
@@ -743,11 +769,13 @@ async fn import_one(
         summary,
         deleted,
         counted_elsewhere,
+        &empty_hidden,
         ImportPass::ExplicitSelection,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn import_one_with_pass(
     conn: &DatabaseConnection,
     folder_id: i32,
@@ -755,6 +783,7 @@ async fn import_one_with_pass(
     summary: &ConversationSummary,
     deleted: DeletedPolicy,
     counted_elsewhere: &HashSet<String>,
+    hidden_branches: &HashSet<(String, String)>,
     pass: ImportPass<'_>,
 ) -> Result<ImportOutcome, DbError> {
     let at_str = agent_type_db_str(agent_type);
@@ -764,6 +793,10 @@ async fn import_one_with_pass(
         .filter(conversation::Column::AgentType.eq(&at_str))
         .one(conn)
         .await?;
+
+    if exists.is_none() && hidden_branches.contains(&(at_str.clone(), summary.id.clone())) {
+        return Ok(ImportOutcome::Skipped);
+    }
 
     // A session another agent's live conversation already counts is not added
     // under this agent — neither as a new row nor by bringing back a deleted
@@ -2469,5 +2502,62 @@ mod tests {
             .await
             .expect("already done");
         assert_eq!(third, None);
+    }
+
+    #[tokio::test]
+    async fn auto_sync_summaries_for_folders_skips_hidden_edit_branch_sessions() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-autosync-branches").await;
+        let conv = conversation_service::create(
+            &db.conn,
+            folder,
+            AgentType::ClaudeCode,
+            Some("Chat".to_string()),
+            None,
+        )
+        .await
+        .expect("create conv");
+        conversation_service::bind_external_id(&db.conn, conv.id, "branch-active", &[])
+            .await
+            .expect("bind");
+
+        let tree = conversation_branch_service::record_edit_branch(
+            None,
+            "claude_code",
+            "branch-hidden-old",
+            "branch-active",
+            0,
+            Some("orig".into()),
+            Some("edited".into()),
+            Utc::now(),
+        );
+        conversation_branch_service::save_tree(&db.conn, conv.id, &tree)
+            .await
+            .expect("save branch tree");
+
+        let mut hidden_summary = summary("branch-hidden-old", Some("Old Branch"));
+        hidden_summary.folder_path = Some("/tmp/codeg-autosync-branches".to_string());
+        hidden_summary.message_count = 4;
+
+        let result = auto_sync_summaries_for_folders(
+            &db.conn,
+            &[(folder, "/tmp/codeg-autosync-branches".to_string())],
+            &[(AgentType::ClaudeCode, hidden_summary)],
+            &HashSet::new(),
+        )
+        .await
+        .expect("auto sync");
+
+        assert_eq!(result.imported, 0);
+        assert_eq!(result.skipped, 1);
+        assert_eq!(
+            conversation::Entity::find()
+                .filter(conversation::Column::ExternalId.eq("branch-hidden-old"))
+                .one(&db.conn)
+                .await
+                .expect("query"),
+            None,
+            "hidden edit branch session on disk must never be re-imported"
+        );
     }
 }

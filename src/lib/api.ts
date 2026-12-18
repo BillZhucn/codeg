@@ -45,6 +45,9 @@ import type {
   AssistantInfo,
   AskAnswerOutcome,
   AskPlanDecision,
+  BranchSwitcherInfo,
+  BranchVersionOption,
+  ConversationBranchState,
   ConversationTarget,
   DispatchInfo,
   DispatchMode,
@@ -56,6 +59,7 @@ import type {
   PersonalAgentSnapshot,
   PersonalAgentApplied,
   PersonalAgentOutputDoc,
+  PromptBranchEditTarget,
   RosterAct,
   RosterEntry,
   StepLine,
@@ -444,6 +448,13 @@ export function stripUploadedImagePayloads(
  *  admits the prompt in the same step ("edit and resend", claude-agent-acp
  *  0.112.0 / codex-acp 2.12.0; see `crate::acp::rewind`). The message is
  *  named by the agent's id for it and checked by its text. */
+export type {
+  BranchSwitcherInfo,
+  BranchVersionOption,
+  ConversationBranchState,
+  PromptBranchEditTarget,
+}
+
 export interface PromptRewindTarget {
   agentMessageId: string
   text: string
@@ -454,7 +465,7 @@ export interface PromptRewindTarget {
  * `admitted`, `rerouted` (admitted but not consumed — queue the handle) or
  * `denied` (an extension refused; nothing changed). The rejections are the
  * ones `acpPrompt` documents. `promptHandle` sends a queued admission instead
- * of `blocks`; it cannot ride with `rewind`.
+ * of `blocks`; it cannot ride with `rewind` or `branchEdit`.
  */
 export async function acpPromptOutcome(
   connectionId: string,
@@ -464,6 +475,7 @@ export async function acpPromptOutcome(
     conversationId?: number | null
     clientMessageId?: string | null
     rewind?: PromptRewindTarget | null
+    branchEdit?: PromptBranchEditTarget | null
     promptHandle?: PromptHandle | null
   } = {}
 ): Promise<PromptSendOutcome> {
@@ -482,6 +494,7 @@ export async function acpPromptOutcome(
         conversationId: opts.conversationId ?? null,
         clientMessageId: opts.clientMessageId ?? null,
         ...(opts.rewind ? { rewind: opts.rewind } : {}),
+        ...(opts.branchEdit ? { branchEdit: opts.branchEdit } : {}),
         ...(opts.promptHandle ? { promptHandle: opts.promptHandle } : {}),
       },
       { timeoutMs: 120_000 }
@@ -506,13 +519,15 @@ export async function acpPrompt(
   folderId: number | null = null,
   conversationId: number | null = null,
   clientMessageId: string | null = null,
-  rewind: PromptRewindTarget | null = null
+  rewind: PromptRewindTarget | null = null,
+  branchEdit: PromptBranchEditTarget | null = null
 ): Promise<void> {
   const outcome = await acpPromptOutcome(connectionId, blocks, {
     folderId,
     conversationId,
     clientMessageId,
     rewind,
+    branchEdit,
   })
   admittedOrThrow(outcome)
 }
@@ -586,6 +601,35 @@ export async function acpFork(
     // A fork is serialized with prompts on the backend: it returns
     // TurnInProgress while a turn is in flight. Surface it as TurnBusyError so
     // callers can treat it as transient (re-queue) rather than a fork failure.
+    if (isTurnInProgressRejection(e)) throw new TurnBusyError()
+    throw e
+  }
+}
+
+export async function acpGetConversationBranches(
+  conversationId: number
+): Promise<ConversationBranchState> {
+  return getTransport().call("acp_get_conversation_branches", {
+    conversationId,
+  })
+}
+
+export async function acpSwitchConversationBranch(
+  conversationId: number,
+  branchId: string,
+  connectionId?: string | null
+): Promise<ConversationBranchState> {
+  try {
+    return await getTransport().call(
+      "acp_switch_conversation_branch",
+      {
+        conversationId,
+        branchId,
+        connectionId: connectionId ?? null,
+      },
+      { timeoutMs: 120_000 }
+    )
+  } catch (e) {
     if (isTurnInProgressRejection(e)) throw new TurnBusyError()
     throw e
   }

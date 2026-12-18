@@ -53,6 +53,7 @@ import {
   acpGetSessionSnapshot,
   acpFindConnectionForConversation,
   openSettingsWindow,
+  type PromptBranchEditTarget,
   type PromptRewindTarget,
 } from "@/lib/api"
 import { denormalizeSnapshot } from "@/lib/snapshot-denormalize"
@@ -377,6 +378,9 @@ export interface ConnectionState {
   /** Whether a sent message can be edited and resent in place
    *  (`_session/rewind`; see the `rewind_supported` event). */
   supportsRewind: boolean
+  /** Whether a sent message can branch losslessly (`< 1 / 2 >`;
+   *  see the `branch_edit_supported` event). */
+  supportsBranchEdit: boolean
   selectorsReady: boolean
   /**
    * The composer's pending mode pick on this connection (codeg#1179): a mode
@@ -906,6 +910,11 @@ type Action =
     }
   | {
       type: "REWIND_SUPPORTED"
+      contextKey: string
+      supported: boolean
+    }
+  | {
+      type: "BRANCH_EDIT_SUPPORTED"
       contextKey: string
       supported: boolean
     }
@@ -2261,6 +2270,7 @@ function connectionsReducer(
         },
         supportsFork: false,
         supportsRewind: false,
+        supportsBranchEdit: false,
         selectorsReady: false,
         sessionId: null,
         modes: null,
@@ -2330,6 +2340,7 @@ function connectionsReducer(
         },
         supportsFork: false,
         supportsRewind: false,
+        supportsBranchEdit: false,
         selectorsReady: true,
         sessionId: null,
         modes: null,
@@ -2406,6 +2417,8 @@ function connectionsReducer(
         action.patch.supportsFork || current.supportsFork
       const mergedSupportsRewind =
         action.patch.supportsRewind || current.supportsRewind
+      const mergedSupportsBranchEdit =
+        (action.patch.supportsBranchEdit ?? false) || current.supportsBranchEdit
       // Fill-null like `modes`: set once per connection, by an event a
       // refresh may have missed.
       const mergedUsageReportId =
@@ -2480,6 +2493,7 @@ function connectionsReducer(
           mergedSelectorsReady === current.selectorsReady &&
           mergedSupportsFork === current.supportsFork &&
           mergedSupportsRewind === current.supportsRewind &&
+          mergedSupportsBranchEdit === current.supportsBranchEdit &&
           mergedUsageReportId === (current.usageReportId ?? null) &&
           mergedModes === current.modes &&
           mergedConfigOptions === current.configOptions &&
@@ -2502,6 +2516,7 @@ function connectionsReducer(
           selectorsReady: mergedSelectorsReady,
           supportsFork: mergedSupportsFork,
           supportsRewind: mergedSupportsRewind,
+          supportsBranchEdit: mergedSupportsBranchEdit,
           usageReportId: mergedUsageReportId,
           hasPrompted: mergedHasPrompted,
           sessionFailures: mergedSessionFailures,
@@ -2566,6 +2581,7 @@ function connectionsReducer(
         composerModeId: action.patch.composerModeId,
         supportsFork: mergedSupportsFork,
         supportsRewind: mergedSupportsRewind,
+        supportsBranchEdit: mergedSupportsBranchEdit,
         usageReportId: mergedUsageReportId,
         hasPrompted: mergedHasPrompted,
         // Staleness is a current-state field (like status): apply the snapshot's
@@ -3371,6 +3387,18 @@ function connectionsReducer(
       return next
     }
 
+    case "BRANCH_EDIT_SUPPORTED": {
+      const conn = state.get(action.contextKey)
+      if (!conn) return state
+      if (conn.supportsBranchEdit === action.supported) return state
+      const next = new Map(state)
+      next.set(action.contextKey, {
+        ...conn,
+        supportsBranchEdit: action.supported,
+      })
+      return next
+    }
+
     case "COMPOSER_MODE_CHANGED": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
@@ -3950,8 +3978,9 @@ export interface AcpActionsValue {
       conversationId?: number | null
       clientMessageId?: string | null
       rewind?: PromptRewindTarget | null
+      branchEdit?: PromptBranchEditTarget | null
       /** A held prompt (plan §7.3): the backend sends what it holds for this
-       *  handle; `blocks` are not sent. Never with `rewind`. */
+       *  handle; `blocks` are not sent. Never with `rewind` or `branchEdit`. */
       promptHandle?: PromptHandle | null
       /** Called right before the prompt goes to the backend (after the
        *  selector changes it waits for): from then on a stop reaches its
@@ -6636,6 +6665,14 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           flushStreamingQueue(contextKey)
           dispatch({
             type: "REWIND_SUPPORTED",
+            contextKey,
+            supported: e.supported,
+          })
+          break
+        case "branch_edit_supported":
+          flushStreamingQueue(contextKey)
+          dispatch({
+            type: "BRANCH_EDIT_SUPPORTED",
             contextKey,
             supported: e.supported,
           })
@@ -9332,6 +9369,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         conversationId?: number | null
         clientMessageId?: string | null
         rewind?: PromptRewindTarget | null
+        branchEdit?: PromptBranchEditTarget | null
         promptHandle?: PromptHandle | null
         onDispatch?: () => void
       }
@@ -9348,8 +9386,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // connection to send it on (a reconnect removed it meanwhile).
       if (!conn) {
         // An edited message must know it did not go out: its caller would
-        // otherwise cut the view for a rewind that never happened.
-        if (opts?.rewind) throw new Error("The connection is gone; try again")
+        // otherwise cut the view for a rewind/branch edit that never happened.
+        if (opts?.rewind || opts?.branchEdit) {
+          throw new Error("The connection is gone; try again")
+        }
         return false
       }
       lastActivityRef.current.set(contextKey, Date.now())

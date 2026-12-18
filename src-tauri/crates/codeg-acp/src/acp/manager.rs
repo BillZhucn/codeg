@@ -33,7 +33,7 @@ use crate::acp::types::{
     ForkResultInfo, PermissionAnswerOrigin, PromptCapabilitiesInfo, PromptInputBlock,
 };
 use crate::db::entities::conversation::{self, ConversationKind, ConversationStatus};
-use crate::db::service::conversation_service;
+use crate::db::service::{conversation_branch_service, conversation_service};
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
 use crate::acp::emit::{emit_with_state, emit_with_state_gated};
@@ -1782,6 +1782,36 @@ impl ConnectionManager {
                 .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))?;
             (conn.cmd_tx.clone(), conn.state.clone())
         };
+        Self::send_prompt_gated_on(
+            cmd_tx,
+            state_arc,
+            conn_id,
+            blocks,
+            user_message,
+            internal_suffix,
+            reply_token,
+            receipt,
+            hold_token,
+            extras,
+            admission,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_prompt_gated_on(
+        cmd_tx: tokio::sync::mpsc::Sender<ConnectionCommand>,
+        state_arc: Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
+        conn_id: &str,
+        blocks: Vec<PromptInputBlock>,
+        user_message: Option<(String, Vec<crate::acp::UserMessageBlock>)>,
+        internal_suffix: Vec<PromptInputBlock>,
+        reply_token: Option<String>,
+        receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
+        hold_token: Option<&str>,
+        extras: PromptExtras,
+        admission: Option<&PromptAdmission>,
+    ) -> Result<(), SendGateError> {
         // Concurrency gate: reject a second prompt while a turn is already in
         // flight on this connection. Reserve channel capacity FIRST — that
         // `reserve().await` is the only point that can block or be cancelled.
@@ -2150,6 +2180,7 @@ impl ConnectionManager {
             None,
             None,
             None,
+            None,
             source,
             None,
         )
@@ -2210,6 +2241,7 @@ impl ConnectionManager {
             None,
             None,
             None,
+            None,
             source,
             Some(prompt_admission::PreparedSend {
                 admission: admitted,
@@ -2241,6 +2273,7 @@ impl ConnectionManager {
             None,
             Vec::new(),
             reply_token,
+            None,
             None,
             None,
             PromptSource::assistant(),
@@ -2280,6 +2313,7 @@ impl ConnectionManager {
             None,
             Some(receipt),
             None,
+            None,
             source,
             None,
         )
@@ -2316,6 +2350,7 @@ impl ConnectionManager {
             None,
             None,
             None,
+            None,
             source,
             None,
         )
@@ -2326,6 +2361,7 @@ impl ConnectionManager {
     /// the personal agent's first round of a dispatched session, whose
     /// `UserMessage` it knows its own turn by (`personal_agent::guide`).
     #[allow(clippy::too_many_arguments)]
+    #[codeg_macros::boxed_async]
     pub async fn send_prompt_linked_with_suffix_as(
         &self,
         db: &AppDatabase,
@@ -2348,6 +2384,7 @@ impl ConnectionManager {
             None,
             None,
             None,
+            None,
             PromptSource::assistant(),
             None,
         )
@@ -2355,6 +2392,7 @@ impl ConnectionManager {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[codeg_macros::boxed_async]
     async fn send_prompt_linked_full(
         &self,
         db: &AppDatabase,
@@ -2370,6 +2408,8 @@ impl ConnectionManager {
         // An edited message's rewind, done in the same step as its admission
         // (see `send_prompt_linked_rewinding`).
         rewind: Option<crate::acp::rewind::RewindTarget>,
+        // A lossless branching edit (`< 1 / 2 >`), mutually exclusive with `rewind`.
+        branch_edit: Option<crate::acp::edit_branch::BranchEditTarget>,
         // Who sends it, for the extensions' admission (plan §7.3).
         source: PromptSource,
         // An admission already made — a one-shot handle's, resolved by
@@ -2412,6 +2452,11 @@ impl ConnectionManager {
         if delegation.is_some() && conversation_id.is_some() {
             return Err(AcpError::protocol(
                 "delegation link is incompatible with caller-supplied conversation_id".to_string(),
+            ));
+        }
+        if rewind.is_some() && branch_edit.is_some() {
+            return Err(AcpError::protocol(
+                "a prompt cannot carry both rewind and branch_edit".to_string(),
             ));
         }
 
@@ -2490,6 +2535,28 @@ impl ConnectionManager {
                 .await;
             }
         }
+
+        // Pre-run `session.open.before` (reason `fork`) before taking `prompt_lock`
+        // when editing a message via branching.
+        let branch_fork_launch = if branch_edit.is_some() {
+            if crate::acp::ext_launch::runs_fork_open() {
+                let state_for_hook = {
+                    let connections = self.connections.lock().await;
+                    connections
+                        .get(conn_id)
+                        .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))?
+                        .state
+                        .clone()
+                };
+                Some(Box::pin(crate::acp::ext_launch::open_fork(conn_id, &state_for_hook)).await?)
+            } else {
+                Some(crate::acp::ext_launch::LaunchExtensions::for_purpose(
+                    crate::acp::ext_launch::LaunchPurpose::Session,
+                ))
+            }
+        } else {
+            None
+        };
 
         // Acquire the per-connection prompt lock for the entire link-check
         // + DB write + emit + cmd_tx.send sequence. Two concurrent prompts
@@ -2609,7 +2676,7 @@ impl ConnectionManager {
             // (extensions off): the rejection it always was. An edited
             // message is not kept — a handle sends a plain prompt and would
             // lose the rewind — and is refused as it always was.
-            if rewind.is_none() {
+            if rewind.is_none() && branch_edit.is_none() {
                 if let Some(reroute) = prompt_admission::reroute_prompt(
                     admission.take(),
                     conn_id,
@@ -2761,6 +2828,493 @@ impl ConnectionManager {
                 Some(token)
             }
         };
+
+        if let Some(target) = branch_edit.as_ref() {
+            if !already_linked && conversation_id.is_none() {
+                return Err(AcpError::protocol(
+                    "Editing a message requires its conversation".to_string(),
+                ));
+            }
+            if delegation.is_some() {
+                return Err(AcpError::protocol(
+                    "Editing a message is not available for a delegated prompt".to_string(),
+                ));
+            }
+            if !already_linked {
+                let row_id = conversation_id.unwrap_or_default();
+                let row = conversation_service::get_by_id(&db.conn, row_id)
+                    .await
+                    .map_err(|e| AcpError::protocol(e.to_string()))?;
+                let session = state_arc.read().await.external_id.clone();
+                if session.is_none() || row.external_id != session {
+                    return Err(AcpError::protocol(
+                        "This conversation is not the session the agent is running; \
+                         reopen it and edit the message again"
+                            .to_string(),
+                    ));
+                }
+            }
+            if let Some(admitted) = admission.as_ref() {
+                let stopped =
+                    prompt_admission::stopped_since_admitted(admitted, &*state_arc.read().await);
+                if stopped {
+                    let mut denial = prompt_admission::stopped_denial();
+                    if let Some(reservation) = reservation.as_mut() {
+                        if let Some(original) = reservation.original().map(<[_]>::to_vec) {
+                            denial.original =
+                                Some(prompt_admission::denied_original(&original).await);
+                        }
+                        reservation.consume();
+                    }
+                    return Ok(PromptSendOutcome::Denied(denial));
+                }
+            }
+            let (cmd_tx, target_conv_id, supported, agent_version, state_ext) = {
+                let connections = self.connections.lock().await;
+                let conn = connections
+                    .get(conn_id)
+                    .ok_or_else(|| AcpError::ConnectionNotFound(conn_id.into()))?;
+                let s = conn.state.read().await;
+                (
+                    conn.cmd_tx.clone(),
+                    bound_conversation_id
+                        .or(conversation_id)
+                        .or(s.conversation_id)
+                        .or(s.selection_conversation_id),
+                    s.branch_edit_supported,
+                    s.agent_info.as_ref().map(|(_, v)| v.clone()),
+                    s.external_id.clone(),
+                )
+            };
+            if !supported {
+                return Err(AcpError::protocol(
+                    "This agent does not support editing a sent message".to_string(),
+                ));
+            }
+            let target_conv_id = target_conv_id.ok_or_else(|| {
+                AcpError::protocol("Editing a message requires a saved conversation".to_string())
+            })?;
+            let (display_detail, _) = Box::pin(
+                crate::commands::conversation_ops::get_folder_conversation_with_text(
+                    &db.conn,
+                    target_conv_id,
+                    crate::parsers::codex::CodexText::Display,
+                ),
+            )
+            .await
+            .map_err(|e| {
+                AcpError::protocol(format!(
+                    "Cannot read the conversation to locate the message to edit: {e}"
+                ))
+            })?;
+            let fork_detail_turns = if agent_type == AgentType::Codex
+                && display_detail
+                    .turns
+                    .iter()
+                    .filter(|t| matches!(t.role, crate::models::message::TurnRole::User))
+                    .count()
+                    > 1
+            {
+                Some(
+                    Box::pin(
+                        crate::commands::conversation_ops::get_folder_conversation_with_text(
+                            &db.conn,
+                            target_conv_id,
+                            crate::parsers::codex::CodexText::Fork,
+                        ),
+                    )
+                    .await
+                    .map_err(|e| {
+                        AcpError::protocol(format!(
+                            "Cannot read the conversation to resolve the edit fork point: {e}"
+                        ))
+                    })?
+                    .0
+                    .turns,
+                )
+            } else {
+                None
+            };
+            let plan = crate::acp::edit_branch::resolve_branch_edit_plan(
+                &display_detail.turns,
+                fork_detail_turns.as_deref(),
+                target,
+                agent_type,
+                agent_version.as_deref(),
+            )?;
+
+            let current_ext_id = state_ext
+                .or(display_detail.summary.external_id.clone())
+                .ok_or_else(|| {
+                    AcpError::protocol(
+                        "Editing a message requires an active agent session".to_string(),
+                    )
+                })?;
+
+            let committed_launch =
+                crate::acp::ext_launch::commit_fork(branch_fork_launch.expect("built above"))?;
+            admission_in_flight =
+                prompt_admission::hold_admitted(admission.as_ref()).map_err(AcpError::from)?;
+            let token = client_message_id
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| format!("rewind-{}", uuid::Uuid::new_v4()));
+
+            let permit = cmd_tx
+                .reserve()
+                .await
+                .map_err(|_| AcpError::ProcessExited)?;
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let (persist_gate_tx, persist_gate_rx) = tokio::sync::oneshot::channel();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            {
+                let mut s = state_arc.write().await;
+                if admission
+                    .as_ref()
+                    .is_some_and(|admitted| prompt_admission::stopped_since_admitted(admitted, &s))
+                {
+                    drop(admission_in_flight);
+                    let mut denial = prompt_admission::stopped_denial();
+                    if let Some(reservation) = reservation.as_mut() {
+                        if let Some(original) = reservation.original().map(<[_]>::to_vec) {
+                            denial.original =
+                                Some(prompt_admission::denied_original(&original).await);
+                        }
+                        reservation.consume();
+                    }
+                    return Ok(PromptSendOutcome::Denied(denial));
+                }
+                s.rewind_hold = Some(crate::acp::rewind::RewindHold::new(token.clone()));
+                let cmd = match &plan {
+                    crate::acp::edit_branch::BranchEditPlan::NewSession { .. } => {
+                        ConnectionCommand::BranchNewSession {
+                            extensions: committed_launch,
+                            persist_gate: persist_gate_rx,
+                            transition_ready: ready_tx,
+                            reply: reply_tx,
+                        }
+                    }
+                    crate::acp::edit_branch::BranchEditPlan::Fork { fork_point, .. } => {
+                        ConnectionCommand::BranchFork {
+                            fork_point: fork_point.clone(),
+                            extensions: committed_launch,
+                            persist_gate: persist_gate_rx,
+                            transition_ready: ready_tx,
+                            reply: reply_tx,
+                        }
+                    }
+                };
+                permit.send(cmd);
+            }
+
+            let edited_preview = user_prompt_text_preview(&blocks)
+                .as_deref()
+                .and_then(conversation_branch_service::make_preview);
+            let original_preview =
+                conversation_branch_service::make_preview(plan.original_text());
+            let fork_user_index = plan.fork_user_index();
+
+            let db_conn = db.conn.clone();
+            let task_cmd_tx = cmd_tx;
+            let task_state = state_arc.clone();
+            let task_emitter = emitter.clone();
+            let task_conn_id = conn_id.to_string();
+            let task_selection = self.selection.clone();
+            let task_chat_channel = self.chat_channel();
+            let was_already_linked = already_linked;
+            let caller_folder_id = folder_id;
+            let guard = _prompt_guard;
+
+            let handle = tokio::spawn(async move {
+                let _guard = guard;
+                let outcome: Result<PromptSendOutcome, AcpError> = async {
+                    let proto = match reply_rx.await {
+                        Ok(Ok(proto)) => proto,
+                        Ok(Err(e)) => {
+                            task_state.write().await.rewind_hold = None;
+                            return Err(if crate::acp::edit_branch::is_subagent_fork_refusal(&e) {
+                                AcpError::RewindRefused("subagent_fork_unsupported".to_string())
+                            } else {
+                                e
+                            });
+                        }
+                        Err(_) => {
+                            task_state.write().await.rewind_hold = None;
+                            return Err(AcpError::protocol(
+                                "Branch edit reply channel closed".to_string(),
+                            ));
+                        }
+                    };
+
+                    let new_sid = proto.forked_session_id.clone();
+                    let inherited_selection = proto.inherited_selection.to_json();
+                    let row_guard = task_selection.lock_row(target_conv_id).await;
+                    let owners = task_selection.lock().await;
+                    let write_current = owners
+                        .get(&target_conv_id)
+                        .is_some_and(|owner| owner == &task_conn_id);
+
+                    let persist_res = Self::persist_branch_edit_outcome(
+                        &db_conn,
+                        target_conv_id,
+                        &current_ext_id,
+                        &new_sid,
+                        fork_user_index,
+                        original_preview,
+                        edited_preview,
+                        Some(inherited_selection),
+                        write_current,
+                    )
+                    .await;
+                    drop(owners);
+                    drop(row_guard);
+                    if let Err(e) = persist_res {
+                        task_state.write().await.rewind_hold = None;
+                        return Err(e);
+                    }
+
+                    if !was_already_linked {
+                        let resolved_folder_id = match caller_folder_id {
+                            Some(fid) => Some(fid),
+                            None => conversation_service::get_by_id(&db_conn, target_conv_id)
+                                .await
+                                .ok()
+                                .map(|r| r.folder_id),
+                        };
+                        task_selection
+                            .take_authority_on_link(&task_conn_id, &task_state, target_conv_id)
+                            .await;
+                        if let Some(fid) = resolved_folder_id {
+                            emit_with_state(
+                                &task_state,
+                                &task_emitter,
+                                AcpEvent::ConversationLinked {
+                                    conversation_id: target_conv_id,
+                                    folder_id: fid,
+                                    parent_conversation_id: None,
+                                    parent_tool_use_id: None,
+                                },
+                            )
+                            .await;
+                        }
+                    }
+
+                    let _ = persist_gate_tx.send(());
+                    if ready_rx.await.is_err() {
+                        task_state.write().await.rewind_hold = None;
+                        return Err(AcpError::protocol(
+                            "Branch transition failed before the new session became ready",
+                        ));
+                    }
+                    crate::commands::conversation_ops::emit_conversation_upsert(
+                        &task_emitter,
+                        &db_conn,
+                        target_conv_id,
+                    )
+                    .await;
+
+                    if let Err(e) = conversation_service::update_status(
+                        &db_conn,
+                        target_conv_id,
+                        ConversationStatus::InProgress,
+                    )
+                    .await
+                    {
+                        task_state.write().await.rewind_hold = None;
+                        return Err(AcpError::protocol(e.to_string()));
+                    }
+                    emit_with_state(
+                        &task_state,
+                        &task_emitter,
+                        AcpEvent::ConversationStatusChanged {
+                            conversation_id: target_conv_id,
+                            status: ConversationStatus::InProgress,
+                        },
+                    )
+                    .await;
+
+                    let user_prompt_preview = user_prompt_text_preview(&blocks);
+                    let first_prompt_title = delegation_child_title_seed(&blocks);
+                    let user_blocks = crate::acp::user_blocks_from_prompt(&blocks);
+                    let user_message = if user_blocks.is_empty() {
+                        None
+                    } else {
+                        let message_id = match client_message_id {
+                            Some(id) if !is_reserved_turn_id(&id) => id,
+                            _ => format!(
+                                "user-{}-{}",
+                                task_conn_id,
+                                task_state.read().await.event_seq
+                            ),
+                        };
+                        Some((message_id, user_blocks))
+                    };
+                    let extras = PromptExtras {
+                        extension_frames,
+                        origin: source.event_origin(),
+                    };
+                    let rewrite_event = admission.as_ref().and_then(|admitted| {
+                        user_message.as_ref().and_then(|(id, echo)| {
+                            prompt_admission::rewrite_event_for_echo(id, admitted, echo)
+                        })
+                    });
+                    let rewrite_record = admission.as_ref().and_then(|admitted| {
+                        prompt_admission::rewrite_record(target_conv_id, admitted)
+                    });
+                    let commit_with = if admission_in_flight.is_some() {
+                        None
+                    } else {
+                        admission.as_ref()
+                    };
+
+                    let sent = Self::send_prompt_gated_on(
+                        task_cmd_tx,
+                        task_state.clone(),
+                        &task_conn_id,
+                        blocks,
+                        user_message,
+                        internal_suffix,
+                        reply_token,
+                        receipt,
+                        Some(token.as_str()),
+                        extras,
+                        commit_with,
+                    )
+                    .await;
+                    drop(admission_in_flight);
+                    match sent {
+                        Ok(()) => {
+                            if let Some(reservation) = reservation.as_mut() {
+                                reservation.consume();
+                            }
+                            if rewrite_event.is_some() || rewrite_record.is_some() {
+                                if let Some(record) = rewrite_record {
+                                    if let Err(e) = prompt_admission::record_prompt_rewrite(
+                                        &db_conn, &record,
+                                    )
+                                    .await
+                                    {
+                                        tracing::warn!(
+                                            target: "codeg_lib::acp::manager",
+                                            conversation_id = record.conversation_id,
+                                            error = %e,
+                                            "[manager] could not keep a rewritten prompt's original"
+                                        );
+                                    }
+                                }
+                                if let Some(event) = rewrite_event {
+                                    emit_with_state(&task_state, &task_emitter, event).await;
+                                }
+                            }
+                            if let Some(text_preview) = user_prompt_preview {
+                                emit_with_state(
+                                    &task_state,
+                                    &task_emitter,
+                                    AcpEvent::UserPromptSent {
+                                        text_preview,
+                                        origin: source.event_origin(),
+                                    },
+                                )
+                                .await;
+                            }
+                            if let Some(title) = first_prompt_title {
+                                match conversation_service::seed_auto_title_if_empty(
+                                    &db_conn,
+                                    target_conv_id,
+                                    title,
+                                )
+                                .await
+                                {
+                                    Ok(true) => {
+                                        crate::commands::conversation_ops::emit_conversation_upsert(
+                                            &task_emitter,
+                                            &db_conn,
+                                            target_conv_id,
+                                        )
+                                        .await;
+                                        if let Some(ccm) = task_chat_channel {
+                                            ccm.spawn_sync_conversation_title_until_current(
+                                                db_conn.clone(),
+                                                target_conv_id,
+                                            );
+                                        }
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => tracing::warn!(
+                                        target: "codeg_lib::acp::manager",
+                                        conversation_id = target_conv_id,
+                                        error = %e,
+                                        "[manager] first-prompt title seed failed"
+                                    ),
+                                }
+                            }
+                            Ok(PromptSendOutcome::admitted(Some(target_conv_id)))
+                        }
+                        Err(gate_err) => {
+                            task_state.write().await.rewind_hold = None;
+                            let stopped = matches!(gate_err, SendGateError::Stopped);
+                            let send_err = AcpError::from(gate_err);
+                            match conversation_service::update_status(
+                                &db_conn,
+                                target_conv_id,
+                                ConversationStatus::Cancelled,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    emit_with_state(
+                                        &task_state,
+                                        &task_emitter,
+                                        AcpEvent::ConversationStatusChanged {
+                                            conversation_id: target_conv_id,
+                                            status: ConversationStatus::Cancelled,
+                                        },
+                                    )
+                                    .await;
+                                }
+                                Err(rollback_err) => {
+                                    tracing::error!(
+                                        target: "codeg_lib::acp::manager",
+                                        "[ACP][ERROR] failed to mark conversation {target_conv_id} cancelled \
+                                         after send failure (original={send_err}): {rollback_err}"
+                                    );
+                                }
+                            }
+                            if stopped {
+                                let mut denial = prompt_admission::stopped_denial();
+                                if let Some(reservation) = reservation.as_mut() {
+                                    if let Some(original) =
+                                        reservation.original().map(<[_]>::to_vec)
+                                    {
+                                        denial.original = Some(
+                                            prompt_admission::denied_original(&original).await,
+                                        );
+                                    }
+                                    reservation.consume();
+                                }
+                                return Ok(PromptSendOutcome::Denied(denial));
+                            }
+                            Err(send_err)
+                        }
+                    }
+                }
+                .await;
+                if let Err(e) = &outcome {
+                    tracing::warn!(
+                        target: "codeg_lib::acp::manager",
+                        connection_id = %task_conn_id,
+                        error = %e,
+                        "[manager] branch edit transition/enqueue failed"
+                    );
+                }
+                drop(_guard);
+                outcome
+            });
+
+            return handle
+                .await
+                .map_err(|e| AcpError::protocol(format!("branch edit task did not complete: {e}")))?;
+        }
 
         // CANCELLATION SHIELD around the first link, same shape and for the same
         // reason as `fork_session` below.
@@ -3069,9 +3623,15 @@ impl ConnectionManager {
         // on the row (touches `updated_at` only).
         let conversation_id_for_status = state_arc.read().await.conversation_id;
         if let Some(cid) = conversation_id_for_status {
-            conversation_service::update_status(&db.conn, cid, ConversationStatus::InProgress)
-                .await
-                .map_err(|e| AcpError::protocol(e.to_string()))?;
+            if let Err(e) =
+                conversation_service::update_status(&db.conn, cid, ConversationStatus::InProgress)
+                    .await
+            {
+                if hold_token.is_some() {
+                    state_arc.write().await.rewind_hold = None;
+                }
+                return Err(AcpError::protocol(e.to_string()));
+            }
             emit_with_state(
                 &state_arc,
                 &emitter,
@@ -3274,6 +3834,9 @@ impl ConnectionManager {
                 Ok(PromptSendOutcome::admitted(conversation_id_for_status))
             }
             Err(gate_err) => {
+                if hold_token.is_some() {
+                    state_arc.write().await.rewind_hold = None;
+                }
                 let busy = matches!(gate_err, SendGateError::Busy);
                 let stopped = matches!(gate_err, SendGateError::Stopped);
                 let send_err = AcpError::from(gate_err);
@@ -3604,10 +4167,489 @@ impl ConnectionManager {
             None,
             None,
             Some(rewind),
+            None,
             PromptSource::user(),
             None,
         )
         .await
+    }
+
+    /// Send an edited message on a lossless branch (`< 1 / 2 >`) in place of
+    /// the original: forks from the preceding assistant turn (or opens a fresh
+    /// `session/new` for turn 0) under the prompt lock, records the branch in
+    /// `conversation_branch_service`, updates `conversation.external_id`
+    /// in place without touching title/sidebar, and enqueues the edited prompt.
+    #[allow(clippy::too_many_arguments)]
+    #[codeg_macros::boxed_async]
+    pub async fn send_prompt_linked_branch_editing(
+        &self,
+        db: &AppDatabase,
+        conn_id: &str,
+        blocks: Vec<PromptInputBlock>,
+        folder_id: Option<i32>,
+        conversation_id: Option<i32>,
+        client_message_id: Option<String>,
+        branch_edit: crate::acp::edit_branch::BranchEditTarget,
+    ) -> Result<PromptSendOutcome, AcpError> {
+        self.send_prompt_linked_full(
+            db,
+            conn_id,
+            blocks,
+            folder_id,
+            conversation_id,
+            None,
+            client_message_id,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Some(branch_edit),
+            PromptSource::user(),
+            None,
+        )
+        .await
+    }
+
+    /// Persist a branching message edit inside one write-first transaction:
+    /// re-point `conversation.external_id` to `new_external_id` (without touching
+    /// `title` or `title_locked`) and record the branch node in `app_metadata`.
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_branch_edit_outcome(
+        db_conn: &DatabaseConnection,
+        conversation_id: i32,
+        current_external_id: &str,
+        new_external_id: &str,
+        fork_user_index: usize,
+        original_preview: Option<String>,
+        edited_preview: Option<String>,
+        inherited_selection: Option<String>,
+        write_current: bool,
+    ) -> Result<(), AcpError> {
+        use sea_orm::sea_query::Expr;
+        use sea_orm::{ColumnTrait, QueryFilter};
+
+        let current_external_id = current_external_id.to_string();
+        let new_external_id = new_external_id.to_string();
+
+        db_conn
+            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+                Box::pin(async move {
+                    let now = chrono::Utc::now();
+                    let claimed = conversation::Entity::update_many()
+                        .col_expr(conversation::Column::UpdatedAt, Expr::value(now))
+                        .filter(conversation::Column::Id.eq(conversation_id))
+                        .filter(conversation::Column::DeletedAt.is_null())
+                        .exec(txn)
+                        .await?;
+                    if claimed.rows_affected == 0 {
+                        return Err(sea_orm::DbErr::Custom(format!(
+                            "conversation {conversation_id} not found or already deleted"
+                        )));
+                    }
+
+                    let current = conversation::Entity::find_by_id(conversation_id)
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            sea_orm::DbErr::Custom(format!(
+                                "conversation {conversation_id} not found"
+                            ))
+                        })?;
+
+                    let existing_tree =
+                        conversation_branch_service::load_tree(txn, conversation_id)
+                            .await
+                            .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+                    let next_tree = conversation_branch_service::record_edit_branch(
+                        existing_tree,
+                        &current.agent_type,
+                        &current_external_id,
+                        &new_external_id,
+                        fork_user_index,
+                        original_preview,
+                        edited_preview,
+                        now,
+                    );
+                    conversation_branch_service::save_tree(txn, conversation_id, &next_tree)
+                        .await
+                        .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+
+                    let mut active: conversation::ActiveModel = current.into();
+                    active.external_id = Set(Some(new_external_id));
+                    active.updated_at = Set(now);
+                    if write_current && inherited_selection.is_some() {
+                        active.selector_state = Set(inherited_selection);
+                    }
+                    active.update(txn).await?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| AcpError::protocol(e.to_string()))
+    }
+
+    /// Return the conversation's `< 1 / 2 >` branch state, enriching switcher
+    /// coordinates with rendered `turn_id` and `agent_message_id` when branches exist.
+    #[codeg_macros::boxed_async]
+    pub async fn get_conversation_branches(
+        &self,
+        db: &AppDatabase,
+        conversation_id: i32,
+    ) -> Result<conversation_branch_service::ConversationBranchState, AcpError> {
+        let Some(mut tree) = conversation_branch_service::load_tree(&db.conn, conversation_id)
+            .await
+            .map_err(|e| AcpError::protocol(e.to_string()))?
+        else {
+            return Ok(conversation_branch_service::ConversationBranchState::default());
+        };
+
+        let conv = conversation_service::get_by_id(&db.conn, conversation_id)
+            .await
+            .map_err(|e| AcpError::protocol(e.to_string()))?;
+        let Some(ext_id) = conv.external_id.as_deref() else {
+            return Ok(conversation_branch_service::ConversationBranchState::default());
+        };
+        if !conversation_branch_service::reconcile_active_for_external_id(&mut tree, ext_id) {
+            return Ok(conversation_branch_service::ConversationBranchState::default());
+        }
+
+        let mut switchers = conversation_branch_service::compute_switchers(&tree);
+        if !switchers.is_empty() {
+            if let Ok((detail, _)) =
+                crate::commands::conversation_ops::get_folder_conversation_with_text(
+                    &db.conn,
+                    conversation_id,
+                    crate::parsers::codex::CodexText::Display,
+                )
+                .await
+            {
+                let user_turns: Vec<&crate::models::message::MessageTurn> = detail
+                    .turns
+                    .iter()
+                    .filter(|t| matches!(t.role, crate::models::message::TurnRole::User))
+                    .collect();
+                for switcher in &mut switchers {
+                    if let Some(turn) = user_turns.get(switcher.fork_user_index) {
+                        switcher.turn_id = Some(turn.id.clone());
+                        switcher.agent_message_id = turn.agent_message_id.clone();
+                    }
+                }
+            }
+        }
+
+        Ok(conversation_branch_service::ConversationBranchState {
+            active_branch_id: Some(tree.active_branch_id),
+            active_external_id: Some(ext_id.to_string()),
+            switchers,
+        })
+    }
+
+    /// Switch a conversation to another branch version (`branch_id`).
+    ///
+    /// When a live connection is bound to the conversation, performs an
+    /// in-process `session/resume` under `prompt_lock` so the active session
+    /// stays connected without restarting the agent process; otherwise updates
+    /// the stored pointer directly. Never bumps `conversation.updated_at`.
+    #[codeg_macros::boxed_async]
+    pub async fn switch_conversation_branch(
+        &self,
+        db: &AppDatabase,
+        conversation_id: i32,
+        branch_id: &str,
+        connection_id: Option<&str>,
+    ) -> Result<conversation_branch_service::ConversationBranchState, AcpError> {
+        let resolved_conn_id = match connection_id {
+            Some(cid) => {
+                let alive = {
+                    let connections = self.connections.lock().await;
+                    match connections.get(cid) {
+                        Some(c) => !matches!(
+                            c.state.read().await.status,
+                            ConnectionStatus::Disconnected | ConnectionStatus::Error
+                        ),
+                        None => false,
+                    }
+                };
+                if alive {
+                    Some(cid.to_string())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+
+        let live_conn_id = match resolved_conn_id {
+            Some(cid) => Some(cid),
+            None => {
+                let fence = self.relocation_fence(&db.conn, conversation_id).await;
+                let dir = fence.as_ref().map(|(_, p)| p.as_str());
+                self.find_connection_by_conversation_id_in(conversation_id, dir)
+                    .await
+            }
+        };
+
+        if let Some(conn_id) = live_conn_id {
+            let prompt_lock = self.clone_prompt_lock(&conn_id).await?;
+            let prompt_guard = prompt_lock.lock_owned().await;
+
+            let live_handles = {
+                let connections = self.connections.lock().await;
+                connections.get(&conn_id).map(|conn| {
+                    (
+                        conn.state.clone(),
+                        conn.cmd_tx.clone(),
+                        conn.emitter.clone(),
+                    )
+                })
+            };
+
+            if let Some((state_arc, cmd_tx, emitter)) = live_handles {
+                let (turn_busy, bound_cid, state_ext, state_folder_id, resume_supported) = {
+                    let s = state_arc.read().await;
+                    let busy = s.turn_in_flight
+                        || crate::acp::rewind::hold_blocks(s.rewind_hold.as_ref(), None);
+                    (
+                        busy,
+                        s.conversation_id,
+                        s.external_id.clone(),
+                        s.folder_id,
+                        s.resume_supported,
+                    )
+                };
+                if turn_busy {
+                    return Err(AcpError::TurnInProgress);
+                }
+                if let Some(bound) = bound_cid {
+                    if bound != conversation_id {
+                        return Err(AcpError::protocol(
+                            "Connection belongs to a different conversation".to_string(),
+                        ));
+                    }
+                }
+                let need_link = bound_cid.is_none();
+                let mut resolved_folder_id = state_folder_id;
+                if need_link {
+                    let row = conversation_service::get_by_id(&db.conn, conversation_id)
+                        .await
+                        .map_err(|e| AcpError::protocol(e.to_string()))?;
+                    if state_ext.is_none() || row.external_id != state_ext {
+                        return Err(AcpError::protocol(
+                            "This conversation is not the session the agent is running; \
+                             reopen it and try again"
+                                .to_string(),
+                        ));
+                    }
+                    if resolved_folder_id.is_none() {
+                        resolved_folder_id = Some(row.folder_id);
+                    }
+                }
+
+                let tree = conversation_branch_service::load_tree(&db.conn, conversation_id)
+                    .await
+                    .map_err(|e| AcpError::protocol(e.to_string()))?
+                    .ok_or_else(|| {
+                        AcpError::protocol("No branch history exists for this conversation")
+                    })?;
+                let target_node = tree
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == branch_id)
+                    .ok_or_else(|| {
+                        AcpError::protocol(format!("Branch {branch_id} not found"))
+                    })?;
+                let target_external_id = target_node.external_id.clone();
+
+                if state_ext.as_deref() == Some(target_external_id.as_str()) {
+                    drop(prompt_guard);
+                    Self::persist_branch_switch(&db.conn, conversation_id, branch_id).await?;
+                    crate::commands::conversation_ops::emit_conversation_upsert(
+                        &emitter,
+                        &db.conn,
+                        conversation_id,
+                    )
+                    .await;
+                    return self.get_conversation_branches(db, conversation_id).await;
+                }
+                if !resume_supported {
+                    drop(prompt_guard);
+                    let _ = self.disconnect(&conn_id).await;
+                    Self::persist_branch_switch(&db.conn, conversation_id, branch_id).await?;
+                    crate::commands::conversation_ops::emit_conversation_upsert(
+                        &emitter,
+                        &db.conn,
+                        conversation_id,
+                    )
+                    .await;
+                    return self.get_conversation_branches(db, conversation_id).await;
+                }
+
+                let db_conn = db.conn.clone();
+                let target_branch_id = branch_id.to_string();
+                let task_conn_id = conn_id.clone();
+                let task_state = state_arc.clone();
+                let task_emitter = emitter.clone();
+                let task_selection = self.selection.clone();
+
+                let handle = tokio::spawn(async move {
+                    let _prompt_guard = prompt_guard;
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+                    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                    cmd_tx
+                        .send(ConnectionCommand::SwitchSession {
+                            target_session_id: target_external_id.clone(),
+                            persist_gate: gate_rx,
+                            transition_ready: ready_tx,
+                            reply: reply_tx,
+                        })
+                        .await
+                        .map_err(|_| AcpError::ProcessExited)?;
+                    let _proto = reply_rx
+                        .await
+                        .map_err(|_| AcpError::protocol("Session switch reply closed"))??;
+
+                    let row_guard = task_selection.lock_row(conversation_id).await;
+                    let owners = task_selection.lock().await;
+                    let persist_res = Self::persist_branch_switch(
+                        &db_conn,
+                        conversation_id,
+                        &target_branch_id,
+                    )
+                    .await;
+                    drop(owners);
+                    drop(row_guard);
+                    persist_res?;
+
+                    if need_link {
+                        task_selection
+                            .take_authority_on_link(&task_conn_id, &task_state, conversation_id)
+                            .await;
+                        if let Some(fid) = resolved_folder_id {
+                            emit_with_state(
+                                &task_state,
+                                &task_emitter,
+                                AcpEvent::ConversationLinked {
+                                    conversation_id,
+                                    folder_id: fid,
+                                    parent_conversation_id: None,
+                                    parent_tool_use_id: None,
+                                },
+                            )
+                            .await;
+                        }
+                    }
+
+                    let _ = gate_tx.send(());
+                    if ready_rx.await.is_err() {
+                        return Err(AcpError::protocol(
+                            "Branch switch failed before the resumed session became ready",
+                        ));
+                    }
+                    crate::commands::conversation_ops::emit_conversation_upsert(
+                        &task_emitter,
+                        &db_conn,
+                        conversation_id,
+                    )
+                    .await;
+                    Ok::<(), AcpError>(())
+                });
+
+                handle
+                    .await
+                    .map_err(|e| AcpError::protocol(format!("branch switch task failed: {e}")))??;
+
+                return self.get_conversation_branches(db, conversation_id).await;
+            }
+        }
+
+        // Offline path (no active live connection).
+        Self::persist_branch_switch(&db.conn, conversation_id, branch_id).await?;
+        self.get_conversation_branches(db, conversation_id).await
+    }
+
+    async fn persist_branch_switch(
+        db_conn: &DatabaseConnection,
+        conversation_id: i32,
+        target_branch_id: &str,
+    ) -> Result<(), AcpError> {
+        use sea_orm::sea_query::Expr;
+        use sea_orm::{ColumnTrait, QueryFilter};
+
+        let target_branch_id = target_branch_id.to_string();
+        db_conn
+            .transaction::<_, (), sea_orm::DbErr>(|txn| {
+                Box::pin(async move {
+                    let now = chrono::Utc::now();
+                    let claimed = conversation::Entity::update_many()
+                        .col_expr(
+                            conversation::Column::UpdatedAt,
+                            Expr::col(conversation::Column::UpdatedAt),
+                        )
+                        .filter(conversation::Column::Id.eq(conversation_id))
+                        .filter(conversation::Column::DeletedAt.is_null())
+                        .exec(txn)
+                        .await?;
+                    if claimed.rows_affected == 0 {
+                        return Err(sea_orm::DbErr::Custom(format!(
+                            "conversation {conversation_id} not found or already deleted"
+                        )));
+                    }
+
+                    let current = conversation::Entity::find_by_id(conversation_id)
+                        .one(txn)
+                        .await?
+                        .ok_or_else(|| {
+                            sea_orm::DbErr::Custom(format!(
+                                "conversation {conversation_id} not found"
+                            ))
+                        })?;
+
+                    let mut tree = conversation_branch_service::load_tree(txn, conversation_id)
+                        .await
+                        .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?
+                        .ok_or_else(|| {
+                            sea_orm::DbErr::Custom(
+                                "No branch history exists for this conversation".to_string(),
+                            )
+                        })?;
+
+                    let target_ext = conversation_branch_service::activate_branch(
+                        &mut tree,
+                        &target_branch_id,
+                        now,
+                    )
+                    .ok_or_else(|| {
+                        sea_orm::DbErr::Custom(format!("Branch {target_branch_id} not found"))
+                    })?;
+
+                    if current.external_id.as_deref() != Some(target_ext.as_str()) {
+                        let holder = conversation::Entity::find()
+                            .filter(conversation::Column::ExternalId.eq(target_ext.clone()))
+                            .filter(conversation::Column::AgentType.eq(current.agent_type.clone()))
+                            .filter(conversation::Column::Id.ne(conversation_id))
+                            .one(txn)
+                            .await?;
+                        if let Some(holder) = holder {
+                            return Err(sea_orm::DbErr::Custom(format!(
+                                "branch session {target_ext} is already bound to conversation {}",
+                                holder.id
+                            )));
+                        }
+                    }
+
+                    conversation_branch_service::save_tree(txn, conversation_id, &tree)
+                        .await
+                        .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
+
+                    let mut active: conversation::ActiveModel = current.into();
+                    active.external_id = Set(Some(target_ext));
+                    active.update(txn).await?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| AcpError::protocol(e.to_string()))
     }
 
     /// The rewind half of [`Self::send_prompt_linked_rewinding`]; the caller
@@ -4470,6 +5512,9 @@ impl ConnectionManager {
                                 .exec(txn)
                                 .await?;
                         }
+                        conversation_branch_service::move_tree(txn, conversation_id, existing.id)
+                            .await
+                            .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
                         return Ok(existing.id);
                     }
 
@@ -4512,6 +5557,9 @@ impl ConnectionManager {
                         inserted.id,
                     )
                     .await?;
+                    conversation_branch_service::move_tree(txn, conversation_id, inserted.id)
+                        .await
+                        .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?;
                     Ok(inserted.id)
                 })
             })
@@ -7270,6 +8318,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 Some(link),
                 None,
                 brief_suffix(brief),
+                None,
                 None,
                 None,
                 None,

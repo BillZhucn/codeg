@@ -6232,6 +6232,12 @@ export type AcpEvent =
       supported: boolean
     }
   | {
+      /** Whether the agent supports lossless `< 1 / 2 >` branching edits
+       *  on sent messages (Claude Code, Codex, DeepSeek, Antigravity >= 1.5.28). */
+      type: "branch_edit_supported"
+      supported: boolean
+    }
+  | {
       type: "mode_changed"
       mode_id: string
     }
@@ -7117,6 +7123,8 @@ export interface LiveSessionSnapshot {
   fork_supported: boolean
   /** See the `rewind_supported` event. Omitted when false. */
   rewind_supported?: boolean
+  /** See the `branch_edit_supported` event. Omitted when false. */
+  branch_edit_supported?: boolean
   /** See the `usage_limits_report` event. Omitted when there is none. */
   usage_report_id?: string | null
   available_commands: AvailableCommandInfo[]
@@ -7150,6 +7158,35 @@ export interface LiveSessionSnapshot {
    *  and re-read); absent only on a server too old to carry the field. */
   goal_actions?: string[] | null
   event_seq: number
+}
+
+export interface PromptBranchEditTarget {
+  turnId: string
+  agentMessageId?: string | null
+  userIndex?: number | null
+  text: string
+}
+
+export interface BranchVersionOption {
+  branchId: string
+  externalId: string
+  labelPreview: string | null
+  createdAt: string
+}
+
+export interface BranchSwitcherInfo {
+  forkUserIndex: number
+  turnId: string | null
+  agentMessageId: string | null
+  currentIndex: number
+  total: number
+  versions: BranchVersionOption[]
+}
+
+export interface ConversationBranchState {
+  activeBranchId: string | null
+  activeExternalId: string | null
+  switchers: BranchSwitcherInfo[]
 }
 
 // Connection info returned by acp_list_connections

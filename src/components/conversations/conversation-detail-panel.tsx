@@ -108,12 +108,16 @@ import {
 } from "@/components/extensions/mounts/workspace-actions"
 import {
   acpFork,
+  acpGetConversationBranches,
   acpStopAsyncTask,
+  acpSwitchConversationBranch,
   createChatConversation,
   createChatDir,
   createConversation,
   getFolderConversation,
   openSettingsWindow,
+  type ConversationBranchState,
+  type PromptBranchEditTarget,
   type PromptRewindTarget,
 } from "@/lib/api"
 import { isWindowedDetail } from "@/lib/turn-window"
@@ -506,6 +510,7 @@ const ConversationTabView = memo(function ConversationTabView({
     noteSteerRewrite,
     refetchDetail,
     syncTurnMetadata,
+    clearBackgroundOverlay,
     setAcpLoadError,
     setDbConversationId,
     setExternalId,
@@ -1574,6 +1579,9 @@ const ConversationTabView = memo(function ConversationTabView({
         /** An edited message's rewind, done by the backend in the same step
          *  as the send (`acpPrompt`). Persisted conversations only. */
         rewind?: PromptRewindTarget
+        /** A lossless branching edit (`< 1 / 2 >`), done in the same step as the
+         *  send (`acpPrompt`). Persisted conversations only. */
+        branchEdit?: PromptBranchEditTarget
         /** The agent declined `rewind`: nothing changed, nothing was sent. */
         onRewindRefused?: (reason: string) => void
         /** Replaces the busy bounce's re-queue: a caller that cannot let its
@@ -1807,6 +1815,7 @@ const ConversationTabView = memo(function ConversationTabView({
           // turn by exact id (and never suppresses a different sender's prompt).
           clientMessageId: optimisticTurn.id,
           rewind: opts?.rewind,
+          branchEdit: opts?.branchEdit,
           promptHandle: opts?.promptHandle,
           onRerouted,
           onPromptDenied,
@@ -1822,7 +1831,7 @@ const ConversationTabView = memo(function ConversationTabView({
         })
       }
       // Only a persisted conversation has a message to edit.
-      if (opts?.rewind) return
+      if (opts?.rewind || opts?.branchEdit) return
 
       // New-tab path: create the DB row first, then send with the new id
       // pinned. This prevents the backend's send_prompt_linked from racing
@@ -2035,6 +2044,76 @@ const ConversationTabView = memo(function ConversationTabView({
     handleSendRef.current = handleSend
   }, [handleSend])
 
+  const [branchRecord, setBranchRecord] = useState<{
+    conversationId: number
+    state: ConversationBranchState
+  } | null>(null)
+  const branchState =
+    dbConversationId &&
+    branchRecord &&
+    branchRecord.conversationId === dbConversationId &&
+    branchRecord.state.switchers.length > 0
+      ? branchRecord.state
+      : null
+  const [switchingBranchId, setSwitchingBranchId] = useState<string | null>(
+    null
+  )
+  const switchingBranchRef = useRef(false)
+  const branchFetchSeqRef = useRef(0)
+  const loadBranches = useCallback((targetConvId: number) => {
+    const seq = ++branchFetchSeqRef.current
+    void acpGetConversationBranches(targetConvId)
+      .then((next) => {
+        if (
+          !mountedRef.current ||
+          dbConvIdRef.current !== targetConvId ||
+          seq !== branchFetchSeqRef.current
+        ) {
+          return
+        }
+        setBranchRecord({ conversationId: targetConvId, state: next })
+      })
+      .catch((err: unknown) => {
+        console.error("[ConversationTabView] load branches:", err)
+      })
+  }, [])
+
+  const detailExternalId = detail?.summary.external_id ?? null
+  useEffect(() => {
+    if (!dbConversationId || dbConversationId <= 0) return
+    let cancelled = false
+    const seq = ++branchFetchSeqRef.current
+    void acpGetConversationBranches(dbConversationId)
+      .then((next) => {
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          dbConvIdRef.current !== dbConversationId ||
+          seq !== branchFetchSeqRef.current
+        ) {
+          return
+        }
+        setBranchRecord({ conversationId: dbConversationId, state: next })
+      })
+      .catch((err: unknown) => {
+        console.error("[ConversationTabView] load branches:", err)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [dbConversationId, detailExternalId, connSessionId])
+
+  const prevConnStatusForBranchRef = useRef(connStatus)
+  useEffect(() => {
+    const wasPrompting = prevConnStatusForBranchRef.current === "prompting"
+    prevConnStatusForBranchRef.current = connStatus
+    if (!wasPrompting || connStatus === "prompting") return
+    const persistedId = dbConvIdRef.current
+    if (persistedId && persistedId > 0) {
+      loadBranches(persistedId)
+    }
+  }, [connStatus, loadBranches])
+
   // "Fork from here": fork at a rendered assistant turn, sending nothing. The
   // ONLY fork entry point — the composer's fork-and-send was removed once this
   // existed, since the tail is just one of the turns this can be aimed at.
@@ -2091,6 +2170,9 @@ const ConversationTabView = memo(function ConversationTabView({
         // The backend's two-row reshuffle: the current row now points at S2
         // and a freshly inserted sibling preserves S1.
         refreshConversations()
+        if (dbConvIdRef.current && dbConvIdRef.current > 0) {
+          loadBranches(dbConvIdRef.current)
+        }
         // This row's HISTORY just changed — the whole point is that S2 ends
         // at the chosen turn. The turns rendered right now came
         // from S1 — the persisted detail plus every turn this session streamed
@@ -2132,6 +2214,7 @@ const ConversationTabView = memo(function ConversationTabView({
       conn.connectionId,
       effectiveConversationId,
       folderId,
+      loadBranches,
       refetchDetail,
       refreshConversations,
       setExternalId,
@@ -2208,7 +2291,7 @@ const ConversationTabView = memo(function ConversationTabView({
         })
         return false
       }
-      if (!conn.supportsRewind && !conn.supportsFork) return false
+      if (!conn.supportsBranchEdit && !conn.supportsRewind) return false
       const timelineTurns = getTimelineTurns(effectiveConversationId).map(
         (entry) => entry.turn
       )
@@ -2243,7 +2326,81 @@ const ConversationTabView = memo(function ConversationTabView({
         reason: string
       } = { outcome: "sent", reason: "other" }
 
-      if (conn.supportsRewind) {
+      if (conn.supportsBranchEdit) {
+        const persistedId = dbConvIdRef.current
+        if (!persistedId) return false
+        const turnsOffset =
+          pending?.detail && isWindowedDetail(pending.detail)
+            ? pending.detail.turns_offset
+            : 0
+        const userIndex = timelineTurns
+          .slice(0, targetIndex)
+          .filter((turn) => turn.role === "user").length
+        editInFlightRef.current = true
+        setEditInFlight(true)
+        try {
+          const sending = handleSend(
+            { blocks: [{ type: "text", text }, ...images], displayText: text },
+            selectedModeIdRef.current,
+            {
+              fromEdit: true,
+              noScroll: true,
+              fromQueueFlush: true,
+              clientMessageId,
+              branchEdit: {
+                turnId: target.source_turn_id ?? turnId,
+                agentMessageId: target.agent_message_id ?? null,
+                userIndex: turnsOffset === 0 ? userIndex : null,
+                text: originalText,
+              },
+              onRewindRefused: (reason) => {
+                result.outcome = "refused"
+                result.reason = reason
+              },
+              onTurnInProgress: () => {
+                result.outcome = "busy"
+              },
+              onSendFailed: () => {
+                result.outcome = "failed"
+              },
+            }
+          )
+          if (!sending) return false
+          await sending
+          if (result.outcome === "refused") {
+            notify({
+              level: "warning",
+              key: `edit-message-refused:${connectionId}`,
+              title: t("editMessageRefused", { reason: result.reason }),
+            })
+            return false
+          }
+          if (result.outcome === "busy") {
+            notify({
+              level: "warning",
+              key: `edit-message-busy:${connectionId}`,
+              title: t("editMessageBusy"),
+            })
+            return false
+          }
+          if (result.outcome === "failed") return false
+          const cut = truncateAtTurn(effectiveConversationId, {
+            turnId,
+            agentMessageId: target.agent_message_id ?? null,
+            keepFromTurnId: clientMessageId,
+            staleLiveTurnIds,
+          })
+          if (!cut) {
+            void refetchDetail(effectiveConversationId, { preserveLive: true })
+          }
+          loadBranches(persistedId)
+          setSendSignal((prev) => prev + 1)
+          return true
+        } finally {
+          editInFlightRef.current = false
+          setEditInFlight(false)
+        }
+      } else if (conn.supportsRewind) {
         // The agent's own id for the message: the parser's, or the one the
         // post-turn reparse put on a message this session sent.
         const agentMessageId = target.agent_message_id
@@ -2322,113 +2479,88 @@ const ConversationTabView = memo(function ConversationTabView({
           editInFlightRef.current = false
           setEditInFlight(false)
         }
-      } else {
-        // Edit-via-fork fallback for agents like Antigravity that support
-        // session/fork without native _session/rewind: fork from the nearest
-        // preceding assistant turn, reload the forked session timeline, and
-        // resend the edited prompt there.
-        let prevAssistant: MessageTurn | undefined
-        for (let i = targetIndex - 1; i >= 0; i -= 1) {
-          if (timelineTurns[i].role === "assistant") {
-            prevAssistant = timelineTurns[i]
-            break
-          }
-        }
-        const forkTurnId = prevAssistant
-          ? (prevAssistant.source_turn_id ?? prevAssistant.id)
-          : null
-        if (!forkTurnId) {
-          notify({
-            level: "warning",
-            key: `edit-message-refused:${connectionId}`,
-            title: t("editMessageRefused", {
-              reason: "No earlier assistant turn to fork from",
-            }),
-          })
-          return false
-        }
-        editInFlightRef.current = true
-        setEditInFlight(true)
-        try {
-          try {
-            const { forkedSessionId } = await acpFork(
-              connectionId,
-              dbConvIdRef.current,
-              folderId,
-              forkTurnId
-            )
-            sessionIdRef.current = forkedSessionId
-            setExternalId(effectiveConversationId, forkedSessionId)
-            refreshConversations()
-            await refetchDetail(effectiveConversationId, {
-              preserveLive: true,
-              dropLiveTurnIds: staleLiveTurnIds,
-            })
-          } catch (err) {
-            notify({
-              level: "error",
-              key: `fork-failed:${connectionId}`,
-              title:
-                err instanceof TurnBusyError
-                  ? t("forkSessionBusy")
-                  : t("forkSessionFailed", {
-                      error:
-                        err instanceof Error
-                          ? err.message
-                          : typeof err === "object" && err !== null
-                            ? JSON.stringify(err)
-                            : String(err),
-                    }),
-            })
-            return false
-          }
-          const sending = handleSend(
-            { blocks: [{ type: "text", text }, ...images], displayText: text },
-            selectedModeIdRef.current,
-            {
-              fromEdit: true,
-              noScroll: true,
-              fromQueueFlush: true,
-              clientMessageId,
-              onTurnInProgress: () => {
-                result.outcome = "busy"
-              },
-              onSendFailed: () => {
-                result.outcome = "failed"
-              },
-            }
-          )
-          if (!sending) return false
-          await sending
-          if (result.outcome === "busy") {
-            notify({
-              level: "warning",
-              key: `edit-message-busy:${connectionId}`,
-              title: t("editMessageBusy"),
-            })
-            return false
-          }
-          if (result.outcome === "failed") return false
-          setSendSignal((prev) => prev + 1)
-          return true
-        } finally {
-          editInFlightRef.current = false
-          setEditInFlight(false)
-        }
       }
+      return false
     },
     [
       conn.connectionId,
+      conn.supportsBranchEdit,
       conn.supportsRewind,
-      conn.supportsFork,
       effectiveConversationId,
-      folderId,
       handleSend,
+      loadBranches,
       mqGetQueueLength,
       refetchDetail,
-      refreshConversations,
-      setExternalId,
       truncateAtTurn,
+      t,
+    ]
+  )
+
+  const handleSwitchBranch = useCallback(
+    async (branchId: string) => {
+      const persistedId = dbConvIdRef.current
+      if (!persistedId || persistedId <= 0) return
+      if (switchingBranchRef.current || editInFlightRef.current) return
+      if (connStatusRef.current === "prompting") {
+        notify({
+          level: "warning",
+          key: `switch-branch-busy:${persistedId}`,
+          title: t("switchBranchBusy"),
+        })
+        return
+      }
+      const pending = useConversationRuntimeStore
+        .getState()
+        .byConversationId.get(effectiveConversationId)
+      const unsentIds = new Set(pending?.unsentOptimisticIds ?? [])
+      if (
+        (pending?.optimisticTurns ?? []).some((turn) => !unsentIds.has(turn.id))
+      ) {
+        notify({
+          level: "warning",
+          key: `switch-branch-busy:${persistedId}`,
+          title: t("switchBranchBusy"),
+        })
+        return
+      }
+
+      switchingBranchRef.current = true
+      setSwitchingBranchId(branchId)
+      try {
+        const nextState = await acpSwitchConversationBranch(
+          persistedId,
+          branchId,
+          conn.connectionId
+        )
+        if (!mountedRef.current || dbConvIdRef.current !== persistedId) return
+        branchFetchSeqRef.current += 1
+        setBranchRecord({ conversationId: persistedId, state: nextState })
+        clearBackgroundOverlay(effectiveConversationId)
+        if (nextState.activeExternalId) {
+          sessionIdRef.current = nextState.activeExternalId
+          setExternalId(effectiveConversationId, nextState.activeExternalId)
+        }
+        await refetchDetail(effectiveConversationId, { preserveLive: false })
+      } catch (err) {
+        notify({
+          level: "error",
+          key: `switch-branch-failed:${persistedId}`,
+          title:
+            err instanceof TurnBusyError
+              ? t("switchBranchBusy")
+              : t("switchBranchFailed", { error: toErrorMessage(err) }),
+        })
+      } finally {
+        switchingBranchRef.current = false
+        setSwitchingBranchId(null)
+      }
+    },
+    [
+      clearBackgroundOverlay,
+      conn.connectionId,
+      effectiveConversationId,
+      refetchDetail,
+      setExternalId,
       t,
     ]
   )
@@ -3268,12 +3400,30 @@ const ConversationTabView = memo(function ConversationTabView({
           onEditUserTurn={
             (connStatus === "connected" || connStatus === "prompting") &&
             hasPersistedConversation &&
-            (conn.supportsRewind || conn.supportsFork) &&
+            (conn.supportsBranchEdit || conn.supportsRewind) &&
             !conn.isViewer
               ? handleEditUserTurn
               : undefined
           }
-          editFallbackViaFork={!conn.supportsRewind && conn.supportsFork}
+          editMode={
+            conn.supportsBranchEdit
+              ? "branch"
+              : conn.supportsRewind
+                ? "rewind"
+                : null
+          }
+          branchSwitchers={branchState?.switchers}
+          onSwitchBranch={
+            hasPersistedConversation && !conn.isViewer
+              ? handleSwitchBranch
+              : undefined
+          }
+          branchSwitchDisabled={
+            connStatus === "prompting" ||
+            editInFlight ||
+            switchingBranchId !== null
+          }
+          switchingBranchId={switchingBranchId}
         />
       </ActivityLiveProvider>
     </GoalControlProvider>

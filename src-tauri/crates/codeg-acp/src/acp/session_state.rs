@@ -522,6 +522,10 @@ pub struct SessionState {
     pub fork_supported: bool,
     /// Whether the agent offers `_session/rewind` (`AcpEvent::RewindSupported`).
     pub rewind_supported: bool,
+    /// Whether the agent offers lossless branching edits (`AcpEvent::BranchEditSupported`).
+    pub branch_edit_supported: bool,
+    /// Whether the agent supports `session/resume` (backend-internal; not serialized).
+    pub resume_supported: bool,
     /// A rewound session waiting for the edited message that replaces what it
     /// cut (see `crate::acp::rewind::RewindHold`). While it holds, every other
     /// prompt, fork and rewind on this connection is turned away as busy.
@@ -1135,6 +1139,8 @@ impl SessionState {
             prompt_capabilities: None,
             fork_supported: false,
             rewind_supported: false,
+            branch_edit_supported: false,
+            resume_supported: false,
             rewind_hold: None,
             available_commands: Vec::new(),
             usage: None,
@@ -1561,6 +1567,9 @@ impl SessionState {
             }
             AcpEvent::RewindSupported { supported } => {
                 self.rewind_supported = *supported;
+            }
+            AcpEvent::BranchEditSupported { supported } => {
+                self.branch_edit_supported = *supported;
             }
             // The binding it names is written with it, under the same lock
             // (`connection::spawn_agent_connection`); the snapshot reads the
@@ -3063,6 +3072,7 @@ impl SessionState {
             remote_control: self.remote_control.clone(),
             fork_supported: self.fork_supported,
             rewind_supported: self.rewind_supported,
+            branch_edit_supported: self.branch_edit_supported,
             usage_report_id: self
                 .usage_limits_binding
                 .as_ref()
@@ -3310,6 +3320,9 @@ pub struct LiveSessionSnapshot {
     /// shape; the frontend reads a missing key as false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rewind_supported: bool,
+    /// Omitted when false, so snapshots without branching edits keep the old wire shape.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub branch_edit_supported: bool,
     /// The usage-limits report this session's own login draws on (see
     /// `SessionState.usage_limits_binding` and the `usage_limits_report`
     /// event). Omitted when there is none, so the common snapshot keeps its

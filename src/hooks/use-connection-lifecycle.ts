@@ -19,7 +19,7 @@ import {
   PromptDeniedError,
   type HeldPrompt,
 } from "@/lib/extensions/acp-compat"
-import type { PromptRewindTarget } from "@/lib/api"
+import type { PromptBranchEditTarget, PromptRewindTarget } from "@/lib/api"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import {
   type AgentType,
@@ -84,6 +84,8 @@ export interface UseConnectionLifecycleReturn {
       clientMessageId?: string | null
       /** An edited message's rewind, done with the send (`acpPrompt`). */
       rewind?: PromptRewindTarget | null
+      /** A lossless branching edit (`< 1 / 2 >`), done with the send (`acpPrompt`). */
+      branchEdit?: PromptBranchEditTarget | null
       /**
        * Called instead of the error toast when the agent declined the
        * `rewind`: nothing changed and nothing was sent.
@@ -593,6 +595,7 @@ export function useConnectionLifecycle({
         conversationId?: number | null
         clientMessageId?: string | null
         rewind?: PromptRewindTarget | null
+        branchEdit?: PromptBranchEditTarget | null
         onRewindRefused?: (reason: string) => void
         onNotSent?: () => void
         onTurnInProgress?: () => void

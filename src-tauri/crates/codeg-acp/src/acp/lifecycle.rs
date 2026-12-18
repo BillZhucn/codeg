@@ -370,7 +370,20 @@ pub async fn handle_event(
                 // destructive otherwise — a session re-minted under a live
                 // binding would otherwise overwrite the id the row's whole
                 // history hangs off. See codeg#500.
-                let continues = crate::acp::continued_session_ids(agent_type, session_id);
+                let mut continues = crate::acp::continued_session_ids(agent_type, session_id);
+                match crate::db::service::conversation_branch_service::known_branch_session_ids(
+                    db_conn, cid,
+                )
+                .await
+                {
+                    Ok(branch_ids) => continues.extend(branch_ids),
+                    Err(e) => tracing::warn!(
+                        target: "codeg_lib::acp::lifecycle",
+                        conversation_id = cid,
+                        error = %e,
+                        "failed to load known conversation branch ids"
+                    ),
+                }
                 let preserved =
                     conversation_service::bind_external_id(db_conn, cid, session_id, &continues)
                         .await?;
