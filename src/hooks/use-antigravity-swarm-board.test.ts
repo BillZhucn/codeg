@@ -103,4 +103,24 @@ describe("useAntigravitySwarmBoard", () => {
     })
     expect(mockGetBoard.mock.calls.length).toBeGreaterThanOrEqual(3)
   })
+
+  it("formats plain object AppCommandError values via toErrorMessage instead of [object Object]", async () => {
+    mockGetBoard.mockRejectedValueOnce({
+      code: "io_error",
+      message: "board read failed",
+    })
+
+    const { result } = renderHook(() =>
+      useAntigravitySwarmBoard({
+        sessionId: "sess-obj-err",
+        active: true,
+      })
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    expect(result.current.error).toBe("board read failed")
+  })
 })

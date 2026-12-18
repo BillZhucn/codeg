@@ -2221,16 +2221,46 @@ fn append_test_steps(dir: &Path, session_id: &str, steps: &[Step]) {
     }
 }
 
-pub fn session_db_path(directory: &Path, fallback: Option<&Path>, id: &str) -> PathBuf {
-    let name = format!("{id}.db");
-    let configured = directory.join(&name);
-    if configured.is_file() {
-        return configured;
+fn is_placeholder_db(path: &Path) -> bool {
+    let main_empty = std::fs::metadata(path)
+        .map(|m| m.len() == 0)
+        .unwrap_or(false);
+    if !main_empty {
+        return false;
     }
-    fallback
-        .map(|dir| dir.join(name))
-        .filter(|path| path.is_file())
-        .unwrap_or(configured)
+    // A 0-byte main file with a non-empty `-wal` holds live uncheckpointed data.
+    std::fs::metadata(super::sqlite_ro::wal_path(path))
+        .map(|m| m.len() == 0)
+        .unwrap_or(true)
+}
+
+fn select_db_in<'a>(
+    conversation_id: &str,
+    dirs: impl IntoIterator<Item = &'a PathBuf>,
+    include_placeholder_fallback: bool,
+) -> Option<PathBuf> {
+    let name = format!("{conversation_id}.db");
+    let mut first_placeholder = None;
+    for dir in dirs {
+        let path = dir.join(&name);
+        if !path.is_file() {
+            continue;
+        }
+        if !is_placeholder_db(&path) {
+            return Some(path);
+        }
+        if include_placeholder_fallback && first_placeholder.is_none() {
+            first_placeholder = Some(path);
+        }
+    }
+    first_placeholder
+}
+
+pub fn session_db_path(directory: &Path, fallback: Option<&Path>, id: &str) -> PathBuf {
+    let dirs = [directory.to_path_buf()];
+    let fallback_buf = fallback.map(Path::to_path_buf);
+    select_db_in(id, dirs.iter().chain(fallback_buf.iter()), true)
+        .unwrap_or_else(|| directory.join(format!("{id}.db")))
 }
 
 pub struct AntigravityParser {
@@ -2276,11 +2306,12 @@ impl AntigravityParser {
         std::iter::once(&self.base_dir).chain(self.legacy_dir.iter())
     }
 
+    fn resolve_db_in_dirs(&self, conversation_id: &str) -> Option<PathBuf> {
+        select_db_in(conversation_id, self.dirs(), false)
+    }
+
     pub fn resolve_db(&self, conversation_id: &str) -> Option<PathBuf> {
-        self.dirs()
-            .chain(self.fallback.iter())
-            .map(|dir| dir.join(format!("{conversation_id}.db")))
-            .find(|path| path.is_file())
+        select_db_in(conversation_id, self.dirs().chain(self.fallback.iter()), true)
     }
 
     pub fn resolve_meta(&self, conversation_id: &str) -> Option<PathBuf> {
@@ -2513,6 +2544,7 @@ impl AgentParser for AntigravityParser {
     fn list_conversations(&self) -> Result<Vec<ConversationSummary>, ParseError> {
         let mut conversations = Vec::new();
         let mut seen = HashSet::new();
+        let mut conversation_ids = Vec::new();
         // 一次性读取并按文件头指纹缓存 `conversation_summaries.db` 索引，
         // 避免列表扫描时反复全量读取索引库并触发 N+1 I/O。
         let summary_index = load_summary_index_cached(&self.summary_db_path());
@@ -2532,48 +2564,54 @@ impl AgentParser for AntigravityParser {
                 else {
                     continue;
                 };
-                // The CLI directory is scanned first; an id present in both
-                // trees is the same conversation, and the CLI copy is current.
-                if !seen.insert(conversation_id.clone()) {
-                    continue;
+                if seen.insert(conversation_id.clone()) {
+                    conversation_ids.push(conversation_id);
                 }
-                // A brand-new session starts as a 0-byte DB before schema creation;
-                // skip without opening SQLite or polluting summary_cache.
-                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true) {
-                    continue;
-                }
-                let sibling_meta = path.with_extension(METADATA_FILE_SUFFIX);
-                let Ok(Some(mut summary)) =
-                    super::summary_cache::get_or_parse_sqlite_with_companions(
-                        AgentType::Antigravity,
-                        &path,
-                        &[&sibling_meta],
-                        || self.parse_db_summary_only(&conversation_id, &path),
-                    )
-                else {
-                    continue;
-                };
-                // Apply external `conversation_summaries.db` and legacy `.meta`
-                // outside `summary_cache` so external updates refresh cached rows.
-                if let Some(title) = summary_index.titles.get(&summary.id) {
-                    summary.title = Some(title.clone());
-                }
-                if summary.folder_path.is_none() {
-                    if let Some(cwd) = summary_index
-                        .cwds
-                        .get(&summary.id)
-                        .cloned()
-                        .or_else(|| {
-                            self.resolve_meta(&summary.id)
-                                .and_then(|meta_path| read_sidecar_cwd(&meta_path))
-                        })
-                    {
-                        summary.folder_name = Some(folder_name_from_path(&cwd));
-                        summary.folder_path = Some(cwd);
-                    }
-                }
-                conversations.push(summary);
             }
+        }
+
+        for conversation_id in conversation_ids {
+            // 优先取可读取的非占位 `.db`，避免 CLI 新目录中的 0 字节占位文件遮住旧目录历史。
+            let Some(path) = self.resolve_db_in_dirs(&conversation_id) else {
+                continue;
+            };
+            let sibling_meta = path.with_extension(METADATA_FILE_SUFFIX);
+            let Ok(Some(mut summary)) =
+                super::summary_cache::get_or_parse_sqlite_with_companions(
+                    AgentType::Antigravity,
+                    &path,
+                    &[&sibling_meta],
+                    || self.parse_db_summary_only(&conversation_id, &path),
+                )
+            else {
+                continue;
+            };
+            // Apply external `conversation_summaries.db` and legacy `.meta`
+            // outside `summary_cache` so external updates refresh cached rows.
+            if let Some(title) = summary_index.titles.get(&summary.id) {
+                summary.title = Some(title.clone());
+            }
+            if summary.folder_path.is_none() {
+                if let Some(cwd) = summary_index
+                    .cwds
+                    .get(&summary.id)
+                    .cloned()
+                    .or_else(|| {
+                        sibling_meta
+                            .is_file()
+                            .then_some(sibling_meta.as_path())
+                            .and_then(read_sidecar_cwd)
+                            .or_else(|| {
+                                self.resolve_meta(&summary.id)
+                                    .and_then(|meta_path| read_sidecar_cwd(&meta_path))
+                            })
+                    })
+                {
+                    summary.folder_name = Some(folder_name_from_path(&cwd));
+                    summary.folder_path = Some(cwd);
+                }
+            }
+            conversations.push(summary);
         }
 
         conversations.sort_by_key(|c| std::cmp::Reverse(c.started_at));
@@ -3033,7 +3071,15 @@ fn probe_trajectory_steps(conn: &Connection) -> bool {
 
 /// Open a trajectory database read-only under standard SQLite locking.
 pub fn open_trajectory(db_path: &Path) -> Option<Connection> {
-    super::sqlite_ro::open_snapshot(db_path, probe_trajectory_steps)
+    let conn = super::sqlite_ro::open_snapshot(db_path, probe_trajectory_steps);
+    if conn.is_none() && db_path.is_file() && !is_placeholder_db(db_path) {
+        tracing::warn!(
+            target: "codeg_lib::parsers::antigravity",
+            "[antigravity] trajectory database is unreadable or locked: {}",
+            db_path.display()
+        );
+    }
+    conn
 }
 
 pub fn try_open_trajectory(db_path: &Path, flags: OpenFlags) -> Option<Connection> {

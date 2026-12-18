@@ -409,6 +409,7 @@ export function Sidebar() {
   return (
     <aside className="@container/sidebar flex h-full min-h-0 flex-col overflow-hidden text-sidebar-foreground select-none">
       <div
+        data-tauri-drag-region
         className={cn(
           "flex h-10 shrink-0 items-center gap-2 pr-2",
           // Desktop: the fixed left window-chrome overlay (reserved below) owns
@@ -443,7 +444,10 @@ export function Sidebar() {
         {/* Draggable filler between the two clusters — the header is the
             window's top edge, so its empty space must move the window. */}
         <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
-        <div className="flex items-center gap-0.5">
+        <div
+          data-tauri-drag-region
+          className="flex h-full items-center gap-0.5"
+        >
           {/* Locate the active conversation in the list below (moved here from
               the conversation detail header). Always shown, leading the header
               cluster. The sidebar is unmounted while collapsed, so `listRef` is

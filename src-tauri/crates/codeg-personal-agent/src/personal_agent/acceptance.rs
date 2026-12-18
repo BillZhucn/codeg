@@ -322,6 +322,100 @@ impl PersonalAgentEngine {
                 None => {}
             }
         }
+        // An open acceptance card whose round was voided, changed, superseded,
+        // or left behind when its task ended or disappeared.
+        let open_acceptance = svc::notices_in_state(&self.db.conn, bot, NoticeState::Open)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| n.kind == NoticeKind::Acceptance);
+        for n in open_acceptance {
+            let payload: Value = serde_json::from_str(&n.payload).unwrap_or_default();
+            let Some(round_id) = payload
+                .get("round_id")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+            else {
+                self.expire_notice(n.id).await;
+                self.emit(PersonalAgentChange::Status);
+                continue;
+            };
+            let r = match vsvc::get(&self.db.conn, round_id).await {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    self.expire_notice(n.id).await;
+                    self.emit(PersonalAgentChange::Status);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            if self.acceptance_notice_live(&r).await == Some(false) {
+                if r.notice_id == Some(n.id) {
+                    self.refresh_acceptance_card(&r).await;
+                } else {
+                    self.expire_notice(n.id).await;
+                    self.emit(PersonalAgentChange::Status);
+                }
+            }
+        }
+    }
+
+    async fn expire_notice(&self, notice_id: i32) {
+        let _ = svc::move_notice(
+            &self.db.conn,
+            notice_id,
+            &[NoticeState::Open],
+            NoticeState::Expired,
+        )
+        .await;
+    }
+
+    /// Resolve `dispatch_id` and its linked task, distinguishing "gone"
+    /// (`Ok(None)`) from a transient read error (`Err`).
+    async fn resolve_acceptance_task(
+        &self,
+        dispatch_id: i32,
+    ) -> Result<Option<(dispatch_entity::Model, work_task::Model)>, String> {
+        let Some(d) = svc::get_dispatch(&self.db.conn, dispatch_id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let Some(tid) = d.work_task_id else {
+            return Ok(None);
+        };
+        match crate::db::service::work_task_service::get_model(&self.db.conn, tid).await {
+            Ok(task) => Ok(Some((d, task))),
+            Err(crate::db::error::DbError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Whether an open acceptance card for `r` can still be acted on by the
+    /// owner. `None` when a transient read error prevented checking.
+    async fn acceptance_notice_live(&self, r: &round_entity::Model) -> Option<bool> {
+        let rounds = match vsvc::rounds_of(&self.db.conn, r.dispatch_id).await {
+            Ok(rounds) => rounds,
+            Err(_) => return None,
+        };
+        if rounds.last().is_some_and(|last| last.id != r.id) {
+            return Some(false);
+        }
+        match r.state {
+            VerificationState::Checking | VerificationState::Deciding => Some(true),
+            VerificationState::Asked => self.round_still_current(r).await,
+            VerificationState::Void | VerificationState::Changed => {
+                match self.resolve_acceptance_task(r.dispatch_id).await {
+                    Ok(Some((_, task))) => Some(task.status == WorkTaskStatus::Review),
+                    Ok(None) => Some(false),
+                    Err(_) => None,
+                }
+            }
+            VerificationState::Accepted
+            | VerificationState::Revised
+            | VerificationState::Stale => Some(false),
+        }
     }
 
     /// What a crash may leave of round `r` between two of its writes: a
@@ -2127,8 +2221,19 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
     /// Check the work again as it is now — the owner asked, on a card whose
     /// round no longer matches the worktree.
     async fn recheck(self: &Arc<Self>, r: &round_entity::Model) -> Result<(), String> {
-        let (d, task) = self.round_task(r).await.ok_or("the task is gone")?;
+        let (d, task) = match self.resolve_acceptance_task(r.dispatch_id).await? {
+            Some(pair) => pair,
+            None => {
+                if let Some(n) = r.notice_id {
+                    self.expire_notice(n).await;
+                }
+                return Err("the task is gone".into());
+            }
+        };
         if task.status != WorkTaskStatus::Review {
+            if let Some(n) = r.notice_id {
+                self.expire_notice(n).await;
+            }
             return Err("the task is not in review any more".into());
         }
         if super::handoff::additions_on_the_way(&d) {
@@ -2299,13 +2404,32 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
         let rounds = vsvc::rounds_of(&self.db.conn, d.id).await.unwrap_or_default();
         // A round a later one replaced (checked again) asks nothing more.
         let superseded = rounds.last().is_some_and(|last| last.id != r.id);
+        let task_in_review = task
+            .as_ref()
+            .is_some_and(|t| t.status == WorkTaskStatus::Review);
+        let asked_live = task.as_ref().is_some_and(|t| {
+            t.status == WorkTaskStatus::Review
+                && t.run_seq == r.run_seq
+                && (r.bundle_version.is_none() || r.bundle_version == d.bundle_version)
+        });
         let state = match r.state {
             _ if superseded => "acted",
-            VerificationState::Asked => "open",
-            VerificationState::Void | VerificationState::Changed => "changed",
-            VerificationState::Stale => "stale",
+            VerificationState::Asked if asked_live => "open",
+            VerificationState::Void | VerificationState::Changed if task_in_review => "changed",
+            VerificationState::Asked
+            | VerificationState::Void
+            | VerificationState::Changed
+            | VerificationState::Stale => "stale",
             _ => "acted",
         };
+        let task_ended = !superseded
+            && !task_in_review
+            && matches!(
+                r.state,
+                VerificationState::Asked
+                    | VerificationState::Void
+                    | VerificationState::Changed
+            );
         let history: Vec<Value> = rounds
             .iter()
             .filter(|x| x.id != r.id && x.state.counts())
@@ -2323,6 +2447,7 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
             "notice": "acceptance",
             "state": state,
             "superseded": superseded,
+            "task_ended": task_ended,
             "round_id": r.id,
             "round": r.round,
             "max_rounds": max,
@@ -2384,6 +2509,11 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
         row.dispatch_id = Some(d.id);
         row.segment_id = self.state.lock().await.connection_segment;
         row.data = Some(payload.clone());
+        let effective_state = match (state, payload["state"].as_str()) {
+            (NoticeState::Open, Some("stale")) => NoticeState::Expired,
+            (NoticeState::Open, Some("acted")) => NoticeState::Acted,
+            _ => state,
+        };
         let level = match r.state {
             VerificationState::Asked => NoticeLevel::Normal,
             _ => NoticeLevel::Low,
@@ -2409,8 +2539,14 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
                 return;
             }
         };
-        if state != NoticeState::Open {
-            let _ = svc::move_notice(&self.db.conn, notice.id, &[NoticeState::Open], state).await;
+        if effective_state != NoticeState::Open {
+            let _ = svc::move_notice(
+                &self.db.conn,
+                notice.id,
+                &[NoticeState::Open],
+                effective_state,
+            )
+            .await;
         }
         let _ = vsvc::write_round(
             &self.db.conn,
@@ -2430,18 +2566,28 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
         let Some(notice_id) = r.notice_id else {
             return;
         };
-        let Ok(Some(d)) = svc::get_dispatch(&self.db.conn, r.dispatch_id).await else {
-            return;
+        let d = match svc::get_dispatch(&self.db.conn, r.dispatch_id).await {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                self.expire_notice(notice_id).await;
+                self.emit(PersonalAgentChange::Status);
+                return;
+            }
+            Err(_) => return,
         };
         let payload = self.acceptance_payload(r, &d).await;
         let _ = svc::set_notice_payload(&self.db.conn, notice_id, &payload).await;
-        // An open question that no longer applies is closed.
-        if matches!(r.state, VerificationState::Stale) {
+        // An open question or recheck that no longer applies is closed.
+        if matches!(r.state, VerificationState::Stale)
+            || payload["state"].as_str() == Some("stale")
+        {
+            self.expire_notice(notice_id).await;
+        } else if payload["state"].as_str() == Some("acted") {
             let _ = svc::move_notice(
                 &self.db.conn,
                 notice_id,
                 &[NoticeState::Open],
-                NoticeState::Expired,
+                NoticeState::Acted,
             )
             .await;
         }

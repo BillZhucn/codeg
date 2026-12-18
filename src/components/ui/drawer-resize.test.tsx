@@ -286,4 +286,49 @@ describe("Drawer side panel resize", () => {
     expect(classes).toContain("fixed")
     expect(classes).not.toContain("relative")
   })
+
+  it("cleans up resize overlay and body cursor on window blur or lostpointercapture", () => {
+    render(
+      <Drawer open swipeDirection="right">
+        <DrawerContent className={SIDE_PANEL_CONTENT_CLASS}>
+          <DrawerTitle>Ask</DrawerTitle>
+          <DrawerDescription>Blur cleanup</DrawerDescription>
+        </DrawerContent>
+      </Drawer>
+    )
+
+    const handle = document.querySelector<HTMLElement>(
+      "[data-slot='drawer-resize-handle']"
+    )!
+    act(() => {
+      fireEvent(
+        handle,
+        new MouseEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          clientX: 600,
+        })
+      )
+      fireEvent(
+        window,
+        new MouseEvent("pointermove", { bubbles: true, clientX: 500 })
+      )
+    })
+
+    expect(
+      document.querySelector("[data-slot='drawer-resize-overlay']")
+    ).not.toBeNull()
+    expect(document.body.style.cursor).toBe("col-resize")
+
+    act(() => {
+      fireEvent(window, new Event("blur"))
+    })
+
+    expect(
+      document.querySelector("[data-slot='drawer-resize-overlay']")
+    ).toBeNull()
+    expect(document.body.style.cursor).toBe("")
+    expect(document.body.style.userSelect).toBe("")
+  })
 })

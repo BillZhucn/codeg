@@ -21,6 +21,7 @@ import {
 } from "react"
 import { useTranslations } from "next-intl"
 import { subscribe, getEventStream } from "@/lib/platform"
+import { toErrorMessage } from "@/lib/app-error"
 import type {
   AttachHandlers,
   EventStreamSubscription,
@@ -4923,7 +4924,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           level: "error",
           key,
           title: t("cursorTrust.failed", { path }),
-          description: err instanceof Error ? err.message : String(err),
+          description: toErrorMessage(err),
         })
         return
       }

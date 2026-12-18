@@ -427,11 +427,20 @@ function DrawerContent({
       event.preventDefault()
       dragCleanupRef.current?.()
 
+      const handle = event.currentTarget
+      const pointerId = event.pointerId
+      try {
+        handle.setPointerCapture(pointerId)
+      } catch {
+        // Synthetic test events may lack a real active pointer id.
+      }
+
       const startX = event.clientX
       const rectWidth = popupRef.current?.getBoundingClientRect().width ?? 0
       const startWidth = rectWidth > 0 ? rectWidth : getSidePanelWidth()
       let latest = startWidth
       let moved = false
+      let ended = false
 
       const prevCursor = document.body.style.cursor
       const prevUserSelect = document.body.style.userSelect
@@ -459,6 +468,15 @@ function DrawerContent({
         window.removeEventListener("pointermove", onMove)
         window.removeEventListener("pointerup", onEnd)
         window.removeEventListener("pointercancel", onEnd)
+        window.removeEventListener("blur", onEnd)
+        handle.removeEventListener("lostpointercapture", onEnd)
+        try {
+          if (handle.hasPointerCapture?.(pointerId)) {
+            handle.releasePointerCapture(pointerId)
+          }
+        } catch {
+          // Ignore release errors if pointer is already gone.
+        }
         document.body.style.cursor = prevCursor
         document.body.style.userSelect = prevUserSelect
         dragCleanupRef.current = null
@@ -467,6 +485,8 @@ function DrawerContent({
       }
 
       const onEnd = () => {
+        if (ended) return
+        ended = true
         cleanup()
         if (moved) {
           setSidePanelWidth(latest, { persist: true })
@@ -477,6 +497,8 @@ function DrawerContent({
       window.addEventListener("pointermove", onMove)
       window.addEventListener("pointerup", onEnd)
       window.addEventListener("pointercancel", onEnd)
+      window.addEventListener("blur", onEnd)
+      handle.addEventListener("lostpointercapture", onEnd)
     },
     [isResizable]
   )

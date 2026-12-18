@@ -1,9 +1,11 @@
 "use client"
 
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import {
+  Check,
   ChevronRight,
+  Copy,
   ShieldAlert,
   ShieldPlus,
   Sparkles,
@@ -34,6 +36,7 @@ import { MessageResponse } from "@/components/ai-elements/message"
 import type { PendingPermission } from "@/contexts/acp-connections-context"
 import { acpAntigravityAddPermissionRule } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
+import { copyTextToClipboard } from "@/lib/utils"
 import {
   parsePermissionOptionChanges,
   parsePermissionToolCall,
@@ -109,8 +112,8 @@ function PermissionInputFieldList({
           <dd
             className={
               field.multiline
-                ? "whitespace-pre-wrap break-words rounded bg-muted/40 p-1.5 text-foreground/90"
-                : "min-w-0 whitespace-pre-wrap break-words text-foreground/90"
+                ? "whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded bg-muted/40 p-1.5 text-foreground/90"
+                : "min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-foreground/90"
             }
           >
             {field.value}
@@ -194,11 +197,23 @@ export function PermissionDialog({
   const [jsonOpenRequestId, setJsonOpenRequestId] = useState<string | null>(
     null
   )
+  const [copiedCommandRequestId, setCopiedCommandRequestId] = useState<
+    string | null
+  >(null)
+  const copyTimerRef = useRef<number>(0)
+  const latestRequestIdRef = useRef<string | null>(
+    permission?.request_id ?? null
+  )
+  useEffect(() => {
+    latestRequestIdRef.current = permission?.request_id ?? null
+  }, [permission?.request_id])
+  useEffect(() => () => window.clearTimeout(copyTimerRef.current), [])
 
   if (!permission) return null
 
   const currentRequestId = permission.request_id
   const jsonExpanded = jsonOpenRequestId === currentRequestId
+  const commandCopied = copiedCommandRequestId === currentRequestId
   const isCurrentRuleState = ruleState.requestId === currentRequestId
   const ruleDrawerOpen = isCurrentRuleState ? ruleState.open : false
   const rawScope: AntigravityPermissionScope = isCurrentRuleState
@@ -264,6 +279,7 @@ export function PermissionDialog({
     const targetBucket = override?.bucket ?? ruleBucket
     const targetScope = override?.scope ?? ruleScope
     const trimmed = (override?.rule ?? ruleDraft).trim()
+    const requestId = permission.request_id
     if (!trimmed || savingRule) return
     if (targetScope === "session" && !connectionId) return
     if (targetScope === "project" && !workspacePath) return
@@ -288,22 +304,36 @@ export function PermissionDialog({
                 })
               : t("saveRuleSuccess")
       toast.success(res.added ? successMsg : t("saveRuleDuplicate"))
-      setRuleState({
-        requestId: currentRequestId,
-        open: false,
-        scope: targetScope,
-        bucket: targetBucket,
-        draft: trimmed,
-        edited: true,
-      })
-      if (settleOptionId) {
-        onRespond(permission.request_id, settleOptionId)
+      if (latestRequestIdRef.current === requestId) {
+        setRuleState({
+          requestId,
+          open: false,
+          scope: targetScope,
+          bucket: targetBucket,
+          draft: trimmed,
+          edited: true,
+        })
+        if (settleOptionId) {
+          onRespond(requestId, settleOptionId)
+        }
       }
     } catch (error) {
       toast.error(`${t("saveRuleFailed")}: ${toErrorMessage(error)}`)
     } finally {
       setSavingRule(false)
     }
+  }
+
+  const handleCopyCommand = async () => {
+    if (!parsed.command) return
+    const requestId = currentRequestId
+    const ok = await copyTextToClipboard(parsed.command)
+    if (!ok || latestRequestIdRef.current !== requestId) return
+    setCopiedCommandRequestId(requestId)
+    window.clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedCommandRequestId((prev) => (prev === requestId ? null : prev))
+    }, 1500)
   }
 
   // Approvals are surfaced one at a time (backend FIFO), so the count of the
@@ -359,8 +389,8 @@ export function PermissionDialog({
     <div className="w-full min-w-0 rounded-xl border border-border/70 bg-card/95 p-3 shadow-sm">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 space-y-1">
-          <div className="flex items-center gap-1.5 text-sm font-medium">
-            <ShieldAlert className="h-4 w-4 shrink-0 text-amber-500" />
+          <div className="flex items-start gap-1.5 text-sm font-medium">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
             {/* Prefer the human-readable description (claude-agent-acp
                 0.63–0.72 `_meta.claudeCode.title`, else `_meta.permission.title`
                 — codex ≥1.7.0 and claude ≥0.73.0, whose permission tool calls
@@ -368,7 +398,9 @@ export function PermissionDialog({
                 shell command, which the command block below already shows).
                 `parsePermissionToolCall` also drops a description that IS that
                 command, which is what claude-agent-acp ≥0.79.0 puts there. */}
-            <span className="truncate">{displayedTitle}</span>
+            <span className="min-w-0 [overflow-wrap:anywhere]">
+              {displayedTitle}
+            </span>
           </div>
           {/* The agent's own reason for asking, when it gave one — strictly
               more informative than the boilerplate subtitle it replaces, and
@@ -424,7 +456,7 @@ export function PermissionDialog({
         </div>
       </div>
 
-      <div className="mt-3 max-h-[min(36vh,18rem)] space-y-2 overflow-y-auto pr-1">
+      <div className="mt-3 max-h-[min(42vh,22rem)] space-y-2 overflow-y-auto pr-1">
         {networkHost && (
           <div className="flex items-center gap-2 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
             <GlobeLock className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
@@ -437,11 +469,32 @@ export function PermissionDialog({
 
         {parsed.command && (
           <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
-            <div className="flex items-center gap-1 text-xs text-muted-foreground">
-              <Terminal className="h-3.5 w-3.5" />
-              <span>{t("command")}</span>
+            <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+              <div className="flex items-center gap-1">
+                <Terminal className="h-3.5 w-3.5" />
+                <span>{t("command")}</span>
+              </div>
+              <button
+                aria-label={commandCopied ? t("copied") : t("copyCommand")}
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-2xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                onClick={() => void handleCopyCommand()}
+                title={commandCopied ? t("copied") : t("copyCommand")}
+                type="button"
+              >
+                {commandCopied ? (
+                  <Check className="h-3 w-3" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                <span>{commandCopied ? t("copied") : t("copyCommand")}</span>
+              </button>
             </div>
-            <CodeBlock code={parsed.command} language="bash" />
+            <CodeBlock
+              code={parsed.command}
+              language="bash"
+              preClassName="px-3 py-2.5 text-xs leading-relaxed"
+              wrapLines
+            />
             {parsed.cwd && (
               <div className="break-all text-xs text-muted-foreground">
                 {t("cwd", { cwd: parsed.cwd })}
@@ -534,7 +587,9 @@ export function PermissionDialog({
                       {item.tool}
                     </Badge>
                   )}
-                  <span className="text-foreground/90">{item.prompt}</span>
+                  <span className="min-w-0 text-foreground/90 [overflow-wrap:anywhere]">
+                    {item.prompt}
+                  </span>
                 </div>
               ))}
             </div>
@@ -721,7 +776,7 @@ export function PermissionDialog({
                       })
                     }
                     size="sm"
-                    title={t(`ruleKind.${item.labelKind}`)}
+                    title={`${t(`ruleKind.${item.labelKind}`)}: ${item.rule}`}
                     type="button"
                     variant={active ? "secondary" : "outline"}
                   >
@@ -874,6 +929,7 @@ export function PermissionDialog({
               key={opt.option_id}
               variant={emphasized ? "default" : "outline"}
               className="h-auto min-h-9 whitespace-normal break-words text-left"
+              disabled={savingRule}
               onClick={() => onRespond(permission.request_id, opt.option_id)}
             >
               {opt.name}
@@ -926,6 +982,7 @@ export function PermissionDialog({
         {canSaveAntigravityRule && (
           <Button
             className="h-auto min-h-9 gap-1.5"
+            disabled={savingRule}
             onClick={() =>
               setRuleState({
                 requestId: currentRequestId,

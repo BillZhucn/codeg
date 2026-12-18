@@ -103,6 +103,8 @@ type CodeBlockProps = HTMLAttributes<HTMLDivElement> & {
   code: string
   language: BundledLanguage
   showLineNumbers?: boolean
+  wrapLines?: boolean
+  preClassName?: string
 }
 
 export interface TokenizedCode {
@@ -156,10 +158,12 @@ const CodeBlockBody = memo(
   ({
     tokenized,
     showLineNumbers,
+    wrapLines = false,
     className,
   }: {
     tokenized: TokenizedCode
     showLineNumbers: boolean
+    wrapLines?: boolean
     className?: string
   }) => {
     const preStyle = useMemo(
@@ -179,13 +183,15 @@ const CodeBlockBody = memo(
       <pre
         className={cn(
           "dark:!bg-[var(--shiki-dark-bg)] dark:!text-[var(--shiki-dark)] m-0 p-4 text-sm",
+          wrapLines && "whitespace-pre-wrap [overflow-wrap:anywhere]",
           className
         )}
+        dir="ltr"
         style={preStyle}
       >
         <code
           className={cn(
-            "font-mono text-sm",
+            "font-mono",
             showLineNumbers && "[counter-increment:line_0] [counter-reset:line]"
           )}
         >
@@ -203,6 +209,7 @@ const CodeBlockBody = memo(
   (prevProps, nextProps) =>
     prevProps.tokenized === nextProps.tokenized &&
     prevProps.showLineNumbers === nextProps.showLineNumbers &&
+    prevProps.wrapLines === nextProps.wrapLines &&
     prevProps.className === nextProps.className
 )
 
@@ -328,18 +335,36 @@ export const CodeBlockContent = ({
   code,
   language,
   showLineNumbers = false,
+  wrapLines = false,
+  preClassName,
 }: {
   code: string
   language: BundledLanguage
   showLineNumbers?: boolean
+  wrapLines?: boolean
+  preClassName?: string
 }) => {
   const tokenized = useHighlightedTokens(code, language)
+
+  if (wrapLines) {
+    return (
+      <div className="relative min-w-0">
+        <CodeBlockBody
+          className={preClassName}
+          showLineNumbers={showLineNumbers}
+          tokenized={tokenized}
+          wrapLines
+        />
+      </div>
+    )
+  }
 
   // Sideways on the app's overlay scrollbars, like every other scroll area.
   return (
     <ScrollArea x="scroll" y="hidden">
       <div className="relative">
         <CodeBlockBody
+          className={preClassName}
           showLineNumbers={showLineNumbers}
           tokenized={tokenized}
         />
@@ -352,6 +377,8 @@ export const CodeBlock = ({
   code,
   language,
   showLineNumbers = false,
+  wrapLines = false,
+  preClassName,
   className,
   children,
   ...props
@@ -365,7 +392,9 @@ export const CodeBlock = ({
         <CodeBlockContent
           code={code}
           language={language}
+          preClassName={preClassName}
           showLineNumbers={showLineNumbers}
+          wrapLines={wrapLines}
         />
       </CodeBlockContainer>
     </CodeBlockContext.Provider>

@@ -2103,12 +2103,12 @@ export function SidebarConversationList({
         }
         if (
           !tagFilterActive &&
-          !folderShowAll.has(conv.folder_id) &&
+          !folderShowAll.has(displayFolderId) &&
           flatIndexOfConversation(rowsRef.current, targetId, targetAgent) < 0
         ) {
           setFolderShowAll((prev) => {
             const next = new Set(prev)
-            next.add(conv.folder_id)
+            next.add(displayFolderId)
             return next
           })
           pendingScrollRef.current = true

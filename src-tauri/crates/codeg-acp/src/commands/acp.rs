@@ -13498,19 +13498,43 @@ pub async fn resolve_connect_selection(
     if !has_conversation_id && !has_session_id {
         return client;
     }
-    let _row_guard = match conversation_id.filter(|&id| id > 0) {
+    let initial_id = conversation_id.filter(|&id| id > 0);
+    let mut row_guard = match initial_id {
         Some(id) => Some(manager.selection.lock_row(id).await),
         None => None,
     };
-    let _guard = manager.selection.lock().await;
-    match resolve_connect_selection_tx(db, agent_type, conversation_id, session_id, &client).await
+    let sel = match resolve_connect_selection_tx(db, agent_type, conversation_id, session_id, &client)
+        .await
     {
         Ok(sel) => sel,
         Err(e) => {
             tracing::warn!(target: "codeg_lib::commands::acp", "[ACP] resolve_connect_selection failed, using the client's: {e}");
-            client
+            return client;
         }
+    };
+    if let Some(found_id) = sel.row_id.filter(|&id| Some(id) != initial_id) {
+        // Re-read under the resolved row's per-row mutex when connected by
+        // `session_id` (or when `conversation_id` missed and fell back to
+        // `session_id`), without ever holding the manager-wide `owners` lock.
+        drop(row_guard.take());
+        let _found_guard = manager.selection.lock_row(found_id).await;
+        return match resolve_connect_selection_tx(
+            db,
+            agent_type,
+            Some(found_id),
+            session_id,
+            &client,
+        )
+        .await
+        {
+            Ok(locked_sel) => locked_sel,
+            Err(e) => {
+                tracing::warn!(target: "codeg_lib::commands::acp", "[ACP] resolve_connect_selection re-read failed, using initial resolution: {e}");
+                sel
+            }
+        };
     }
+    sel
 }
 
 async fn resolve_connect_selection_tx(

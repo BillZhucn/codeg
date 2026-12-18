@@ -80,7 +80,10 @@ export function FolderTitleBar() {
   }, [activeFolder, openChatModeTab, openNewConversationTab, openConversations])
 
   return (
-    <div className="flex h-10 shrink-0 items-stretch border-b border-border ws-chrome-border bg-muted/70 select-none">
+    <div
+      data-tauri-drag-region
+      className="flex h-10 shrink-0 items-stretch border-b border-border ws-chrome-border bg-muted/70 select-none"
+    >
       {/* macOS traffic-light inset — a window-drag region so the left cluster
           clears the OS-drawn lights. */}
       {showMacInset && (
@@ -93,7 +96,10 @@ export function FolderTitleBar() {
       {/* Left cluster: sidebar toggle + search + new conversation. Search sits
           directly after the toggle, mirroring the desktop `LeftEdgeChrome`
           order (toggle → search) so the two bars read the same. */}
-      <div className="flex shrink-0 items-center gap-1 pl-2">
+      <div
+        data-tauri-drag-region
+        className="flex h-full shrink-0 items-center gap-1 pl-2"
+      >
         <Button
           variant="ghost"
           size="icon"
@@ -141,7 +147,10 @@ export function FolderTitleBar() {
           of such a route is the breadcrumb at the head of its title (the route
           overlay renders the same WorkbenchRouteStrip the desktop shell does),
           so there is no back arrow here. */}
-      <div className="flex shrink-0 items-center gap-1 pr-2">
+      <div
+        data-tauri-drag-region
+        className="flex h-full shrink-0 items-center gap-1 pr-2"
+      >
         {/* Extension workspace actions (plan §8.5), in one menu; nothing
             while extensions are off. */}
         {isConversations && <ExtensionWorkspaceActions compact />}

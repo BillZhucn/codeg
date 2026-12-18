@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react"
 import { getAntigravitySwarmBoard } from "@/lib/api"
+import { toErrorMessage } from "@/lib/app-error"
 import type { AntigravitySwarmBoard } from "@/lib/types"
 
 const POLL_INTERVAL_MS = 4000
@@ -74,7 +75,7 @@ export function useAntigravitySwarmBoard({
         setErrorState((prev) => (prev?.key === fetchKey ? null : prev))
       } catch (err) {
         if (!mountedRef.current || seq !== seqRef.current) return
-        const message = err instanceof Error ? err.message : String(err)
+        const message = toErrorMessage(err)
         setLoaded((prev) =>
           prev?.key === fetchKey ? prev : { key: fetchKey, board: null }
         )
@@ -106,7 +107,7 @@ export function useAntigravitySwarmBoard({
         })
         .catch((err: unknown) => {
           if (disposed || !mountedRef.current || seq !== seqRef.current) return
-          const message = err instanceof Error ? err.message : String(err)
+          const message = toErrorMessage(err)
           setLoaded((prev) =>
             prev?.key === fetchKey ? prev : { key: fetchKey, board: null }
           )
@@ -155,7 +156,7 @@ export function useAntigravitySwarmBoard({
         ) {
           return
         }
-        const message = err instanceof Error ? err.message : String(err)
+        const message = toErrorMessage(err)
         setLoaded((prev) =>
           prev?.key === fetchKey ? prev : { key: fetchKey, board: null }
         )

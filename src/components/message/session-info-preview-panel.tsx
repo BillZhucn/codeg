@@ -424,28 +424,44 @@ function SessionInfoPreviewBody({
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {hasRaw ? (
-            <Button
-              type="button"
-              variant={viewMode === "raw" ? "secondary" : "ghost"}
-              size="xs"
-              className="gap-1 px-2 text-muted-foreground hover:text-foreground"
-              aria-pressed={viewMode === "raw"}
-              onClick={() =>
-                setViewMode((mode) => (mode === "raw" ? "preview" : "raw"))
-              }
+            <div
+              role="group"
+              aria-label={t("sessionPreviewDescription")}
+              className="inline-flex items-center rounded-md border border-border/60 bg-muted/30 p-0.5"
             >
-              {viewMode === "raw" ? (
-                <>
-                  <MessageSquare className="size-3" aria-hidden />
-                  {t("sessionPreviewViewTranscript")}
-                </>
-              ) : (
-                <>
-                  <Code2 className="size-3" aria-hidden />
-                  {t("sessionPreviewViewRaw")}
-                </>
-              )}
-            </Button>
+              <Button
+                type="button"
+                variant={viewMode === "preview" ? "secondary" : "ghost"}
+                size="xs"
+                className={cn(
+                  "h-6 gap-1 px-2",
+                  viewMode === "preview"
+                    ? "text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+                aria-pressed={viewMode === "preview"}
+                onClick={() => setViewMode("preview")}
+              >
+                <MessageSquare className="size-3" aria-hidden />
+                {t("sessionPreviewViewTranscript")}
+              </Button>
+              <Button
+                type="button"
+                variant={viewMode === "raw" ? "secondary" : "ghost"}
+                size="xs"
+                className={cn(
+                  "h-6 gap-1 px-2",
+                  viewMode === "raw"
+                    ? "text-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+                aria-pressed={viewMode === "raw"}
+                onClick={() => setViewMode("raw")}
+              >
+                <Code2 className="size-3" aria-hidden />
+                {t("sessionPreviewViewRaw")}
+              </Button>
+            </div>
           ) : null}
           {canOpen ? (
             <Button
@@ -510,152 +526,164 @@ function SessionInfoPreviewBody({
           </pre>
         </div>
       ) : (
-        <div
-          ref={scrollContainerRef}
-          className="chat-scroll-port max-h-96 min-w-0 overflow-y-auto overscroll-contain px-3 py-3 [overflow-anchor:none]"
-        >
-          {loading && turns.length === 0 ? (
-            <div className="flex min-h-24 items-center justify-center py-6 text-xs text-muted-foreground">
-              <Loader2 className="mr-2 size-3.5 animate-spin" aria-hidden />
-              {t("sessionPreviewLoading")}
+        <>
+          {!loading && !error && messages.length > 0 ? (
+            <div
+              data-testid="session-preview-live-hint"
+              className="border-b border-border/50 bg-muted/20 px-3 py-1.5 text-[11px] text-muted-foreground"
+            >
+              {t("sessionPreviewLiveHint")}
             </div>
-          ) : error && turns.length === 0 ? (
-            <div className="flex flex-col items-start gap-2.5">
-              <p className="text-xs text-destructive" role="alert">
-                {error}
-              </p>
-              {hasRaw ? (
-                <>
-                  <p className="text-xs text-muted-foreground">
-                    {t("sessionPreviewErrorWithRaw")}
-                  </p>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    onClick={() => setViewMode("raw")}
+          ) : null}
+          <div
+            ref={scrollContainerRef}
+            className="chat-scroll-port max-h-96 min-w-0 overflow-y-auto overscroll-contain px-3 py-3 [overflow-anchor:none]"
+          >
+            {loading && turns.length === 0 ? (
+              <div className="flex min-h-24 items-center justify-center py-6 text-xs text-muted-foreground">
+                <Loader2 className="mr-2 size-3.5 animate-spin" aria-hidden />
+                {t("sessionPreviewLoading")}
+              </div>
+            ) : error && turns.length === 0 ? (
+              <div className="flex flex-col items-start gap-2.5">
+                <p className="text-xs text-destructive" role="alert">
+                  {error}
+                </p>
+                {hasRaw ? (
+                  <>
+                    <p className="text-xs text-muted-foreground">
+                      {t("sessionPreviewErrorWithRaw")}
+                    </p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => setViewMode("raw")}
+                    >
+                      <Code2 className="size-3" aria-hidden />
+                      {t("sessionPreviewViewRaw")}
+                    </Button>
+                  </>
+                ) : null}
+              </div>
+            ) : messages.length > 0 ? (
+              <GoalControlProvider value={READONLY_GOAL_CONTROL}>
+                <ActivityLiveProvider value={READONLY_ACTIVITY_LIVE}>
+                  <RunningBackgroundAgentsProvider
+                    value={EMPTY_RUNNING_BACKGROUND_AGENTS}
                   >
-                    <Code2 className="size-3" aria-hidden />
-                    {t("sessionPreviewViewRaw")}
-                  </Button>
-                </>
-              ) : null}
-            </div>
-          ) : messages.length > 0 ? (
-            <GoalControlProvider value={READONLY_GOAL_CONTROL}>
-              <ActivityLiveProvider value={READONLY_ACTIVITY_LIVE}>
-                <RunningBackgroundAgentsProvider
-                  value={EMPTY_RUNNING_BACKGROUND_AGENTS}
-                >
-                  <TurnAgentProvider value={previewTurnAgent}>
-                    <ModelLabelProvider value={null}>
-                      <KnownInvocationsProvider value={null}>
-                        <MessageScrollProvider value={null}>
-                          <TimelineRevealContext.Provider value={null}>
-                            <FileReferenceMenuContext.Provider value={null}>
-                              <MarkdownImageProvider rootPath={imageRoot}>
-                                <DelegationStatusIndexProvider
-                                  value={delegationStatusIndex}
-                                >
-                                  <div className="flex min-w-0 flex-col gap-3">
-                                    {turnsOffset > 0 ? (
-                                      <div className="flex flex-col items-center gap-1.5">
-                                        <Button
-                                          type="button"
-                                          variant="outline"
-                                          size="xs"
-                                          disabled={loadingOlder}
-                                          onClick={() =>
-                                            void handleLoadEarlier()
-                                          }
-                                        >
-                                          {loadingOlder ? (
-                                            <Loader2
-                                              className="size-3 animate-spin"
-                                              aria-hidden
-                                            />
-                                          ) : null}
-                                          {t("sessionPreviewLoadEarlier", {
-                                            count: turnsOffset,
-                                          })}
-                                        </Button>
-                                        {olderError ? (
-                                          <p
-                                            className="text-xs text-destructive"
-                                            role="alert"
+                    <TurnAgentProvider value={previewTurnAgent}>
+                      <ModelLabelProvider value={null}>
+                        <KnownInvocationsProvider value={null}>
+                          <MessageScrollProvider value={null}>
+                            <TimelineRevealContext.Provider value={null}>
+                              <FileReferenceMenuContext.Provider value={null}>
+                                <MarkdownImageProvider rootPath={imageRoot}>
+                                  <DelegationStatusIndexProvider
+                                    value={delegationStatusIndex}
+                                  >
+                                    <div className="flex min-w-0 flex-col gap-3">
+                                      {turnsOffset > 0 ? (
+                                        <div className="flex flex-col items-center gap-1.5">
+                                          <Button
+                                            type="button"
+                                            variant="outline"
+                                            size="xs"
+                                            disabled={loadingOlder}
+                                            onClick={() =>
+                                              void handleLoadEarlier()
+                                            }
                                           >
-                                            {olderError}
-                                          </p>
-                                        ) : null}
-                                      </div>
-                                    ) : null}
-                                    {messages.map((message, i) =>
-                                      message.role === "system" ? (
-                                        <div
-                                          key={
-                                            turnEntries[i]?.key ?? message.id
-                                          }
-                                          className="rounded-lg border border-border/50 bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
-                                        >
-                                          <ContentPartsRenderer
-                                            parts={message.content}
-                                            role="system"
-                                          />
-                                        </div>
-                                      ) : (
-                                        <Message
-                                          key={
-                                            turnEntries[i]?.key ?? message.id
-                                          }
-                                          from={
-                                            message.role === "user"
-                                              ? "user"
-                                              : "assistant"
-                                          }
-                                        >
-                                          {message.role === "user" &&
-                                          message.userImages &&
-                                          message.userImages.length > 0 ? (
-                                            <UserImageAttachments
-                                              images={message.userImages}
-                                              className="self-end"
-                                            />
+                                            {loadingOlder ? (
+                                              <Loader2
+                                                className="size-3 animate-spin"
+                                                aria-hidden
+                                              />
+                                            ) : null}
+                                            {t("sessionPreviewLoadEarlier", {
+                                              count: turnsOffset,
+                                            })}
+                                          </Button>
+                                          {olderError ? (
+                                            <p
+                                              className="text-xs text-destructive"
+                                              role="alert"
+                                            >
+                                              {olderError}
+                                            </p>
                                           ) : null}
-                                          <MessageContent>
+                                        </div>
+                                      ) : null}
+                                      {messages.map((message, i) =>
+                                        message.role === "system" ? (
+                                          <div
+                                            key={
+                                              turnEntries[i]?.key ?? message.id
+                                            }
+                                            className="rounded-lg border border-border/50 bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
+                                          >
                                             <ContentPartsRenderer
                                               parts={message.content}
-                                              role={message.role}
+                                              role="system"
                                             />
-                                          </MessageContent>
-                                          {message.role === "user" &&
-                                          message.userResources &&
-                                          message.userResources.length > 0 ? (
-                                            <UserResourceLinks
-                                              resources={message.userResources}
-                                              className="self-end"
-                                            />
-                                          ) : null}
-                                        </Message>
-                                      )
-                                    )}
-                                  </div>
-                                </DelegationStatusIndexProvider>
-                              </MarkdownImageProvider>
-                            </FileReferenceMenuContext.Provider>
-                          </TimelineRevealContext.Provider>
-                        </MessageScrollProvider>
-                      </KnownInvocationsProvider>
-                    </ModelLabelProvider>
-                  </TurnAgentProvider>
-                </RunningBackgroundAgentsProvider>
-              </ActivityLiveProvider>
-            </GoalControlProvider>
-          ) : (
-            <p className="text-xs text-muted-foreground">
-              {t("sessionPreviewEmpty")}
-            </p>
-          )}
-        </div>
+                                          </div>
+                                        ) : (
+                                          <Message
+                                            key={
+                                              turnEntries[i]?.key ?? message.id
+                                            }
+                                            from={
+                                              message.role === "user"
+                                                ? "user"
+                                                : "assistant"
+                                            }
+                                          >
+                                            {message.role === "user" &&
+                                            message.userImages &&
+                                            message.userImages.length > 0 ? (
+                                              <UserImageAttachments
+                                                images={message.userImages}
+                                                className="self-end"
+                                              />
+                                            ) : null}
+                                            <MessageContent>
+                                              <ContentPartsRenderer
+                                                parts={message.content}
+                                                role={message.role}
+                                              />
+                                            </MessageContent>
+                                            {message.role === "user" &&
+                                            message.userResources &&
+                                            message.userResources.length > 0 ? (
+                                              <UserResourceLinks
+                                                resources={
+                                                  message.userResources
+                                                }
+                                                className="self-end"
+                                              />
+                                            ) : null}
+                                          </Message>
+                                        )
+                                      )}
+                                    </div>
+                                  </DelegationStatusIndexProvider>
+                                </MarkdownImageProvider>
+                              </FileReferenceMenuContext.Provider>
+                            </TimelineRevealContext.Provider>
+                          </MessageScrollProvider>
+                        </KnownInvocationsProvider>
+                      </ModelLabelProvider>
+                    </TurnAgentProvider>
+                  </RunningBackgroundAgentsProvider>
+                </ActivityLiveProvider>
+              </GoalControlProvider>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                {t("sessionPreviewEmpty")}
+              </p>
+            )}
+          </div>
+        </>
       )}
     </section>
   )

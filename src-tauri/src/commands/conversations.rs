@@ -591,6 +591,11 @@ pub(crate) fn try_lock_import_guard() -> Option<tokio::sync::MutexGuard<'static,
     IMPORT_GUARD.try_lock().ok()
 }
 
+#[cfg(feature = "tauri-runtime")]
+pub(crate) fn is_import_in_progress() -> bool {
+    IMPORT_GUARD.try_lock().is_err()
+}
+
 /// The DB's stored string for an [`AgentType`] (its snake_case serde name) —
 /// the same conversion `import_one` uses for the `agent_type` column.
 fn agent_type_db_str(at: &AgentType) -> String {
@@ -6097,6 +6102,17 @@ mod tests {
         }
         assert_eq!(folder_events, 2, "one folder upsert per touched folder");
         assert_eq!(bulk_events, 1, "exactly one bulk nudge, never per-row spam");
+    }
+
+    #[cfg(feature = "tauri-runtime")]
+    #[tokio::test]
+    async fn is_import_in_progress_reflects_import_guard_state() {
+        let _serialized = IMPORT_GUARD_SERIALIZER.lock().await;
+        assert!(!is_import_in_progress());
+        let held = IMPORT_GUARD.try_lock().expect("guard free in test");
+        assert!(is_import_in_progress());
+        drop(held);
+        assert!(!is_import_in_progress());
     }
 
     #[tokio::test]

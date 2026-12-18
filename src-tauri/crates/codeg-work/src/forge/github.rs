@@ -868,19 +868,17 @@ async fn change_reviews_rest(
                 .copied()
                 .or_else(|| threads_by_root.contains_key(&parent).then_some(parent))
         });
-        if let Some((root_id, idx)) = existing_root.and_then(|root_id| {
-            threads_by_root
-                .get(&root_id)
-                .copied()
-                .map(|idx| (root_id, idx))
-        }) {
-            threads[idx].comments.push(mapped);
-            comment_to_root.insert(c.id, root_id);
-            continue;
+        let anchor = existing_root.unwrap_or_else(|| c.in_reply_to_id.unwrap_or(c.id));
+        if existing_root.is_some() {
+            if let Some(idx) = threads_by_root.get(&anchor).copied() {
+                threads[idx].comments.push(mapped);
+                comment_to_root.insert(c.id, anchor);
+                continue;
+            }
         }
         let idx = threads.len();
-        threads_by_root.insert(c.id, idx);
-        comment_to_root.insert(c.id, c.id);
+        threads_by_root.insert(anchor, idx);
+        comment_to_root.insert(c.id, anchor);
         threads.push(ForgeReviewThread {
             id: format!("rest-thread-{}", c.id),
             path: c.path,
@@ -897,10 +895,12 @@ async fn change_reviews_rest(
         });
     }
 
+    let _ = (reviews_has_next, comments_has_next);
     Ok(ForgeReviewActivity {
         reviews,
         threads,
-        partial: reviews_has_next || comments_has_next,
+        // REST `/pulls/{n}/comments` does not expose thread resolution state.
+        partial: true,
     })
 }
 
@@ -908,8 +908,9 @@ async fn change_reviews_rest(
 ///
 /// Uses a single GitHub GraphQL request so `isResolved`, `resolvedBy`, and
 /// `isOutdated` come back with the threads; falls back to REST (`/reviews` and
-/// `/pulls/{n}/comments` grouped by `in_reply_to_id`) if GraphQL is unavailable
-/// or refused.
+/// `/pulls/{n}/comments` grouped by `in_reply_to_id`) only when GraphQL is
+/// unsupported/absent on the endpoint, rather than masking auth or rate-limit
+/// errors.
 pub async fn change_reviews(
     auth: &ResolvedAuth,
     owner_repo: &str,
@@ -923,10 +924,18 @@ pub async fn change_reviews(
     let Some((owner, name)) = repo.split_once('/') else {
         return Err(ForgeError::Invalid(format!("bad repository path: {owner_repo}")));
     };
-    if let Ok(Some(activity)) = change_reviews_graphql(auth, owner, name, number).await {
-        return Ok(activity);
+    match change_reviews_graphql(auth, owner, name, number).await {
+        Ok(Some(activity)) => Ok(activity),
+        Ok(None)
+        | Err(
+            ForgeError::NotFound
+            | ForgeError::Api {
+                status: 404 | 405 | 501,
+                ..
+            },
+        ) => change_reviews_rest(auth, &repo, number).await,
+        Err(err) => Err(err),
     }
-    change_reviews_rest(auth, &repo, number).await
 }
 
 /// One page of an item's conversation.
@@ -4847,7 +4856,7 @@ mod review_tests {
         .await;
 
         let activity = change_reviews(&auth, "acme/app", 7).await.expect("fallback");
-        assert!(!activity.partial);
+        assert!(activity.partial, "REST fallback cannot report resolved state");
         assert_eq!(activity.reviews.len(), 1);
         assert_eq!(activity.reviews[0].verdict, ForgeReviewVerdict::Commented);
         assert_eq!(activity.threads.len(), 1);
@@ -4856,5 +4865,69 @@ mod review_tests {
         assert_eq!(activity.threads[0].comments[1].body, "Follow-up reply");
         assert_eq!(activity.threads[0].review_id.as_deref(), Some("55"));
         assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn graphql_auth_error_is_not_masked_by_rest_fallback() {
+        let (auth, seen) = serve(Arc::new(|method, path, _| match (method, path) {
+            ("POST", "/graphql") => (
+                401,
+                serde_json::json!({ "message": "Bad credentials" }),
+                None,
+            ),
+            _ => panic!("unexpected fallback call {method} {path}"),
+        }))
+        .await;
+
+        let err = change_reviews(&auth, "acme/app", 7)
+            .await
+            .expect_err("auth error must propagate directly");
+        assert!(matches!(err, ForgeError::Auth(_)), "{err:?}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rest_fallback_groups_orphan_replies_sharing_deleted_root() {
+        let (auth, _) = serve(Arc::new(|method, path, _| match (method, path) {
+            ("POST", "/graphql") => (404, serde_json::json!({}), None),
+            ("GET", "/repos/acme/app/pulls/7/reviews?per_page=100&page=1") => {
+                (200, serde_json::json!([]), None)
+            }
+            ("GET", "/repos/acme/app/pulls/7/comments?per_page=100&page=1") => (
+                200,
+                serde_json::json!([
+                    {
+                        "id": 2001,
+                        "in_reply_to_id": 9999,
+                        "path": "src/lib.rs",
+                        "line": 10,
+                        "side": "RIGHT",
+                        "body": "First orphan reply",
+                        "created_at": "2026-12-10T10:00:00Z",
+                        "updated_at": "2026-12-10T10:00:00Z",
+                        "user": { "login": "bob" }
+                    },
+                    {
+                        "id": 2002,
+                        "in_reply_to_id": 9999,
+                        "path": "src/lib.rs",
+                        "line": 10,
+                        "side": "RIGHT",
+                        "body": "Second orphan reply",
+                        "created_at": "2026-12-10T10:01:00Z",
+                        "updated_at": "2026-12-10T10:01:00Z",
+                        "user": { "login": "alice" }
+                    }
+                ]),
+                None,
+            ),
+            _ => (404, serde_json::json!({}), None),
+        }))
+        .await;
+
+        let activity = change_reviews(&auth, "acme/app", 7).await.expect("rest");
+        assert!(activity.partial);
+        assert_eq!(activity.threads.len(), 1);
+        assert_eq!(activity.threads[0].comments.len(), 2);
     }
 }

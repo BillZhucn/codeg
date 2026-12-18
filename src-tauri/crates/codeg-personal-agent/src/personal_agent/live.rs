@@ -37,6 +37,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use super::activity::{line_of, line_of_call, Names};
 use super::host::EngineHost;
@@ -47,8 +48,11 @@ use crate::db::entities::personal_agent::{self as agent_entity, BotKind};
 use crate::db::entities::personal_agent_dispatch::{DispatchMode, DispatchState};
 use crate::db::entities::personal_agent_notice::{NoticeKind, NoticeLevel, NoticeState};
 use crate::db::entities::personal_agent_timeline::TimelineKind;
+use crate::db::entities::personal_agent_verification::VerificationState;
+use crate::db::entities::work_task::{self as work_task, WorkTaskStatus};
 use crate::db::service::personal_agent_message_service as msvc;
 use crate::db::service::personal_agent_service as svc;
+use crate::db::service::personal_agent_verification_service as vsvc;
 use crate::db::AppDatabase;
 use crate::models::personal_agent_roster::{
     Activity, ActivityWork, Attention, AwaitedReply, BotLive, BotsChange, FaceFlash, FaceState,
@@ -312,6 +316,37 @@ async fn needs_of(
     // ([`super::activity_dismiss::card_mark`]): kept apart.
     let ignored = super::activity_dismiss::load(&db.conn).await;
     let mut ignored_needs = Vec::new();
+    let acceptance_live = if open.iter().any(|n| n.kind == NoticeKind::Acceptance) {
+        let dispatches: Vec<i32> = open
+            .iter()
+            .filter(|n| n.kind == NoticeKind::Acceptance)
+            .filter_map(|n| payload_of(&n.payload)["dispatch_id"].as_i64())
+            .filter_map(|id| i32::try_from(id).ok())
+            .collect();
+        let task_ids: Vec<i32> = open
+            .iter()
+            .filter(|n| n.kind == NoticeKind::Acceptance)
+            .filter_map(|n| payload_of(&n.payload)["work_task_id"].as_i64())
+            .filter_map(|id| i32::try_from(id).ok())
+            .collect();
+        let latest = if dispatches.is_empty() {
+            Ok(HashMap::new())
+        } else {
+            vsvc::latest_of(&db.conn, &dispatches).await
+        };
+        let tasks = if task_ids.is_empty() {
+            Ok(HashMap::new())
+        } else {
+            work_task::Entity::find()
+                .filter(work_task::Column::Id.is_in(task_ids))
+                .all(&db.conn)
+                .await
+                .map(|rows| rows.into_iter().map(|t| (t.id, t)).collect::<HashMap<_, _>>())
+        };
+        Some((latest, tasks))
+    } else {
+        None
+    };
     let cards: Vec<_> = open
         .into_iter()
         .filter_map(|n| {
@@ -331,8 +366,42 @@ async fn needs_of(
                 NoticeKind::Loop => "loop",
                 NoticeKind::Choice => "choice",
                 // The owner's call on an acceptance, or a check to run again
-                // (7.5).
-                NoticeKind::Acceptance => "acceptance",
+                // (7.5), while its round and task still apply.
+                NoticeKind::Acceptance => {
+                    if let Some((latest_res, tasks_res)) = &acceptance_live {
+                        match (latest_res, tasks_res) {
+                            (Ok(latest), Ok(tasks)) => {
+                                let int = |v: &serde_json::Value| {
+                                    v.as_i64().and_then(|id| i32::try_from(id).ok())
+                                };
+                                let dispatch_id = int(&payload["dispatch_id"]);
+                                let round_id = int(&payload["round_id"]);
+                                let task_id = int(&payload["work_task_id"]);
+                                let round = dispatch_id
+                                    .and_then(|d| latest.get(&d))
+                                    .filter(|r| Some(r.id) == round_id);
+                                let task = task_id.and_then(|id| tasks.get(&id));
+                                let live = match (round, task) {
+                                    (Some(r), Some(t)) if t.status == WorkTaskStatus::Review => {
+                                        match r.state {
+                                            VerificationState::Asked => r.run_seq == t.run_seq,
+                                            VerificationState::Void
+                                            | VerificationState::Changed => true,
+                                            _ => false,
+                                        }
+                                    }
+                                    _ => false,
+                                };
+                                if !live {
+                                    return None;
+                                }
+                            }
+                            (Err(e), _) => super::read_check::note(e.to_string()),
+                            (_, Err(e)) => super::read_check::note(e.to_string()),
+                        }
+                    }
+                    "acceptance"
+                }
                 // A forge action to approve, or one in doubt (7.4) — a
                 // suggested one only once it is in doubt: approved, it is the
                 // owner's to settle.

@@ -220,4 +220,82 @@ describe("TasksViewProvider", () => {
       expect.objectContaining({ body: expect.stringContaining("notifyReview") })
     )
   })
+
+  it("coalesces a burst of task changes into at most two list reads", async () => {
+    listMock.mockResolvedValue([sample(1, "running")])
+    render(
+      <TasksViewProvider>
+        <Probe />
+      </TasksViewProvider>
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId("count").textContent).toBe("1")
+    )
+    const before = listMock.mock.calls.length
+    listMock.mockResolvedValue([sample(1, "review")])
+    await act(async () => {
+      for (let i = 0; i < 100; i++) changedHandler?.()
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId("attention").textContent).toBe("1")
+    )
+    expect(listMock.mock.calls.length - before).toBeLessThanOrEqual(2)
+  })
+
+  it("runs one trailing list read after an in-flight read and recovers from transient errors", async () => {
+    let resolveFirst!: (rows: WorkTask[]) => void
+    const firstPromise = new Promise<WorkTask[]>((res) => {
+      resolveFirst = res
+    })
+    let resolveSecond!: (rows: WorkTask[]) => void
+    const secondPromise = new Promise<WorkTask[]>((res) => {
+      resolveSecond = res
+    })
+    listMock
+      .mockResolvedValueOnce([sample(1, "running")])
+      .mockReturnValueOnce(firstPromise)
+      .mockReturnValueOnce(secondPromise)
+
+    render(
+      <TasksViewProvider>
+        <Probe />
+      </TasksViewProvider>
+    )
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(1))
+
+    // Fire a nudge to start firstPromise, then a burst while it is still pending.
+    await act(async () => {
+      changedHandler?.()
+      for (let i = 0; i < 10; i++) changedHandler?.()
+    })
+    expect(listMock).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      resolveFirst([sample(1, "running")])
+    })
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(3))
+
+    await act(async () => {
+      resolveSecond([sample(1, "review")])
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId("attention").textContent).toBe("1")
+    )
+
+    // Subsequent error preserves existing state and does not block later refetches.
+    listMock.mockRejectedValueOnce(new Error("transient failure"))
+    await act(async () => {
+      changedHandler?.()
+    })
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(4))
+    expect(screen.getByTestId("attention").textContent).toBe("1")
+
+    listMock.mockResolvedValueOnce([sample(1, "review"), sample(2, "failed")])
+    await act(async () => {
+      changedHandler?.()
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId("attention").textContent).toBe("2")
+    )
+  })
 })

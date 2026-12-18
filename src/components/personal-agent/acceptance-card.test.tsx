@@ -366,6 +366,43 @@ describe("an acceptance card", () => {
     expect(waitsForOwner(old)).toBe(false)
   })
 
+  it("hides Recheck and marks the task ended once an orphaned void or changed task leaves review", () => {
+    const voidEnded = card({
+      state: "stale",
+      phase: "void",
+      decision: null,
+      task_ended: true,
+    })
+    const renderedVoid = draw(voidEnded, { zh: true })
+    expect(screen.getByText("检查期间工作树被改动，这一轮作废")).toBeTruthy()
+    expect(
+      renderedVoid.container.querySelector("[data-pa-task-ended]")?.textContent
+    ).toBe("任务已结束审核")
+    expect(screen.queryByRole("button", { name: "重新检查" })).toBeNull()
+    expect(
+      renderedVoid.container.querySelector("[data-pa-verdict]")?.textContent
+    ).toBe("不通过")
+    expect(renderedVoid.container.textContent).toContain(
+      "a.txt:1 still says two"
+    )
+    expect(waitsForOwner(voidEnded)).toBe(false)
+    renderedVoid.unmount()
+
+    const changedEnded = card({
+      state: "stale",
+      phase: "changed",
+      decision: "accept",
+      task_ended: true,
+    })
+    const renderedChanged = draw(changedEnded)
+    expect(
+      renderedChanged.container.querySelector("[data-pa-task-ended]")
+        ?.textContent
+    ).toBe("Task no longer in review")
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull()
+    expect(waitsForOwner(changedEnded)).toBe(false)
+  })
+
   it("opens an earlier round's long line whole, and closes it again", async () => {
     // A layout that runs every line over its one: the observer reports it.
     const RO = globalThis.ResizeObserver
