@@ -8,6 +8,10 @@ import {
   useFolderTabsStore,
   shouldSeedConversation,
 } from "@/stores/folder-tabs-store"
+import {
+  followStoredSessionViewModePreference,
+  useSessionViewModeStore,
+} from "@/stores/session-view-mode-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useAcpActions } from "@/contexts/acp-connections-context"
 import { useWorkspaceActions } from "@/contexts/workspace-context"
@@ -94,6 +98,16 @@ export function TabProvider({ children }: TabProviderProps) {
     return () =>
       window.removeEventListener("storage", followStoredFolderTabsPreference)
   }, [tabsHydrated, foldersHydrated])
+
+  useEffect(() => {
+    useSessionViewModeStore.getState().hydratePreference()
+    window.addEventListener("storage", followStoredSessionViewModePreference)
+    return () =>
+      window.removeEventListener(
+        "storage",
+        followStoredSessionViewModePreference
+      )
+  }, [])
 
   // ── Runtime dependency injection ─────────────────────────────────────────────
   // Labels first (declared before hydrate) so seed titles are translated before

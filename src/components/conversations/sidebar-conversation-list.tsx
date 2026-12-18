@@ -100,6 +100,7 @@ import {
   SIDEBAR_SECTION_KEYS,
   type SidebarSectionCollapsed,
   type SidebarSectionKey,
+  type SidebarListMode,
   type SidebarSortMode,
   type SidebarSectionOrder,
 } from "@/lib/sidebar-view-mode-storage"
@@ -121,6 +122,7 @@ import { createSidebarRelativeClock } from "./sidebar-relative-time"
 import { MoveConversationDialog } from "./move-conversation-dialog"
 import {
   applyLayoutMove,
+  buildActivityRows,
   buildDragSlots,
   buildOwnerHeaderIndex,
   buildRows,
@@ -144,11 +146,13 @@ import {
   RECENT_PAGE_SIZE,
   reuseSelected,
   reuseSet,
+  selectActivityConversationsWithReuse,
   selectChatConversationsWithReuse,
   selectPinnedWithReuse,
   selectRecentConversationsWithReuse,
   worktreeChildrenByParent,
   worktreeHeaderAlias,
+  type ActivityGroupId,
   type DragSlot,
   type RecentTimeGroupId,
   type SidebarEntry,
@@ -258,6 +262,8 @@ const SECTION_EMPTY_HINT_CLASS =
 // `containerChildren` memo (and buildRows through it) doesn't churn.
 const EMPTY_CONTAINER_CHILDREN: ReadonlyMap<number, readonly number[]> =
   new Map()
+
+const EMPTY_ACTIVITY_CONVERSATIONS: DbConversationSummary[] = []
 
 function FolderDisclosureChevron({ expanded }: { expanded: boolean }) {
   return (
@@ -1046,6 +1052,9 @@ export interface SidebarConversationListProps {
    *  `matchesTagFilter`). Must be referentially stable — it feeds the bucket
    *  memos. Defaults to no filter. */
   tagFilter?: TagFilter
+  /** List presentation mode: grouped sections ("default") or Codex-style
+   *  chronological timeline ("activity"). */
+  listMode?: SidebarListMode
 }
 
 export function SidebarConversationList({
@@ -1057,6 +1066,7 @@ export function SidebarConversationList({
   showWorktrees = false,
   showRecent = false,
   tagFilter = EMPTY_TAG_FILTER,
+  listMode = "default",
 }: SidebarConversationListProps & {
   ref?: Ref<SidebarConversationListHandle>
 }) {
@@ -1661,6 +1671,22 @@ export function SidebarConversationList({
   }, [listedConversations, showCompleted, openFolderIds, recentFilter])
   /* eslint-enable react-hooks/refs */
 
+  const activityConvsRef = useRef<DbConversationSummary[]>([])
+  /* eslint-disable react-hooks/refs -- render-time identity cache: reuses the previous value when equal so memoised children skip work */
+  const activityConversations = useMemo(() => {
+    if (listMode !== "activity") return EMPTY_ACTIVITY_CONVERSATIONS
+    const next = selectActivityConversationsWithReuse(
+      listedConversations,
+      showCompleted,
+      openFolderIds,
+      attention,
+      activityConvsRef.current
+    )
+    activityConvsRef.current = next
+    return next
+  }, [listMode, listedConversations, showCompleted, openFolderIds, attention])
+  /* eslint-enable react-hooks/refs */
+
   // Maps each open worktree child folder → its (open) root folder. A child is
   // only redirected when its parent is also open, so a worktree whose root was
   // closed/removed falls back to standing on its own (its conversations stay
@@ -1830,46 +1856,22 @@ export function SidebarConversationList({
   // every conversation live in this ONE array fed to the single Virtualizer (no
   // separate, un-virtualized pinned list). Label refreshes run independently
   // of the row model and card memoization.
-  const rows = useMemo(
-    () =>
-      buildRows({
-        pinned,
-        pinnedExpanded,
-        // Top-level (reorderable) folders drive the outer order; buildRows nests
-        // each container's root sub-group + worktrees via `containerChildren`.
-        orderedFolderIds: reorderableFolderIds,
-        byFolder,
-        folderExpanded,
-        folderTotalCounts,
-        foldersExpanded,
-        chatConversations,
-        chatsExpanded,
-        recentConversations,
-        recentExpanded,
-        showRecent,
-        recentLimit,
-        folderPreviewLimit: tagFilterActive ? undefined : FOLDER_PREVIEW_SIZE,
-        folderShowAll,
-        activeConversation: selectedConversation,
-        sectionOrder,
+  const rows = useMemo(() => {
+    if (listMode === "activity") {
+      return buildActivityRows({
+        conversations: activityConversations,
+        attention,
         conversationExpanded,
         childrenByParent,
         childrenLoading,
-        containerChildren,
-        rootGroupCollapsed,
-        layout,
-        groupExpanded: folderGroupExpanded,
-        hideEmptyFolders: tagFilterActive,
-        assistants: { expanded: assistantsExpanded, count: assistantsCount },
-        recentGroupingMode,
-        currentTime: recentDayStart,
-      }),
-    [
-      assistantsExpanded,
-      assistantsCount,
+      })
+    }
+    return buildRows({
       pinned,
       pinnedExpanded,
-      reorderableFolderIds,
+      // Top-level (reorderable) folders drive the outer order; buildRows nests
+      // each container's root sub-group + worktrees via `containerChildren`.
+      orderedFolderIds: reorderableFolderIds,
       byFolder,
       folderExpanded,
       folderTotalCounts,
@@ -1880,10 +1882,9 @@ export function SidebarConversationList({
       recentExpanded,
       showRecent,
       recentLimit,
+      folderPreviewLimit: tagFilterActive ? undefined : FOLDER_PREVIEW_SIZE,
       folderShowAll,
-      selectedConversation,
-      recentGroupingMode,
-      recentDayStart,
+      activeConversation: selectedConversation,
       sectionOrder,
       conversationExpanded,
       childrenByParent,
@@ -1891,10 +1892,45 @@ export function SidebarConversationList({
       containerChildren,
       rootGroupCollapsed,
       layout,
-      folderGroupExpanded,
-      tagFilterActive,
-    ]
-  )
+      groupExpanded: folderGroupExpanded,
+      hideEmptyFolders: tagFilterActive,
+      assistants: { expanded: assistantsExpanded, count: assistantsCount },
+      recentGroupingMode,
+      currentTime: recentDayStart,
+    })
+  }, [
+    listMode,
+    activityConversations,
+    attention,
+    assistantsExpanded,
+    assistantsCount,
+    pinned,
+    pinnedExpanded,
+    reorderableFolderIds,
+    byFolder,
+    folderExpanded,
+    folderTotalCounts,
+    foldersExpanded,
+    chatConversations,
+    chatsExpanded,
+    recentConversations,
+    recentExpanded,
+    showRecent,
+    recentLimit,
+    folderShowAll,
+    selectedConversation,
+    recentGroupingMode,
+    recentDayStart,
+    sectionOrder,
+    conversationExpanded,
+    childrenByParent,
+    childrenLoading,
+    containerChildren,
+    rootGroupCollapsed,
+    layout,
+    folderGroupExpanded,
+    tagFilterActive,
+  ])
 
   // Containers whose "root" row is in the list: while tabs follow the folder,
   // that row — not the container above it — wears the container's selected
@@ -1993,6 +2029,19 @@ export function SidebarConversationList({
         (c) => c.id === targetId && c.agent_type === targetAgent
       )
       if (!conv) return
+      if (listMode === "activity") {
+        const index = flatIndexOfConversation(
+          rowsRef.current,
+          targetId,
+          targetAgent
+        )
+        if (index < 0) return
+        virtualizerRef.current?.scrollToIndex(index, {
+          align: "center",
+          smooth: true,
+        })
+        return
+      }
       // Each expansion step below defers the actual scroll to the next render
       // (the row only exists in the flat model once visible); this effect re-runs
       // on the expansion-state change with the rebuilt rows available via
@@ -2150,6 +2199,7 @@ export function SidebarConversationList({
     layout.membersByGroup,
     folderGroupExpanded,
     expandFolderGroup,
+    listMode,
   ])
 
   const toggleFolder = useCallback((folderId: number) => {
@@ -3495,6 +3545,56 @@ export function SidebarConversationList({
         </div>
       )
     }
+    if (row.kind === "activity-empty") {
+      return (
+        <div className={SECTION_EMPTY_HINT_CLASS}>
+          <span className="truncate">
+            {tagFilterActive ? tTags("filter.noMatches") : t("activityEmpty")}
+          </span>
+        </div>
+      )
+    }
+    if (row.kind === "activity-group") {
+      const activityGroupLabels: Record<ActivityGroupId, string> = {
+        active: t("activityActiveGroup"),
+        threads: t("activityThreadsGroup"),
+      }
+      const GroupIcon = row.groupId === "active" ? Activity : History
+      return (
+        <div
+          data-activity-group={row.groupId}
+          className={row.groupId === "threads" ? "pt-[0.5rem]" : undefined}
+        >
+          <div className="h-[2rem]">
+            <div
+              className="relative flex h-[1.9375rem] items-center gap-1.5 pr-[0.5rem] text-[0.75rem] text-muted-foreground/80 select-none"
+              style={{
+                paddingLeft: "calc(var(--conv-rail-axis, 0.875rem) + 0.875rem)",
+              }}
+            >
+              <span
+                aria-hidden
+                className="pointer-events-none absolute top-1/2 flex items-center justify-center"
+                style={{
+                  left: "var(--conv-rail-axis, 0.875rem)",
+                  width: "0.875rem",
+                  height: "0.875rem",
+                  transform: "translate(-50%, -50%)",
+                }}
+              >
+                <GroupIcon className="h-[0.75rem] w-[0.75rem]" />
+              </span>
+              <span className="truncate">
+                {activityGroupLabels[row.groupId]}
+              </span>
+              <span className="ml-auto shrink-0 text-[0.6875rem] tabular-nums text-muted-foreground/60">
+                {row.count}
+              </span>
+            </div>
+          </div>
+        </div>
+      )
+    }
     if (row.kind === "recent-time-group") {
       const timeGroupLabels: Record<RecentTimeGroupId, string> = {
         priorities: t("timeGroupPriorities"),
@@ -3703,6 +3803,15 @@ export function SidebarConversationList({
       )
     }
     const conv = row.conversation
+    const activityProjectLabel =
+      row.activity && conv.parent_id == null
+        ? conv.kind === "chat"
+          ? t("sectionChats")
+          : (() => {
+              const folder = folderIndex.get(conv.folder_id)
+              return folder ? folder.alias?.trim() || folder.name : null
+            })()
+        : null
     // No folder tint reaches this row: a card always renders in the app theme,
     // whichever colour its folder carries. The colour is a label for the FOLDER,
     // not a skin for the sessions inside it.
@@ -3734,6 +3843,7 @@ export function SidebarConversationList({
         expanded={conversationExpanded.has(conv.id)}
         onToggleExpand={toggleConversation}
         awaiting={attention?.get(conv.id) ?? null}
+        projectLabel={activityProjectLabel}
       />
     )
   }
@@ -3756,7 +3866,9 @@ export function SidebarConversationList({
     if (row.kind === "recent-more") return "recent-more"
     if (row.kind === "folder-more") return `folder-more-${row.folderId}`
     if (row.kind === "recent-time-group") return `recent-group-${row.groupId}`
-    const prefix = row.recent ? "recent-" : ""
+    if (row.kind === "activity-empty") return "activity-empty"
+    if (row.kind === "activity-group") return `activity-group-${row.groupId}`
+    const prefix = row.recent ? "recent-" : row.activity ? "activity-" : ""
     if (row.kind === "subsession-loading") {
       return `${prefix}subloading-${row.parentId}`
     }

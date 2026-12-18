@@ -4,6 +4,7 @@ import type {
   FolderGroupDetail,
   SidebarLayoutEntry,
 } from "@/lib/types"
+import type { AttentionIndex } from "@/lib/conversation-attention"
 import {
   DEFAULT_SECTION_ORDER,
   normalizeSectionOrder,
@@ -149,7 +150,7 @@ export function conversationRowTimestamp(
 ): string {
   const conv = row.conversation
   if (conv.parent_id != null) return conv.created_at
-  if (row.recent) return conv.updated_at
+  if (row.recent || row.activity) return conv.updated_at
   if (conv.kind === "chat" && conv.pinned_at == null) return conv.updated_at
   return sortMode === "updated" ? conv.updated_at : conv.created_at
 }
@@ -1013,6 +1014,10 @@ export interface ConversationRow {
    * Absent — never `false` — so existing row-shape assertions are unaffected.
    */
   recent?: true
+  /**
+   * Set (only) on rows emitted by the Codex-style "Activity" timeline view.
+   */
+  activity?: true
 }
 
 export interface EmptyHintRow {
@@ -1175,6 +1180,19 @@ export interface SubsessionLoadingRow {
    *  concern as {@link ConversationRow.recent}: one expanded parent listed in
    *  both its folder and Recent produces two placeholders. */
   recent?: true
+  activity?: true
+}
+
+export type ActivityGroupId = "active" | "threads"
+
+export interface ActivityGroupRow {
+  kind: "activity-group"
+  groupId: ActivityGroupId
+  count: number
+}
+
+export interface ActivityEmptyRow {
+  kind: "activity-empty"
 }
 
 /**
@@ -1204,6 +1222,8 @@ export type SidebarRow =
   | RecentMoreRow
   | FolderMoreRow
   | SubsessionLoadingRow
+  | ActivityGroupRow
+  | ActivityEmptyRow
 
 const MAX_RENDER_DEPTH = 32
 
@@ -1265,10 +1285,13 @@ function pushConversationRow(
   childrenLoading: ReadonlySet<number>,
   // Tags this row — and its whole subtree — as a Recent-section copy. See
   // {@link ConversationRow.recent}.
-  recent = false
+  recent = false,
+  // Tags this row — and its whole subtree — as an Activity-mode row.
+  activity = false
 ): void {
   const row: ConversationRow = { kind: "conversation", conversation, depth }
   if (recent) row.recent = true
+  if (activity) row.activity = true
   rows.push(row)
   if (
     depth >= MAX_RENDER_DEPTH ||
@@ -1290,6 +1313,7 @@ function pushConversationRow(
       depth: depth + 1,
     }
     if (recent) loadingRow.recent = true
+    if (activity) loadingRow.activity = true
     rows.push(loadingRow)
     return
   }
@@ -1303,9 +1327,140 @@ function pushConversationRow(
       conversationExpanded,
       childrenByParent,
       childrenLoading,
-      recent
+      recent,
+      activity
     )
   }
+}
+
+export function isConversationActive(
+  conv: DbConversationSummary,
+  attention?: AttentionIndex | null
+): boolean {
+  return Boolean(attention?.has(conv.id)) || conv.status === "in_progress"
+}
+
+function activityTier(
+  conv: DbConversationSummary,
+  attention?: AttentionIndex | null
+): number {
+  if (attention?.has(conv.id)) return 0
+  if (conv.status === "in_progress") return 1
+  return 2
+}
+
+/**
+ * Select and sort every reachable conversation for the flat Codex-style
+ * "Activity" timeline: awaiting (tier 0) > running (tier 1) > remaining
+ * (tier 2), each ordered by `updated_at` desc. Pinned sessions stay inline so
+ * no active work is hidden, while closed folders remain excluded.
+ */
+export function selectActivityConversationsWithReuse(
+  conversations: readonly DbConversationSummary[],
+  showCompleted: boolean,
+  openFolderIds: ReadonlySet<number>,
+  attention: AttentionIndex | null | undefined,
+  prev: DbConversationSummary[]
+): DbConversationSummary[] {
+  const next: DbConversationSummary[] = []
+  for (const conv of conversations) {
+    const isChat = conv.kind === "chat"
+    if (!isChat && !openFolderIds.has(conv.folder_id)) continue
+    const active = isConversationActive(conv, attention)
+    if (!showCompleted && conv.status === "completed" && !active) continue
+    next.push(conv)
+  }
+  next.sort((left, right) => {
+    const tierDiff =
+      activityTier(left, attention) - activityTier(right, attention)
+    if (tierDiff !== 0) return tierDiff
+    return compareByUpdatedAtDesc(left, right)
+  })
+  return arraysShallowEqual(prev, next) ? prev : next
+}
+
+/**
+ * Build the flat virtualizer row list for "Activity" mode. When active sessions
+ * exist, groups into "Active" + "Threads" headers; otherwise renders a clean
+ * flat chronological list without an empty "Active" header.
+ */
+export function buildActivityRows(args: {
+  conversations: readonly DbConversationSummary[]
+  attention?: AttentionIndex | null
+  conversationExpanded?: ReadonlySet<number>
+  childrenByParent?: ReadonlyMap<number, readonly DbConversationSummary[]>
+  childrenLoading?: ReadonlySet<number>
+}): SidebarRow[] {
+  const {
+    conversations,
+    attention = null,
+    conversationExpanded = EMPTY_EXPANDED,
+    childrenByParent = EMPTY_CHILDREN,
+    childrenLoading = EMPTY_EXPANDED,
+  } = args
+  if (conversations.length === 0) {
+    return [{ kind: "activity-empty" }]
+  }
+  const active: DbConversationSummary[] = []
+  const threads: DbConversationSummary[] = []
+  for (const conv of conversations) {
+    if (isConversationActive(conv, attention)) active.push(conv)
+    else threads.push(conv)
+  }
+
+  const rows: SidebarRow[] = []
+  if (active.length > 0) {
+    rows.push({
+      kind: "activity-group",
+      groupId: "active",
+      count: active.length,
+    })
+    for (const conv of active) {
+      pushConversationRow(
+        rows,
+        conv,
+        0,
+        conversationExpanded,
+        childrenByParent,
+        childrenLoading,
+        false,
+        true
+      )
+    }
+    if (threads.length > 0) {
+      rows.push({
+        kind: "activity-group",
+        groupId: "threads",
+        count: threads.length,
+      })
+      for (const conv of threads) {
+        pushConversationRow(
+          rows,
+          conv,
+          0,
+          conversationExpanded,
+          childrenByParent,
+          childrenLoading,
+          false,
+          true
+        )
+      }
+    }
+  } else {
+    for (const conv of conversations) {
+      pushConversationRow(
+        rows,
+        conv,
+        0,
+        conversationExpanded,
+        childrenByParent,
+        childrenLoading,
+        false,
+        true
+      )
+    }
+  }
+  return rows
 }
 
 /**

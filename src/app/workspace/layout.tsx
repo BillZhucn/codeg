@@ -6,6 +6,7 @@ import {
 } from "@/stores/tab-store"
 import { leafIds } from "@/lib/tab-group-layout"
 import { useFolderTabsStore } from "@/stores/folder-tabs-store"
+import { useSessionViewModeStore } from "@/stores/session-view-mode-store"
 import { BrowserEvalConfirm } from "@/components/browser/browser-eval-confirm"
 import { BrowserEventsBridge } from "@/components/browser/browser-events-bridge"
 import { BrowserScreenshotMarkupHost } from "@/components/browser/browser-screenshot-markup"
@@ -81,6 +82,7 @@ import { UpdateProvider } from "@/components/providers/update-provider"
 import { useWorkspaceBackground, useZoomLevel } from "@/hooks/use-appearance"
 import { useHistoryBackDismiss } from "@/hooks/use-history-back-dismiss"
 import { FILL_MODE_STYLE } from "@/lib/workspace-background"
+import { FocusSessionTopBar } from "@/components/tabs/focus-session-top-bar"
 import { TabBar } from "@/components/tabs/tab-bar"
 import { TerminalPanel } from "@/components/terminal/terminal-panel"
 import { AuxPanel } from "@/components/layout/aux-panel"
@@ -368,6 +370,8 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
   const tabsFollowFolder = useFolderTabsStore((s) => s.enabled)
   const showConvStrip = hasConvTabs || tabsFollowFolder
   const isConvSplit = leafIds(useVisibleConversationLayout()).length > 1
+  const sessionViewMode = useSessionViewModeStore((s) => s.mode)
+  const isFocusSession = sessionViewMode === "focus" && !isConvSplit
   const winLinuxControls = isDesktop() && (isWindows || isLinux)
   // The window chrome (toggle/search left, terminal/aux/settings right) now
   // lives in fixed corner overlays (see FolderLayoutShell) that never move on
@@ -423,6 +427,7 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
                 `KeptMountedSurface` carries this flag. */}
             <OverlayHostHiddenProvider hidden={filesMaximized}>
               <section
+                data-focus-session={isFocusSession ? "true" : undefined}
                 className={cn(
                   "flex h-full min-h-0 flex-col overflow-hidden",
                   // Over the whole area — the same overlay for conversation
@@ -465,23 +470,29 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
                   TOP-edge strips re-create the corner reserves themselves (see
                   SplitStripCornerReserve in conversation-detail-panel). */}
                 {!isConvSplit && (
-                  <div className="flex h-10 shrink-0 items-stretch bg-muted ws-transparent-bg">
+                  <div className="flex h-10 shrink-0 items-stretch bg-muted ws-transparent-bg focus-session-top-bar">
                     <ChromeReserve width={leftCornerWidth} />
                     <div
                       data-tauri-drag-region
                       className="flex min-w-0 flex-1 items-stretch"
                     >
-                      {showConvStrip ? (
-                        // The unsplit strip IS the column's top-right strip,
-                        // so it carries the maximize/restore button.
-                        <TabBar maximizeControl />
+                      {isFocusSession ? (
+                        <FocusSessionTopBar maximizeControl />
                       ) : (
-                        // No tabs → TabBar renders null; keep a drag region so
-                        // the title bar can still move the window.
-                        <div
-                          data-tauri-drag-region
-                          className="h-full min-w-0 flex-1 ws-strip-line"
-                        />
+                        <>
+                          {showConvStrip ? (
+                            // The unsplit strip IS the column's top-right strip,
+                            // so it carries the maximize/restore button.
+                            <TabBar maximizeControl />
+                          ) : (
+                            // No tabs → TabBar renders null; keep a drag region so
+                            // the title bar can still move the window.
+                            <div
+                              data-tauri-drag-region
+                              className="h-full min-w-0 flex-1 ws-strip-line"
+                            />
+                          )}
+                        </>
                       )}
                     </div>
                     {convHoldsRight && (
@@ -559,6 +570,7 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
                 placeholder's CSS visibility. */}
             <OverlayHostHiddenProvider hidden={conversationFillsArea}>
               <section
+                data-focus-session={isFocusSession ? "true" : undefined}
                 className={cn(
                   "flex h-full min-h-0 flex-col overflow-hidden",
                   filesMaximized &&

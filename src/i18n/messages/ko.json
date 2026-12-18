@@ -2515,7 +2515,15 @@
       "sectionAssistants": "어시스턴트",
       "timeGroupPrioritiesTooltip": "현재 실행 중인 세션이 포함됩니다",
       "recentGroupingModeTime": "시간별 그룹으로 전환",
-      "recentGroupingModeFlat": "일반 목록으로 전환"
+      "recentGroupingModeFlat": "일반 목록으로 전환",
+      "listModeGrouped": "그룹",
+      "listModeActivity": "활동",
+      "listModeAriaLabel": "대화 목록 보기",
+      "activityActiveGroup": "진행 중",
+      "activityThreadsGroup": "스레드",
+      "activityEmpty": "최근 활동이 없습니다",
+      "focusSessionMode": "집중 단일 페이지 보기",
+      "focusSessionModeHint": "상단 대화 탭 막대를 숨기고 제목 표시줄을 단일 상단 막대로 통합합니다. 언제든 탭 보기로 돌아갈 수 있습니다."
     },
     "conversation": {
       "reloadFailed": "대화 다시 불러오기 실패: {message}",
@@ -2656,7 +2664,9 @@
       "markCompleted": "완료로 표시",
       "reopen": "다시 열기",
       "expandSubsessions": "하위 대화 펼치기",
-      "collapseSubsessions": "하위 대화 접기"
+      "collapseSubsessions": "하위 대화 접기",
+      "switchToTabsMode": "탭 막대 표시",
+      "switchToFocusMode": "집중 단일 페이지 보기"
     },
     "moveConversation": {
       "menuLabel": "이동",

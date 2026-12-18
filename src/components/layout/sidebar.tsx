@@ -9,10 +9,12 @@ import {
   type ReactNode,
 } from "react"
 import {
+  Activity,
   DraftingCompass,
   Crosshair,
   Eye,
   FolderSync,
+  FolderTree,
   ListChevronsDownUp,
   ListChevronsUpDown,
   LayoutTemplate,
@@ -20,6 +22,7 @@ import {
   Map as MapIcon,
   Menu,
   MessagesSquare,
+  PanelTop,
   Puzzle,
   SquarePen,
   Zap,
@@ -34,6 +37,9 @@ import { useHarnessView } from "@/contexts/harness-view-context"
 import { useTasksView } from "@/contexts/tasks-view-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useFolderTabsStore } from "@/stores/folder-tabs-store"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useSessionViewModeStore } from "@/stores/session-view-mode-store"
+import { useConversationAttentionIndex } from "@/hooks/use-conversation-attention"
 import {
   SidebarConversationList,
   type SidebarConversationListHandle,
@@ -71,7 +77,9 @@ import { leftChromeReserve } from "@/lib/window-chrome"
 import {
   isNavItemVisible,
   loadNavItemVisibility,
+  loadSidebarListMode,
   loadTagFilter,
+  saveSidebarListMode,
   saveTagFilter,
   loadShowAssistant,
   loadShowCompleted,
@@ -91,6 +99,7 @@ import {
   DEFAULT_SECTION_ORDER,
   SIDEBAR_NAV_ITEM_IDS,
   type ExtensionNavItemKey,
+  type SidebarListMode,
   type SidebarNavItemId,
   type SidebarNavItemVisibility,
   type SidebarSectionId,
@@ -101,6 +110,8 @@ import { useCanvasBoardsStore } from "@/stores/canvas-boards-store"
 import { useConversationTagsStore } from "@/stores/conversation-tags-store"
 import {
   EMPTY_TAG_FILTER,
+  isTagFilterActive,
+  matchesTagFilter,
   pruneTagFilter,
   type TagFilter,
 } from "@/lib/conversation-tags"
@@ -245,6 +256,7 @@ export function Sidebar() {
   const [showAssistant, setShowAssistant] = useState(false)
   const [showWorktrees, setShowWorktrees] = useState(true)
   const [showRecent, setShowRecent] = useState(true)
+  const [listMode, setListMode] = useState<SidebarListMode>("default")
   // Empty = every nav row shown, which is also the hydrated default — so the
   // pre-hydration render matches for a user who never hid one.
   const [navItems, setNavItems] = useState<SidebarNavItemVisibility>({})
@@ -258,6 +270,11 @@ export function Sidebar() {
   // with the tab set, see `TabProvider`), so this reads it live.
   const tabsFollowFolder = useFolderTabsStore((s) => s.enabled)
   const setTabsFollowFolder = useFolderTabsStore((s) => s.setEnabled)
+  const sessionViewMode = useSessionViewModeStore((s) => s.mode)
+  const setSessionViewMode = useSessionViewModeStore((s) => s.setMode)
+  const conversations = useAppWorkspaceStore((s) => s.conversations)
+  const folders = useAppWorkspaceStore((s) => s.folders)
+  const attention = useConversationAttentionIndex()
   // Controlled only so the tag filter's "Manage tags…" can close the menu on
   // its way to the dialog: that entry is a plain button in a panel, not a menu
   // item, so it does not close the menu by itself.
@@ -287,6 +304,27 @@ export function Sidebar() {
     : t("expandAllGroups")
   const hiddenSections = showRecent ? NO_HIDDEN_SECTIONS : RECENT_HIDDEN
 
+  const openFolderIds = useMemo(
+    () => new Set(folders.map((folder) => folder.id)),
+    [folders]
+  )
+  const { awaitingCount, runningCount } = useMemo(() => {
+    let awaiting = 0
+    let running = 0
+    const tagActive = isTagFilterActive(tagFilter)
+    for (const conv of conversations) {
+      if (conv.kind !== "chat" && !openFolderIds.has(conv.folder_id)) continue
+      if (!showAssistant && conv.source === "personal_agent") continue
+      if (tagActive && !matchesTagFilter(conv, tagFilter)) continue
+      if (attention?.has(conv.id)) {
+        awaiting += 1
+      } else if (conv.status === "in_progress") {
+        running += 1
+      }
+    }
+    return { awaitingCount: awaiting, runningCount: running }
+  }, [conversations, openFolderIds, showAssistant, tagFilter, attention])
+
   useEffect(() => {
     // Hydrate from localStorage after mount to keep SSR/CSR markup consistent.
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -294,10 +332,16 @@ export function Sidebar() {
     setShowAssistant(loadShowAssistant())
     setShowWorktrees(loadShowWorktrees())
     setShowRecent(loadShowRecent())
+    setListMode(loadSidebarListMode())
     setNavItems(loadNavItemVisibility())
     setSortMode(loadSortMode())
     setSectionOrder(loadSectionOrder())
     setRawTagFilter(loadTagFilter())
+  }, [])
+
+  const handleSetListMode = useCallback((mode: SidebarListMode) => {
+    setListMode(mode)
+    saveSidebarListMode(mode)
   }, [])
 
   const handleSetTagFilter = useCallback((next: TagFilter) => {
@@ -472,6 +516,7 @@ export function Sidebar() {
             variant="ghost"
             size="icon"
             className="h-6 w-6 shrink-0 text-muted-foreground"
+            disabled={listMode === "activity"}
             onClick={handleToggleExpandAll}
             title={toggleExpandLabel}
             aria-label={toggleExpandLabel}
@@ -617,6 +662,17 @@ export function Sidebar() {
               >
                 <FolderSync className="text-muted-foreground" />
                 {t("tabsFollowFolder")}
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem
+                checked={sessionViewMode === "focus"}
+                onCheckedChange={(checked) =>
+                  setSessionViewMode(checked ? "focus" : "tabs")
+                }
+                onSelect={(event) => event.preventDefault()}
+                title={t("focusSessionModeHint")}
+              >
+                <PanelTop className="text-muted-foreground" />
+                {t("focusSessionMode")}
               </DropdownMenuCheckboxItem>
               <DropdownMenuSeparator />
               <DropdownMenuLabel>{t("sortBy")}</DropdownMenuLabel>
@@ -832,10 +888,75 @@ export function Sidebar() {
         {activeExtensionView ? (
           <ExtensionSidebarView panelKey={activeExtensionView} />
         ) : (
-          <SidebarTagFilterBar
-            filter={tagFilter}
-            onChange={handleSetTagFilter}
-          />
+          <>
+            <div className="shrink-0 px-1.5 pb-1">
+              <div
+                role="tablist"
+                aria-label={t("listModeAriaLabel")}
+                className="grid grid-cols-2 gap-0.5 rounded-lg bg-sidebar-accent/60 p-0.5"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={listMode === "default"}
+                  onClick={() => handleSetListMode("default")}
+                  className={cn(
+                    "flex h-6 items-center justify-center gap-1 rounded-md px-2 text-[0.75rem] font-medium outline-none transition-colors",
+                    "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                    listMode === "default"
+                      ? "bg-background text-sidebar-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-sidebar-foreground"
+                  )}
+                >
+                  <FolderTree className="h-3 w-3 shrink-0" aria-hidden />
+                  <span className="truncate">{t("listModeGrouped")}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={listMode === "activity"}
+                  onClick={() => handleSetListMode("activity")}
+                  className={cn(
+                    "flex h-6 items-center justify-center gap-1 rounded-md px-2 text-[0.75rem] font-medium outline-none transition-colors",
+                    "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                    listMode === "activity"
+                      ? "bg-background text-sidebar-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-sidebar-foreground"
+                  )}
+                >
+                  <Activity className="h-3 w-3 shrink-0" aria-hidden />
+                  <span className="truncate">{t("listModeActivity")}</span>
+                  {awaitingCount > 0 ? (
+                    <span
+                      data-activity-badge="awaiting"
+                      title={t("awaitingCountBadge", { count: awaitingCount })}
+                      className="inline-flex h-[0.9375rem] min-w-[1rem] shrink-0 items-center justify-center rounded-[0.3125rem] bg-violet-500/12 px-[0.25rem] text-[0.625rem] font-semibold leading-none tabular-nums text-violet-700 dark:bg-violet-400/15 dark:text-violet-300"
+                    >
+                      <span aria-hidden>{awaitingCount}</span>
+                      <span className="sr-only">
+                        {t("awaitingCountBadge", { count: awaitingCount })}
+                      </span>
+                    </span>
+                  ) : runningCount > 0 ? (
+                    <span
+                      data-activity-badge="running"
+                      title={t("runningCountBadge", { count: runningCount })}
+                      className="inline-flex h-[0.9375rem] min-w-[1rem] shrink-0 items-center justify-center rounded-[0.3125rem] bg-amber-500/12 px-[0.25rem] text-[0.625rem] font-semibold leading-none tabular-nums text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
+                    >
+                      <span aria-hidden>{runningCount}</span>
+                      <span className="sr-only">
+                        {t("runningCountBadge", { count: runningCount })}
+                      </span>
+                    </span>
+                  ) : null}
+                </button>
+              </div>
+            </div>
+            <SidebarTagFilterBar
+              filter={tagFilter}
+              onChange={handleSetTagFilter}
+            />
+          </>
         )}
         <SidebarConversationList
           ref={listRef}
@@ -846,6 +967,7 @@ export function Sidebar() {
           sortMode={sortMode}
           sectionOrder={sectionOrder}
           tagFilter={tagFilter}
+          listMode={listMode}
         />
       </div>
     </aside>

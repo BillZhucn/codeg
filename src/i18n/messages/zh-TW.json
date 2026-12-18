@@ -2515,7 +2515,15 @@
       "sectionAssistants": "助手",
       "timeGroupPrioritiesTooltip": "包含目前正在執行的任務",
       "recentGroupingModeTime": "切換為時間分組",
-      "recentGroupingModeFlat": "切換為平鋪列表"
+      "recentGroupingModeFlat": "切換為平鋪列表",
+      "listModeGrouped": "分組",
+      "listModeActivity": "活動",
+      "listModeAriaLabel": "對話清單檢視",
+      "activityActiveGroup": "進行中",
+      "activityThreadsGroup": "全部對話",
+      "activityEmpty": "暫無對話活動",
+      "focusSessionMode": "專注單頁對話",
+      "focusSessionModeHint": "隱藏頂部對話分頁列，將標題列融入單行頂列；隨時可切回多分頁或分割檢視。"
     },
     "conversation": {
       "reloadFailed": "會話重新載入失敗：{message}",
@@ -2656,7 +2664,9 @@
       "markCompleted": "標記為已完成",
       "reopen": "重新開啟",
       "expandSubsessions": "展開子會話",
-      "collapseSubsessions": "摺疊子會話"
+      "collapseSubsessions": "摺疊子會話",
+      "switchToTabsMode": "切換到多分頁",
+      "switchToFocusMode": "切換到專注單頁"
     },
     "moveConversation": {
       "menuLabel": "移動到",
