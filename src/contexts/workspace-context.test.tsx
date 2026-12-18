@@ -5992,6 +5992,28 @@ describe("Folder-tabs file closes, restores and selection", () => {
     })
     expect(scopedWorkspace.fileTabs).toHaveLength(1)
 
+    // Renaming the underlying ask conversation updates the right-pane tab record.
+    await act(async () => {
+      await Promise.resolve()
+      platformEvents.emit(CONVERSATION_CHANGED_EVENT, {
+        kind: "upsert",
+        summary: {
+          id: 77,
+          folder_id: 1,
+          parent_id: 101,
+          kind: "ask",
+          agent_type: "codex",
+          title: "Renamed timeout investigation",
+          status: "completed",
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:01:00Z",
+        },
+      })
+    })
+    expect(scopedWorkspace.fileTabs[0]?.title).toBe(
+      "Renamed timeout investigation"
+    )
+
     // Deleting the underlying ask conversation closes its right-pane tab.
     await act(async () => {
       await Promise.resolve()

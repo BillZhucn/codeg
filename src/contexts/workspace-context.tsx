@@ -1909,6 +1909,14 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         : openingScope(args.folderId)
       const existing = fileTabsRef.current.find((tab) => tab.id === tabId)
       if (existing) {
+        const nextTitle = args.title?.trim()
+        if (nextTitle && existing.title !== nextTitle) {
+          setFileTabs((prev) =>
+            prev.map((tab) =>
+              tab.id === tabId ? { ...tab, title: nextTitle } : tab
+            )
+          )
+        }
         activateTab(tabId, false, targetScope)
         return tabId
       }
@@ -4247,13 +4255,32 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       const dispose = await subscribe<ConversationChange>(
         CONVERSATION_CHANGED_EVENT,
         (change) => {
-          if (change.kind !== "deleted") return
-          const tabId = buildFileTabId({
-            kind: "ask",
-            conversationId: change.id,
-          })
-          if (fileTabsRef.current.some((tab) => tab.id === tabId)) {
-            closeFileTabRef.current(tabId, { allScopes: true })
+          if (change.kind === "deleted") {
+            const tabId = buildFileTabId({
+              kind: "ask",
+              conversationId: change.id,
+            })
+            if (fileTabsRef.current.some((tab) => tab.id === tabId)) {
+              closeFileTabRef.current(tabId, { allScopes: true })
+            }
+            return
+          }
+          if (change.kind === "upsert") {
+            const tabId = buildFileTabId({
+              kind: "ask",
+              conversationId: change.summary.id,
+            })
+            if (!fileTabsRef.current.some((tab) => tab.id === tabId)) return
+            const nextTitle = change.summary.title?.trim() || ""
+            setFileTabs((prev) => {
+              let changed = false
+              const next = prev.map((tab) => {
+                if (tab.id !== tabId || tab.title === nextTitle) return tab
+                changed = true
+                return { ...tab, title: nextTitle }
+              })
+              return changed ? next : prev
+            })
           }
         }
       )

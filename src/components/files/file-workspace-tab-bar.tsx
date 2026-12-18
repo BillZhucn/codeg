@@ -37,6 +37,7 @@ import type { DetectedService } from "@/lib/browser/types"
 import { useBrowserCapabilities } from "@/lib/browser/use-browser-capabilities"
 import type { FileWorkspaceTab } from "@/contexts/workspace-context"
 import { useIsCoarsePointer } from "@/hooks/use-is-coarse-pointer"
+import { useLinkedConversations } from "@/hooks/use-ask-conversations"
 import { useLongPressDrag } from "@/hooks/use-long-press-drag"
 import { normalizeAbsPath } from "@/lib/file-open-target"
 import { extractHtmlTitle } from "@/lib/html-preview-inline"
@@ -1008,12 +1009,20 @@ export function useFileTabLabel(
   const isAsk = tab.kind === "ask"
   const isCheck = tab.kind === "ask" && tab.ask.kind === "check"
   const isDirty = tab.kind === "file" && Boolean(tab.isDirty)
-  const askLiveTitle = useAppWorkspaceStore((s) =>
+  const linkedAsks = useLinkedConversations(
+    tab.kind === "ask" ? tab.ask.parentConversationId : null,
+    tab.kind === "ask" ? tab.ask.kind : "ask"
+  )
+  const askLinked =
     tab.kind === "ask"
-      ? (s.conversations.find((c) => c.id === tab.ask.conversationId)?.title ??
-        null)
+      ? (linkedAsks?.find((row) => row.id === tab.ask.conversationId) ?? null)
+      : null
+  const askUnlinked = useAppWorkspaceStore((s) =>
+    tab.kind === "ask"
+      ? (s.conversations.find((c) => c.id === tab.ask.conversationId) ?? null)
       : null
   )
+  const askLiveSummary = askLinked ?? askUnlinked
   // A browser tab's title follows the page (document.title); the record only
   // knows the host it was opened with.
   const browserState = useBrowserTabState(isBrowser ? tab.id : null)
@@ -1053,7 +1062,9 @@ export function useFileTabLabel(
   )
   const askFallbackTitle = isCheck ? tCheck("untitled") : tAsk("untitled")
   const askTitle = isAsk
-    ? formatConversationTitle(askLiveTitle ?? tab.title) || askFallbackTitle
+    ? formatConversationTitle(
+        askLiveSummary ? askLiveSummary.title : tab.title
+      ) || askFallbackTitle
     : ""
   const displayTitle = isBrowser
     ? browserState?.title ||
