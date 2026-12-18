@@ -4610,8 +4610,11 @@ function assistantTextSignature(turn: MessageTurn): string | null {
   const text = turn.blocks
     .flatMap((block) => (block.type === "text" ? [block.text] : []))
     .join("\n")
-    .trim()
-    .replace(/\s+/g, " ")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .join("\n")
+    .replace(/^\n+|\n+$/g, "")
   return text.length > 0 ? text : null
 }
 
@@ -4666,21 +4669,19 @@ function isDuplicateBackgroundAssistantTurn(
   bg: AssistantTurnFingerprint,
   local: AssistantTurnFingerprint
 ): boolean {
+  if (bg.nonTextCount > local.nonTextCount) return false
+  for (const toolId of bg.toolIds) {
+    if (!local.toolIds.has(toolId)) return false
+  }
+  if (bg.sourceTurnId && local.sourceTurnId) {
+    // Same native turn id: treat as the same reply even if whitespace
+    // formatting differs slightly; different ids are independent replies.
+    return bg.sourceTurnId === local.sourceTurnId
+  }
   if (local.sig !== bg.sig) return false
   if (bg.ts <= 0 || local.ts <= 0) return false
   if (Math.abs(bg.ts - local.ts) > DUPLICATE_ASSISTANT_TEXT_WINDOW_MS) {
     return false
-  }
-  if (
-    bg.sourceTurnId &&
-    local.sourceTurnId &&
-    bg.sourceTurnId !== local.sourceTurnId
-  ) {
-    return false
-  }
-  if (bg.nonTextCount > local.nonTextCount) return false
-  for (const toolId of bg.toolIds) {
-    if (!local.toolIds.has(toolId)) return false
   }
   return true
 }

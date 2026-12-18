@@ -595,8 +595,7 @@ pub async fn change_reviews(
         .map_err(|e| ForgeError::Network(format!("bad reviews payload: {e}")))?;
 
     let mut reviews = Vec::new();
-    let mut threads = Vec::new();
-    let mut fetched_comment_reviews = 0usize;
+    let mut comment_targets: Vec<(i64, String)> = Vec::new();
 
     for r in raw_reviews {
         let Some(verdict) = gt_review_verdict(&r.state, r.dismissed) else {
@@ -621,53 +620,120 @@ pub async fn change_reviews(
         });
 
         if r.comments_count > 0 {
-            if fetched_comment_reviews >= MAX_GITEA_REVIEW_COMMENTS_FETCH {
+            if comment_targets.len() >= MAX_GITEA_REVIEW_COMMENTS_FETCH {
                 partial = true;
-                continue;
+            } else {
+                comment_targets.push((r.id, review_id));
             }
-            fetched_comment_reviews += 1;
+        }
+    }
+
+    use futures::stream::{self, StreamExt};
+    let fetched = stream::iter(comment_targets.into_iter().map(|(rid, review_id)| {
+        let repo = &repo;
+        async move {
             let comments_url = format!(
-                "{}/repos/{repo}/pulls/{number}/reviews/{}/comments",
-                auth.api_base, r.id
+                "{}/repos/{repo}/pulls/{number}/reviews/{rid}/comments",
+                auth.api_base
             );
             match api_get(auth, &comments_url).await {
                 Ok(c_resp) => {
-                    let list: Vec<RawGtReviewComment> = c_resp.json().await.map_err(|e| {
-                        ForgeError::Network(format!("bad review comments payload: {e}"))
-                    })?;
-                    for c in list {
-                        let Some(path) = c.path.filter(|p| !p.trim().is_empty()) else {
-                            continue;
-                        };
-                        let (c_author, c_avatar) = match c.user {
-                            Some(user) => (
-                                ForgeComment::author_name(Some(user.login)),
-                                user.avatar_url.as_deref().and_then(sanitize_web_url),
-                            ),
-                            None => (None, None),
-                        };
-                        let resolved_by = c
-                            .resolver
-                            .and_then(|u| ForgeComment::author_name(Some(u.login)));
-                        let is_resolved = resolved_by.is_some();
-                        // Gitea sets `position` for right-side (new) lines and
-                        // leaves `position == 0` while putting deleted-line
-                        // numbers in `original_position`. Treat <= 0 as absent.
-                        let pos = c.position.filter(|&p| p > 0);
-                        let orig_pos = c.original_position.filter(|&p| p > 0);
-                        let (line, side, is_outdated) = if let Some(new_line) = pos {
-                            (Some(new_line), Some("right".to_string()), false)
-                        } else if let Some(old_line) = orig_pos {
-                            (Some(old_line), Some("left".to_string()), false)
-                        } else {
-                            (None, None, true)
-                        };
-                        let diff_hunk = c
-                            .diff_hunk
-                            .as_deref()
-                            .map(cap_diff_hunk)
-                            .filter(|s| !s.is_empty());
-                        let comment_id = c.id.to_string();
+                    let parsed = c_resp.json::<Vec<RawGtReviewComment>>().await.ok();
+                    (review_id, Ok(parsed))
+                }
+                Err(err) => (review_id, Err(err)),
+            }
+        }
+    }))
+    .buffered(5)
+    .collect::<Vec<_>>()
+    .await;
+
+    #[derive(Hash, PartialEq, Eq)]
+    enum ThreadGroupKey {
+        Positioned {
+            path: String,
+            line: Option<i64>,
+            original_line: Option<i64>,
+            side: Option<String>,
+        },
+        Unpositioned(i64),
+    }
+
+    let mut threads: Vec<ForgeReviewThread> = Vec::new();
+    let mut thread_idx_by_key: HashMap<ThreadGroupKey, usize> = HashMap::new();
+
+    for (review_id, result) in fetched {
+        match result {
+            Ok(Some(list)) => {
+                for c in list {
+                    let Some(path) = c.path.filter(|p| !p.trim().is_empty()) else {
+                        continue;
+                    };
+                    let (c_author, c_avatar) = match c.user {
+                        Some(user) => (
+                            ForgeComment::author_name(Some(user.login)),
+                            user.avatar_url.as_deref().and_then(sanitize_web_url),
+                        ),
+                        None => (None, None),
+                    };
+                    let resolved_by = c
+                        .resolver
+                        .and_then(|u| ForgeComment::author_name(Some(u.login)));
+                    let c_resolved = resolved_by.is_some();
+                    // Gitea sets `position` for right-side (new) lines and
+                    // leaves `position == 0` while putting deleted-line
+                    // numbers in `original_position`. Treat <= 0 as absent.
+                    let pos = c.position.filter(|&p| p > 0);
+                    let orig_pos = c.original_position.filter(|&p| p > 0);
+                    let (line, side, is_outdated) = if let Some(new_line) = pos {
+                        (Some(new_line), Some("right".to_string()), false)
+                    } else if let Some(old_line) = orig_pos {
+                        (Some(old_line), Some("left".to_string()), false)
+                    } else {
+                        (None, None, true)
+                    };
+                    let diff_hunk = c
+                        .diff_hunk
+                        .as_deref()
+                        .map(cap_diff_hunk)
+                        .filter(|s| !s.is_empty());
+                    let mapped_comment = ForgeReviewComment {
+                        id: c.id.to_string(),
+                        author: c_author,
+                        author_avatar: c_avatar,
+                        body: truncate_chars(c.body.as_deref().unwrap_or_default(), BODY_CAP),
+                        updated_at: ForgeComment::edited_at(
+                            c.created_at.as_deref(),
+                            c.updated_at,
+                        ),
+                        created_at: c.created_at,
+                        html_url: c.html_url.as_deref().and_then(sanitize_web_url),
+                        review_id: Some(review_id.clone()),
+                        diff_hunk: diff_hunk.clone(),
+                    };
+                    let key = if line.is_some() || orig_pos.is_some() {
+                        ThreadGroupKey::Positioned {
+                            path: path.clone(),
+                            line,
+                            original_line: if line.is_none() { orig_pos } else { None },
+                            side: side.clone(),
+                        }
+                    } else {
+                        ThreadGroupKey::Unpositioned(c.id)
+                    };
+                    if let Some(&idx) = thread_idx_by_key.get(&key) {
+                        let existing = &mut threads[idx];
+                        existing.is_resolved = existing.is_resolved && c_resolved;
+                        if !existing.is_resolved {
+                            existing.resolved_by = None;
+                        } else if existing.resolved_by.is_none() {
+                            existing.resolved_by = resolved_by;
+                        }
+                        existing.comments.push(mapped_comment);
+                    } else {
+                        let idx = threads.len();
+                        thread_idx_by_key.insert(key, idx);
                         threads.push(ForgeReviewThread {
                             id: format!("gt-thread-{}", c.id),
                             path,
@@ -675,43 +741,30 @@ pub async fn change_reviews(
                             start_line: None,
                             original_line: orig_pos,
                             side,
-                            is_resolved,
+                            is_resolved: c_resolved,
                             resolved_by,
                             is_outdated,
-                            diff_hunk: diff_hunk.clone(),
+                            diff_hunk,
                             review_id: Some(review_id.clone()),
-                            comments: vec![ForgeReviewComment {
-                                id: comment_id,
-                                author: c_author,
-                                author_avatar: c_avatar,
-                                body: truncate_chars(
-                                    c.body.as_deref().unwrap_or_default(),
-                                    BODY_CAP,
-                                ),
-                                updated_at: ForgeComment::edited_at(
-                                    c.created_at.as_deref(),
-                                    c.updated_at,
-                                ),
-                                created_at: c.created_at,
-                                html_url: c.html_url.as_deref().and_then(sanitize_web_url),
-                                review_id: Some(review_id.clone()),
-                                diff_hunk,
-                            }],
+                            comments: vec![mapped_comment],
                         });
                     }
                 }
-                Err(
-                    ForgeError::Auth(_)
-                    | ForgeError::NotFound
-                    | ForgeError::Api {
-                        status: 400..=499,
-                        ..
-                    },
-                ) => {
-                    partial = true;
-                }
-                Err(err) => return Err(err),
             }
+            Ok(None) => {
+                partial = true;
+            }
+            Err(
+                ForgeError::Auth(_)
+                | ForgeError::NotFound
+                | ForgeError::Api {
+                    status: 400..=499,
+                    ..
+                },
+            ) => {
+                partial = true;
+            }
+            Err(err) => return Err(err),
         }
     }
 
@@ -3327,5 +3380,84 @@ mod review_tests {
         assert_eq!(activity.threads[2].original_line, None);
         assert_eq!(activity.threads[2].side, None);
         assert!(activity.threads[2].is_outdated);
+    }
+
+    #[tokio::test]
+    async fn gitea_groups_same_location_comments_and_tolerates_malformed_review_json() {
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/repos/acme/app/pulls/5/reviews",
+                get(|| async {
+                    Json(serde_json::json!([
+                        {
+                            "id": 41,
+                            "user": { "login": "bob" },
+                            "body": "First pass",
+                            "state": "COMMENT",
+                            "dismissed": false,
+                            "comments_count": 1
+                        },
+                        {
+                            "id": 42,
+                            "user": { "login": "alice" },
+                            "body": "Follow-up",
+                            "state": "APPROVED",
+                            "dismissed": false,
+                            "comments_count": 1
+                        },
+                        {
+                            "id": 43,
+                            "user": { "login": "carol" },
+                            "body": "Broken",
+                            "state": "COMMENT",
+                            "dismissed": false,
+                            "comments_count": 1
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/api/v1/repos/acme/app/pulls/5/reviews/41/comments",
+                get(|| async {
+                    Json(serde_json::json!([{
+                        "id": 501,
+                        "user": { "login": "bob" },
+                        "body": "Initial note",
+                        "path": "src/lib.rs",
+                        "position": 10,
+                        "created_at": "2026-12-10T10:00:00Z",
+                        "updated_at": "2026-12-10T10:00:00Z"
+                    }]))
+                }),
+            )
+            .route(
+                "/api/v1/repos/acme/app/pulls/5/reviews/42/comments",
+                get(|| async {
+                    Json(serde_json::json!([{
+                        "id": 502,
+                        "user": { "login": "alice" },
+                        "body": "Same line reply",
+                        "path": "src/lib.rs",
+                        "position": 10,
+                        "created_at": "2026-12-10T10:05:00Z",
+                        "updated_at": "2026-12-10T10:05:00Z",
+                        "resolver": { "login": "bob" }
+                    }]))
+                }),
+            )
+            .route(
+                "/api/v1/repos/acme/app/pulls/5/reviews/43/comments",
+                get(|| async { "not-json" }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let auth = auth_for(format!("http://{addr}/api/v1"));
+
+        let activity = change_reviews(&auth, "acme/app", 5).await.expect("reviews");
+        assert!(activity.partial);
+        assert_eq!(activity.threads.len(), 1);
+        assert_eq!(activity.threads[0].comments.len(), 2);
+        assert!(!activity.threads[0].is_resolved);
     }
 }

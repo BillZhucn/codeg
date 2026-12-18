@@ -14030,6 +14030,114 @@ async fn one_row_in_today_stands_for_a_piece_of_work_under_acceptance() {
     );
 }
 
+#[tokio::test]
+async fn void_acceptance_reports_recheck_and_expires_when_task_leaves_review() {
+    use crate::db::entities::personal_agent_notice::NoticeState;
+    use crate::db::entities::personal_agent_verification::VerificationState;
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let (engine, tmp) = configured().await;
+    let w = work_in_review(&engine, &tmp).await;
+    let bot = engine.bot().await;
+    let conn = &engine.db.conn;
+    engine.acceptance_tick().await;
+    let check = rounds_of(&engine, w.d.id).await[0].check_dispatch_id.unwrap();
+
+    // Worktree changes during the check -> round becomes Void and raises an
+    // open notice in the `void` phase.
+    std::fs::write(w.wt.join("new.txt"), "x").unwrap();
+    finish_check(&engine, check, "VERDICT: PASS\n- evidence: all good").await;
+    let round = rounds_of(&engine, w.d.id).await.remove(0);
+    assert_eq!(round.state, VerificationState::Void);
+    let notice_id = round.notice_id.expect("acceptance notice created");
+
+    let needs = super::live::needs_for_test(&engine.db, bot).await;
+    let acc_need = needs
+        .iter()
+        .find(|n| n.notice_id == Some(notice_id))
+        .expect("void acceptance waits on owner");
+    assert_eq!(acc_need.phase.as_deref(), Some("void"));
+    assert!(
+        super::overview::need_phrase(acc_need).contains("recheck changed work"),
+        "{}",
+        super::overview::need_phrase(acc_need)
+    );
+
+    // Manually completing the task clears live needs immediately and lets
+    // `acceptance_tick` expire the notice + mark its card stale & task_ended
+    // while keeping the audit verdict on the round row.
+    let task_now = crate::db::service::work_task_service::get_model(conn, w.task.id)
+        .await
+        .unwrap();
+    let mut am: work_task_entity::ActiveModel = task_now.into();
+    am.status = Set(WorkTaskStatus::Done);
+    am.update(conn).await.unwrap();
+
+    assert!(
+        !super::live::needs_for_test(&engine.db, bot)
+            .await
+            .iter()
+            .any(|n| n.notice_id == Some(notice_id)),
+        "ended task must clear live needs immediately"
+    );
+
+    engine.acceptance_tick().await;
+    let notice = svc::get_notice(conn, notice_id).await.unwrap().unwrap();
+    assert_eq!(notice.state, NoticeState::Expired);
+    let row = svc::get_row(conn, notice.timeline_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let data = data_of(&row);
+    assert_eq!(data["state"], "stale");
+    assert_eq!(data["phase"], "void");
+    assert_eq!(data["task_ended"], true);
+    assert_eq!(rounds_of(&engine, w.d.id).await[0].state, VerificationState::Void);
+
+    // Clicking recheck on an already-ended Changed task refuses cleanly and
+    // converges any open notice to Expired + stale.
+    let (engine2, tmp2) = configured().await;
+    let conn2 = &engine2.db.conn;
+    let w2 = work_in_review(&engine2, &tmp2).await;
+    engine2.acceptance_tick().await;
+    let check2 = rounds_of(&engine2, w2.d.id).await[0].check_dispatch_id.unwrap();
+    finish_check(&engine2, check2, "VERDICT: PASS").await;
+    let accept_out = call(
+        &engine2,
+        "acceptance_decide",
+        json!({ "dispatch_id": w2.d.id, "decision": "accept" }),
+    )
+    .await;
+    assert!(accept_out.ok, "{}", accept_out.text);
+    std::fs::write(w2.wt.join("after.txt"), "dirty").unwrap();
+    let task2 = crate::db::service::work_task_service::get_model(conn2, w2.task.id)
+        .await
+        .unwrap();
+    let err = super::acceptance::merge_gate(&engine2.db, &task2, &w2.wt.to_string_lossy())
+        .await
+        .unwrap_err();
+    assert!(!err.is_empty());
+    let round2 = rounds_of(&engine2, w2.d.id).await.remove(0);
+    assert_eq!(round2.state, VerificationState::Changed);
+    engine2.round_changed(&round2).await;
+    let notice2_id = round2.notice_id.expect("changed acceptance notice");
+    let mut am2: work_task_entity::ActiveModel = task2.into();
+    am2.status = Set(WorkTaskStatus::Done);
+    am2.update(conn2).await.unwrap();
+
+    assert!(engine2.act_on_notice(notice2_id, "recheck").await.is_err());
+    let notice2 = svc::get_notice(conn2, notice2_id).await.unwrap().unwrap();
+    assert_eq!(notice2.state, NoticeState::Expired);
+    let row2 = svc::get_row(conn2, notice2.timeline_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let data2 = data_of(&row2);
+    assert_eq!(data2["state"], "stale");
+    assert_eq!(data2["phase"], "changed");
+    assert_eq!(data2["task_ended"], true);
+}
+
 /// A reminder in Today stands as its card from this firing does (C1): open,
 /// it waits on the owner; handed to its assistant — between the two writes
 /// of the hand-over too — it is watched.

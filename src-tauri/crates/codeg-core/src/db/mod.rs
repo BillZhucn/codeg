@@ -12,9 +12,11 @@ mod frozen_migration_tests;
 use std::path::Path;
 use std::time::Duration;
 
-use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement,
+use sea_orm::sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
 };
+use sea_orm::sqlx::ConnectOptions as _;
+use sea_orm::{DatabaseConnection, SqlxSqliteConnector};
 use sea_orm_migration::MigratorTrait;
 
 use error::DbError;
@@ -56,10 +58,6 @@ pub async fn init_database_with(
     before_open(app_data_dir).map_err(DbError::Io)?;
 
     let db_path = app_data_dir.join(database_file_name());
-    let db_url = format!(
-        "sqlite:{}?mode=rwc",
-        urlencoding::encode(&db_path.to_string_lossy())
-    );
 
     // Two processes opening one database at once (the desktop app and a
     // server on the same data dir) can both read the same list of pending
@@ -77,14 +75,7 @@ pub async fn init_database_with(
     // cached SQLite schema predates the `ALTER TABLE`, producing a flaky
     // `no such column: "is_chat"` under load. One connection observes every DDL
     // change in order, so the schema it compiles against is always current.
-    let mut migrate_opts = ConnectOptions::new(db_url.clone());
-    migrate_opts
-        .max_connections(1)
-        .min_connections(1)
-        .connect_timeout(Duration::from_secs(10))
-        .sqlx_logging(false);
-    let migrate_conn = Database::connect(migrate_opts).await?;
-    apply_sqlite_pragmas(&migrate_conn).await?;
+    let migrate_conn = connect_sqlite_pool(&db_path, 1, None).await?;
     Migrator::up(&migrate_conn, None)
         .await
         .map_err(|e| DbError::Migration(e.to_string()))?;
@@ -93,14 +84,10 @@ pub async fn init_database_with(
 
     // Runtime connection pool. Migrations are already applied above, so the
     // schema is stable and spreading queries across pooled connections is safe.
-    let mut opts = ConnectOptions::new(db_url);
-    opts.max_connections(5)
-        .min_connections(1)
-        .connect_timeout(Duration::from_secs(10))
-        .idle_timeout(Duration::from_secs(300))
-        .sqlx_logging(false);
-    let conn = Database::connect(opts).await?;
-    apply_sqlite_pragmas(&conn).await?;
+    // Every pooled connection initializes the same SQLite PRAGMAs via
+    // `SqliteConnectOptions` so connections 2..=5 and idle reconnects do not
+    // silently fall back to synchronous=FULL or default cache size.
+    let conn = connect_sqlite_pool(&db_path, 5, Some(Duration::from_secs(300))).await?;
 
     service::app_metadata_service::update_app_version(&conn, app_version).await?;
 
@@ -146,26 +133,41 @@ async fn migrate_lock(app_data_dir: &Path) -> Result<std::fs::File, DbError> {
     Ok(locked?)
 }
 
-/// Apply SQLite performance and reliability pragmas to a freshly opened
-/// connection. `journal_mode=WAL` persists in the database header; the rest are
-/// per-connection settings that must be re-applied every time a connection opens.
-async fn apply_sqlite_pragmas(conn: &DatabaseConnection) -> Result<(), DbError> {
-    for pragma in [
-        "PRAGMA journal_mode=WAL;",
-        "PRAGMA busy_timeout=5000;",
-        "PRAGMA synchronous=NORMAL;",
-        "PRAGMA foreign_keys=ON;",
-        "PRAGMA cache_size=-8000;",
-    ] {
-        conn.execute_raw(Statement::from_string(DbBackend::Sqlite, pragma.to_owned()))
-            .await?;
+/// Open a SQLite pool whose every connection (including newly acquired and
+/// idle-reopened connections) configures `WAL`, `busy_timeout=5000`,
+/// `synchronous=NORMAL`, `foreign_keys=ON`, and `cache_size=-8000`.
+async fn connect_sqlite_pool(
+    db_path: &Path,
+    max_connections: u32,
+    idle_timeout: Option<Duration>,
+) -> Result<DatabaseConnection, DbError> {
+    let connect_opts = SqliteConnectOptions::new()
+        .filename(db_path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(Duration::from_secs(5))
+        .foreign_keys(true)
+        .pragma("cache_size", "-8000")
+        .disable_statement_logging();
+    let mut pool_opts = SqlitePoolOptions::new()
+        .max_connections(max_connections)
+        .min_connections(1)
+        .acquire_timeout(Duration::from_secs(10));
+    if let Some(idle) = idle_timeout {
+        pool_opts = pool_opts.idle_timeout(idle);
     }
-    Ok(())
+    let pool = pool_opts
+        .connect_with(connect_opts)
+        .await
+        .map_err(|e| DbError::Database(sea_orm::DbErr::Custom(e.to_string())))?;
+    Ok(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
     /// `before_open` runs once the data directory exists and before the
     /// database file is created; its error aborts the open as `DbError::Io`,
@@ -185,5 +187,36 @@ mod tests {
         };
         assert!(matches!(err, DbError::Io(_)), "{err}");
         assert!(!dir.join(database_file_name()).exists());
+    }
+
+    #[tokio::test]
+    async fn pool_applies_per_connection_pragmas_across_all_connections() {
+        use sea_orm::TransactionTrait;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = init_database_with(tmp.path(), "test", |_| Ok(()))
+            .await
+            .expect("init db");
+
+        // Hold connection 1 open inside a read transaction so the next query
+        // must acquire a distinct pooled connection (connection 2).
+        let txn = db.conn.begin().await.expect("begin txn on conn 1");
+        let query_i64 = |sql: &str| {
+            let conn = &db.conn;
+            let sql = sql.to_owned();
+            async move {
+                let row = conn
+                    .query_one_raw(Statement::from_string(DbBackend::Sqlite, sql))
+                    .await
+                    .expect("pragma query")
+                    .expect("pragma row");
+                row.try_get_by_index::<i64>(0).expect("i64 pragma")
+            }
+        };
+
+        assert_eq!(query_i64("PRAGMA synchronous;").await, 1);
+        assert_eq!(query_i64("PRAGMA foreign_keys;").await, 1);
+        assert_eq!(query_i64("PRAGMA cache_size;").await, -8000);
+        txn.commit().await.expect("commit txn");
     }
 }

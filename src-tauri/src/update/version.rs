@@ -103,11 +103,8 @@ pub fn trim_v_prefix(v: &str) -> &str {
     v.strip_prefix('v').unwrap_or(v)
 }
 
-/// Strict-then-lenient version comparison. Prefer `semver` (handles
-/// prerelease ordering correctly); fall back to plain inequality if either
-/// side is not a clean semver string — that way an unexpected manifest
-/// format still surfaces *something* rather than silently claiming
-/// "already latest".
+/// Strict semver comparison. Non-semver strings are ignored (`false`) rather
+/// than triggering bogus update prompts via raw string inequality.
 pub fn is_newer(latest: &str, current: &str) -> bool {
     use semver::Version;
     match (
@@ -115,8 +112,23 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
         Version::parse(trim_v_prefix(current)),
     ) {
         (Ok(l), Ok(c)) => l > c,
-        _ => trim_v_prefix(latest) != trim_v_prefix(current),
+        _ => false,
     }
+}
+
+fn is_trusted_release_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    host == "github.com"
+        || (host.ends_with(".githubusercontent.com")
+            && host.len() > ".githubusercontent.com".len())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -154,6 +166,8 @@ pub struct ForkReleaseOffer {
     pub html_url: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_place_supported: bool,
+    #[serde(skip)]
+    pub server_self_update_available: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -267,6 +281,37 @@ pub fn has_signed_updater_manifest(
     has_manifest && has_signature
 }
 
+pub fn server_asset_basename(os: &str, arch: &str) -> Option<&'static str> {
+    Some(match (os, arch) {
+        ("linux", "x86_64") => "codeg-server-linux-x64",
+        ("linux", "aarch64") => "codeg-server-linux-arm64",
+        ("macos", "x86_64") => "codeg-server-darwin-x64",
+        ("macos", "aarch64") => "codeg-server-darwin-arm64",
+        ("windows", "x86_64") => "codeg-server-windows-x64",
+        _ => return None,
+    })
+}
+
+pub fn has_signed_server_archive(
+    assets: &[GitHubReleaseAsset],
+    os: &str,
+    arch: &str,
+) -> bool {
+    let Some(base) = server_asset_basename(os, arch) else {
+        return false;
+    };
+    let ext = if os == "windows" { ".zip" } else { ".tar.gz" };
+    let archive_lower = format!("{base}{ext}").to_ascii_lowercase();
+    let sig_lower = format!("{archive_lower}.sig");
+    let has_archive = assets
+        .iter()
+        .any(|asset| asset.name.to_ascii_lowercase() == archive_lower);
+    let has_sig = assets
+        .iter()
+        .any(|asset| asset.name.to_ascii_lowercase() == sig_lower);
+    has_archive && has_sig
+}
+
 pub fn evaluate_fork_release(
     release: &GitHubRelease,
     current_version: &str,
@@ -281,13 +326,16 @@ pub fn evaluate_fork_release(
     }
     let version = trim_v_prefix(&release.tag_name).to_string();
     let installer = select_platform_installer_asset_entry(&release.assets, os, arch);
-    let download_url = installer.map(|asset| asset.browser_download_url.clone());
+    let download_url = installer
+        .map(|asset| asset.browser_download_url.clone())
+        .filter(|u| is_trusted_release_url(u));
     let in_place_supported = has_signed_updater_manifest(&release.assets, installer);
+    let server_self_update_available = has_signed_server_archive(&release.assets, os, arch);
     let html_url = release
         .html_url
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && is_trusted_release_url(s))
         .map(str::to_string)
         .or_else(|| {
             Some(format!(
@@ -302,6 +350,7 @@ pub fn evaluate_fork_release(
         download_url,
         html_url,
         in_place_supported,
+        server_self_update_available,
     })
 }
 
@@ -320,7 +369,7 @@ pub fn evaluate_upstream_release(
         .html_url
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && is_trusted_release_url(s))
         .map(str::to_string)
         .unwrap_or_else(|| {
             format!(
@@ -440,9 +489,51 @@ mod tests {
     }
 
     #[test]
-    fn non_semver_falls_back_to_inequality() {
-        assert!(is_newer("nightly-2", "nightly-1"));
+    fn non_semver_returns_false() {
+        assert!(!is_newer("nightly-2", "nightly-1"));
         assert!(!is_newer("same", "same"));
+    }
+
+    #[test]
+    fn untrusted_urls_are_rejected_and_server_archive_is_checked() {
+        let mut release = sample_release(
+            "v0.55.2",
+            vec![GitHubReleaseAsset {
+                name: "codeg_0.55.2_x64-setup.exe".to_string(),
+                browser_download_url: "http://evil.example/codeg.exe".to_string(),
+            }],
+        );
+        release.html_url = Some("https://evil.example/tag/v0.55.2".to_string());
+        let offer = evaluate_fork_release(&release, "0.55.1", "windows", "x86_64")
+            .expect("expected offer");
+        assert!(offer.download_url.is_none());
+        assert_eq!(
+            offer.html_url.as_deref(),
+            Some("https://github.com/BillZhucn/codeg/releases/tag/v0.55.2")
+        );
+        assert!(!offer.server_self_update_available);
+
+        let with_server = sample_release(
+            "v0.55.2",
+            vec![
+                GitHubReleaseAsset {
+                    name: "codeg-server-linux-x64.tar.gz".to_string(),
+                    browser_download_url: "https://github.com/BillZhucn/codeg/releases/download/v0.55.2/codeg-server-linux-x64.tar.gz".to_string(),
+                },
+                GitHubReleaseAsset {
+                    name: "codeg-server-linux-x64.tar.gz.sig".to_string(),
+                    browser_download_url: "https://github.com/BillZhucn/codeg/releases/download/v0.55.2/codeg-server-linux-x64.tar.gz.sig".to_string(),
+                },
+            ],
+        );
+        let linux_offer = evaluate_fork_release(&with_server, "0.55.1", "linux", "x86_64")
+            .expect("expected linux offer");
+        assert!(linux_offer.server_self_update_available);
+        assert!(
+            !evaluate_fork_release(&with_server, "0.55.1", "windows", "x86_64")
+                .expect("expected windows offer")
+                .server_self_update_available
+        );
     }
 
     #[test]

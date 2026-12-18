@@ -8,9 +8,17 @@ vi.mock("@/lib/api", () => ({
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
 }))
+vi.mock("@/lib/utils", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/utils")>()
+  return {
+    ...actual,
+    copyTextToClipboard: vi.fn().mockResolvedValue(true),
+  }
+})
 
 import { toast } from "sonner"
 import { acpAntigravityAddPermissionRule } from "@/lib/api"
+import { copyTextToClipboard } from "@/lib/utils"
 import { PermissionDialog } from "./permission-dialog"
 import enMessages from "@/i18n/messages/en.json"
 import type { PendingPermission } from "@/contexts/acp-connections-context"
@@ -42,6 +50,7 @@ const baseOptions = [
 describe("PermissionDialog", () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(copyTextToClipboard).mockResolvedValue(true)
   })
   // `deepseek-acp` hardcodes its approval buttons in Simplified Chinese and has
   // no locale switch, so the dialog re-labels them from the option ids.
@@ -1102,5 +1111,169 @@ describe("PermissionDialog", () => {
       screen.getByText("Agent requests permission to continue this turn.")
     ).toBeInTheDocument()
     expect(screen.getAllByText("git status")).toHaveLength(1)
+  })
+
+  it("disables primary option buttons while saving a rule and drops stale responses if request_id changes", async () => {
+    let resolveSave!: (value: {
+      added: boolean
+      rule: string
+      bucket: "allow"
+      scope: "session"
+      settings_path: string
+      affected_sessions: number
+    }) => void
+    vi.mocked(acpAntigravityAddPermissionRule).mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveSave = res
+        })
+    )
+    const onRespond = vi.fn()
+    const first: PendingPermission = {
+      request_id: "req-1",
+      tool_call: {
+        title: "ls",
+        kind: "execute",
+        rawInput: { CommandLine: "ls" },
+      },
+      options: baseOptions,
+    }
+    const second: PendingPermission = {
+      request_id: "req-2",
+      tool_call: {
+        title: "pwd",
+        kind: "execute",
+        rawInput: { CommandLine: "pwd" },
+      },
+      options: baseOptions,
+    }
+
+    const { rerender } = renderWithIntl(
+      <PermissionDialog
+        permission={first}
+        onRespond={onRespond}
+        agentType="antigravity"
+        connectionId="conn-1"
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "Allow for session" }))
+    expect(screen.getByRole("button", { name: "Allow once" })).toBeDisabled()
+    expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled()
+
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <PermissionDialog
+          permission={second}
+          onRespond={onRespond}
+          agentType="antigravity"
+          connectionId="conn-1"
+        />
+      </NextIntlClientProvider>
+    )
+
+    resolveSave({
+      added: true,
+      rule: "command(ls)",
+      bucket: "allow",
+      scope: "session",
+      settings_path: "/tmp/settings.json",
+      affected_sessions: 0,
+    })
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Allow once" })
+      ).not.toBeDisabled()
+    )
+    expect(onRespond).not.toHaveBeenCalled()
+  })
+
+  it("wraps long commands without horizontal scroll area and wraps long header titles", () => {
+    const command =
+      '& "D:\\FVN\\Lustful Desires\\LustfulDesires-0.90.1.G-pc-zh\\lib\\py2-windows-x86_64\\python.exe" "D:\\FVN\\Lustful Desires\\qa_verify.py" --mode full'
+    const title =
+      "Re-run RenPy 7.5.3 qa_verify after speaker rescue and verify all generated script lines"
+    const permission: PendingPermission = {
+      request_id: "req-long-cmd",
+      tool_call: {
+        kind: "execute",
+        title,
+        rawInput: {
+          CommandLine: command,
+          BypassSandbox: true,
+          NotificationTimeoutSeconds: 120,
+          WaitMsBeforeAsync: 10000,
+        },
+      },
+      options: baseOptions,
+    }
+
+    const { container } = renderWithIntl(
+      <PermissionDialog permission={permission} onRespond={() => {}} />
+    )
+
+    const heading = screen.getByText(title)
+    expect(heading).toHaveClass("[overflow-wrap:anywhere]")
+    expect(heading).not.toHaveClass("truncate")
+
+    const pre = container.querySelector("pre")!
+    expect(pre).toHaveTextContent(command)
+    expect(pre).toHaveClass(
+      "whitespace-pre-wrap",
+      "[overflow-wrap:anywhere]",
+      "text-xs",
+      "leading-relaxed"
+    )
+    expect(pre).toHaveAttribute("dir", "ltr")
+    expect(pre.closest("[data-overlayscrollbars]")).toBeNull()
+
+    const code = pre.querySelector("code")!
+    expect(code).not.toHaveClass("text-sm")
+  })
+
+  it("copies the full command and resets copied state when switching requests", async () => {
+    const firstCommand =
+      '& "D:\\FVN\\Lustful Desires\\python.exe" "D:\\FVN\\Lustful Desires\\qa_verify.py"'
+    const secondCommand = "git status -sb"
+    const makePermission = (
+      requestId: string,
+      command: string
+    ): PendingPermission => ({
+      request_id: requestId,
+      tool_call: {
+        kind: "execute",
+        title: "Run command",
+        rawInput: { CommandLine: command },
+      },
+      options: baseOptions,
+    })
+
+    const { rerender } = renderWithIntl(
+      <PermissionDialog
+        permission={makePermission("req-copy-1", firstCommand)}
+        onRespond={() => {}}
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy command" }))
+    await waitFor(() =>
+      expect(copyTextToClipboard).toHaveBeenCalledWith(firstCommand)
+    )
+    expect(screen.getByRole("button", { name: "Copied" })).toBeInTheDocument()
+
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <PermissionDialog
+          permission={makePermission("req-copy-2", secondCommand)}
+          onRespond={() => {}}
+        />
+      </NextIntlClientProvider>
+    )
+
+    expect(
+      screen.getByRole("button", { name: "Copy command" })
+    ).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Copied" })).toBeNull()
   })
 })

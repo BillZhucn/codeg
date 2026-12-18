@@ -2197,19 +2197,27 @@ function ChangedFiles({
     reviewJump,
   ])
 
+  const canScrollJumpTarget = jumpMatchedFile != null || otherFilesOpen
+
   useEffect(() => {
     if (highlightedThread == null) return
+    if (
+      reviewJump != null &&
+      reviewJump.nonce === highlightedThread.nonce &&
+      !canScrollJumpTarget
+    ) {
+      return
+    }
     const timer = window.setTimeout(() => {
       setHighlightedThread(null)
     }, 2000)
     return () => window.clearTimeout(timer)
-  }, [highlightedThread])
+  }, [highlightedThread, reviewJump, canScrollJumpTarget])
 
   useEffect(() => {
     if (reviewJump == null) return
     if (scrolledJumpRef.current === reviewJump.nonce) return
-    const canScroll = jumpMatchedFile != null || otherFilesOpen
-    if (!canScroll) return
+    if (!canScrollJumpTarget) return
     const root = containerRef.current
     if (root == null) return
     const frame = window.requestAnimationFrame(() => {
@@ -2225,7 +2233,7 @@ function ChangedFiles({
       }
     })
     return () => window.cancelAnimationFrame(frame)
-  }, [jumpMatchedFile, otherFilesOpen, reviewJump])
+  }, [canScrollJumpTarget, reviewJump])
 
   const firstLoad = loading && files.length === 0 && failure == null
   /** Whether inline-vs-side-by-side is a question worth offering here. A new

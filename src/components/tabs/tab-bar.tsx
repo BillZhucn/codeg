@@ -330,6 +330,7 @@ export function TabBar({ groupId, maximizeControl = false }: TabBarProps) {
       axis="x"
       values={groupTabs}
       onReorder={handleReorder}
+      data-tauri-drag-region
       // Cross-group drop target: group strips advertise their group id for the
       // drag hit-test and tint while a foreign tab hovers.
       data-conv-group-strip={groupId ?? undefined}
@@ -416,6 +417,7 @@ export function TabBar({ groupId, maximizeControl = false }: TabBarProps) {
           many-tab overflow the tabs shrink to reserve it instead of it
           collapsing to 0 and clipping the buttons. */}
       <div
+        data-tauri-drag-region
         // `relative` anchors two decorative pseudo-elements: the
         // `data-adjacent-active` inset baseline (globals.css `.ws-strip-line`
         // `::after`) used when the last tab is active, and the `tab-strip-tail`

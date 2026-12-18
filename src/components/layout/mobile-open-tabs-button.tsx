@@ -227,6 +227,7 @@ function ConversationTabRow({
   const tSidebar = useTranslations("Folder.sidebar")
   // Same marker the tab strip and the sidebar row show for a pending prompt.
   const awaiting = useAwaitingAnswer(tab.conversationId)
+  const awaitingLabel = awaiting ? tSidebar(`statusAwaiting.${awaiting}`) : null
   return (
     <div
       role="button"
@@ -243,10 +244,15 @@ function ConversationTabRow({
       <ConversationStatusDot
         status={tab.status as ConversationStatus | undefined}
         attention={awaiting}
-        title={awaiting ? tSidebar(`statusAwaiting.${awaiting}`) : undefined}
+        title={awaitingLabel ?? undefined}
       />
       <div className="flex min-w-0 flex-1 flex-col py-1">
         <span className="truncate">{tab.title}</span>
+        {awaitingLabel ? (
+          <span className="truncate text-xs font-medium text-amber-600 dark:text-amber-400">
+            {awaitingLabel}
+          </span>
+        ) : null}
         {folderName ? (
           <span className="truncate text-xs text-muted-foreground">
             {folderName}

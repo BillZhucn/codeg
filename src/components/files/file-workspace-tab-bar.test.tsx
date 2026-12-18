@@ -8,6 +8,7 @@ import type { FileWorkspaceTab } from "@/contexts/workspace-context"
 import type { DetectedService } from "@/lib/browser/types"
 
 import { useTabStore, type TabItem } from "@/stores/tab-store"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 
 const mocks = vi.hoisted(() => ({
   openBrowserTab: vi.fn(() => "browser:new"),
@@ -488,5 +489,62 @@ describe("FileWorkspaceTabBar — session groups & quick close", () => {
       "file:/repo/b1.ts",
       "file:/repo/b2.ts",
     ])
+  })
+
+  it("keeps restored session tab groups intact and ignores unrelated workspace conversation updates", async () => {
+    const convA: TabItem = {
+      id: "tab-a",
+      kind: "conversation",
+      conversationId: 101,
+      agentType: "codex",
+      folderId: 1,
+      title: "Fix auth",
+      isPinned: true,
+    }
+    useTabStore.setState({
+      tabs: [convA],
+      rawTabs: [convA],
+      activeTabId: "tab-a",
+    })
+    useAppWorkspaceStore.setState({
+      conversations: [
+        {
+          id: 999,
+          folder_id: 1,
+          agent_type: "codex",
+          title: "Unrelated session",
+        } as never,
+      ],
+    })
+    mocks.fileTabs = [
+      {
+        ...fileTab("/repo/a1.ts"),
+        openedByTabId: "tab-a",
+        openedByConversationId: 101,
+        openedByAgentType: "codex",
+        openedBySessionTitle: "Fix auth",
+      },
+    ]
+
+    renderStrip()
+    await act(async () => {
+      useAppWorkspaceStore.setState({
+        conversations: [
+          {
+            id: 999,
+            folder_id: 1,
+            agent_type: "codex",
+            title: "Unrelated session renamed",
+          } as never,
+        ],
+      })
+    })
+
+    await act(async () => {
+      screen.getByTestId("file-tabs-group-trigger").click()
+    })
+    const groups = screen.getAllByTestId("file-session-group")
+    expect(groups).toHaveLength(1)
+    expect(groups[0]).toHaveTextContent("Fix auth")
   })
 })

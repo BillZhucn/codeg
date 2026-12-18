@@ -2643,4 +2643,61 @@ describe("SidebarConversationList — folder session preview & expand", () => {
       "Show more (2)"
     )
   })
+
+  it("reveals an active worktree session inside a collapsed parent folder when Show worktrees is off", () => {
+    const wt = {
+      ...folder(2, "wt-hidden", 1),
+      git_branch: "feature-hidden",
+    } as unknown as FolderDetail
+    const folders = [folder(1, "Repo"), wt]
+    const convs = [
+      conv(101, 1),
+      conv(102, 1),
+      conv(103, 1),
+      conv(104, 1),
+      conv(105, 1),
+      conv(106, 1),
+      conv(201, 2),
+    ]
+    localStorage.setItem(
+      "codeg_sidebar_folder_expanded",
+      JSON.stringify({ "1": false })
+    )
+    store.activeTabId = "tab-201"
+    store.tabSpec = [
+      {
+        id: "tab-201",
+        conversationId: 201,
+        agentType: "claude_code",
+        folderId: 2,
+        title: "conv-201",
+        isPinned: false,
+      },
+    ]
+    useAppWorkspaceStore.setState({
+      folders,
+      allFolders: folders,
+      conversations: convs,
+      branches: new Map([[1, "main"]]),
+      gitHeads: new Map([
+        [
+          1,
+          { is_repo: true, branch: "main", detached: false, short_sha: "abc" },
+        ],
+      ]),
+    })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList
+          showCompleted
+          showRecent={false}
+          showWorktrees={false}
+          sortMode="created"
+        />
+      </NextIntlClientProvider>
+    )
+
+    expect(document.body.textContent).toContain("conv-201")
+  })
 })

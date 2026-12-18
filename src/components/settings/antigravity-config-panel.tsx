@@ -129,6 +129,22 @@ const AGY_LLM_GATEWAY_API_KEY_ENV = "AGY_LLM_GATEWAY_API_KEY"
  * model so a bind does not clear it. */
 const AGY_ACP_DEFAULT_MODEL_ENV = "AGY_ACP_DEFAULT_MODEL"
 
+function antigravityFormValuesEqual(
+  a: AntigravityFormValues,
+  b: AntigravityFormValues
+): boolean {
+  return (
+    a.method === b.method &&
+    a.permissionMode === b.permissionMode &&
+    a.sandbox === b.sandbox &&
+    a.disableTelemetry === b.disableTelemetry &&
+    a.geminiApiKey === b.geminiApiKey &&
+    a.googleApiKey === b.googleApiKey &&
+    a.gcpProject === b.gcpProject &&
+    a.gcpLocation === b.gcpLocation
+  )
+}
+
 /** The level rows a panel opens with: the binding's, else the provider's
  *  stored models with the levels Antigravity's catalog knows for them. */
 interface LevelRows {
@@ -1307,6 +1323,9 @@ export function AntigravityConfigPanel({
   // Reset, so nothing is edited (and later saved) on top of a policy that was
   // never loaded.
   const [policyLoadError, setPolicyLoadError] = useState<string | null>(null)
+  const [policyLoading, setPolicyLoading] = useState(
+    () => typeof acpAntigravityGetPolicy === "function"
+  )
   const [policyRecovering, setPolicyRecovering] = useState(false)
   const [policyResetOpen, setPolicyResetOpen] = useState(false)
   const applyLoadedPolicy = useCallback((policy: AntigravityCodegPolicy) => {
@@ -1339,10 +1358,15 @@ export function AntigravityConfigPanel({
     void Promise.all([policyPromise, foldersPromise]).then(
       ([loaded, folders]) => {
         if (cancelled) return
+        if (loaded.error !== null) {
+          highRiskGuardDirty.current = false
+          workspacesDirty.current = false
+        }
         if (loaded.policy) {
           applyLoadedPolicy(loaded.policy)
         }
         setPolicyLoadError(loaded.error)
+        setPolicyLoading(false)
         if (Array.isArray(folders)) {
           setKnownFolders(folders)
         }
@@ -1462,16 +1486,28 @@ export function AntigravityConfigPanel({
     setLevelEdits({ providerId: undefined, rows: [], owned: false })
   }, [persisted])
 
-  const values: AntigravityFormValues = {
-    method,
-    permissionMode,
-    sandbox,
-    disableTelemetry,
-    geminiApiKey,
-    googleApiKey,
-    gcpProject,
-    gcpLocation,
-  }
+  const values: AntigravityFormValues = useMemo(
+    () => ({
+      method,
+      permissionMode,
+      sandbox,
+      disableTelemetry,
+      geminiApiKey,
+      googleApiKey,
+      gcpProject,
+      gcpLocation,
+    }),
+    [
+      method,
+      permissionMode,
+      sandbox,
+      disableTelemetry,
+      geminiApiKey,
+      googleApiKey,
+      gcpProject,
+      gcpLocation,
+    ]
+  )
   const valuesRef = useRef(values)
   useEffect(() => {
     valuesRef.current = values
@@ -1556,6 +1592,8 @@ export function AntigravityConfigPanel({
         )
       }
 
+      let rollbackStructured: AntigravityStructuredConfig | null = null
+      let prevSeededSettingsSnapshot: AntigravitySettings | null = null
       if (shouldSaveSettings) {
         try {
           let latestNativeSettings = persistedSettingsRef.current
@@ -1620,6 +1658,28 @@ export function AntigravityConfigPanel({
             antigravity_structured: structuredPatch,
           })
           onAffectedSessions?.(affected)
+
+          prevSeededSettingsSnapshot = seededSettings.current
+          rollbackStructured = {
+            ...(mergedAllow !== undefined
+              ? { permissionsAllow: latestNativeSettings.permissions_allow }
+              : {}),
+            ...(mergedAsk !== undefined
+              ? { permissionsAsk: latestNativeSettings.permissions_ask }
+              : {}),
+            ...(mergedDeny !== undefined
+              ? { permissionsDeny: latestNativeSettings.permissions_deny }
+              : {}),
+            ...(shouldSaveToolPermission
+              ? { toolPermission: latestNativeSettings.tool_permission ?? null }
+              : {}),
+            ...(shouldSaveAllowNonWorkspace
+              ? {
+                  allowNonWorkspaceAccess:
+                    latestNativeSettings.allow_non_workspace_access,
+                }
+              : {}),
+          }
 
           const nextSeeded: AntigravitySettings = { ...seededSettings.current }
           if (
@@ -1721,6 +1781,21 @@ export function AntigravityConfigPanel({
             }
           }
         } catch (policyError) {
+          if (rollbackStructured !== null) {
+            await acpUpdateAgentConfig(agent.agent_type, {
+              antigravity_structured: rollbackStructured,
+            }).catch(() => {})
+            if (prevSeededSettingsSnapshot !== null) {
+              seededSettings.current = prevSeededSettingsSnapshot
+            }
+            if (shouldSaveAllowRules) allowRulesDirty.current = true
+            if (shouldSaveAskRules) askRulesDirty.current = true
+            if (shouldSaveDenyRules) denyRulesDirty.current = true
+            if (shouldSaveToolPermission) toolPermissionDirty.current = true
+            if (shouldSaveAllowNonWorkspace) {
+              allowNonWorkspaceAccessDirty.current = true
+            }
+          }
           await onSaveEnv(prevEnv, agent.enabled, prevBinding).catch(() => {})
           throw policyError
         }
@@ -1729,7 +1804,9 @@ export function AntigravityConfigPanel({
       // Only the exact values that just landed stop counting as an unsaved
       // edit: the form stays editable while the request is in flight, so
       // anything changed since is NEWER than what was stored.
-      if (valuesRef.current === submitted) dirty.current = false
+      if (antigravityFormValuesEqual(valuesRef.current, submitted)) {
+        dirty.current = false
+      }
       if (
         shouldSaveHighRiskGuard &&
         policyRef.current.highRiskGuard === submittedPolicy.highRiskGuard
@@ -2455,7 +2532,7 @@ export function AntigravityConfigPanel({
               <Switch
                 aria-label={t("antigravity.highRiskGuardLabel")}
                 checked={highRiskGuard}
-                disabled={busy}
+                disabled={busy || policyLoading}
                 onCheckedChange={(checked) => {
                   markHighRiskGuardDirty()
                   setHighRiskGuard(checked)
@@ -2476,7 +2553,7 @@ export function AntigravityConfigPanel({
               <div className="flex flex-wrap items-center gap-1.5">
                 {availableFolders.length > 0 ? (
                   <Select
-                    disabled={busy}
+                    disabled={busy || policyLoading}
                     onValueChange={(value) => addWorkspaceOverride(value)}
                     value=""
                   >
@@ -2501,7 +2578,7 @@ export function AntigravityConfigPanel({
                   <Input
                     aria-label={t("antigravity.customWorkspacePlaceholder")}
                     className="h-7 flex-1 font-mono text-xs"
-                    disabled={busy}
+                    disabled={busy || policyLoading}
                     onChange={(e) => setNewWorkspaceInput(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
@@ -2514,7 +2591,9 @@ export function AntigravityConfigPanel({
                   />
                   <Button
                     className="h-7 gap-1 px-2 text-xs"
-                    disabled={busy || !newWorkspaceInput.trim()}
+                    disabled={
+                      busy || policyLoading || !newWorkspaceInput.trim()
+                    }
                     onClick={() => addWorkspaceOverride(newWorkspaceInput)}
                     size="sm"
                     type="button"

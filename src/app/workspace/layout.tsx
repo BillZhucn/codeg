@@ -467,7 +467,10 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
                 {!isConvSplit && (
                   <div className="flex h-10 shrink-0 items-stretch bg-muted ws-transparent-bg">
                     <ChromeReserve width={leftCornerWidth} />
-                    <div className="flex min-w-0 flex-1 items-stretch">
+                    <div
+                      data-tauri-drag-region
+                      className="flex min-w-0 flex-1 items-stretch"
+                    >
                       {showConvStrip ? (
                         // The unsplit strip IS the column's top-right strip,
                         // so it carries the maximize/restore button.
@@ -585,9 +588,15 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
                     hairline bottom border (ws-strip-line) sits under the reserves
                     and inactive tabs, arching over the active tab (the active
                     browser-tab-item's `::after`) — same as the conversation column. */}
-                <div className="flex h-10 shrink-0 items-stretch bg-muted ws-transparent-bg">
+                <div
+                  data-tauri-drag-region
+                  className="flex h-10 shrink-0 items-stretch bg-muted ws-transparent-bg"
+                >
                   {fileHoldsLeft && <ChromeReserve width={leftCornerWidth} />}
-                  <div className="flex min-w-0 flex-1 items-stretch">
+                  <div
+                    data-tauri-drag-region
+                    className="flex min-w-0 flex-1 items-stretch"
+                  >
                     <FileWorkspaceTabBar />
                   </div>
                   {fileHoldsRight && <ChromeReserve width={rightCornerWidth} />}
@@ -624,6 +633,7 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
               reserve, sliding with the sidebar like the tab strips' do, draws
               no strip hairline of its own. */}
           <div
+            data-tauri-drag-region
             className={cn(
               "flex h-10 shrink-0 items-stretch",
               hasRouteStrip && "border-b border-border/50 ws-chrome-border"

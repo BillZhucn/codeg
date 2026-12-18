@@ -58,6 +58,7 @@ export function WorkbenchPageTitle({
     // pl-3, not pl-4: the icon button carries its own optical padding, so the
     // breadcrumb's glyph lands on the same rail a bare pl-4 title used to.
     <div
+      data-tauri-drag-region
       className={cn(
         "flex h-10 min-w-0 shrink-0 items-center gap-1 pl-3",
         className
@@ -74,7 +75,7 @@ export function WorkbenchPageTitle({
         <MessagesSquare className="h-3.5 w-3.5" />
       </Button>
       <ChevronRight
-        className="size-3 shrink-0 text-muted-foreground/50"
+        className="pointer-events-none size-3 shrink-0 text-muted-foreground/50"
         aria-hidden="true"
       />
       {leading ? (
@@ -93,7 +94,10 @@ export function WorkbenchPageTitle({
           {title}
         </button>
       ) : title ? (
-        <h1 className="min-w-0 truncate pl-1 text-[0.8125rem] font-semibold leading-none">
+        <h1
+          data-tauri-drag-region
+          className="min-w-0 truncate pl-1 text-[0.8125rem] font-semibold leading-none"
+        >
           {title}
         </h1>
       ) : null}

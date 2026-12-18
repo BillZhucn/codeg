@@ -267,7 +267,9 @@ export function rowLine(
       needs.kind === "input"
         ? "answer"
         : needs.kind === "acceptance"
-          ? "acceptance"
+          ? needs.phase === "void" || needs.phase === "changed"
+            ? "acceptanceRecheck"
+            : "acceptance"
           : needs.kind === "uncertain" ||
               needs.kind === "loop" ||
               needs.kind === "pr_gave_up" ||

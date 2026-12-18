@@ -125,7 +125,7 @@ pub struct NeedsYou {
     pub watch_id: Option<i32>,
     /// ... where the card stands (a forge action's or a plan's phase, an
     /// acceptance's state).
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
     /// ... an acceptance's: it says what sending the work back would.
     #[serde(skip)]

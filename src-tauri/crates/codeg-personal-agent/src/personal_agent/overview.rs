@@ -176,7 +176,7 @@ fn activity_phrase(a: &Activity) -> String {
 }
 
 /// What waits on the owner, in words.
-fn need_phrase(n: &NeedsYou) -> String {
+pub(super) fn need_phrase(n: &NeedsYou) -> String {
     let text = n.text.trim();
     match n.kind.as_str() {
         "question" => format!("asks the owner: {}", quoted(text)),
@@ -187,6 +187,9 @@ fn need_phrase(n: &NeedsYou) -> String {
         "loop" => format!("stopped a back-and-forth for the owner: {}", quoted(text)),
         "choice" => format!("asks the owner to choose: {}", quoted(text)),
         "changed" => format!("shows a change for the owner to confirm: {}", quoted(text)),
+        "acceptance" if matches!(n.phase.as_deref(), Some("void" | "changed")) => {
+            format!("waits for the owner to recheck changed work: {}", quoted(text))
+        }
         "acceptance" => format!("waits for the owner's call on accepting {}", quoted(text)),
         "input" => format!("handed-out work waits for the owner's input: {text}"),
         _ => format!("waits on the owner: {}", quoted(text)),
@@ -1811,6 +1814,41 @@ mod tests {
         assert_eq!(
             session_link(8, "Fix [auth]\nnow"),
             "[Fix  auth  now](codeg://session/8)"
+        );
+    }
+
+    #[test]
+    fn acceptance_need_phrase_distinguishes_recheck_from_approval() {
+        let base = |phase: Option<&str>| NeedsYou {
+            kind: "acceptance".into(),
+            text: "Fix cold start".into(),
+            since: Utc::now(),
+            row_id: Some(1),
+            count: 1,
+            mirror: false,
+            dispatch_id: None,
+            forwarded: false,
+            notice_id: Some(10),
+            watch_id: None,
+            phase: phase.map(str::to_string),
+            has_message: false,
+            notice_updated_at: None,
+        };
+        assert_eq!(
+            need_phrase(&base(Some("void"))),
+            "waits for the owner to recheck changed work: \"Fix cold start\""
+        );
+        assert_eq!(
+            need_phrase(&base(Some("changed"))),
+            "waits for the owner to recheck changed work: \"Fix cold start\""
+        );
+        assert_eq!(
+            need_phrase(&base(Some("asked"))),
+            "waits for the owner's call on accepting \"Fix cold start\""
+        );
+        assert_eq!(
+            need_phrase(&base(None)),
+            "waits for the owner's call on accepting \"Fix cold start\""
         );
     }
 }

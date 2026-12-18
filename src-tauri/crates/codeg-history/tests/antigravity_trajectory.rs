@@ -256,3 +256,71 @@ fn decodes_a_trajectory_encoded_by_googles_own_descriptors() {
     let stats = detail.session_stats.expect("session stats");
     assert_eq!(stats.context_window_used_tokens, Some(65_200));
 }
+
+#[test]
+fn review_legacy_placeholder() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut parser = AntigravityParser::with_base_dir(temp.path().to_owned());
+    parser.legacy_dir = Some(fixture_dir());
+    let before = parser.list_conversations().unwrap().len();
+    let turns_before = parser.get_conversation(SESSION_ID).unwrap().turns.len();
+    assert_eq!(before, 1);
+    assert!(turns_before > 0);
+    std::fs::write(temp.path().join(format!("{SESSION_ID}.db")), b"").unwrap();
+    let after = parser.list_conversations().unwrap().len();
+    let turns_after = parser.get_conversation(SESSION_ID).unwrap().turns.len();
+    assert_eq!(
+        (after, turns_after),
+        (before, turns_before),
+        "a 0-byte placeholder should not hide legacy history"
+    );
+}
+
+#[test]
+fn placeholder_switches_to_new_valid_db_consistently_and_keeps_explicit_deletes() {
+    let temp = tempfile::tempdir().unwrap();
+    let new_dir = temp.path().join("new");
+    let legacy_dir = temp.path().join("legacy");
+    std::fs::create_dir_all(&new_dir).unwrap();
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::copy(
+        fixture_dir().join(format!("{SESSION_ID}.db")),
+        legacy_dir.join(format!("{SESSION_ID}.db")),
+    )
+    .unwrap();
+    std::fs::copy(
+        fixture_dir().join(format!("{SESSION_ID}.meta")),
+        legacy_dir.join(format!("{SESSION_ID}.meta")),
+    )
+    .unwrap();
+
+    // Start with a 0-byte placeholder in the new directory: both list & detail fall back to legacy.
+    let new_db = new_dir.join(format!("{SESSION_ID}.db"));
+    std::fs::write(&new_db, b"").unwrap();
+    let make_parser = || {
+        let mut p = AntigravityParser::with_base_dir(new_dir.clone());
+        p.legacy_dir = Some(legacy_dir.clone());
+        p
+    };
+    let parser = make_parser();
+    assert_eq!(parser.resolve_db(SESSION_ID), Some(legacy_dir.join(format!("{SESSION_ID}.db"))));
+    assert_eq!(parser.list_conversations().unwrap().len(), 1);
+    assert_eq!(parser.get_conversation(SESSION_ID).unwrap().turns.len(), 2);
+
+    // Replace placeholder with an empty-schema valid SQLite DB (`steps` table with 0 rows):
+    // both list and detail switch consistently to the new DB (even across a fresh parser instance).
+    {
+        let conn = rusqlite::Connection::open(&new_db).unwrap();
+        conn.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB NOT NULL);")
+            .unwrap();
+    }
+    let restarted = make_parser();
+    assert_eq!(restarted.resolve_db(SESSION_ID), Some(new_db.clone()));
+    assert!(restarted.list_conversations().unwrap().is_empty());
+    assert!(restarted.get_conversation(SESSION_ID).unwrap().turns.is_empty());
+
+    // Explicit deletion (no legacy DB left, only placeholder or missing in new dir) stays absent.
+    std::fs::remove_file(legacy_dir.join(format!("{SESSION_ID}.db"))).unwrap();
+    std::fs::write(&new_db, b"").unwrap();
+    assert!(make_parser().list_conversations().unwrap().is_empty());
+}

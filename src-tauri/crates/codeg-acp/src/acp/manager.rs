@@ -4183,13 +4183,16 @@ impl ConnectionManager {
 
                 // The re-pointed row is written only while this connection
                 // holds its selection write authority (`acp::selection`) —
-                // checked and written under the per-row + persister locks, so a
-                // newer writer or in-flight `persist` cannot interleave.
+                // check `owners` briefly before awaiting the SQLite write so
+                // unrelated conversations never block on DB I/O; `row_guard`
+                // serializes every writer/persist on this conversation row.
                 let row_guard = selection.lock_row(conversation_id).await;
-                let owners = selection.lock().await;
-                let write_current = owners
-                    .get(&conversation_id)
-                    .is_some_and(|owner| owner == &conn_id_for_task);
+                let write_current = {
+                    let owners = selection.lock().await;
+                    owners
+                        .get(&conversation_id)
+                        .is_some_and(|owner| owner == &conn_id_for_task)
+                };
                 let sibling_id = Self::persist_fork_outcome(
                     &db_conn,
                     conversation_id,
@@ -4199,7 +4202,6 @@ impl ConnectionManager {
                     write_current,
                 )
                 .await;
-                drop(owners);
                 drop(row_guard);
                 let sibling_id = sibling_id?;
 

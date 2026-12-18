@@ -272,6 +272,57 @@ describe("the roster", () => {
     expect(card.querySelector("[data-pa-roster-line]")).toBeNull()
   })
 
+  it("distinguishes void/changed recheck needs from owner acceptance calls on roster rows", async () => {
+    api.personalAgentBots.mockResolvedValue([
+      entry(1, "Nova"),
+      entry(2, "RecheckTitle", {
+        attention: "needs_you",
+        face: "waiting",
+        needs: {
+          kind: "acceptance",
+          phase: "void",
+          text: "Fix cold start",
+          since: iso(-5000),
+          row_id: 10,
+          count: 1,
+        },
+      }),
+      entry(3, "RecheckPlain", {
+        attention: "needs_you",
+        face: "waiting",
+        needs: {
+          kind: "acceptance",
+          phase: "changed",
+          text: "",
+          since: iso(-4000),
+          row_id: 11,
+          count: 1,
+        },
+      }),
+      entry(4, "AskOwner", {
+        attention: "needs_you",
+        face: "waiting",
+        needs: {
+          kind: "acceptance",
+          phase: "asked",
+          text: "Accept patch",
+          since: iso(-3000),
+          row_id: 12,
+          count: 1,
+        },
+      }),
+    ])
+    wrap(<PersonalAgentRoster variant="sidebar" readOnly={false} />)
+    await screen.findByText("RecheckTitle")
+    const line = (id: number) =>
+      document.querySelector(
+        `[data-pa-roster-bot='${id}'] [data-pa-roster-line]`
+      )?.textContent
+    expect(line(2)).toBe("Work changed — recheck: Fix cold start")
+    expect(line(3)).toBe("Work changed — recheck")
+    expect(line(4)).toBe("Your call on accepting: Accept patch")
+  })
+
   it("shows the head of each one's persona on its card, or that it has none yet", async () => {
     api.personalAgentBots.mockResolvedValue([
       entry(1, "Nova"),

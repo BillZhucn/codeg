@@ -658,7 +658,7 @@ pub struct WorkTaskQueuedMerge {
 
 /// Outcome of the folder's preflight command for one review generation,
 /// serialized into `work_task.preflight` (and mirrored on the wire verbatim).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkTaskPreflight {
     /// "running" | "passed" | "failed"
     pub status: String,
@@ -676,6 +676,25 @@ pub struct WorkTaskPreflight {
     /// put a stale verdict back. `None` on lights written before this existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// SHA-256 hex digest of the effective command line that ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_digest: Option<String>,
+    /// Legacy `folder_command.id` when the run used `preflight_command_id`,
+    /// or `None` when a custom `preflight_command` ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<i32>,
+    /// Task generation (`run_seq`) this preflight ran on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_seq: Option<i32>,
+    /// Source worktree fingerprint verified identical before and after the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_fingerprint: Option<String>,
+    /// Target base branch recorded when preflight ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    /// Commit SHA of `target_branch` in the project root verified identical before and after the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_head: Option<String>,
 }
 
 /// Changed file of a task worktree vs. its recorded base (`git diff --numstat`).
