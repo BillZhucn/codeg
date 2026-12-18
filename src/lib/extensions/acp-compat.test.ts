@@ -342,6 +342,19 @@ describe("prompt handles (X3)", () => {
     expect(edited.blocks).toBe(blocks)
     expect(edited.options.rewind).toEqual(rewind)
     expect(edited.options.promptHandle).toBeNull()
+
+    // Branch edits likewise go out afresh with their blocks and drop handles.
+    const branchEdit = { turnId: "turn-0", agentMessageId: null, text: "old" }
+    const branched = promptSendArgs(blocks, {
+      conversationId: 12,
+      clientMessageId: "optimistic-4",
+      branchEdit,
+      promptHandle: "ph-1",
+    })
+    expect(branched.blocks).toBe(blocks)
+    expect(branched.options.branchEdit).toEqual(branchEdit)
+    expect(branched.options.rewind).toBeNull()
+    expect(branched.options.promptHandle).toBeNull()
   })
 
   it("keeps a mirrored permission card and says why its answer was refused", () => {

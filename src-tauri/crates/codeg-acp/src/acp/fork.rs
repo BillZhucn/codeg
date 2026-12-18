@@ -197,7 +197,7 @@ pub(super) fn requested_fork_point(
 
 /// The oldest `agy` that reads the fork point; an older one ignores it and
 /// forks at the tail.
-const ANTIGRAVITY_FORK_POINT_MIN: &str = "1.5.28";
+pub(crate) const ANTIGRAVITY_FORK_POINT_MIN: &str = "1.5.28";
 
 /// Refuse a fork point the running agent would silently ignore: an `agy`
 /// older than [`ANTIGRAVITY_FORK_POINT_MIN`] (launch may resolve a cached

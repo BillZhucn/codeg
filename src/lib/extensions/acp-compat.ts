@@ -15,7 +15,7 @@
  * Pure: no transport, no React. `@/lib/api` uses them.
  */
 
-import type { PromptRewindTarget } from "@/lib/api"
+import type { PromptBranchEditTarget, PromptRewindTarget } from "@/lib/api"
 import { TurnBusyError } from "@/lib/turn-busy"
 import type {
   FeedbackItem,
@@ -252,15 +252,16 @@ export interface PromptSendRequest {
   conversationId?: number | null
   clientMessageId?: string | null
   rewind?: PromptRewindTarget | null
+  branchEdit?: PromptBranchEditTarget | null
   promptHandle?: PromptHandle | null
 }
 
 /**
  * `acpPromptOutcome`'s arguments for a send. A handle goes out without the
  * blocks (the backend sends what it holds; the display copy's images would
- * only weigh the request down) and never with an edited message's `rewind`:
- * an edit is new content, so it is admitted afresh. Without a handle the
- * request is the one sends have always made.
+ * only weigh the request down) and never with an edited message's `rewind` or
+ * `branchEdit`: an edit is new content, so it is admitted afresh. Without a
+ * handle the request is the one sends have always made.
  */
 export function promptSendArgs(
   blocks: PromptInputBlock[],
@@ -272,11 +273,14 @@ export function promptSendArgs(
     conversationId: number | null
     clientMessageId: string | null
     rewind: PromptRewindTarget | null
+    branchEdit?: PromptBranchEditTarget | null
     promptHandle: PromptHandle | null
   }
 } {
   const rewind = request.rewind ?? null
-  const promptHandle = rewind ? null : (request.promptHandle ?? null)
+  const branchEdit = rewind ? null : (request.branchEdit ?? null)
+  const promptHandle =
+    rewind || branchEdit ? null : (request.promptHandle ?? null)
   return {
     blocks: promptHandle ? [] : blocks,
     options: {
@@ -284,6 +288,7 @@ export function promptSendArgs(
       conversationId: request.conversationId ?? null,
       clientMessageId: request.clientMessageId ?? null,
       rewind,
+      ...(branchEdit ? { branchEdit } : {}),
       promptHandle,
     },
   }

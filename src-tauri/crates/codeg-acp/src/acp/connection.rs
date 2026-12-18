@@ -1288,6 +1288,31 @@ pub enum ConnectionCommand {
         reply:
             tokio::sync::oneshot::Sender<Result<crate::acp::types::ForkProtocolResult, AcpError>>,
     },
+    /// Fork at a specific assistant turn for lossless branching message edit.
+    BranchFork {
+        fork_point: crate::acp::fork::ForkPoint,
+        extensions: crate::acp::ext_launch::LaunchExtensions,
+        persist_gate: tokio::sync::oneshot::Receiver<()>,
+        transition_ready: tokio::sync::oneshot::Sender<()>,
+        reply:
+            tokio::sync::oneshot::Sender<Result<crate::acp::types::ForkProtocolResult, AcpError>>,
+    },
+    /// Open a fresh `session/new` in the same connection when editing user turn 0.
+    BranchNewSession {
+        extensions: crate::acp::ext_launch::LaunchExtensions,
+        persist_gate: tokio::sync::oneshot::Receiver<()>,
+        transition_ready: tokio::sync::oneshot::Sender<()>,
+        reply:
+            tokio::sync::oneshot::Sender<Result<crate::acp::types::ForkProtocolResult, AcpError>>,
+    },
+    /// Switch the live connection in-process to an existing branch session via `session/resume`.
+    SwitchSession {
+        target_session_id: String,
+        persist_gate: tokio::sync::oneshot::Receiver<()>,
+        transition_ready: tokio::sync::oneshot::Sender<()>,
+        reply:
+            tokio::sync::oneshot::Sender<Result<crate::acp::types::ForkProtocolResult, AcpError>>,
+    },
     /// Inject a live-feedback message using the negotiated native channel
     /// (`_session/steering` or a concurrent `session/prompt`; see
     /// `manager::submit_feedback`). Carries the same `PromptInputBlock`s a
@@ -11254,13 +11279,19 @@ async fn run_connection(
                 agent_type,
                 AgentType::ClaudeCode | AgentType::Codex | AgentType::DeepSeek
             ) && crate::acp::rewind::agent_offers_rewind(init_resp.meta.as_ref());
+            let supports_branch_edit = supports_fork
+                && crate::acp::edit_branch::agent_supports_branch_edit(
+                    agent_type,
+                    init_resp.agent_info.as_ref().map(|info| info.version.as_str()),
+                );
             tracing::info!(target: "codeg_lib::acp::connection", 
-                "[ACP] Agent capabilities: load_session={}, fork={}, resume={}, close={}, rewind={}",
+                "[ACP] Agent capabilities: load_session={}, fork={}, resume={}, close={}, rewind={}, branch_edit={}",
                 init_resp.agent_capabilities.load_session,
                 supports_fork,
                 supports_resume,
                 supports_close,
-                supports_rewind
+                supports_rewind,
+                supports_branch_edit
             );
 
             let native_steering = if synthesize_native_steering(
@@ -11453,6 +11484,7 @@ async fn run_connection(
                 }
                 s.neutral_goal_channel = neutral_goal_channel;
                 s.ext_system_prompt_supported = supports_system_prompt;
+                s.resume_supported = supports_resume;
                 // The vocabulary is decided HERE for every adapter, advertising
                 // or not — this assignment is what flips it from "unknown" to
                 // known, and a client reading the snapshot before it lands must
@@ -11521,6 +11553,14 @@ async fn run_connection(
                 &emitter_clone,
                 AcpEvent::RewindSupported {
                     supported: supports_rewind,
+                },
+            )
+            .await;
+            emit_with_state(
+                &state,
+                &emitter_clone,
+                AcpEvent::BranchEditSupported {
+                    supported: supports_branch_edit,
                 },
             )
             .await;
@@ -16293,12 +16333,20 @@ fn live_mode_for_fork(
     parent_modes.and(state.current_mode.clone())
 }
 
-/// Result when the conversation loop exits due to a fork request.
+enum TransitionKind {
+    Fork {
+        fork_response: agent_client_protocol::schema::v1::ForkSessionResponse,
+        fork_models_raw: Option<serde_json::Value>,
+    },
+    Ready {
+        new_response: NewSessionResponse,
+        models_raw: Option<serde_json::Value>,
+    },
+}
+
+/// Result when the conversation loop exits due to a fork / branch / session-switch request.
 struct ForkExitInfo {
-    fork_response: agent_client_protocol::schema::v1::ForkSessionResponse,
-    /// Raw top-level `models` from the fork response (Grok per-model effort data),
-    /// captured before the typed deserialize drops it. `None` when absent.
-    fork_models_raw: Option<serde_json::Value>,
+    transition: TransitionKind,
     /// The parent's live mode, or `None` when the parent advertised no modes.
     ///
     /// Captured here rather than read off `SessionState` in the fork handler
@@ -16322,6 +16370,17 @@ struct ForkExitInfo {
     /// The fork's own extension instructions as `systemPrompt`, named on the
     /// resume after it as on the fork (deltas D69). `None` without any.
     system_prompt: Option<agent_client_protocol::schema::v1::SystemPrompt>,
+    /// Optional DB commit barrier: when set, `handle_fork_or_exit` awaits this
+    /// gate before emitting `SessionStarted` so lifecycle subscribers always see
+    /// the updated conversation binding / branch metadata.
+    persist_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Signaled once `SessionStarted`, session modes/config, and `SelectorsReady`
+    /// have all been emitted for the new/resumed session.
+    transition_ready: Option<tokio::sync::oneshot::Sender<()>>,
+    /// True for forks / new-branch edits (carry selectors forward); false when
+    /// switching back to an existing branch (let the resumed session's selectors stand).
+    restore_selectors: bool,
+    supports_fork: bool,
 }
 
 /// After `run_conversation_loop` returns, handle normal exit or fork transition.
@@ -16371,9 +16430,10 @@ async fn handle_fork_or_exit(
     };
 
     let cx = fork_info.connection;
-    let fork_resp = fork_info.fork_response;
-    let fork_models_raw = fork_info.fork_models_raw;
-    let new_sid = fork_resp.session_id.0.to_string();
+    let new_sid = match &fork_info.transition {
+        TransitionKind::Fork { fork_response, .. } => fork_response.session_id.0.to_string(),
+        TransitionKind::Ready { new_response, .. } => new_response.session_id.0.to_string(),
+    };
     // Extension seam (§7.2): the fork's own MCP list, when its
     // `session.open.before` changed the connection's, is the forked session's
     // from here on — its resume below, and every loop and fork after it.
@@ -16381,45 +16441,35 @@ async fn handle_fork_or_exit(
     let fork_system_prompt = fork_info.system_prompt;
     let mcp_servers: &[McpServer] = fork_mcp_servers.as_deref().unwrap_or(mcp_servers);
 
-    // Carry the parent session's selectors across the fork, read BEFORE any
-    // emit below replaces them with the new session's.
-    //
-    // A fork continues the same conversation, so its mode and model must
-    // continue too — but nothing on the agent side arranges that. `session/new`
-    // semantics apply: claude builds the resumed session from its own defaults,
-    // and codex's fork response describes the thread as freshly configured. The
-    // gap only became visible once the fork stopped attaching claude's
-    // (empty, modes-less) fork response, because an empty response overwrote
-    // nothing and the composer simply kept showing the parent's selectors; a
-    // populated one resets them. Restoring them here is the same machinery a
-    // reconnect uses, and it is a no-op per option when the value already
-    // matches, so an agent that does inherit pays nothing.
-    //
-    // Mode comes pre-gated from the fork request (`ForkExitInfo::
-    // inherited_mode_id`); config values are read here because
-    // `emit_session_config_options_values` always writes the list — an agent
-    // with no config options leaves an empty one, not a stale one.
-    let inherited_mode_id = fork_info.inherited_mode_id;
-    let inherited_config_values = state
-        .read()
-        .await
-        .config_options
-        .as_deref()
-        .map(current_config_option_values)
-        .unwrap_or_default();
+    let (inherited_mode_id, inherited_config_values) = if fork_info.restore_selectors {
+        (
+            fork_info.inherited_mode_id,
+            state
+                .read()
+                .await
+                .config_options
+                .as_deref()
+                .map(current_config_option_values)
+                .unwrap_or_default(),
+        )
+    } else {
+        (None, BTreeMap::new())
+    };
 
     tracing::info!(target: "codeg_lib::acp::connection", 
-        "[ACP] Fork transition: attaching to forked session {} (original: {})",
-        new_sid, fork_info.original_session_id
+        "[ACP] Session transition: attaching to session {} (original: {}, restore_selectors={})",
+        new_sid, fork_info.original_session_id, fork_info.restore_selectors
     );
-    tracing::info!(target: "codeg_lib::acp::connection", 
-        "[ACP] Fork inheriting selectors: mode={:?} config={:?}",
-        inherited_mode_id,
-        inherited_config_values
-    );
+    if fork_info.restore_selectors {
+        tracing::info!(target: "codeg_lib::acp::connection", 
+            "[ACP] Fork inheriting selectors: mode={:?} config={:?}",
+            inherited_mode_id,
+            inherited_config_values
+        );
+    }
 
-    // Reply protocol-level result to manager.fork_session, which will combine
-    // it with the freshly-created sibling row id to produce the wire ForkResultInfo.
+    // Reply protocol-level result to manager, which persists DB updates and
+    // releases `persist_gate` (if any) before we emit `SessionStarted`.
     let original_session_id = fork_info.original_session_id;
     let inherited_selection = crate::models::ConversationSelection {
         mode_id: inherited_mode_id.clone(),
@@ -16434,137 +16484,112 @@ async fn handle_fork_or_exit(
             inherited_selection,
         }));
 
-    // Make the forked session REAL on the agent before anything prompts on it.
-    //
-    // `session/fork` hands back a session id, but on both adapters that
-    // implement it that id is not yet usable — in two different, equally silent
-    // ways:
-    //
-    //   * claude-agent-acp 0.73.0's `unstable_forkSession` returns the SDK's
-    //     `{ sessionId }` verbatim and never inserts it into its own `sessions`
-    //     map, so the first `session/prompt` hits the `if (!session) throw new
-    //     Error("Session not found")` guard at the top of `prompt()`. It also
-    //     returns no modes and no config options at all.
-    //   * codex-acp 1.8.0–2.1.x's `SessionFork` calls `threadUnsubscribe` on
-    //     the freshly forked thread to release its writer lock. A prompt on it
-    //     then runs to completion inside codex — the rollout file grows — but
-    //     the core streams no `turn/*` notifications to an unsubscribed thread,
-    //     so `runTurn` awaits a completion event that never arrives: the turn
-    //     hangs forever and not one token reaches the transcript. 2.2.0 keeps
-    //     the fork subscribed, so a prompt on it works at once and the resume
-    //     below is redundant there, but not harmful: measured live, fork →
-    //     resume → close the parent → prompt the fork works on 2.1.1 and 2.2.1
-    //     alike. It stays for the older adapters a PATH or a custom version
-    //     can still resolve. On 2.2.0+ the resume also cannot change the
-    //     thread's config: the app-server ignores resume overrides on a loaded
-    //     thread that has a subscriber. So Codex's MCP servers, codeg-mcp
-    //     included, have to ride on the fork itself (#1105, see
-    //     `crate::acp::fork::build_fork_request`).
-    //
-    // `session/resume` repairs both: claude's `getOrCreateSession` creates the
-    // session under the SAME id (`createSession` uses `resume` as the id), and
-    // codex's `resumeSession` re-subscribes the thread. Both adapters advertise
-    // it. Resume — not load — because load would replay the whole forked history
-    // for us to drain and discard; the transcript the user sees comes from the
-    // disk parser (same reasoning as the reconnect ladder above).
-    //
-    // claude-agent-acp 0.90.0 (#1317) fixed its half: the fork itself starts
-    // the forked session and answers with its modes and config options. The
-    // resume is then redundant there, and cheap, because the fork named the
-    // same settings this resume names (`crate::acp::fork::build_fork_request`):
-    // the adapter hands back the session it already runs instead of tearing it
-    // down and starting a second Claude Code process. It stays for 0.73.0
-    // through 0.89.x.
-    //
-    // Degradation is deliberate and total: an agent that forks WITHOUT
-    // advertising resume, or whose resume fails, falls back to attaching the
-    // fork response exactly as before. Neither is worse off than it was before
-    // this call existed.
-    let resumed = if supports_resume {
-        let claude = state.read().await.claude_session_options();
-        let resume_req = resume_request_with_system_prompt(
-            build_resume_session_request(
-                agent_type,
-                SessionId::new(new_sid.clone()),
-                cwd,
-                mcp_servers.to_vec(),
-                &claude,
-            ),
-            fork_system_prompt.as_ref(),
-        );
-        match send_resume_session(&cx, resume_req).await {
-            Ok(pair) => Some(pair),
-            Err(e) => {
-                tracing::warn!(target: "codeg_lib::acp::connection", 
-                    "[ACP] session/resume on the forked session failed ({e}); \
-                     attaching to the fork response as-is"
+    if let Some(gate) = fork_info.persist_gate {
+        match shutdown
+            .run_until_cancelled(tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                gate,
+            ))
+            .await
+        {
+            None => return Ok(()),
+            Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(_))) => {
+                tracing::warn!(
+                    target: "codeg_lib::acp::connection",
+                    "[ACP] Aborting session transition to {}: persistence gate closed without commit",
+                    new_sid
                 );
-                None
+                return Err(agent_client_protocol::util::internal_error(
+                    "Session transition aborted: branch persistence did not commit",
+                ));
+            }
+            Some(Err(_)) => {
+                tracing::warn!(
+                    target: "codeg_lib::acp::connection",
+                    "[ACP] Aborting session transition to {}: persistence gate timed out",
+                    new_sid
+                );
+                return Err(agent_client_protocol::util::internal_error(
+                    "Session transition aborted: branch persistence timed out",
+                ));
             }
         }
-    } else {
-        None
+    }
+
+    let (initial_config_options, new_resp, models_raw) = match fork_info.transition {
+        TransitionKind::Fork {
+            fork_response,
+            fork_models_raw,
+        } => {
+            let resumed = if supports_resume {
+                let claude = state.read().await.claude_session_options();
+                let resume_req = resume_request_with_system_prompt(
+                    build_resume_session_request(
+                        agent_type,
+                        SessionId::new(new_sid.clone()),
+                        cwd,
+                        mcp_servers.to_vec(),
+                        &claude,
+                    ),
+                    fork_system_prompt.as_ref(),
+                );
+                match shutdown
+                    .run_until_cancelled(send_resume_session(&cx, resume_req))
+                    .await
+                {
+                    None => return Ok(()),
+                    Some(Ok(pair)) => Some(pair),
+                    Some(Err(e)) => {
+                        tracing::warn!(target: "codeg_lib::acp::connection", 
+                            "[ACP] session/resume on the forked session failed ({e}); \
+                             attaching to the fork response as-is"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            match resumed {
+                Some((resume_resp, resume_models_raw)) => (
+                    resume_resp.config_options.clone(),
+                    NewSessionResponse::new(SessionId::new(new_sid.clone()))
+                        .modes(resume_resp.modes)
+                        .config_options(resume_resp.config_options)
+                        .meta(resume_resp.meta),
+                    resume_models_raw,
+                ),
+                None => (
+                    fork_response.config_options.clone(),
+                    NewSessionResponse::new(fork_response.session_id)
+                        .modes(fork_response.modes)
+                        .config_options(fork_response.config_options)
+                        .meta(fork_response.meta),
+                    fork_models_raw,
+                ),
+            }
+        }
+        TransitionKind::Ready {
+            new_response,
+            models_raw,
+        } => (
+            new_response.config_options.clone(),
+            new_response,
+            models_raw,
+        ),
     };
 
-    // Release the session the fork left. codeg stopped routing it when the
-    // caller dropped its `AgentSession`, and the sibling row
-    // `persist_fork_outcome` keeps for its history re-opens it on a connection
-    // of its own. Left open on the agent, it is not free:
-    //
-    //   * codex holds a thread's writer lock for as long as an app-server has
-    //     the thread loaded, and `session/fork` never lets the PARENT go (up to
-    //     2.1.x it unsubscribes only the child; 2.2.0 not even that).
-    //     An open parent stays loaded for the life of this connection, and
-    //     opening the sibling row fails with `session_busy`. Closing is
-    //     `thread/unsubscribe`, which is also what codex's own TUI does to the
-    //     thread it forks from. The app-server then unloads the thread, and
-    //     with it the lock, once it has gone `thread_unload_delay_secs` (60,
-    //     which codeg sets: codex 0.164 defaults to 30 min, see
-    //     `apply_codex_env_policy`) without a subscriber or a running turn.
-    //   * claude-agent-acp runs each session in a CLI process of its own, so
-    //     an open parent is one more process per fork, still able to start a
-    //     turn by itself (a background task finishing does) where nothing
-    //     shows it.
-    //
-    // This is the agent-side half of what the caller just did to the parent's
-    // codeg-hosted terminals (`release_all_for_session`). It goes out after the
-    // resume step, whether that resumed the child, failed, or was skipped for
-    // an agent without resume, so making the child usable never overlaps the
-    // parent's teardown. It is not awaited: a slow close (deepseek-acp waits
-    // for the session's MCP servers to exit) must not hold up the child's
-    // first prompt.
     if supports_close {
         close_forked_parent(&cx, &original_session_id, &new_sid);
     }
 
-    // Prefer the resume response: it describes the session as the agent holds it
-    // right now, and for claude before 0.90.0 it is the ONLY source of
-    // modes/config options.
-    let (initial_config_options, new_resp, models_raw) = match resumed {
-        Some((resume_resp, resume_models_raw)) => (
-            resume_resp.config_options.clone(),
-            NewSessionResponse::new(SessionId::new(new_sid.clone()))
-                .modes(resume_resp.modes)
-                .config_options(resume_resp.config_options)
-                .meta(resume_resp.meta),
-            resume_models_raw,
-        ),
-        None => (
-            fork_resp.config_options.clone(),
-            NewSessionResponse::new(fork_resp.session_id)
-                .modes(fork_resp.modes)
-                .config_options(fork_resp.config_options)
-                .meta(fork_resp.meta),
-            fork_models_raw,
-        ),
-    };
     let grok_meta = if agent_type == AgentType::Grok {
         new_resp.meta.clone()
     } else {
         None
     };
-    // Opportunistic: grok may carry per-model effort data on a fork (or, when
-    // the fork was re-established above, a resume) response.
     let grok_model_specs =
         (agent_type == AgentType::Grok).then(|| parse_grok_model_specs(models_raw.as_ref()));
     let mut session = AgentSession::attach(&cx, new_resp)?;
@@ -16582,20 +16607,25 @@ async fn handle_fork_or_exit(
     )
     .await;
     emit_session_modes(state, emitter, session.modes()).await;
-    apply_and_emit_session_config_options(
-        &cx,
-        &mut session,
-        state,
-        emitter,
-        agent_type,
-        grok_meta.as_ref(),
-        grok_model_specs.as_ref(),
-        models_raw.as_ref(),
-        inherited_mode_id.as_deref(),
-        &inherited_config_values,
-        initial_config_options.unwrap_or_default(),
-    )
-    .await;
+    if shutdown
+        .run_until_cancelled(apply_and_emit_session_config_options(
+            &cx,
+            &mut session,
+            state,
+            emitter,
+            agent_type,
+            grok_meta.as_ref(),
+            grok_model_specs.as_ref(),
+            models_raw.as_ref(),
+            inherited_mode_id.as_deref(),
+            &inherited_config_values,
+            initial_config_options.unwrap_or_default(),
+        ))
+        .await
+        .is_none()
+    {
+        return Ok(());
+    }
     tracing::info!(target: "codeg_lib::acp::connection", 
         "[ACP] Fork selectors after restore: mode={:?} model={:?}",
         state.read().await.current_mode,
@@ -16607,6 +16637,9 @@ async fn handle_fork_or_exit(
             .and_then(current_model_id_from_opts)
     );
     emit_selectors_ready(state, emitter).await;
+    if let Some(ready_tx) = fork_info.transition_ready {
+        let _ = ready_tx.send(());
+    }
 
     let loop_result = run_conversation_loop(
         &mut session,
@@ -16619,7 +16652,7 @@ async fn handle_fork_or_exit(
         shutdown,
         terminal_runtime.clone(),
         cwd_string,
-        true, // fork already succeeded on this process
+        fork_info.supports_fork,
         mcp_servers,
         prompt_ledger,
         delegation_injection,
@@ -20469,10 +20502,17 @@ async fn run_conversation_loop(
                                     break;
                                 }
                                 Some(ConnectionCommand::Rewind { reply, .. }) => {
-                                    // A rewind needs the turn to have ended
+                                    // Rewind needs the turn to have ended
                                     // (the adapters refuse with `busy` too).
                                     // Reply — never drop — so the manager's
                                     // await cannot hang on the oneshot.
+                                    let _ = reply.send(Err(AcpError::TurnInProgress));
+                                }
+                                Some(ConnectionCommand::BranchFork { reply, .. })
+                                | Some(ConnectionCommand::BranchNewSession { reply, .. })
+                                | Some(ConnectionCommand::SwitchSession { reply, .. }) => {
+                                    // Branch transitions also need the turn to have ended;
+                                    // reply so the manager cannot hang.
                                     let _ = reply.send(Err(AcpError::TurnInProgress));
                                 }
                                 Some(ConnectionCommand::Prompt { .. }) => {
@@ -20735,11 +20775,31 @@ async fn run_conversation_loop(
                     cancel_agent_initiated_turn_asks(delegation_injection, conn_id).await;
                 }
             }
-            Some(ConnectionCommand::Fork {
-                fork_point,
-                extensions,
-                reply,
-            }) => {
+            Some(
+                cmd @ (ConnectionCommand::Fork { .. }
+                | ConnectionCommand::BranchFork { .. }),
+            ) => {
+                let (fork_point, extensions, persist_gate, transition_ready, reply) = match cmd {
+                    ConnectionCommand::Fork {
+                        fork_point,
+                        extensions,
+                        reply,
+                    } => (fork_point, extensions, None, None, reply),
+                    ConnectionCommand::BranchFork {
+                        fork_point,
+                        extensions,
+                        persist_gate,
+                        transition_ready,
+                        reply,
+                    } => (
+                        Some(fork_point),
+                        extensions,
+                        Some(persist_gate),
+                        Some(transition_ready),
+                        reply,
+                    ),
+                    _ => unreachable!(),
+                };
                 if !control_rpcs.drain_until_shutdown(shutdown).await {
                     if crate::acp::ext_bridge::is_installed() {
                         host_tool_queue.close();
@@ -20769,19 +20829,8 @@ async fn run_conversation_loop(
                     cwd,
                     fork_point.as_ref().map(|p| &p.message_id)
                 );
-                // The fork's establishment starts here. A Grok catalog broadcast
-                // that landed before it is already on this session's picker, and
-                // the forked session's handshake is answered from the catalog it
-                // brought; only one landing from now on can be newer than that
-                // handshake (see `SessionState::grok_catalog_broadcast`).
                 state.write().await.grok_catalog_broadcast = None;
                 let claude = state.read().await.claude_session_options();
-                // Extension seam (§7.2, D17, D69): the fork's own result
-                // adjusts the servers its `session/fork` (and the resume after
-                // it) carry — only where the agent takes MCP entries over the
-                // wire at all — and its instructions go the way the launch's
-                // went. Unchanged, and nothing awaited, while extensions had
-                // no part in the fork.
                 let fork_mcp_servers =
                     crate::acp::ext_launch::fork_mcp_servers(mcp_servers, &extensions, || {
                         agent_takes_codeg_mcp(agent_type)
@@ -20835,13 +20884,12 @@ async fn run_conversation_loop(
                             )
                             .await;
                         }
-                        // The forked session carries the fork's servers from
-                        // now on: their credentials stay until the
-                        // connection is torn down (a failed fork's go now).
                         crate::acp::ext_launch::keep_fork_credentials(conn_id, extensions);
                         return Ok(Some(ForkExitInfo {
-                            fork_response,
-                            fork_models_raw,
+                            transition: TransitionKind::Fork {
+                                fork_response,
+                                fork_models_raw,
+                            },
                             inherited_mode_id,
                             original_session_id: sid.0.to_string(),
                             reply,
@@ -20851,10 +20899,247 @@ async fn run_conversation_loop(
                                 std::borrow::Cow::Borrowed(_) => None,
                             },
                             system_prompt: fork_system_prompt,
+                            persist_gate,
+                            transition_ready,
+                            restore_selectors: true,
+                            supports_fork,
                         }));
                     }
                     Err(e) => {
                         tracing::error!(target: "codeg_lib::acp::connection", "[ACP] Fork failed: {e}");
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            Some(ConnectionCommand::BranchNewSession {
+                extensions,
+                persist_gate,
+                transition_ready,
+                reply,
+            }) => {
+                if !control_rpcs.drain_until_shutdown(shutdown).await {
+                    if crate::acp::ext_bridge::is_installed() {
+                        host_tool_queue.close();
+                    }
+                    break;
+                }
+                if cb_state.grok_agent_turn.is_some() || codex_detached_turn {
+                    let _ = reply.send(Err(AcpError::TurnInProgress));
+                    continue;
+                }
+                let cx = session.connection();
+                let sid = session.session_id().clone();
+                let inherited_mode_id =
+                    live_mode_for_fork(&*state.read().await, session.modes().as_ref());
+                tracing::info!(target: "codeg_lib::acp::connection", 
+                    "[ACP] Sending session/new for branch edit from session_id={} cwd={}",
+                    sid.0,
+                    cwd
+                );
+                state.write().await.grok_catalog_broadcast = None;
+                let claude = state.read().await.claude_session_options();
+                let fork_mcp_servers =
+                    crate::acp::ext_launch::fork_mcp_servers(mcp_servers, &extensions, || {
+                        agent_takes_codeg_mcp(agent_type)
+                    });
+                let fork_instructions = if extensions.has_instructions() {
+                    crate::acp::ext_launch::plan_fork_instructions(state, &extensions).await
+                } else {
+                    crate::acp::ext_launch::InstructionsDelivery::default()
+                };
+                let new_req = new_request_with_system_prompt(
+                    new_session_request_for(
+                        agent_type,
+                        std::path::Path::new(cwd),
+                        fork_mcp_servers.to_vec(),
+                        &claude,
+                        false,
+                    ),
+                    fork_instructions.system_prompt.as_ref(),
+                );
+                let result = match shutdown
+                    .run_until_cancelled(tokio::time::timeout(
+                        session_setup_timeout_from_env(),
+                        send_new_session_capturing_models(&cx, new_req),
+                    ))
+                    .await
+                {
+                    None => {
+                        if crate::acp::ext_bridge::is_installed() {
+                            host_tool_queue.close();
+                        }
+                        break;
+                    }
+                    Some(Ok(Ok(pair))) => Ok(pair),
+                    Some(Ok(Err(e))) => Err(AcpError::protocol(format!(
+                        "session/new failed: {}",
+                        agent_error_text(&e)
+                    ))),
+                    Some(Err(_)) => Err(AcpError::protocol(format!(
+                        "Timed out waiting for session/new after {}s",
+                        session_setup_timeout_from_env().as_secs()
+                    ))),
+                };
+                match result {
+                    Ok((new_response, models_raw)) => {
+                        tracing::info!(target: "codeg_lib::acp::connection", 
+                            "[ACP] Branch session/new succeeded: new_session_id={}",
+                            new_response.session_id.0
+                        );
+                        let fork_system_prompt = fork_instructions.system_prompt.clone();
+                        if extensions.needs_delivery() {
+                            crate::acp::ext_launch::stash_fork_instructions(
+                                state,
+                                emitter,
+                                &extensions,
+                                fork_instructions,
+                            )
+                            .await;
+                        }
+                        crate::acp::ext_launch::keep_fork_credentials(conn_id, extensions);
+                        return Ok(Some(ForkExitInfo {
+                            transition: TransitionKind::Ready {
+                                new_response,
+                                models_raw,
+                            },
+                            inherited_mode_id,
+                            original_session_id: sid.0.to_string(),
+                            reply,
+                            connection: cx,
+                            mcp_servers: match fork_mcp_servers {
+                                std::borrow::Cow::Owned(list) => Some(list),
+                                std::borrow::Cow::Borrowed(_) => None,
+                            },
+                            system_prompt: fork_system_prompt,
+                            persist_gate: Some(persist_gate),
+                            transition_ready: Some(transition_ready),
+                            restore_selectors: true,
+                            supports_fork,
+                        }));
+                    }
+                    Err(e) => {
+                        tracing::error!(target: "codeg_lib::acp::connection", "[ACP] Branch session/new failed: {e}");
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            Some(ConnectionCommand::SwitchSession {
+                target_session_id,
+                persist_gate,
+                transition_ready,
+                reply,
+            }) => {
+                if !control_rpcs.drain_until_shutdown(shutdown).await {
+                    if crate::acp::ext_bridge::is_installed() {
+                        host_tool_queue.close();
+                    }
+                    break;
+                }
+                if cb_state.grok_agent_turn.is_some() || codex_detached_turn {
+                    let _ = reply.send(Err(AcpError::TurnInProgress));
+                    continue;
+                }
+                let cx = session.connection();
+                let sid = session.session_id().clone();
+                if target_session_id == sid.0.as_ref() {
+                    let selection = {
+                        let s = state.read().await;
+                        crate::models::ConversationSelection {
+                            mode_id: s.current_mode.clone(),
+                            composer_mode_id: s.composer_mode_id.clone(),
+                            config_values: s
+                                .config_options
+                                .as_deref()
+                                .map(current_config_option_values)
+                                .unwrap_or_default(),
+                        }
+                    };
+                    let _ = reply.send(Ok(crate::acp::types::ForkProtocolResult {
+                        forked_session_id: target_session_id,
+                        original_session_id: sid.0.to_string(),
+                        inherited_selection: selection,
+                    }));
+                    drop(persist_gate);
+                    let _ = transition_ready.send(());
+                    continue;
+                }
+                let resume_supported = state.read().await.resume_supported;
+                if !resume_supported {
+                    let _ = reply.send(Err(AcpError::protocol(
+                        "This agent does not support in-process session switching".to_string(),
+                    )));
+                    continue;
+                }
+                tracing::info!(target: "codeg_lib::acp::connection", 
+                    "[ACP] Switching live session {} -> {}",
+                    sid.0,
+                    target_session_id
+                );
+                let claude = state.read().await.claude_session_options();
+                let resume_req = build_resume_session_request(
+                    agent_type,
+                    SessionId::new(target_session_id.clone()),
+                    std::path::Path::new(cwd),
+                    mcp_servers.to_vec(),
+                    &claude,
+                );
+                let result = match shutdown
+                    .run_until_cancelled(tokio::time::timeout(
+                        session_setup_timeout_from_env(),
+                        send_resume_session(&cx, resume_req),
+                    ))
+                    .await
+                {
+                    None => {
+                        if crate::acp::ext_bridge::is_installed() {
+                            host_tool_queue.close();
+                        }
+                        break;
+                    }
+                    Some(Ok(Ok(pair))) => Ok(pair),
+                    Some(Ok(Err(e))) => Err(AcpError::protocol(format!(
+                        "session/resume failed: {}",
+                        agent_error_text(&e)
+                    ))),
+                    Some(Err(_)) => Err(AcpError::protocol(format!(
+                        "Timed out waiting for session/resume after {}s",
+                        session_setup_timeout_from_env().as_secs()
+                    ))),
+                };
+                match result {
+                    Ok((resume_resp, models_raw)) => {
+                        state.write().await.grok_catalog_broadcast = None;
+                        let new_response =
+                            NewSessionResponse::new(SessionId::new(target_session_id.clone()))
+                                .modes(resume_resp.modes)
+                                .config_options(resume_resp.config_options)
+                                .meta(resume_resp.meta);
+                        tracing::info!(target: "codeg_lib::acp::connection", 
+                            "[ACP] Live session switch ready: session_id={}",
+                            target_session_id
+                        );
+                        return Ok(Some(ForkExitInfo {
+                            transition: TransitionKind::Ready {
+                                new_response,
+                                models_raw,
+                            },
+                            inherited_mode_id: None,
+                            original_session_id: sid.0.to_string(),
+                            reply,
+                            connection: cx,
+                            mcp_servers: None,
+                            system_prompt: None,
+                            persist_gate: Some(persist_gate),
+                            transition_ready: Some(transition_ready),
+                            restore_selectors: false,
+                            supports_fork,
+                        }));
+                    }
+                    Err(e) => {
+                        tracing::error!(target: "codeg_lib::acp::connection", 
+                            "[ACP] Live session switch to {} failed: {e}",
+                            target_session_id
+                        );
                         let _ = reply.send(Err(e));
                     }
                 }

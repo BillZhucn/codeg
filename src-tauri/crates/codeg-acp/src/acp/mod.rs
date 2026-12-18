@@ -29,6 +29,7 @@ pub mod cursor_workspace_trust;
 pub use codeg_core::acp::custom_registry;
 pub mod delegation;
 pub use codeg_core::acp::delegation_shape;
+pub mod edit_branch;
 pub mod emit;
 pub use codeg_core::acp::error;
 pub mod event_stream;
