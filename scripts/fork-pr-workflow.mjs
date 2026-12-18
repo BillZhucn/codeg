@@ -97,7 +97,7 @@ export function formatUsage() {
     "  push [--dir <dir>] [branch]                            Non-force push topic branch with noreply check",
     "  create --title <title> --body-file <path> [--head <branch>] [--dir <dir>] [--ready]",
     "  poll <pr>                                              Fetch CI, Codex state & review threads",
-    "  review <pr>                                            Comment @codex review on an open PR",
+    "  review <pr> [--force]                                  Comment @codex review once per head commit",
     "  resolve <pr> (--all | <threadId...>)                   Resolve PR review threads via GraphQL",
     "  ready <pr> [--skip-review-check]                       Mark Draft PR ready for full CI",
     "  draft <pr>                                             Convert PR back to Draft before fixing",
@@ -412,6 +412,86 @@ export function extractLatestCodexState(comments) {
     }
   }
   return latestState
+}
+
+export function findExistingCodexReviewTrigger(
+  headSha,
+  comments,
+  headCommitDate = null
+) {
+  if (!Array.isArray(comments)) {
+    return { blocked: false }
+  }
+  const codeReview = extractLatestCodexState(comments)?.code_review ?? null
+  if (headSha && codeReview?.commit_sha === headSha) {
+    if (codeReview.status === "running") {
+      return { blocked: true, reason: "running", headSha }
+    }
+    if (codeReview.status === "completed") {
+      return {
+        blocked: true,
+        reason: "completed",
+        headSha,
+        hasUnresolvedFindings: codeReview.has_unresolved_findings ?? null,
+      }
+    }
+  }
+
+  const headCommitMs =
+    typeof headCommitDate === "string" ? Date.parse(headCommitDate) : NaN
+  const humanTriggerPattern = /(?:^|\s)@codex\s+review\b/i
+  let latestHumanTrigger = null
+  let latestHumanTriggerMs = -Infinity
+  let latestBotMs = -Infinity
+
+  for (const comment of comments) {
+    const login = comment?.user?.login ?? null
+    const body = typeof comment?.body === "string" ? comment.body : ""
+    const createdAt =
+      typeof comment?.created_at === "string" ? comment.created_at : null
+    const createdMs = createdAt ? Date.parse(createdAt) : NaN
+
+    if (login === CODEX_BOT_LOGIN) {
+      if (Number.isFinite(createdMs) && createdMs > latestBotMs) {
+        latestBotMs = createdMs
+      }
+      continue
+    }
+    if (!humanTriggerPattern.test(body)) {
+      continue
+    }
+    if (Number.isFinite(headCommitMs)) {
+      if (
+        Number.isFinite(createdMs) &&
+        createdMs >= headCommitMs &&
+        createdMs >= latestHumanTriggerMs
+      ) {
+        latestHumanTriggerMs = createdMs
+        latestHumanTrigger = comment
+      }
+    } else if (
+      Number.isFinite(createdMs) &&
+      createdMs >= latestHumanTriggerMs
+    ) {
+      latestHumanTriggerMs = createdMs
+      latestHumanTrigger = comment
+    }
+  }
+
+  if (
+    latestHumanTrigger &&
+    (Number.isFinite(headCommitMs) || latestHumanTriggerMs > latestBotMs)
+  ) {
+    return {
+      blocked: true,
+      reason: "already_requested",
+      headSha: headSha ?? null,
+      commentId: latestHumanTrigger.id ?? null,
+      createdAt: latestHumanTrigger.created_at ?? null,
+    }
+  }
+
+  return { blocked: false }
 }
 
 export function summarizeCheckRuns(checkRuns) {
@@ -1499,9 +1579,11 @@ function handlePoll(args, deps) {
 }
 
 function handleReview(args, deps) {
-  const { positionals } = parseFlagArgs(args, {})
+  const { values, positionals } = parseFlagArgs(args, {
+    booleans: ["--force"],
+  })
   if (positionals.length !== 1) {
-    throw new CliError("Usage: review <pr>")
+    throw new CliError("Usage: review <pr> [--force]")
   }
   const prNumber = parsePrNumber(positionals[0])
   const token = deps.resolveToken(FORK_GH_USER, {
@@ -1517,6 +1599,42 @@ function handleReview(args, deps) {
     throw new CliError(
       `Refusing review comment: PR #${prNumber} must be open targeting '${FORK_BASE_BRANCH}'.`
     )
+  }
+  if (!values["--force"]) {
+    const comments = ghPaginateArray(
+      `repos/${FORK_FULL_REPO}/issues/${prNumber}/comments`,
+      ctx
+    )
+    const commits = ghPaginateArray(
+      `repos/${FORK_FULL_REPO}/pulls/${prNumber}/commits`,
+      ctx
+    )
+    const headSha = pr.head?.sha ?? null
+    const headCommit =
+      commits.find((c) => c?.sha === headSha) ??
+      commits[commits.length - 1] ??
+      null
+    const headCommitDate = headCommit?.commit?.committer?.date ?? null
+    const existing = findExistingCodexReviewTrigger(
+      headSha,
+      comments,
+      headCommitDate
+    )
+    if (existing.blocked) {
+      if (existing.reason === "running") {
+        throw new CliError(
+          `Refusing duplicate @codex review: Codex review is already running for head ${existing.headSha}. Poll with backoff instead of re-requesting (use --force only if explicitly instructed).`
+        )
+      }
+      if (existing.reason === "completed") {
+        throw new CliError(
+          `Refusing duplicate @codex review: Codex review already completed for head ${existing.headSha} (has_unresolved_findings=${existing.hasUnresolvedFindings}). Poll with 'poll ${prNumber}' instead of re-requesting (use --force only if explicitly instructed).`
+        )
+      }
+      throw new CliError(
+        `Refusing duplicate @codex review: already requested for head ${existing.headSha ?? "unknown"} (comment ${existing.commentId ?? "unknown"} at ${existing.createdAt ?? "unknown"}). Codex may be queued; poll with backoff instead of re-requesting (use --force only if explicitly instructed).`
+      )
+    }
   }
   const res = runGhJson(
     [

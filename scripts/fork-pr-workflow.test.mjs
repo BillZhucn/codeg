@@ -13,6 +13,7 @@ import {
   GIT_SAFE_CONFIG_ARGS,
   evaluatePrGates,
   extractLatestCodexState,
+  findExistingCodexReviewTrigger,
   getVerifiedUpstreamExcludeRefs,
   parseGitIdent,
   parsePrNumber,
@@ -458,8 +459,21 @@ test("evaluatePrGates enforces review-first, thread resolution, Draft vs Ready, 
   assert.equal(pendingWf.readyToMerge, false)
 })
 
-function setupMockGhHandlers({ pr, gql, checkRuns, workflowRuns, comments }) {
+function setupMockGhHandlers({
+  pr,
+  gql,
+  checkRuns,
+  workflowRuns,
+  comments,
+  commits,
+}) {
   const headSha = pr.head.sha
+  const effectiveCommits = commits ?? [
+    {
+      sha: headSha,
+      commit: { committer: { date: "2026-01-01T00:00:00Z" } },
+    },
+  ]
   return {
     ghCalls: [],
     gitCalls: [],
@@ -535,6 +549,13 @@ function setupMockGhHandlers({ pr, gql, checkRuns, workflowRuns, comments }) {
           )
         ) {
           return JSON.stringify([])
+        }
+        if (
+          pathArg.startsWith(
+            `repos/${FORK_FULL_REPO}/pulls/${pr.number}/commits`
+          )
+        ) {
+          return JSON.stringify(effectiveCommits)
         }
         if (pathArg === "graphql") {
           return JSON.stringify(gql)
@@ -938,7 +959,28 @@ test("review, resolve, draft, rerun-failed, and commit enforce PR & path invaria
     },
   })
 
-  // review posts @codex review
+  // review posts @codex review for an unreviewed PR head
+  const unreviewedMock = setupMockGhHandlers({
+    pr: snap.pr,
+    checkRuns: snap.checkRuns,
+    workflowRuns: snap.workflowRuns,
+    comments: [],
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: false,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+  })
   let postedBody = null
   runForkPrWorkflow(["review", "33"], {
     repoRoot: "/repo",
@@ -949,7 +991,7 @@ test("review, resolve, draft, rerun-failed, and commit enforce PR & path invaria
         postedBody = args.find((a) => a.startsWith("body="))
         return JSON.stringify({ id: 99, html_url: "https://example.com/99" })
       }
-      return mock.execHandler(bin, args, opts)
+      return unreviewedMock.execHandler(bin, args, opts)
     },
     stdout: makeCaptureStream().stream,
   })
@@ -1194,6 +1236,135 @@ test("push exempts verified upstream ancestry while rejecting untrusted upstream
     },
   })
   assert.deepEqual(untrustedExcludes, [])
+})
+
+test("findExistingCodexReviewTrigger and review prevent duplicate triggers per head commit", () => {
+  const headSha = "ffffffffffffffffffffffffffffffffffffffff"
+  const commitDate = "2026-12-18T19:36:30Z"
+  const basePr = {
+    number: 44,
+    state: "open",
+    draft: true,
+    head: { ref: "fork/feat-single-trigger", sha: headSha },
+    base: { ref: FORK_BASE_BRANCH },
+  }
+  const baseGql = {
+    data: {
+      repository: {
+        pullRequest: {
+          isDraft: true,
+          mergeable: "MERGEABLE",
+          mergeStateStatus: "CLEAN",
+          reviewThreads: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [],
+          },
+        },
+      },
+    },
+  }
+
+  // Blocks when human already requested @codex review on or after headCommitDate
+  const queuedComments = [
+    {
+      id: 7001,
+      user: { login: "BillZhucn" },
+      created_at: "2026-12-18T19:37:38Z",
+      body: "@codex review",
+    },
+  ]
+  assert.deepEqual(
+    findExistingCodexReviewTrigger(headSha, queuedComments, commitDate),
+    {
+      blocked: true,
+      reason: "already_requested",
+      headSha,
+      commentId: 7001,
+      createdAt: "2026-12-18T19:37:38Z",
+    }
+  )
+
+  const queuedMock = setupMockGhHandlers({
+    pr: basePr,
+    gql: baseGql,
+    checkRuns: [],
+    workflowRuns: [],
+    comments: queuedComments,
+    commits: [{ sha: headSha, commit: { committer: { date: commitDate } } }],
+  })
+  assert.throws(
+    () =>
+      runForkPrWorkflow(["review", "44"], {
+        repoRoot: "/repo",
+        fs: makeFakeFs(),
+        resolveToken: () => "tok-fork",
+        execFile: (bin, args, opts) => queuedMock.execHandler(bin, args, opts),
+      }),
+    /already requested for head/
+  )
+
+  // --force bypasses the duplicate-trigger guard
+  let forcedBody = null
+  runForkPrWorkflow(["review", "44", "--force"], {
+    repoRoot: "/repo",
+    fs: makeFakeFs(),
+    resolveToken: () => "tok-fork",
+    execFile(bin, args, opts) {
+      if (bin === "gh" && args.includes("-X") && args.includes("POST")) {
+        forcedBody = args.find((a) => a.startsWith("body="))
+        return JSON.stringify({ id: 100, html_url: "https://example.com/100" })
+      }
+      return queuedMock.execHandler(bin, args, opts)
+    },
+    stdout: makeCaptureStream().stream,
+  })
+  assert.equal(forcedBody, "body=@codex review")
+
+  // Blocks when codex-review-state:v1 is running or completed on headSha
+  for (const status of ["running", "completed"]) {
+    const stateComments = [
+      {
+        id: 7002,
+        user: { login: CODEX_BOT_LOGIN },
+        created_at: "2026-12-18T19:40:00Z",
+        body: `<!-- codex-review-state:v1 ${JSON.stringify({
+          code_review: {
+            commit_sha: headSha,
+            status,
+            has_unresolved_findings: status === "completed" ? false : null,
+          },
+        })} -->`,
+      },
+    ]
+    const stateResult = findExistingCodexReviewTrigger(
+      headSha,
+      stateComments,
+      commitDate
+    )
+    assert.equal(stateResult.blocked, true)
+    assert.equal(stateResult.reason, status)
+  }
+
+  // Ignores bot help text mentioning @codex review
+  const botHelpComments = [
+    {
+      id: 7003,
+      user: { login: CODEX_BOT_LOGIN },
+      created_at: "2026-12-18T19:40:00Z",
+      body: 'Comment "@codex review" to trigger another review.',
+    },
+  ]
+  assert.deepEqual(
+    findExistingCodexReviewTrigger(headSha, botHelpComments, commitDate),
+    { blocked: false }
+  )
+
+  // Allows triggering on a newer head commit created after an earlier human trigger
+  const newerCommitDate = "2026-12-18T19:50:00Z"
+  assert.deepEqual(
+    findExistingCodexReviewTrigger(headSha, queuedComments, newerCommitDate),
+    { blocked: false }
+  )
 })
 
 test("CLI subprocess smoke tests for --help and rejected subcommands", () => {
