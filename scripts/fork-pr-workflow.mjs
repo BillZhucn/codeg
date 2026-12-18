@@ -24,10 +24,30 @@ export const CODEX_BOT_LOGIN = "chatgpt-codex-connector[bot]"
 export const NOREPLY_EMAIL_RE =
   /^(?:\d+\+)?billzhucn@users\.noreply\.github\.com$/i
 
-const DEFAULT_REPO_ROOT = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  ".."
-)
+export const FORK_ORIGIN_URL_RE =
+  /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)BillZhucn\/codeg(?:\.git)?\/?$/i
+export const UPSTREAM_ORIGIN_URL_RE =
+  /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)spacering-net\/codeg(?:\.git)?\/?$/i
+export const GIT_SAFE_CONFIG_ARGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+]
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
+
+export function resolveDefaultRepoRoot({
+  scriptDir = SCRIPT_DIR,
+  cwd = process.cwd(),
+  existsSync = fs.existsSync,
+} = {}) {
+  const parentDir = path.resolve(scriptDir, "..")
+  if (existsSync(path.join(parentDir, ".git"))) {
+    return parentDir
+  }
+  return path.resolve(cwd)
+}
 
 const GRAPHQL_PR_THREADS_QUERY = `query($owner:String!, $name:String!, $number:Int!, $after:String) {
   repository(owner:$owner, name:$name) {
@@ -173,7 +193,7 @@ function normalizeForCompare(targetPath, caseInsensitive) {
 
 export function resolveAllowedRepoDir(
   dirArg,
-  repoRoot = DEFAULT_REPO_ROOT,
+  repoRoot = resolveDefaultRepoRoot(),
   options = {}
 ) {
   const {
@@ -631,7 +651,13 @@ export function evaluatePrGates(snapshot) {
 }
 
 function buildPlainSubprocessEnv(baseEnv = process.env) {
-  const env = { ...baseEnv, NO_COLOR: "1", CLICOLOR: "0" }
+  const env = {
+    ...baseEnv,
+    NO_COLOR: "1",
+    CLICOLOR: "0",
+    GIT_PAGER: "cat",
+    GIT_TERMINAL_PROMPT: "0",
+  }
   delete env.CLICOLOR_FORCE
   delete env.GH_FORCE_TTY
   return env
@@ -662,8 +688,14 @@ function formatExecError(bin, err) {
 
 function runGitCapture(dir, gitArgs, { env, execFile, token = null }) {
   const args = token
-    ? [...GIT_CREDENTIAL_HELPER_ARGS, "-C", dir, ...gitArgs]
-    : ["-C", dir, ...gitArgs]
+    ? [
+        ...GIT_SAFE_CONFIG_ARGS,
+        ...GIT_CREDENTIAL_HELPER_ARGS,
+        "-C",
+        dir,
+        ...gitArgs,
+      ]
+    : [...GIT_SAFE_CONFIG_ARGS, "-C", dir, ...gitArgs]
   const childEnv = token
     ? buildChildEnv(buildPlainSubprocessEnv(env), token)
     : buildPlainSubprocessEnv(env)
@@ -676,8 +708,14 @@ function runGitCapture(dir, gitArgs, { env, execFile, token = null }) {
 
 function runGitInherit(dir, gitArgs, { env, spawn, token = null }) {
   const args = token
-    ? [...GIT_CREDENTIAL_HELPER_ARGS, "-C", dir, ...gitArgs]
-    : ["-C", dir, ...gitArgs]
+    ? [
+        ...GIT_SAFE_CONFIG_ARGS,
+        ...GIT_CREDENTIAL_HELPER_ARGS,
+        "-C",
+        dir,
+        ...gitArgs,
+      ]
+    : [...GIT_SAFE_CONFIG_ARGS, "-C", dir, ...gitArgs]
   const childEnv = token
     ? buildChildEnv(buildPlainSubprocessEnv(env), token)
     : buildPlainSubprocessEnv(env)
@@ -739,21 +777,92 @@ function verifyGitIdentity(dir, ctx) {
   return { author, committer }
 }
 
-function verifyCommitHistoryNoreply(dir, ctx) {
-  let raw
+export function verifyForkOriginRemote(dir, ctx) {
+  let remoteUrl = ""
   try {
-    raw = runGitCapture(
+    remoteUrl = runGitCapture(dir, ["remote", "get-url", "origin"], ctx).trim()
+  } catch (err) {
+    throw new CliError(
+      `Refusing operation in '${dir}': unable to read 'origin' remote (${err.message}).`
+    )
+  }
+  if (!FORK_ORIGIN_URL_RE.test(remoteUrl)) {
+    throw new CliError(
+      `Refusing operation in '${dir}': remote 'origin' (${remoteUrl || "missing"}) does not point to ${FORK_FULL_REPO}.`
+    )
+  }
+  return remoteUrl
+}
+
+export function getVerifiedUpstreamExcludeRefs(dir, ctx) {
+  let remoteUrl = ""
+  try {
+    remoteUrl = runGitCapture(
       dir,
-      ["log", "--format=%H%x09%ae%x09%ce", `origin/${FORK_BASE_BRANCH}..HEAD`],
+      ["remote", "get-url", "upstream"],
+      ctx
+    ).trim()
+  } catch {
+    return []
+  }
+  if (!UPSTREAM_ORIGIN_URL_RE.test(remoteUrl)) {
+    return []
+  }
+  let refsRaw = ""
+  try {
+    refsRaw = runGitCapture(
+      dir,
+      ["for-each-ref", "--format=%(refname)", "refs/remotes/upstream"],
       ctx
     )
   } catch {
-    raw = runGitCapture(
+    return []
+  }
+  return refsRaw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(
+      (ref) =>
+        ref.startsWith("refs/remotes/upstream/") &&
+        ref !== "refs/remotes/upstream/HEAD"
+    )
+    .map((ref) => `^${ref}`)
+}
+
+function verifyCommitHistoryNoreply(dir, ctx) {
+  let hasOriginBase = true
+  try {
+    runGitCapture(
       dir,
-      ["log", "-n", "1", "--format=%H%x09%ae%x09%ce", "HEAD"],
+      [
+        "show-ref",
+        "--verify",
+        "--quiet",
+        `refs/remotes/origin/${FORK_BASE_BRANCH}`,
+      ],
       ctx
     )
+  } catch {
+    hasOriginBase = false
   }
+  const upstreamExcludes = getVerifiedUpstreamExcludeRefs(dir, ctx)
+  const logArgs = hasOriginBase
+    ? [
+        "log",
+        "--format=%H%x09%ae%x09%ce",
+        "HEAD",
+        `^origin/${FORK_BASE_BRANCH}`,
+        ...upstreamExcludes,
+      ]
+    : [
+        "log",
+        "-n",
+        "1",
+        "--format=%H%x09%ae%x09%ce",
+        "HEAD",
+        ...upstreamExcludes,
+      ]
+  const raw = runGitCapture(dir, logArgs, ctx)
   const lines = raw
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -762,7 +871,7 @@ function verifyCommitHistoryNoreply(dir, ctx) {
     const [sha, ae, ce] = line.split("\t")
     if (!NOREPLY_EMAIL_RE.test(ae || "") || !NOREPLY_EMAIL_RE.test(ce || "")) {
       throw new CliError(
-        `Refusing push: commit ${sha} has non-noreply author/committer email (${ae} / ${ce}).`
+        `Refusing push: commit ${sha} has non-noreply author/committer email (${ae} / ${ce}). If syncing upstream commits, verify the 'upstream' remote points to spacering-net/codeg and run 'git fetch upstream'.`
       )
     }
   }
@@ -1070,6 +1179,7 @@ function handleStatus(args, deps) {
     throw new CliError(`Unexpected positional argument(s) for status.`)
   }
   const dir = resolveRepoDirWithDeps(values["--dir"], deps, true)
+  verifyForkOriginRemote(dir, deps)
   const branch = runGitCapture(
     dir,
     ["rev-parse", "--abbrev-ref", "HEAD"],
@@ -1109,6 +1219,7 @@ function handleBranch(args, deps) {
   }
   const branch = validateTopicBranch(positionals[0])
   const dir = resolveRepoDirWithDeps(undefined, deps, true)
+  verifyForkOriginRemote(dir, deps)
   const statusOut = runGitCapture(dir, ["status", "--porcelain"], deps)
   if (statusOut.trim().length > 0) {
     throw new CliError(
@@ -1146,6 +1257,7 @@ function handleWorktreeAdd(args, deps) {
   const topic = validateWorktreeTopic(positionals[0])
   const branch = validateTopicBranch(positionals[1])
   const repoDir = resolveRepoDirWithDeps(undefined, deps, true)
+  verifyForkOriginRemote(repoDir, deps)
   const relWtDir = path.join("..", "codeg-wt", topic)
   const targetDir = resolveRepoDirWithDeps(relWtDir, deps, false)
   if (deps.fs.existsSync(targetDir)) {
@@ -1193,6 +1305,7 @@ function handleCommit(args, deps) {
   }
 
   const dir = resolveRepoDirWithDeps(values["--dir"], deps, true)
+  verifyForkOriginRemote(dir, deps)
   const branch = runGitCapture(
     dir,
     ["rev-parse", "--abbrev-ref", "HEAD"],
@@ -1264,6 +1377,7 @@ function handlePush(args, deps) {
     throw new CliError("Usage: push [--dir <dir>] [branch]")
   }
   const dir = resolveRepoDirWithDeps(values["--dir"], deps, true)
+  verifyForkOriginRemote(dir, deps)
   const currentBranch = runGitCapture(
     dir,
     ["rev-parse", "--abbrev-ref", "HEAD"],
@@ -1312,6 +1426,7 @@ function handleCreate(args, deps) {
   }
 
   const dir = resolveRepoDirWithDeps(values["--dir"], deps, true)
+  verifyForkOriginRemote(dir, deps)
   const bodyFileAbs = path.resolve(dir, values["--body-file"])
   validateTextInputFile(bodyFileAbs, deps.fs)
 
@@ -1692,6 +1807,7 @@ function handleSync(args, deps) {
   const prNumber = values["--pr"] ? parsePrNumber(values["--pr"]) : null
 
   const dir = resolveRepoDirWithDeps(undefined, deps, true)
+  verifyForkOriginRemote(dir, deps)
   const statusOut = runGitCapture(dir, ["status", "--porcelain"], deps)
   if (statusOut.trim().length > 0) {
     throw new CliError(
@@ -1785,12 +1901,18 @@ function handleSync(args, deps) {
 }
 
 export function runForkPrWorkflow(argv, injected = {}) {
+  const fsImpl = injected.fs ?? fs
   const deps = {
-    repoRoot: injected.repoRoot ?? DEFAULT_REPO_ROOT,
+    repoRoot:
+      injected.repoRoot ??
+      resolveDefaultRepoRoot({
+        cwd: process.cwd(),
+        existsSync: fsImpl.existsSync,
+      }),
     env: injected.env ?? process.env,
     execFile: injected.execFile ?? defaultExecCapture,
     spawn: injected.spawn ?? defaultSpawnInherit,
-    fs: injected.fs ?? fs,
+    fs: fsImpl,
     pathOpts: injected.pathOpts ?? {},
     resolveToken: injected.resolveToken ?? resolveToken,
     stdout: injected.stdout ?? process.stdout,

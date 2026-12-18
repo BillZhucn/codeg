@@ -10,17 +10,21 @@ import {
   CODEX_BOT_LOGIN,
   FORK_BASE_BRANCH,
   FORK_FULL_REPO,
+  GIT_SAFE_CONFIG_ARGS,
   evaluatePrGates,
   extractLatestCodexState,
+  getVerifiedUpstreamExcludeRefs,
   parseGitIdent,
   parsePrNumber,
   resolveAllowedRepoDir,
+  resolveDefaultRepoRoot,
   runForkPrWorkflow,
   summarizeCheckRuns,
   validateStagedRelativePaths,
   validateThreadId,
   validateTopicBranch,
   validateWorktreeTopic,
+  verifyForkOriginRemote,
 } from "./fork-pr-workflow.mjs"
 import { CliError } from "./with-fork-gh.mjs"
 
@@ -462,6 +466,18 @@ function setupMockGhHandlers({ pr, gql, checkRuns, workflowRuns, comments }) {
     spawnCalls: [],
     execHandler(bin, args) {
       if (bin === "git") {
+        assert.ok(
+          GIT_SAFE_CONFIG_ARGS.every((flag) => args.includes(flag)),
+          `expected GIT_SAFE_CONFIG_ARGS in git args: ${args.join(" ")}`
+        )
+        if (args.includes("remote") && args.includes("get-url")) {
+          if (args.includes("origin")) {
+            return "https://github.com/BillZhucn/codeg.git\n"
+          }
+          if (args.includes("upstream")) {
+            return "https://github.com/spacering-net/codeg.git\n"
+          }
+        }
         if (
           args.includes("GIT_AUTHOR_IDENT") ||
           args.includes("GIT_COMMITTER_IDENT")
@@ -708,6 +724,13 @@ test("push rejects protected branches and non-noreply commit history", () => {
         fs: makeFakeFs(),
         resolveToken: () => "tok-fork",
         execFile(bin, args) {
+          if (
+            bin === "git" &&
+            args.includes("remote") &&
+            args.includes("origin")
+          ) {
+            return "https://github.com/BillZhucn/codeg.git\n"
+          }
           if (bin === "git" && args.includes("rev-parse")) {
             return "fork/personal\n"
           }
@@ -724,6 +747,13 @@ test("push rejects protected branches and non-noreply commit history", () => {
         fs: makeFakeFs(),
         resolveToken: () => "tok-fork",
         execFile(bin, args) {
+          if (
+            bin === "git" &&
+            args.includes("remote") &&
+            args.includes("origin")
+          ) {
+            return "https://github.com/BillZhucn/codeg.git\n"
+          }
           if (bin === "git" && args.includes("--abbrev-ref")) {
             return "fork/feat-x\n"
           }
@@ -756,6 +786,14 @@ test("sync verifies merged PR head.sha before deleting squash-merged branch with
       fs: makeFakeFs(),
       resolveToken: () => "tok-fork",
       execFile(bin, args) {
+        if (
+          bin === "git" &&
+          args.includes("remote") &&
+          args.includes("get-url") &&
+          args.includes("origin")
+        ) {
+          return "https://github.com/BillZhucn/codeg.git\n"
+        }
         if (bin === "git" && args.includes("status")) return ""
         if (bin === "git" && args.includes("--abbrev-ref")) {
           return `${topicBranch}\n`
@@ -805,6 +843,14 @@ test("sync verifies merged PR head.sha before deleting squash-merged branch with
           fs: makeFakeFs(),
           resolveToken: () => "tok-fork",
           execFile(bin, args) {
+            if (
+              bin === "git" &&
+              args.includes("remote") &&
+              args.includes("get-url") &&
+              args.includes("origin")
+            ) {
+              return "https://github.com/BillZhucn/codeg.git\n"
+            }
             if (bin === "git" && args.includes("status")) return ""
             if (bin === "git" && args.includes("--abbrev-ref")) {
               return `${FORK_BASE_BRANCH}\n`
@@ -989,6 +1035,14 @@ test("review, resolve, draft, rerun-failed, and commit enforce PR & path invaria
         fs: makeFakeFs(),
         resolveToken: () => "tok-fork",
         execFile(bin, args) {
+          if (
+            bin === "git" &&
+            args.includes("remote") &&
+            args.includes("get-url") &&
+            args.includes("origin")
+          ) {
+            return "https://github.com/BillZhucn/codeg.git\n"
+          }
           if (bin === "git" && args.includes("--abbrev-ref")) {
             return "fork/feat-demo\n"
           }
@@ -1016,6 +1070,130 @@ test("review, resolve, draft, rerun-failed, and commit enforce PR & path invaria
     /dist\//
   )
   assert.equal(addInvoked, false)
+})
+
+test("resolveDefaultRepoRoot and verifyForkOriginRemote support external trusted execution safely", () => {
+  const inRepoRoot = resolveDefaultRepoRoot({
+    scriptDir: path.join("/work", "codeg", "scripts"),
+    cwd: path.join("/somewhere", "else"),
+    existsSync: (p) => p === path.join(path.resolve("/work", "codeg"), ".git"),
+  })
+  assert.equal(inRepoRoot, path.resolve("/work", "codeg"))
+
+  const externalCwd = resolveDefaultRepoRoot({
+    scriptDir: path.join("/opt", "trusted-tools"),
+    cwd: path.join("/work", "codeg"),
+    existsSync: () => false,
+  })
+  assert.equal(externalCwd, path.resolve("/work", "codeg"))
+
+  for (const okUrl of [
+    "https://github.com/BillZhucn/codeg.git",
+    "https://github.com/BillZhucn/codeg",
+    "git@github.com:BillZhucn/codeg.git",
+    "ssh://git@github.com/BillZhucn/codeg.git",
+  ]) {
+    const out = verifyForkOriginRemote("/repo", {
+      env: {},
+      execFile(bin, args) {
+        assert.equal(bin, "git")
+        assert.ok(GIT_SAFE_CONFIG_ARGS.every((flag) => args.includes(flag)))
+        return `${okUrl}\n`
+      },
+    })
+    assert.equal(out, okUrl)
+  }
+
+  for (const badUrl of [
+    "https://github.com/spacering-net/codeg.git",
+    "https://github.com/other/repo.git",
+    "",
+  ]) {
+    assert.throws(
+      () =>
+        verifyForkOriginRemote("/repo", {
+          env: {},
+          execFile: () => `${badUrl}\n`,
+        }),
+      CliError
+    )
+  }
+})
+
+test("push exempts verified upstream ancestry while rejecting untrusted upstream remotes", () => {
+  const seenLogArgs = []
+  const spawnCalls = []
+  const headSha = "ffffffffffffffffffffffffffffffffffffffff"
+
+  const status = runForkPrWorkflow(["push", "fork/sync-upstream-v0.56.0"], {
+    repoRoot: "/repo",
+    fs: makeFakeFs(),
+    resolveToken: () => "tok-fork",
+    execFile(bin, args) {
+      if (bin !== "git") throw new Error(`Unexpected bin: ${bin}`)
+      if (args.includes("remote") && args.includes("get-url")) {
+        if (args.includes("origin")) {
+          return "https://github.com/BillZhucn/codeg.git\n"
+        }
+        if (args.includes("upstream")) {
+          return "https://github.com/spacering-net/codeg.git\n"
+        }
+      }
+      if (args.includes("--abbrev-ref")) {
+        return "fork/sync-upstream-v0.56.0\n"
+      }
+      if (
+        args.includes("GIT_AUTHOR_IDENT") ||
+        args.includes("GIT_COMMITTER_IDENT")
+      ) {
+        return "Bill <53694134+BillZhucn@users.noreply.github.com> 1797613521 +0000\n"
+      }
+      if (args.includes("show-ref")) return ""
+      if (args.includes("for-each-ref")) {
+        return [
+          "refs/remotes/upstream/HEAD",
+          "refs/remotes/upstream/main",
+          "refs/remotes/upstream/release",
+        ].join("\n")
+      }
+      if (args.includes("log")) {
+        seenLogArgs.push(args)
+        return `${headSha}\t53694134+BillZhucn@users.noreply.github.com\t53694134+BillZhucn@users.noreply.github.com\n`
+      }
+      if (args.includes("rev-parse") && args.includes("HEAD")) {
+        return `${headSha}\n`
+      }
+      return ""
+    },
+    spawn(bin, args) {
+      spawnCalls.push({ bin, args })
+      return { status: 0, signal: null, error: null }
+    },
+    stdout: makeCaptureStream().stream,
+  })
+
+  assert.equal(status, 0)
+  assert.equal(seenLogArgs.length, 1)
+  assert.ok(seenLogArgs[0].includes(`^origin/${FORK_BASE_BRANCH}`))
+  assert.ok(seenLogArgs[0].includes("^refs/remotes/upstream/main"))
+  assert.ok(seenLogArgs[0].includes("^refs/remotes/upstream/release"))
+  assert.equal(seenLogArgs[0].includes("^refs/remotes/upstream/HEAD"), false)
+  assert.equal(spawnCalls.length, 1)
+
+  const untrustedExcludes = getVerifiedUpstreamExcludeRefs("/repo", {
+    env: {},
+    execFile(bin, args) {
+      if (
+        bin === "git" &&
+        args.includes("remote") &&
+        args.includes("upstream")
+      ) {
+        return "https://github.com/evil/codeg.git\n"
+      }
+      throw new Error("should not query for-each-ref on untrusted remote")
+    },
+  })
+  assert.deepEqual(untrustedExcludes, [])
 })
 
 test("CLI subprocess smoke tests for --help and rejected subcommands", () => {
