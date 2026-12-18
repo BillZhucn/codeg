@@ -1,11 +1,12 @@
 "use client"
 
-import { memo, useCallback, useState } from "react"
+import { memo, useCallback, useState, type ReactNode } from "react"
 import {
   ChevronRight,
   Circle,
   EllipsisVertical,
   Info,
+  PanelTop,
   Pencil,
   Pin,
   PinOff,
@@ -20,6 +21,7 @@ import {
   updateConversationStatus,
   updateConversationTitle,
 } from "@/lib/api"
+import { cn } from "@/lib/utils"
 import { formatConversationTitle } from "@/lib/conversation-title"
 import { ConversationHeaderFolderPicker } from "@/components/chat/conversation-context-bar"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
@@ -82,6 +84,12 @@ interface ConversationDetailHeaderProps {
   folderPath: string | undefined
   title: string
   status: ConversationStatus | undefined
+  /** True when hoisted directly into the unified unsplit top bar in focus mode. */
+  embeddedInTopBar?: boolean
+  beforeMenuActions?: ReactNode
+  afterMenuActions?: ReactNode
+  isFocusSessionMode?: boolean
+  onToggleSessionViewMode?: () => void
 }
 
 /**
@@ -106,6 +114,11 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
   folderPath,
   title,
   status,
+  embeddedInTopBar = false,
+  beforeMenuActions,
+  afterMenuActions,
+  isFocusSessionMode = false,
+  onToggleSessionViewMode,
 }: ConversationDetailHeaderProps) {
   const t = useTranslations("Folder.conversationCard")
   const ime = useImeGuard()
@@ -280,9 +293,22 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
     // `@container` (extensions on only): the extension header buttons fold
     // into one menu when this row is narrow (extensions plan §8.5).
     <div
-      className={`${extensionsOn ? "@container " : ""}flex h-10 shrink-0 items-center gap-2 border-b border-border/50 px-3`}
+      data-tauri-drag-region={embeddedInTopBar ? "" : undefined}
+      className={cn(
+        extensionsOn && "@container",
+        "flex shrink-0 items-center gap-2 px-3",
+        embeddedInTopBar
+          ? "h-full min-w-0 flex-1"
+          : "h-10 border-b border-border/50"
+      )}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+      <div
+        data-tauri-drag-region={embeddedInTopBar ? "" : undefined}
+        className={cn(
+          "flex min-w-0 flex-1 items-center gap-1.5",
+          embeddedInTopBar && "h-full"
+        )}
+      >
         {/* Folder selector — replaces the old folder-name breadcrumb. Switches
             folders for a draft; a static chip for a bound conversation. */}
         <ConversationHeaderFolderPicker tabId={tabId} />
@@ -294,7 +320,11 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
             fully visible — but grows only as far as its own text
             (`max-w-max`), so the tags follow it instead of the far edge. */}
         <span
-          className="min-w-0 max-w-max flex-1 truncate text-sm text-foreground/90"
+          data-tauri-drag-region={embeddedInTopBar ? "" : undefined}
+          className={cn(
+            "min-w-0 max-w-max truncate text-sm text-foreground/90",
+            embeddedInTopBar ? "shrink" : "flex-1"
+          )}
           title={title}
         >
           {displayTitle}
@@ -302,7 +332,12 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
         {/* Capped at half the row so a long tag list squeezes its own chips
             (they truncate) before it squeezes the title. */}
         {taggable && conversationId != null ? (
-          <div className="flex max-w-[50%] min-w-0 shrink items-center">
+          <div
+            className={cn(
+              "flex min-w-0 shrink items-center",
+              embeddedInTopBar ? "max-w-[40%]" : "max-w-[50%]"
+            )}
+          >
             <ConversationHeaderTags
               conversationId={conversationId}
               folderId={folderId}
@@ -312,8 +347,17 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
             />
           </div>
         ) : null}
+        {embeddedInTopBar ? (
+          <div data-tauri-drag-region className="h-full min-w-10 flex-1" />
+        ) : null}
       </div>
-      <div className="flex shrink-0 items-center">
+      <div
+        data-tauri-drag-region={embeddedInTopBar ? "" : undefined}
+        className={cn(
+          "flex shrink-0 items-center",
+          embeddedInTopBar && "h-full gap-0.5"
+        )}
+      >
         {/* Extension session actions (plan §8.5); nothing while extensions
             are off. */}
         <ExtensionSessionHeaderActions
@@ -321,6 +365,7 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
           folderId={folderId}
           onOpenConversation={handleFocusTab}
         />
+        {beforeMenuActions}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button
@@ -340,6 +385,14 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
               <SquarePen className="h-4 w-4" />
               {t("newConversation")}
             </DropdownMenuItem>
+            {onToggleSessionViewMode ? (
+              <DropdownMenuItem onSelect={onToggleSessionViewMode}>
+                <PanelTop className="h-4 w-4" />
+                {isFocusSessionMode
+                  ? t("switchToTabsMode")
+                  : t("switchToFocusMode")}
+              </DropdownMenuItem>
+            ) : null}
             <DropdownMenuSeparator />
             <DropdownMenuItem disabled={!persisted} onSelect={handleRenameOpen}>
               <Pencil className="h-4 w-4" />
@@ -395,6 +448,7 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
             />
           </DropdownMenuContent>
         </DropdownMenu>
+        {afterMenuActions}
       </div>
 
       <Dialog

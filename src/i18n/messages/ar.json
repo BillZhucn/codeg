@@ -2515,7 +2515,15 @@
       "sectionAssistants": "المساعدون",
       "timeGroupPrioritiesTooltip": "يتضمن الجلسات قيد التشغيل حاليًا",
       "recentGroupingModeTime": "التبديل إلى التجميع حسب الوقت",
-      "recentGroupingModeFlat": "التبديل إلى قائمة بسيطة"
+      "recentGroupingModeFlat": "التبديل إلى قائمة بسيطة",
+      "listModeGrouped": "مُجمّع",
+      "listModeActivity": "النشاط",
+      "listModeAriaLabel": "عرض قائمة المحادثات",
+      "activityActiveGroup": "نشطة",
+      "activityThreadsGroup": "المحادثات",
+      "activityEmpty": "لا توجد أنشطة حديثة",
+      "focusSessionMode": "وضع الجلسة المركزة",
+      "focusSessionModeHint": "يعرض الجلسة النشطة في شريط علوي موحد ونظيف. يمكنك العودة إلى شريط الألسنة في أي وقت."
     },
     "conversation": {
       "reloadFailed": "فشل إعادة تحميل المحادثة: {message}",
@@ -2656,7 +2664,9 @@
       "markCompleted": "وضع علامة كمكتمل",
       "reopen": "إعادة فتح",
       "expandSubsessions": "توسيع المحادثات الفرعية",
-      "collapseSubsessions": "طي المحادثات الفرعية"
+      "collapseSubsessions": "طي المحادثات الفرعية",
+      "switchToTabsMode": "إظهار شريط الألسنة",
+      "switchToFocusMode": "وضع الجلسة المركزة"
     },
     "moveConversation": {
       "menuLabel": "نقل إلى",
