@@ -995,7 +995,10 @@ test("review, resolve, draft, rerun-failed, and commit enforce PR & path invaria
     },
     stdout: makeCaptureStream().stream,
   })
-  assert.equal(postedBody, "body=@codex review")
+  assert.equal(
+    postedBody,
+    `body=@codex review\n<!-- fork-pr-review-request:v1 ${headSha} -->`
+  )
 
   // resolve rejects foreign thread ID not in PR #33
   assert.throws(
@@ -1318,7 +1321,10 @@ test("findExistingCodexReviewTrigger and review prevent duplicate triggers per h
     },
     stdout: makeCaptureStream().stream,
   })
-  assert.equal(forcedBody, "body=@codex review")
+  assert.equal(
+    forcedBody,
+    `body=@codex review\n<!-- fork-pr-review-request:v1 ${headSha} -->`
+  )
 
   // Blocks when codex-review-state:v1 is running or completed on headSha
   for (const status of ["running", "completed"]) {
@@ -1363,6 +1369,80 @@ test("findExistingCodexReviewTrigger and review prevent duplicate triggers per h
   const newerCommitDate = "2026-12-18T19:50:00Z"
   assert.deepEqual(
     findExistingCodexReviewTrigger(headSha, queuedComments, newerCommitDate),
+    { blocked: false }
+  )
+
+  // Tagged request for an older commit A never blocks a newer commit B even if B was committed earlier
+  const olderSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  const taggedForOlder = [
+    {
+      id: 7004,
+      user: { login: "BillZhucn" },
+      created_at: "2026-12-18T12:10:00Z",
+      body: `@codex review\n<!-- fork-pr-review-request:v1 ${olderSha} -->`,
+    },
+  ]
+  assert.deepEqual(
+    findExistingCodexReviewTrigger(
+      headSha,
+      taggedForOlder,
+      "2026-12-18T12:05:00Z"
+    ),
+    { blocked: false }
+  )
+
+  // Tagged request matching headSha blocks even if headCommitDate is later
+  const taggedForHead = [
+    {
+      id: 7005,
+      user: { login: "BillZhucn" },
+      created_at: "2026-12-18T12:10:00Z",
+      body: `@codex review\n<!-- fork-pr-review-request:v1 ${headSha} -->`,
+    },
+  ]
+  assert.deepEqual(
+    findExistingCodexReviewTrigger(
+      headSha,
+      taggedForHead,
+      "2026-12-18T12:15:00Z"
+    ),
+    {
+      blocked: true,
+      reason: "already_requested",
+      headSha,
+      commentId: 7005,
+      createdAt: "2026-12-18T12:10:00Z",
+    }
+  )
+
+  // Untagged request already consumed by bot review of older commit does not block new head committed earlier
+  const legacyThenBotCompletedOlder = [
+    {
+      id: 7006,
+      user: { login: "BillZhucn" },
+      created_at: "2026-12-18T12:10:00Z",
+      body: "@codex review",
+    },
+    {
+      id: 7007,
+      user: { login: CODEX_BOT_LOGIN },
+      created_at: "2026-12-18T12:08:00Z",
+      updated_at: "2026-12-18T12:12:00Z",
+      body: `<!-- codex-review-state:v1 ${JSON.stringify({
+        code_review: {
+          commit_sha: olderSha,
+          status: "completed",
+          has_unresolved_findings: false,
+        },
+      })} -->`,
+    },
+  ]
+  assert.deepEqual(
+    findExistingCodexReviewTrigger(
+      headSha,
+      legacyThenBotCompletedOlder,
+      "2026-12-18T12:05:00Z"
+    ),
     { blocked: false }
   )
 })

@@ -422,8 +422,16 @@ export function findExistingCodexReviewTrigger(
   if (!Array.isArray(comments)) {
     return { blocked: false }
   }
+  const normalizedHeadSha =
+    typeof headSha === "string" && headSha.trim()
+      ? headSha.trim().toLowerCase()
+      : null
   const codeReview = extractLatestCodexState(comments)?.code_review ?? null
-  if (headSha && codeReview?.commit_sha === headSha) {
+  const reviewedCommitSha =
+    typeof codeReview?.commit_sha === "string" && codeReview.commit_sha.trim()
+      ? codeReview.commit_sha.trim().toLowerCase()
+      : null
+  if (normalizedHeadSha && reviewedCommitSha === normalizedHeadSha) {
     if (codeReview.status === "running") {
       return { blocked: true, reason: "running", headSha }
     }
@@ -440,8 +448,11 @@ export function findExistingCodexReviewTrigger(
   const headCommitMs =
     typeof headCommitDate === "string" ? Date.parse(headCommitDate) : NaN
   const humanTriggerPattern = /(?:^|\s)@codex\s+review\b/i
-  let latestHumanTrigger = null
-  let latestHumanTriggerMs = -Infinity
+  const shaMarkerPattern =
+    /<!--\s*fork-pr-review-request:v1\s+([0-9a-f]{7,40})\s*-->/i
+  let latestMatchingTagged = null
+  let latestUntaggedTrigger = null
+  let latestUntaggedTriggerMs = -Infinity
   let latestBotMs = -Infinity
 
   for (const comment of comments) {
@@ -450,44 +461,83 @@ export function findExistingCodexReviewTrigger(
     const createdAt =
       typeof comment?.created_at === "string" ? comment.created_at : null
     const createdMs = createdAt ? Date.parse(createdAt) : NaN
+    const updatedAt =
+      typeof comment?.updated_at === "string" ? comment.updated_at : null
+    const updatedMs = updatedAt ? Date.parse(updatedAt) : NaN
 
     if (login === CODEX_BOT_LOGIN) {
-      if (Number.isFinite(createdMs) && createdMs > latestBotMs) {
-        latestBotMs = createdMs
+      const botMs = Math.max(
+        Number.isFinite(createdMs) ? createdMs : -Infinity,
+        Number.isFinite(updatedMs) ? updatedMs : -Infinity
+      )
+      if (botMs > latestBotMs) {
+        latestBotMs = botMs
       }
       continue
     }
     if (!humanTriggerPattern.test(body)) {
       continue
     }
+    const markerMatch = body.match(shaMarkerPattern)
+    if (markerMatch) {
+      const taggedSha = markerMatch[1].toLowerCase()
+      if (
+        normalizedHeadSha &&
+        (taggedSha === normalizedHeadSha ||
+          normalizedHeadSha.startsWith(taggedSha) ||
+          taggedSha.startsWith(normalizedHeadSha))
+      ) {
+        latestMatchingTagged = comment
+      }
+      continue
+    }
+    // Legacy untagged comment (e.g. posted manually in the GitHub UI).
     if (Number.isFinite(headCommitMs)) {
       if (
         Number.isFinite(createdMs) &&
         createdMs >= headCommitMs &&
-        createdMs >= latestHumanTriggerMs
+        createdMs >= latestUntaggedTriggerMs
       ) {
-        latestHumanTriggerMs = createdMs
-        latestHumanTrigger = comment
+        latestUntaggedTriggerMs = createdMs
+        latestUntaggedTrigger = comment
       }
     } else if (
       Number.isFinite(createdMs) &&
-      createdMs >= latestHumanTriggerMs
+      createdMs >= latestUntaggedTriggerMs
     ) {
-      latestHumanTriggerMs = createdMs
-      latestHumanTrigger = comment
+      latestUntaggedTriggerMs = createdMs
+      latestUntaggedTrigger = comment
     }
   }
 
-  if (
-    latestHumanTrigger &&
-    (Number.isFinite(headCommitMs) || latestHumanTriggerMs > latestBotMs)
-  ) {
+  if (latestMatchingTagged) {
     return {
       blocked: true,
       reason: "already_requested",
       headSha: headSha ?? null,
-      commentId: latestHumanTrigger.id ?? null,
-      createdAt: latestHumanTrigger.created_at ?? null,
+      commentId: latestMatchingTagged.id ?? null,
+      createdAt: latestMatchingTagged.created_at ?? null,
+    }
+  }
+
+  if (latestUntaggedTrigger) {
+    const consumedByOtherCommitReview = Boolean(
+      normalizedHeadSha &&
+      reviewedCommitSha &&
+      reviewedCommitSha !== normalizedHeadSha &&
+      latestUntaggedTriggerMs <= latestBotMs
+    )
+    if (
+      !consumedByOtherCommitReview &&
+      (Number.isFinite(headCommitMs) || latestUntaggedTriggerMs > latestBotMs)
+    ) {
+      return {
+        blocked: true,
+        reason: "already_requested",
+        headSha: headSha ?? null,
+        commentId: latestUntaggedTrigger.id ?? null,
+        createdAt: latestUntaggedTrigger.created_at ?? null,
+      }
     }
   }
 
@@ -1600,6 +1650,7 @@ function handleReview(args, deps) {
       `Refusing review comment: PR #${prNumber} must be open targeting '${FORK_BASE_BRANCH}'.`
     )
   }
+  const headSha = pr.head?.sha ?? null
   if (!values["--force"]) {
     const comments = ghPaginateArray(
       `repos/${FORK_FULL_REPO}/issues/${prNumber}/comments`,
@@ -1609,7 +1660,6 @@ function handleReview(args, deps) {
       `repos/${FORK_FULL_REPO}/pulls/${prNumber}/commits`,
       ctx
     )
-    const headSha = pr.head?.sha ?? null
     const headCommit =
       commits.find((c) => c?.sha === headSha) ??
       commits[commits.length - 1] ??
@@ -1636,6 +1686,9 @@ function handleReview(args, deps) {
       )
     }
   }
+  const commentBody = headSha
+    ? `@codex review\n<!-- fork-pr-review-request:v1 ${headSha} -->`
+    : "@codex review"
   const res = runGhJson(
     [
       "api",
@@ -1643,7 +1696,7 @@ function handleReview(args, deps) {
       "-X",
       "POST",
       "-f",
-      "body=@codex review",
+      `body=${commentBody}`,
     ],
     ctx
   )
