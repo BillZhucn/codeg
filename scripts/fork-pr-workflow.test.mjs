@@ -1415,7 +1415,7 @@ test("findExistingCodexReviewTrigger and review prevent duplicate triggers per h
     }
   )
 
-  // Untagged request already consumed by bot review of older commit does not block new head committed earlier
+  // Untagged request stays preserved even if an older review finishes afterward
   const legacyThenBotCompletedOlder = [
     {
       id: 7006,
@@ -1443,7 +1443,23 @@ test("findExistingCodexReviewTrigger and review prevent duplicate triggers per h
       legacyThenBotCompletedOlder,
       "2026-12-18T12:05:00Z"
     ),
-    { blocked: false }
+    {
+      blocked: true,
+      reason: "already_requested",
+      headSha,
+      commentId: 7006,
+      createdAt: "2026-12-18T12:10:00Z",
+    }
+  )
+  assert.deepEqual(
+    findExistingCodexReviewTrigger(headSha, legacyThenBotCompletedOlder, null),
+    {
+      blocked: true,
+      reason: "already_requested",
+      headSha,
+      commentId: 7006,
+      createdAt: "2026-12-18T12:10:00Z",
+    }
   )
 })
 

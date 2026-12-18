@@ -453,31 +453,19 @@ export function findExistingCodexReviewTrigger(
   let latestMatchingTagged = null
   let latestUntaggedTrigger = null
   let latestUntaggedTriggerMs = -Infinity
-  let latestBotMs = -Infinity
 
   for (const comment of comments) {
     const login = comment?.user?.login ?? null
-    const body = typeof comment?.body === "string" ? comment.body : ""
-    const createdAt =
-      typeof comment?.created_at === "string" ? comment.created_at : null
-    const createdMs = createdAt ? Date.parse(createdAt) : NaN
-    const updatedAt =
-      typeof comment?.updated_at === "string" ? comment.updated_at : null
-    const updatedMs = updatedAt ? Date.parse(updatedAt) : NaN
-
     if (login === CODEX_BOT_LOGIN) {
-      const botMs = Math.max(
-        Number.isFinite(createdMs) ? createdMs : -Infinity,
-        Number.isFinite(updatedMs) ? updatedMs : -Infinity
-      )
-      if (botMs > latestBotMs) {
-        latestBotMs = botMs
-      }
       continue
     }
+    const body = typeof comment?.body === "string" ? comment.body : ""
     if (!humanTriggerPattern.test(body)) {
       continue
     }
+    const createdAt =
+      typeof comment?.created_at === "string" ? comment.created_at : null
+    const createdMs = createdAt ? Date.parse(createdAt) : NaN
     const markerMatch = body.match(shaMarkerPattern)
     if (markerMatch) {
       const taggedSha = markerMatch[1].toLowerCase()
@@ -491,7 +479,9 @@ export function findExistingCodexReviewTrigger(
       }
       continue
     }
-    // Legacy untagged comment (e.g. posted manually in the GitHub UI).
+    // Legacy untagged comment (e.g. posted manually in the GitHub UI):
+    // preserve it conservatively rather than assuming a bot update for another
+    // SHA consumed it.
     if (Number.isFinite(headCommitMs)) {
       if (
         Number.isFinite(createdMs) &&
@@ -510,34 +500,14 @@ export function findExistingCodexReviewTrigger(
     }
   }
 
-  if (latestMatchingTagged) {
+  const matched = latestMatchingTagged ?? latestUntaggedTrigger
+  if (matched) {
     return {
       blocked: true,
       reason: "already_requested",
       headSha: headSha ?? null,
-      commentId: latestMatchingTagged.id ?? null,
-      createdAt: latestMatchingTagged.created_at ?? null,
-    }
-  }
-
-  if (latestUntaggedTrigger) {
-    const consumedByOtherCommitReview = Boolean(
-      normalizedHeadSha &&
-      reviewedCommitSha &&
-      reviewedCommitSha !== normalizedHeadSha &&
-      latestUntaggedTriggerMs <= latestBotMs
-    )
-    if (
-      !consumedByOtherCommitReview &&
-      (Number.isFinite(headCommitMs) || latestUntaggedTriggerMs > latestBotMs)
-    ) {
-      return {
-        blocked: true,
-        reason: "already_requested",
-        headSha: headSha ?? null,
-        commentId: latestUntaggedTrigger.id ?? null,
-        createdAt: latestUntaggedTrigger.created_at ?? null,
-      }
+      commentId: matched.id ?? null,
+      createdAt: matched.created_at ?? null,
     }
   }
 
