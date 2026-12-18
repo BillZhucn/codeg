@@ -17,8 +17,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check-guardrails:
+    if: github.repository != 'spacering-net/codeg' && github.event_name == 'pull_request' && github.event.pull_request.draft == true
+    name: Fork metadata & guardrails (Draft)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Verify fork metadata and 10-locale parity
+        run: node scripts/verify-fork-metadata.mjs
+
+      - name: Verify background disk I/O and PR workflow guardrails
+        run: |
+          node scripts/verify-disk-io-guardrails.mjs
+          node --test scripts/verify-disk-io-guardrails.test.mjs
+          node --test scripts/generate-fork-updater-manifest.test.mjs
+          node --test scripts/with-fork-gh.test.mjs
+          node --test scripts/fork-pr-workflow.test.mjs
+
   check-frontend:
-    if: github.repository != 'spacering-net/codeg'
+    if: github.repository != 'spacering-net/codeg' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Frontend checks (Linux)
     runs-on: ubuntu-22.04
     timeout-minutes: 35
@@ -83,6 +107,7 @@ jobs:
           node --test scripts/verify-disk-io-guardrails.test.mjs
           node --test scripts/generate-fork-updater-manifest.test.mjs
           node --test scripts/with-fork-gh.test.mjs
+          node --test scripts/fork-pr-workflow.test.mjs
 
       - name: Install frontend dependencies
         if: steps.scope.outputs.run_frontend == 'true'
@@ -109,7 +134,7 @@ jobs:
         run: pnpm build
 
   rust-scope:
-    if: github.repository != 'spacering-net/codeg'
+    if: github.repository != 'spacering-net/codeg' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Detect Rust changes (Linux)
     runs-on: ubuntu-22.04
     timeout-minutes: 10
@@ -277,7 +302,7 @@ jobs:
   # while gating on all 6 Linux + Windows Rust matrix cells above.
   check-rust:
     needs: [rust-scope, check-rust-matrix]
-    if: always() && github.repository != 'spacering-net/codeg'
+    if: always() && github.repository != 'spacering-net/codeg' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Rust checks (Linux)
     runs-on: ubuntu-22.04
     timeout-minutes: 5

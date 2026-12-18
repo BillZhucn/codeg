@@ -20,7 +20,8 @@ Codeg（Code Generation）是一个多智能体编码工作台，它将多个智
 
 - **功能/修复与上游同步走 PR**：所有新功能、Bug 修复与上游同步均应从 `origin/fork/personal` 拉取短生命周期主题分支（命名：`fork/feat-<topic>`、`fork/fix-<topic>`、`fork/sync-upstream-vX.Y.0`），通过 **Pull Request → `fork/personal`** 合入并等待 `.github/workflows/fork-test.yml` 全部通过后再 Merge/Squash（其中 `Frontend checks (Linux)` 覆盖前端检查，门禁 `Rust checks (Linux)` 汇总上游同等覆盖度的 **Linux + Windows** 6 单元 Rust 矩阵 `desktop` / `server` / `crates`，仅跳过 macOS）；禁止未经 PR 直接向 `fork/personal` 推送功能代码。
   - **PR 模板与协作信息**：创建 PR 时统一使用 `.github/pull_request_template.md`，填写面向用户的中文摘要、技术改动明细、验证测试清单以及 AI 协作信息（**Agent 工具**与**使用模型**；已在 PR 评论区体现的 Codex 审查状态无需在正文中重复罗列）。
-  - **Draft PR 与单次合并推送（防 CI 反复取消）**：需要多轮迭代或尚未完成本地轻量检查时，先以 **Draft PR** 提交（`.github/workflows/fork-test.yml` 在 Draft 阶段仅运行秒级元数据与磁盘 I/O 守卫校验，跳过耗时前端构建与 Rust 编译），待本地轻量检查通过后再转为 **Ready for review**，将完整前端构建与 Linux + Windows 6 单元 Rust 矩阵交由远程 GitHub Actions 与 Codex 审查；修复审查意见时也在本地跑完对应轻量检查、合并为**一次提交推送**后再评论 `@codex review`，避免连续推送导致正在运行的 CI 被中途取消。
+  - **先审后测闭环（Draft Review → Ready CI，CI 失败回退重审）**：所有 PR 默认先通过 `node scripts/fork-pr-workflow.mjs create ...` 以 **Draft PR** 创建（`.github/workflows/fork-test.yml` 在 Draft 阶段仅运行秒级 `Fork metadata & guardrails (Draft)` 校验，跳过耗时前端构建与 6 单元 Rust 编译），创建后立即调用 `node scripts/fork-pr-workflow.mjs review <pr>` 触发 `@codex review`；若 Codex 提出审查意见，直接在 Draft 阶段完成本地修复与轻量检查、单次提交推送并再次 `review <pr>`，直至最新 `HEAD` 上 `codexClean === true` 且通过 `resolve <pr> --all` 清空全部未解决线程后，再调用 `ready <pr>` 转为 **Ready for review** 仅触发一次完整 CI。若 Ready 后 CI 失败，先执行 `draft <pr>` 退回 Draft（除非确认为纯 runner 偶发故障且无需改代码，可调用 `rerun-failed <pr>`），本地修复并推送后重新走完 `review <pr>` 与线程归零，再转 Ready 运行一次完整 CI；避免在审查收敛前反复取消或浪费 CI 计算资源。
+  - **单命令封装与防篡改授权规则**：日常 PR 全生命周期操作（`status` / `branch` / `worktree-add` / `commit` / `push` / `create` / `poll` / `review` / `resolve` / `ready` / `draft` / `rerun-failed` / `merge` / `sync`）**必须**拆分为单条无串联命令（禁止 `;`、`|`、`&`、`$(...)`、`$LASTEXITCODE` 或散落临时脚本）；同时 `push` 会在校验本地维护者 `noreply` 提交身份时自动豁免经 `upstream`（`spacering-net/codeg`）核验的上游祖先提交以兼容 `fork/sync-upstream-*` 同步分支。**禁止**在工作区 Allow 列表中放行工作区内可写的 `command(node scripts/fork-pr-workflow.mjs)`；如需免确认执行，应由维护者在 PR 合入后手动将 `scripts/fork-pr-workflow.mjs` 与 `scripts/with-fork-gh.mjs` 复制到工作区之外的受信任目录（可选设只读），并在工作区 Allow 规则中**仅**放行 `command(node <trusted-tools-dir>/fork-pr-workflow.mjs)`（脚本会自动识别 `cwd`、核验 `origin` 指向 `BillZhucn/codeg` 并禁用工作区本地 git hooks 与 `fsmonitor`）。
 - **多智能体并发与 Worktree**：主工作目录忙碌或需要多智能体并行开发时，在同级目录使用：
   ```bash
   git worktree add ../codeg-wt/<topic> -b fork/<type>-<topic> origin/fork/personal
@@ -28,10 +29,11 @@ Codeg（Code Generation）是一个多智能体编码工作台，它将多个智
   合入后及时执行 `git worktree remove ../codeg-wt/<topic>` 并清理对应的临时目录与关闭文件夹记录。
 - **日常开发与发版解耦**：普通功能/修复 PR **不要顺手递增版本号**，避免并发 PR 在 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 与 `FORK_CHANGELOG.md` 上互相冲突。仅在准备发布新版本时统一执行发版变更（运行 `node scripts/bump-fork-version.mjs <0.55.x>` 同步三处版本文件与 `Cargo.lock` 中 15 个 workspace crate，并在 `FORK_CHANGELOG.md` 中补充该版本说明；由脚本自动调用 `node scripts/verify-fork-metadata.mjs` 校验 10 种语言包与元数据一致性），合入 `fork/personal` 后再推送 `v0.55.x` 标签触发 `.github/workflows/fork-release.yml` 构建 Windows x64 NSIS 安装包并归档至仓库根目录下未追踪的 `dist/` 目录（`dist/` 与二进制安装包不纳入 Git）。
 - **中文通俗版发版说明**：新增的 `FORK_CHANGELOG.md` 条目应以普通用户看得懂的中文分节撰写（如 `### ✨ 新增功能`、`### 🐛 问题修复`、`### ⚡ 体验与性能优化`），结合对应 PR 摘要说明对实际使用体验的影响并附带 `(#PR)` 编号，避免在发版说明中堆砌内部函数名或源码路径（技术细节保留在 PR 与 commit 中）。
-- **GitHub PR Codex 自动代码审查（强制检查与闭环）**：`BillZhucn/codeg` 已接入 **`chatgpt-codex-connector[bot]`**，每次新开 PR 或从 Draft 转为 Ready 时会自动发起代码审查；若后续向 PR 推送了修复提交，**必须**在 PR 评论区回复 `@codex review` 主动触发复审。合入 `fork/personal` 前，除了确认 `.github/workflows/fork-test.yml` 全绿，还必须通过 `gh api repos/BillZhucn/codeg/issues/<pr>/comments`（核查 `codex-review-state:v1` 在最新 `HEAD` commit 上达到 `"status":"completed"`）、`pulls/<pr>/reviews` 与 `pulls/<pr>/comments` 核对 Codex 审查意见：逐条修复或给出明确依据、在补丁推送后重新 `@codex review` 确认无未解决 finding，并**Resolve 全部 Review Thread**（已由 GitHub Ruleset `Protect fork/personal` 的 `required_review_thread_resolution` 强制门禁）后再执行 Squash/Merge。
-- **PR 全自动追踪与闭环合入（默认交付终点）**：除非用户明确要求仅创建 PR / Draft 或在合入前停下来确认，智能体在创建 Ready PR（或将 Draft 转为 Ready）后，**必须留在当前任务内持续主动追踪直至合入并完成收尾，不得在建完 PR 后停手询问用户是否继续跟进**。具体闭环动作包括：
-  - **持续跟踪 CI 与 Codex 审查**：定时轮询 `.github/workflows/fork-test.yml` 检查状态及 `chatgpt-codex-connector[bot]` 在最新 `HEAD` commit 上的审查状态与评论（所有远程 `gh`/`git` 操作必须遵守第 3 节规范，通过 `node scripts/with-fork-gh.mjs` 以进程级 `GH_TOKEN` 执行，严禁修改全局 `gh` 活跃账号）；若 CI 失败或 Codex 提出有效 finding，直接在本地修复并跑完对应轻量检查后**单次提交推送**，回复 `@codex review` 触发复审，并继续跟踪直至收敛。
-  - **自动合入与清理**：当最新 `HEAD` 上 `.github/workflows/fork-test.yml` 全绿、Codex 审查在最新 `HEAD` 上达到 `"status":"completed"` 且无未解决 finding、并已 **Resolve 全部 Review Thread** 后，直接执行 Squash Merge 合入 `fork/personal` 并删除远端主题分支；随后在主仓库处于干净的 `fork/personal` 分支时快进同步（`git pull --ff-only`），移除本次临时 worktree（`git worktree remove`）与本地主题分支，并确认全程未改动本机全局 `gh` 活跃账号。
+- **GitHub PR Codex 自动代码审查（强制检查与闭环）**：`BillZhucn/codeg` 已接入 **`chatgpt-codex-connector[bot]`**，Draft PR 创建或后续修复提交推送后均应通过 `node scripts/fork-pr-workflow.mjs review <pr>` 触发 `@codex review`。合入 `fork/personal` 前，必须通过 `node scripts/fork-pr-workflow.mjs poll <pr>` 核查 `gate.readyToMerge === true`（要求最新 `HEAD` commit 上 `codex-review-state:v1` 达到 `"status":"completed"` 且 `has_unresolved_findings: false`、`Frontend checks (Linux)` 与 `Rust checks (Linux)` 严格为 `success` 而非 `skipped`、且全部 Review Thread 已通过 `resolve <pr> --all` 归零，已由 GitHub Ruleset `Protect fork/personal` 的 `required_review_thread_resolution` 强制门禁）后再执行 `merge <pr>`。
+- **PR 全自动追踪与闭环合入（默认交付终点）**：除非用户明确要求仅创建 Draft 或在合入前停下来确认，智能体在创建 PR 后，**必须留在当前任务内持续主动追踪直至合入并完成收尾，不得在建完 PR 后停手询问用户是否继续跟进**。具体闭环动作包括：
+  - **定时唤醒红线（Tool-Result-Gated `schedule`）**：**严禁**在未调用 `schedule` 工具并拿到返回的 `task-XXX` ID 前输出“已设 X 分钟定时器 / X 分钟后再看 / 稍后继续核查”等等待话术；每次等待追踪前必须**先**调用 `schedule` 工具，并在回执中明确引用本次返回的 `task-XXX` ID，随后立即结束当前回合等待系统唤醒。
+  - **持续跟踪 Codex 审查与 CI**：通过 `node scripts/fork-pr-workflow.mjs poll <pr>` 轮询状态（其底层自动通过 `node scripts/with-fork-gh.mjs` 以进程级 `GH_TOKEN` 执行，严禁修改全局 `gh` 活跃账号）；Draft 阶段先完成 Codex 审查与修复再 `ready <pr>` 跑 CI；若 Ready 后 CI 失败需改代码，先 `draft <pr>` 再修复、重审、`ready <pr>`。
+  - **自动合入与清理**：当 `gate.readyToMerge === true` 时，执行 `node scripts/fork-pr-workflow.mjs merge <pr>` 完成 Squash Merge 并删除远端分支；随后执行 `node scripts/fork-pr-workflow.mjs sync [--remove-worktree <topic>] --delete-branch <branch> --pr <pr>` 在干净主仓库同步 `fork/personal` 并清理临时 worktree/本地分支，确认全程未改动本机全局 `gh` 活跃账号。
   - **暂停交由用户拍板的边界**：仅当遇到需要用户决定的产品/交互/架构歧义、合并冲突涉及他人未预期改动、超出原任务范围的高风险变更，或 CI/权限/外部审查连续异常无法自动恢复时，暂停并向用户汇报；**打发版标签（`v0.55.x`）、触发发版流程以及升级或重启宿主 `codeg.exe` 始终需要用户显式指令，不在自动合入范围内**。
 
 ### 3. Git 身份与多账号隔离（强制检查）
@@ -42,7 +44,7 @@ Codeg（Code Generation）是一个多智能体编码工作台，它将多个智
   git var GIT_COMMITTER_IDENT
   ```
   确认作者与提交者归属当前仓库维护者（使用 GitHub 官方 noreply 隐私邮箱，禁止提交私人邮箱；若派遣子智能体写入代码，必须将该项核验显式写入子智能体任务说明）。
-- **多 `gh` 账号并发隔离（严禁 `gh auth switch`）**：多个智能体会话可能并发操作本仓库。**严禁**调用 `gh auth switch` 修改全局活跃账号（避免与并行会话或其他仓库产生竞态串号）；所有面向 `BillZhucn/codeg` 的 `git push`、`gh pr`、`gh api`、`gh workflow`、`gh release` 及仓库设置写操作，必须统一通过 `node scripts/with-fork-gh.mjs <gh|git> ...` 以单次子进程环境变量 `GH_TOKEN` 注入仓库归属账号凭据执行（执行 `git` 时自动通过 `-c credential.helper= -c "credential.helper=!gh auth git-credential"` 覆盖凭据链，全程不改动本机全局 `gh` 配置、不向终端打印任何 token）。
+- **多 `gh` 账号并发隔离（严禁 `gh auth switch`）**：多个智能体会话可能并发操作本仓库。**严禁**调用 `gh auth switch` 修改全局活跃账号（避免与并行会话或其他仓库产生竞态串号）；所有面向 `BillZhucn/codeg` 的日常 PR 操作应优先使用 `node scripts/fork-pr-workflow.mjs <subcommand> ...`，其它定制 `gh`/`git` 写操作必须统一通过 `node scripts/with-fork-gh.mjs <gh|git> ...` 以单次子进程环境变量 `GH_TOKEN` 注入仓库归属账号凭据执行（执行 `git` 时自动通过 `-c credential.helper= -c "credential.helper=!gh auth git-credential"` 覆盖凭据链，全程不改动本机全局 `gh` 配置、不向终端打印任何 token）。
 
 ### 4. Windows 终端与宿主进程安全
 
@@ -60,7 +62,7 @@ Codeg（Code Generation）是一个多智能体编码工作台，它将多个智
 
 - **禁止把本机当 CI（保护本机 SSD）**：**严禁**在本机通过 WSL2 / Docker 容器或宿主机执行全量多模式 Rust 编译、全矩阵 `cargo test` / `cargo clippy`、`pnpm build` 静态导出全量构建，以防高频重编译与虚拟磁盘写放大损耗本机 SSD。
 - **本地仅允许低 I/O 轻量检查**：
-  - **元数据与磁盘 I/O 守卫（必跑，秒级）**：`node scripts/verify-fork-metadata.mjs`、`node scripts/verify-disk-io-guardrails.mjs`、`node --test scripts/verify-disk-io-guardrails.test.mjs`、`node --test scripts/generate-fork-updater-manifest.test.mjs`、`node --test scripts/with-fork-gh.test.mjs`。
+  - **元数据与磁盘 I/O 守卫（必跑，秒级）**：`node scripts/verify-fork-metadata.mjs`、`node scripts/verify-disk-io-guardrails.mjs`、`node --test scripts/verify-disk-io-guardrails.test.mjs`、`node --test scripts/generate-fork-updater-manifest.test.mjs`、`node --test scripts/with-fork-gh.test.mjs`、`node --test scripts/fork-pr-workflow.test.mjs`。
   - **前端轻量检查（按改动范围执行）**：`pnpm lint .`、`pnpm browser:agent:check`、`pnpm browser:agent:types`，以及针对改动文件的定向 `vitest` 单测（如 `pnpm exec vitest run <test-file>`）；无需在本地反复执行完整 `pnpm build`。
   - **Rust 纯静态脚本检查（零编译）**：`bash src-tauri/scripts/check-crate-boundaries.sh`、`python3 src-tauri/scripts/check_tracing_targets.py`、Web handler 路由检查、`bash scripts/test-superpowers-skill-layouts.sh`。
 - **重型编译与全矩阵测试统一交由远程 CI**：完整前端静态导出构建（`pnpm build`）、全量前端单测，以及下文「代码检查与测试」中列出的 Linux + Windows 6 单元 Rust `desktop` / `server` / `crates` 编译、测试与 `clippy`，统一交由 GitHub Actions（`.github/workflows/fork-test.yml`）在 PR 转为 Ready 后执行，**不得**在本地整套复跑。
@@ -72,7 +74,7 @@ Codeg（Code Generation）是一个多智能体编码工作台，它将多个智
 - **外部会话自动同步与 Codex 被动事件防虚高/自愈**：`src-tauri/src/auto_sync.rs`、`src-tauri/crates/codeg-core/src/db/service/import_service.rs`、`src-tauri/crates/codeg-core/src/db/service/conversation_service.rs`、`src-tauri/crates/codeg-core/src/git_credential.rs`、`src-tauri/crates/codeg-history/src/parsers/codex.rs`、`antigravity.rs`、`cursor.rs`、`sqlite_ro.rs`、`summary_cache.rs`
 - **会话详情「子智能体」统一分区与 Antigravity `run_workflow` 适配**：`src/lib/session-subagents.ts`、`src/components/layout/session-details-insights.tsx`、`src-tauri/crates/codeg-history/src/parsers/antigravity.rs`
 - **文件工作区按会话分组快关 & 左侧文件夹最近 5 条折叠预览**：`src/components/files/file-workspace-tab-bar.tsx`、`src/components/files/file-workspace-panel.tsx`、`src/components/conversations/sidebar-conversation-list.tsx`、`src/components/conversations/sidebar-conversation-grouping.ts`
-- **双源 GitHub 更新提醒、发版校验与磁盘 I/O 守卫脚本**：`src-tauri/src/update/`、`scripts/verify-fork-metadata.mjs`、`scripts/verify-disk-io-guardrails.mjs`、`scripts/extract-fork-release-notes.mjs`、`scripts/with-fork-gh.mjs`、`FORK_CHANGELOG.md`
+- **双源 GitHub 更新提醒、发版校验、PR 工作流封装与磁盘 I/O 守卫脚本**：`src-tauri/src/update/`、`scripts/verify-fork-metadata.mjs`、`scripts/verify-disk-io-guardrails.mjs`、`scripts/extract-fork-release-notes.mjs`、`scripts/with-fork-gh.mjs`、`scripts/fork-pr-workflow.mjs`、`scripts/fork-pr-workflow.test.mjs`、`FORK_CHANGELOG.md`
 
 ## 技术栈
 
