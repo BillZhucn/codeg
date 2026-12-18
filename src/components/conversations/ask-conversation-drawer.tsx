@@ -3,7 +3,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import { Columns2, Link2, Maximize2, Minimize2, Unlink } from "lucide-react"
+import {
+  Columns2,
+  Link2,
+  Maximize2,
+  Minimize2,
+  PanelRight,
+  Unlink,
+} from "lucide-react"
 import { AgentIcon } from "@/components/agent-icon"
 import { CanvasConversationSurface } from "@/components/canvas/canvas-conversation-surface"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
@@ -16,6 +23,7 @@ import {
 } from "@/components/ui/drawer"
 import { useAcpActions } from "@/contexts/acp-connections-context"
 import { useTabStore } from "@/contexts/tab-context"
+import { useOptionalWorkspaceActions } from "@/contexts/workspace-context"
 import { useLinkedConversations } from "@/hooks/use-ask-conversations"
 import { createAskConversation } from "@/lib/api"
 import { formatConversationTitle } from "@/lib/conversation-title"
@@ -205,8 +213,31 @@ function AskDrawerBody({
   const title = summary?.title ? formatConversationTitle(summary.title) : ""
   const detach = useDetachAskConversation()
   const attach = useAttachAskConversation()
+  const openAskTab = useOptionalWorkspaceActions()?.openAskTab ?? null
 
   const runFolderId = summary?.folder_id ?? folderId
+  const handleOpenBesideFiles = useCallback(() => {
+    if (conversationId == null || !openAskTab) return
+    openAskTab({
+      kind,
+      conversationId,
+      parentConversationId,
+      agentType,
+      folderId: runFolderId,
+      workingDir: workingDir ?? null,
+      title: title || null,
+    })
+    useAskConversationDrawerStore.getState().close()
+  }, [
+    agentType,
+    conversationId,
+    kind,
+    openAskTab,
+    parentConversationId,
+    runFolderId,
+    title,
+    workingDir,
+  ])
   const handleOpenSplitTab = useCallback(() => {
     if (conversationId == null) return
     const { openTab, splitTab } = useTabStore.getState()
@@ -308,6 +339,17 @@ function AskDrawerBody({
             onClick={handleOpenSplitTab}
           >
             <Columns2 className="size-4" />
+          </button>
+        )}
+        {conversationId != null && openAskTab && (
+          <button
+            type="button"
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
+            aria-label={t("openBesideFiles")}
+            title={t("openBesideFiles")}
+            onClick={handleOpenBesideFiles}
+          >
+            <PanelRight className="size-4" />
           </button>
         )}
         {listed && (

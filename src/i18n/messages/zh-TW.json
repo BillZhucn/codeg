@@ -2519,11 +2519,10 @@
       "listModeGrouped": "分組",
       "listModeActivity": "活動",
       "listModeAriaLabel": "對話清單檢視",
-      "activityActiveGroup": "進行中",
-      "activityThreadsGroup": "全部對話",
+      "activityPrioritiesGroup": "優先事項",
       "activityEmpty": "暫無對話活動",
       "focusSessionMode": "專注單頁對話",
-      "focusSessionModeHint": "隱藏頂部對話分頁列，將標題列融入單行頂列；隨時可切回多分頁或分割檢視。"
+      "focusSessionModeHint": "隱藏頂部對話分頁列，在單對話或分割檢視下均將標題列融入單行頂列；隨時可切回多分頁檢視。"
     },
     "conversation": {
       "reloadFailed": "會話重新載入失敗：{message}",
@@ -2633,6 +2632,7 @@
       "restoreDrawer": "恢復面板寬度",
       "resizeDrawer": "拖曳調整面板寬度",
       "openInSplitTab": "在右側分割分頁中開啟（保持關聯）",
+      "openBesideFiles": "在檔案欄中開啟（與檔案並列）",
       "relinkToParent": "重新關聯至原會話",
       "linkToCurrentSession": "作為子提問關聯至目前會話",
       "relinked": "已關聯為目前會話的子提問",

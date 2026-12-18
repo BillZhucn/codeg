@@ -21,6 +21,7 @@ import {
   MessageCircleQuestionMark,
   MessageCirclePlus,
   MessagesSquare,
+  PanelRight,
   RefreshCw,
   ShieldCheck,
   Unlink,
@@ -899,6 +900,7 @@ function LinkedConversationsSection({
   const openId = useAskConversationDrawerStore(
     (s) => s.target?.conversationId ?? null
   )
+  const openAskTab = useOptionalWorkspaceActions()?.openAskTab ?? null
   const detach = useDetachAskConversation()
   const revealDrawer = useRevealAskDrawer()
   // The row to confirm converting, kept after the dialog closes so its text
@@ -1013,6 +1015,33 @@ function LinkedConversationsSection({
                     {title}
                   </span>
                 </button>
+                {openAskTab && (
+                  <button
+                    type="button"
+                    aria-label={t("openBesideFiles")}
+                    title={t("openBesideFiles")}
+                    onClick={() => {
+                      const workingDir =
+                        useAppWorkspaceStore
+                          .getState()
+                          .allFolders.find(
+                            (folder) => folder.id === ask.folder_id
+                          )?.path ?? null
+                      openAskTab({
+                        kind,
+                        conversationId: ask.id,
+                        parentConversationId,
+                        agentType: ask.agent_type,
+                        folderId: ask.folder_id,
+                        workingDir,
+                        title,
+                      })
+                    }}
+                    className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity outline-none group-hover/ask:opacity-100 hover:text-foreground focus-visible:opacity-100 focus-visible:ring-[3px] focus-visible:ring-ring/50 [@media(hover:none)]:opacity-100"
+                  >
+                    <PanelRight className="size-3.5" />
+                  </button>
+                )}
                 <button
                   type="button"
                   aria-label={t("convertToRegular")}

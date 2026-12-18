@@ -63,6 +63,7 @@ import {
   useAppWorkspaceStore,
 } from "@/stores/app-workspace-store"
 import { resetTabStore, useTabStore, type TabItem } from "@/stores/tab-store"
+import { CONVERSATION_CHANGED_EVENT } from "@/lib/types"
 
 vi.mock("next-intl", () => {
   // Return a STABLE function instance across renders, mirroring next-intl's
@@ -5955,5 +5956,72 @@ describe("Folder-tabs file closes, restores and selection", () => {
     )!
     expect(afterFocus.openedByTabId).toBe("conv-tab-a")
     expect(afterFocus.openedByConversationId).toBe(101)
+  })
+
+  it("opens and deduplicates ask conversation tabs beside files, and closes them when deleted", async () => {
+    let askTabId = ""
+    act(() => {
+      askTabId = scopedWorkspace.openAskTab({
+        kind: "ask",
+        conversationId: 77,
+        parentConversationId: 101,
+        agentType: "codex",
+        folderId: 1,
+        workingDir: "/repo",
+        title: "Investigate timeout",
+      })
+    })
+    expect(askTabId).toBe("ask:77")
+    expect(scopedWorkspace.mode).toBe("fusion")
+    expect(scopedWorkspace.activePane).toBe("files")
+    expect(scopedWorkspace.activeFileTabId).toBe("ask:77")
+    expect(scopedWorkspace.fileTabs).toHaveLength(1)
+
+    // Re-opening focuses the existing tab without duplicating it.
+    act(() => {
+      const againId = scopedWorkspace.openAskTab({
+        kind: "ask",
+        conversationId: 77,
+        parentConversationId: 101,
+        agentType: "codex",
+        folderId: 1,
+        workingDir: "/repo",
+        title: "Investigate timeout",
+      })
+      expect(againId).toBe("ask:77")
+    })
+    expect(scopedWorkspace.fileTabs).toHaveLength(1)
+
+    // Renaming the underlying ask conversation updates the right-pane tab record.
+    await act(async () => {
+      await Promise.resolve()
+      platformEvents.emit(CONVERSATION_CHANGED_EVENT, {
+        kind: "upsert",
+        summary: {
+          id: 77,
+          folder_id: 1,
+          parent_id: 101,
+          kind: "ask",
+          agent_type: "codex",
+          title: "Renamed timeout investigation",
+          status: "completed",
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:01:00Z",
+        },
+      })
+    })
+    expect(scopedWorkspace.fileTabs[0]?.title).toBe(
+      "Renamed timeout investigation"
+    )
+
+    // Deleting the underlying ask conversation closes its right-pane tab.
+    await act(async () => {
+      await Promise.resolve()
+      platformEvents.emit(CONVERSATION_CHANGED_EVENT, {
+        kind: "deleted",
+        id: 77,
+      })
+    })
+    expect(scopedWorkspace.fileTabs).toHaveLength(0)
   })
 })

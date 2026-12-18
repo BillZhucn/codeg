@@ -12,7 +12,7 @@ import {
   useState,
   type Ref,
 } from "react"
-import { useTranslations } from "next-intl"
+import { useLocale, useTranslations } from "next-intl"
 import { toast } from "sonner"
 import { Virtualizer, type VirtualizerHandle } from "virtua"
 import {
@@ -152,7 +152,6 @@ import {
   selectRecentConversationsWithReuse,
   worktreeChildrenByParent,
   worktreeHeaderAlias,
-  type ActivityGroupId,
   type DragSlot,
   type RecentTimeGroupId,
   type SidebarEntry,
@@ -264,6 +263,21 @@ const EMPTY_CONTAINER_CHILDREN: ReadonlyMap<number, readonly number[]> =
   new Map()
 
 const EMPTY_ACTIVITY_CONVERSATIONS: DbConversationSummary[] = []
+
+function formatActivityWeekdayLabel(
+  dayStartMs: number,
+  locale: string
+): string {
+  const raw = new Intl.DateTimeFormat(locale, { weekday: "long" }).format(
+    new Date(dayStartMs)
+  )
+  if (!raw) return ""
+  const first = raw[0]
+  const upper = first.toLocaleUpperCase(locale)
+  return first !== upper && first === first.toLocaleLowerCase(locale)
+    ? `${upper}${raw.slice(1)}`
+    : raw
+}
 
 function FolderDisclosureChevron({ expanded }: { expanded: boolean }) {
   return (
@@ -1071,6 +1085,7 @@ export function SidebarConversationList({
   ref?: Ref<SidebarConversationListHandle>
 }) {
   const t = useTranslations("Folder.sidebar")
+  const locale = useLocale()
   const tCommon = useTranslations("Folder.common")
   const tTags = useTranslations("ConversationTags")
   const tFolderDropdown = useTranslations("Folder.folderNameDropdown")
@@ -1864,6 +1879,7 @@ export function SidebarConversationList({
         conversationExpanded,
         childrenByParent,
         childrenLoading,
+        currentTime: recentDayStart,
       })
     }
     return buildRows({
@@ -3555,42 +3571,27 @@ export function SidebarConversationList({
       )
     }
     if (row.kind === "activity-group") {
-      const activityGroupLabels: Record<ActivityGroupId, string> = {
-        active: t("activityActiveGroup"),
-        threads: t("activityThreadsGroup"),
-      }
-      const GroupIcon = row.groupId === "active" ? Activity : History
+      const label =
+        row.groupId === "priorities"
+          ? t("activityPrioritiesGroup")
+          : row.groupId === "today"
+            ? t("timeGroupToday")
+            : row.groupId === "yesterday"
+              ? t("timeGroupYesterday")
+              : row.groupId === "previous30Days"
+                ? t("timeGroupPrevious30Days")
+                : row.groupId === "older"
+                  ? t("timeGroupOlder")
+                  : row.dayStartMs !== undefined
+                    ? formatActivityWeekdayLabel(row.dayStartMs, locale)
+                    : ""
       return (
         <div
           data-activity-group={row.groupId}
-          className={row.groupId === "threads" ? "pt-[0.5rem]" : undefined}
+          className={row.isFirst ? "pt-[0.25rem]" : "pt-[0.625rem]"}
         >
-          <div className="h-[2rem]">
-            <div
-              className="relative flex h-[1.9375rem] items-center gap-1.5 pr-[0.5rem] text-[0.75rem] text-muted-foreground/80 select-none"
-              style={{
-                paddingLeft: "calc(var(--conv-rail-axis, 0.875rem) + 0.875rem)",
-              }}
-            >
-              <span
-                aria-hidden
-                className="pointer-events-none absolute top-1/2 flex items-center justify-center"
-                style={{
-                  left: "var(--conv-rail-axis, 0.875rem)",
-                  width: "0.875rem",
-                  height: "0.875rem",
-                  transform: "translate(-50%, -50%)",
-                }}
-              >
-                <GroupIcon className="h-[0.75rem] w-[0.75rem]" />
-              </span>
-              <span className="truncate">
-                {activityGroupLabels[row.groupId]}
-              </span>
-              <span className="ml-auto shrink-0 text-[0.6875rem] tabular-nums text-muted-foreground/60">
-                {row.count}
-              </span>
-            </div>
+          <div className="flex h-[1.75rem] items-center px-[0.5rem] text-[0.75rem] font-medium text-muted-foreground/75 select-none">
+            <span className="truncate">{label}</span>
           </div>
         </div>
       )
@@ -3843,6 +3844,7 @@ export function SidebarConversationList({
         expanded={conversationExpanded.has(conv.id)}
         onToggleExpand={toggleConversation}
         awaiting={attention?.get(conv.id) ?? null}
+        activityMode={Boolean(row.activity)}
         projectLabel={activityProjectLabel}
       />
     )
