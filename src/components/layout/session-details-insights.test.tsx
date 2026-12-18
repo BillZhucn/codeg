@@ -26,15 +26,16 @@ import {
 vi.mock("@/components/message/session-viewer-host", () => ({
   SessionViewerHost: ({ children }: { children: ReactNode }) => <>{children}</>,
 }))
-const { activateConversationPane } = vi.hoisted(() => ({
+const { activateConversationPane, openAskTab } = vi.hoisted(() => ({
   activateConversationPane: vi.fn(),
+  openAskTab: vi.fn(() => "ask:88"),
 }))
 vi.mock("@/contexts/workspace-context", () => ({
   useWorkspaceActions: () => ({
     openFilePreview: vi.fn(),
     openSessionFileDiff: vi.fn(),
   }),
-  useOptionalWorkspaceActions: () => ({ activateConversationPane }),
+  useOptionalWorkspaceActions: () => ({ activateConversationPane, openAskTab }),
 }))
 vi.mock("@/contexts/active-folder-context", () => ({
   useActiveFolder: () => ({ activeFolder: { path: "/repo" } }),
@@ -575,6 +576,24 @@ describe("SessionDetailsInsights", () => {
         })
       )
       expect(mockDetach).not.toHaveBeenCalled()
+    })
+
+    it("docks a linked ask conversation beside files in the files pane", () => {
+      openAskTab.mockClear()
+      renderAsks()
+      const dockButtons = screen.getAllByRole("button", {
+        name: enMessages.Folder.askConversations.openBesideFiles,
+      })
+      fireEvent.click(dockButtons[0])
+      expect(openAskTab).toHaveBeenCalledWith({
+        kind: "ask",
+        conversationId: 71,
+        parentConversationId: PARENT,
+        agentType: "codex",
+        folderId: 1,
+        workingDir: null,
+        title: "What does this do?",
+      })
     })
   })
 

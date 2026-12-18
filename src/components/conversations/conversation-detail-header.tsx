@@ -88,6 +88,7 @@ interface ConversationDetailHeaderProps {
   embeddedInTopBar?: boolean
   beforeMenuActions?: ReactNode
   afterMenuActions?: ReactNode
+  extraMenuItems?: ReactNode
   isFocusSessionMode?: boolean
   onToggleSessionViewMode?: () => void
 }
@@ -117,6 +118,7 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
   embeddedInTopBar = false,
   beforeMenuActions,
   afterMenuActions,
+  extraMenuItems,
   isFocusSessionMode = false,
   onToggleSessionViewMode,
 }: ConversationDetailHeaderProps) {
@@ -393,6 +395,7 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
                   : t("switchToFocusMode")}
               </DropdownMenuItem>
             ) : null}
+            {extraMenuItems}
             <DropdownMenuSeparator />
             <DropdownMenuItem disabled={!persisted} onSelect={handleRenameOpen}>
               <Pencil className="h-4 w-4" />

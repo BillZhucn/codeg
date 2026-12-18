@@ -63,6 +63,7 @@ import {
   useAppWorkspaceStore,
 } from "@/stores/app-workspace-store"
 import { resetTabStore, useTabStore, type TabItem } from "@/stores/tab-store"
+import { CONVERSATION_CHANGED_EVENT } from "@/lib/types"
 
 vi.mock("next-intl", () => {
   // Return a STABLE function instance across renders, mirroring next-intl's
@@ -5955,5 +5956,50 @@ describe("Folder-tabs file closes, restores and selection", () => {
     )!
     expect(afterFocus.openedByTabId).toBe("conv-tab-a")
     expect(afterFocus.openedByConversationId).toBe(101)
+  })
+
+  it("opens and deduplicates ask conversation tabs beside files, and closes them when deleted", async () => {
+    let askTabId = ""
+    act(() => {
+      askTabId = scopedWorkspace.openAskTab({
+        kind: "ask",
+        conversationId: 77,
+        parentConversationId: 101,
+        agentType: "codex",
+        folderId: 1,
+        workingDir: "/repo",
+        title: "Investigate timeout",
+      })
+    })
+    expect(askTabId).toBe("ask:77")
+    expect(scopedWorkspace.mode).toBe("fusion")
+    expect(scopedWorkspace.activePane).toBe("files")
+    expect(scopedWorkspace.activeFileTabId).toBe("ask:77")
+    expect(scopedWorkspace.fileTabs).toHaveLength(1)
+
+    // Re-opening focuses the existing tab without duplicating it.
+    act(() => {
+      const againId = scopedWorkspace.openAskTab({
+        kind: "ask",
+        conversationId: 77,
+        parentConversationId: 101,
+        agentType: "codex",
+        folderId: 1,
+        workingDir: "/repo",
+        title: "Investigate timeout",
+      })
+      expect(againId).toBe("ask:77")
+    })
+    expect(scopedWorkspace.fileTabs).toHaveLength(1)
+
+    // Deleting the underlying ask conversation closes its right-pane tab.
+    await act(async () => {
+      await Promise.resolve()
+      platformEvents.emit(CONVERSATION_CHANGED_EVENT, {
+        kind: "deleted",
+        id: 77,
+      })
+    })
+    expect(scopedWorkspace.fileTabs).toHaveLength(0)
   })
 })

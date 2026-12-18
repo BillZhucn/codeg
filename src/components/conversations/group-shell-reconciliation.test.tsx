@@ -160,9 +160,11 @@ describe("split group shell source shape", () => {
   it("keeps strip, title bar, and content wrapper as plain sibling slots", () => {
     const shellStart = source.indexOf("const renderGroupShell = (groupId")
     expect(shellStart).toBeGreaterThan(-1)
-    const shellBody = source.slice(shellStart, shellStart + 6000)
+    const shellBody = source.slice(shellStart, shellStart + 6500)
     const stripIdx = shellBody.indexOf("{isSplit && (")
-    const headerIdx = shellBody.indexOf("{isSplit && selTab && (")
+    const headerIdx = shellBody.indexOf(
+      "{isSplit && !isSplitFocus && selTab && ("
+    )
     const contentIdx = shellBody.indexOf(
       '<div className="relative min-h-0 flex-1 overflow-hidden">'
     )

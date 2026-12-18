@@ -8,13 +8,16 @@ import {
   GitCompare,
   Layers,
   Maximize2,
+  MessageCircleQuestionMark,
   Minimize2,
   Plus,
   ServerCog,
+  ShieldCheck,
   X,
   Globe,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
+import { formatConversationTitle } from "@/lib/conversation-title"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabStore, type TabItem } from "@/stores/tab-store"
 import {
@@ -978,6 +981,8 @@ export interface FileTabLabel {
   displayTitle: string
   displayHint: string
   isBrowser: boolean
+  isAsk: boolean
+  isCheck: boolean
   isDiff: boolean
   isDirty: boolean
   /** A browser tab with no page behind it yet (restored or discarded). */
@@ -996,9 +1001,19 @@ export function useFileTabLabel(
 ): FileTabLabel {
   const tAgent = useTranslations("Browser.agent")
   const tBrowserTab = useTranslations("Browser.tab")
+  const tAsk = useTranslations("Folder.askConversations")
+  const tCheck = useTranslations("Folder.checkConversations")
   const isDiff = tab.kind === "diff" || tab.kind === "rich-diff"
   const isBrowser = tab.kind === "browser"
+  const isAsk = tab.kind === "ask"
+  const isCheck = tab.kind === "ask" && tab.ask.kind === "check"
   const isDirty = tab.kind === "file" && Boolean(tab.isDirty)
+  const askLiveTitle = useAppWorkspaceStore((s) =>
+    tab.kind === "ask"
+      ? (s.conversations.find((c) => c.id === tab.ask.conversationId)?.title ??
+        null)
+      : null
+  )
   // A browser tab's title follows the page (document.title); the record only
   // knows the host it was opened with.
   const browserState = useBrowserTabState(isBrowser ? tab.id : null)
@@ -1036,12 +1051,18 @@ export function useFileTabLabel(
         : "",
     [previewing, tab.content, tab.kind, tab.path]
   )
+  const askFallbackTitle = isCheck ? tCheck("untitled") : tAsk("untitled")
+  const askTitle = isAsk
+    ? formatConversationTitle(askLiveTitle ?? tab.title) || askFallbackTitle
+    : ""
   const displayTitle = isBrowser
     ? browserState?.title ||
       (blankPage
         ? tBrowserTab("untitled")
         : (recordTitle ?? browserHost ?? tab.title))
-    : htmlTitle || tab.title
+    : isAsk
+      ? askTitle
+      : htmlTitle || tab.title
   const sharedWith = browserState?.agentGrant?.origin ?? null
   // A browser tab is the one kind whose label is always truncated (a page
   // title is a sentence, not a filename) AND whose address is not shown
@@ -1056,13 +1077,17 @@ export function useFileTabLabel(
       ]
         .filter(Boolean)
         .join("\n")
-    : htmlTitle
-      ? [htmlTitle, tab.description ?? tab.path].filter(Boolean).join("\n")
-      : (tab.description ?? tab.title)
+    : isAsk
+      ? displayTitle
+      : htmlTitle
+        ? [htmlTitle, tab.description ?? tab.path].filter(Boolean).join("\n")
+        : (tab.description ?? tab.title)
   return {
     displayTitle,
     displayHint,
     isBrowser,
+    isAsk,
+    isCheck,
     isDiff,
     isDirty,
     unloaded,
@@ -1072,7 +1097,7 @@ export function useFileTabLabel(
 
 /** The leading glyph of a file tab (see `useFileTabLabel`). */
 export function FileTabIcon({ label }: { label: FileTabLabel }) {
-  const { isBrowser, isDiff, sharedWith, unloaded } = label
+  const { isBrowser, isAsk, isCheck, isDiff, sharedWith, unloaded } = label
   if (isBrowser && sharedWith) {
     // A shared tab says so from the strip, not only from inside itself: the
     // page an agent is reading is often not the one the user is looking at.
@@ -1093,6 +1118,10 @@ export function FileTabIcon({ label }: { label: FileTabLabel }) {
         data-unloaded={unloaded ? "true" : undefined}
       />
     )
+  }
+  if (isCheck) return <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+  if (isAsk) {
+    return <MessageCircleQuestionMark className="h-3.5 w-3.5 shrink-0" />
   }
   if (isDiff) return <GitCompare className="h-3.5 w-3.5" />
   return <FileText className="h-3.5 w-3.5" />
