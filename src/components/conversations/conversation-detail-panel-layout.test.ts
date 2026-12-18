@@ -382,15 +382,22 @@ describe("ConversationDetailPanel split-group render model", () => {
   })
 
   // Each split group keeps the unsplit layout's "tabs + conversation title
-  // bar" pairing: its own header (driven by the GROUP's selected tab) sits
-  // under its strip, and the global single header steps aside while split.
+  // bar" pairing in multi-tab mode, and renders a unified FocusSessionTopBar
+  // in desktop focus mode; the global single header steps aside while split.
   it("pairs every split group with its own title bar and gates the global one", () => {
     const shellStart = source.indexOf("const renderGroupShell = (groupId")
-    const shellBody = source.slice(shellStart, shellStart + 6000)
-    expect(shellBody).toContain("{isSplit && selTab && (")
+    const shellBody = source.slice(shellStart, shellStart + 6500)
+    expect(shellBody).toContain("{isSplit && !isSplitFocus && selTab && (")
+    expect(shellBody).toContain("<FocusSessionTopBar")
     expect(shellBody).toContain("<ConversationDetailHeader")
     expect(shellBody).toContain("tabId={selTab.id}")
     expect(source).toContain("{!isSplit && activeTab && (")
+    expect(workspaceLayoutSource).toContain(
+      'const isFocusSession = sessionViewMode === "focus"'
+    )
+    expect(workspaceLayoutSource).not.toContain(
+      'sessionViewMode === "focus" && !isConvSplit'
+    )
   })
 
   // While split the workspace layout drops its title-bar strip row ENTIRELY —

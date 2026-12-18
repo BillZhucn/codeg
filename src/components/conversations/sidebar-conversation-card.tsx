@@ -24,6 +24,7 @@ import {
   ListChecks,
   Hand,
   MessageCircleQuestionMark,
+  PanelRight,
   ShieldCheck,
   Link2,
   Unlink,
@@ -31,6 +32,7 @@ import {
 import { useTranslations } from "next-intl"
 import { useImeGuard } from "@/hooks/use-ime-guard"
 import { useTabStore } from "@/contexts/tab-context"
+import { useOptionalWorkspaceActions } from "@/contexts/workspace-context"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useConversationRuntimeStore } from "@/stores/conversation-runtime-store"
 import { emitAttachSessionToSession } from "@/lib/session-attachment-events"
@@ -302,6 +304,9 @@ interface SidebarConversationCardProps {
    * would put a store listener on every visible row.
    */
   awaiting?: BlockingPromptKind | null
+  /** Flat Codex-style Activity presentation: hides root guide rail and
+   *  right-aligns project/time columns. */
+  activityMode?: boolean
   /** Optional inline project/chat label shown in flat Activity mode. */
   projectLabel?: string | null
 }
@@ -327,6 +332,7 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
   expanded = false,
   onToggleExpand,
   awaiting = null,
+  activityMode = false,
   projectLabel = null,
 }: SidebarConversationCardProps) {
   const t = useTranslations("Folder.conversationCard")
@@ -338,6 +344,7 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
   const tCheck = useTranslations("Folder.checkConversations")
   const detachAsk = useDetachAskConversation()
   const attachAsk = useAttachAskConversation()
+  const openAskTab = useOptionalWorkspaceActions()?.openAskTab ?? null
   const timeLabelClassName = cn(
     "relative shrink-0 tabular-nums text-[0.71875rem]",
     isSelected
@@ -436,6 +443,32 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
     if (!parentId) return
     void attachAsk(conversation.id, parentId)
   }, [attachAsk, conversation.id])
+
+  const handleOpenBesideFiles = useCallback(() => {
+    if (!openAskTab || (!isAsk && !isCheck)) return
+    const workingDir =
+      useAppWorkspaceStore
+        .getState()
+        .allFolders.find((f) => f.id === conversation.folder_id)?.path ?? null
+    openAskTab({
+      kind: isCheck ? "check" : "ask",
+      conversationId: conversation.id,
+      parentConversationId: conversation.parent_id ?? null,
+      agentType: conversation.agent_type,
+      folderId: conversation.folder_id,
+      workingDir,
+      title: conversation.title,
+    })
+  }, [
+    conversation.agent_type,
+    conversation.folder_id,
+    conversation.id,
+    conversation.parent_id,
+    conversation.title,
+    isAsk,
+    isCheck,
+    openAskTab,
+  ])
 
   const handleRenameOpen = useCallback(() => {
     setRenameValue(conversation.title || "")
@@ -539,15 +572,18 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                     left rail aligns under the parent's. */}
                     <SubsessionAncestorRails depth={depth} />
                     {/* This row's OWN rail, through its agent icon, at the (depth-
-                    shifted) rail axis. */}
-                    <span
-                      aria-hidden
-                      className={CONV_RAIL_CLASS}
-                      style={{
-                        ...railSpan(false),
-                        left: "calc(var(--conv-rail-axis, 0.875rem) - 0.5px)",
-                      }}
-                    />
+                    shifted) rail axis. Omitted for root rows in flat Activity mode
+                    since there is no enclosing folder spine to connect. */}
+                    {!(activityMode && depth === 0) && (
+                      <span
+                        aria-hidden
+                        className={CONV_RAIL_CLASS}
+                        style={{
+                          ...railSpan(false),
+                          left: "calc(var(--conv-rail-axis, 0.875rem) - 0.5px)",
+                        }}
+                      />
+                    )}
                     <div
                       className={cn(
                         "pointer-events-none absolute top-1/2 z-10 flex items-center justify-center",
@@ -607,15 +643,6 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                       {formatConversationTitle(conversation.title) ||
                         t("untitledConversation")}
                     </span>
-                    {projectLabel && !isSubsession ? (
-                      <span
-                        data-project-chip=""
-                        title={projectLabel}
-                        className="relative -ml-[0.25rem] inline-flex max-w-[5.5rem] shrink items-center overflow-hidden rounded-full bg-sidebar-accent/70 px-1.5 py-0.5 text-[0.6875rem] leading-none text-muted-foreground"
-                      >
-                        <span className="truncate">{projectLabel}</span>
-                      </span>
-                    ) : null}
                     {/* Inline, inside the row's fixed 2rem height: the list's
                     virtualizer and rail geometry assume one line per row. The
                     full set of tags is in the hover bubble. Capped so the
@@ -630,42 +657,59 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                       size="xs"
                       className="relative -ml-[0.25rem] max-w-[calc(100%-3.875rem)] shrink overflow-hidden"
                     />
-                    {/* Started by `codeg-cli`: told apart from the window's
-                    own, and found again with the Recent filter. An ask or a
-                    check conversation is told apart from the sub-agent runs
-                    it nests beside. */}
-                    {conversation.source === "cli" ? (
-                      <span
-                        className="ml-auto inline-flex shrink-0 items-center"
-                        title={tSidebar("cliBadge")}
-                      >
-                        <SquareTerminal
-                          className="h-3 w-3 text-muted-foreground/60"
-                          aria-hidden
-                        />
-                        <span className="sr-only">{tSidebar("cliBadge")}</span>
-                      </span>
-                    ) : isAsk ? (
-                      <span
-                        className="ml-auto inline-flex shrink-0 items-center"
-                        title={tAsk("title")}
-                      >
-                        <MessageCircleQuestionMark
-                          className="h-3 w-3 text-muted-foreground/60"
-                          aria-hidden
-                        />
-                        <span className="sr-only">{tAsk("title")}</span>
-                      </span>
-                    ) : isCheck ? (
-                      <span
-                        className="ml-auto inline-flex shrink-0 items-center"
-                        title={tCheck("title")}
-                      >
-                        <ShieldCheck
-                          className="h-3 w-3 text-muted-foreground/60"
-                          aria-hidden
-                        />
-                        <span className="sr-only">{tCheck("title")}</span>
+                    {/* Right-aligned trailing metadata cluster: CLI/ask/check glyph +
+                    flat Activity project chip, so every row's project chip right
+                    edge aligns cleanly beside the fixed-width time column. */}
+                    {(projectLabel && !isSubsession) ||
+                    conversation.source === "cli" ||
+                    isAsk ||
+                    isCheck ? (
+                      <span className="ml-auto inline-flex shrink-0 items-center gap-1">
+                        {conversation.source === "cli" ? (
+                          <span
+                            className="inline-flex shrink-0 items-center"
+                            title={tSidebar("cliBadge")}
+                          >
+                            <SquareTerminal
+                              className="h-3 w-3 text-muted-foreground/60"
+                              aria-hidden
+                            />
+                            <span className="sr-only">
+                              {tSidebar("cliBadge")}
+                            </span>
+                          </span>
+                        ) : isAsk ? (
+                          <span
+                            className="inline-flex shrink-0 items-center"
+                            title={tAsk("title")}
+                          >
+                            <MessageCircleQuestionMark
+                              className="h-3 w-3 text-muted-foreground/60"
+                              aria-hidden
+                            />
+                            <span className="sr-only">{tAsk("title")}</span>
+                          </span>
+                        ) : isCheck ? (
+                          <span
+                            className="inline-flex shrink-0 items-center"
+                            title={tCheck("title")}
+                          >
+                            <ShieldCheck
+                              className="h-3 w-3 text-muted-foreground/60"
+                              aria-hidden
+                            />
+                            <span className="sr-only">{tCheck("title")}</span>
+                          </span>
+                        ) : null}
+                        {projectLabel && !isSubsession ? (
+                          <span
+                            data-project-chip=""
+                            title={projectLabel}
+                            className="inline-flex max-w-[5.25rem] shrink-0 items-center overflow-hidden rounded-full bg-sidebar-accent/70 px-1.5 py-0.5 text-[0.6875rem] leading-none text-muted-foreground"
+                          >
+                            <span className="truncate">{projectLabel}</span>
+                          </span>
+                        ) : null}
                       </span>
                     ) : null}
                     {/* No mark for a conversation re-parented out of a removed
@@ -742,6 +786,7 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                     <span
                       className={cn(
                         "flex items-center",
+                        activityMode && "min-w-[2.25rem] justify-end",
                         // Roots swap the badge out for the hover actions; sub-sessions
                         // have no actions, so keep the badge (incl. the running
                         // spinner) visible on hover.
@@ -915,10 +960,18 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
               {t("attachToCurrentSession")}
             </ContextMenuItem>
             {(isAsk || isCheck) && (
-              <ContextMenuItem onSelect={() => detachAsk(conversation.id)}>
-                <Unlink className="h-4 w-4" />
-                {tAsk("convertToRegular")}
-              </ContextMenuItem>
+              <>
+                {openAskTab && (
+                  <ContextMenuItem onSelect={handleOpenBesideFiles}>
+                    <PanelRight className="h-4 w-4" />
+                    {tAsk("openBesideFiles")}
+                  </ContextMenuItem>
+                )}
+                <ContextMenuItem onSelect={() => detachAsk(conversation.id)}>
+                  <Unlink className="h-4 w-4" />
+                  {tAsk("convertToRegular")}
+                </ContextMenuItem>
+              </>
             )}
             {!isSubsession &&
               (conversation.kind === "regular" ||

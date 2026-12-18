@@ -2519,11 +2519,10 @@
       "listModeGrouped": "Agrupado",
       "listModeActivity": "Atividade",
       "listModeAriaLabel": "Visualização da lista de conversas",
-      "activityActiveGroup": "Ativas",
-      "activityThreadsGroup": "Threads",
+      "activityPrioritiesGroup": "Prioridades",
       "activityEmpty": "Nenhuma atividade recente",
       "focusSessionMode": "Modo de sessão em foco",
-      "focusSessionModeHint": "Exibe a sessão ativa em uma barra superior única e limpa. Volte para a barra de abas a qualquer momento."
+      "focusSessionModeHint": "Mantém cada painel de conversa (simples ou dividido) em uma barra superior única e limpa. Volte para a barra de abas a qualquer momento."
     },
     "conversation": {
       "reloadFailed": "Falha ao recarregar conversa: {message}",
@@ -2633,6 +2632,7 @@
       "restoreDrawer": "Restaurar largura do painel",
       "resizeDrawer": "Redimensionar painel",
       "openInSplitTab": "Abrir em aba dividida (manter vínculo)",
+      "openBesideFiles": "Abrir ao lado dos arquivos (painel de arquivos)",
       "relinkToParent": "Vincular novamente à conversa original",
       "linkToCurrentSession": "Vincular à conversa atual",
       "relinked": "Vinculada à conversa atual",

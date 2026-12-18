@@ -47,6 +47,10 @@ vi.mock("./use-attach-ask-conversation", () => ({
   useAttachAskConversation: () => vi.fn(),
 }))
 
+import {
+  StaticWorkspaceActionsProvider,
+  type WorkspaceActionsValue,
+} from "@/contexts/workspace-context"
 import { AskConversationDrawer } from "./ask-conversation-drawer"
 import enMessages from "@/i18n/messages/en.json"
 import {
@@ -152,5 +156,47 @@ describe("AskConversationDrawer", () => {
     expect(popup!.style.getPropertyValue("--side-panel-width")).toBe(
       `${DEFAULT_SIDE_PANEL_WIDTH}px`
     )
+  })
+
+  it("opens the ask conversation beside files in the files pane and closes the drawer", () => {
+    const openAskTab = vi.fn(() => "ask:42")
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <StaticWorkspaceActionsProvider
+          value={{ openAskTab } as unknown as WorkspaceActionsValue}
+        >
+          <AskConversationDrawer />
+        </StaticWorkspaceActionsProvider>
+      </NextIntlClientProvider>
+    )
+
+    act(() => {
+      useAskConversationDrawerStore.getState().openExisting({
+        kind: "ask",
+        parentConversationId: 1,
+        conversationId: 42,
+        agentType: "claude_code",
+        folderId: 3,
+        workingDir: "/repo",
+      })
+    })
+
+    const button = screen.getByRole("button", {
+      name: enMessages.Folder.askConversations.openBesideFiles,
+    })
+    act(() => {
+      fireEvent.click(button)
+    })
+
+    expect(openAskTab).toHaveBeenCalledWith({
+      kind: "ask",
+      conversationId: 42,
+      parentConversationId: 1,
+      agentType: "claude_code",
+      folderId: 3,
+      workingDir: "/repo",
+      title: "Side question",
+    })
+    expect(useAskConversationDrawerStore.getState().target).toBeNull()
   })
 })

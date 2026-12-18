@@ -83,6 +83,7 @@ import { useWorkspaceBackground, useZoomLevel } from "@/hooks/use-appearance"
 import { useHistoryBackDismiss } from "@/hooks/use-history-back-dismiss"
 import { FILL_MODE_STYLE } from "@/lib/workspace-background"
 import { FocusSessionTopBar } from "@/components/tabs/focus-session-top-bar"
+import { AskConversationDrawer } from "@/components/conversations/ask-conversation-drawer"
 import { TabBar } from "@/components/tabs/tab-bar"
 import { TerminalPanel } from "@/components/terminal/terminal-panel"
 import { AuxPanel } from "@/components/layout/aux-panel"
@@ -371,7 +372,7 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
   const showConvStrip = hasConvTabs || tabsFollowFolder
   const isConvSplit = leafIds(useVisibleConversationLayout()).length > 1
   const sessionViewMode = useSessionViewModeStore((s) => s.mode)
-  const isFocusSession = sessionViewMode === "focus" && !isConvSplit
+  const isFocusSession = sessionViewMode === "focus"
   const winLinuxControls = isDesktop() && (isWindows || isLinux)
   // The window chrome (toggle/search left, terminal/aux/settings right) now
   // lives in fixed corner overlays (see FolderLayoutShell) that never move on
@@ -630,6 +631,7 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
             </OverlayHostHiddenProvider>
           </ResizablePanel>
         </ResizablePanelGroup>
+        <AskConversationDrawer />
       </KeptMountedSurface>
       {!isConversations ? (
         // `bg-background ws-transparent-bg` matches the conversation surface
@@ -698,6 +700,7 @@ function MobileWorkspaceContent({ children }: { children: React.ReactNode }) {
         >
           {children}
         </MobileWorkspacePanes>
+        <AskConversationDrawer />
       </KeptMountedSurface>
       {!isConversations ? (
         // Same canvas as the desktop overlay: conversation-identical background

@@ -2519,11 +2519,10 @@
       "listModeGrouped": "分组",
       "listModeActivity": "活动",
       "listModeAriaLabel": "会话列表视图",
-      "activityActiveGroup": "进行中",
-      "activityThreadsGroup": "全部会话",
+      "activityPrioritiesGroup": "优先事项",
       "activityEmpty": "暂无会话活动",
       "focusSessionMode": "专注单页会话",
-      "focusSessionModeHint": "隐藏顶部会话标签条，将标题栏融入单行顶栏；随时可切回多标签页或分屏视图。"
+      "focusSessionModeHint": "隐藏顶部会话标签条，在单会话或分屏下均将标题栏融入单行顶栏；随时可切回多标签页视图。"
     },
     "conversation": {
       "reloadFailed": "会话重新加载失败：{message}",
@@ -2633,6 +2632,7 @@
       "restoreDrawer": "恢复面板宽度",
       "resizeDrawer": "拖拽调整面板宽度",
       "openInSplitTab": "在右侧分屏中打开（保持关联）",
+      "openBesideFiles": "在文件栏中打开（与文件并列）",
       "relinkToParent": "重新关联到原会话",
       "linkToCurrentSession": "作为子提问关联到当前会话",
       "relinked": "已关联为当前会话的子提问",

@@ -8,9 +8,11 @@ import {
 import type { DbConversationSummary } from "@/lib/types"
 import {
   buildActivityRows,
+  classifyActivityConversation,
   conversationRowTimestamp,
   isConversationActive,
   selectActivityConversationsWithReuse,
+  type ActivityGroupRow,
   type ConversationRow,
 } from "./sidebar-conversation-grouping"
 
@@ -159,21 +161,56 @@ describe("selectActivityConversationsWithReuse", () => {
 })
 
 describe("buildActivityRows", () => {
+  const NOW = new Date(2026, 11, 18, 15, 0, 0, 0).getTime()
+  const dayIso = (daysAgo: number, hour = 12) =>
+    new Date(2026, 11, 18 - daysAgo, hour, 0, 0, 0).toISOString()
+
   it("emits activity-empty when no conversations pass filters", () => {
-    expect(buildActivityRows({ conversations: [] })).toEqual([
+    expect(buildActivityRows({ conversations: [], currentTime: NOW })).toEqual([
       { kind: "activity-empty" },
     ])
   })
 
-  it("emits Active and Threads group headers when active sessions exist", () => {
-    const active = conv(1, 10, { status: "in_progress" })
+  it("groups active under Priorities and remaining rows under Today / Yesterday / Weekday / Previous 30 Days / Older", () => {
     const child = conv(11, 10, { parent_id: 1 })
-    const activeParent = conv(1, 10, { status: "in_progress", child_count: 1 })
-    const idle = conv(2, 10, { status: "pending_review" })
+    const activeParent = conv(1, 10, {
+      status: "in_progress",
+      child_count: 1,
+      updated_at: dayIso(0, 14),
+    })
+    const todayIdle = conv(2, 10, {
+      status: "pending_review",
+      updated_at: dayIso(0, 11),
+    })
+    const yesterdayIdle = conv(3, 10, {
+      status: "pending_review",
+      updated_at: dayIso(1, 18),
+    })
+    const twoDaysAgoIdle = conv(4, 10, {
+      status: "pending_review",
+      updated_at: dayIso(2, 18),
+    })
+    const prev30Idle = conv(5, 10, {
+      status: "pending_review",
+      updated_at: dayIso(10, 18),
+    })
+    const olderIdle = conv(6, 10, {
+      status: "pending_review",
+      updated_at: dayIso(45, 18),
+    })
+
     const rows = buildActivityRows({
-      conversations: [activeParent, idle],
+      conversations: [
+        activeParent,
+        todayIdle,
+        yesterdayIdle,
+        twoDaysAgoIdle,
+        prev30Idle,
+        olderIdle,
+      ],
       conversationExpanded: new Set([1]),
       childrenByParent: new Map([[1, [child]]]),
+      currentTime: NOW,
     })
 
     expect(rows.map((r) => r.kind)).toEqual([
@@ -182,30 +219,70 @@ describe("buildActivityRows", () => {
       "conversation",
       "activity-group",
       "conversation",
+      "activity-group",
+      "conversation",
+      "activity-group",
+      "conversation",
+      "activity-group",
+      "conversation",
+      "activity-group",
+      "conversation",
     ])
-    expect(rows[0]).toEqual({
-      kind: "activity-group",
-      groupId: "active",
-      count: 1,
-    })
-    expect(rows[3]).toEqual({
-      kind: "activity-group",
-      groupId: "threads",
-      count: 1,
-    })
+
+    const groups = rows.filter(
+      (r): r is ActivityGroupRow => r.kind === "activity-group"
+    )
+    const twoDaysBoundary = new Date(2026, 11, 16, 0, 0, 0, 0).getTime()
+    expect(groups).toEqual([
+      {
+        kind: "activity-group",
+        groupId: "priorities",
+        count: 1,
+        isFirst: true,
+      },
+      { kind: "activity-group", groupId: "today", count: 1 },
+      { kind: "activity-group", groupId: "yesterday", count: 1 },
+      {
+        kind: "activity-group",
+        groupId: `weekday:${twoDaysBoundary}`,
+        dayStartMs: twoDaysBoundary,
+        count: 1,
+      },
+      { kind: "activity-group", groupId: "previous30Days", count: 1 },
+      { kind: "activity-group", groupId: "older", count: 1 },
+    ])
     expect((rows[1] as ConversationRow).activity).toBe(true)
     expect((rows[2] as ConversationRow).depth).toBe(1)
     expect((rows[2] as ConversationRow).activity).toBe(true)
-    expect(active.id).toBe(1)
   })
 
-  it("renders flat rows without group headers when nothing is active", () => {
-    const a = conv(1, 10, { status: "pending_review" })
-    const b = conv(2, 10, { status: "pending_review" })
-    const rows = buildActivityRows({ conversations: [b, a] })
+  it("omits empty time buckets and promotes the first non-empty group with isFirst", () => {
+    const yesterdayIdle = conv(2, 10, {
+      status: "pending_review",
+      updated_at: dayIso(1, 10),
+    })
+    const rows = buildActivityRows({
+      conversations: [yesterdayIdle],
+      currentTime: NOW,
+    })
 
-    expect(rows.map((r) => r.kind)).toEqual(["conversation", "conversation"])
-    expect((rows[0] as ConversationRow).activity).toBe(true)
+    expect(rows).toEqual([
+      {
+        kind: "activity-group",
+        groupId: "yesterday",
+        count: 1,
+        isFirst: true,
+      },
+      {
+        kind: "conversation",
+        conversation: yesterdayIdle,
+        depth: 0,
+        activity: true,
+      },
+    ])
+    expect(classifyActivityConversation(yesterdayIdle, null, NOW)).toEqual({
+      groupId: "yesterday",
+    })
   })
 
   it("reads updated_at for root activity rows regardless of sortMode, and created_at for children", () => {

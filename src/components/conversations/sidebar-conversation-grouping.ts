@@ -1183,12 +1183,22 @@ export interface SubsessionLoadingRow {
   activity?: true
 }
 
-export type ActivityGroupId = "active" | "threads"
+export type ActivityGroupId =
+  | "priorities"
+  | "today"
+  | "yesterday"
+  | `weekday:${number}`
+  | "previous30Days"
+  | "older"
 
 export interface ActivityGroupRow {
   kind: "activity-group"
   groupId: ActivityGroupId
+  /** Local midnight timestamp (ms) when `groupId` is a `weekday:*` bucket. */
+  dayStartMs?: number
   count: number
+  /** True on the first visible group header in Activity mode. */
+  isFirst?: boolean
 }
 
 export interface ActivityEmptyRow {
@@ -1380,9 +1390,43 @@ export function selectActivityConversationsWithReuse(
 }
 
 /**
- * Build the flat virtualizer row list for "Activity" mode. When active sessions
- * exist, groups into "Active" + "Threads" headers; otherwise renders a clean
- * flat chronological list without an empty "Active" header.
+ * Classify an Activity-mode root conversation into Codex-style chronological
+ * sections: Priorities (awaiting/in-progress) → Today → Yesterday → individual
+ * calendar weekdays (2–6 days ago) → Previous 30 Days → Older.
+ */
+export function classifyActivityConversation(
+  conv: DbConversationSummary,
+  attention: AttentionIndex | null | undefined,
+  now: number
+): { groupId: ActivityGroupId; dayStartMs?: number } {
+  if (isConversationActive(conv, attention)) {
+    return { groupId: "priorities" }
+  }
+  const ts = parseTimestamp(conv.updated_at || conv.created_at)
+  if (!ts) return { groupId: "older" }
+  const today = new Date(now)
+  const dayStart = (daysAgo: number) =>
+    new Date(
+      today.getFullYear(),
+      today.getMonth(),
+      today.getDate() - daysAgo
+    ).getTime()
+  if (ts >= dayStart(0)) return { groupId: "today" }
+  if (ts >= dayStart(1)) return { groupId: "yesterday" }
+  for (let daysAgo = 2; daysAgo <= 6; daysAgo += 1) {
+    const boundary = dayStart(daysAgo)
+    if (ts >= boundary) {
+      return { groupId: `weekday:${boundary}`, dayStartMs: boundary }
+    }
+  }
+  if (ts >= dayStart(29)) return { groupId: "previous30Days" }
+  return { groupId: "older" }
+}
+
+/**
+ * Build the flat virtualizer row list for "Activity" mode, grouped into
+ * Codex-style sections (Priorities / Today / Yesterday / Weekday / Previous
+ * 30 Days / Older), omitting empty buckets.
  */
 export function buildActivityRows(args: {
   conversations: readonly DbConversationSummary[]
@@ -1390,6 +1434,7 @@ export function buildActivityRows(args: {
   conversationExpanded?: ReadonlySet<number>
   childrenByParent?: ReadonlyMap<number, readonly DbConversationSummary[]>
   childrenLoading?: ReadonlySet<number>
+  currentTime?: number
 }): SidebarRow[] {
   const {
     conversations,
@@ -1397,57 +1442,73 @@ export function buildActivityRows(args: {
     conversationExpanded = EMPTY_EXPANDED,
     childrenByParent = EMPTY_CHILDREN,
     childrenLoading = EMPTY_EXPANDED,
+    currentTime = Date.now(),
   } = args
   if (conversations.length === 0) {
     return [{ kind: "activity-empty" }]
   }
-  const active: DbConversationSummary[] = []
-  const threads: DbConversationSummary[] = []
-  for (const conv of conversations) {
-    if (isConversationActive(conv, attention)) active.push(conv)
-    else threads.push(conv)
+
+  const today = new Date(currentTime)
+  const weekdayBoundaries: Array<{
+    groupId: ActivityGroupId
+    dayStartMs: number
+  }> = []
+  for (let daysAgo = 2; daysAgo <= 6; daysAgo += 1) {
+    const boundary = new Date(
+      today.getFullYear(),
+      today.getMonth(),
+      today.getDate() - daysAgo
+    ).getTime()
+    weekdayBoundaries.push({
+      groupId: `weekday:${boundary}`,
+      dayStartMs: boundary,
+    })
   }
 
+  const buckets = new Map<
+    ActivityGroupId,
+    { dayStartMs?: number; items: DbConversationSummary[] }
+  >()
+  for (const conv of conversations) {
+    const { groupId, dayStartMs } = classifyActivityConversation(
+      conv,
+      attention,
+      currentTime
+    )
+    const bucket = buckets.get(groupId)
+    if (bucket) {
+      bucket.items.push(conv)
+    } else {
+      buckets.set(groupId, { dayStartMs, items: [conv] })
+    }
+  }
+
+  const orderedGroups: Array<{
+    groupId: ActivityGroupId
+    dayStartMs?: number
+  }> = [
+    { groupId: "priorities" },
+    { groupId: "today" },
+    { groupId: "yesterday" },
+    ...weekdayBoundaries,
+    { groupId: "previous30Days" },
+    { groupId: "older" },
+  ]
+
   const rows: SidebarRow[] = []
-  if (active.length > 0) {
+  let emittedGroup = false
+  for (const { groupId, dayStartMs } of orderedGroups) {
+    const bucket = buckets.get(groupId)
+    if (!bucket || bucket.items.length === 0) continue
     rows.push({
       kind: "activity-group",
-      groupId: "active",
-      count: active.length,
+      groupId,
+      ...(dayStartMs !== undefined ? { dayStartMs } : {}),
+      count: bucket.items.length,
+      ...(emittedGroup ? {} : { isFirst: true }),
     })
-    for (const conv of active) {
-      pushConversationRow(
-        rows,
-        conv,
-        0,
-        conversationExpanded,
-        childrenByParent,
-        childrenLoading,
-        false,
-        true
-      )
-    }
-    if (threads.length > 0) {
-      rows.push({
-        kind: "activity-group",
-        groupId: "threads",
-        count: threads.length,
-      })
-      for (const conv of threads) {
-        pushConversationRow(
-          rows,
-          conv,
-          0,
-          conversationExpanded,
-          childrenByParent,
-          childrenLoading,
-          false,
-          true
-        )
-      }
-    }
-  } else {
-    for (const conv of conversations) {
+    emittedGroup = true
+    for (const conv of bucket.items) {
       pushConversationRow(
         rows,
         conv,

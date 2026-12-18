@@ -37,7 +37,13 @@ import {
   saveFileContent,
   saveFileCopy,
 } from "@/lib/api"
-import type { FileEditContent } from "@/lib/types"
+import type { LinkedConversationKind } from "@/hooks/use-ask-conversations"
+import {
+  CONVERSATION_CHANGED_EVENT,
+  type AgentType,
+  type ConversationChange,
+  type FileEditContent,
+} from "@/lib/types"
 import {
   expandHomePath,
   findOwningFolder,
@@ -131,7 +137,7 @@ function closedBrowserTab(tab: BrowserWorkspaceTab, index: number) {
 export type WorkspacePane = "conversation" | "files"
 
 type FileLikeTabKind = "file" | "diff" | "rich-diff"
-type FileWorkspaceTabKind = FileLikeTabKind | "browser"
+type FileWorkspaceTabKind = FileLikeTabKind | "browser" | "ask"
 type FileSaveState = "idle" | "saving" | "error"
 type LineEnding = "lf" | "crlf" | "mixed" | "none"
 
@@ -217,10 +223,31 @@ export interface BrowserWorkspaceTab extends FileWorkspaceTabBase {
   browser: BrowserTabSeed
 }
 
+/** A docked ask/check conversation inside the right file workspace pane. */
+export interface AskTabSeed {
+  kind: LinkedConversationKind
+  conversationId: number
+  parentConversationId: number | null
+  agentType: AgentType
+  folderId: number
+  workingDir: string | null
+}
+
+/** An ask/check conversation tab: lives beside files, no filesystem path. */
+export interface AskWorkspaceTab extends FileWorkspaceTabBase {
+  kind: "ask"
+  path: null
+  language: "ask"
+  ask: AskTabSeed
+}
+
 // A discriminated union rather than optional fields on one shape: a `file`
-// tab can never carry browser state and a `browser` tab can never be dirty,
-// and the compiler should say so at every switch on `kind`.
-export type FileWorkspaceTab = FileLikeWorkspaceTab | BrowserWorkspaceTab
+// tab can never carry browser/ask state and a `browser`/`ask` tab can never be
+// dirty, and the compiler should say so at every switch on `kind`.
+export type FileWorkspaceTab =
+  | FileLikeWorkspaceTab
+  | BrowserWorkspaceTab
+  | AskWorkspaceTab
 
 // The provider value is split across three contexts so high-frequency
 // fileTabs churn (per-keystroke content updates, watcher-driven reloads)
@@ -413,6 +440,17 @@ export interface WorkspaceActionsValue {
     tabId: string,
     device: "desktop" | EmulatedBrowserDevice
   ) => void
+  /** Open (or focus) an ask/check conversation tab inside the right file
+   *  workspace pane so it sits directly beside open files. */
+  openAskTab: (args: {
+    kind: LinkedConversationKind
+    conversationId: number
+    parentConversationId: number | null
+    agentType: AgentType
+    folderId: number
+    workingDir: string | null
+    title?: string | null
+  }) => string
 }
 
 /** What a browser tab needs to come back after a restart (see
@@ -1849,6 +1887,95 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       })
     },
     []
+  )
+
+  const openAskTab = useCallback(
+    (args: {
+      kind: LinkedConversationKind
+      conversationId: number
+      parentConversationId: number | null
+      agentType: AgentType
+      folderId: number
+      workingDir: string | null
+      title?: string | null
+    }) => {
+      const tabId = buildFileTabId({
+        kind: "ask",
+        conversationId: args.conversationId,
+      })
+      const folderTabs = useFolderTabsStore.getState()
+      const targetScope = folderTabs.enabled
+        ? folderTabs.scope
+        : openingScope(args.folderId)
+      const existing = fileTabsRef.current.find((tab) => tab.id === tabId)
+      if (existing) {
+        const nextTitle = args.title?.trim()
+        if (nextTitle && existing.title !== nextTitle) {
+          setFileTabs((prev) =>
+            prev.map((tab) =>
+              tab.id === tabId ? { ...tab, title: nextTitle } : tab
+            )
+          )
+        }
+        activateTab(tabId, false, targetScope)
+        return tabId
+      }
+      const convState = useTabStore.getState()
+      const parentTab =
+        args.parentConversationId != null
+          ? (convState.tabs.find(
+              (t) => t.conversationId === args.parentConversationId
+            ) ??
+            convState.rawTabs.find(
+              (t) => t.conversationId === args.parentConversationId
+            ) ??
+            null)
+          : null
+      const origin: FileTabSessionOrigin = parentTab
+        ? {
+            openedByTabId: parentTab.id,
+            openedByConversationId: parentTab.conversationId ?? null,
+            openedByAgentType: parentTab.agentType ?? null,
+            openedBySessionTitle: parentTab.title || null,
+          }
+        : args.parentConversationId != null
+          ? {
+              openedByTabId: null,
+              openedByConversationId: args.parentConversationId,
+              openedByAgentType: null,
+              openedBySessionTitle: null,
+            }
+          : captureActiveSessionOrigin(false)
+      const record: AskWorkspaceTab = {
+        id: tabId,
+        kind: "ask",
+        folderId: args.folderId,
+        title: args.title?.trim() || "",
+        description: null,
+        path: null,
+        language: "ask",
+        content: "",
+        loading: false,
+        readonly: true,
+        ask: {
+          kind: args.kind,
+          conversationId: args.conversationId,
+          parentConversationId: args.parentConversationId,
+          agentType: args.agentType,
+          folderId: args.folderId,
+          workingDir: args.workingDir,
+        },
+        ...origin,
+      }
+      folderTabs.addFile(record.id, targetScope, true)
+      setFileTabs((prev) =>
+        prev.some((tab) => tab.id === record.id) ? prev : [...prev, record]
+      )
+      setActiveFileTabId(record.id)
+      activateFilePane()
+      return tabId
+    },
+    [activateFilePane, activateTab, setActiveFileTabId]
   )
 
   // Mark an existing tab as refreshing. Preserves content / originalContent /
@@ -4111,6 +4238,61 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     consumeSelfWriteEcho,
   })
 
+  const closeFileTabRef = useRef(closeFileTab)
+  useEffect(() => {
+    closeFileTabRef.current = closeFileTab
+  }, [closeFileTab])
+
+  const hasAskTabs = useMemo(
+    () => fileTabs.some((tab) => tab.kind === "ask"),
+    [fileTabs]
+  )
+  useEffect(() => {
+    if (!hasAskTabs) return
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    void (async () => {
+      const dispose = await subscribe<ConversationChange>(
+        CONVERSATION_CHANGED_EVENT,
+        (change) => {
+          if (change.kind === "deleted") {
+            const tabId = buildFileTabId({
+              kind: "ask",
+              conversationId: change.id,
+            })
+            if (fileTabsRef.current.some((tab) => tab.id === tabId)) {
+              closeFileTabRef.current(tabId, { allScopes: true })
+            }
+            return
+          }
+          if (change.kind === "upsert") {
+            const tabId = buildFileTabId({
+              kind: "ask",
+              conversationId: change.summary.id,
+            })
+            if (!fileTabsRef.current.some((tab) => tab.id === tabId)) return
+            const nextTitle = change.summary.title?.trim() || ""
+            setFileTabs((prev) => {
+              let changed = false
+              const next = prev.map((tab) => {
+                if (tab.id !== tabId || tab.title === nextTitle) return tab
+                changed = true
+                return { ...tab, title: nextTitle }
+              })
+              return changed ? next : prev
+            })
+          }
+        }
+      )
+      if (disposed) dispose()
+      else unlisten = dispose
+    })()
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [hasAskTabs])
+
   const toggleFileTabPreview = useCallback((tabId: string) => {
     setPreviewFileTabIds((prev) => {
       const next = new Set(prev)
@@ -4165,6 +4347,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       restoreBrowserTabs,
       suspendBrowserTab,
       setBrowserTabDevice,
+      openAskTab,
     }),
     [
       setActivePane,
@@ -4203,6 +4386,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       restoreBrowserTabs,
       suspendBrowserTab,
       setBrowserTabDevice,
+      openAskTab,
     ]
   )
 

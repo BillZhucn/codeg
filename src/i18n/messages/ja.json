@@ -2519,11 +2519,10 @@
       "listModeGrouped": "グループ",
       "listModeActivity": "アクティビティ",
       "listModeAriaLabel": "会話リスト表示",
-      "activityActiveGroup": "実行中",
-      "activityThreadsGroup": "スレッド",
+      "activityPrioritiesGroup": "優先事項",
       "activityEmpty": "最近のアクティビティはありません",
       "focusSessionMode": "フォーカス単ページ表示",
-      "focusSessionModeHint": "上部のタブバーを隠し、ヘッダーを 1 行のトップバーに統合します。いつでもタブ表示に戻せます。"
+      "focusSessionModeHint": "上部のタブバーを隠し、単一・分割表示のどちらでもヘッダーを 1 行のトップバーに統合します。いつでもタブ表示に戻せます。"
     },
     "conversation": {
       "reloadFailed": "会話の再読み込みに失敗しました: {message}",
@@ -2633,6 +2632,7 @@
       "restoreDrawer": "パネル幅を戻す",
       "resizeDrawer": "パネル幅を調整",
       "openInSplitTab": "分割タブで開く（リンク維持）",
+      "openBesideFiles": "ファイル欄で開く（ファイルと並列）",
       "relinkToParent": "元の会話に再リンク",
       "linkToCurrentSession": "現在の会話にリンク",
       "relinked": "現在の会話にリンクしました",

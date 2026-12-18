@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
 import type { TabItem as TabItemData } from "@/contexts/tab-context"
+import type { TabGroupLayout } from "@/lib/tab-group-layout"
 import {
   resetSessionViewModeStore,
   useSessionViewModeStore,
@@ -31,10 +32,18 @@ const h = vi.hoisted(() => ({
   }[],
   tabs: [] as TabItemData[],
   activeTabId: "tab-1" as string | null,
+  groupOf: {} as Record<string, string>,
+  groupLayout: { type: "group", id: "g-1" } as TabGroupLayout,
+  groupSelection: {} as Record<string, string>,
   toggleConversationMaximized: vi.fn(),
   openNewConversationTab: vi.fn(),
   openChatModeTab: vi.fn(),
   openConversations: vi.fn(),
+  switchTab: vi.fn(),
+  closeTab: vi.fn(),
+  dissolveGroup: vi.fn(),
+  unsplitAll: vi.fn(),
+  toggleGroupOrientation: vi.fn(),
 }))
 
 vi.mock("@/lib/api", () => ({
@@ -73,23 +82,46 @@ vi.mock("@/stores/folder-tabs-store", () => ({
   useFolderTabsStore: <T,>(selector: (s: { enabled: boolean }) => T) =>
     selector({ enabled: h.tabsFollowFolder }),
 }))
-vi.mock("@/stores/tab-store", () => ({
-  useVisibleConversationTabs: () => h.tabs,
-}))
+vi.mock("@/stores/tab-store", async () => {
+  const { firstLeafId } = await import("@/lib/tab-group-layout")
+  return {
+    useVisibleConversationTabs: () => h.tabs,
+    useVisibleConversationLayout: () => h.groupLayout,
+    groupOfTab: (
+      groupOf: Record<string, string>,
+      layout: TabGroupLayout,
+      tabId: string
+    ) => groupOf[tabId] ?? firstLeafId(layout),
+  }
+})
 vi.mock("@/stores/conversation-runtime-store", () => ({
   getRuntimeSession: () => null,
 }))
-vi.mock("@/contexts/tab-context", () => ({
-  useTabActions: () => ({
-    closeTab: vi.fn(),
-    openNewConversationTab: h.openNewConversationTab,
-    openChatModeTab: h.openChatModeTab,
-    switchTab: vi.fn(),
-  }),
-  useTabStore: <T,>(
-    selector: (s: { activeTabId: string | null; tabs: TabItemData[] }) => T
-  ) => selector({ activeTabId: h.activeTabId, tabs: h.tabs }),
-}))
+vi.mock("@/contexts/tab-context", () => {
+  const getSnapshot = () => ({
+    activeTabId: h.activeTabId,
+    tabs: h.tabs,
+    groupOf: h.groupOf,
+    groupLayout: h.groupLayout,
+    groupSelection: h.groupSelection,
+  })
+  const useTabStore = <T,>(
+    selector: (s: ReturnType<typeof getSnapshot>) => T
+  ) => selector(getSnapshot())
+  useTabStore.getState = getSnapshot
+  return {
+    useTabActions: () => ({
+      closeTab: h.closeTab,
+      openNewConversationTab: h.openNewConversationTab,
+      openChatModeTab: h.openChatModeTab,
+      switchTab: h.switchTab,
+      dissolveGroup: h.dissolveGroup,
+      unsplitAll: h.unsplitAll,
+      toggleGroupOrientation: h.toggleGroupOrientation,
+    }),
+    useTabStore,
+  }
+})
 vi.mock("@/components/chat/conversation-context-bar", () => ({
   ConversationHeaderFolderPicker: () => (
     <span data-testid="folder-picker">repo</span>
@@ -116,10 +148,10 @@ function makeTab(overrides: Partial<TabItemData> = {}): TabItemData {
   }
 }
 
-function renderTopBar(maximizeControl = true) {
+function renderTopBar(maximizeControl = true, groupId?: string) {
   return render(
     <NextIntlClientProvider locale="en" messages={enMessages}>
-      <FocusSessionTopBar maximizeControl={maximizeControl} />
+      <FocusSessionTopBar groupId={groupId} maximizeControl={maximizeControl} />
     </NextIntlClientProvider>
   )
 }
@@ -140,6 +172,9 @@ beforeEach(() => {
   h.allFolders = [{ id: 1, name: "repo", path: "/repo", kind: "regular" }]
   h.tabs = [makeTab()]
   h.activeTabId = "tab-1"
+  h.groupOf = {}
+  h.groupLayout = { type: "group", id: "g-1" }
+  h.groupSelection = {}
 })
 
 describe("FocusSessionTopBar", () => {
@@ -192,5 +227,76 @@ describe("FocusSessionTopBar", () => {
     expect(container.querySelector("[data-tauri-drag-region]")).not.toBeNull()
     expect(screen.getByRole("button", { name: "Show tab bar" })).toBeTruthy()
     expect(screen.queryByRole("button", { name: "Maximize" })).toBeNull()
+  })
+
+  it("supports split panes consistently in Focus Session mode", () => {
+    h.tabs = [
+      makeTab({ id: "tab-1", title: "Primary session" }),
+      makeTab({ id: "tab-2", conversationId: 43, title: "Side ask session" }),
+    ]
+    h.activeTabId = "tab-1"
+    h.groupOf = { "tab-1": "g-1", "tab-2": "g-2" }
+    h.groupSelection = { "g-1": "tab-1", "g-2": "tab-2" }
+    h.groupLayout = {
+      type: "split",
+      id: "split-1",
+      direction: "horizontal",
+      sizes: [50, 50],
+      children: [
+        { type: "group", id: "g-1" },
+        { type: "group", id: "g-2" },
+      ],
+    }
+
+    renderTopBar(false, "g-2")
+
+    // Tracks group g-2's selected tab, not the global active tab.
+    expect(screen.getByText("Side ask session")).toBeTruthy()
+    expect(screen.queryByText("Primary session")).toBeNull()
+    // Switch-to-tab-bar icon renders only on the top-right group (maximizeControl).
+    expect(screen.queryByRole("button", { name: "Show tab bar" })).toBeNull()
+
+    // New conversation targets the split group.
+    fireEvent.click(screen.getByRole("button", { name: "New Conversation" }))
+    expect(h.openNewConversationTab).toHaveBeenCalledWith(1, "/repo", {
+      inheritFromActive: true,
+      targetGroup: "g-2",
+    })
+
+    // Pointer down switches focus to this group's selected tab.
+    fireEvent.pointerDown(screen.getByText("Side ask session"))
+    expect(h.switchTab).toHaveBeenCalledWith("tab-2")
+
+    // Close button closes the sole conversation in the split group.
+    fireEvent.click(screen.getByRole("button", { name: "Close Conversation" }))
+    expect(h.closeTab).toHaveBeenCalledWith("tab-2")
+  })
+
+  it("dissolves a split group on close when the group holds multiple tabs", () => {
+    h.tabs = [
+      makeTab({ id: "tab-1", title: "Primary session" }),
+      makeTab({ id: "tab-2", conversationId: 43, title: "Side A" }),
+      makeTab({ id: "tab-3", conversationId: 44, title: "Side B" }),
+    ]
+    h.activeTabId = "tab-1"
+    h.groupOf = { "tab-1": "g-1", "tab-2": "g-2", "tab-3": "g-2" }
+    h.groupSelection = { "g-1": "tab-1", "g-2": "tab-2" }
+    h.groupLayout = {
+      type: "split",
+      id: "split-1",
+      direction: "horizontal",
+      sizes: [50, 50],
+      children: [
+        { type: "group", id: "g-1" },
+        { type: "group", id: "g-2" },
+      ],
+    }
+
+    renderTopBar(true, "g-2")
+    expect(screen.getByRole("button", { name: "Show tab bar" })).toBeTruthy()
+    expect(screen.getByRole("button", { name: "Maximize" })).toBeTruthy()
+
+    fireEvent.click(screen.getByRole("button", { name: "Unsplit" }))
+    expect(h.dissolveGroup).toHaveBeenCalledWith("g-2")
   })
 })

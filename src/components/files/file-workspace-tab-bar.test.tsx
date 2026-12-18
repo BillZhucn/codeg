@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   fileTabs: [] as FileWorkspaceTab[],
   previewFileTabIds: new Set<string>(),
   browserState: null as { url: string; title: string } | null,
+  linkedAsks: null as Array<{ id: number; title: string | null }> | null,
 }))
 
 let desktop = true
@@ -85,6 +86,9 @@ vi.mock("@/components/browser/browser-agent-access", () => ({
 }))
 vi.mock("@/hooks/use-is-coarse-pointer", () => ({
   useIsCoarsePointer: () => false,
+}))
+vi.mock("@/hooks/use-ask-conversations", () => ({
+  useLinkedConversations: () => mocks.linkedAsks,
 }))
 vi.mock("@/contexts/workspace-context", () => ({
   useWorkspaceActions: () => ({
@@ -176,6 +180,7 @@ beforeEach(() => {
   mocks.fileTabs = [fileTab("/repo/a.ts")]
   mocks.previewFileTabIds = new Set<string>()
   mocks.browserState = null
+  mocks.linkedAsks = null
   vi.clearAllMocks()
   mocks.openFileDialog.mockResolvedValue(null)
   mocks.browserListServices.mockResolvedValue([])
@@ -546,5 +551,68 @@ describe("FileWorkspaceTabBar — session groups & quick close", () => {
     const groups = screen.getAllByTestId("file-session-group")
     expect(groups).toHaveLength(1)
     expect(groups[0]).toHaveTextContent("Fix auth")
+  })
+
+  it("reads docked ask tab labels from linked conversations and falls back to workspace store when detached", async () => {
+    useAppWorkspaceStore.setState({ conversations: [] })
+    mocks.fileTabs = [
+      {
+        id: "ask:77",
+        kind: "ask",
+        folderId: 1,
+        title: "Initial question",
+        description: null,
+        path: null,
+        language: "ask",
+        content: "",
+        loading: false,
+        readonly: true,
+        ask: {
+          kind: "ask",
+          conversationId: 77,
+          parentConversationId: 101,
+          agentType: "codex",
+          folderId: 1,
+          workingDir: "/repo",
+        },
+      } as FileWorkspaceTab,
+    ]
+    mocks.linkedAsks = [{ id: 77, title: "Initial question" }]
+
+    const { rerender } = renderStrip()
+    expect(screen.getByText("Initial question")).toBeInTheDocument()
+
+    // Linked child renames do not land in app-workspace-store.
+    await act(async () => {
+      mocks.linkedAsks = [{ id: 77, title: "Renamed linked question" }]
+      rerender(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <FileWorkspaceTabBar />
+        </NextIntlClientProvider>
+      )
+    })
+    expect(screen.getByText("Renamed linked question")).toBeInTheDocument()
+    expect(screen.queryByText("Initial question")).not.toBeInTheDocument()
+
+    // Once detached from parent, the linked list drops the row and store lookup takes over.
+    await act(async () => {
+      mocks.linkedAsks = []
+      useAppWorkspaceStore.setState({
+        conversations: [
+          {
+            id: 77,
+            folder_id: 1,
+            agent_type: "codex",
+            title: "Detached question",
+          } as never,
+        ],
+      })
+      rerender(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <FileWorkspaceTabBar />
+        </NextIntlClientProvider>
+      )
+    })
+    expect(screen.getByText("Detached question")).toBeInTheDocument()
   })
 })

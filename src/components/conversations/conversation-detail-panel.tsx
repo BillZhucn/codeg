@@ -92,6 +92,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover"
+import { FocusSessionTopBar } from "@/components/tabs/focus-session-top-bar"
 import { TabBar } from "@/components/tabs/tab-bar"
 import { TabDragGhost } from "@/components/tabs/tab-drag-ghost"
 import { useSidebarContext } from "@/contexts/sidebar-context"
@@ -217,7 +218,6 @@ import {
   projectRuntimeSessionDetails,
   resolveActiveSessionDetailsFromSnapshot,
 } from "./active-session-details"
-import { AskConversationDrawer } from "./ask-conversation-drawer"
 import { ConversationDetailHeader } from "./conversation-detail-header"
 import { SessionDetailsDialog } from "./session-details-dialog"
 
@@ -4355,6 +4355,7 @@ export function ConversationDetailPanel() {
     const selTabFolder = selTab
       ? allFolders.find((f) => f.id === selTab.folderId)
       : undefined
+    const isSplitFocus = isFocusSession && !isMobile
     // NOTE: the strip / header / content stay PLAIN SIBLING SLOTS (no fragment
     // around any pair) — a `false` conditional is a reconciliation hole, so the
     // content keeps its slot across split flips; wrapping would shift slots and
@@ -4377,18 +4378,30 @@ export function ConversationDetailPanel() {
             title-bar row is gone entirely), and the TOP-edge strips add the
             corner reserves that row normally carries. The top-right one also
             takes over the unsplit strip's maximize/restore button — the
-            column has one, so only one strip may carry it. */}
+            column has one, so only one strip may carry it. In desktop focus
+            mode each split group hosts a single unified FocusSessionTopBar
+            instead of separate tab + detail header rows. */}
         {isSplit && (
           <div
             data-tauri-drag-region
-            className="flex h-10 shrink-0 items-stretch bg-muted ws-transparent-bg"
+            className={cn(
+              "flex h-10 shrink-0 items-stretch bg-muted ws-transparent-bg",
+              isSplitFocus && "focus-session-top-bar"
+            )}
           >
             {touchesLeft && <SplitStripCornerReserve side="left" />}
-            <TabBar groupId={groupId} maximizeControl={touchesRight} />
+            {isSplitFocus ? (
+              <FocusSessionTopBar
+                groupId={groupId}
+                maximizeControl={touchesRight}
+              />
+            ) : (
+              <TabBar groupId={groupId} maximizeControl={touchesRight} />
+            )}
             {touchesRight && <SplitStripCornerReserve side="right" />}
           </div>
         )}
-        {isSplit && selTab && (
+        {isSplit && !isSplitFocus && selTab && (
           <div
             className="shrink-0"
             // Clicking a non-focused group's title bar focuses that group
@@ -4409,6 +4422,10 @@ export function ConversationDetailPanel() {
               folderPath={selTabFolder?.path}
               title={selTab.title}
               status={selTab.status as ConversationStatus | undefined}
+              isFocusSessionMode={false}
+              onToggleSessionViewMode={
+                !isMobile ? toggleSessionViewMode : undefined
+              }
             />
           </div>
         )}
@@ -4562,7 +4579,6 @@ export function ConversationDetailPanel() {
         </ContextMenu>
       </div>
       <TabDragGhost />
-      <AskConversationDrawer />
       {activeSessionSummary && (
         <SessionDetailsDialog
           open={detailsOpen}

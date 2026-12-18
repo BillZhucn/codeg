@@ -2519,11 +2519,10 @@
       "listModeGrouped": "Grouped",
       "listModeActivity": "Activity",
       "listModeAriaLabel": "Conversation list view",
-      "activityActiveGroup": "Active",
-      "activityThreadsGroup": "Threads",
+      "activityPrioritiesGroup": "Priorities",
       "activityEmpty": "No recent threads",
       "focusSessionMode": "Focus session view",
-      "focusSessionModeHint": "Show the active session in a clean single-bar full-page view. Switch back to the tab bar anytime."
+      "focusSessionModeHint": "Keep each conversation pane in a clean single-bar view without the top tab strip. Switch back to the tab bar anytime."
     },
     "conversation": {
       "reloadFailed": "Failed to reload conversation: {message}",
@@ -2633,6 +2632,7 @@
       "restoreDrawer": "Restore panel width",
       "resizeDrawer": "Resize ask panel",
       "openInSplitTab": "Open in split tab (keep linked)",
+      "openBesideFiles": "Open beside files (files pane)",
       "relinkToParent": "Re-link to parent conversation",
       "linkToCurrentSession": "Link under current conversation",
       "relinked": "Linked under current conversation",

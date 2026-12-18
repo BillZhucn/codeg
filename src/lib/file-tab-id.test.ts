@@ -118,3 +118,19 @@ describe("browser tab ids", () => {
     expect(browserTabBackendId("file:%2Frepo%2Fa.ts")).toBeNull()
   })
 })
+
+describe("ask tab ids", () => {
+  it("round-trips positive numeric conversation ids", () => {
+    const tabId = buildFileTabId({ kind: "ask", conversationId: 42 })
+    expect(tabId).toBe("ask:42")
+    expect(parseFileTabId(tabId)).toEqual({ kind: "ask", conversationId: 42 })
+  })
+
+  it("rejects malformed, zero, or negative ask tab ids", () => {
+    expect(parseFileTabId("ask:")).toBeNull()
+    expect(parseFileTabId("ask:0")).toBeNull()
+    expect(parseFileTabId("ask:-5")).toBeNull()
+    expect(parseFileTabId("ask:abc")).toBeNull()
+    expect(parseFileTabId("ask:42:extra")).toBeNull()
+  })
+})
