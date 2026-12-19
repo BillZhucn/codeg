@@ -34,12 +34,14 @@ vi.mock("@/lib/api", () => ({
 const {
   getFolder,
   getGitHead,
+  listAllConversations,
   listAllFolderDetails,
   listOpenFolderDetails,
   listFolderGroups: readFolderGroups,
 } = await import("@/lib/api")
 const mockGetFolder = vi.mocked(getFolder)
 const mockGetGitHead = vi.mocked(getGitHead)
+const mockListAllConversations = vi.mocked(listAllConversations)
 const mockListAllFolders = vi.mocked(listAllFolderDetails)
 const mockListOpenFolders = vi.mocked(listOpenFolderDetails)
 const mockListFolderGroups = vi.mocked(readFolderGroups)
@@ -169,6 +171,54 @@ describe("applyConversationUpsert — rows the sidebar doesn't list", () => {
     expect(
       useAppWorkspaceStore.getState().conversations[0]?.tree_updated_at
     ).toBe(rootBeforeOrphanPatch)
+  })
+
+  it("reconciles detached and stale parent links on refreshConversations while preserving mid-flight child upserts", async () => {
+    const store = useAppWorkspaceStore.getState()
+    store.applyConversationUpsert(makeSummary({ id: 1, child_count: 2 }))
+    store.applyConversationUpsert(
+      makeSummary({ id: 2, kind: "ask", parent_id: 1 })
+    )
+    store.applyConversationUpsert(
+      makeSummary({ id: 3, kind: "delegate", parent_id: 1 })
+    )
+    store.applyConversationUpsert(makeSummary({ id: 4, child_count: 1 }))
+    store.applyConversationUpsert(
+      makeSummary({ id: 5, kind: "ask", parent_id: 4 })
+    )
+
+    let resolveRefresh!: (items: DbConversationSummary[]) => void
+    mockListAllConversations.mockImplementationOnce(
+      () =>
+        new Promise<DbConversationSummary[]>((resolve) => {
+          resolveRefresh = resolve
+        })
+    )
+
+    const refreshPromise = store.refreshConversations()
+    // Mid-flight child upsert arrives after refresh started.
+    store.applyConversationUpsert(
+      makeSummary({ id: 6, kind: "delegate", parent_id: 4 })
+    )
+
+    // Snapshot reflects: ask 2 detached into a root (`parent_id: null`), root 1
+    // still has child 3 (`child_count: 1`), and root 4's pre-refresh child 5 was
+    // deleted (`child_count: 0` at snapshot time).
+    resolveRefresh([
+      makeSummary({ id: 1, child_count: 1 }),
+      makeSummary({ id: 2, kind: "regular", parent_id: null, child_count: 0 }),
+      makeSummary({ id: 4, child_count: 0 }),
+    ])
+    await refreshPromise
+
+    const after = useAppWorkspaceStore.getState()
+    expect(after.conversations.map((c) => c.id)).toEqual([1, 2, 4])
+    // Detached ask 2 is cleared from parentByConversationId; surviving child 3
+    // and mid-flight child 6 stay linked; deleted pre-refresh child 5 is pruned.
+    expect(after.parentByConversationId.has(2)).toBe(false)
+    expect(after.parentByConversationId.get(3)).toBe(1)
+    expect(after.parentByConversationId.has(5)).toBe(false)
+    expect(after.parentByConversationId.get(6)).toBe(4)
   })
 })
 

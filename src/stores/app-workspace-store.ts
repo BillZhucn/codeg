@@ -111,8 +111,10 @@ export interface AppWorkspaceStoreState {
   applyConversationUpsert: (summary: DbConversationSummary) => void
   applyConversationRemove: (id: number) => void
   recordConversationParents: (
-    summaries: readonly Pick<DbConversationSummary, "id" | "parent_id">[]
+    summaries: readonly Pick<DbConversationSummary, "id" | "parent_id">[],
+    reconcileParent?: { parentId: number; seqAtRequest: number }
   ) => void
+  getParentMutationSeq: () => number
   getBranch: (folderId: number) => string | null | undefined
   setBranch: (folderId: number, branch: string | null) => void
   /** Equality-guarded merge of one folder's polled HEAD into branches/gitHeads. */
@@ -200,6 +202,8 @@ function withConversations(conversations: DbConversationSummary[]) {
 }
 
 const MAX_PARENT_CHAIN_HOPS = 32
+const parentLinkSeq = new Map<number, number>()
+let parentMutationSeq = 0
 
 function resolveAncestorRootId(
   startId: number,
@@ -438,9 +442,64 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
 
     refreshConversations: async () => {
       set({ conversationsLoading: true })
+      const seqAtRequest = parentMutationSeq
       try {
-        const list = await listAllConversations()
-        set({ ...withConversations(list), conversationsError: null })
+        const rawList = await listAllConversations()
+        const prevParents = get().parentByConversationId
+        let nextParents = prevParents
+        const liveRootIds = new Set<number>()
+        const liveRootsWithChildren = new Set<number>()
+        for (const c of rawList) {
+          if (deletedIds.has(c.id)) continue
+          // A child re-attached AFTER `listAllConversations()` started stays a
+          // child; otherwise the snapshot is authoritative for root promotion.
+          if (
+            prevParents.has(c.id) &&
+            (parentLinkSeq.get(c.id) ?? 0) > seqAtRequest
+          ) {
+            continue
+          }
+          liveRootIds.add(c.id)
+          if (c.child_count > 0) liveRootsWithChildren.add(c.id)
+        }
+        if (prevParents.size > 0) {
+          let candidate: Map<number, number> | null = null
+          for (const [childId, parentId] of prevParents) {
+            if ((parentLinkSeq.get(childId) ?? 0) > seqAtRequest) continue
+            if (
+              deletedIds.has(childId) ||
+              deletedIds.has(parentId) ||
+              liveRootIds.has(childId)
+            ) {
+              candidate = candidate ?? new Map(prevParents)
+              candidate.delete(childId)
+              parentLinkSeq.delete(childId)
+            }
+          }
+          const working = candidate ?? prevParents
+          for (const childId of Array.from(working.keys())) {
+            if ((parentLinkSeq.get(childId) ?? 0) > seqAtRequest) continue
+            if (
+              resolveAncestorRootId(childId, working, liveRootsWithChildren) ===
+              null
+            ) {
+              candidate = candidate ?? new Map(working)
+              candidate.delete(childId)
+              parentLinkSeq.delete(childId)
+            }
+          }
+          if (candidate) nextParents = candidate
+        }
+        const list = rawList.filter(
+          (c) => !deletedIds.has(c.id) && !nextParents.has(c.id)
+        )
+        set({
+          ...(nextParents !== prevParents
+            ? { parentByConversationId: nextParents }
+            : {}),
+          ...withConversations(list),
+          conversationsError: null,
+        })
       } catch (err) {
         set({ conversationsError: toErrorMessage(err) })
       } finally {
@@ -539,6 +598,8 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     applyConversationUpsert: (summary) => {
       if (deletedIds.has(summary.id)) return
       if (summary.parent_id != null) {
+        parentMutationSeq += 1
+        parentLinkSeq.set(summary.id, parentMutationSeq)
         const prevParents = get().parentByConversationId
         let nextParents = prevParents
         if (prevParents.get(summary.id) !== summary.parent_id) {
@@ -589,6 +650,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       if (prevParents.has(summary.id)) {
         const nextParents = new Map(prevParents)
         nextParents.delete(summary.id)
+        parentLinkSeq.delete(summary.id)
         parentPatch = { parentByConversationId: nextParents }
       }
       // The personal agent's own sessions live on its page, never in the
@@ -630,6 +692,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       if (prevParents.has(id)) {
         nextParents = new Map(prevParents)
         nextParents.delete(id)
+        parentLinkSeq.delete(id)
       }
       const prev = get().conversations
       const idx = prev.findIndex((c) => c.id === id)
@@ -645,13 +708,52 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       })
     },
 
-    recordConversationParents: (summaries) => {
-      if (summaries.length === 0) return
+    recordConversationParents: (summaries, reconcileParent) => {
+      if (summaries.length === 0 && !reconcileParent) return
       const prevParents = get().parentByConversationId
       let nextParents: Map<number, number> | null = null
+      if (reconcileParent && prevParents.size > 0) {
+        const liveChildIds = new Set(
+          summaries
+            .filter((s) => !deletedIds.has(s.id) && s.parent_id != null)
+            .map((s) => s.id)
+        )
+        const dropped = new Set<number>()
+        for (const [childId, pid] of prevParents) {
+          if (
+            pid === reconcileParent.parentId &&
+            !liveChildIds.has(childId) &&
+            (parentLinkSeq.get(childId) ?? 0) <= reconcileParent.seqAtRequest
+          ) {
+            nextParents = nextParents ?? new Map(prevParents)
+            nextParents.delete(childId)
+            parentLinkSeq.delete(childId)
+            dropped.add(childId)
+          }
+        }
+        if (dropped.size > 0 && nextParents) {
+          let progressed = true
+          while (progressed) {
+            progressed = false
+            for (const [cid, pid] of Array.from(nextParents.entries())) {
+              if (
+                dropped.has(pid) &&
+                (parentLinkSeq.get(cid) ?? 0) <= reconcileParent.seqAtRequest
+              ) {
+                nextParents.delete(cid)
+                parentLinkSeq.delete(cid)
+                dropped.add(cid)
+                progressed = true
+              }
+            }
+          }
+        }
+      }
       for (const s of summaries) {
         if (deletedIds.has(s.id)) continue
         if (s.parent_id != null) {
+          parentMutationSeq += 1
+          parentLinkSeq.set(s.id, parentMutationSeq)
           if ((nextParents ?? prevParents).get(s.id) !== s.parent_id) {
             nextParents = nextParents ?? new Map(prevParents)
             nextParents.set(s.id, s.parent_id)
@@ -659,10 +761,13 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
         } else if ((nextParents ?? prevParents).has(s.id)) {
           nextParents = nextParents ?? new Map(prevParents)
           nextParents.delete(s.id)
+          parentLinkSeq.delete(s.id)
         }
       }
       if (nextParents) set({ parentByConversationId: nextParents })
     },
+
+    getParentMutationSeq: () => parentMutationSeq,
 
     getBranch: (folderId) => get().branches.get(folderId),
 
@@ -1084,9 +1189,11 @@ export function resetAppWorkspaceStore() {
   // today (the backend-identity guard never fires); a real in-place backend switch
   // would need per-store fetch epochs. See `RemoteConnectionGate`.
   deletedIds.clear()
+  parentLinkSeq.clear()
   removedFolderSeq.clear()
   deletedGroupSeq.clear()
   gitHeadInFlight.clear()
+  parentMutationSeq = 0
   folderMutationSeq = 0
   folderFetchSeq = 0
   lastAppliedFolderFetch = 0

@@ -2400,6 +2400,9 @@ export function SidebarConversationList({
       return next
     })
     try {
+      const seqAtRequest = useAppWorkspaceStore
+        .getState()
+        .getParentMutationSeq()
       const fetched = await listChildConversations(id)
       const filterLiveFetched = (items: readonly DbConversationSummary[]) => {
         if (items.length === 0) return []
@@ -2414,11 +2417,12 @@ export function SidebarConversationList({
         )
       }
       const initialLiveFetched = filterLiveFetched(fetched)
-      if (initialLiveFetched.length > 0) {
-        useAppWorkspaceStore
-          .getState()
-          .recordConversationParents(initialLiveFetched)
-      }
+      useAppWorkspaceStore
+        .getState()
+        .recordConversationParents(initialLiveFetched, {
+          parentId: id,
+          seqAtRequest,
+        })
       setChildrenByParent((prev) => {
         // Drop any child tombstoned while the fetch was in flight — a stale
         // snapshot can still contain a since-deleted child (list_children
