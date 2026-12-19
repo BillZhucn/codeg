@@ -3191,17 +3191,20 @@ function reducer(
       // next reply some other round's stats, so the batch is re-anchored on
       // the transcript just loaded (`recaptureBatchStart`). A batch left with
       // nothing at all is captured afresh by its next send anyway.
+      const hasSurvivingBatchTurns =
+        nextSession.localTurns.length > 0 ||
+        nextSession.optimisticTurns.length > 0
       if (
         nextSession.localTurns.length < current.localTurns.length ||
         current.rebaseBatchOnNextLoad ||
         (action.reanchorRemainingLocalTurns === true &&
-          nextSession.localTurns.length > 0 &&
+          hasSurvivingBatchTurns &&
           nextSession.detail !== null)
       ) {
         const reanchorTail =
           action.reanchorRemainingLocalTurns === true &&
           !current.rebaseBatchOnNextLoad &&
-          nextSession.localTurns.length > 0 &&
+          hasSurvivingBatchTurns &&
           nextSession.detail !== null
         nextSession.rebaseBatchOnNextLoad = false
         nextSession.pendingDropLiveTurnIds = undefined

@@ -2404,4 +2404,96 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       "agy-2",
     ])
   })
+
+  it("reanchors an optimistic-only survivor when retiring the last local round against an unstamped parser-id prompt", async () => {
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const firstDiskTurns = [
+      ...initialHistory,
+      makeTurn("agy-1-user", "user", "p1", 2),
+      makeTurn("agy-1", "assistant", "r1", 3),
+      makeTurn("agy-bg-1", "assistant", "background update", 3.5),
+      makeTurn("agy-2-user", "user", "p2", 4),
+      makeTurn("agy-2", "assistant", "r2", 5),
+    ]
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns: [
+        makeTurn("opt-1", "user", "p1", 2),
+        makeTurn("live-42-1", "assistant", "r1", 3),
+      ],
+      optimisticTurns: [makeTurn("opt-2", "user", "p2", 4)],
+      liveMessage: {
+        id: "live-42-2",
+        role: "assistant",
+        content: [{ type: "text", text: "r2" }],
+        startedAt: 1_700_000_005_000,
+      },
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet.mockResolvedValueOnce(
+      detailWithTurns(firstDiskTurns, {
+        turns_offset: 0,
+        turns_total: 7,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      })
+    )
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.optimisticTurns.map((t) => t.id)).toEqual(["opt-2"])
+    expect(session()?.batchBoundaryIndex).toBe(5)
+
+    actions().completeTurn(CID, {
+      id: "live-42-2",
+      role: "assistant",
+      content: [{ type: "text", text: "r2" }],
+      startedAt: 1_700_000_005_000,
+    })
+    actions().markOutOfTurnContent(CID)
+    mockGet.mockResolvedValueOnce(
+      detailWithTurns(
+        [
+          ...firstDiskTurns,
+          makeTurn("agy-bg-2", "assistant", "second background update", 6),
+        ],
+        {
+          turns_offset: 0,
+          turns_total: 8,
+          prefix_hash: "cbf29ce484222325",
+          in_flight_user_turn_id: null,
+        }
+      )
+    )
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "agy-1-user",
+      "agy-1",
+      "agy-bg-1",
+      "agy-2-user",
+      "agy-2",
+      "agy-bg-2",
+    ])
+  })
 })
