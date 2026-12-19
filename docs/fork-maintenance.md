@@ -1,0 +1,128 @@
+# Codeg 个人维护版手册（BillZhucn/codeg）
+
+本文档承接根目录 `AGENTS.md` 中精简拆出的完整维护细则、命令清单与定制模块索引，按需在执行 PR、发版、上游同步或修改 Fork 定制模块时查阅。
+
+## 1. 仓库、分支拓扑与多智能体 Worktree 并发
+
+- **单工作区约定**：所有构建、调试均在当前克隆目录执行，多任务并发时在同级目录创建临时 git worktree，不要在用户主目录下另建散落副本。
+- **远端仓库**：
+  - `origin`：`https://github.com/BillZhucn/codeg.git`（个人集成主线为 **`fork/personal`**，本地已将 `origin/HEAD` 指向 `fork/personal`）。
+  - `upstream`：`https://github.com/spacering-net/codeg.git`（上游参考分支为 `upstream/main`）。
+- **主线保护约定**：个人改造统一合入 `fork/personal`，**绝不**直接向个人分支 `main` 提交/推送个人定制内容（`main` 仅作上游镜像参考）；禁止未经 PR 直接向 `fork/personal` 推送功能代码。
+- **多智能体并发与 Worktree**：主工作目录忙碌或需要多智能体并行开发时，在同级目录使用：
+  ```bash
+  git worktree add ../codeg-wt/<topic> -b fork/<type>-<topic> origin/fork/personal
+  ```
+  或通过封装命令创建：
+  ```bash
+  node scripts/fork-pr-workflow.mjs worktree-add <topic> fork/<type>-<topic>
+  ```
+  合入后及时执行 `git worktree remove ../codeg-wt/<topic>`（或通过 `sync --remove-worktree <topic>`）并清理对应的临时目录与关闭文件夹记录。若主工作区正被其他会话占用或有未提交改动，仅清理自己的临时 worktree 与本地已合入分支，切勿切换或覆盖主工作区。
+
+## 2. PR 全生命周期与先审后测闭环
+
+### 2.1 分支命名与 PR 模板
+
+- 所有新功能、Bug 修复与上游同步均应从 `origin/fork/personal` 拉取短生命周期主题分支，命名：`fork/feat-<topic>`、`fork/fix-<topic>`、`fork/sync-upstream-vX.Y.0`。
+- 通过 **Pull Request → `fork/personal`** 合入并等待 `.github/workflows/fork-test.yml` 全部通过后再 Merge/Squash（其中 `Frontend checks (Linux)` 覆盖前端检查，门禁 `Rust checks (Linux)` 汇总上游同等覆盖度的 **Linux + Windows** 6 单元 Rust 矩阵 `desktop` / `server` / `crates`，仅跳过 macOS）。
+- 创建 PR 时统一使用 `.github/pull_request_template.md`，填写面向用户的中文摘要、技术改动明细、验证测试清单以及 AI 协作信息（**Agent 工具**与**使用模型**；已在 PR 评论区体现的 Codex 审查状态无需在正文中重复罗列）。
+
+### 2.2 先审后测闭环（Draft Review → Ready CI，CI 失败回退重审）
+
+1. 所有 PR 默认先通过 `node scripts/fork-pr-workflow.mjs create ...` 以 **Draft PR** 创建（`.github/workflows/fork-test.yml` 在 Draft 阶段仅运行秒级 `Fork metadata & guardrails (Draft)` 校验，跳过耗时前端构建与 6 单元 Rust 编译）。
+2. 创建后立即调用 `node scripts/fork-pr-workflow.mjs review <pr>` 触发 `@codex review`。
+3. 若 Codex 提出审查意见，直接在 Draft 阶段完成本地修复与轻量检查、单次提交推送并再次 `review <pr>`，直至最新 `HEAD` 上 `codexClean === true` 且通过 `resolve <pr> --all` 清空全部未解决线程。
+4. 调用 `node scripts/fork-pr-workflow.mjs ready <pr>` 转为 **Ready for review**，仅触发一次完整 CI。
+5. 若 Ready 后 CI 失败，先执行 `draft <pr>` 退回 Draft（除非确认为纯 runner 偶发故障且无需改代码，可调用 `rerun-failed <pr>`），本地修复并推送后重新走完 `review <pr>` 与线程归零，再转 Ready 运行一次完整 CI；避免在审查收敛前反复取消或浪费 CI 计算资源。
+
+### 2.3 单命令封装清单与防篡改授权规则
+
+- 日常 PR 全生命周期操作**必须**拆分为单条无串联命令（禁止 `;`、`|`、`&`、`$(...)`、`$LASTEXITCODE` 或散落临时脚本）：
+  - `node scripts/fork-pr-workflow.mjs status [--dir <dir>]` — 检查仓库/worktree 与提交身份
+  - `node scripts/fork-pr-workflow.mjs branch <branch>` — 从 `origin/fork/personal` 拉取 `fork/*` 分支
+  - `node scripts/fork-pr-workflow.mjs worktree-add <topic> <branch>` — 创建同级 `../codeg-wt/<topic>` worktree
+  - `node scripts/fork-pr-workflow.mjs commit (--message <msg> | --message-file <path>) (--all-modified | --files <path...>) [--dir <dir>]` — 校验身份后提交
+  - `node scripts/fork-pr-workflow.mjs push [--dir <dir>] [branch]` — 非强推主题分支并核验 `noreply` 历史
+  - `node scripts/fork-pr-workflow.mjs create --title <title> --body-file <path> [--head <branch>] [--dir <dir>] [--ready]` — 创建 PR（默认 Draft）
+  - `node scripts/fork-pr-workflow.mjs poll <pr>` — 拉取 CI、`codex-review-state:v1` 与未解决线程
+  - `node scripts/fork-pr-workflow.mjs review <pr> [--force]` — 同一 `HEAD` 最多触发一次 `@codex review`
+  - `node scripts/fork-pr-workflow.mjs resolve <pr> (--all | <threadId...>)` — 通过 GraphQL 解决 PR 审查线程
+  - `node scripts/fork-pr-workflow.mjs ready <pr> [--skip-review-check]` — 转为 Ready 触发完整 CI
+  - `node scripts/fork-pr-workflow.mjs draft <pr>` — 退回 Draft 以便修复重审
+  - `node scripts/fork-pr-workflow.mjs rerun-failed <pr>` — 重跑当前 `HEAD` 失败的 CI 任务
+  - `node scripts/fork-pr-workflow.mjs merge <pr>` — 门禁全绿后 Squash Merge 并删远端分支
+  - `node scripts/fork-pr-workflow.mjs sync [--remove-worktree <topic>] [--delete-branch <branch>] [--pr <pr>]` — 在干净主仓库同步 `fork/personal` 并清理 worktree/本地分支
+- **`upstream` 祖先提交豁免**：`push` 会在校验本地维护者 `noreply` 提交身份时自动豁免经 `upstream`（`spacering-net/codeg`）核验的上游祖先提交，以兼容 `fork/sync-upstream-*` 同步分支。
+- **防篡改授权规则**：**禁止**在工作区 Allow 列表中放行工作区内可写的 `command(node scripts/fork-pr-workflow.mjs)`；如需免确认执行，应由维护者在 PR 合入后手动将 `scripts/fork-pr-workflow.mjs` 与 `scripts/with-fork-gh.mjs` 复制到工作区之外的受信任目录（可选设只读），并在工作区 Allow 规则中**仅**放行 `command(node <trusted-tools-dir>/fork-pr-workflow.mjs)`（脚本会自动识别 `cwd`、核验 `origin` 指向 `BillZhucn/codeg` 并禁用工作区本地 git hooks 与 `fsmonitor`）。
+
+### 2.4 Codex 自动代码审查、自动合入与暂停边界
+
+- **强制审查门禁**：`BillZhucn/codeg` 已接入 **`chatgpt-codex-connector[bot]`**。Draft PR 创建或后续修复提交推送后均应通过 `node scripts/fork-pr-workflow.mjs review <pr>` 触发 `@codex review`；**同一 `HEAD` commit 最多触发一次**（脚本默认会拦截已有请求、正在 `running` 或已 `completed` 的同一提交，避免堆积重复审查）。
+- **合入门禁判定**：合入 `fork/personal` 前，必须通过 `node scripts/fork-pr-workflow.mjs poll <pr>` 核查 `gate.readyToMerge === true`，要求：
+  1. 最新 `HEAD` commit 上 `codex-review-state:v1` 达到 `"status":"completed"` 且 `has_unresolved_findings: false`；
+  2. `Frontend checks (Linux)` 与 `Rust checks (Linux)` 严格为 `success` 而非 `skipped`；
+  3. 全部 Review Thread 已通过 `resolve <pr> --all` 归零（已由 GitHub Ruleset `Protect fork/personal` 的 `required_review_thread_resolution` 强制门禁）。
+- **默认自动追踪闭环**：除非用户明确要求仅创建 Draft 或在合入前停下来确认，智能体在创建 PR 后，**必须留在当前任务内持续主动追踪直至合入并完成收尾，不得在建完 PR 后停手询问用户是否继续跟进**。
+- **定时唤醒红线（Tool-Result-Gated `schedule`）**：**严禁**在未调用 `schedule` 工具并拿到返回的 `task-XXX` ID 前输出“已设 X 分钟定时器 / X 分钟后再看 / 稍后继续核查”等等待话术；每次等待追踪前必须**先**调用 `schedule` 工具，并在回执中明确引用本次返回的 `task-XXX` ID，随后立即结束当前回合等待系统唤醒。
+- **排队与卡顿退避**：若 Codex 审查看似排队或卡顿（无 👀 响应或 `codex-review-state:v1` 未更新），**严禁**重复评论 `@codex review` 或反复切换 Draft/Ready 堆叠 `ready_for_review` 请求（积压恢复后会连发多轮冗余审查）；应通过 `schedule` 退避轮询（例如间隔 3–5 分钟，最多 2–3 轮），仍无响应则暂停并向用户汇报，仅在用户显式指示时才允许使用 `review <pr> --force`。
+- **自动合入与清理**：当 `gate.readyToMerge === true` 时，执行 `node scripts/fork-pr-workflow.mjs merge <pr>` 完成 Squash Merge 并删除远端分支；随后执行 `node scripts/fork-pr-workflow.mjs sync [--remove-worktree <topic>] --delete-branch <branch> --pr <pr>` 在干净主仓库同步 `fork/personal` 并清理临时 worktree/本地分支，确认全程未改动本机全局 `gh` 活跃账号。
+- **暂停交由用户拍板的边界**：仅当遇到需要用户决定的产品/交互/架构歧义、合并冲突涉及他人未预期改动、超出原任务范围的高风险变更，或 CI/权限/外部审查连续异常无法自动恢复时，暂停并向用户汇报；**打发版标签（`v0.56.x`）、触发发版流程以及升级或重启宿主 `codeg.exe` 始终需要用户显式指令，不在自动合入范围内**。
+
+## 3. 发版流程与中文通俗版 `FORK_CHANGELOG.md`
+
+- **日常开发与发版解耦**：普通功能/修复 PR **不要顺手递增版本号**，避免并发 PR 在 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 与 `FORK_CHANGELOG.md` 上互相冲突。
+- **发版步骤**：仅在准备发布新版本时统一执行发版变更——运行 `node scripts/bump-fork-version.mjs <0.56.x>` 同步三处版本文件与 `Cargo.lock` 中全部 workspace crate，并在 `FORK_CHANGELOG.md` 中补充该版本说明；脚本会自动调用 `node scripts/verify-fork-metadata.mjs` 校验 10 种语言包与元数据一致性。合入 `fork/personal` 后，在用户显式指示下再推送 `v0.56.x` 标签触发 `.github/workflows/fork-release.yml` 构建 Windows x64 NSIS 安装包并归档至仓库根目录下未追踪的 `dist/` 目录（`dist/` 与二进制安装包不纳入 Git）。
+- **中文通俗版发版说明**：新增的 `FORK_CHANGELOG.md` 条目应以普通用户看得懂的中文分节撰写（如 `### ✨ 新增功能`、`### 🐛 问题修复`、`### ⚡ 体验与性能优化`），结合对应 PR 摘要说明对实际使用体验的影响并附带 `(#PR)` 编号，避免在发版说明中堆砌内部函数名或源码路径（技术细节保留在 PR 与 commit 中）。
+
+## 4. Git 身份核验与多 `gh` 账号并发隔离
+
+- **提交作者/提交者核验**：执行提交、改写历史或打标签前，**必须**检查当前仓库/worktree 生效身份：
+  ```bash
+  git var GIT_AUTHOR_IDENT
+  git var GIT_COMMITTER_IDENT
+  ```
+  确认作者与提交者归属当前仓库维护者（使用 GitHub 官方 `noreply` 隐私邮箱，禁止提交私人邮箱；若派遣子智能体写入代码，必须将该项核验显式写入子智能体任务说明）。
+- **多 `gh` 账号并发隔离（严禁 `gh auth switch`）**：多个智能体会话可能并发操作本仓库。**严禁**调用 `gh auth switch` 修改全局活跃账号（避免与并行会话或其他仓库产生竞态串号）；所有面向 `BillZhucn/codeg` 的日常 PR 操作应优先使用 `node scripts/fork-pr-workflow.mjs <subcommand> ...`，其它定制 `gh`/`git` 写操作必须统一通过 `node scripts/with-fork-gh.mjs <gh|git> ...` 以单次子进程环境变量 `GH_TOKEN` 注入仓库归属账号凭据执行（执行 `git` 时自动通过 `-c credential.helper= -c "credential.helper=!gh auth git-credential"` 覆盖凭据链，全程不改动本机全局 `gh` 配置、不向终端打印任何 token）。
+
+## 5. Windows 终端、沙盒兼容与宿主保护
+
+- **避免沙盒内嵌套 `pwsh`**：Windows 商店/应用别名 `WindowsApps\pwsh.exe`（App Execution Alias）在 Windows 沙盒（Codex / Antigravity）内会被拒绝访问（`The file cannot be accessed by the system`）。因此，**单条原生二进制命令（`git`、`node`、`rg`、`python` 等）应直接调用原二进制，不要在沙盒内额外嵌套 `pwsh` 包装或把多条命令揉进超长 `-Command { ... }` 块**，以免反复触发宿主提权弹窗并破坏前缀免审批匹配。
+- **PowerShell 脚本与 UTF-8 无 BOM**：仅在确实需要运行 PowerShell 脚本时使用 PowerShell 7（`pwsh -NoLogo -NoProfile`），不要调用 Windows PowerShell 5.1（`powershell.exe`）或 `cmd.exe`；读写文件或管道传输非 ASCII 文本时保持 UTF-8 无 BOM（`-Encoding utf8NoBOM`、`[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`、`PYTHONIOENCODING=utf-8`）。
+- **宿主进程与当前会话保护**：**严禁智能体强杀正在运行的 `codeg.exe` 进程、严禁在回合进行中断开或移动当前正在执行本任务的宿主会话，也严禁智能体代为触发客户端升级或重启**；用户本人可在确认重要会话空闲后，通过客户端内带活跃会话确认保护的「重启以更新」或手动运行本地构建或下载的安装包完成升级。
+- **沙盒与 GUI 约束**：无论何时**智能体均禁止私自启动 Windows 沙盒或弹出 GUI 窗口**。
+
+## 6. 后台磁盘 I/O 与 SQLite 访问细则
+
+- **`auto_sync` 单遍全量同步与收敛零写入**：`src-tauri/src/auto_sync.rs` 必须调用 `import_service::collect_all_local_summaries_once` 与 `auto_sync_summaries_for_folders`，严禁按已打开 folder 循环调用 `import_local_conversations_core` 或 `list_conversations`；已收敛行不得触发 SQLite 写入或 `token_usage_sync` 失效。
+- **历史 SQLite 解析器锁定与指纹缓存**：`src-tauri/crates/codeg-history/src/parsers/` 下所有基于 `rusqlite` 的会话解析器必须使用 `summary_cache::get_or_parse_sqlite_with_companions` 缓存摘要（`SqliteHeaderFingerprint`），并通过 `sqlite_ro::with_read_tx`（持 `BEGIN DEFERRED` 读事务 + 显式错误传播）读取；**严禁**对活跃或可能存在未恢复 `-journal` 的数据库使用 `immutable=1`；`sqlite_ro::open_snapshot` 必须保持无活动事务以兼容 `PRAGMA data_version` 轮询；表探测必须使用 `SELECT 1 FROM <table> LIMIT 1`，禁止 `SELECT count(*)` 全表扫描。
+- **周期性文件写入幂等**：定时任务或启动链路触发的本地脚本/配置写入（如 `git_credential::create_credential_helper_script`）必须在内容未变化时跳过 `fs::write` 与权限修改。
+- **自动化回归门禁**：涉及解析器、`auto_sync`、`import_service`、CI 工作流或上游同步的改动，合入前必须在本地与 CI 中通过 `node scripts/verify-disk-io-guardrails.mjs` 与 `node --test scripts/verify-disk-io-guardrails.test.mjs`。
+
+## 7. 本地轻量检查与远程 CI 分工清单
+
+- **禁止把本机当 CI（保护本机 SSD）**：**严禁**在本机通过 WSL2 / Docker 容器或宿主机执行全量多模式 Rust 编译、全矩阵 `cargo test` / `cargo clippy`、`pnpm build` 静态导出全量构建，以防高频重编译与虚拟磁盘写放大损耗本机 SSD。
+- **本地仅允许低 I/O 轻量检查**：
+  - **元数据、指令体积与磁盘 I/O 守卫（必跑，秒级）**：
+    - `node scripts/verify-fork-metadata.mjs`
+    - `node scripts/verify-disk-io-guardrails.mjs`
+    - `node --test scripts/verify-disk-io-guardrails.test.mjs`
+    - `node --test scripts/generate-fork-updater-manifest.test.mjs`
+    - `node --test scripts/with-fork-gh.test.mjs`
+    - `node --test scripts/fork-pr-workflow.test.mjs`
+  - **前端轻量检查（按改动范围执行）**：
+    - `pnpm lint .`、`pnpm browser:agent:check`、`pnpm browser:agent:types`
+    - 针对改动文件的定向 `vitest` 单测（如 `pnpm exec vitest run <test-file>`），无需在本地反复执行完整 `pnpm build`。
+  - **Rust 纯静态脚本检查（零编译）**：
+    - `bash src-tauri/scripts/check-crate-boundaries.sh`
+    - `python3 src-tauri/scripts/check_tracing_targets.py`
+    - Web handler 路由检查
+    - `bash scripts/test-superpowers-skill-layouts.sh`
+- **重型编译与全矩阵测试统一交由远程 CI**：完整前端静态导出构建（`pnpm build`）、全量前端单测，以及 `AGENTS.md`「代码检查与测试」中列出的 Linux + Windows 6 单元 Rust `desktop` / `server` / `crates` 编译、测试与 `clippy`，统一交由 GitHub Actions（`.github/workflows/fork-test.yml`）在 PR 转为 Ready 后执行，**不得**在本地整套复跑。
+
+## 8. Fork 定制模块速查表
+
+- **底栏多智能体额度胶囊**（`5h`/`7d` 窗口区分、Codex 订阅回退）：`src-tauri/crates/codeg-acp/src/usage_limits/`（`service.rs`、`sources/*.rs`）、`src/components/usage-limits/status-bar-summary.tsx`、`src/components/layout/status-bar.tsx`
+- **外部会话自动同步与 Codex 被动事件防虚高/自愈**：`src-tauri/src/auto_sync.rs`、`src-tauri/crates/codeg-core/src/db/service/import_service.rs`、`src-tauri/crates/codeg-core/src/db/service/conversation_service.rs`、`src-tauri/crates/codeg-core/src/git_credential.rs`、`src-tauri/crates/codeg-history/src/parsers/codex.rs`、`antigravity.rs`、`cursor.rs`、`sqlite_ro.rs`、`summary_cache.rs`
+- **会话详情「子智能体」统一分区与 Antigravity `run_workflow` 适配**：`src/lib/session-subagents.ts`、`src/components/layout/session-details-insights.tsx`、`src-tauri/crates/codeg-history/src/parsers/antigravity.rs`
+- **文件工作区按会话分组快关 & 左侧文件夹最近 5 条折叠预览**：`src/components/files/file-workspace-tab-bar.tsx`、`src/components/files/file-workspace-panel.tsx`、`src/components/conversations/sidebar-conversation-list.tsx`、`src/components/conversations/sidebar-conversation-grouping.ts`
+- **双源 GitHub 更新提醒、发版校验、PR 工作流封装与磁盘 I/O 守卫脚本**：`src-tauri/src/update/`、`scripts/verify-fork-metadata.mjs`、`scripts/verify-disk-io-guardrails.mjs`、`scripts/extract-fork-release-notes.mjs`、`scripts/with-fork-gh.mjs`、`scripts/fork-pr-workflow.mjs`、`scripts/fork-pr-workflow.test.mjs`、`FORK_CHANGELOG.md`
