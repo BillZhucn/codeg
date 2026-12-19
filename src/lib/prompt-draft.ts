@@ -1,3 +1,4 @@
+import { referenceToMarkdown } from "@/components/chat/composer/reference-text"
 import type {
   AdaptedContentPart,
   UserImageDisplay,
@@ -72,19 +73,146 @@ export function getPromptDraftDisplayText(
   return trimmed || attachedResourcesFallback
 }
 
+const CONTEXT_BLOCK_RE =
+  /(?:\r?\n)*<context ref="([^"\r\n]*)">\r?\n(?:(?:(?!<context ref=")[\s\S])*?\r?\n)?<\/context>/g
+
+const FENCE_RE = /^ {0,3}(?:```|~~~)/gm
+
+function insideFence(text: string, index: number): boolean {
+  let fences = 0
+  FENCE_RE.lastIndex = 0
+  for (const match of text.matchAll(FENCE_RE)) {
+    if ((match.index ?? 0) >= index) break
+    fences += 1
+  }
+  return fences % 2 === 1
+}
+
+function projectPromptDraftTextBlocks(draft: PromptDraft): string[] {
+  const out: string[] = []
+  for (const block of draft.blocks) {
+    if (block.type === "text") {
+      out.push(block.text)
+    } else if (block.type === "image" || isImageResourceBlock(block)) {
+      continue
+    } else if (block.type === "resource") {
+      if (
+        typeof block.text === "string" &&
+        block.text.length > 0 &&
+        block.uri.length > 0 &&
+        !/["\r\n]/.test(block.uri)
+      ) {
+        out.push(`${block.uri}\n<context ref="${block.uri}">\n\n</context>`)
+      } else {
+        out.push(
+          block.uri
+            ? referenceToMarkdown({
+                refType: "file",
+                id: block.uri,
+                label: block.uri,
+                uri: block.uri,
+              })
+            : "[]()"
+        )
+      }
+    } else if (block.type === "resource_link") {
+      out.push(
+        block.uri
+          ? referenceToMarkdown({
+              refType: "file",
+              id: block.name,
+              label: block.name,
+              uri: block.uri,
+            })
+          : `[${block.name}]()`
+      )
+    }
+  }
+  return out
+}
+
 /**
- * The actual prose sent on the wire for `draft` (joined from `draft.blocks`
- * text entries, whitespace-normalized), excluding display-only placeholders
- * such as `"Attached 1 attachment"` on image-only sends or synthetic
- * `codeg://embedded/...` display links.
+ * Normalize text blocks and embedded `<context ref="...">` blocks into a
+ * shared `{ text, resources }` prompt signature.
+ *
+ * Strips non-fenced `<context ref="...">...</context>` blocks (plus their
+ * stand-in URI, whether glued immediately before the block as codex-acp
+ * emits or placed in its own standalone text block) so ACP-native drafts and
+ * persisted parser projections compare equal.
  */
-export function getPromptDraftWireText(draft: PromptDraft): string {
-  return draft.blocks
-    .flatMap((block) => (block.type === "text" ? [block.text] : []))
-    .join("\n")
-    .split(/\s+/)
-    .filter(Boolean)
-    .join(" ")
+export function normalizePromptTextAndResources(
+  textBlocks: readonly string[]
+): { text: string; resources: string[] } {
+  const resources: string[] = []
+  const standInCounts = new Map<string, number>()
+
+  for (const rawText of textBlocks) {
+    let cursor = 0
+    CONTEXT_BLOCK_RE.lastIndex = 0
+    for (const match of rawText.matchAll(CONTEXT_BLOCK_RE)) {
+      const start = match.index ?? cursor
+      const ref = (match[1] ?? "").trim()
+      if (!ref || insideFence(rawText, start)) continue
+      resources.push(ref)
+      // A stand-in glued immediately before `<context>` inside the same text
+      // block is paired locally in pass 2, so only unglued blocks claim a
+      // separate standalone stand-in block.
+      if (!rawText.slice(cursor, start).trimEnd().endsWith(ref)) {
+        standInCounts.set(ref, (standInCounts.get(ref) ?? 0) + 1)
+      }
+      cursor = start + match[0].length
+    }
+  }
+
+  const remaining: string[] = []
+  for (const rawText of textBlocks) {
+    const trimmed = rawText.trim()
+    const standInCount = standInCounts.get(trimmed) ?? 0
+    if (standInCount > 0) {
+      standInCounts.set(trimmed, standInCount - 1)
+      continue
+    }
+
+    let out = ""
+    let cursor = 0
+    CONTEXT_BLOCK_RE.lastIndex = 0
+    for (const match of rawText.matchAll(CONTEXT_BLOCK_RE)) {
+      const start = match.index ?? cursor
+      const ref = (match[1] ?? "").trim()
+      if (!ref || insideFence(rawText, start)) continue
+      let before = rawText.slice(cursor, start)
+      const beforeTrimmed = before.trimEnd()
+      if (beforeTrimmed.endsWith(ref)) {
+        before = beforeTrimmed.slice(0, beforeTrimmed.length - ref.length)
+        const count = standInCounts.get(ref) ?? 0
+        if (count > 0) {
+          standInCounts.set(ref, count - 1)
+        }
+      }
+      out += before
+      cursor = start + match[0].length
+    }
+    out += rawText.slice(cursor)
+    remaining.push(out)
+  }
+
+  return {
+    text: remaining.join("\n").split(/\s+/).filter(Boolean).join(" "),
+    resources,
+  }
+}
+
+/**
+ * The projected `{ text, resources }` sent on the wire for `draft` (mirroring
+ * `project_user_prompt_block` in `codeg-history`), excluding display-only
+ * placeholders such as `"Attached 1 attachment"` on image-only sends or
+ * synthetic `codeg://embedded/...` display links.
+ */
+export function getPromptDraftWireProjection(draft: PromptDraft): {
+  text: string
+  resources: string[]
+} {
+  return normalizePromptTextAndResources(projectPromptDraftTextBlocks(draft))
 }
 
 /**

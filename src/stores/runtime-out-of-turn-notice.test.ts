@@ -9,7 +9,10 @@
  * the pill standing — it is the user's only route back to that content.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { getPromptDraftWireText } from "@/lib/prompt-draft"
+import {
+  getPromptDraftWireProjection,
+  normalizePromptTextAndResources,
+} from "@/lib/prompt-draft"
 import type { DbConversationDetail, MessageTurn } from "@/lib/types"
 import {
   getTimelineTurns,
@@ -2506,17 +2509,17 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       uri: null,
     }
     expect(
-      getPromptDraftWireText({
+      getPromptDraftWireProjection({
         blocks: [imgBlock],
         displayText: "Attached 1 attachment",
       })
-    ).toBe("")
+    ).toEqual({ text: "", resources: [] })
     expect(
-      getPromptDraftWireText({
+      getPromptDraftWireProjection({
         blocks: [{ type: "text", text: "  hello\n\nworld  " }],
         displayText: "hello world",
       })
-    ).toBe("hello world")
+    ).toEqual({ text: "hello world", resources: [] })
 
     const initialHistory = [
       makeTurn("turn-0", "user", "first prompt", 0),
@@ -2678,6 +2681,233 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       "agy-bg-1",
       "agy-2-user",
       "agy-2",
+    ])
+  })
+
+  it("matches prompts with embedded text resources against persisted <context> projections", async () => {
+    const uri = "https://example.com/page"
+    const projection = getPromptDraftWireProjection({
+      blocks: [
+        { type: "text", text: "summarize this" },
+        {
+          type: "resource",
+          uri,
+          text: "Browser page snapshot\n```\n<div id='x'>hi</div>\n```",
+        },
+      ],
+      displayText: "summarize this [Page snapshot](codeg://embedded/1)",
+    })
+    expect(projection).toEqual({
+      text: "summarize this",
+      resources: [uri],
+    })
+    expect(
+      normalizePromptTextAndResources([
+        `summarize this${uri}\n<context ref="${uri}">\nBrowser page snapshot\n</context>`,
+      ])
+    ).toEqual(projection)
+    expect(
+      normalizePromptTextAndResources([
+        "summarize this",
+        uri,
+        `<context ref="${uri}">\nBrowser page snapshot\n</context>`,
+      ])
+    ).toEqual(projection)
+    expect(
+      normalizePromptTextAndResources([
+        uri,
+        `${uri}\n<context ref="${uri}">\nBrowser page snapshot\n</context>`,
+      ])
+    ).toEqual({ text: uri, resources: [uri] })
+
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const localPrompt: MessageTurn = {
+      id: "opt-1",
+      role: "user",
+      blocks: [
+        {
+          type: "text",
+          text: "summarize this [Page snapshot](codeg://embedded/1)",
+        },
+      ],
+      timestamp: new Date(1_700_000_002_000).toISOString(),
+      wire_prompt_text: projection.text,
+      wire_prompt_resources: projection.resources,
+    }
+    const persistedPrompt: MessageTurn = {
+      id: "acp-2-user",
+      role: "user",
+      blocks: [
+        { type: "text", text: "summarize this" },
+        {
+          type: "text",
+          text: `${uri}\n<context ref="${uri}">\nBrowser page snapshot\n</context>`,
+        },
+      ],
+      timestamp: new Date(1_700_000_002_000).toISOString(),
+    }
+    seed({
+      detail: detailWithTurns(initialHistory),
+      localTurns: [
+        localPrompt,
+        makeTurn("live-42-1", "assistant", "summary ready", 3),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet.mockResolvedValueOnce(
+      detailWithTurns([
+        ...initialHistory,
+        persistedPrompt,
+        makeTurn("acp-1", "assistant", "summary ready", 3),
+        makeTurn("acp-bg-1", "assistant", "swarm update", 4),
+      ])
+    )
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "acp-2-user",
+      "acp-1",
+      "acp-bg-1",
+    ])
+  })
+
+  it("matches and reanchors prompts carrying non-image blob resources projected as attachment markers", async () => {
+    const uri = "clipboard://doc.pdf-1"
+    const projection = getPromptDraftWireProjection({
+      blocks: [
+        {
+          type: "resource",
+          uri,
+          mime_type: "application/pdf",
+          blob: "JVBERi0=",
+        },
+        { type: "text", text: "review this" },
+      ],
+      displayText: "[doc.pdf](codeg://embedded/2) review this",
+    })
+    expect(projection).toEqual({
+      text: `[${uri}](${uri}) review this`,
+      resources: [],
+    })
+
+    let resolveFirst: (detail: DbConversationDetail) => void = () => {}
+    mockGet.mockImplementationOnce(
+      () =>
+        new Promise<DbConversationDetail>((resolve) => {
+          resolveFirst = resolve
+        })
+    )
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const localMidFetchPrompt: MessageTurn = {
+      id: "opt-2",
+      role: "user",
+      blocks: [
+        { type: "text", text: "[doc.pdf](codeg://embedded/2) review this" },
+      ],
+      timestamp: new Date(1_700_000_004_000).toISOString(),
+      wire_prompt_text: projection.text,
+    }
+    const persistedMidFetchPrompt: MessageTurn = {
+      id: "acp-2-user",
+      role: "user",
+      blocks: [
+        { type: "text", text: `[${uri}](${uri})` },
+        { type: "text", text: "review this" },
+      ],
+      timestamp: new Date(1_700_000_004_000).toISOString(),
+    }
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns: [
+        makeTurn("opt-1", "user", "p1", 2),
+        makeTurn("live-42-1", "assistant", "r1", 3),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+
+    const firstRequest = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    actions().appendOptimisticTurn(CID, localMidFetchPrompt, "tok-2")
+    actions().completeTurn(CID, {
+      id: "live-42-2",
+      role: "assistant",
+      content: [{ type: "text", text: "pdf reply" }],
+      startedAt: 1_700_000_005_000,
+    })
+
+    const firstDiskTurns = [
+      ...initialHistory,
+      makeTurn("acp-1-user", "user", "p1", 2),
+      makeTurn("acp-1", "assistant", "r1", 3),
+      makeTurn("acp-bg-1", "assistant", "background update", 3.5),
+      persistedMidFetchPrompt,
+    ]
+    resolveFirst(
+      detailWithTurns(firstDiskTurns, {
+        turns_offset: 0,
+        turns_total: 6,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      })
+    )
+    await firstRequest
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-2",
+      "live-42-live-42-2",
+    ])
+    expect(session()?.batchBoundaryIndex).toBe(5)
+
+    actions().markOutOfTurnContent(CID)
+    mockGet.mockResolvedValueOnce(
+      detailWithTurns(
+        [...firstDiskTurns, makeTurn("acp-2", "assistant", "pdf reply", 5)],
+        {
+          turns_offset: 0,
+          turns_total: 7,
+          prefix_hash: "cbf29ce484222325",
+          in_flight_user_turn_id: null,
+        }
+      )
+    )
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(session()?.localTurns).toEqual([])
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "acp-1-user",
+      "acp-1",
+      "acp-bg-1",
+      "acp-2-user",
+      "acp-2",
     ])
   })
 })

@@ -12,6 +12,7 @@ import {
 } from "@/lib/api"
 import type { InstanceId } from "@/lib/extensions/types.gen"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
+import { normalizePromptTextAndResources } from "@/lib/prompt-draft"
 import type {
   AgentExecutionStats,
   AgentTranscriptEntry,
@@ -2704,13 +2705,21 @@ function userTurnContentKey(turn: MessageTurn): string {
  * because `buildOptimisticUserTurnFromDraft` emits `[image..., text]` while
  * parsers (Antigravity, CodeBuddy, Codex, OpenCode) emit `[text, image...]`,
  * and parsers may drop empty text blocks. When `wire_prompt_text` is present
- * it takes precedence over visible `text` blocks so synthetic display
- * placeholders (e.g. `"Attached 1 attachment"` on image-only sends) do not
- * break matching.
+ * it takes precedence (paired with `wire_prompt_resources`) over visible `text`
+ * blocks so synthetic display placeholders (e.g. `"Attached 1 attachment"` on
+ * image-only sends or synthetic `codeg://embedded/...` links) and embedded
+ * text resources match the parser's `<context ref="...">` projection.
  */
 function canonicalPromptMatchKey(turn: MessageTurn): string {
-  const text =
-    turn.wire_prompt_text != null ? turn.wire_prompt_text : userTurnText(turn)
+  const projected =
+    turn.wire_prompt_text != null
+      ? {
+          text: turn.wire_prompt_text,
+          resources: turn.wire_prompt_resources ?? [],
+        }
+      : normalizePromptTextAndResources(
+          turn.blocks.flatMap((b) => (b.type === "text" ? [b.text] : []))
+        )
   const images: Array<{ i: string; d: string }> = []
   const other: ContentBlock[] = []
   for (const b of turn.blocks) {
@@ -2725,7 +2734,12 @@ function canonicalPromptMatchKey(turn: MessageTurn): string {
         break
     }
   }
-  return JSON.stringify({ t: text, i: images, o: other })
+  return JSON.stringify({
+    t: projected.text,
+    r: projected.resources,
+    i: images,
+    o: other,
+  })
 }
 
 function sameInstanceIds(
