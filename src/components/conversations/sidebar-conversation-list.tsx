@@ -2412,13 +2412,16 @@ export function SidebarConversationList({
         if (items.length === 0) return []
         const tomb = deletedChildIdsRef.current
         const seenRoots = rootIdsRef.current
-        const listedRoots = new Set(
-          useAppWorkspaceStore.getState().conversations.map((c) => c.id)
-        )
-        return items.filter(
-          (c) =>
-            !tomb.has(c.id) && !seenRoots.has(c.id) && !listedRoots.has(c.id)
-        )
+        const storeState = useAppWorkspaceStore.getState()
+        const listedRoots = new Set(storeState.conversations.map((c) => c.id))
+        const knownParents = storeState.parentByConversationId
+        return items.filter((c) => {
+          if (tomb.has(c.id) || seenRoots.has(c.id) || listedRoots.has(c.id)) {
+            return false
+          }
+          const currentParent = knownParents.get(c.id)
+          return currentParent === undefined || currentParent === id
+        })
       }
       const initialLiveFetched = filterLiveFetched(fetched)
       useAppWorkspaceStore

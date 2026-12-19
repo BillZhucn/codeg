@@ -205,6 +205,23 @@ const MAX_PARENT_CHAIN_HOPS = 32
 const parentLinkSeq = new Map<number, number>()
 let parentMutationSeq = 0
 
+function stampParentLinkMutation(
+  id: number,
+  activeParents: ReadonlyMap<number, number>
+): void {
+  parentMutationSeq += 1
+  parentLinkSeq.delete(id)
+  parentLinkSeq.set(id, parentMutationSeq)
+  if (parentLinkSeq.size > DELETED_TOMBSTONE_CAP) {
+    for (const key of parentLinkSeq.keys()) {
+      if (!activeParents.has(key)) {
+        parentLinkSeq.delete(key)
+        if (parentLinkSeq.size <= DELETED_TOMBSTONE_CAP) break
+      }
+    }
+  }
+}
+
 function resolveAncestorRootId(
   startId: number,
   parentByConversationId: ReadonlyMap<number, number>,
@@ -598,14 +615,13 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     applyConversationUpsert: (summary) => {
       if (deletedIds.has(summary.id)) return
       if (summary.parent_id != null) {
-        parentMutationSeq += 1
-        parentLinkSeq.set(summary.id, parentMutationSeq)
         const prevParents = get().parentByConversationId
         let nextParents = prevParents
         if (prevParents.get(summary.id) !== summary.parent_id) {
           nextParents = new Map(prevParents)
           nextParents.set(summary.id, summary.parent_id)
         }
+        stampParentLinkMutation(summary.id, nextParents)
         const prev = get().conversations
         let nextConvs = prev.some((c) => c.id === summary.id)
           ? prev.filter((c) => c.id !== summary.id)
@@ -650,7 +666,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       if (prevParents.has(summary.id)) {
         const nextParents = new Map(prevParents)
         nextParents.delete(summary.id)
-        parentLinkSeq.delete(summary.id)
+        stampParentLinkMutation(summary.id, nextParents)
         parentPatch = { parentByConversationId: nextParents }
       }
       // The personal agent's own sessions live on its page, never in the
@@ -692,7 +708,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       if (prevParents.has(id)) {
         nextParents = new Map(prevParents)
         nextParents.delete(id)
-        parentLinkSeq.delete(id)
+        stampParentLinkMutation(id, nextParents)
       }
       const prev = get().conversations
       const idx = prev.findIndex((c) => c.id === id)
@@ -751,17 +767,28 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       }
       for (const s of summaries) {
         if (deletedIds.has(s.id)) continue
+        if (
+          reconcileParent &&
+          (parentLinkSeq.get(s.id) ?? 0) > reconcileParent.seqAtRequest
+        ) {
+          continue
+        }
         if (s.parent_id != null) {
-          parentMutationSeq += 1
-          parentLinkSeq.set(s.id, parentMutationSeq)
           if ((nextParents ?? prevParents).get(s.id) !== s.parent_id) {
             nextParents = nextParents ?? new Map(prevParents)
             nextParents.set(s.id, s.parent_id)
           }
+          if (!reconcileParent) {
+            stampParentLinkMutation(s.id, nextParents ?? prevParents)
+          } else if (!parentLinkSeq.has(s.id)) {
+            parentLinkSeq.set(s.id, reconcileParent.seqAtRequest)
+          }
         } else if ((nextParents ?? prevParents).has(s.id)) {
           nextParents = nextParents ?? new Map(prevParents)
           nextParents.delete(s.id)
-          parentLinkSeq.delete(s.id)
+          if (!reconcileParent) {
+            stampParentLinkMutation(s.id, nextParents)
+          }
         }
       }
       if (nextParents) set({ parentByConversationId: nextParents })

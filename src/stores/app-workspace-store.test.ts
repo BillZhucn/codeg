@@ -219,6 +219,23 @@ describe("applyConversationUpsert — rows the sidebar doesn't list", () => {
     expect(after.parentByConversationId.get(3)).toBe(1)
     expect(after.parentByConversationId.has(5)).toBe(false)
     expect(after.parentByConversationId.get(6)).toBe(4)
+
+    // A stale per-parent child snapshot requested before an ask was detached
+    // and reattached under a different parent must not overwrite the newer link.
+    const seqBeforeMove = store.getParentMutationSeq()
+    store.applyConversationUpsert(
+      makeSummary({ id: 3, kind: "regular", parent_id: null })
+    )
+    store.applyConversationUpsert(
+      makeSummary({ id: 3, kind: "ask", parent_id: 4 })
+    )
+    store.recordConversationParents([{ id: 3, parent_id: 1 }], {
+      parentId: 1,
+      seqAtRequest: seqBeforeMove,
+    })
+    expect(useAppWorkspaceStore.getState().parentByConversationId.get(3)).toBe(
+      4
+    )
   })
 })
 
