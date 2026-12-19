@@ -799,10 +799,11 @@ fn teamwork_state_dir(cli_dir: &Path, sentinel_id: &str) -> PathBuf {
         .join("teamwork")
 }
 
-fn is_teamwork_agent_name(name: &str) -> bool {
+fn is_teamwork_sentinel_agent_name(name: &str) -> bool {
     let trimmed = name.trim();
     trimmed.eq_ignore_ascii_case("teamwork")
-        || (trimmed.len() >= 9 && trimmed.as_bytes()[..9].eq_ignore_ascii_case(b"teamwork_"))
+        || trimmed.eq_ignore_ascii_case("sentinel")
+        || trimmed.eq_ignore_ascii_case("teamwork_sentinel")
 }
 
 fn humanize_teamwork_agent_name(agent_name: &str, tier: &str) -> String {
@@ -1381,7 +1382,7 @@ fn inspect_step_for_teamwork_launch(step: &Step) -> (Option<(String, bool)>, boo
                 .and_then(|v| {
                     v.get("TypeName")
                         .and_then(serde_json::Value::as_str)
-                        .map(is_teamwork_agent_name)
+                        .map(is_teamwork_sentinel_agent_name)
                 })
                 .unwrap_or(false);
             return (Some((child_id.to_string(), is_tw_type)), false);
@@ -1957,22 +1958,28 @@ pub fn read_antigravity_teamwork_board(
     let mut sentinel_ids: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    if let Some(children) = graph.by_parent.get(session_id) {
-        for child in children {
-            if (is_teamwork_agent_name(&child.agent_name)
-                || teamwork_state_dir(cli_dir, &child.conversation_id).is_dir())
-                && seen.insert(child.conversation_id.clone())
-            {
-                sentinel_ids.push(child.conversation_id.clone());
+    let is_self_sentinel = teamwork_state_dir(cli_dir, session_id).is_dir()
+        || graph
+            .by_id
+            .get(session_id)
+            .is_some_and(|row| is_teamwork_sentinel_agent_name(&row.agent_name));
+
+    if is_self_sentinel {
+        seen.insert(session_id.to_string());
+        sentinel_ids.push(session_id.to_string());
+    } else {
+        if let Some(children) = graph.by_parent.get(session_id) {
+            for child in children {
+                if (is_teamwork_sentinel_agent_name(&child.agent_name)
+                    || teamwork_state_dir(cli_dir, &child.conversation_id).is_dir())
+                    && seen.insert(child.conversation_id.clone())
+                {
+                    sentinel_ids.push(child.conversation_id.clone());
+                }
             }
         }
-    }
 
-    if sentinel_ids.is_empty() {
-        if teamwork_state_dir(cli_dir, session_id).is_dir() {
-            seen.insert(session_id.to_string());
-            sentinel_ids.push(session_id.to_string());
-        } else if has_unclaimed_teamwork_state_dir(cli_dir, &graph) {
+        if has_unclaimed_teamwork_state_dir(cli_dir, &graph) {
             for launched_id in teamwork_trajectory_sentinels(cli_dir, session_id) {
                 if seen.insert(launched_id.clone()) {
                     sentinel_ids.push(launched_id);
@@ -10182,6 +10189,44 @@ mod tests {
             .map(|d| d.key.as_str())
             .collect();
         assert_eq!(doc_keys, vec!["briefing", "spec", "gate", "request"]);
+
+        // Requesting the sentinel directly must return its own single run
+        // rather than misclassifying its interviewer/orchestrator children.
+        let direct_sentinel = read_antigravity_teamwork_board(dir.path(), sentinel, false)
+            .expect("direct sentinel lookup should resolve its own run");
+        assert_eq!(direct_sentinel.runs.len(), 1);
+        assert_eq!(direct_sentinel.runs[0].sentinel_id, sentinel);
+        assert_eq!(direct_sentinel.runs[0].members.len(), 6);
+
+        // Requesting a tier-2 orchestrator directly must not treat tier-3 peers as sentinels.
+        assert_eq!(
+            read_antigravity_teamwork_board(dir.path(), orchestrator, false),
+            None
+        );
+
+        // Merging an unindexed second sentinel launched on `root` while the
+        // first sentinel is already indexed in `conversation_summaries.db`.
+        let sessions_dir = dir.path().join(SESSIONS_DIR_NAME);
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let second_sentinel = "77777777-7777-4777-8777-777777777777";
+        write_test_subagent_launch(&sessions_dir, root, "call_tw_2", second_sentinel);
+        let second_state_dir = teamwork_state_dir(dir.path(), second_sentinel);
+        std::fs::create_dir_all(&second_state_dir).unwrap();
+        std::fs::write(
+            second_state_dir.join("BRIEFING.md"),
+            "# BRIEFING — 2026-12-19T12:30:00Z\n\n## Mission\nSecond unindexed run.\n\n## Project Status\n- **Phase**: running\n",
+        )
+        .unwrap();
+        let merged = read_antigravity_teamwork_board(dir.path(), root, false)
+            .expect("merged runs should include both indexed and unindexed sentinels");
+        assert_eq!(merged.runs.len(), 2);
+        let merged_ids: HashSet<&str> = merged
+            .runs
+            .iter()
+            .map(|r| r.sentinel_id.as_str())
+            .collect();
+        assert!(merged_ids.contains(sentinel));
+        assert!(merged_ids.contains(second_sentinel));
 
         // Unrelated non-teamwork session must return None without false matches
         // even when `scratch/teamwork` exists on disk.
