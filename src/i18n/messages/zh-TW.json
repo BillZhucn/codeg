@@ -2465,7 +2465,7 @@
       "sectionFolders": "資料夾",
       "sectionChats": "聊天",
       "sectionRecent": "最近",
-      "timeGroupPriorities": "進行中",
+      "timeGroupPriorities": "優先事項",
       "timeGroupToday": "今天",
       "timeGroupYesterday": "昨天",
       "timeGroupPrevious7Days": "前 7 天",
@@ -2513,7 +2513,7 @@
       "personalAgentUnreadBots": "{count} 個助手有未讀訊息",
       "personalAgentBadge": "由個人助手派出",
       "sectionAssistants": "助手",
-      "timeGroupPrioritiesTooltip": "包含目前正在執行的任務",
+      "timeGroupPrioritiesTooltip": "包含正在執行的工作階段，以及執行結束但尚未檢視結果的工作階段",
       "recentGroupingModeTime": "切換為時間分組",
       "recentGroupingModeFlat": "切換為平鋪列表",
       "listModeGrouped": "分組",
@@ -2524,7 +2524,14 @@
       "focusSessionMode": "專注單頁對話",
       "focusSessionModeHint": "隱藏頂部對話分頁列，在單對話或分割檢視下均將標題列融入單行頂列；隨時可切回多分頁檢視。",
       "filesFollowSession": "檔案欄跟隨對話",
-      "filesFollowSessionHint": "右側僅顯示目前對話開啟的檔案、預覽與停靠提問分頁，切回對話時自動還原。"
+      "filesFollowSessionHint": "右側僅顯示目前對話開啟的檔案、預覽與停靠提問分頁，切回對話時自動還原。",
+      "statusUncheckedShort": "待檢視",
+      "statusUncheckedBadge": "執行完成，待檢視結果",
+      "statusUncheckedTooltip": "執行已完成，尚未檢視結果",
+      "statusUncheckedFailedBadge": "執行中斷，待檢視結果",
+      "statusUncheckedFailedTooltip": "背景執行已結束或異常中斷，尚未檢視結果",
+      "uncheckedCountBadge": "{count, plural, other {# 個工作階段待檢視結果}}",
+      "markAllChecked": "全部標為已檢視"
     },
     "conversation": {
       "reloadFailed": "會話重新載入失敗：{message}",
@@ -2668,7 +2675,8 @@
       "expandSubsessions": "展開子會話",
       "collapseSubsessions": "摺疊子會話",
       "switchToTabsMode": "切換到多分頁",
-      "switchToFocusMode": "切換到專注單頁"
+      "switchToFocusMode": "切換到專注單頁",
+      "markChecked": "標為已檢視"
     },
     "moveConversation": {
       "menuLabel": "移動到",

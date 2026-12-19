@@ -83,6 +83,7 @@ import {
 } from "@/components/shared/folder-select"
 import { FolderAliasLabel } from "@/components/conversations/folder-alias-label"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 import { useTabActions } from "@/contexts/tab-context"
 import { useAcpAgents } from "@/hooks/use-acp-agents"
 import {
@@ -809,6 +810,10 @@ export function ConversationManageDialog({
       if (selectedConversations.length === 0) return
       setPending(true)
       try {
+        useConversationUncheckedStore.getState().markManyManualStatusChange(
+          selectedConversations.map((conv) => conv.id),
+          status
+        )
         await Promise.all(
           selectedConversations.map((conv) =>
             updateConversationStatus(conv.id, status)

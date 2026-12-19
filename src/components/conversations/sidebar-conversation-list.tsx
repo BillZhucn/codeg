@@ -23,6 +23,7 @@ import {
   CalendarMinus,
   CalendarRange,
   Check,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   ChevronsUp,
@@ -52,6 +53,7 @@ import {
 } from "lucide-react"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 import { useTabActions, useTabStore } from "@/contexts/tab-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useTerminalContext } from "@/contexts/terminal-context"
@@ -129,9 +131,10 @@ import {
   buildSidebarLayout,
   collectActiveSubtreeParentIds,
   EMPTY_SIDEBAR_LAYOUT,
-  isConversationActive,
+  isConversationPriority,
   isConversationTreeAwaiting,
   isConversationTreeRunning,
+  isConversationTreeUnchecked,
   layoutFolderIds,
   layoutToEntries,
   locateEntry,
@@ -305,6 +308,7 @@ const FolderHeader = memo(function FolderHeader({
   folderPath,
   runningCount,
   awaitingCount,
+  uncheckedCount = 0,
   expanded,
   themeColor,
   appThemeColor,
@@ -357,6 +361,7 @@ const FolderHeader = memo(function FolderHeader({
    * the user from scrolling past it.
    */
   awaitingCount: number
+  uncheckedCount?: number
   expanded: boolean
   themeColor: FolderThemeColor
   appThemeColor: ThemeColor
@@ -687,6 +692,24 @@ const FolderHeader = memo(function FolderHeader({
                       <span aria-hidden>{runningCount}</span>
                       <span className="sr-only">
                         {t("runningCountBadge", { count: runningCount })}
+                      </span>
+                    </span>
+                  ) : uncheckedCount > 0 ? (
+                    <span
+                      title={t("uncheckedCountBadge", {
+                        count: uncheckedCount,
+                      })}
+                      className={cn(
+                        "inline-flex shrink-0 items-center justify-center",
+                        "h-[0.9375rem] min-w-[1rem] rounded-[0.3125rem] px-[0.25rem]",
+                        "text-[0.625rem] font-semibold leading-none tabular-nums",
+                        "bg-emerald-500/12 text-emerald-700",
+                        "dark:bg-emerald-400/15 dark:text-emerald-300"
+                      )}
+                    >
+                      <span aria-hidden>{uncheckedCount}</span>
+                      <span className="sr-only">
+                        {t("uncheckedCountBadge", { count: uncheckedCount })}
                       </span>
                     </span>
                   ) : null}
@@ -1142,6 +1165,8 @@ export function SidebarConversationList({
   // and a re-render touches only the rows whose mark actually changed.
   const attention = useConversationAttentionIndex()
   const attentionRef = useRef(attention)
+  const uncheckedIds = useConversationUncheckedStore((s) => s.uncheckedIds)
+  const uncheckedIdsRef = useRef(uncheckedIds)
 
   const activeTabId = useTabStore((s) => s.activeTabId)
   const tabs = useTabStore((s) => s.tabs)
@@ -1649,12 +1674,13 @@ export function SidebarConversationList({
     return base.filter(
       (c) =>
         c.status !== "completed" ||
-        isConversationActive(
+        isConversationPriority(
           c,
           attention,
           childrenByParent,
           childrenLoading,
-          parentByConversationId
+          parentByConversationId,
+          uncheckedIds
         )
     )
   }, [
@@ -1664,6 +1690,7 @@ export function SidebarConversationList({
     childrenByParent,
     childrenLoading,
     parentByConversationId,
+    uncheckedIds,
   ])
 
   // Flat "Chat" bucket: folderless chat-mode conversations, most-recently-updated
@@ -1679,7 +1706,8 @@ export function SidebarConversationList({
       attention,
       childrenByParent,
       childrenLoading,
-      parentByConversationId
+      parentByConversationId,
+      uncheckedIds
     )
     chatConvsRef.current = next
     return next
@@ -1690,6 +1718,7 @@ export function SidebarConversationList({
     childrenByParent,
     childrenLoading,
     parentByConversationId,
+    uncheckedIds,
   ])
   /* eslint-enable react-hooks/refs */
 
@@ -1732,7 +1761,8 @@ export function SidebarConversationList({
       attention,
       childrenByParent,
       childrenLoading,
-      parentByConversationId
+      parentByConversationId,
+      uncheckedIds
     )
     recentConvsRef.current = next
     return next
@@ -1745,6 +1775,7 @@ export function SidebarConversationList({
     childrenByParent,
     childrenLoading,
     parentByConversationId,
+    uncheckedIds,
   ])
   /* eslint-enable react-hooks/refs */
 
@@ -1760,7 +1791,8 @@ export function SidebarConversationList({
       activityConvsRef.current,
       childrenByParent,
       childrenLoading,
-      parentByConversationId
+      parentByConversationId,
+      uncheckedIds
     )
     activityConvsRef.current = next
     return next
@@ -1773,6 +1805,7 @@ export function SidebarConversationList({
     childrenByParent,
     childrenLoading,
     parentByConversationId,
+    uncheckedIds,
   ])
   /* eslint-enable react-hooks/refs */
 
@@ -1885,6 +1918,90 @@ export function SidebarConversationList({
     parentByConversationId,
   ])
 
+  const folderUncheckedCounts = useMemo(() => {
+    const map = new Map<number, number>()
+    if (uncheckedIds.size === 0) return map
+    for (const conv of conversations) {
+      if (!showAssistant && conv.source === "personal_agent") continue
+      if (
+        !isConversationTreeUnchecked(
+          conv,
+          uncheckedIds,
+          childrenByParent,
+          parentByConversationId
+        )
+      ) {
+        continue
+      }
+      const groupId = displayChildToParent.get(conv.folder_id) ?? conv.folder_id
+      map.set(groupId, (map.get(groupId) ?? 0) + 1)
+    }
+    return map
+  }, [
+    conversations,
+    displayChildToParent,
+    showAssistant,
+    uncheckedIds,
+    childrenByParent,
+    parentByConversationId,
+  ])
+
+  const collectScopedUncheckedIds = useCallback(
+    (scopeConvs: readonly DbConversationSummary[]): number[] => {
+      if (uncheckedIds.size === 0 || scopeConvs.length === 0) return []
+      const scopeIds = new Set(scopeConvs.map((conv) => conv.id))
+      const found = new Set<number>()
+      const walkDescendants = (
+        parentId: number,
+        visited: Set<number>
+      ): void => {
+        const kids = childrenByParent.get(parentId)
+        if (!kids) return
+        for (const kid of kids) {
+          if (visited.has(kid.id)) continue
+          visited.add(kid.id)
+          if (uncheckedIds.has(kid.id)) found.add(kid.id)
+          walkDescendants(kid.id, visited)
+        }
+      }
+      for (const conv of scopeConvs) {
+        if (uncheckedIds.has(conv.id)) found.add(conv.id)
+        walkDescendants(conv.id, new Set([conv.id]))
+      }
+      if (parentByConversationId.size > 0) {
+        for (const uncheckedId of uncheckedIds) {
+          if (found.has(uncheckedId)) continue
+          const visited = new Set<number>([uncheckedId])
+          let cur = parentByConversationId.get(uncheckedId)
+          for (let depth = 0; depth < 32 && cur !== undefined; depth += 1) {
+            if (scopeIds.has(cur)) {
+              found.add(uncheckedId)
+              break
+            }
+            if (visited.has(cur)) break
+            visited.add(cur)
+            cur = parentByConversationId.get(cur)
+          }
+        }
+      }
+      return Array.from(found)
+    },
+    [uncheckedIds, childrenByParent, parentByConversationId]
+  )
+
+  const activityUncheckedIds = useMemo(
+    () =>
+      listMode === "activity"
+        ? collectScopedUncheckedIds(activityConversations)
+        : [],
+    [listMode, collectScopedUncheckedIds, activityConversations]
+  )
+
+  const recentUncheckedIds = useMemo(
+    () => (showRecent ? collectScopedUncheckedIds(recentConversations) : []),
+    [showRecent, collectScopedUncheckedIds, recentConversations]
+  )
+
   // The REORDERABLE folders: worktree child folders are excluded (they follow
   // their parent, never reorder on their own). Hidden chat folders never reach
   // here — the backend already excludes them from the open-folder set
@@ -1966,6 +2083,7 @@ export function SidebarConversationList({
         childrenByParent,
         childrenLoading,
         parentByConversationId,
+        uncheckedIds,
       }),
     [
       conversations,
@@ -1973,6 +2091,7 @@ export function SidebarConversationList({
       childrenByParent,
       childrenLoading,
       parentByConversationId,
+      uncheckedIds,
     ]
   )
 
@@ -2010,6 +2129,7 @@ export function SidebarConversationList({
       return buildActivityRows({
         conversations: activityConversations,
         attention,
+        uncheckedIds,
         conversationExpanded: effectiveConversationExpanded,
         childrenByParent,
         childrenLoading,
@@ -2037,6 +2157,7 @@ export function SidebarConversationList({
       folderShowAll,
       activeConversation: selectedConversation,
       attention,
+      uncheckedIds,
       sectionOrder,
       conversationExpanded: effectiveConversationExpanded,
       childrenByParent,
@@ -2055,6 +2176,7 @@ export function SidebarConversationList({
     listMode,
     activityConversations,
     attention,
+    uncheckedIds,
     assistantsExpanded,
     assistantsCount,
     pinned,
@@ -2131,6 +2253,7 @@ export function SidebarConversationList({
   // so syncing them here, before paint, is as fresh as a render-time write.
   useIsomorphicLayoutEffect(() => {
     attentionRef.current = attention
+    uncheckedIdsRef.current = uncheckedIds
     childrenByParentRef.current = childrenByParent
     childrenLoadingRef.current = childrenLoading
     activeSubtreeParentIdsRef.current = activeSubtreeParentIds
@@ -2429,6 +2552,9 @@ export function SidebarConversationList({
         })
       }
       const initialLiveFetched = filterLiveFetched(fetched)
+      useConversationUncheckedStore
+        .getState()
+        .observeSnapshot(initialLiveFetched)
       useAppWorkspaceStore
         .getState()
         .recordConversationParents(initialLiveFetched, {
@@ -2555,6 +2681,7 @@ export function SidebarConversationList({
         childrenByParent: childrenByParentRef.current,
         childrenLoading: effectiveLoading,
         parentByConversationId: state.parentByConversationId,
+        uncheckedIds: uncheckedIdsRef.current,
       })
       if (stillActive.size > 0) {
         setSessionAutoExpanded((prev) => {
@@ -2809,11 +2936,28 @@ export function SidebarConversationList({
 
   const handleStatusChange = useCallback(
     async (id: number, status: ConversationStatus) => {
+      useConversationUncheckedStore
+        .getState()
+        .markManualStatusChange(id, status)
       updateConversationLocal(id, { status })
       await updateConversationStatus(id, status)
     },
     [updateConversationLocal]
   )
+
+  const handleMarkChecked = useCallback((id: number) => {
+    useConversationUncheckedStore.getState().markChecked(id)
+  }, [])
+
+  const handleMarkActivityAllChecked = useCallback(() => {
+    useConversationUncheckedStore
+      .getState()
+      .markManyChecked(activityUncheckedIds)
+  }, [activityUncheckedIds])
+
+  const handleMarkRecentAllChecked = useCallback(() => {
+    useConversationUncheckedStore.getState().markManyChecked(recentUncheckedIds)
+  }, [recentUncheckedIds])
 
   const handleTogglePin = useCallback(
     async (id: number, nextPinned: boolean) => {
@@ -3452,6 +3596,15 @@ export function SidebarConversationList({
     return total
   }
 
+  const containerUncheckedCount = (repoId: number): number => {
+    let total = folderUncheckedCounts.get(repoId) ?? 0
+    const kids = containerChildren.get(repoId)
+    if (kids) {
+      for (const kid of kids) total += folderUncheckedCounts.get(kid) ?? 0
+    }
+    return total
+  }
+
   // The same number one level up: a GROUP's badge is the running sessions across
   // every folder in it. Members are always reorderable top-level folders, so
   // `containerRunningCount` is the right per-member term in both worktree modes
@@ -3474,6 +3627,14 @@ export function SidebarConversationList({
     let total = 0
     for (const memberId of layout.membersByGroup.get(groupId) ?? []) {
       total += containerAwaitingCount(memberId)
+    }
+    return total
+  }
+
+  const groupUncheckedCount = (groupId: number): number => {
+    let total = 0
+    for (const memberId of layout.membersByGroup.get(groupId) ?? []) {
+      total += containerUncheckedCount(memberId)
     }
     return total
   }
@@ -3521,6 +3682,9 @@ export function SidebarConversationList({
     const awaitingCount = isContainer
       ? containerAwaitingCount(folderId)
       : (folderAwaitingCounts.get(folderId) ?? 0)
+    const uncheckedCount = isContainer
+      ? containerUncheckedCount(folderId)
+      : (folderUncheckedCounts.get(folderId) ?? 0)
     const expanded = isRootGroup
       ? !rootGroupCollapsed.has(folderId)
       : opts.collapsed
@@ -3541,6 +3705,7 @@ export function SidebarConversationList({
         folderPath={folderEntry?.path ?? ""}
         runningCount={runningCount}
         awaitingCount={awaitingCount}
+        uncheckedCount={uncheckedCount}
         expanded={expanded}
         themeColor={folderThemeColor(folderId)}
         appThemeColor={appThemeColor}
@@ -3685,6 +3850,7 @@ export function SidebarConversationList({
           name={group.name}
           runningCount={groupRunningCount(row.groupId)}
           awaitingCount={groupAwaitingCount(row.groupId)}
+          uncheckedCount={groupUncheckedCount(row.groupId)}
           expanded={row.expanded}
           onToggle={toggleFolderGroup}
           onRename={handleRenameGroup}
@@ -3836,13 +4002,31 @@ export function SidebarConversationList({
                   : row.dayStartMs !== undefined
                     ? formatActivityWeekdayLabel(row.dayStartMs, locale)
                     : ""
+      const isPriorities = row.groupId === "priorities"
       return (
         <div
           data-activity-group={row.groupId}
           className={row.isFirst ? "pt-[0.25rem]" : "pt-[0.625rem]"}
         >
-          <div className="flex h-[1.75rem] items-center px-[0.5rem] text-[0.75rem] font-medium text-muted-foreground/75 select-none">
+          <div className="flex h-[1.75rem] items-center gap-1.5 px-[0.5rem] text-[0.75rem] font-medium text-muted-foreground/75 select-none">
             <span className="truncate">{label}</span>
+            {isPriorities && (
+              <span className="shrink-0 text-[0.6875rem] font-normal tabular-nums text-muted-foreground/60">
+                {row.count}
+              </span>
+            )}
+            {isPriorities && activityUncheckedIds.length > 0 && (
+              <button
+                type="button"
+                data-mark-all-checked=""
+                onClick={handleMarkActivityAllChecked}
+                title={t("markAllChecked")}
+                aria-label={t("markAllChecked")}
+                className="ml-auto flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[0.3125rem] text-muted-foreground/80 outline-none transition-colors hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <CheckCheck className="h-3.5 w-3.5" aria-hidden />
+              </button>
+            )}
           </div>
         </div>
       )
@@ -3857,10 +4041,8 @@ export function SidebarConversationList({
         older: t("timeGroupOlder"),
       }
       const label = timeGroupLabels[row.groupId]
-      const tooltip =
-        row.groupId === "priorities"
-          ? t("timeGroupPrioritiesTooltip")
-          : undefined
+      const isPriorities = row.groupId === "priorities"
+      const tooltip = isPriorities ? t("timeGroupPrioritiesTooltip") : undefined
       const GroupIcon = RECENT_TIME_GROUP_ICONS[row.groupId]
       // A heading, not a control — but it copies the "show more" footer's
       // geometry so the section reads as one column: the glyph sits on the
@@ -3883,7 +4065,7 @@ export function SidebarConversationList({
               footer's wrapper + button, so icon and label share its centre. */}
           <div className="h-[2rem]">
             <div
-              className="relative flex h-[1.9375rem] items-center pr-[0.25rem] text-[0.75rem] text-muted-foreground/80 select-none"
+              className="relative flex h-[1.9375rem] items-center gap-1.5 pr-[0.25rem] text-[0.75rem] text-muted-foreground/80 select-none"
               style={{
                 paddingLeft: "calc(var(--conv-rail-axis, 0.875rem) + 0.875rem)",
               }}
@@ -3901,6 +4083,23 @@ export function SidebarConversationList({
                 <GroupIcon className="h-[0.75rem] w-[0.75rem]" />
               </span>
               <span className="truncate">{label}</span>
+              {isPriorities && (
+                <span className="shrink-0 text-[0.6875rem] tabular-nums text-muted-foreground/60">
+                  {row.count}
+                </span>
+              )}
+              {isPriorities && recentUncheckedIds.length > 0 && (
+                <button
+                  type="button"
+                  data-mark-all-checked=""
+                  onClick={handleMarkRecentAllChecked}
+                  title={t("markAllChecked")}
+                  aria-label={t("markAllChecked")}
+                  className="ml-auto mr-[0.125rem] flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[0.3125rem] text-muted-foreground/80 outline-none transition-colors hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <CheckCheck className="h-3.5 w-3.5" aria-hidden />
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -4099,6 +4298,8 @@ export function SidebarConversationList({
         expanded={effectiveConversationExpanded.has(conv.id)}
         onToggleExpand={toggleConversation}
         awaiting={attention?.get(conv.id) ?? null}
+        unchecked={uncheckedIds.has(conv.id)}
+        onMarkChecked={handleMarkChecked}
         activityMode={Boolean(row.activity)}
         projectLabel={activityProjectLabel}
       />
@@ -4244,6 +4445,7 @@ export function SidebarConversationList({
                               name={group.name}
                               runningCount={groupRunningCount(groupId)}
                               awaitingCount={groupAwaitingCount(groupId)}
+                              uncheckedCount={groupUncheckedCount(groupId)}
                               expanded={false}
                               themeColor={normalizeFolderThemeColor(
                                 group.color

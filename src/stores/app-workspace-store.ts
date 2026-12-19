@@ -1,5 +1,6 @@
 import { create } from "zustand"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
+import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 import {
   applySidebarLayout as apiApplySidebarLayout,
   createFolderGroup as apiCreateFolderGroup,
@@ -511,6 +512,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
         const list = rawList.filter(
           (c) => !deletedIds.has(c.id) && !nextParents.has(c.id)
         )
+        useConversationUncheckedStore.getState().observeSnapshot(list)
         set({
           ...(nextParents !== prevParents
             ? { parentByConversationId: nextParents }
@@ -530,6 +532,16 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     updateConversationLocal: (id, patch) => {
       const prev = get().conversations
       const idx = prev.findIndex((c) => c.id === id)
+      const prevConv = idx >= 0 ? prev[idx] : undefined
+      if (patch.status !== undefined) {
+        useConversationUncheckedStore
+          .getState()
+          .observeStatusTransition(id, patch.status, {
+            kindHint: prevConv?.kind,
+            previousStatus: prevConv?.status,
+            isKnownRoot: idx >= 0,
+          })
+      }
       const bumpUpdatedAt = !("pinned_at" in patch) && !("tag_ids" in patch)
       if (idx < 0) {
         // When a known sub-session gets an optimistic status/title bump, advance
@@ -615,6 +627,10 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     // keep their position.
     applyConversationUpsert: (summary) => {
       if (deletedIds.has(summary.id)) return
+      const prevRoot = get().conversations.find((c) => c.id === summary.id)
+      useConversationUncheckedStore
+        .getState()
+        .observeConversationUpsert(summary, prevRoot?.status)
       if (summary.parent_id != null) {
         const prevParents = get().parentByConversationId
         let nextParents = prevParents
@@ -690,6 +706,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     // Remove a conversation by id. Idempotent: an unknown id leaves state
     // untouched (no re-render; keeps `stats` stable).
     applyConversationRemove: (id) => {
+      useConversationUncheckedStore.getState().observeConversationRemoved(id)
       // The single funnel for "this conversation is gone": the backend
       // broadcasts Deleted to every client including the one that asked, so
       // this covers a local delete, another window's, and a partially-failed

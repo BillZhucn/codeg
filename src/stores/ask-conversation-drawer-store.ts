@@ -1,3 +1,4 @@
+import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 import { create } from "zustand"
 import type { LinkedConversationKind } from "@/hooks/use-ask-conversations"
 import type { AgentType, PromptDraft } from "@/lib/types"
@@ -117,6 +118,9 @@ export const useAskConversationDrawerStore =
       discardArmed: false,
       creatingKey: null,
       openExisting: (args) => {
+        useConversationUncheckedStore
+          .getState()
+          .markChecked(args.conversationId)
         const current = get().target
         if (current?.conversationId === args.conversationId) return true
         if (!mayLeave()) return false

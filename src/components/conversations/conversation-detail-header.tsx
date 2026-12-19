@@ -25,6 +25,7 @@ import { cn } from "@/lib/utils"
 import { formatConversationTitle } from "@/lib/conversation-title"
 import { ConversationHeaderFolderPicker } from "@/components/chat/conversation-context-bar"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 import { useTabActions } from "@/contexts/tab-context"
 import { getRuntimeSession } from "@/stores/conversation-runtime-store"
 import type { ConversationStatus } from "@/lib/types"
@@ -242,6 +243,9 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
     (next: ConversationStatus) => {
       if (conversationId == null) return
       // Optimistic local patch, then persist (mirrors sidebar handleStatusChange).
+      useConversationUncheckedStore
+        .getState()
+        .markManualStatusChange(conversationId, next)
       updateConversationLocal(conversationId, { status: next })
       updateConversationStatus(conversationId, next).catch((err) => {
         console.error("[ConversationDetailHeader] status change:", err)

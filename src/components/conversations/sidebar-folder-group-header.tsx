@@ -65,6 +65,7 @@ export const SidebarFolderGroupHeader = memo(function SidebarFolderGroupHeader({
   name,
   runningCount,
   awaitingCount,
+  uncheckedCount = 0,
   expanded,
   onToggle,
   onRename,
@@ -95,6 +96,7 @@ export const SidebarFolderGroupHeader = memo(function SidebarFolderGroupHeader({
    * user needs to see from a collapsed heading. Zero renders nothing.
    */
   awaitingCount: number
+  uncheckedCount?: number
   expanded: boolean
   onToggle?: (groupId: number) => void
   onRename?: (groupId: number, name: string) => void
@@ -266,6 +268,22 @@ export const SidebarFolderGroupHeader = memo(function SidebarFolderGroupHeader({
                 <span aria-hidden>{runningCount}</span>
                 <span className="sr-only">
                   {t("runningCountBadge", { count: runningCount })}
+                </span>
+              </span>
+            ) : uncheckedCount > 0 ? (
+              <span
+                title={t("uncheckedCountBadge", { count: uncheckedCount })}
+                className={cn(
+                  "inline-flex shrink-0 items-center justify-center",
+                  "h-[0.9375rem] min-w-[1rem] rounded-[0.3125rem] px-[0.25rem]",
+                  "text-[0.625rem] font-semibold leading-none tabular-nums",
+                  "bg-emerald-500/12 text-emerald-700",
+                  "dark:bg-emerald-400/15 dark:text-emerald-300"
+                )}
+              >
+                <span aria-hidden>{uncheckedCount}</span>
+                <span className="sr-only">
+                  {t("uncheckedCountBadge", { count: uncheckedCount })}
                 </span>
               </span>
             ) : null}
