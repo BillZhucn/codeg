@@ -1352,46 +1352,249 @@ fn teamwork_status_rank(status: &str) -> u8 {
     }
 }
 
+#[derive(Clone, Default)]
+struct CachedTrajectoryTeamworkScan {
+    fingerprint: super::sqlite_ro::SqliteHeaderFingerprint,
+    last_idx: i64,
+    pending_invoke_idxs: Vec<i64>,
+    launches: Vec<(String, bool)>,
+}
+
+const TRAJECTORY_TEAMWORK_CACHE_CAP: usize = 256;
+
+fn trajectory_teamwork_cache() -> &'static Mutex<HashMap<PathBuf, CachedTrajectoryTeamworkScan>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTrajectoryTeamworkScan>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn inspect_step_for_teamwork_launch(step: &Step) -> (Option<(String, bool)>, bool) {
+    let Some(call) = correlating_call(step)
+        .filter(|call| call.name == INVOKE_SUBAGENT_TOOL_NAME && !call.id.is_empty())
+    else {
+        return (None, false);
+    };
+    if let Some(child) = step.launched_subagent() {
+        let child_id = child.conversation_id.trim();
+        if crate::parsers::is_safe_subagent_id(child_id) {
+            let is_tw_type = serde_json::from_str::<serde_json::Value>(&call.arguments_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("TypeName")
+                        .and_then(serde_json::Value::as_str)
+                        .map(is_teamwork_agent_name)
+                })
+                .unwrap_or(false);
+            return (Some((child_id.to_string(), is_tw_type)), false);
+        }
+        return (None, false);
+    }
+    let unsettled = step.status != STEP_STATUS_DONE && step.status != STEP_STATUS_ERROR;
+    (None, unsettled)
+}
+
+fn record_unique_teamwork_launch(launches: &mut Vec<(String, bool)>, item: (String, bool)) {
+    if let Some(existing) = launches.iter_mut().find(|(id, _)| *id == item.0) {
+        existing.1 |= item.1;
+    } else {
+        launches.push(item);
+    }
+}
+
+fn scan_teamwork_launches_from_conn(
+    conn: &Connection,
+    prev: Option<&CachedTrajectoryTeamworkScan>,
+) -> (i64, Vec<i64>, Vec<(String, bool)>) {
+    let max_idx: Option<i64> = conn
+        .query_row("SELECT max(idx) FROM steps", [], |row| row.get(0))
+        .ok()
+        .flatten();
+    let Some(max_idx) = max_idx else {
+        return (-1, Vec::new(), Vec::new());
+    };
+
+    let can_resume = prev.is_some_and(|p| {
+        p.last_idx >= 0
+            && max_idx >= p.last_idx
+            && conn
+                .query_row("SELECT 1 FROM steps WHERE idx = ?1", [p.last_idx], |_| {
+                    Ok(())
+                })
+                .optional()
+                .ok()
+                .flatten()
+                .is_some()
+    });
+
+    if can_resume {
+        let p = prev.expect("checked is_some_and");
+        let mut launches = p.launches.clone();
+        let mut pending = Vec::new();
+
+        for &idx in &p.pending_invoke_idxs {
+            let payload: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT step_payload FROM steps WHERE idx = ?1",
+                    [idx],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some(bytes) = payload {
+                if let Ok(step) = Step::decode(bytes.as_slice()) {
+                    let (found, still_pending) = inspect_step_for_teamwork_launch(&step);
+                    if let Some(item) = found {
+                        record_unique_teamwork_launch(&mut launches, item);
+                    } else if still_pending {
+                        pending.push(idx);
+                    }
+                }
+            }
+        }
+
+        let mut last_idx = p.last_idx;
+        if max_idx > p.last_idx {
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT idx, step_payload FROM steps WHERE idx > ?1 ORDER BY idx ASC")
+            {
+                if let Ok(rows) = stmt.query_map([p.last_idx], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                }) {
+                    for (idx, bytes) in rows.flatten() {
+                        last_idx = idx;
+                        if let Ok(step) = Step::decode(bytes.as_slice()) {
+                            let (found, still_pending) = inspect_step_for_teamwork_launch(&step);
+                            if let Some(item) = found {
+                                record_unique_teamwork_launch(&mut launches, item);
+                            } else if still_pending {
+                                pending.push(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return (last_idx, pending, launches);
+    }
+
+    let mut launches = Vec::new();
+    let mut pending = Vec::new();
+    let mut last_idx = -1;
+    if let Ok(mut stmt) = conn.prepare("SELECT idx, step_payload FROM steps ORDER BY idx ASC") {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        }) {
+            for (idx, bytes) in rows.flatten() {
+                last_idx = idx;
+                if let Ok(step) = Step::decode(bytes.as_slice()) {
+                    let (found, still_pending) = inspect_step_for_teamwork_launch(&step);
+                    if let Some(item) = found {
+                        record_unique_teamwork_launch(&mut launches, item);
+                    } else if still_pending {
+                        pending.push(idx);
+                    }
+                }
+            }
+        }
+    }
+    (last_idx, pending, launches)
+}
+
 fn teamwork_trajectory_sentinels(cli_dir: &Path, session_id: &str) -> Vec<String> {
     let sessions_dir = cli_dir.join(SESSIONS_DIR_NAME);
     let db_path = sessions_dir.join(format!("{session_id}.db"));
     if !is_non_empty_file(&db_path) {
         return Vec::new();
     }
-    let steps = open_trajectory(&db_path)
-        .map(|conn| read_steps(&conn, &db_path))
-        .unwrap_or_default()
-        .steps;
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for step in &steps {
-        let Some(call) = correlating_call(step)
-            .filter(|call| call.name == INVOKE_SUBAGENT_TOOL_NAME && !call.id.is_empty())
+    let fp_before = super::sqlite_ro::header_fingerprint(&db_path);
+    let prev = trajectory_teamwork_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&db_path).cloned());
+
+    let launches = if let (Some(fp), Some(cached)) = (&fp_before, &prev) {
+        if cached.fingerprint == *fp {
+            cached.launches.clone()
+        } else {
+            let Some((last_idx, pending, next_launches)) =
+                super::sqlite_ro::with_read_tx(&db_path, probe_trajectory_steps, |conn| {
+                    scan_teamwork_launches_from_conn(conn, Some(cached))
+                })
+            else {
+                return Vec::new();
+            };
+            if super::sqlite_ro::header_fingerprint(&db_path).as_ref() == Some(fp) {
+                if let Ok(mut cache) = trajectory_teamwork_cache().lock() {
+                    if cache.len() >= TRAJECTORY_TEAMWORK_CACHE_CAP && !cache.contains_key(&db_path)
+                    {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        db_path.clone(),
+                        CachedTrajectoryTeamworkScan {
+                            fingerprint: fp.clone(),
+                            last_idx,
+                            pending_invoke_idxs: pending,
+                            launches: next_launches.clone(),
+                        },
+                    );
+                }
+            }
+            next_launches
+        }
+    } else {
+        let Some((last_idx, pending, next_launches)) =
+            super::sqlite_ro::with_read_tx(&db_path, probe_trajectory_steps, |conn| {
+                scan_teamwork_launches_from_conn(conn, None)
+            })
         else {
-            continue;
+            return Vec::new();
         };
-        let Some(child) = step.launched_subagent() else {
-            continue;
-        };
-        let child_id = child.conversation_id.trim();
-        if !crate::parsers::is_safe_subagent_id(child_id) {
+        if let Some(fp) = fp_before {
+            if super::sqlite_ro::header_fingerprint(&db_path).as_ref() == Some(&fp) {
+                if let Ok(mut cache) = trajectory_teamwork_cache().lock() {
+                    if cache.len() >= TRAJECTORY_TEAMWORK_CACHE_CAP && !cache.contains_key(&db_path)
+                    {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        db_path.clone(),
+                        CachedTrajectoryTeamworkScan {
+                            fingerprint: fp,
+                            last_idx,
+                            pending_invoke_idxs: pending,
+                            launches: next_launches.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        next_launches
+    };
+
+    launches
+        .into_iter()
+        .filter_map(|(child_id, is_tw_type)| {
+            (is_tw_type || teamwork_state_dir(cli_dir, &child_id).is_dir()).then_some(child_id)
+        })
+        .collect()
+}
+
+fn has_unclaimed_teamwork_state_dir(cli_dir: &Path, graph: &SubagentSummaryGraph) -> bool {
+    let scratch_tw = cli_dir.join("scratch").join("teamwork");
+    let Ok(entries) = std::fs::read_dir(scratch_tw) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !crate::parsers::is_safe_subagent_id(&name) || graph.by_id.contains_key(&name) {
             continue;
         }
-        let is_tw_type = serde_json::from_str::<serde_json::Value>(&call.arguments_json)
-            .ok()
-            .and_then(|v| {
-                v.get("TypeName")
-                    .and_then(serde_json::Value::as_str)
-                    .map(is_teamwork_agent_name)
-            })
-            .unwrap_or(false);
-        if (is_tw_type || teamwork_state_dir(cli_dir, child_id).is_dir())
-            && seen.insert(child_id.to_string())
-        {
-            out.push(child_id.to_string());
+        if teamwork_state_dir(cli_dir, &name).is_dir() {
+            return true;
         }
     }
-    out
+    false
 }
 
 fn build_teamwork_run(
@@ -1769,7 +1972,7 @@ pub fn read_antigravity_teamwork_board(
         if teamwork_state_dir(cli_dir, session_id).is_dir() {
             seen.insert(session_id.to_string());
             sentinel_ids.push(session_id.to_string());
-        } else if cli_dir.join("scratch").join("teamwork").is_dir() || !summary_db.is_file() {
+        } else if has_unclaimed_teamwork_state_dir(cli_dir, &graph) {
             for launched_id in teamwork_trajectory_sentinels(cli_dir, session_id) {
                 if seen.insert(launched_id.clone()) {
                     sentinel_ids.push(launched_id);
@@ -9979,5 +10182,50 @@ mod tests {
             .map(|d| d.key.as_str())
             .collect();
         assert_eq!(doc_keys, vec!["briefing", "spec", "gate", "request"]);
+
+        // Unrelated non-teamwork session must return None without false matches
+        // even when `scratch/teamwork` exists on disk.
+        let unrelated = "99999999-9999-4999-8999-999999999999";
+        assert_eq!(
+            read_antigravity_teamwork_board(dir.path(), unrelated, false),
+            None
+        );
+    }
+
+    #[test]
+    fn read_antigravity_teamwork_board_discovers_unindexed_trajectory_sentinel_incrementally() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join(SESSIONS_DIR_NAME);
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        let root = "11111111-1111-4111-8111-111111111111";
+        let sentinel = "22222222-2222-4222-8222-222222222222";
+
+        write_test_subagent_launch(&sessions_dir, root, "call_tw_1", sentinel);
+        let state_dir = teamwork_state_dir(dir.path(), sentinel);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            state_dir.join("BRIEFING.md"),
+            "# BRIEFING — 2026-12-19T12:00:00Z\n\n## Mission\nFallback trajectory test.\n\n## Project Status\n- **Phase**: running\n",
+        )
+        .unwrap();
+
+        let first = read_antigravity_teamwork_board(dir.path(), root, false)
+            .expect("unindexed trajectory teamwork run should be discovered");
+        assert_eq!(first.runs.len(), 1);
+        assert_eq!(first.runs[0].sentinel_id, sentinel);
+
+        // Appending a subsequent step exercises the incremental `idx > last_idx`
+        // branch while preserving previously discovered sentinels.
+        write_test_subagent_launch(
+            &sessions_dir,
+            root,
+            "call_other",
+            "33333333-3333-4333-8333-333333333333",
+        );
+        let second = read_antigravity_teamwork_board(dir.path(), root, false)
+            .expect("cached + incremental trajectory scan should retain sentinel");
+        assert_eq!(second.runs.len(), 1);
+        assert_eq!(second.runs[0].sentinel_id, sentinel);
     }
 }

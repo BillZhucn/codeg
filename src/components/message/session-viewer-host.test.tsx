@@ -965,4 +965,70 @@ describe("SessionViewerHost", () => {
       })
     }
   })
+
+  it("preserves live transcript updates and keeps polling while fallback teamwork board is not yet on disk", () => {
+    const PARENT_ID = "aa78ddfa-8a62-4630-a134-bcb14915285f"
+    const SENTINEL_ID = "158386c8-2363-4041-a661-acfaec409580"
+
+    function FallbackSentinelOpener() {
+      const host = useSessionViewerHost()
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            host?.open({
+              kind: "agentSession",
+              sessionId: SENTINEL_ID,
+              agentType: "antigravity",
+              teamworkSessionId: PARENT_ID,
+              live: true,
+            })
+          }
+        >
+          open fallback sentinel
+        </button>
+      )
+    }
+
+    try {
+      mockUseTeamworkBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      render(
+        <SessionViewerHost>
+          <FallbackSentinelOpener />
+        </SessionViewerHost>
+      )
+
+      act(() => {
+        screen.getByText("open fallback sentinel").click()
+      })
+
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "true"
+      )
+      expect(mockUseTeamworkBoard).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sessionId: PARENT_ID,
+          active: true,
+          memberConversationId: SENTINEL_ID,
+        })
+      )
+    } finally {
+      mockUseTeamworkBoard.mockReset()
+      mockUseTeamworkBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+    }
+  })
 })

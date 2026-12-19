@@ -122,4 +122,33 @@ describe("useAntigravityTeamworkBoard", () => {
 
     expect(result.current.error).toBe("teamwork state unreadable")
   })
+
+  it("keeps polling when tracking a fallback memberConversationId before board files appear on disk", async () => {
+    vi.useFakeTimers()
+    mockGetTeamworkBoard
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(activeBoard())
+
+    const { result } = renderHook(() =>
+      useAntigravityTeamworkBoard({
+        sessionId: "aa78ddfa-8a62-4630-a134-bcb14915285f",
+        active: true,
+        liveHint: false,
+        memberConversationId: "158386c8-2363-4041-a661-acfaec409580",
+      })
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(result.current.board).toBeNull()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4100)
+    })
+    expect(mockGetTeamworkBoard.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(result.current.board?.runs[0]?.sentinel_id).toBe(
+      "158386c8-2363-4041-a661-acfaec409580"
+    )
+  })
 })

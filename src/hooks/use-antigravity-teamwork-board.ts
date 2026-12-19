@@ -187,14 +187,23 @@ export function useAntigravityTeamworkBoard({
     active && fetchKey && loaded?.key !== fetchKey && error == null
   )
 
+  const matchedMember = memberConversationId
+    ? (board?.runs
+        .flatMap((run) => run.members)
+        .find((member) => member.conversation_id === memberConversationId) ??
+      null)
+    : null
+
+  const awaitingTrackedMember = Boolean(
+    memberConversationId &&
+    error == null &&
+    matchedMember == null &&
+    (board == null || board.runs.some((run) => isActivePhase(run.phase)))
+  )
+
   const hasActive = memberConversationId
-    ? (board?.runs.some((run) =>
-        run.members.some(
-          (member) =>
-            member.conversation_id === memberConversationId &&
-            isActiveStatus(member.status)
-        )
-      ) ?? false)
+    ? awaitingTrackedMember ||
+      Boolean(matchedMember && isActiveStatus(matchedMember.status))
     : (board?.runs.some(
         (run) =>
           isActivePhase(run.phase) ||

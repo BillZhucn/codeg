@@ -366,14 +366,35 @@ function AgentSessionViewer({
   const trackTeamworkMember = Boolean(
     open && request.teamworkSessionId && request.live
   )
-  const { board: teamworkBoard, loading: teamworkLoading } =
-    useAntigravityTeamworkBoard({
-      sessionId: request.teamworkSessionId ?? null,
-      active: trackTeamworkMember,
-      liveHint: false,
-      memberConversationId: request.sessionId,
-      includeDocs: false,
-    })
+  const {
+    board: teamworkBoard,
+    loading: teamworkLoading,
+    error: teamworkError,
+  } = useAntigravityTeamworkBoard({
+    sessionId: request.teamworkSessionId ?? null,
+    active: trackTeamworkMember,
+    liveHint: false,
+    memberConversationId: request.sessionId,
+    includeDocs: false,
+  })
+  const matchedTeamworkMember = React.useMemo(() => {
+    if (!teamworkBoard) return null
+    for (const run of teamworkBoard.runs) {
+      const found = run.members.find(
+        (m) => m.conversation_id === request.sessionId
+      )
+      if (found) return found
+    }
+    return null
+  }, [teamworkBoard, request.sessionId])
+  const awaitingAuthoritativeTeamworkMember = React.useMemo(() => {
+    if (!trackTeamworkMember || teamworkError != null) return false
+    if (matchedTeamworkMember != null) return false
+    if (!teamworkBoard) return true
+    return teamworkBoard.runs.some(
+      (run) => run.phase === "running" || run.phase === "interview"
+    )
+  }, [trackTeamworkMember, teamworkError, matchedTeamworkMember, teamworkBoard])
   const live = React.useMemo(() => {
     if (request.swarmSessionId) {
       if (!board) return loading ? request.live : false
@@ -384,26 +405,27 @@ function AgentSessionViewer({
       return member.status === "working" || member.status === "waiting"
     }
     if (request.teamworkSessionId) {
-      if (!teamworkBoard) return teamworkLoading ? request.live : false
-      for (const run of teamworkBoard.runs) {
-        const member = run.members.find(
-          (m) => m.conversation_id === request.sessionId
+      if (matchedTeamworkMember) {
+        return (
+          matchedTeamworkMember.status === "working" ||
+          matchedTeamworkMember.status === "waiting"
         )
-        if (member) {
-          return member.status === "working" || member.status === "waiting"
-        }
+      }
+      if (teamworkLoading || awaitingAuthoritativeTeamworkMember) {
+        return request.live
       }
       return false
     }
     return request.live
   }, [
+    awaitingAuthoritativeTeamworkMember,
     board,
     loading,
+    matchedTeamworkMember,
     request.live,
     request.sessionId,
     request.swarmSessionId,
     request.teamworkSessionId,
-    teamworkBoard,
     teamworkLoading,
   ])
 
