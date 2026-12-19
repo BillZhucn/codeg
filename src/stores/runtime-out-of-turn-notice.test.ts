@@ -3686,4 +3686,127 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       vi.useRealTimers()
     }
   })
+
+  it("retires and reanchors Claude MCP prompt rounds matching /mcp:server:prompt against persisted /mcp__server__prompt", async () => {
+    const cases: Array<[string, string]> = [
+      ["/mcp:probe:greet world", "/mcp__probe__greet world"],
+      ["/mcp:probe:greet \t ", "/mcp__probe__greet"],
+      ["/mcp:my.server-1:do.it x", "/mcp__my_server-1__do.it x"],
+      ["/mcp:caf\u{e9}:p", "/mcp__caf___p"],
+      ["/mcp:\u{1F600}:p", "/mcp______p"],
+      ["/mcp:srv:a:b c", "/mcp__srv__a:b c"],
+      ["/mcp:probe:greet line1\nline2", "/mcp__probe__greet line1 line2"],
+      [" /mcp:probe:greet x", "/mcp:probe:greet x"],
+      ["/mcp:probe", "/mcp:probe"],
+      ["/mcp::greet", "/mcp::greet"],
+      ["/mcp:probe: x", "/mcp:probe: x"],
+    ]
+    for (const [input, expected] of cases) {
+      expect(normalizePromptTextAndResources([input])).toEqual({
+        text: expected,
+        resources: [],
+      })
+      expect(
+        getPromptDraftWireProjection({
+          blocks: [{ type: "text", text: input }],
+          displayText: input,
+        })
+      ).toEqual({ text: expected, resources: [] })
+    }
+
+    let resolveFirst: (detail: DbConversationDetail) => void = () => {}
+    mockGet.mockImplementationOnce(
+      () =>
+        new Promise<DbConversationDetail>((resolve) => {
+          resolveFirst = resolve
+        })
+    )
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns: [
+        makeTurn("opt-1", "user", "/mcp:probe:greet world", 2),
+        makeTurn("live-42-1", "assistant", "hello world", 3),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+
+    const firstRequest = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    actions().appendOptimisticTurn(
+      CID,
+      makeTurn("opt-2", "user", "/mcp:my.server-1:do.it x", 4),
+      "tok-2"
+    )
+    actions().completeTurn(CID, {
+      id: "live-42-2",
+      role: "assistant",
+      content: [{ type: "text", text: "done" }],
+      startedAt: 1_700_000_005_000,
+    })
+
+    const firstDiskTurns = [
+      ...initialHistory,
+      makeTurn("cc-1-user", "user", "/mcp__probe__greet world", 2),
+      makeTurn("cc-1", "assistant", "hello world", 3),
+      makeTurn("cc-bg-1", "assistant", "background update", 3.5),
+      makeTurn("cc-2-user", "user", "/mcp__my_server-1__do.it x", 4),
+    ]
+    resolveFirst(
+      detailWithTurns(firstDiskTurns, {
+        turns_offset: 0,
+        turns_total: 6,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      })
+    )
+    await firstRequest
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-2",
+      "live-42-live-42-2",
+    ])
+    expect(session()?.batchBoundaryIndex).toBe(5)
+
+    actions().markOutOfTurnContent(CID)
+    mockGet.mockResolvedValueOnce(
+      detailWithTurns(
+        [...firstDiskTurns, makeTurn("cc-2", "assistant", "done", 5)],
+        {
+          turns_offset: 0,
+          turns_total: 7,
+          prefix_hash: "cbf29ce484222325",
+          in_flight_user_turn_id: null,
+        }
+      )
+    )
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "cc-1-user",
+      "cc-1",
+      "cc-bg-1",
+      "cc-2-user",
+      "cc-2",
+    ])
+  })
 })

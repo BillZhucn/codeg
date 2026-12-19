@@ -131,14 +131,36 @@ function projectPromptDraftTextBlocks(draft: PromptDraft): string[] {
   return out
 }
 
+const CLAUDE_MCP_PROMPT_RE = /^\/mcp:([^:\s]+):(\S+)(?:\s+([\s\S]*))?$/
+
+/**
+ * Mirror `claude_mcp_prompt_transcript_text` in `background_watch.rs`:
+ * claude-agent-acp rewrites `/mcp:<server>:<prompt> <args>` at the start of
+ * the first text block into `/mcp__<normalized_server>__<prompt> <args>`,
+ * replacing every UTF-16 code unit outside `[A-Za-z0-9_-]` in `<server>`
+ * with `_`. Leading whitespace is intentionally not matched so
+ * `" /mcp:..."` stays verbatim on both sides.
+ */
+function normalizeClaudeMcpPromptText(text: string): string {
+  const match = CLAUDE_MCP_PROMPT_RE.exec(text)
+  if (!match) return text
+  const server = match[1].replace(/[^A-Za-z0-9_-]/g, "_")
+  const prompt = match[2]
+  const args = match[3] ? match[3].trim() : ""
+  return args
+    ? `/mcp__${server}__${prompt} ${args}`
+    : `/mcp__${server}__${prompt}`
+}
+
 /**
  * Normalize text blocks and embedded `<context ref="...">` blocks into a
  * shared `{ text, resources }` prompt signature.
  *
  * Strips non-fenced `<context ref="...">...</context>` blocks (plus their
  * stand-in URI, whether glued immediately before the block as codex-acp
- * emits or placed in its own standalone text block) so ACP-native drafts and
- * persisted parser projections compare equal.
+ * emits or placed in its own standalone text block) and normalizes Claude MCP
+ * `/mcp:<server>:<prompt>` aliases at the start of the first non-empty text
+ * block so ACP-native drafts and persisted parser projections compare equal.
  */
 export function normalizePromptTextAndResources(
   textBlocks: readonly string[]
@@ -190,6 +212,15 @@ export function normalizePromptTextAndResources(
     }
     out += rawText.slice(cursor)
     remaining.push(out)
+  }
+
+  const firstNonEmptyIdx = remaining.findIndex(
+    (segment) => segment.trim().length > 0
+  )
+  if (firstNonEmptyIdx !== -1) {
+    remaining[firstNonEmptyIdx] = normalizeClaudeMcpPromptText(
+      remaining[firstNonEmptyIdx]
+    )
   }
 
   return {
