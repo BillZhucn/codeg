@@ -940,4 +940,162 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       "opt-cancel",
     ])
   })
+
+  it("advances and preserves a verifiable batch anchor after partial retirement so later rounds retire cleanly", async () => {
+    vi.useFakeTimers()
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const firstDiskTurns = [
+      ...initialHistory,
+      makeTurn("agy-bg-1", "assistant", "background update", 3),
+      makeTurn("agy-2-user", "user", "later prompt", 4),
+      makeTurn("agy-2", "assistant", "later reply", 5),
+    ]
+    const secondDiskTurns = [
+      ...firstDiskTurns,
+      makeTurn("agy-3-user", "user", "third prompt", 6),
+      makeTurn("agy-3", "assistant", "third reply", 7),
+      makeTurn("agy-bg-2", "assistant", "second background update", 8),
+    ]
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns: [
+        makeTurn("opt-cancel", "user", "never persisted", 2),
+        makeTurn("opt-2", "user", "later prompt", 4),
+        makeTurn("live-42-2", "assistant", "later reply", 5),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet.mockResolvedValue(
+      detailWithTurns(firstDiskTurns, {
+        turns_offset: 0,
+        turns_total: 5,
+        prefix_hash: "cbf29ce484222325",
+      })
+    )
+
+    const firstRequest = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+    await vi.runAllTimersAsync()
+    await firstRequest
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual(["opt-cancel"])
+    expect(session()?.batchBoundaryIndex).toBe(5)
+    expect(typeof session()?.batchBoundaryPrefixHash).toBe("string")
+    expect(session()?.batchBoundaryPrefixHash).not.toBeNull()
+    expect(session()?.historyAssistantBaseline).toBe(3)
+
+    actions().appendOptimisticTurn(
+      CID,
+      makeTurn("opt-3", "user", "third prompt", 6),
+      "tok-3"
+    )
+    actions().completeTurn(CID, {
+      id: "live-42-3",
+      role: "assistant",
+      content: [{ type: "text", text: "third reply" }],
+      startedAt: 1_700_000_007_000,
+    })
+    actions().markOutOfTurnContent(CID)
+    expect(session()?.batchBoundaryIndex).toBe(5)
+
+    mockGet.mockResolvedValue(
+      detailWithTurns(secondDiskTurns, {
+        turns_offset: 0,
+        turns_total: 8,
+        prefix_hash: "cbf29ce484222325",
+      })
+    )
+    const secondRequest = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+    await vi.runAllTimersAsync()
+    await secondRequest
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual(["opt-cancel"])
+    expect(session()?.batchBoundaryIndex).toBe(8)
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "agy-bg-1",
+      "agy-2-user",
+      "agy-2",
+      "agy-3-user",
+      "agy-3",
+      "agy-bg-2",
+      "opt-cancel",
+    ])
+  })
+
+  it("recovers a valid batch boundary after an unknown-boundary reload so later rounds retire cleanly", async () => {
+    vi.useFakeTimers()
+    const firstDiskTurns = [
+      makeTurn("old-user", "user", "continue", 0),
+      makeTurn("old-reply", "assistant", "old reply", 1),
+    ]
+    const secondDiskTurns = [
+      ...firstDiskTurns,
+      makeTurn("agy-2-user", "user", "fresh prompt", 12),
+      makeTurn("agy-2", "assistant", "fresh reply", 13),
+      makeTurn("agy-bg-1", "assistant", "background update", 14),
+    ]
+    seed({
+      detail: null,
+      localTurns: [makeTurn("opt-cancel", "user", "continue", 10)],
+      batchBoundaryIndex: null,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet.mockResolvedValueOnce(detailWithTurns(firstDiskTurns))
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual(["opt-cancel"])
+    expect(session()?.batchBoundaryIndex).toBe(2)
+    expect(session()?.historyAssistantBaseline).toBe(1)
+
+    actions().appendOptimisticTurn(
+      CID,
+      makeTurn("opt-2", "user", "fresh prompt", 12),
+      "tok-2"
+    )
+    actions().completeTurn(CID, {
+      id: "live-42-2",
+      role: "assistant",
+      content: [{ type: "text", text: "fresh reply" }],
+      startedAt: 1_700_000_013_000,
+    })
+    actions().markOutOfTurnContent(CID)
+
+    mockGet.mockResolvedValue(detailWithTurns(secondDiskTurns))
+    const secondRequest = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+    await vi.runAllTimersAsync()
+    await secondRequest
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual(["opt-cancel"])
+    expect(session()?.batchBoundaryIndex).toBe(5)
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "old-user",
+      "old-reply",
+      "agy-2-user",
+      "agy-2",
+      "agy-bg-1",
+      "opt-cancel",
+    ])
+  })
 })

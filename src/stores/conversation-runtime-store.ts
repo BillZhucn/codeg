@@ -403,6 +403,15 @@ type Action =
        * caller actually invalidated.
        */
       dropLiveTurnIds?: string[]
+      /**
+       * When an out-of-turn reload (`retireLocalTurns`) accepts a non-empty
+       * refreshed detail while leaving surviving turns in `localTurns` (an
+       * unpersisted cancelled prompt, or a turn promoted while the fetch was in
+       * flight), advance the batch anchor to the tail of the loaded transcript
+       * (or the stamped in-flight prompt) instead of clearing it to `null`, so
+       * subsequent rounds keep verifiable coverage and windowed metadata sync.
+       */
+      reanchorRemainingLocalTurns?: boolean
     }
   | {
       type: "CLEAR_DETAIL_LOADING"
@@ -849,6 +858,22 @@ function recaptureBatchStart(
   const turns = detail.turns
   const stamped =
     detail.in_flight_user_turn_id === prompt.id
+      ? turns.findIndex((t) => t.role === "user" && t.id === prompt.id)
+      : -1
+  return captureAt(detail, stamped !== -1 ? stamped : turns.length)
+}
+
+function recaptureTailBatchStart(
+  session: ConversationRuntimeSession
+): BatchStartCapture {
+  const detail = session.detail
+  if (!detail) {
+    return { baseline: null, boundaryIndex: null, boundaryHash: null }
+  }
+  const turns = detail.turns
+  const prompt = session.optimisticTurns[0]
+  const stamped =
+    prompt && detail.in_flight_user_turn_id === prompt.id
       ? turns.findIndex((t) => t.role === "user" && t.id === prompt.id)
       : -1
   return captureAt(detail, stamped !== -1 ? stamped : turns.length)
@@ -3080,11 +3105,21 @@ function reducer(
       // nothing at all is captured afresh by its next send anyway.
       if (
         nextSession.localTurns.length < current.localTurns.length ||
-        current.rebaseBatchOnNextLoad
+        current.rebaseBatchOnNextLoad ||
+        (action.reanchorRemainingLocalTurns === true &&
+          nextSession.localTurns.length > 0 &&
+          nextSession.detail !== null)
       ) {
+        const reanchorTail =
+          action.reanchorRemainingLocalTurns === true &&
+          !current.rebaseBatchOnNextLoad &&
+          nextSession.localTurns.length > 0 &&
+          nextSession.detail !== null
         nextSession.rebaseBatchOnNextLoad = false
         nextSession.pendingDropLiveTurnIds = undefined
-        const capture = recaptureBatchStart(nextSession)
+        const capture = reanchorTail
+          ? recaptureTailBatchStart(nextSession)
+          : recaptureBatchStart(nextSession)
         nextSession.historyAssistantBaseline = capture.baseline
         nextSession.batchBoundaryIndex = capture.boundaryIndex
         nextSession.batchBoundaryPrefixHash = capture.boundaryHash
@@ -5897,9 +5932,23 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
               attemptSnapshot
             )
             if (covered) {
+              const latest = get().byConversationId.get(conversationId)
+              const extraCovered =
+                latest && latest.localTurns.length > attemptSnapshot.length
+                  ? coveredLocalTurnIds(
+                      detail,
+                      batchBoundaryIndex,
+                      latest.localTurns
+                    )
+                  : []
               const retireIds =
-                attemptSnapshot.length > 0
-                  ? attemptSnapshot.map((t) => t.id)
+                attemptSnapshot.length > 0 || extraCovered.length > 0
+                  ? Array.from(
+                      new Set([
+                        ...attemptSnapshot.map((t) => t.id),
+                        ...extraCovered,
+                      ])
+                    )
                   : undefined
               const dropLiveTurnIds = retireIds
                 ? options.dropLiveTurnIds?.length
@@ -5912,6 +5961,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
                 detail,
                 preserveLive: options.preserveLive ?? false,
                 dropLiveTurnIds,
+                reanchorRemainingLocalTurns: true,
               })
               cancel()
               return
@@ -5934,10 +5984,13 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
               return
             }
             if (detail.turns.length > 0) {
+              const targetLocal =
+                get().byConversationId.get(conversationId)?.localTurns ??
+                attemptSnapshot
               const coveredIds = coveredLocalTurnIds(
                 detail,
                 batchBoundaryIndex,
-                attemptSnapshot
+                targetLocal
               )
               const dropLiveTurnIds =
                 coveredIds.length > 0
@@ -5951,6 +6004,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
                 detail,
                 preserveLive: options.preserveLive ?? false,
                 dropLiveTurnIds,
+                reanchorRemainingLocalTurns: true,
               })
               cancel()
               return
