@@ -4,6 +4,7 @@ import {
   getUncheckedStatusMutationSeq,
   resetConversationUncheckedStore,
   setUncheckedAttendancePredicate,
+  setUnknownConversationResolver,
   uncheckedStorageKey,
   useConversationUncheckedStore,
 } from "./conversation-unchecked-store"
@@ -40,7 +41,7 @@ beforeEach(() => {
 
 afterEach(() => {
   localStorage.clear()
-  resetConversationUncheckedStore({ clearPredicate: true })
+  resetConversationUncheckedStore({ clearPredicate: true, clearResolver: true })
 })
 
 describe("conversation-unchecked-store", () => {
@@ -213,5 +214,47 @@ describe("conversation-unchecked-store", () => {
     expect(useConversationUncheckedStore.getState().uncheckedIds.has(78)).toBe(
       true
     )
+  })
+
+  it("retains unknown-kind finished transitions until metadata resolves", () => {
+    const requested: number[] = []
+    setUnknownConversationResolver((id) => requested.push(id))
+
+    const store = useConversationUncheckedStore.getState()
+    // Simulate cross-client status events for unexpanded children:
+    // 201 = ask (should mark unchecked), 202 = delegate (drop), 203 = absent
+    // (drop), 204 = ask checked before metadata arrives (must stay cleared),
+    // 205 = ask resolved via observeSnapshot with an older snapshotSeq.
+    for (const id of [201, 202, 203, 204]) {
+      store.observeStatusTransition(id, "in_progress")
+      store.observeStatusTransition(id, "pending_review")
+    }
+    const seqBefore205Snapshot = getUncheckedStatusMutationSeq()
+    store.observeStatusTransition(205, "in_progress")
+    store.observeStatusTransition(205, "pending_review")
+
+    expect(requested).toEqual([
+      201, 201, 202, 202, 203, 203, 204, 204, 205, 205,
+    ])
+    expect(useConversationUncheckedStore.getState().uncheckedIds.size).toBe(0)
+
+    store.markChecked(204)
+
+    store.observeConversationKinds(
+      [
+        makeSummary(201, { kind: "ask", parent_id: 1 }),
+        makeSummary(202, { kind: "delegate", parent_id: 1 }),
+        makeSummary(204, { kind: "ask", parent_id: 1 }),
+      ],
+      [203]
+    )
+    store.observeSnapshot(
+      [makeSummary(205, { status: "in_progress", kind: "ask", parent_id: 1 })],
+      { snapshotSeq: seqBefore205Snapshot }
+    )
+
+    expect(
+      Array.from(useConversationUncheckedStore.getState().uncheckedIds)
+    ).toEqual([201, 205])
   })
 })

@@ -31,12 +31,35 @@ export function setUncheckedAttendancePredicate(fn: IsAttendedPredicate): void {
   isAttendedPredicate = fn
 }
 
+type UnknownConversationResolver = (conversationId: number) => void
+let unknownConversationResolver: UnknownConversationResolver | null = null
+
+export function setUnknownConversationResolver(
+  fn: UnknownConversationResolver | null
+): void {
+  unknownConversationResolver = fn
+}
+
+export function hasKnownConversationKind(id: number): boolean {
+  return id > 0 && knownKinds.has(id)
+}
+
 const inProgressIds = new Set<number>()
+const pendingUnknownKindIds = new Set<number>()
 const manualSettledSuppressUntil = new Map<number, number>()
 const knownKinds = new Map<number, ConversationKind>()
 const statusMutationSeqById = new Map<number, number>()
 let statusMutationSeq = 0
 const MANUAL_SETTLE_SUPPRESS_MS = 5000
+
+function setPendingUnknownKind(id: number): void {
+  if (id <= 0) return
+  if (pendingUnknownKindIds.has(id)) {
+    pendingUnknownKindIds.delete(id)
+  }
+  pendingUnknownKindIds.add(id)
+  capSet(pendingUnknownKindIds)
+}
 
 function stampStatusMutation(id: number): void {
   if (id <= 0) return
@@ -187,6 +210,10 @@ export interface ConversationUncheckedState {
     >[],
     opts?: { snapshotSeq?: number }
   ) => void
+  observeConversationKinds: (
+    summaries: readonly Pick<DbConversationSummary, "id" | "kind">[],
+    absentIds?: Iterable<number>
+  ) => void
   observeConversationUpsert: (
     summary: Pick<
       DbConversationSummary,
@@ -264,22 +291,60 @@ export const useConversationUncheckedStore =
           snapshotSeq !== undefined &&
           (statusMutationSeqById.get(s.id) ?? 0) > snapshotSeq
         ) {
+          if (
+            pendingUnknownKindIds.delete(s.id) &&
+            !NON_CHECKABLE_KINDS.has(s.kind) &&
+            !inProgressIds.has(s.id) &&
+            !isAttendedPredicate(s.id)
+          ) {
+            draft = addUncheckedId(current, draft, s.id)
+          }
           continue
         }
         if (s.status === "in_progress") {
+          pendingUnknownKindIds.delete(s.id)
           inProgressIds.add(s.id)
           draft = removeUncheckedId(current, draft, s.id)
         } else if (s.status === "completed") {
+          pendingUnknownKindIds.delete(s.id)
           inProgressIds.delete(s.id)
           draft = removeUncheckedId(current, draft, s.id)
         } else if (s.status === "pending_review" || s.status === "cancelled") {
-          const wasRunning = inProgressIds.delete(s.id)
+          const wasRunning =
+            inProgressIds.delete(s.id) || pendingUnknownKindIds.delete(s.id)
           if (
             wasRunning &&
             !NON_CHECKABLE_KINDS.has(s.kind) &&
             !isAttendedPredicate(s.id)
           ) {
             draft = addUncheckedId(current, draft, s.id)
+          }
+        }
+      }
+      commitUnchecked(set, current, draft)
+    },
+
+    observeConversationKinds: (summaries, absentIds) => {
+      const current = get().uncheckedIds
+      let draft: Set<number> | null = null
+      for (const s of summaries) {
+        if (s.id <= 0) continue
+        recordKnownKind(s.id, s.kind)
+        if (
+          pendingUnknownKindIds.delete(s.id) &&
+          !NON_CHECKABLE_KINDS.has(s.kind) &&
+          !inProgressIds.has(s.id) &&
+          !isAttendedPredicate(s.id)
+        ) {
+          draft = addUncheckedId(current, draft, s.id)
+        }
+      }
+      if (absentIds) {
+        for (const id of absentIds) {
+          if (id <= 0) continue
+          pendingUnknownKindIds.delete(id)
+          if (!knownKinds.has(id)) {
+            recordKnownKind(id, "personal")
           }
         }
       }
@@ -304,13 +369,18 @@ export const useConversationUncheckedStore =
       if (status === "in_progress") {
         stampStatusMutation(id)
         manualSettledSuppressUntil.delete(id)
+        pendingUnknownKindIds.delete(id)
         inProgressIds.add(id)
         commitUnchecked(set, current, removeUncheckedId(current, null, id))
+        if (!knownKinds.has(id) && opts?.isKnownRoot !== true) {
+          unknownConversationResolver?.(id)
+        }
         return
       }
       if (status === "completed") {
         stampStatusMutation(id)
         manualSettledSuppressUntil.delete(id)
+        pendingUnknownKindIds.delete(id)
         inProgressIds.delete(id)
         commitUnchecked(set, current, removeUncheckedId(current, null, id))
         return
@@ -320,13 +390,23 @@ export const useConversationUncheckedStore =
         const suppressedUntil = manualSettledSuppressUntil.get(id)
         if (suppressedUntil !== undefined) {
           inProgressIds.delete(id)
+          pendingUnknownKindIds.delete(id)
           if (Date.now() <= suppressedUntil) return
           manualSettledSuppressUntil.delete(id)
         }
+        const wasPendingUnknown = pendingUnknownKindIds.delete(id)
         const wasRunning =
-          inProgressIds.delete(id) || opts?.previousStatus === "in_progress"
+          inProgressIds.delete(id) ||
+          wasPendingUnknown ||
+          opts?.previousStatus === "in_progress"
         if (!wasRunning) return
         const kind = opts?.kindHint ?? knownKinds.get(id)
+        if (kind == null && opts?.isKnownRoot !== true) {
+          if (isAttendedPredicate(id)) return
+          setPendingUnknownKind(id)
+          unknownConversationResolver?.(id)
+          return
+        }
         const eligible =
           (kind != null && !NON_CHECKABLE_KINDS.has(kind)) ||
           (kind == null && opts?.isKnownRoot === true)
@@ -337,18 +417,21 @@ export const useConversationUncheckedStore =
 
     markChecked: (id) => {
       if (id <= 0) return
+      const hadPending = pendingUnknownKindIds.delete(id)
       const current = get().uncheckedIds
-      if (!current.has(id)) return
+      if (!hadPending && !current.has(id)) return
       stampStatusMutation(id)
       commitUnchecked(set, current, removeUncheckedId(current, null, id))
     },
 
     markManyChecked: (ids) => {
       const current = get().uncheckedIds
-      if (current.size === 0) return
+      if (current.size === 0 && pendingUnknownKindIds.size === 0) return
       let draft: Set<number> | null = null
       for (const id of ids) {
-        if (id <= 0 || !current.has(id)) continue
+        if (id <= 0) continue
+        const hadPending = pendingUnknownKindIds.delete(id)
+        if (!hadPending && !current.has(id)) continue
         stampStatusMutation(id)
         draft = removeUncheckedId(current, draft, id)
       }
@@ -357,10 +440,15 @@ export const useConversationUncheckedStore =
 
     clearAllUnchecked: () => {
       const current = get().uncheckedIds
-      if (current.size === 0) return
+      if (current.size === 0 && pendingUnknownKindIds.size === 0) return
+      for (const id of pendingUnknownKindIds) {
+        stampStatusMutation(id)
+      }
+      pendingUnknownKindIds.clear()
       for (const id of current) {
         stampStatusMutation(id)
       }
+      if (current.size === 0) return
       persistUncheckedIds(EMPTY_UNCHECKED_IDS)
       set({ uncheckedIds: EMPTY_UNCHECKED_IDS })
     },
@@ -368,6 +456,7 @@ export const useConversationUncheckedStore =
     markManualStatusChange: (id, nextStatus) => {
       if (id <= 0) return
       stampStatusMutation(id)
+      pendingUnknownKindIds.delete(id)
       if (nextStatus === "in_progress") {
         manualSettledSuppressUntil.delete(id)
         inProgressIds.add(id)
@@ -386,6 +475,7 @@ export const useConversationUncheckedStore =
       for (const id of ids) {
         if (id <= 0) continue
         stampStatusMutation(id)
+        pendingUnknownKindIds.delete(id)
         if (nextStatus === "in_progress") {
           manualSettledSuppressUntil.delete(id)
           inProgressIds.add(id)
@@ -402,6 +492,7 @@ export const useConversationUncheckedStore =
       if (id <= 0) return
       stampStatusMutation(id)
       manualSettledSuppressUntil.delete(id)
+      pendingUnknownKindIds.delete(id)
       inProgressIds.delete(id)
       knownKinds.delete(id)
       const current = get().uncheckedIds
@@ -448,14 +539,19 @@ export function useIsConversationUnchecked(
 
 export function resetConversationUncheckedStore(opts?: {
   clearPredicate?: boolean
+  clearResolver?: boolean
 }): void {
   inProgressIds.clear()
+  pendingUnknownKindIds.clear()
   manualSettledSuppressUntil.clear()
   knownKinds.clear()
   statusMutationSeqById.clear()
   statusMutationSeq = 0
   if (opts?.clearPredicate) {
     isAttendedPredicate = () => false
+  }
+  if (opts?.clearResolver) {
+    unknownConversationResolver = null
   }
   useConversationUncheckedStore.setState({
     uncheckedIds: EMPTY_UNCHECKED_IDS,
@@ -466,6 +562,7 @@ export function resetConversationUncheckedStore(opts?: {
 
 registerBackendScopedStoreReset(() => {
   inProgressIds.clear()
+  pendingUnknownKindIds.clear()
   manualSettledSuppressUntil.clear()
   knownKinds.clear()
   statusMutationSeqById.clear()

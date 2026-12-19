@@ -2,6 +2,9 @@ import { create } from "zustand"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import {
   getUncheckedStatusMutationSeq,
+  hasKnownConversationKind,
+  resetConversationUncheckedStore,
+  setUnknownConversationResolver,
   useConversationUncheckedStore,
 } from "@/stores/conversation-unchecked-store"
 import {
@@ -261,6 +264,128 @@ const DELETED_TOMBSTONE_CAP = 512
 // client) must not resurrect the row. Ids are DB autoincrement and never
 // reused, so the tombstone is permanent; the set is FIFO-bounded.
 const deletedIds = new Set<number>()
+
+const queuedUnknownConversationIds = new Set<number>()
+let unknownMetadataEpoch = 0
+let unknownMetadataFlushScheduled = false
+let unknownMetadataFetchInFlight = false
+
+function flushUnknownConversationMetadata(): void {
+  unknownMetadataFlushScheduled = false
+  if (unknownMetadataFetchInFlight || queuedUnknownConversationIds.size === 0) {
+    return
+  }
+  const state = useAppWorkspaceStore.getState()
+  const rootIds = new Set(state.conversations.map((c) => c.id))
+  for (const id of Array.from(queuedUnknownConversationIds)) {
+    if (deletedIds.has(id) || rootIds.has(id) || hasKnownConversationKind(id)) {
+      queuedUnknownConversationIds.delete(id)
+    }
+  }
+  if (queuedUnknownConversationIds.size === 0) return
+
+  const batchIds = new Set(queuedUnknownConversationIds)
+  queuedUnknownConversationIds.clear()
+  const epoch = unknownMetadataEpoch
+  const parentSeqAtRequest = parentMutationSeq
+  unknownMetadataFetchInFlight = true
+
+  void listAllConversations({ include_children: true })
+    .then((rawList) => {
+      if (epoch !== unknownMetadataEpoch) return
+      const seenIds = new Set<number>()
+      const liveRows: DbConversationSummary[] = []
+      for (const row of rawList) {
+        seenIds.add(row.id)
+        if (deletedIds.has(row.id)) continue
+        liveRows.push(row)
+      }
+
+      const currentState = useAppWorkspaceStore.getState()
+      const prevParents = currentState.parentByConversationId
+      let nextParents: Map<number, number> | null = null
+      for (const row of liveRows) {
+        if (row.parent_id == null) continue
+        if ((parentLinkSeq.get(row.id) ?? 0) > parentSeqAtRequest) continue
+        const target = nextParents ?? prevParents
+        if (target.get(row.id) !== row.parent_id) {
+          nextParents = nextParents ?? new Map(prevParents)
+          nextParents.set(row.id, row.parent_id)
+        }
+        if (!parentLinkSeq.has(row.id)) {
+          parentLinkSeq.set(row.id, parentSeqAtRequest)
+        }
+      }
+
+      const activeParents = nextParents ?? prevParents
+      const prevConvs = currentState.conversations
+      let nextConvs: DbConversationSummary[] | null = null
+      const liveRootIds = new Set(prevConvs.map((c) => c.id))
+      for (const row of liveRows) {
+        if (!batchIds.has(row.id) || row.parent_id == null) continue
+        const rootId = resolveAncestorRootId(row.id, activeParents, liveRootIds)
+        if (rootId === null) continue
+        const list = nextConvs ?? prevConvs
+        const rootIdx = list.findIndex((c) => c.id === rootId)
+        if (rootIdx < 0) continue
+        const childStamp = row.tree_updated_at ?? row.updated_at
+        const childTs = Date.parse(childStamp)
+        if (Number.isNaN(childTs)) continue
+        const root = list[rootIdx]
+        const rootTs = Date.parse(root.tree_updated_at ?? root.updated_at)
+        if (Number.isNaN(rootTs) || childTs > rootTs) {
+          nextConvs = nextConvs ?? prevConvs.slice()
+          nextConvs[rootIdx] = { ...root, tree_updated_at: childStamp }
+        }
+      }
+
+      if (nextParents || nextConvs) {
+        useAppWorkspaceStore.setState({
+          ...(nextParents ? { parentByConversationId: nextParents } : {}),
+          ...(nextConvs
+            ? { conversations: nextConvs, stats: currentState.stats }
+            : {}),
+        })
+      }
+
+      const absentIds: number[] = []
+      for (const id of batchIds) {
+        if (!seenIds.has(id) && !deletedIds.has(id)) {
+          absentIds.push(id)
+        }
+      }
+      useConversationUncheckedStore
+        .getState()
+        .observeConversationKinds(liveRows, absentIds)
+    })
+    .catch(() => {
+      // Keep pending unknown-kind transitions intact so a later subtree load or
+      // live upsert can still recover them.
+    })
+    .finally(() => {
+      if (epoch !== unknownMetadataEpoch) return
+      unknownMetadataFetchInFlight = false
+      if (
+        queuedUnknownConversationIds.size > 0 &&
+        !unknownMetadataFlushScheduled
+      ) {
+        unknownMetadataFlushScheduled = true
+        queueMicrotask(flushUnknownConversationMetadata)
+      }
+    })
+}
+
+function scheduleUnknownConversationMetadataFetch(id: number): void {
+  if (id <= 0 || deletedIds.has(id) || hasKnownConversationKind(id)) return
+  if (useAppWorkspaceStore.getState().conversations.some((c) => c.id === id)) {
+    return
+  }
+  queuedUnknownConversationIds.add(id)
+  if (!unknownMetadataFlushScheduled && !unknownMetadataFetchInFlight) {
+    unknownMetadataFlushScheduled = true
+    queueMicrotask(flushUnknownConversationMetadata)
+  }
+}
 
 /**
  * Has this client seen `id` deleted? `reopen_last_closed_tab` asks before it
@@ -1242,6 +1367,10 @@ export function resetAppWorkspaceStore() {
   // today (the backend-identity guard never fires); a real in-place backend switch
   // would need per-store fetch epochs. See `RemoteConnectionGate`.
   deletedIds.clear()
+  queuedUnknownConversationIds.clear()
+  unknownMetadataEpoch += 1
+  unknownMetadataFlushScheduled = false
+  unknownMetadataFetchInFlight = false
   parentLinkSeq.clear()
   removedFolderSeq.clear()
   deletedGroupSeq.clear()
@@ -1250,8 +1379,11 @@ export function resetAppWorkspaceStore() {
   folderMutationSeq = 0
   folderFetchSeq = 0
   lastAppliedFolderFetch = 0
+  resetConversationUncheckedStore()
   useAppWorkspaceStore.setState(useAppWorkspaceStore.getInitialState(), true)
 }
+
+setUnknownConversationResolver(scheduleUnknownConversationMetadataFetch)
 
 // Reset this backend-scoped store on any (currently-unreachable) in-realm
 // backend switch. See `backend-scoped-store-reset.ts`.

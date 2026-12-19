@@ -11,6 +11,7 @@ import {
   resetAppWorkspaceStore,
   useAppWorkspaceStore,
 } from "./app-workspace-store"
+import { useConversationUncheckedStore } from "./conversation-unchecked-store"
 import type { DbConversationSummary, FolderDetail } from "@/lib/types"
 
 vi.mock("@/lib/api", () => ({
@@ -1044,6 +1045,63 @@ describe("ensureGitHead — HEAD for a folder the poll doesn't cover", () => {
     await Promise.resolve()
     expect(useAppWorkspaceStore.getState().gitHeads.get(9)?.branch).toBe(
       "task/new"
+    )
+  })
+})
+
+describe("unknown child metadata resolution for unchecked status events", () => {
+  it("coalesces lookup for unexpanded children, records parent links, and marks only checkable kinds", async () => {
+    const store = useAppWorkspaceStore.getState()
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 10,
+        status: "completed",
+        child_count: 2,
+        updated_at: "2026-01-01T00:00:00.000Z",
+      })
+    )
+    mockListAllConversations.mockClear()
+    mockListAllConversations.mockResolvedValueOnce([
+      makeSummary({ id: 10, status: "completed", child_count: 2 }),
+      makeSummary({
+        id: 99,
+        kind: "ask",
+        parent_id: 10,
+        status: "pending_review",
+        updated_at: "2026-01-01T00:05:00.000Z",
+      }),
+      makeSummary({
+        id: 100,
+        kind: "delegate",
+        parent_id: 10,
+        status: "pending_review",
+        updated_at: "2026-01-01T00:04:00.000Z",
+      }),
+    ])
+
+    store.updateConversationLocal(99, { status: "in_progress" })
+    store.updateConversationLocal(100, { status: "in_progress" })
+    store.updateConversationLocal(99, { status: "pending_review" })
+    store.updateConversationLocal(100, { status: "pending_review" })
+
+    await vi.waitFor(() => {
+      expect(mockListAllConversations).toHaveBeenCalledTimes(1)
+      expect(
+        useConversationUncheckedStore.getState().uncheckedIds.has(99)
+      ).toBe(true)
+    })
+
+    expect(mockListAllConversations).toHaveBeenCalledWith({
+      include_children: true,
+    })
+    expect(useConversationUncheckedStore.getState().uncheckedIds.has(100)).toBe(
+      false
+    )
+    const after = useAppWorkspaceStore.getState()
+    expect(after.parentByConversationId.get(99)).toBe(10)
+    expect(after.parentByConversationId.get(100)).toBe(10)
+    expect(after.conversations[0]?.tree_updated_at).toBe(
+      "2026-01-01T00:05:00.000Z"
     )
   })
 })

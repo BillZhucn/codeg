@@ -1169,7 +1169,6 @@ export function SidebarConversationList({
   const attention = useConversationAttentionIndex()
   const attentionRef = useRef(attention)
   const uncheckedIds = useConversationUncheckedStore((s) => s.uncheckedIds)
-  const uncheckedIdsRef = useRef(uncheckedIds)
 
   const activeTabId = useTabStore((s) => s.activeTabId)
   const tabs = useTabStore((s) => s.tabs)
@@ -2256,7 +2255,6 @@ export function SidebarConversationList({
   // so syncing them here, before paint, is as fresh as a render-time write.
   useIsomorphicLayoutEffect(() => {
     attentionRef.current = attention
-    uncheckedIdsRef.current = uncheckedIds
     childrenByParentRef.current = childrenByParent
     childrenLoadingRef.current = childrenLoading
     activeSubtreeParentIdsRef.current = activeSubtreeParentIds
@@ -2671,7 +2669,8 @@ export function SidebarConversationList({
   // Track active-streak auto-expansions and clear manual dismissals once a
   // parent's subtree settles, so subsequent sub-session runs auto-expand again.
   useEffect(() => {
-    return useAppWorkspaceStore.subscribe((state) => {
+    const syncActiveSubtrees = () => {
+      const state = useAppWorkspaceStore.getState()
       const dismissed = dismissedActiveSubtreesRef.current
       const committedLoading = childrenLoadingRef.current
       const inFlight = childrenInFlightRef.current
@@ -2687,7 +2686,7 @@ export function SidebarConversationList({
         childrenByParent: childrenByParentRef.current,
         childrenLoading: effectiveLoading,
         parentByConversationId: state.parentByConversationId,
-        uncheckedIds: uncheckedIdsRef.current,
+        uncheckedIds: useConversationUncheckedStore.getState().uncheckedIds,
       })
       if (stillActive.size > 0) {
         setSessionAutoExpanded((prev) => {
@@ -2712,7 +2711,14 @@ export function SidebarConversationList({
         }
         return changed ? next : prev
       })
-    })
+    }
+    const unsubWorkspace = useAppWorkspaceStore.subscribe(syncActiveSubtrees)
+    const unsubUnchecked =
+      useConversationUncheckedStore.subscribe(syncActiveSubtrees)
+    return () => {
+      unsubWorkspace()
+      unsubUnchecked()
+    }
   }, [])
 
   // Restore-time & active-subtree lazy load, driven by the RENDERED rows: fetch
