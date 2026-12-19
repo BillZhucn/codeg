@@ -53,7 +53,10 @@ import {
 } from "lucide-react"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
-import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
+import {
+  getUncheckedStatusMutationSeq,
+  useConversationUncheckedStore,
+} from "@/stores/conversation-unchecked-store"
 import { useTabActions, useTabStore } from "@/contexts/tab-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useTerminalContext } from "@/contexts/terminal-context"
@@ -2533,6 +2536,7 @@ export function SidebarConversationList({
       const seqAtRequest = useAppWorkspaceStore
         .getState()
         .getParentMutationSeq()
+      const uncheckedSeqAtRequest = getUncheckedStatusMutationSeq()
       const fetched = await listChildConversations(id)
       const filterLiveFetched = (items: readonly DbConversationSummary[]) => {
         if (items.length === 0) return []
@@ -2554,7 +2558,9 @@ export function SidebarConversationList({
       const initialLiveFetched = filterLiveFetched(fetched)
       useConversationUncheckedStore
         .getState()
-        .observeSnapshot(initialLiveFetched)
+        .observeSnapshot(initialLiveFetched, {
+          snapshotSeq: uncheckedSeqAtRequest,
+        })
       useAppWorkspaceStore
         .getState()
         .recordConversationParents(initialLiveFetched, {

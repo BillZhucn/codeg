@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import {
   followStoredUncheckedResults,
+  getUncheckedStatusMutationSeq,
   resetConversationUncheckedStore,
   setUncheckedAttendancePredicate,
   uncheckedStorageKey,
@@ -180,5 +181,37 @@ describe("conversation-unchecked-store", () => {
       })
     )
     expect(useConversationUncheckedStore.getState().uncheckedIds).toBe(before)
+  })
+
+  it("ignores stale snapshot statuses for ids mutated after snapshotSeq", () => {
+    const store = useConversationUncheckedStore.getState()
+    const snapshotSeq = getUncheckedStatusMutationSeq()
+
+    // Live child run finishes while a snapshot request is in flight.
+    store.observeConversationUpsert(
+      makeSummary(77, { status: "in_progress", kind: "ask", parent_id: 1 })
+    )
+    store.observeStatusTransition(77, "pending_review")
+    expect(useConversationUncheckedStore.getState().uncheckedIds.has(77)).toBe(
+      true
+    )
+
+    // The older snapshot still reports 77 as in_progress; it must not clear 77.
+    store.observeSnapshot(
+      [
+        makeSummary(77, { status: "in_progress", kind: "ask", parent_id: 1 }),
+        makeSummary(78, { status: "in_progress", kind: "ask", parent_id: 1 }),
+      ],
+      { snapshotSeq }
+    )
+    expect(useConversationUncheckedStore.getState().uncheckedIds.has(77)).toBe(
+      true
+    )
+
+    // A later transition on 78 (which had no live mutation) still works.
+    store.observeStatusTransition(78, "pending_review")
+    expect(useConversationUncheckedStore.getState().uncheckedIds.has(78)).toBe(
+      true
+    )
   })
 })

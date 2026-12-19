@@ -34,7 +34,26 @@ export function setUncheckedAttendancePredicate(fn: IsAttendedPredicate): void {
 const inProgressIds = new Set<number>()
 const manualSettledSuppressUntil = new Map<number, number>()
 const knownKinds = new Map<number, ConversationKind>()
+const statusMutationSeqById = new Map<number, number>()
+let statusMutationSeq = 0
 const MANUAL_SETTLE_SUPPRESS_MS = 5000
+
+function stampStatusMutation(id: number): void {
+  if (id <= 0) return
+  statusMutationSeq += 1
+  if (statusMutationSeqById.has(id)) {
+    statusMutationSeqById.delete(id)
+  }
+  statusMutationSeqById.set(id, statusMutationSeq)
+  if (statusMutationSeqById.size > MAX_KNOWN_KINDS) {
+    const oldest = statusMutationSeqById.keys().next().value
+    if (oldest !== undefined) statusMutationSeqById.delete(oldest)
+  }
+}
+
+export function getUncheckedStatusMutationSeq(): number {
+  return statusMutationSeq
+}
 
 function setManualSettledSuppress(id: number, suppressUntil: number): void {
   if (manualSettledSuppressUntil.has(id)) {
@@ -165,7 +184,8 @@ export interface ConversationUncheckedState {
     summaries: readonly Pick<
       DbConversationSummary,
       "id" | "status" | "kind" | "parent_id"
-    >[]
+    >[],
+    opts?: { snapshotSeq?: number }
   ) => void
   observeConversationUpsert: (
     summary: Pick<
@@ -233,12 +253,19 @@ export const useConversationUncheckedStore =
       }
     },
 
-    observeSnapshot: (summaries) => {
+    observeSnapshot: (summaries, opts) => {
       const current = get().uncheckedIds
+      const snapshotSeq = opts?.snapshotSeq
       let draft: Set<number> | null = null
       for (const s of summaries) {
         if (s.id <= 0) continue
         recordKnownKind(s.id, s.kind)
+        if (
+          snapshotSeq !== undefined &&
+          (statusMutationSeqById.get(s.id) ?? 0) > snapshotSeq
+        ) {
+          continue
+        }
         if (s.status === "in_progress") {
           inProgressIds.add(s.id)
           draft = removeUncheckedId(current, draft, s.id)
@@ -275,18 +302,21 @@ export const useConversationUncheckedStore =
       }
       const current = get().uncheckedIds
       if (status === "in_progress") {
+        stampStatusMutation(id)
         manualSettledSuppressUntil.delete(id)
         inProgressIds.add(id)
         commitUnchecked(set, current, removeUncheckedId(current, null, id))
         return
       }
       if (status === "completed") {
+        stampStatusMutation(id)
         manualSettledSuppressUntil.delete(id)
         inProgressIds.delete(id)
         commitUnchecked(set, current, removeUncheckedId(current, null, id))
         return
       }
       if (status === "pending_review" || status === "cancelled") {
+        stampStatusMutation(id)
         const suppressedUntil = manualSettledSuppressUntil.get(id)
         if (suppressedUntil !== undefined) {
           inProgressIds.delete(id)
@@ -331,6 +361,7 @@ export const useConversationUncheckedStore =
 
     markManualStatusChange: (id, nextStatus) => {
       if (id <= 0) return
+      stampStatusMutation(id)
       if (nextStatus === "in_progress") {
         manualSettledSuppressUntil.delete(id)
         inProgressIds.add(id)
@@ -348,6 +379,7 @@ export const useConversationUncheckedStore =
       const suppressUntil = Date.now() + MANUAL_SETTLE_SUPPRESS_MS
       for (const id of ids) {
         if (id <= 0) continue
+        stampStatusMutation(id)
         if (nextStatus === "in_progress") {
           manualSettledSuppressUntil.delete(id)
           inProgressIds.add(id)
@@ -362,6 +394,7 @@ export const useConversationUncheckedStore =
 
     observeConversationRemoved: (id) => {
       if (id <= 0) return
+      stampStatusMutation(id)
       manualSettledSuppressUntil.delete(id)
       inProgressIds.delete(id)
       knownKinds.delete(id)
@@ -413,6 +446,8 @@ export function resetConversationUncheckedStore(opts?: {
   inProgressIds.clear()
   manualSettledSuppressUntil.clear()
   knownKinds.clear()
+  statusMutationSeqById.clear()
+  statusMutationSeq = 0
   if (opts?.clearPredicate) {
     isAttendedPredicate = () => false
   }
@@ -427,6 +462,8 @@ registerBackendScopedStoreReset(() => {
   inProgressIds.clear()
   manualSettledSuppressUntil.clear()
   knownKinds.clear()
+  statusMutationSeqById.clear()
+  statusMutationSeq = 0
   useConversationUncheckedStore.setState({
     uncheckedIds: EMPTY_UNCHECKED_IDS,
     dockedAskConversationId: null,
