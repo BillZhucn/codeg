@@ -405,6 +405,10 @@ type Action =
       dropLiveTurnIds?: string[]
     }
   | {
+      type: "CLEAR_DETAIL_LOADING"
+      conversationId: number
+    }
+  | {
       type: "MARK_OUT_OF_TURN_CONTENT"
       conversationId: number
     }
@@ -3108,6 +3112,15 @@ function reducer(
         detailError: action.error,
       }))
 
+    case "CLEAR_DETAIL_LOADING": {
+      const current = state.byConversationId.get(action.conversationId)
+      if (!current || !current.detailLoading) return state
+      return updateSessionInState(state, action.conversationId, (s) => ({
+        ...s,
+        detailLoading: false,
+      }))
+    }
+
     // Session-existence guarded for the same reason as the LOAD_OLDER cases
     // below: an event for a conversation whose tab already closed must not
     // resurrect a ghost session just to hang a pill on it.
@@ -4519,6 +4532,12 @@ function cancelUnseenTurnResync(conversationId: number): void {
   unseenTurnResyncCancels.get(conversationId)?.()
 }
 
+const retireRetryCancels = new Map<number, () => void>()
+
+function cancelRetireRetry(conversationId: number): void {
+  retireRetryCancels.get(conversationId)?.()
+}
+
 /**
  * Whether a fresh read of the transcript holds everything `promoted` (what the
  * promotion left in `localTurns`, all of which the read replaces) stood for,
@@ -5582,6 +5601,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     // Skip fetch if session has active data (ongoing conversation)
     if (session && sessionHoldsActiveTurns(session)) return
 
+    cancelRetireRetry(conversationId)
     const generation = bumpFetchGeneration(conversationId)
     dispatch({ type: "FETCH_DETAIL_START", conversationId })
     getFolderConversation(conversationId, { tailTurns: TAIL_TURNS_DEFAULT })
@@ -5615,39 +5635,124 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     // backend for a nonexistent conversation, errors silently, and the stale
     // live buffers — e.g. an async sub-agent card frozen on its launch ack —
     // never flip to their persisted terminal state.
+    cancelRetireRetry(conversationId)
     const session = get().byConversationId.get(conversationId)
-    const retireIds =
-      options?.retireLocalTurns && session?.localTurns.length
-        ? session.localTurns.map((t) => t.id)
-        : undefined
     const fetchId = session?.dbConversationId ?? conversationId
     const generation = bumpFetchGeneration(conversationId)
     dispatch({ type: "FETCH_DETAIL_START", conversationId })
-    return fetchDetailWindowed(fetchId, session?.detail ?? null)
-      .then((detail) => {
-        if (!isLatestGeneration(conversationId, generation)) return
-        const dropLiveTurnIds =
-          retireIds && detail.turns.length > 0
-            ? options?.dropLiveTurnIds?.length
-              ? [...options.dropLiveTurnIds, ...retireIds]
-              : retireIds
-            : options?.dropLiveTurnIds
-        dispatch({
-          type: "FETCH_DETAIL_SUCCESS",
-          conversationId,
-          detail,
-          preserveLive: options?.preserveLive ?? false,
-          dropLiveTurnIds,
+
+    if (!options?.retireLocalTurns) {
+      return fetchDetailWindowed(fetchId, session?.detail ?? null)
+        .then((detail) => {
+          if (!isLatestGeneration(conversationId, generation)) return
+          dispatch({
+            type: "FETCH_DETAIL_SUCCESS",
+            conversationId,
+            detail,
+            preserveLive: options?.preserveLive ?? false,
+            dropLiveTurnIds: options?.dropLiveTurnIds,
+          })
         })
-      })
-      .catch((error: unknown) => {
-        if (!isLatestGeneration(conversationId, generation)) return
-        dispatch({
-          type: "FETCH_DETAIL_ERROR",
-          conversationId,
-          error: toErrorMessage(error),
+        .catch((error: unknown) => {
+          if (!isLatestGeneration(conversationId, generation)) return
+          dispatch({
+            type: "FETCH_DETAIL_ERROR",
+            conversationId,
+            error: toErrorMessage(error),
+          })
         })
-      })
+    }
+
+    return new Promise<void>((resolve) => {
+      let cancelled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const cancel = (): void => {
+        if (cancelled) return
+        cancelled = true
+        if (timer) clearTimeout(timer)
+        if (retireRetryCancels.get(conversationId) === cancel) {
+          retireRetryCancels.delete(conversationId)
+        }
+        resolve()
+      }
+      retireRetryCancels.set(conversationId, cancel)
+
+      const attempt = (n: number): void => {
+        if (cancelled || !isLatestGeneration(conversationId, generation)) {
+          cancel()
+          return
+        }
+        const cur = get().byConversationId.get(conversationId)
+        if (!cur) {
+          cancel()
+          return
+        }
+        // Snapshot at each attempt so a turn promoted during the retry wait is
+        // checked for coverage and retired with the later read, while a turn
+        // promoted while this read is in flight stays outside the list and
+        // survives.
+        const attemptSnapshot = cur.localTurns
+        const batchBoundaryIndex = cur.batchBoundaryIndex
+        const attemptFetchId = cur.dbConversationId ?? conversationId
+        fetchDetailWindowed(attemptFetchId, cur.detail)
+          .then((detail) => {
+            if (
+              cancelled ||
+              !isLatestGeneration(conversationId, generation) ||
+              !get().byConversationId.has(conversationId)
+            ) {
+              cancel()
+              return
+            }
+            const covered =
+              attemptSnapshot.length === 0 ||
+              holdsUnseenTurnReply(detail, batchBoundaryIndex, attemptSnapshot)
+            if (covered) {
+              const retireIds =
+                attemptSnapshot.length > 0
+                  ? attemptSnapshot.map((t) => t.id)
+                  : undefined
+              const dropLiveTurnIds = retireIds
+                ? options.dropLiveTurnIds?.length
+                  ? [...options.dropLiveTurnIds, ...retireIds]
+                  : retireIds
+                : options.dropLiveTurnIds
+              dispatch({
+                type: "FETCH_DETAIL_SUCCESS",
+                conversationId,
+                detail,
+                preserveLive: options.preserveLive ?? false,
+                dropLiveTurnIds,
+              })
+              cancel()
+              return
+            }
+            if (n + 1 < UNSEEN_TURN_RESYNC_DELAYS_MS.length) {
+              timer = setTimeout(
+                () => attempt(n + 1),
+                UNSEEN_TURN_RESYNC_DELAYS_MS[n + 1]
+              )
+              return
+            }
+            dispatch({ type: "CLEAR_DETAIL_LOADING", conversationId })
+            cancel()
+          })
+          .catch((error: unknown) => {
+            if (cancelled || !isLatestGeneration(conversationId, generation)) {
+              cancel()
+              return
+            }
+            dispatch({
+              type: "FETCH_DETAIL_ERROR",
+              conversationId,
+              error: toErrorMessage(error),
+            })
+            cancel()
+          })
+      }
+
+      attempt(0)
+    })
   }
 
   /**
@@ -6464,11 +6569,13 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
       cancelViewerDetailSync(conversationId)
       unseenTurnEnds.delete(conversationId)
       cancelUnseenTurnResync(conversationId)
+      cancelRetireRetry(conversationId)
       dispatch({ type: "REMOVE_CONVERSATION", conversationId })
     },
     reset: () => {
       unseenTurnEnds.clear()
       for (const cancel of [...unseenTurnResyncCancels.values()]) cancel()
+      for (const cancel of [...retireRetryCancels.values()]) cancel()
       dispatch({ type: "RESET" })
     },
   }
@@ -6590,6 +6697,8 @@ export function resetConversationRuntimeStore(): void {
   unseenTurnEnds.clear()
   for (const cancel of [...unseenTurnResyncCancels.values()]) cancel()
   unseenTurnResyncCancels.clear()
+  for (const cancel of [...retireRetryCancels.values()]) cancel()
+  retireRetryCancels.clear()
   for (const pending of pendingSessionReleases.values()) clearTimeout(pending)
   pendingSessionReleases.clear()
   timelineCache = new WeakMap()
