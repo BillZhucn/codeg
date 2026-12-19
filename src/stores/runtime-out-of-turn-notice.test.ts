@@ -9,6 +9,7 @@
  * the pill standing — it is the user's only route back to that content.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { getPromptDraftWireText } from "@/lib/prompt-draft"
 import type { DbConversationDetail, MessageTurn } from "@/lib/types"
 import {
   getTimelineTurns,
@@ -2494,6 +2495,189 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       "agy-2-user",
       "agy-2",
       "agy-bg-2",
+    ])
+  })
+
+  it("matches image-only prompts when local display text holds a synthetic placeholder and wire_prompt_text is empty", async () => {
+    const imgBlock = {
+      type: "image" as const,
+      data: "iVBORw0KGgo=",
+      mime_type: "image/png",
+      uri: null,
+    }
+    expect(
+      getPromptDraftWireText({
+        blocks: [imgBlock],
+        displayText: "Attached 1 attachment",
+      })
+    ).toBe("")
+    expect(
+      getPromptDraftWireText({
+        blocks: [{ type: "text", text: "  hello\n\nworld  " }],
+        displayText: "hello world",
+      })
+    ).toBe("hello world")
+
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const localPrompt: MessageTurn = {
+      id: "opt-1",
+      role: "user",
+      blocks: [imgBlock, { type: "text", text: "Attached 1 attachment" }],
+      timestamp: new Date(1_700_000_002_000).toISOString(),
+      wire_prompt_text: "",
+    }
+    const persistedPrompt: MessageTurn = {
+      id: "agy-2-user",
+      role: "user",
+      blocks: [imgBlock],
+      timestamp: new Date(1_700_000_002_000).toISOString(),
+    }
+    seed({
+      detail: detailWithTurns(initialHistory),
+      localTurns: [
+        localPrompt,
+        makeTurn("live-42-1", "assistant", "nice picture", 3),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet.mockResolvedValueOnce(
+      detailWithTurns([
+        ...initialHistory,
+        persistedPrompt,
+        makeTurn("agy-1", "assistant", "nice picture", 3),
+        makeTurn("agy-bg-1", "assistant", "swarm update", 4),
+      ])
+    )
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(mockGet).toHaveBeenCalledTimes(1)
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "agy-2-user",
+      "agy-1",
+      "agy-bg-1",
+    ])
+  })
+
+  it("reanchors a surviving image-only prompt with wire_prompt_text against a persisted image-only turn", async () => {
+    let resolveFirst: (detail: DbConversationDetail) => void = () => {}
+    mockGet.mockImplementationOnce(
+      () =>
+        new Promise<DbConversationDetail>((resolve) => {
+          resolveFirst = resolve
+        })
+    )
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const imgBlock = {
+      type: "image" as const,
+      data: "iVBORw0KGgo=",
+      mime_type: "image/png",
+      uri: null,
+    }
+    const localMidFetchPrompt: MessageTurn = {
+      id: "opt-2",
+      role: "user",
+      blocks: [imgBlock, { type: "text", text: "Attached 1 attachment" }],
+      timestamp: new Date(1_700_000_004_000).toISOString(),
+      wire_prompt_text: "",
+    }
+    const persistedMidFetchPrompt: MessageTurn = {
+      id: "agy-2-user",
+      role: "user",
+      blocks: [imgBlock],
+      timestamp: new Date(1_700_000_004_000).toISOString(),
+    }
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns: [
+        makeTurn("opt-1", "user", "p1", 2),
+        makeTurn("live-42-1", "assistant", "r1", 3),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+
+    const firstRequest = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    actions().appendOptimisticTurn(CID, localMidFetchPrompt, "tok-2")
+    actions().completeTurn(CID, {
+      id: "live-42-2",
+      role: "assistant",
+      content: [{ type: "text", text: "image reply" }],
+      startedAt: 1_700_000_005_000,
+    })
+
+    const firstDiskTurns = [
+      ...initialHistory,
+      makeTurn("agy-1-user", "user", "p1", 2),
+      makeTurn("agy-1", "assistant", "r1", 3),
+      makeTurn("agy-bg-1", "assistant", "background update", 3.5),
+      persistedMidFetchPrompt,
+    ]
+    resolveFirst(
+      detailWithTurns(firstDiskTurns, {
+        turns_offset: 0,
+        turns_total: 6,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      })
+    )
+    await firstRequest
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-2",
+      "live-42-live-42-2",
+    ])
+    expect(session()?.batchBoundaryIndex).toBe(5)
+
+    actions().markOutOfTurnContent(CID)
+    mockGet.mockResolvedValueOnce(
+      detailWithTurns(
+        [...firstDiskTurns, makeTurn("agy-2", "assistant", "image reply", 5)],
+        {
+          turns_offset: 0,
+          turns_total: 7,
+          prefix_hash: "cbf29ce484222325",
+          in_flight_user_turn_id: null,
+        }
+      )
+    )
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(session()?.localTurns).toEqual([])
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "agy-1-user",
+      "agy-1",
+      "agy-bg-1",
+      "agy-2-user",
+      "agy-2",
     ])
   })
 })

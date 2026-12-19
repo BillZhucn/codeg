@@ -2703,10 +2703,14 @@ function userTurnContentKey(turn: MessageTurn): string {
  * viewer-echo dedup), this normalizes block ordering and trivial whitespace
  * because `buildOptimisticUserTurnFromDraft` emits `[image..., text]` while
  * parsers (Antigravity, CodeBuddy, Codex, OpenCode) emit `[text, image...]`,
- * and parsers may drop empty text blocks.
+ * and parsers may drop empty text blocks. When `wire_prompt_text` is present
+ * it takes precedence over visible `text` blocks so synthetic display
+ * placeholders (e.g. `"Attached 1 attachment"` on image-only sends) do not
+ * break matching.
  */
 function canonicalPromptMatchKey(turn: MessageTurn): string {
-  const text = userTurnText(turn)
+  const text =
+    turn.wire_prompt_text != null ? turn.wire_prompt_text : userTurnText(turn)
   const images: Array<{ i: string; d: string }> = []
   const other: ContentBlock[] = []
   for (const b of turn.blocks) {

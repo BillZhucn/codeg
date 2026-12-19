@@ -73,6 +73,21 @@ export function getPromptDraftDisplayText(
 }
 
 /**
+ * The actual prose sent on the wire for `draft` (joined from `draft.blocks`
+ * text entries, whitespace-normalized), excluding display-only placeholders
+ * such as `"Attached 1 attachment"` on image-only sends or synthetic
+ * `codeg://embedded/...` display links.
+ */
+export function getPromptDraftWireText(draft: PromptDraft): string {
+  return draft.blocks
+    .flatMap((block) => (block.type === "text" ? [block.text] : []))
+    .join("\n")
+    .split(/\s+/)
+    .filter(Boolean)
+    .join(" ")
+}
+
+/**
  * The title a new conversation starts with, until its agent names it: the
  * draft's display text the way a title displays (`formatConversationTitle`
  * folds each reference link to its label), cut to `max` characters.

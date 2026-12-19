@@ -367,6 +367,11 @@ export interface MessageTurn {
    * Absent on turns that came from the parser to begin with — those already ARE
    * `turn-N` — so read it as `turn.source_turn_id ?? turn.id`. */
   source_turn_id?: string | null
+  /** CLIENT-ONLY, never on the wire. The whitespace-normalized prose actually
+   *  sent in `draft.blocks` when the optimistic user turn's visible blocks
+   *  include a display-only placeholder (e.g. `"Attached 1 attachment"` on
+   *  image-only sends or synthetic `codeg://embedded/...` links). */
+  wire_prompt_text?: string | null
   /** The send id of a prompt an extension rewrote (plan §7.3 "display"),
    *  read back from its `send-ref` frame by the parser. Only on user turns,
    *  and only when the frame survived; the original is looked up by it

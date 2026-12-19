@@ -41,6 +41,7 @@ import { getAgentLabel } from "@/lib/custom-agents"
 import {
   extractUserImagesFromDraft,
   getPromptDraftDisplayText,
+  getPromptDraftWireText,
   promptDraftTitleSeed,
 } from "@/lib/prompt-draft"
 import {
@@ -188,6 +189,8 @@ export function draftRuntimeConversationId(contextKey: string): number {
 
 function buildOptimisticUserTurn(draft: PromptDraft, fallback: string) {
   const text = getPromptDraftDisplayText(draft, fallback)
+  const wireText = getPromptDraftWireText(draft)
+  const displayNormalized = text.split(/\s+/).filter(Boolean).join(" ")
   const blocks: ContentBlock[] = []
   for (const image of extractUserImagesFromDraft(draft)) {
     blocks.push({
@@ -203,6 +206,7 @@ function buildOptimisticUserTurn(draft: PromptDraft, fallback: string) {
     role: "user",
     blocks,
     timestamp: new Date().toISOString(),
+    ...(wireText !== displayNormalized ? { wire_prompt_text: wireText } : {}),
   } satisfies MessageTurn
 }
 

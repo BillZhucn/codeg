@@ -162,6 +162,7 @@ import {
   buildSteerPayload,
   extractUserImagesFromDraft,
   getPromptDraftDisplayText,
+  getPromptDraftWireText,
   promptDraftTitleSeed,
 } from "@/lib/prompt-draft"
 import {
@@ -261,6 +262,8 @@ function buildOptimisticUserTurnFromDraft(
   // each attached file in the optimistic bubble, so the display text is used
   // as-is — images are the only out-of-band content left to add as blocks.
   const text = getPromptDraftDisplayText(draft, attachedResourcesFallback)
+  const wireText = getPromptDraftWireText(draft)
+  const displayNormalized = text.split(/\s+/).filter(Boolean).join(" ")
 
   const blocks: ContentBlock[] = []
   for (const image of extractUserImagesFromDraft(draft)) {
@@ -278,6 +281,7 @@ function buildOptimisticUserTurnFromDraft(
     role: "user",
     blocks,
     timestamp: new Date().toISOString(),
+    ...(wireText !== displayNormalized ? { wire_prompt_text: wireText } : {}),
   }
 }
 
