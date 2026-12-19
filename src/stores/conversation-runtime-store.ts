@@ -388,19 +388,19 @@ type Action =
        */
       preserveLive?: boolean
       /**
-       * Live turns this response supersedes, by id. Set only by a fork: it
-       * re-points the row at a session whose history stops at the chosen turn,
-       * so the turns THIS session streamed on the old session are stale — but
-       * only the ones that existed when the fork was requested. Anything the
-       * user started in the meantime (a queued auto-flush, a send racing the
-       * fork RPC, another client's turn) is not in the list and survives.
+       * Live turns this response supersedes, by id. Used by a fork (which
+       * re-points the row at a session whose history stops at the chosen turn)
+       * and by out-of-turn background reloads (`retireLocalTurns`), so turns
+       * that existed when the reload was requested are retired while anything
+       * the user started in the meantime (a queued auto-flush, a send racing
+       * the RPC, another client's turn) is not in the list and survives.
        *
        * Riding on the detail dispatch rather than clearing separately is what
        * makes the three failure modes impossible instead of merely unlikely:
        * one dispatch means no frame renders the new history beside the old
        * turns, a failed fetch dispatches `FETCH_DETAIL_ERROR` and so drops
        * nothing, and a response that lands late still only removes what the
-       * fork actually invalidated.
+       * caller actually invalidated.
        */
       dropLiveTurnIds?: string[]
     }
@@ -4192,7 +4192,11 @@ export interface RuntimeActions {
    *  place, such as the send after an edited message's rewind. */
   refetchDetail: (
     conversationId: number,
-    options?: { preserveLive?: boolean; dropLiveTurnIds?: string[] }
+    options?: {
+      preserveLive?: boolean
+      dropLiveTurnIds?: string[]
+      retireLocalTurns?: boolean
+    }
   ) => Promise<void>
   /**
    * Load one page of older history above the current window and prepend it
@@ -5597,7 +5601,11 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
 
   const refetchDetail = (
     conversationId: number,
-    options?: { preserveLive?: boolean; dropLiveTurnIds?: string[] }
+    options?: {
+      preserveLive?: boolean
+      dropLiveTurnIds?: string[]
+      retireLocalTurns?: boolean
+    }
   ): Promise<void> => {
     // The session key is not always a fetchable DB id: a conversation started
     // as a new-chat draft keeps its virtual (negative) key for the tab's whole
@@ -5608,18 +5616,28 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     // live buffers — e.g. an async sub-agent card frozen on its launch ack —
     // never flip to their persisted terminal state.
     const session = get().byConversationId.get(conversationId)
+    const retireIds =
+      options?.retireLocalTurns && session?.localTurns.length
+        ? session.localTurns.map((t) => t.id)
+        : undefined
     const fetchId = session?.dbConversationId ?? conversationId
     const generation = bumpFetchGeneration(conversationId)
     dispatch({ type: "FETCH_DETAIL_START", conversationId })
     return fetchDetailWindowed(fetchId, session?.detail ?? null)
       .then((detail) => {
         if (!isLatestGeneration(conversationId, generation)) return
+        const dropLiveTurnIds =
+          retireIds && detail.turns.length > 0
+            ? options?.dropLiveTurnIds?.length
+              ? [...options.dropLiveTurnIds, ...retireIds]
+              : retireIds
+            : options?.dropLiveTurnIds
         dispatch({
           type: "FETCH_DETAIL_SUCCESS",
           conversationId,
           detail,
           preserveLive: options?.preserveLive ?? false,
-          dropLiveTurnIds: options?.dropLiveTurnIds,
+          dropLiveTurnIds,
         })
       })
       .catch((error: unknown) => {
