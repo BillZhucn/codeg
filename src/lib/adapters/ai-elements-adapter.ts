@@ -1104,6 +1104,9 @@ function handleMarkdownLink(
     }
     return match
   }
+  if (normalizedUri.toLowerCase().startsWith("conversation:")) {
+    return match
+  }
   const hasMentionLabel = normalizedLabel.startsWith("@")
   const isFileUri = normalizedUri.toLowerCase().startsWith("file://")
   if (!hasMentionLabel && !isFileUri) {

@@ -9930,3 +9930,61 @@ export interface AntigravitySwarmBoard {
   posts: AntigravitySwarmPost[]
   total_posts: number
 }
+
+export type AntigravityTeamworkPhase =
+  | "interview"
+  | "running"
+  | "completed"
+  | "idle"
+
+export type AntigravityTeamworkTier =
+  | "sentinel"
+  | "interviewer"
+  | "orchestrator"
+  | "peer"
+
+export type AntigravityTeamworkMemberStatus =
+  | "working"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "killed"
+
+export interface AntigravityTeamworkMember {
+  conversation_id: string
+  parent_conversation_id: string | null
+  tier: AntigravityTeamworkTier | string
+  agent_name: string
+  role: string
+  status: AntigravityTeamworkMemberStatus | string
+  status_detail: string | null
+  milestone: string | null
+  owned_files: string | null
+  step_count: number
+  last_modified_time: string | null
+}
+
+export interface AntigravityTeamworkDocument {
+  key: string
+  title: string
+  file_name: string
+  content: string
+}
+
+export interface AntigravityTeamworkRun {
+  sentinel_id: string
+  title: string | null
+  mission: string | null
+  phase: AntigravityTeamworkPhase | string
+  route: string | null
+  verdict: string | null
+  created_at: string | null
+  updated_at: string | null
+  delivered_files: string[]
+  members: AntigravityTeamworkMember[]
+  documents: AntigravityTeamworkDocument[]
+}
+
+export interface AntigravityTeamworkBoard {
+  runs: AntigravityTeamworkRun[]
+}

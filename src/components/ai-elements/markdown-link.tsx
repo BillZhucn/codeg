@@ -1,13 +1,14 @@
 "use client"
 
 import type { ComponentProps, MouseEvent, ReactNode } from "react"
-import { useCallback, useContext, useState } from "react"
+import { isValidElement, useCallback, useContext, useState } from "react"
 import { FileText, Globe, Mail, Phone, type LucideIcon } from "lucide-react"
 import type { Components, LinkSafetyModalProps } from "streamdown"
 
 import { ReferenceBadge } from "@/components/chat/composer/badges/reference-badge"
 import { parseCodegReferenceUri } from "@/components/chat/composer/reference-uri"
 import { FileReferenceActions } from "@/components/message/file-reference-actions"
+import { useSessionViewerHost } from "@/components/message/session-viewer-host-context"
 import type { ReferenceAttrs } from "@/components/chat/composer/types"
 import { classifyResourceKind, type ResourceKind } from "@/lib/resource-kind"
 import { cn } from "@/lib/utils"
@@ -47,13 +48,21 @@ type MarkdownLinkProps = ComponentProps<"a"> & {
 /** Flatten a markdown link's children to plain text (used as the badge label). */
 function nodeText(children: ReactNode): string {
   if (typeof children === "string") return children
+  if (typeof children === "number") return String(children)
   if (Array.isArray(children)) {
-    return children
-      .map((child) => (typeof child === "string" ? child : ""))
-      .join("")
+    return children.map(nodeText).join("")
+  }
+  if (
+    isValidElement<{ children?: ReactNode }>(children) &&
+    children.props.children != null
+  ) {
+    return nodeText(children.props.children)
   }
   return ""
 }
+
+const ANTIGRAVITY_CONVERSATION_URI_RE =
+  /^conversation:\/\/([A-Za-z0-9_-]{1,128})\/?$/i
 
 /**
  * Anchor override for markdown rendered by `<Streamdown>` (chat messages and
@@ -81,6 +90,7 @@ export function MarkdownLink({
   const tLink = useTranslations("Browser.link")
   const [modalOpen, setModalOpen] = useState(false)
   const openSession = useContext(SessionLinkOpenerContext)
+  const viewerHost = useSessionViewerHost()
 
   // Deliberately NOT async: `openLinkWithSafety` opens the tab inside this
   // handler's own call stack, because awaiting the (synchronous) safety verdict
@@ -146,6 +156,51 @@ export function MarkdownLink({
     }
     // An assistant's opens its conversation (D8).
     if (reference) return <ReferenceBadge data={reference} openable />
+  }
+
+  // An Antigravity native `conversation://<session_id>` reference (emitted by
+  // `/teamwork`, sub-agent handoffs, etc.) renders as an inline Antigravity
+  // session badge and opens the target trajectory in `SubagentSessionDialog`
+  // when a `SessionViewerHost` is present, instead of degrading to `[blocked]`.
+  if (href.toLowerCase().startsWith("conversation:")) {
+    const match = href.match(ANTIGRAVITY_CONVERSATION_URI_RE)
+    if (!match) {
+      return <span className={className}>{children}</span>
+    }
+    const targetSessionId = match[1]
+    const rawLabel = nodeText(children).trim()
+    const label = rawLabel || `#${targetSessionId.slice(0, 8)}`
+    const reference: ReferenceAttrs = {
+      refType: "session",
+      id: targetSessionId,
+      label,
+      uri: href,
+      meta: { agentType: "antigravity" },
+    }
+    if (viewerHost) {
+      return (
+        <button
+          type="button"
+          data-antigravity-conversation-link={targetSessionId}
+          title={label}
+          onClick={(event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            viewerHost.open({
+              kind: "agentSession",
+              sessionId: targetSessionId,
+              agentType: "antigravity",
+              description: label,
+              live: true,
+            })
+          }}
+          className="inline-flex max-w-full -translate-y-[1.5px] cursor-pointer appearance-none items-center rounded-sm align-middle leading-none hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          <ReferenceBadge data={reference} />
+        </button>
+      )
+    }
+    return <ReferenceBadge data={reference} />
   }
 
   const kind = classifyResourceKind(href)

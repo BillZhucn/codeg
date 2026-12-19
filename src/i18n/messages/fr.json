@@ -4616,6 +4616,55 @@
         "error": "Impossible de charger le tableau Swarm.",
         "fallbackRosterHint": "Synchronisé depuis la session ; en attente des fichiers sur disque."
       },
+      "teamworkBoard": {
+        "title": "Équipe Teamwork",
+        "openBoard": "Tableau",
+        "refresh": "Actualiser le tableau Teamwork",
+        "memberCount": "{count, plural, one {# membre} other {# membres}}",
+        "activeSummary": "{active}/{total} actifs",
+        "stepCount": "{count, plural, one {# étape} other {# étapes}}",
+        "runCount": "{count, plural, one {# exécution} other {# exécutions}}",
+        "tabs": {
+          "overview": "Aperçu",
+          "docs": "Documents"
+        },
+        "phase": {
+          "interview": "Entretien",
+          "running": "En cours",
+          "completed": "Terminé",
+          "idle": "Inactif"
+        },
+        "status": {
+          "working": "En cours",
+          "waiting": "En attente",
+          "completed": "Terminé",
+          "failed": "Échec",
+          "killed": "Arrêté",
+          "idle": "Inactif"
+        },
+        "tier": {
+          "sentinel": "Sentinelle",
+          "interviewer": "Intervieweur",
+          "orchestrator": "Orchestrateur",
+          "peer": "Membre"
+        },
+        "doc": {
+          "handoff": "Rapport final",
+          "briefing": "Briefing",
+          "spec": "Spécification",
+          "gate": "Vérification",
+          "request": "Demande"
+        },
+        "missionTitle": "Mission",
+        "deliverablesTitle": "Livrables",
+        "rosterTitle": "Membres",
+        "openTranscript": "Ouvrir la conversation du membre",
+        "emptyBoard": "Aucune activité Teamwork pour le moment.",
+        "emptyDocs": "Aucun document Teamwork enregistré pour le moment.",
+        "loading": "Chargement du tableau Teamwork…",
+        "error": "Impossible de charger le tableau Teamwork.",
+        "fallbackRosterHint": "Synchronisé depuis la session ; en attente de l’état Teamwork sur disque."
+      },
       "replyArtifacts": {
         "title": "Fichiers modifiés",
         "fileCount": "{count, plural, one {# fichier} other {# fichiers}}",

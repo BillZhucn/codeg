@@ -145,6 +145,7 @@ mod group_02 {
         crate::commands::conversations::list_conversations,
         crate::commands::conversations::get_conversation,
         crate::commands::conversations::get_antigravity_swarm_board,
+        crate::commands::conversations::get_antigravity_teamwork_board,
         crate::commands::conversations::list_all_conversations,
         crate::commands::conversations::list_child_conversations,
         crate::commands::conversations::list_opened_tabs,

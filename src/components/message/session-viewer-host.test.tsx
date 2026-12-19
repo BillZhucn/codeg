@@ -13,11 +13,15 @@ import { useState } from "react"
 import { describe, expect, it, vi } from "vitest"
 
 import type { AdaptedToolCallPart } from "@/lib/adapters/ai-elements-adapter"
-import type { AntigravitySwarmBoard, DbConversationSummary } from "@/lib/types"
+import type {
+  AntigravitySwarmBoard,
+  AntigravityTeamworkBoard,
+  DbConversationSummary,
+} from "@/lib/types"
 import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer"
 import { SessionViewerHost, useSessionViewerHost } from "./session-viewer-host"
 
-const { mockUseSwarmBoard } = vi.hoisted(() => ({
+const { mockUseSwarmBoard, mockUseTeamworkBoard } = vi.hoisted(() => ({
   mockUseSwarmBoard: vi.fn<
     (opts: unknown) => {
       board: AntigravitySwarmBoard | null
@@ -33,9 +37,27 @@ const { mockUseSwarmBoard } = vi.hoisted(() => ({
     error: null,
     refresh: vi.fn(async () => {}),
   })),
+  mockUseTeamworkBoard: vi.fn<
+    (opts: unknown) => {
+      board: AntigravityTeamworkBoard | null
+      loading: boolean
+      refreshing: boolean
+      error: string | null
+      refresh: () => Promise<void>
+    }
+  >(() => ({
+    board: null,
+    loading: false,
+    refreshing: false,
+    error: null,
+    refresh: vi.fn(async () => {}),
+  })),
 }))
 vi.mock("@/hooks/use-antigravity-swarm-board", () => ({
   useAntigravitySwarmBoard: (opts: unknown) => mockUseSwarmBoard(opts),
+}))
+vi.mock("@/hooks/use-antigravity-teamwork-board", () => ({
+  useAntigravityTeamworkBoard: (opts: unknown) => mockUseTeamworkBoard(opts),
 }))
 
 // Both viewers reach the runtime provider tree / the conversation API. Stub
@@ -110,6 +132,24 @@ vi.mock("./swarm-board-drawer", () => ({
     open ? (
       <div
         data-testid="swarm-board-viewer"
+        data-session-id={sessionId}
+        data-live={String(Boolean(liveHint))}
+      />
+    ) : null,
+}))
+vi.mock("./teamwork-board-drawer", () => ({
+  TeamworkBoardDrawer: ({
+    open,
+    sessionId,
+    liveHint,
+  }: {
+    open: boolean
+    sessionId: string
+    liveHint?: boolean
+  }) =>
+    open ? (
+      <div
+        data-testid="teamwork-board-viewer"
         data-session-id={sessionId}
         data-live={String(Boolean(liveHint))}
       />
@@ -759,6 +799,230 @@ describe("SessionViewerHost", () => {
     } finally {
       mockUseSwarmBoard.mockReset()
       mockUseSwarmBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+    }
+  })
+
+  it("opens TeamworkBoardDrawer and updates teamwork member live flag when member finishes", () => {
+    const PARENT_ID = "aa78ddfa-8a62-4630-a134-bcb14915285f"
+    const PEER_ID = "fe817cf9-15fa-437e-ad94-c3f83cae2c20"
+
+    function TeamworkOpener() {
+      const host = useSessionViewerHost()
+      return (
+        <div>
+          <button
+            type="button"
+            onClick={() =>
+              host?.open({
+                kind: "teamworkBoard",
+                sessionId: PARENT_ID,
+                liveHint: true,
+              })
+            }
+          >
+            open teamwork board
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              host?.open({
+                kind: "agentSession",
+                sessionId: PEER_ID,
+                agentType: "antigravity",
+                teamworkSessionId: PARENT_ID,
+                live: true,
+              })
+            }
+          >
+            open teamwork member
+          </button>
+        </div>
+      )
+    }
+
+    try {
+      mockUseTeamworkBoard.mockReturnValue({
+        board: {
+          runs: [
+            {
+              sentinel_id: "158386c8-2363-4041-a661-acfaec409580",
+              title: "Teamwork",
+              mission: null,
+              phase: "running",
+              route: null,
+              verdict: null,
+              created_at: null,
+              updated_at: null,
+              delivered_files: [],
+              members: [
+                {
+                  conversation_id: PEER_ID,
+                  parent_conversation_id: null,
+                  tier: "peer",
+                  agent_name: "teamwork_spec_miner",
+                  role: "Spec Miner",
+                  status: "working",
+                  status_detail: null,
+                  milestone: null,
+                  owned_files: null,
+                  step_count: 10,
+                  last_modified_time: null,
+                },
+              ],
+              documents: [],
+            },
+          ],
+        },
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      const { rerender } = render(
+        <SessionViewerHost>
+          <TeamworkOpener />
+        </SessionViewerHost>
+      )
+
+      act(() => {
+        screen.getByText("open teamwork board").click()
+      })
+      expect(screen.getByTestId("teamwork-board-viewer")).toHaveAttribute(
+        "data-session-id",
+        PARENT_ID
+      )
+
+      act(() => {
+        screen.getByText("open teamwork member").click()
+      })
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "true"
+      )
+
+      mockUseTeamworkBoard.mockReturnValue({
+        board: {
+          runs: [
+            {
+              sentinel_id: "158386c8-2363-4041-a661-acfaec409580",
+              title: "Teamwork",
+              mission: null,
+              phase: "completed",
+              route: null,
+              verdict: "PASS",
+              created_at: null,
+              updated_at: null,
+              delivered_files: [],
+              members: [
+                {
+                  conversation_id: PEER_ID,
+                  parent_conversation_id: null,
+                  tier: "peer",
+                  agent_name: "teamwork_spec_miner",
+                  role: "Spec Miner",
+                  status: "completed",
+                  status_detail: "PASS",
+                  milestone: null,
+                  owned_files: null,
+                  step_count: 125,
+                  last_modified_time: null,
+                },
+              ],
+              documents: [],
+            },
+          ],
+        },
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      rerender(
+        <SessionViewerHost>
+          <TeamworkOpener />
+        </SessionViewerHost>
+      )
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "false"
+      )
+    } finally {
+      mockUseTeamworkBoard.mockReset()
+      mockUseTeamworkBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+    }
+  })
+
+  it("preserves live transcript updates and keeps polling while fallback teamwork board is not yet on disk", () => {
+    const PARENT_ID = "aa78ddfa-8a62-4630-a134-bcb14915285f"
+    const SENTINEL_ID = "158386c8-2363-4041-a661-acfaec409580"
+
+    function FallbackSentinelOpener() {
+      const host = useSessionViewerHost()
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            host?.open({
+              kind: "agentSession",
+              sessionId: SENTINEL_ID,
+              agentType: "antigravity",
+              teamworkSessionId: PARENT_ID,
+              live: true,
+            })
+          }
+        >
+          open fallback sentinel
+        </button>
+      )
+    }
+
+    try {
+      mockUseTeamworkBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      render(
+        <SessionViewerHost>
+          <FallbackSentinelOpener />
+        </SessionViewerHost>
+      )
+
+      act(() => {
+        screen.getByText("open fallback sentinel").click()
+      })
+
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "true"
+      )
+      expect(mockUseTeamworkBoard).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sessionId: PARENT_ID,
+          active: true,
+          memberConversationId: SENTINEL_ID,
+        })
+      )
+    } finally {
+      mockUseTeamworkBoard.mockReset()
+      mockUseTeamworkBoard.mockReturnValue({
         board: null,
         loading: false,
         refreshing: false,
