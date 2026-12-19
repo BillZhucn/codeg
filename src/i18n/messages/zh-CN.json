@@ -4666,6 +4666,55 @@
         "error": "无法加载 Swarm 看板。",
         "fallbackRosterHint": "已从会话记录先行同步成员名册，等待磁盘看板文件落盘。"
       },
+      "teamworkBoard": {
+        "title": "Teamwork 团队",
+        "openBoard": "看板",
+        "refresh": "刷新 Teamwork 看板",
+        "memberCount": "{count} 名成员",
+        "activeSummary": "{active}/{total} 活跃",
+        "stepCount": "{count} 步",
+        "runCount": "共 {count} 轮",
+        "tabs": {
+          "overview": "概览",
+          "docs": "协作文档"
+        },
+        "phase": {
+          "interview": "访谈确认中",
+          "running": "执行中",
+          "completed": "已完成",
+          "idle": "空闲"
+        },
+        "status": {
+          "working": "工作中",
+          "waiting": "待命中",
+          "completed": "已完成",
+          "failed": "失败",
+          "killed": "已终止",
+          "idle": "空闲"
+        },
+        "tier": {
+          "sentinel": "哨兵",
+          "interviewer": "访谈员",
+          "orchestrator": "编排器",
+          "peer": "成员"
+        },
+        "doc": {
+          "handoff": "交付总结",
+          "briefing": "任务简报",
+          "spec": "技术规范",
+          "gate": "验收结果",
+          "request": "原始需求"
+        },
+        "missionTitle": "任务目标",
+        "deliverablesTitle": "交付产物",
+        "rosterTitle": "团队名册",
+        "openTranscript": "打开成员对话",
+        "emptyBoard": "暂无 Teamwork 团队数据。",
+        "emptyDocs": "暂无已落盘的 Teamwork 协作文档。",
+        "loading": "正在加载 Teamwork 看板…",
+        "error": "无法加载 Teamwork 看板。",
+        "fallbackRosterHint": "已从会话记录先行识别 Teamwork 哨兵，等待磁盘状态落盘。"
+      },
       "replyArtifacts": {
         "title": "改动文件",
         "fileCount": "{count} 个文件",

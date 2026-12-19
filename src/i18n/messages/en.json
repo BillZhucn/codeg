@@ -4666,6 +4666,55 @@
         "error": "Could not load swarm board.",
         "fallbackRosterHint": "Synced from session transcript; waiting for board files on disk."
       },
+      "teamworkBoard": {
+        "title": "Teamwork team",
+        "openBoard": "Board",
+        "refresh": "Refresh Teamwork board",
+        "memberCount": "{count, plural, one {# member} other {# members}}",
+        "activeSummary": "{active}/{total} active",
+        "stepCount": "{count, plural, one {# step} other {# steps}}",
+        "runCount": "{count, plural, one {# run} other {# runs}}",
+        "tabs": {
+          "overview": "Overview",
+          "docs": "Artifacts"
+        },
+        "phase": {
+          "interview": "Interviewing",
+          "running": "Running",
+          "completed": "Completed",
+          "idle": "Idle"
+        },
+        "status": {
+          "working": "Working",
+          "waiting": "Waiting",
+          "completed": "Done",
+          "failed": "Failed",
+          "killed": "Killed",
+          "idle": "Idle"
+        },
+        "tier": {
+          "sentinel": "Sentinel",
+          "interviewer": "Interviewer",
+          "orchestrator": "Orchestrator",
+          "peer": "Peer"
+        },
+        "doc": {
+          "handoff": "Handoff",
+          "briefing": "Briefing",
+          "spec": "Spec",
+          "gate": "Gate Result",
+          "request": "Prompt"
+        },
+        "missionTitle": "Mission",
+        "deliverablesTitle": "Deliverables",
+        "rosterTitle": "Members",
+        "openTranscript": "Open member conversation",
+        "emptyBoard": "No Teamwork activity yet.",
+        "emptyDocs": "No Teamwork documents written yet.",
+        "loading": "Loading Teamwork board…",
+        "error": "Could not load Teamwork board.",
+        "fallbackRosterHint": "Synced from session transcript; waiting for Teamwork state on disk."
+      },
       "replyArtifacts": {
         "title": "Files changed",
         "fileCount": "{count, plural, one {# file} other {# files}}",

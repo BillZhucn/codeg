@@ -47,6 +47,14 @@ export interface AgentSessionRequest {
   /** Optional owning Antigravity swarm session id; when provided, keeps
    *  `live` synced with the member's live status in the swarm board. */
   swarmSessionId?: string
+  /** Optional owning Antigravity teamwork parent session id; when provided,
+   *  keeps `live` synced with the member's live status in the teamwork board. */
+  teamworkSessionId?: string
+  /** When true (e.g. opened from a `conversation://` link whose target's
+   *  lifecycle state is unknown at click time), `AgentSessionViewer` derives
+   *  `live` from active runtime/transcript/board state and stops polling as
+   *  soon as the target session settles. */
+  resolveLiveFromTarget?: boolean
   live: boolean
 }
 
@@ -108,12 +116,20 @@ export interface SwarmBoardRequest {
   liveHint?: boolean
 }
 
+export interface TeamworkBoardRequest {
+  kind: "teamworkBoard"
+  sessionId: string
+  /** True while the owning conversation appears active, enabling polling. */
+  liveHint?: boolean
+}
+
 export type SessionViewerRequest =
   | DelegationRequest
   | AgentSessionRequest
   | ChildConversationRequest
   | InlineAgentRequest
   | SwarmBoardRequest
+  | TeamworkBoardRequest
   | FileRequest
   | BrowserRequest
 

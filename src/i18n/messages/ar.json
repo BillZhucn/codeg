@@ -4666,6 +4666,55 @@
         "error": "تعذر تحميل لوحة Swarm.",
         "fallbackRosterHint": "تمت المزامنة من سجل الجلسة؛ بانتظار ملفات اللوحة على القرص."
       },
+      "teamworkBoard": {
+        "title": "فريق Teamwork",
+        "openBoard": "اللوحة",
+        "refresh": "تحديث لوحة Teamwork",
+        "memberCount": "{count} عضو",
+        "activeSummary": "{active}/{total} نشط",
+        "stepCount": "{count} خطوة",
+        "runCount": "{count} تشغيل",
+        "tabs": {
+          "overview": "نظرة عامة",
+          "docs": "المستندات"
+        },
+        "phase": {
+          "interview": "مقابلة المتطلبات",
+          "running": "قيد التنفيذ",
+          "completed": "مكتمل",
+          "idle": "خامل"
+        },
+        "status": {
+          "working": "يعمل",
+          "waiting": "في الانتظار",
+          "completed": "مكتمل",
+          "failed": "فشل",
+          "killed": "أُنهي",
+          "idle": "خامل"
+        },
+        "tier": {
+          "sentinel": "الحارس",
+          "interviewer": "المحاور",
+          "orchestrator": "المنسق",
+          "peer": "عضو"
+        },
+        "doc": {
+          "handoff": "تقرير التسليم",
+          "briefing": "الموجز",
+          "spec": "المواصفات",
+          "gate": "نتيجة التحقق",
+          "request": "الطلب الأصلي"
+        },
+        "missionTitle": "المهمة",
+        "deliverablesTitle": "المخرجات",
+        "rosterTitle": "أعضاء الفريق",
+        "openTranscript": "فتح محادثة العضو",
+        "emptyBoard": "لا يوجد نشاط لفريق Teamwork بعد.",
+        "emptyDocs": "لا توجد مستندات Teamwork محفوظة بعد.",
+        "loading": "جارٍ تحميل لوحة Teamwork…",
+        "error": "تعذّر تحميل لوحة Teamwork.",
+        "fallbackRosterHint": "تمت المزامنة من سجل الجلسة؛ بانتظار حالة Teamwork على القرص."
+      },
       "replyArtifacts": {
         "title": "الملفات المتغيرة",
         "fileCount": "{count, plural, one {# ملف} other {# ملفات}}",

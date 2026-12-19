@@ -37,17 +37,21 @@ import {
   type SessionViewerHostValue,
   type SessionViewerRequest,
   type SwarmBoardRequest,
+  type TeamworkBoardRequest,
 } from "@/components/message/session-viewer-host-context"
 import { SubAgentSessionDialog } from "@/components/message/sub-agent-session-dialog"
 import { SubagentSessionDialog } from "@/components/message/subagent-session-dialog"
 import { SwarmBoardDrawer } from "@/components/message/swarm-board-drawer"
+import { TeamworkBoardDrawer } from "@/components/message/teamwork-board-drawer"
 import { useAntigravitySwarmBoard } from "@/hooks/use-antigravity-swarm-board"
+import { useAntigravityTeamworkBoard } from "@/hooks/use-antigravity-teamwork-board"
 import {
   useDelegationCardModel,
   type DelegationCardSource,
 } from "@/hooks/use-delegation-card-model"
 import type { AdaptedToolCallPart } from "@/lib/adapters/ai-elements-adapter"
 import { isDelegationSubAgent } from "@/lib/session-subagents"
+import { useConversationRuntimeStore } from "@/stores/conversation-runtime-store"
 import { useTranscriptInsightsStore } from "@/stores/transcript-insights-store"
 
 // The request shapes and `useSessionViewerHost` live in the leaf module beside
@@ -117,6 +121,7 @@ export function SessionViewerHost({
         <AgentSessionViewer
           key={request.sessionId}
           request={request}
+          conversationId={conversationId}
           open={open}
           onOpenChange={setOpen}
         />
@@ -147,6 +152,15 @@ export function SessionViewerHost({
       )}
       {request?.kind === "swarmBoard" && (
         <SwarmBoardViewer
+          key={request.sessionId}
+          request={request}
+          conversationId={conversationId}
+          open={open}
+          onOpenChange={setOpen}
+        />
+      )}
+      {request?.kind === "teamworkBoard" && (
+        <TeamworkBoardViewer
           key={request.sessionId}
           request={request}
           conversationId={conversationId}
@@ -304,34 +318,267 @@ function SwarmBoardViewer({
   )
 }
 
+function TeamworkBoardViewer({
+  request,
+  conversationId,
+  open,
+  onOpenChange,
+}: {
+  request: TeamworkBoardRequest
+  conversationId: number | null
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  const liveHint = useTranscriptInsightsStore((state) => {
+    if (conversationId == null) return request.liveHint === true
+    return Boolean(
+      state.byConversationId.get(conversationId)?.insights.nav.running
+    )
+  })
+
+  return (
+    <TeamworkBoardDrawer
+      sessionId={request.sessionId}
+      liveHint={liveHint}
+      open={open}
+      onOpenChange={onOpenChange}
+    />
+  )
+}
+
 function AgentSessionViewer({
   request,
+  conversationId,
   open,
   onOpenChange,
 }: {
   request: AgentSessionRequest
+  conversationId: number | null
   open: boolean
   onOpenChange: (open: boolean) => void
 }) {
+  const resolveFromTarget = request.resolveLiveFromTarget === true
+
+  const parentExternalId = useConversationRuntimeStore(
+    (state): string | null => {
+      if (!resolveFromTarget || conversationId == null) return null
+      return (
+        state.byConversationId.get(conversationId)?.detail?.summary
+          .external_id ?? null
+      )
+    }
+  )
+  const targetRuntimeConversationId = useConversationRuntimeStore(
+    (state): number | null => {
+      if (!resolveFromTarget) return null
+      const indexed =
+        state.conversationIdByExternalId.get(request.sessionId) ?? null
+      if (indexed != null) return indexed
+      for (const [id, entry] of state.byConversationId.entries()) {
+        if (entry.detail?.summary.external_id === request.sessionId) {
+          return id
+        }
+      }
+      return null
+    }
+  )
+  const targetInsightsRunning = useTranscriptInsightsStore(
+    (state): boolean | null => {
+      if (!resolveFromTarget || targetRuntimeConversationId == null) {
+        return null
+      }
+      const insights =
+        state.byConversationId.get(targetRuntimeConversationId)?.insights ??
+        null
+      return insights ? Boolean(insights.nav.running) : null
+    }
+  )
+  const runtimeTargetLive = useConversationRuntimeStore((state): boolean => {
+    if (!resolveFromTarget || targetRuntimeConversationId == null) {
+      return false
+    }
+    const entry = state.byConversationId.get(targetRuntimeConversationId)
+    if (!entry) return false
+    if (
+      entry.liveMessage != null ||
+      entry.optimisticTurns.length > 0 ||
+      entry.activeTurnToken != null
+    ) {
+      return true
+    }
+    const hasLocallySettledTurn =
+      entry.localTurns.length > 0 ||
+      entry.lastTurnOwned ||
+      entry.backgroundTurns.some((b) => b.turn.role === "assistant")
+    return Boolean(
+      entry.detail?.in_flight_user_turn_id != null && !hasLocallySettledTurn
+    )
+  })
+  const transcriptSubagentLive = useTranscriptInsightsStore(
+    (state): boolean | null => {
+      if (!resolveFromTarget || conversationId == null) return null
+      const insights =
+        state.byConversationId.get(conversationId)?.insights ?? null
+      if (!insights) return null
+      if (insights.subAgents) {
+        for (const item of insights.subAgents) {
+          if (
+            !isDelegationSubAgent(item) &&
+            item.kind === "agentSession" &&
+            item.sessionId === request.sessionId
+          ) {
+            return item.live
+          }
+        }
+      }
+      for (const entry of insights.nav.entries) {
+        for (const item of entry.subAgents) {
+          if (
+            !isDelegationSubAgent(item) &&
+            item.kind === "agentSession" &&
+            item.sessionId === request.sessionId
+          ) {
+            return item.live
+          }
+        }
+      }
+      return null
+    }
+  )
+  const hasParentSwarm = useTranscriptInsightsStore((state): boolean => {
+    if (!resolveFromTarget || conversationId == null) return false
+    return Boolean(state.byConversationId.get(conversationId)?.insights.swarm)
+  })
+
+  const effectiveSwarmSessionId =
+    request.swarmSessionId ??
+    (resolveFromTarget && hasParentSwarm ? parentExternalId : null)
   const trackSwarmMember = Boolean(
-    open && request.swarmSessionId && request.live
+    open && effectiveSwarmSessionId && (request.live || resolveFromTarget)
   )
   const { board, loading } = useAntigravitySwarmBoard({
-    sessionId: request.swarmSessionId ?? null,
+    sessionId: effectiveSwarmSessionId,
     active: trackSwarmMember,
     liveHint: false,
     memberConversationId: request.sessionId,
     postsLimit: 0,
   })
-  const live = React.useMemo(() => {
-    if (!request.swarmSessionId) return request.live
-    if (!board) return loading ? request.live : false
-    const member = board.members.find(
-      (m) => m.conversation_id === request.sessionId
+  const matchedSwarmMember = React.useMemo(
+    () =>
+      board?.members.find((m) => m.conversation_id === request.sessionId) ??
+      null,
+    [board, request.sessionId]
+  )
+
+  const effectiveTeamworkSessionId =
+    request.teamworkSessionId ??
+    (resolveFromTarget ? (parentExternalId ?? request.sessionId) : null)
+  const awaitUnmatchedTeamworkMember = request.teamworkSessionId
+    ? true
+    : transcriptSubagentLive === true
+  const trackTeamworkMember = Boolean(
+    open && effectiveTeamworkSessionId && (request.live || resolveFromTarget)
+  )
+  const {
+    board: teamworkBoard,
+    loading: teamworkLoading,
+    error: teamworkError,
+  } = useAntigravityTeamworkBoard({
+    sessionId: effectiveTeamworkSessionId,
+    active: trackTeamworkMember,
+    liveHint: false,
+    memberConversationId: request.sessionId,
+    awaitUnmatchedMember: awaitUnmatchedTeamworkMember,
+    includeDocs: false,
+  })
+  const matchedTeamworkMember = React.useMemo(() => {
+    if (!teamworkBoard) return null
+    for (const run of teamworkBoard.runs) {
+      const found = run.members.find(
+        (m) => m.conversation_id === request.sessionId
+      )
+      if (found) return found
+    }
+    return null
+  }, [teamworkBoard, request.sessionId])
+  const awaitingAuthoritativeTeamworkMember = React.useMemo(() => {
+    if (
+      !trackTeamworkMember ||
+      !awaitUnmatchedTeamworkMember ||
+      teamworkError != null
+    ) {
+      return false
+    }
+    if (matchedTeamworkMember != null) return false
+    if (!teamworkBoard) return true
+    return teamworkBoard.runs.some(
+      (run) => run.phase === "running" || run.phase === "interview"
     )
-    if (!member) return false
-    return member.status === "working" || member.status === "waiting"
-  }, [board, loading, request.live, request.sessionId, request.swarmSessionId])
+  }, [
+    awaitUnmatchedTeamworkMember,
+    matchedTeamworkMember,
+    teamworkBoard,
+    teamworkError,
+    trackTeamworkMember,
+  ])
+  const live = React.useMemo(() => {
+    if (request.swarmSessionId) {
+      if (!board) return loading ? request.live : false
+      if (!matchedSwarmMember) return false
+      return (
+        matchedSwarmMember.status === "working" ||
+        matchedSwarmMember.status === "waiting"
+      )
+    }
+    if (request.teamworkSessionId) {
+      if (matchedTeamworkMember) {
+        return (
+          matchedTeamworkMember.status === "working" ||
+          matchedTeamworkMember.status === "waiting"
+        )
+      }
+      if (teamworkLoading || awaitingAuthoritativeTeamworkMember) {
+        return request.live
+      }
+      return false
+    }
+    if (resolveFromTarget) {
+      if (matchedTeamworkMember) {
+        return (
+          matchedTeamworkMember.status === "working" ||
+          matchedTeamworkMember.status === "waiting"
+        )
+      }
+      if (matchedSwarmMember) {
+        return (
+          matchedSwarmMember.status === "working" ||
+          matchedSwarmMember.status === "waiting"
+        )
+      }
+      if (transcriptSubagentLive != null) {
+        return transcriptSubagentLive
+      }
+      if (targetInsightsRunning != null) {
+        return targetInsightsRunning
+      }
+      return runtimeTargetLive
+    }
+    return request.live
+  }, [
+    awaitingAuthoritativeTeamworkMember,
+    board,
+    loading,
+    matchedSwarmMember,
+    matchedTeamworkMember,
+    request.live,
+    request.swarmSessionId,
+    request.teamworkSessionId,
+    resolveFromTarget,
+    runtimeTargetLive,
+    targetInsightsRunning,
+    teamworkLoading,
+    transcriptSubagentLive,
+  ])
 
   return (
     <SubagentSessionDialog
