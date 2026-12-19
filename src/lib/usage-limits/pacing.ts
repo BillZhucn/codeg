@@ -88,29 +88,35 @@ function prevUtcCalendarMonthSpanMs(resetsAtMs: number): number {
   return 30 * DAY
 }
 
+const MONTHLY_FALLBACK_MINS = 43_200
+
 /**
  * Total cycle length in ms for a timed quota window, or `null` when unknown
  * (for example, Gemini buckets without a reported duration).
+ *
+ * Always resolves independently of `now` so the inferred cycle length never
+ * jumps midway through a billing period. Monthly windows with no duration or
+ * the 30-day fallback (`43_200` mins) used by several sources resolve to the
+ * calendar month ending at `resetsAtMs`.
  */
 export function resolveWindowDurationMs(
   window: UsageWindow,
-  resetsAtMs: number,
-  now?: number
+  resetsAtMs: number
 ): number | null {
-  if (window.duration_mins != null && window.duration_mins > 0) {
-    const totalMs = window.duration_mins * MINUTE
+  if (window.kind === "monthly") {
     if (
-      window.kind === "monthly" &&
-      now != null &&
-      resetsAtMs - now > totalMs
+      window.duration_mins == null ||
+      window.duration_mins <= 0 ||
+      window.duration_mins === MONTHLY_FALLBACK_MINS
     ) {
-      const calendarMs = prevUtcCalendarMonthSpanMs(resetsAtMs)
-      return calendarMs >= resetsAtMs - now ? calendarMs : totalMs
+      return prevUtcCalendarMonthSpanMs(resetsAtMs)
     }
-    return totalMs
+    return window.duration_mins * MINUTE
+  }
+  if (window.duration_mins != null && window.duration_mins > 0) {
+    return window.duration_mins * MINUTE
   }
   if (window.kind === "weekly") return 7 * DAY
-  if (window.kind === "monthly") return prevUtcCalendarMonthSpanMs(resetsAtMs)
   return null
 }
 
@@ -129,7 +135,7 @@ export function computeWindowPacing(
   const remainingMs = resetsAtMs - now
   if (remainingMs <= 0) return null
 
-  const totalMs = resolveWindowDurationMs(window, resetsAtMs, now)
+  const totalMs = resolveWindowDurationMs(window, resetsAtMs)
   if (totalMs === null || totalMs <= 0) return null
   if (remainingMs > totalMs + SKEW_TOLERANCE_MS) return null
 

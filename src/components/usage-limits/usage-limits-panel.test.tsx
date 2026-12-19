@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react"
+import { act, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -424,6 +424,52 @@ describe("UsageLimitsPanel", () => {
       screen.queryByTestId("codex-card-scheduled-reset")
     ).not.toBeInTheDocument()
     expect(h.codexReset).not.toHaveBeenCalled()
+  })
+
+  it("polls public reset status while open and skips ticks when hidden", async () => {
+    vi.useFakeTimers()
+    const visibility = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState"
+    )
+    let state: DocumentVisibilityState = "visible"
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => state,
+    })
+    try {
+      render(withIntl(<UsageLimitsPanel />))
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(h.codexReset).toHaveBeenCalledTimes(1)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(h.codexReset).toHaveBeenCalledTimes(2)
+
+      state = "hidden"
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(h.codexReset).toHaveBeenCalledTimes(2)
+
+      state = "visible"
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"))
+        await Promise.resolve()
+      })
+      expect(h.codexReset).toHaveBeenCalledTimes(3)
+    } finally {
+      if (visibility) {
+        Object.defineProperty(document, "visibilityState", visibility)
+      } else {
+        delete (document as { visibilityState?: DocumentVisibilityState })
+          .visibilityState
+      }
+      vi.useRealTimers()
+    }
   })
 })
 

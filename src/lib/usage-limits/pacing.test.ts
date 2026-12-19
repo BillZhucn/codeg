@@ -31,44 +31,57 @@ function makeWindow(overrides: Partial<UsageWindow> = {}): UsageWindow {
 describe("resolveWindowDurationMs", () => {
   it("uses reported duration_mins when available", () => {
     const win = makeWindow({ duration_mins: 300, kind: "session" })
-    expect(resolveWindowDurationMs(win, BASE_NOW + 2 * HOUR, BASE_NOW)).toBe(
-      5 * HOUR
-    )
+    expect(resolveWindowDurationMs(win, BASE_NOW + 2 * HOUR)).toBe(5 * HOUR)
   })
 
-  it("expands 30-day monthly window to calendar month when remaining exceeds 30d", () => {
+  it("keeps 30-day fallback monthly window tied to calendar month across the cycle", () => {
     const resetsAt = Date.parse("2027-01-31T00:00:00Z")
-    const now = Date.parse("2026-12-31T12:00:00Z")
     const win = makeWindow({
       kind: "monthly",
       duration_mins: 30 * 24 * 60,
+      used_percent: 5,
       resets_at: new Date(resetsAt).toISOString(),
     })
-    expect(resolveWindowDurationMs(win, resetsAt, now)).toBe(31 * DAY)
+    expect(resolveWindowDurationMs(win, resetsAt)).toBe(31 * DAY)
+
+    const beforeCutoff = computeWindowPacing(
+      win,
+      Date.parse("2026-12-31T23:59:00Z")
+    )
+    const afterCutoff = computeWindowPacing(
+      win,
+      Date.parse("2027-01-01T00:00:00Z")
+    )
+    expect(beforeCutoff?.totalMs).toBe(31 * DAY)
+    expect(afterCutoff?.totalMs).toBe(31 * DAY)
+    expect(afterCutoff!.elapsedMs - beforeCutoff!.elapsedMs).toBe(MINUTE)
+    expect(afterCutoff?.burnRatePerUnit).not.toBeNull()
+  })
+
+  it("preserves explicit non-fallback monthly duration_mins", () => {
+    const resetsAt = Date.parse("2027-01-31T00:00:00Z")
+    const win = makeWindow({
+      kind: "monthly",
+      duration_mins: 29 * 24 * 60,
+      resets_at: new Date(resetsAt).toISOString(),
+    })
+    expect(resolveWindowDurationMs(win, resetsAt)).toBe(29 * DAY)
   })
 
   it("infers weekly and monthly durations when duration_mins is null", () => {
     const weekly = makeWindow({ kind: "weekly", duration_mins: null })
-    expect(resolveWindowDurationMs(weekly, BASE_NOW + 2 * DAY, BASE_NOW)).toBe(
-      7 * DAY
-    )
+    expect(resolveWindowDurationMs(weekly, BASE_NOW + 2 * DAY)).toBe(7 * DAY)
     const monthly = makeWindow({ kind: "monthly", duration_mins: null })
     expect(
-      resolveWindowDurationMs(
-        monthly,
-        Date.parse("2026-03-01T00:00:00Z"),
-        Date.parse("2026-02-10T00:00:00Z")
-      )
+      resolveWindowDurationMs(monthly, Date.parse("2026-03-01T00:00:00Z"))
     ).toBe(28 * DAY)
   })
 
   it("returns null for unknown other/session durations", () => {
     const other = makeWindow({ kind: "other", duration_mins: null })
-    expect(resolveWindowDurationMs(other, BASE_NOW + DAY, BASE_NOW)).toBeNull()
+    expect(resolveWindowDurationMs(other, BASE_NOW + DAY)).toBeNull()
     const session = makeWindow({ kind: "session", duration_mins: null })
-    expect(
-      resolveWindowDurationMs(session, BASE_NOW + HOUR, BASE_NOW)
-    ).toBeNull()
+    expect(resolveWindowDurationMs(session, BASE_NOW + HOUR)).toBeNull()
   })
 })
 
