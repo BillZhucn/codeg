@@ -2522,7 +2522,9 @@
       "activityPrioritiesGroup": "Prioridades",
       "activityEmpty": "No hay actividad reciente",
       "focusSessionMode": "Vista enfocada",
-      "focusSessionModeHint": "Mantiene cada panel de conversación (individual o dividido) en una única barra superior limpia. Puedes volver a la barra de pestañas en cualquier momento."
+      "focusSessionModeHint": "Mantiene cada panel de conversación (individual o dividido) en una única barra superior limpia. Puedes volver a la barra de pestañas en cualquier momento.",
+      "filesFollowSession": "Archivos siguen la sesión",
+      "filesFollowSessionHint": "Muestra solo los archivos, vistas previas y consultas acopladas de la sesión activa, restaurándolos al volver."
     },
     "conversation": {
       "reloadFailed": "No se pudo recargar la conversación: {message}",

@@ -9,15 +9,21 @@ import type { DetectedService } from "@/lib/browser/types"
 
 import { useTabStore, type TabItem } from "@/stores/tab-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import {
+  resetSessionFileTabsStore,
+  useSessionFileTabsStore,
+} from "@/stores/session-file-tabs-store"
 
 const mocks = vi.hoisted(() => ({
   openBrowserTab: vi.fn(() => "browser:new"),
   openFilePreview: vi.fn(() => Promise.resolve("/abs/path")),
   openFileDialog: vi.fn(() => Promise.resolve<string | string[] | null>(null)),
   browserListServices: vi.fn(() => Promise.resolve<DetectedService[]>([])),
+  closeFileTab: vi.fn(),
   closeAllFileTabs: vi.fn(),
   closeFileTabsByIds: vi.fn(),
   fileTabs: [] as FileWorkspaceTab[],
+  allFileTabs: undefined as FileWorkspaceTab[] | undefined,
   previewFileTabIds: new Set<string>(),
   browserState: null as { url: string; title: string } | null,
   linkedAsks: null as Array<{ id: number; title: string | null }> | null,
@@ -93,7 +99,7 @@ vi.mock("@/hooks/use-ask-conversations", () => ({
 vi.mock("@/contexts/workspace-context", () => ({
   useWorkspaceActions: () => ({
     switchFileTab: vi.fn(),
-    closeFileTab: vi.fn(),
+    closeFileTab: mocks.closeFileTab,
     closeOtherFileTabs: vi.fn(),
     closeAllFileTabs: mocks.closeAllFileTabs,
     closeFileTabsByIds: mocks.closeFileTabsByIds,
@@ -104,6 +110,7 @@ vi.mock("@/contexts/workspace-context", () => ({
   }),
   useWorkspaceFileTabs: () => ({
     fileTabs: mocks.fileTabs,
+    allFileTabs: mocks.allFileTabs,
     activeFileTabId: mocks.fileTabs[0]?.id ?? null,
     previewFileTabIds: mocks.previewFileTabIds,
   }),
@@ -177,7 +184,9 @@ beforeEach(() => {
   desktop = true
   remoteDesktop = false
   browserAvailable = true
+  resetSessionFileTabsStore()
   mocks.fileTabs = [fileTab("/repo/a.ts")]
+  mocks.allFileTabs = undefined
   mocks.previewFileTabIds = new Set<string>()
   mocks.browserState = null
   mocks.linkedAsks = null
@@ -614,5 +623,66 @@ describe("FileWorkspaceTabBar — session groups & quick close", () => {
       )
     })
     expect(screen.getByText("Detached question")).toBeInTheDocument()
+  })
+
+  it("lists background session groups in popover and scopes keep-current / close to each session", async () => {
+    const convA: TabItem = {
+      id: "tab-a",
+      kind: "conversation",
+      conversationId: 101,
+      agentType: "codex",
+      folderId: 1,
+      title: "Session A",
+      isPinned: true,
+    }
+    const convB: TabItem = {
+      id: "tab-b",
+      kind: "conversation",
+      conversationId: 102,
+      agentType: "claude_code",
+      folderId: 1,
+      title: "Session B",
+      isPinned: true,
+    }
+    useTabStore.setState({
+      tabs: [convA, convB],
+      rawTabs: [convA, convB],
+      activeTabId: "tab-a",
+    })
+    const sharedTab = fileTab("/repo/shared.ts")
+    const onlyBTab = fileTab("/repo/only-b.ts")
+    mocks.fileTabs = [sharedTab]
+    mocks.allFileTabs = [sharedTab, onlyBTab]
+    useSessionFileTabsStore.setState({
+      enabled: true,
+      fileRefs: {
+        "conv:101": [sharedTab.id],
+        "conv:102": [sharedTab.id, onlyBTab.id],
+      },
+      fileSelection: {
+        "conv:101": sharedTab.id,
+        "conv:102": onlyBTab.id,
+      },
+    })
+
+    renderStrip()
+    await act(async () => {
+      screen.getByTestId("file-tabs-group-trigger").click()
+    })
+
+    const groups = screen.getAllByTestId("file-session-group")
+    expect(groups).toHaveLength(2)
+    expect(groups[0]).toHaveTextContent("Session A")
+    expect(groups[1]).toHaveTextContent("Session B")
+
+    // Keep current session files closes Session B's refs with sessionScope: "conv:102"
+    // so shared.ts is NOT torn down from Session A.
+    await act(async () => {
+      screen.getByTestId("file-tabs-keep-current").click()
+    })
+    expect(mocks.closeFileTabsByIds).toHaveBeenCalledWith(
+      [sharedTab.id, onlyBTab.id],
+      { sessionScope: "conv:102" }
+    )
   })
 })

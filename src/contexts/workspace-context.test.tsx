@@ -57,6 +57,10 @@ import {
   resetFolderTabsStore,
   useFolderTabsStore,
 } from "@/stores/folder-tabs-store"
+import {
+  resetSessionFileTabsStore,
+  useSessionFileTabsStore,
+} from "@/stores/session-file-tabs-store"
 import { resetHomeDirCacheForTests } from "@/lib/file-open-target"
 import {
   resetAppWorkspaceStore,
@@ -144,6 +148,7 @@ vi.mock("@/contexts/active-folder-context", async () => {
 
 beforeEach(() => {
   resetFolderTabsStore()
+  resetSessionFileTabsStore()
   foldersMock.reset()
   // The provider reads workspace folders from the real zustand store: restore
   // pristine state, then seed the same default folders the active-folder mock
@@ -6023,5 +6028,228 @@ describe("Folder-tabs file closes, restores and selection", () => {
       })
     })
     expect(scopedWorkspace.fileTabs).toHaveLength(0)
+  })
+})
+
+describe("WorkspaceProvider files-follow-session", () => {
+  beforeEach(() => {
+    vi.mocked(api.readFileForEdit).mockReset().mockResolvedValue({
+      path: "file.ts",
+      content: "disk",
+      etag: "e1",
+      mtime_ms: 1,
+      readonly: false,
+      line_ending: "lf",
+    })
+    vi.mocked(api.gitIsTracked).mockResolvedValue(false)
+    resetHomeDirCacheForTests()
+    useAppWorkspaceStore.setState({ activeFolderId: 1 })
+    render(
+      <WorkspaceProvider>
+        <FolderTabsProbe />
+      </WorkspaceProvider>
+    )
+  })
+
+  it("switches visible file tabs, active selection, and mode across sessions while keeping buffers", async () => {
+    const tabA: TabItem = {
+      id: "conv-tab-a",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 101,
+      agentType: "codex",
+      title: "Session A",
+      isPinned: true,
+    }
+    const tabB: TabItem = {
+      id: "conv-tab-b",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 102,
+      agentType: "claude_code",
+      title: "Session B",
+      isPinned: true,
+    }
+    act(() => {
+      useTabStore.setState({
+        rawTabs: [tabA, tabB],
+        tabs: [tabA, tabB],
+        activeTabId: tabA.id,
+      })
+    })
+    const ws = () => scopedWorkspace
+    await act(async () => {
+      await ws().openFilePreview("/repo/a.ts")
+    })
+    act(() => {
+      ws().updateActiveFileContent("edited in A")
+    })
+    expect(ws().mode).toBe("fusion")
+    expect(ws().fileTabs.map((t) => t.path ?? t.id)).toEqual(["/repo/a.ts"])
+
+    // Switching to Session B with no files hides the file pane.
+    act(() => {
+      useTabStore.setState({ activeTabId: tabB.id })
+    })
+    expect(ws().mode).toBe("conversation")
+    expect(ws().fileTabs).toHaveLength(0)
+    expect(ws().activeFileTabId).toBeNull()
+
+    // Open b.ts in Session B; switching back to A restores a.ts with unsaved edits.
+    await act(async () => {
+      await ws().openFilePreview("/repo/b.ts")
+    })
+    expect(ws().mode).toBe("fusion")
+    expect(ws().fileTabs.map((t) => t.path ?? t.id)).toEqual(["/repo/b.ts"])
+
+    act(() => {
+      useTabStore.setState({ activeTabId: tabA.id })
+    })
+    expect(ws().mode).toBe("fusion")
+    expect(ws().fileTabs.map((t) => t.path ?? t.id)).toEqual(["/repo/a.ts"])
+    expect(ws().activeFileTab?.content).toBe("edited in A")
+
+    // Turning filesFollowSession off shows all open buffers together.
+    act(() => {
+      useSessionFileTabsStore.getState().setEnabled(false)
+    })
+    expect(ws().fileTabs.map((t) => t.path ?? t.id)).toEqual([
+      "/repo/a.ts",
+      "/repo/b.ts",
+    ])
+    expect(ws().activeFileTab?.path).toBe("/repo/a.ts")
+
+    // Turning it back on restores Session A's scoped view.
+    act(() => {
+      useSessionFileTabsStore.getState().setEnabled(true)
+    })
+    expect(ws().fileTabs.map((t) => t.path ?? t.id)).toEqual(["/repo/a.ts"])
+  })
+
+  it("shares one buffer across sessions and keeps the other session intact on close", async () => {
+    const tabA: TabItem = {
+      id: "conv-tab-a",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 201,
+      agentType: "codex",
+      title: "Session A",
+      isPinned: true,
+    }
+    const tabB: TabItem = {
+      id: "conv-tab-b",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 202,
+      agentType: "codex",
+      title: "Session B",
+      isPinned: true,
+    }
+    act(() => {
+      useTabStore.setState({
+        rawTabs: [tabA, tabB],
+        tabs: [tabA, tabB],
+        activeTabId: tabA.id,
+      })
+    })
+    const ws = () => scopedWorkspace
+    await act(async () => {
+      await ws().openFilePreview("/repo/shared.ts")
+    })
+    act(() => {
+      useTabStore.setState({ activeTabId: tabB.id })
+    })
+    await act(async () => {
+      await ws().openFilePreview("/repo/shared.ts")
+    })
+    expect(ws().fileTabs.map((t) => t.path ?? t.id)).toEqual([
+      "/repo/shared.ts",
+    ])
+    const sharedTabId = ws().activeFileTabId!
+
+    // Close in Session B only: Session A keeps its tab.
+    act(() => {
+      ws().closeFileTab(sharedTabId)
+    })
+    expect(ws().fileTabs).toHaveLength(0)
+
+    act(() => {
+      useTabStore.setState({ activeTabId: tabA.id })
+    })
+    expect(ws().fileTabs.map((t) => t.path ?? t.id)).toEqual([
+      "/repo/shared.ts",
+    ])
+  })
+
+  it("keeps docked ask tabs scoped to their session and migrates draft files on bindConversationTab", async () => {
+    const draftTab: TabItem = {
+      id: "draft-tab-1",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: null,
+      agentType: "codex",
+      title: "New chat",
+      isPinned: false,
+    }
+    const otherTab: TabItem = {
+      id: "conv-tab-other",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 302,
+      agentType: "codex",
+      title: "Other session",
+      isPinned: true,
+    }
+    act(() => {
+      useTabStore.setState({
+        rawTabs: [draftTab, otherTab],
+        tabs: [draftTab, otherTab],
+        activeTabId: draftTab.id,
+      })
+    })
+    const ws = () => scopedWorkspace
+    await act(async () => {
+      await ws().openFilePreview("/repo/draft.ts")
+    })
+    expect(ws().fileTabs.map((t) => t.path ?? t.id)).toEqual(["/repo/draft.ts"])
+    const draftFileTabId = ws().activeFileTabId!
+
+    // Binding the draft migrates its file scope seamlessly to conv:301.
+    act(() => {
+      useTabStore
+        .getState()
+        .bindConversationTab(draftTab.id, 301, "codex", "Bound session")
+    })
+    expect(ws().fileTabs.map((t) => t.path ?? t.id)).toEqual(["/repo/draft.ts"])
+    expect(ws().activeFileTabId).toBe(draftFileTabId)
+
+    act(() => {
+      ws().openAskTab({
+        kind: "ask",
+        conversationId: 88,
+        parentConversationId: 301,
+        agentType: "codex",
+        folderId: 1,
+        workingDir: "/repo",
+        title: "Follow-up ask",
+      })
+    })
+    expect(ws().fileTabs.map((t) => t.path ?? t.id)).toEqual([
+      "/repo/draft.ts",
+      "ask:88",
+    ])
+
+    act(() => {
+      useTabStore.setState({ activeTabId: otherTab.id })
+    })
+    expect(ws().fileTabs).toHaveLength(0)
+
+    act(() => {
+      useTabStore.setState({ activeTabId: draftTab.id })
+    })
+    expect(ws().fileTabs.map((t) => t.path ?? t.id)).toEqual([
+      "/repo/draft.ts",
+      "ask:88",
+    ])
   })
 })

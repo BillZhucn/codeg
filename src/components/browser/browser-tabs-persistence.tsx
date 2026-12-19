@@ -101,7 +101,7 @@ export function BrowserTabsPersistence() {
         .filter((tab) => tab.kind === "browser")
         .map(
           (tab) =>
-            `${tab.id}\u0000${tab.browser.profile}\u0000${tab.browser.initialUrl}\u0000${tab.title}\u0000${browserDeviceKey(tab.browser.device)}`
+            `${tab.id}\u0000${tab.browser.profile}\u0000${tab.browser.initialUrl}\u0000${tab.title}\u0000${browserDeviceKey(tab.browser.device)}\u0000${tab.openedByConversationId ?? ""}`
         )
         .join("\u0001"),
     [fileTabs]

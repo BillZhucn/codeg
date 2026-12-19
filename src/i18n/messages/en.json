@@ -2522,7 +2522,9 @@
       "activityPrioritiesGroup": "Priorities",
       "activityEmpty": "No recent threads",
       "focusSessionMode": "Focus session view",
-      "focusSessionModeHint": "Keep each conversation pane in a clean single-bar view without the top tab strip. Switch back to the tab bar anytime."
+      "focusSessionModeHint": "Keep each conversation pane in a clean single-bar view without the top tab strip. Switch back to the tab bar anytime.",
+      "filesFollowSession": "Files follow session",
+      "filesFollowSessionHint": "Show only the active session's open files, previews, and docked ask tabs, restoring them when you switch back."
     },
     "conversation": {
       "reloadFailed": "Failed to reload conversation: {message}",

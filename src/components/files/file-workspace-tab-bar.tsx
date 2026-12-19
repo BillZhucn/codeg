@@ -19,6 +19,11 @@ import {
 import { useTranslations } from "next-intl"
 import { formatConversationTitle } from "@/lib/conversation-title"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import {
+  sessionScopeForTab,
+  useSessionFileTabsStore,
+  type SessionFileScope,
+} from "@/stores/session-file-tabs-store"
 import { useTabStore, type TabItem } from "@/stores/tab-store"
 import {
   useWorkspaceActions,
@@ -69,6 +74,7 @@ import {
 
 interface FileSessionGroup {
   key: string
+  sessionScope?: SessionFileScope
   title: string
   isCurrent: boolean
   isUngrouped: boolean
@@ -85,11 +91,16 @@ function convGroupKey(tab: TabItem): string {
     : `tab:${tab.id}`
 }
 
-function useFileTabSessionGroups(fileTabs: readonly FileWorkspaceTab[]) {
+function useFileTabSessionGroups(
+  fileTabs: readonly FileWorkspaceTab[],
+  allFileTabs?: readonly FileWorkspaceTab[]
+) {
   const t = useTranslations("Folder.fileWorkspace")
   const conversationTabs = useTabStore((s) => s.tabs)
   const rawConversationTabs = useTabStore((s) => s.rawTabs)
   const activeConvTabId = useTabStore((s) => s.activeTabId)
+  const filesFollowSession = useSessionFileTabsStore((s) => s.enabled)
+  const sessionFileRefs = useSessionFileTabsStore((s) => s.fileRefs)
 
   const convTabById = useMemo(() => {
     const map = new Map<string, TabItem>()
@@ -98,8 +109,39 @@ function useFileTabSessionGroups(fileTabs: readonly FileWorkspaceTab[]) {
     return map
   }, [rawConversationTabs, conversationTabs])
 
+  const activeConvTab = activeConvTabId
+    ? (convTabById.get(activeConvTabId) ?? null)
+    : null
+  const sessionMode =
+    filesFollowSession && activeConvTab != null && allFileTabs != null
+
   const unresolvedConvIds = useMemo(() => {
     const ids = new Set<number>()
+    if (sessionMode) {
+      const openConvIds = new Set<number>()
+      for (const ct of convTabById.values()) {
+        if (ct.conversationId != null) openConvIds.add(ct.conversationId)
+      }
+      for (const [scope, refs] of Object.entries(sessionFileRefs)) {
+        if (!refs.length || !scope.startsWith("conv:")) continue
+        const convId = Number(scope.slice(5))
+        if (
+          Number.isInteger(convId) &&
+          convId > 0 &&
+          !openConvIds.has(convId)
+        ) {
+          ids.add(convId)
+        }
+      }
+      for (const tab of allFileTabs) {
+        const hasOriginTab =
+          tab.openedByTabId != null && convTabById.has(tab.openedByTabId)
+        if (!hasOriginTab && tab.openedByConversationId != null) {
+          ids.add(tab.openedByConversationId)
+        }
+      }
+      return ids
+    }
     for (const tab of fileTabs) {
       const hasOriginTab =
         tab.openedByTabId != null && convTabById.has(tab.openedByTabId)
@@ -108,7 +150,7 @@ function useFileTabSessionGroups(fileTabs: readonly FileWorkspaceTab[]) {
       }
     }
     return ids
-  }, [fileTabs, convTabById])
+  }, [fileTabs, allFileTabs, sessionMode, sessionFileRefs, convTabById])
 
   // Subscribe only to conversations referenced by restored file tabs that lack
   // an open origin conversation tab, so unrelated conversation mutations never
@@ -140,9 +182,94 @@ function useFileTabSessionGroups(fileTabs: readonly FileWorkspaceTab[]) {
         })
       : []
 
-    const activeConvTab = activeConvTabId
-      ? (convTabById.get(activeConvTabId) ?? null)
-      : null
+    if (sessionMode) {
+      const currentSessionScope = sessionScopeForTab(activeConvTab)
+      const byId = new Map(allFileTabs.map((tab) => [tab.id, tab]))
+      const convTabByConvId = new Map<number, TabItem>()
+      for (const ct of convTabById.values()) {
+        if (ct.conversationId != null) {
+          convTabByConvId.set(ct.conversationId, ct)
+        }
+      }
+
+      const groups: FileSessionGroup[] = []
+      const groupByTabId = new Map<string, FileSessionGroup>()
+      const coveredIds = new Set<string>()
+
+      for (const [scope, refs] of Object.entries(sessionFileRefs)) {
+        const tabs = refs.flatMap((id) => {
+          const tab = byId.get(id)
+          if (!tab) return []
+          coveredIds.add(id)
+          return [tab]
+        })
+        if (tabs.length === 0) continue
+
+        let title = t("ungroupedFiles")
+        if (scope.startsWith("conv:")) {
+          const convId = Number(scope.slice(5))
+          const openTab = convTabByConvId.get(convId)
+          const dbConv = resolvedConvs.find((c) => c.id === convId)
+          const fallbackTitle = tabs.find(
+            (item) => item.openedBySessionTitle
+          )?.openedBySessionTitle
+          title =
+            openTab?.title || dbConv?.title || fallbackTitle || `#${convId}`
+        } else if (scope.startsWith("draft:")) {
+          const tabId = scope.slice(6)
+          const openTab = convTabById.get(tabId)
+          const fallbackTitle = tabs.find(
+            (item) => item.openedBySessionTitle
+          )?.openedBySessionTitle
+          title = openTab?.title || fallbackTitle || t("ungroupedFiles")
+        }
+
+        const isCurrent = scope === currentSessionScope
+        const group: FileSessionGroup = {
+          key: scope,
+          sessionScope: scope as SessionFileScope,
+          title,
+          isCurrent,
+          isUngrouped: false,
+          tabs,
+          sessionTabIds: tabs.map((item) => item.id),
+          otherSessionTabIds: EMPTY_TAB_IDS,
+        }
+        groups.push(group)
+        if (isCurrent) {
+          for (const item of tabs) {
+            groupByTabId.set(item.id, group)
+          }
+        }
+      }
+
+      const ungroupedTabs = allFileTabs.filter((tab) => !coveredIds.has(tab.id))
+      if (ungroupedTabs.length > 0) {
+        groups.push({
+          key: "ungrouped",
+          title: t("ungroupedFiles"),
+          isCurrent: false,
+          isUngrouped: true,
+          tabs: ungroupedTabs,
+          sessionTabIds: EMPTY_TAB_IDS,
+          otherSessionTabIds: EMPTY_TAB_IDS,
+        })
+      }
+
+      groups.sort((a, b) => {
+        if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1
+        if (a.isUngrouped !== b.isUngrouped) return a.isUngrouped ? 1 : -1
+        return 0
+      })
+
+      return {
+        groups,
+        groupByTabId,
+        totalCount: allFileTabs.length,
+        scopedBySession: true,
+      }
+    }
+
     const currentKey = activeConvTab ? convGroupKey(activeConvTab) : null
 
     const groupsMap = new Map<string, FileSessionGroup>()
@@ -213,8 +340,22 @@ function useFileTabSessionGroups(fileTabs: readonly FileWorkspaceTab[]) {
         .map((item) => item.id)
     }
 
-    return { groups, groupByTabId }
-  }, [fileTabs, convTabById, activeConvTabId, resolvedConvKey, t])
+    return {
+      groups,
+      groupByTabId,
+      totalCount: fileTabs.length,
+      scopedBySession: false,
+    }
+  }, [
+    sessionMode,
+    activeConvTab,
+    allFileTabs,
+    sessionFileRefs,
+    fileTabs,
+    convTabById,
+    resolvedConvKey,
+    t,
+  ])
 }
 
 // Rendered only inside the desktop file-column title strip (embedded). The old
@@ -223,7 +364,7 @@ function useFileTabSessionGroups(fileTabs: readonly FileWorkspaceTab[]) {
 export function FileWorkspaceTabBar() {
   const t = useTranslations("Folder.fileWorkspace")
   const { mode, filesMaximized } = useWorkspaceView()
-  const { fileTabs, activeFileTabId, previewFileTabIds } =
+  const { fileTabs, allFileTabs, activeFileTabId, previewFileTabIds } =
     useWorkspaceFileTabs()
   const {
     switchFileTab,
@@ -234,7 +375,8 @@ export function FileWorkspaceTabBar() {
     reorderFileTabs,
     toggleFilesMaximized,
   } = useWorkspaceActions()
-  const { groups, groupByTabId } = useFileTabSessionGroups(fileTabs)
+  const { groups, groupByTabId, totalCount, scopedBySession } =
+    useFileTabSessionGroups(fileTabs, allFileTabs)
   const scrollRef = useRef<HTMLDivElement>(null)
   const isCoarsePointer = useIsCoarsePointer()
   const [touchSortingTabId, setTouchSortingTabId] = useState<string | null>(
@@ -242,15 +384,30 @@ export function FileWorkspaceTabBar() {
   )
 
   const handleCloseBatch = useCallback(
-    (tabIds: readonly string[]) => {
+    (
+      tabIds: readonly string[],
+      options?: { allScopes?: boolean; sessionScope?: SessionFileScope }
+    ) => {
       if (tabIds.length === 0) return
       if (closeFileTabsByIds) {
-        closeFileTabsByIds(tabIds)
+        if (options) closeFileTabsByIds(tabIds, options)
+        else closeFileTabsByIds(tabIds)
         return
       }
-      for (const id of tabIds) closeFileTab(id)
+      for (const id of tabIds) {
+        if (options) closeFileTab(id, options)
+        else closeFileTab(id)
+      }
     },
     [closeFileTabsByIds, closeFileTab]
+  )
+
+  const handleCloseTabInScope = useCallback(
+    (tabId: string, sessionScope?: SessionFileScope) => {
+      if (sessionScope) closeFileTab(tabId, { sessionScope })
+      else closeFileTab(tabId)
+    },
+    [closeFileTab]
   )
 
   useEffect(() => {
@@ -380,11 +537,12 @@ export function FileWorkspaceTabBar() {
         <div data-tauri-drag-region className="h-full min-w-10 flex-1" />
         <FileTabsSessionPopover
           groups={groups}
-          totalCount={fileTabs.length}
+          totalCount={totalCount}
+          scopedBySession={scopedBySession}
           activeFileTabId={activeFileTabId}
           previewFileTabIds={previewFileTabIds}
           onSwitch={switchFileTab}
-          onCloseTab={closeFileTab}
+          onCloseTab={handleCloseTabInScope}
           onCloseBatch={handleCloseBatch}
           onCloseAll={closeAllFileTabs}
         />
@@ -613,6 +771,7 @@ function FileSessionPopoverRow({
 function FileTabsSessionPopover({
   groups,
   totalCount,
+  scopedBySession,
   activeFileTabId,
   previewFileTabIds,
   onSwitch,
@@ -622,21 +781,26 @@ function FileTabsSessionPopover({
 }: {
   groups: readonly FileSessionGroup[]
   totalCount: number
+  scopedBySession: boolean
   activeFileTabId: string | null
   previewFileTabIds: ReadonlySet<string>
   onSwitch: (tabId: string) => void
-  onCloseTab: (tabId: string) => void
-  onCloseBatch: (tabIds: readonly string[]) => void
+  onCloseTab: (tabId: string, sessionScope?: SessionFileScope) => void
+  onCloseBatch: (
+    tabIds: readonly string[],
+    options?: { allScopes?: boolean; sessionScope?: SessionFileScope }
+  ) => void
   onCloseAll: () => void
 }) {
   const t = useTranslations("Folder.fileWorkspace")
   const [open, setOpen] = useState(false)
   const currentGroup = groups.find((g) => g.isCurrent) ?? null
-  const nonCurrentTabIds = currentGroup
-    ? groups
-        .filter((g) => g.key !== currentGroup.key)
-        .flatMap((g) => g.tabs.map((item) => item.id))
+  const nonCurrentGroups = currentGroup
+    ? groups.filter((g) => g.key !== currentGroup.key)
     : []
+  const nonCurrentTabIds = nonCurrentGroups.flatMap((g) =>
+    g.tabs.map((item) => item.id)
+  )
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -667,7 +831,18 @@ function FileTabsSessionPopover({
               type="button"
               data-testid="file-tabs-keep-current"
               onClick={() => {
-                onCloseBatch(nonCurrentTabIds)
+                if (scopedBySession) {
+                  for (const group of nonCurrentGroups) {
+                    onCloseBatch(
+                      group.tabs.map((item) => item.id),
+                      group.sessionScope
+                        ? { sessionScope: group.sessionScope }
+                        : { allScopes: true }
+                    )
+                  }
+                } else {
+                  onCloseBatch(nonCurrentTabIds)
+                }
                 setOpen(false)
               }}
               className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[0.6875rem] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
@@ -714,7 +889,12 @@ function FileTabsSessionPopover({
                   aria-label={t("closeSessionGroup")}
                   title={t("closeSessionGroup")}
                   onClick={() =>
-                    onCloseBatch(group.tabs.map((item) => item.id))
+                    onCloseBatch(
+                      group.tabs.map((item) => item.id),
+                      group.sessionScope
+                        ? { sessionScope: group.sessionScope }
+                        : undefined
+                    )
                   }
                   className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
                 >
@@ -733,7 +913,7 @@ function FileTabsSessionPopover({
                       onSwitch(item.id)
                       setOpen(false)
                     }}
-                    onClose={() => onCloseTab(item.id)}
+                    onClose={() => onCloseTab(item.id, group.sessionScope)}
                   />
                 ))}
               </div>

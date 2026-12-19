@@ -40,6 +40,9 @@ export interface PersistedBrowserTab {
   /** The device the tab shows its page as (`BrowserTabSeed.device`). Written
    *  only for a tablet, a phone or a custom device, for the same reason. */
   device?: EmulatedBrowserDevice
+  /** The conversation that opened this browser tab, when known. Written only
+   *  when set so older persisted records remain valid. */
+  conversationId?: number
 }
 
 const KEY_PREFIX = "browser:tabs:"
@@ -69,14 +72,18 @@ function isWebUrl(url: string): boolean {
  *  thrown on — a corrupt entry must not take the whole list with it. */
 function sanitize(raw: unknown): PersistedBrowserTab | null {
   if (!raw || typeof raw !== "object") return null
-  const { url, title, folderId, profile, remote, device } = raw as Record<
-    string,
-    unknown
-  >
+  const { url, title, folderId, profile, remote, device, conversationId } =
+    raw as Record<string, unknown>
   if (typeof url !== "string" || !isWebUrl(url)) return null
   // A device this build does not know is a desktop: the page comes back,
   // filling the pane.
   const emulated = parseEmulatedBrowserDevice(device)
+  const validConversationId =
+    typeof conversationId === "number" &&
+    Number.isInteger(conversationId) &&
+    conversationId > 0
+      ? conversationId
+      : undefined
   return {
     url,
     title: typeof title === "string" ? title : "",
@@ -87,6 +94,9 @@ function sanitize(raw: unknown): PersistedBrowserTab | null {
     profile: isBrowserProfileId(profile) ? profile : DEFAULT_BROWSER_PROFILE_ID,
     ...(remote === true ? { remote: true as const } : {}),
     ...(emulated ? { device: emulated } : {}),
+    ...(validConversationId != null
+      ? { conversationId: validConversationId }
+      : {}),
   }
 }
 
@@ -139,6 +149,9 @@ export function writePersistedBrowserTabs(
         profile: tab.profile,
         ...(tab.remote ? { remote: true as const } : {}),
         ...(tab.device ? { device: tab.device } : {}),
+        ...(tab.conversationId != null
+          ? { conversationId: tab.conversationId }
+          : {}),
       })),
     }
     localStorage.setItem(key, JSON.stringify(stored))
@@ -177,6 +190,9 @@ export function snapshotBrowserTabs(
       profile: tab.browser.profile,
       ...(tab.browser.remote ? { remote: true as const } : {}),
       ...(tab.browser.device ? { device: tab.browser.device } : {}),
+      ...(tab.openedByConversationId != null && tab.openedByConversationId > 0
+        ? { conversationId: tab.openedByConversationId }
+        : {}),
     })
   }
   return out
@@ -194,6 +210,7 @@ export function samePersistedBrowserTabs(
       a[i].folderId !== b[i].folderId ||
       a[i].profile !== b[i].profile ||
       a[i].remote !== b[i].remote ||
+      a[i].conversationId !== b[i].conversationId ||
       !sameBrowserDevice(a[i].device, b[i].device)
     ) {
       return false
