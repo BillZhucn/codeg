@@ -302,13 +302,22 @@ export function selectPinnedWithReuse(
 export function selectChatConversationsWithReuse(
   conversations: readonly DbConversationSummary[],
   showCompleted: boolean,
-  prev: DbConversationSummary[]
+  prev: DbConversationSummary[],
+  attention?: AttentionIndex | null,
+  childrenByParent?: ReadonlyMap<number, readonly DbConversationSummary[]>,
+  childrenLoading?: ReadonlySet<number>
 ): DbConversationSummary[] {
   const next: DbConversationSummary[] = []
   for (const conv of conversations) {
     if (conv.pinned_at != null) continue
     if (conv.kind !== "chat") continue
-    if (!showCompleted && conv.status === "completed") continue
+    if (
+      !showCompleted &&
+      conv.status === "completed" &&
+      !isConversationActive(conv, attention, childrenByParent, childrenLoading)
+    ) {
+      continue
+    }
     next.push(conv)
   }
   next.sort(compareByUpdatedAtDesc)
@@ -319,10 +328,10 @@ export function selectChatConversationsWithReuse(
  * Which time group of the "Recent" section a conversation lands in when the
  * section is grouped by time (see `recentGroupingMode` on {@link buildRows}).
  *
- * - A RUNNING conversation (`in_progress`, the same status the card spins on)
- *   goes to "priorities" whatever its stamp says, so work under way sits on
- *   top. A `pending_review` one has finished its turn and is dated like any
- *   other.
+ * - Any ACTIVE conversation tree (the root itself OR any sub-session at any
+ *   depth is `in_progress` or awaiting user input) goes to "priorities"
+ *   ("In Progress" / "进行中") whatever its stamp says, so the entire running
+ *   tree sits on top. A settled `pending_review` tree is dated like any other.
  * - Everything else is dated by `updated_at`, the stamp the section is ordered
  *   and labelled by (see {@link selectRecentConversationsWithReuse}), so each
  *   group is a contiguous run of the flat order.
@@ -333,9 +342,23 @@ export function selectChatConversationsWithReuse(
  */
 export function classifyRecentConversation(
   conv: DbConversationSummary,
-  now: number
+  now: number,
+  options?: {
+    attention?: AttentionIndex | null
+    childrenByParent?: ReadonlyMap<number, readonly DbConversationSummary[]>
+    childrenLoading?: ReadonlySet<number>
+  }
 ): RecentTimeGroupId {
-  if (conv.status === "in_progress") return "priorities"
+  if (
+    isConversationActive(
+      conv,
+      options?.attention,
+      options?.childrenByParent,
+      options?.childrenLoading
+    )
+  ) {
+    return "priorities"
+  }
   const ts = parseTimestamp(conv.updated_at || conv.created_at)
   if (!ts) return "older"
   const today = new Date(now)
@@ -405,12 +428,21 @@ export function selectRecentConversationsWithReuse(
   showCompleted: boolean,
   openFolderIds: ReadonlySet<number>,
   prev: DbConversationSummary[],
-  filter: SidebarRecentFilter = "all"
+  filter: SidebarRecentFilter = "all",
+  attention?: AttentionIndex | null,
+  childrenByParent?: ReadonlyMap<number, readonly DbConversationSummary[]>,
+  childrenLoading?: ReadonlySet<number>
 ): DbConversationSummary[] {
   const next: DbConversationSummary[] = []
   for (const conv of conversations) {
     if (conv.pinned_at != null) continue
-    if (!showCompleted && conv.status === "completed") continue
+    if (
+      !showCompleted &&
+      conv.status === "completed" &&
+      !isConversationActive(conv, attention, childrenByParent, childrenLoading)
+    ) {
+      continue
+    }
     const isChat = conv.kind === "chat"
     if (!isChat && !openFolderIds.has(conv.folder_id)) continue
     // The user's "just chats" / "just folder sessions" narrowing. Same split
@@ -1343,19 +1375,222 @@ function pushConversationRow(
   }
 }
 
+function hasRunningDescendantInner(
+  conv: DbConversationSummary,
+  childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>,
+  childrenLoading: ReadonlySet<number>,
+  visited: Set<number>
+): boolean {
+  if (visited.has(conv.id)) return false
+  visited.add(conv.id)
+  const kids = childrenByParent.get(conv.id)
+  if (kids !== undefined) {
+    for (const kid of kids) {
+      if (
+        kid.status === "in_progress" ||
+        hasRunningDescendantInner(
+          kid,
+          childrenByParent,
+          childrenLoading,
+          visited
+        )
+      ) {
+        return true
+      }
+    }
+    // While an initial fetch is still in flight (`childrenLoading`), `kids` is
+    // only a partial buffer (often `[]`), so keep consulting the DB aggregate
+    // until the snapshot settles to avoid a one-frame drop out of "In Progress".
+    if (!childrenLoading.has(conv.id)) {
+      return false
+    }
+  }
+  return (conv.running_child_count ?? 0) > 0
+}
+
+function hasAwaitingDescendantInner(
+  conv: DbConversationSummary,
+  attention: AttentionIndex,
+  childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>,
+  visited: Set<number>
+): boolean {
+  if (visited.has(conv.id)) return false
+  visited.add(conv.id)
+  const kids = childrenByParent.get(conv.id)
+  if (!kids) return false
+  for (const kid of kids) {
+    if (
+      attention.has(kid.id) ||
+      hasAwaitingDescendantInner(kid, attention, childrenByParent, visited)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function hasMatchingSelectedDescendant(
+  conv: DbConversationSummary,
+  selected: { id: number; agentType: string },
+  childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>,
+  visited: Set<number>
+): boolean {
+  if (visited.has(conv.id)) return false
+  visited.add(conv.id)
+  const kids = childrenByParent.get(conv.id)
+  if (!kids) return false
+  for (const kid of kids) {
+    if (
+      (kid.id === selected.id && kid.agent_type === selected.agentType) ||
+      hasMatchingSelectedDescendant(kid, selected, childrenByParent, visited)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * True when at least one descendant strictly below `conv` is currently running
+ * (`in_progress`) or awaiting user input (`attention`). Drives automatic
+ * expansion of active sub-session trees so running children surface in full.
+ */
+export function hasConversationActiveDescendant(
+  conv: DbConversationSummary,
+  attention?: AttentionIndex | null,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED
+): boolean {
+  if (
+    attention &&
+    attention.size > 0 &&
+    hasAwaitingDescendantInner(conv, attention, childrenByParent, new Set())
+  ) {
+    return true
+  }
+  return hasRunningDescendantInner(
+    conv,
+    childrenByParent,
+    childrenLoading,
+    new Set()
+  )
+}
+
+export function isConversationTreeAwaiting(
+  conv: DbConversationSummary,
+  attention?: AttentionIndex | null,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN
+): boolean {
+  if (!attention || attention.size === 0) return false
+  if (attention.has(conv.id)) return true
+  return hasAwaitingDescendantInner(
+    conv,
+    attention,
+    childrenByParent,
+    new Set()
+  )
+}
+
+export function isConversationTreeRunning(
+  conv: DbConversationSummary,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED
+): boolean {
+  if (conv.status === "in_progress") return true
+  return hasRunningDescendantInner(
+    conv,
+    childrenByParent,
+    childrenLoading,
+    new Set()
+  )
+}
+
 export function isConversationActive(
   conv: DbConversationSummary,
-  attention?: AttentionIndex | null
+  attention?: AttentionIndex | null,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED
 ): boolean {
-  return Boolean(attention?.has(conv.id)) || conv.status === "in_progress"
+  return (
+    isConversationTreeAwaiting(conv, attention, childrenByParent) ||
+    isConversationTreeRunning(conv, childrenByParent, childrenLoading)
+  )
+}
+
+/**
+ * Every known parent conversation id (`conversations` roots plus loaded
+ * sub-sessions in `childrenByParent`) that currently has an active (running or
+ * awaiting) descendant.
+ */
+export function collectActiveSubtreeParentIds(args: {
+  conversations: readonly DbConversationSummary[]
+  attention?: AttentionIndex | null
+  childrenByParent?: ReadonlyMap<number, readonly DbConversationSummary[]>
+  childrenLoading?: ReadonlySet<number>
+}): Set<number> {
+  const {
+    conversations,
+    attention = null,
+    childrenByParent = EMPTY_CHILDREN,
+    childrenLoading = EMPTY_EXPANDED,
+  } = args
+  const out = new Set<number>()
+  for (const conv of conversations) {
+    if (
+      (conv.child_count > 0 || childrenByParent.has(conv.id)) &&
+      hasConversationActiveDescendant(
+        conv,
+        attention,
+        childrenByParent,
+        childrenLoading
+      )
+    ) {
+      out.add(conv.id)
+    }
+  }
+  for (const kids of childrenByParent.values()) {
+    for (const kid of kids) {
+      if (
+        (kid.child_count > 0 || childrenByParent.has(kid.id)) &&
+        hasConversationActiveDescendant(
+          kid,
+          attention,
+          childrenByParent,
+          childrenLoading
+        )
+      ) {
+        out.add(kid.id)
+      }
+    }
+  }
+  return out
 }
 
 function activityTier(
   conv: DbConversationSummary,
-  attention?: AttentionIndex | null
+  attention?: AttentionIndex | null,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED
 ): number {
-  if (attention?.has(conv.id)) return 0
-  if (conv.status === "in_progress") return 1
+  if (isConversationTreeAwaiting(conv, attention, childrenByParent)) return 0
+  if (isConversationTreeRunning(conv, childrenByParent, childrenLoading)) {
+    return 1
+  }
   return 2
 }
 
@@ -1370,19 +1605,30 @@ export function selectActivityConversationsWithReuse(
   showCompleted: boolean,
   openFolderIds: ReadonlySet<number>,
   attention: AttentionIndex | null | undefined,
-  prev: DbConversationSummary[]
+  prev: DbConversationSummary[],
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED
 ): DbConversationSummary[] {
   const next: DbConversationSummary[] = []
   for (const conv of conversations) {
     const isChat = conv.kind === "chat"
     if (!isChat && !openFolderIds.has(conv.folder_id)) continue
-    const active = isConversationActive(conv, attention)
+    const active = isConversationActive(
+      conv,
+      attention,
+      childrenByParent,
+      childrenLoading
+    )
     if (!showCompleted && conv.status === "completed" && !active) continue
     next.push(conv)
   }
   next.sort((left, right) => {
     const tierDiff =
-      activityTier(left, attention) - activityTier(right, attention)
+      activityTier(left, attention, childrenByParent, childrenLoading) -
+      activityTier(right, attention, childrenByParent, childrenLoading)
     if (tierDiff !== 0) return tierDiff
     return compareByUpdatedAtDesc(left, right)
   })
@@ -1391,15 +1637,23 @@ export function selectActivityConversationsWithReuse(
 
 /**
  * Classify an Activity-mode root conversation into Codex-style chronological
- * sections: Priorities (awaiting/in-progress) → Today → Yesterday → individual
- * calendar weekdays (2–6 days ago) → Previous 30 Days → Older.
+ * sections: Priorities (awaiting/in-progress, including active sub-session
+ * trees) → Today → Yesterday → individual calendar weekdays (2–6 days ago) →
+ * Previous 30 Days → Older.
  */
 export function classifyActivityConversation(
   conv: DbConversationSummary,
   attention: AttentionIndex | null | undefined,
-  now: number
+  now: number,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED
 ): { groupId: ActivityGroupId; dayStartMs?: number } {
-  if (isConversationActive(conv, attention)) {
+  if (
+    isConversationActive(conv, attention, childrenByParent, childrenLoading)
+  ) {
     return { groupId: "priorities" }
   }
   const ts = parseTimestamp(conv.updated_at || conv.created_at)
@@ -1473,7 +1727,9 @@ export function buildActivityRows(args: {
     const { groupId, dayStartMs } = classifyActivityConversation(
       conv,
       attention,
-      currentTime
+      currentTime,
+      childrenByParent,
+      childrenLoading
     )
     const bucket = buckets.get(groupId)
     if (bucket) {
@@ -1606,6 +1862,10 @@ export function buildRows(args: {
   folderShowAll?: ReadonlySet<number>
   /** Active conversation so a tail session stays visible inside capped folders. */
   activeConversation?: { id: number; agentType: string } | null
+  /** Live blocking-prompt attention index so awaiting trees (including waiting
+   *  sub-sessions) land in Recent's "In Progress" bucket and stay un-hidden in
+   *  capped folders. Optional. */
+  attention?: AttentionIndex | null
   /** Vertical order of the Folders / Chat / Recent sections. The Pinned section
    *  (when present) always stays on top regardless. Normalized defensively, so
    *  a partial or repeated list still renders each section exactly once.
@@ -1688,6 +1948,7 @@ export function buildRows(args: {
     folderPreviewLimit,
     folderShowAll = EMPTY_EXPANDED,
     activeConversation = null,
+    attention = null,
     sectionOrder = DEFAULT_SECTION_ORDER,
     conversationExpanded = EMPTY_EXPANDED,
     childrenByParent = EMPTY_CHILDREN,
@@ -1760,17 +2021,27 @@ export function buildRows(args: {
     let shown = convs
     if (shouldCap && !expandedAll) {
       const head = convs.slice(0, folderPreviewLimit)
-      const activeInTail =
-        activeConversation == null
-          ? undefined
-          : convs
-              .slice(folderPreviewLimit)
-              .find(
-                (conv) =>
-                  conv.id === activeConversation.id &&
-                  conv.agent_type === activeConversation.agentType
-              )
-      shown = activeInTail ? [...head, activeInTail] : head
+      const rescued = convs
+        .slice(folderPreviewLimit)
+        .filter(
+          (conv) =>
+            (activeConversation != null &&
+              ((conv.id === activeConversation.id &&
+                conv.agent_type === activeConversation.agentType) ||
+                hasMatchingSelectedDescendant(
+                  conv,
+                  activeConversation,
+                  childrenByParent,
+                  new Set()
+                ))) ||
+            isConversationActive(
+              conv,
+              attention,
+              childrenByParent,
+              childrenLoading
+            )
+        )
+      shown = rescued.length > 0 ? [...head, ...rescued] : head
     }
     for (const conv of shown) {
       pushConversationRow(
@@ -1928,16 +2199,11 @@ export function buildRows(args: {
       rows.push({ kind: "recent-empty" })
       return
     }
-    // Recent re-lists everything the other sections already show, so it is
-    // paged: only the first `recentLimit` land, and a "show more" row offers
-    // the rest. No limit given (tests, and the section's original behavior) =
-    // the whole bucket. The header's own count always reports the total.
-    const shown =
-      recentLimit == null
-        ? recentConversations
-        : recentConversations.slice(0, Math.max(0, recentLimit))
-
     if (recentGroupingMode === "flat") {
+      const shown =
+        recentLimit == null
+          ? recentConversations
+          : recentConversations.slice(0, Math.max(0, recentLimit))
       for (const conv of shown) {
         pushConversationRow(
           rows,
@@ -1949,13 +2215,61 @@ export function buildRows(args: {
           true
         )
       }
+      const remaining = recentConversations.length - shown.length
+      const canReset = recentLimit != null && shown.length > RECENT_PAGE_SIZE
+      if (remaining > 0 || canReset) {
+        const row: RecentMoreRow = { kind: "recent-more", remaining }
+        if (canReset) row.canReset = true
+        rows.push(row)
+      }
     } else {
-      // Grouped by time. `shown` is ordered by `updated_at`, so each date
-      // group is a contiguous run of it; only "priorities" pulls rows (the
-      // running ones) out of place, and only from the page being shown.
+      // Grouped by time. Every active conversation tree (root or any running /
+      // awaiting descendant) is pulled into "priorities" ("In Progress" /
+      // "进行中") across the ENTIRE reachable Recent list — even if the root's
+      // own `updated_at` sits beyond the current page limit — while the
+      // remaining slots up to `recentLimit` are filled from the dated run.
+      let shown: readonly DbConversationSummary[]
+      let priorityCount = 0
+      const classifyOpts = {
+        attention,
+        childrenByParent,
+        childrenLoading,
+      }
+      if (recentLimit == null) {
+        shown = recentConversations
+        for (const conv of shown) {
+          if (
+            classifyRecentConversation(conv, currentTime, classifyOpts) ===
+            "priorities"
+          ) {
+            priorityCount += 1
+          }
+        }
+      } else {
+        const cap = Math.max(0, recentLimit)
+        const priorityItems: DbConversationSummary[] = []
+        const datedItems: DbConversationSummary[] = []
+        for (const conv of recentConversations) {
+          if (
+            classifyRecentConversation(conv, currentTime, classifyOpts) ===
+            "priorities"
+          ) {
+            priorityItems.push(conv)
+          } else {
+            datedItems.push(conv)
+          }
+        }
+        priorityCount = priorityItems.length
+        const datedQuota = Math.max(0, cap - priorityCount)
+        shown =
+          priorityCount === 0
+            ? recentConversations.slice(0, cap)
+            : [...priorityItems, ...datedItems.slice(0, datedQuota)]
+      }
+
       const buckets = new Map<RecentTimeGroupId, DbConversationSummary[]>()
       for (const conv of shown) {
-        const gid = classifyRecentConversation(conv, currentTime)
+        const gid = classifyRecentConversation(conv, currentTime, classifyOpts)
         const bucket = buckets.get(gid)
         if (bucket) bucket.push(conv)
         else buckets.set(gid, [conv])
@@ -1980,19 +2294,15 @@ export function buildRows(args: {
           )
         }
       }
-    }
 
-    const remaining = recentConversations.length - shown.length
-    // The gate is "more than a page is on screen", not "recentLimit is past a
-    // page": a raised limit outlives the conversations it revealed (delete them
-    // and the limit still reads 30), which would leave a reset button that
-    // changes nothing on click. `recentLimit == null` is the unpaged mode —
-    // nothing was ever collapsed, so there is nothing to restore.
-    const canReset = recentLimit != null && shown.length > RECENT_PAGE_SIZE
-    if (remaining > 0 || canReset) {
-      const row: RecentMoreRow = { kind: "recent-more", remaining }
-      if (canReset) row.canReset = true
-      rows.push(row)
+      const remaining = recentConversations.length - shown.length
+      const firstPageCap = Math.max(RECENT_PAGE_SIZE, priorityCount)
+      const canReset = recentLimit != null && shown.length > firstPageCap
+      if (remaining > 0 || canReset) {
+        const row: RecentMoreRow = { kind: "recent-more", remaining }
+        if (canReset) row.canReset = true
+        rows.push(row)
+      }
     }
   }
 

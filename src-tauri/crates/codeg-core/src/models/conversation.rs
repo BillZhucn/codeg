@@ -48,6 +48,10 @@ impl ConversationSelection {
     }
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DbConversationSummary {
     pub id: i32,
@@ -74,6 +78,12 @@ pub struct DbConversationSummary {
     /// `list_children` would return rows. Always serialized (the frontend reads
     /// `child_count` to decide chevron visibility).
     pub child_count: u32,
+    /// Number of live (`deleted_at IS NULL`) descendant conversations (at any
+    /// depth) currently `in_progress`. Backfilled alongside `child_count` so
+    /// root and collapsed parent rows immediately reflect running sub-sessions.
+    /// Omitted from JSON when 0 so idle rows stay byte-identical on the wire.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub running_child_count: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// Mirror of `conversation.pinned_at`: when set, the sidebar shows this row in

@@ -472,6 +472,12 @@ pub async fn update_conversation_status(
     .await?;
     conv_commands::emit_conversation_upsert(&state.emitter, &state.db.conn, params.conversation_id)
         .await;
+    conv_commands::emit_ancestor_sidebar_upserts(
+        &state.emitter,
+        &state.db.conn,
+        params.conversation_id,
+    )
+    .await;
     Ok(Json(()))
 }
 

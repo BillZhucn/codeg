@@ -1831,6 +1831,12 @@ impl PersonalAgentEngine {
                 parent_id,
             )
             .await;
+            crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(
+                &self.emitter,
+                &self.db.conn,
+                parent_id,
+            )
+            .await;
         }
         let _ = svc::update_dispatch(
             &self.db.conn,

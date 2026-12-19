@@ -631,6 +631,35 @@ pub async fn emit_conversation_upsert(
     }
 }
 
+/// Refresh every live ancestor's sidebar summary (`child_count`,
+/// `running_child_count`) on [`CONVERSATION_CHANGED_EVENT`] when a descendant's
+/// status or linkage changes. No-op for root conversations (`parent_id` unset),
+/// and deliberately skips `BackendEvent::ConversationChanged` so extensions only
+/// hear about rows whose own persisted fields changed.
+pub async fn emit_ancestor_sidebar_upserts(
+    emitter: &EventEmitter,
+    conn: &sea_orm::DatabaseConnection,
+    conversation_id: i32,
+) {
+    match conversation_service::get_ancestor_summaries(conn, conversation_id).await {
+        Ok(ancestors) => {
+            for summary in ancestors {
+                emit_event(
+                    emitter,
+                    CONVERSATION_CHANGED_EVENT,
+                    ConversationChange::Upsert {
+                        summary: Box::new(summary),
+                    },
+                );
+            }
+        }
+        Err(e) => tracing::warn!(
+            target: "codeg_lib::commands::conversations",
+            "[conversations] ancestor upsert emit skipped (conversation {conversation_id}): {e}"
+        ),
+    }
+}
+
 /// Broadcast the row [`conversation_service::bind_external_id`] created to
 /// preserve a session that was about to be orphaned.
 ///
@@ -700,6 +729,7 @@ pub async fn discard_refused_conversation(
     );
     if let Some(parent_id) = parent_id {
         emit_conversation_upsert(emitter, conn, parent_id).await;
+        emit_ancestor_sidebar_upserts(emitter, conn, parent_id).await;
     }
     if let Ok(Some(folder)) = folder_service::get_folder_by_id(conn, folder_id).await {
         if folder.kind == crate::db::entities::folder::FolderKind::Chat {
@@ -1137,6 +1167,7 @@ mod tests {
             external_id: None,
             message_count: 0,
             child_count: 0,
+            running_child_count: 0,
             created_at: now,
             updated_at: now,
             pinned_at: None,
@@ -2000,6 +2031,86 @@ mod tests {
         assert_eq!(
             p["summary"]["child_count"], 0,
             "leaf child carries child_count 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn emit_ancestor_sidebar_upserts_refreshes_parent_and_root_without_extension_events() {
+        use crate::acp::delegation::link::DelegationLink;
+        use codeg_extension::events::capture;
+
+        let db = fresh_in_memory_db().await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-ancestor-upserts").await;
+        let root_id = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
+            .await
+            .expect("root");
+        conversation_service::update_status(
+            &db.conn,
+            root_id,
+            conversation::ConversationStatus::PendingReview,
+        )
+        .await
+        .expect("settle root");
+        let child = conversation_service::create_with_delegation(
+            &db.conn,
+            folder_id,
+            AgentType::Codex,
+            Some("child".into()),
+            None,
+            Some(DelegationLink {
+                parent_conversation_id: root_id,
+                parent_tool_use_id: "tu-1".into(),
+                delegation_call_id: "call-1".into(),
+                assistant: None,
+            }),
+        )
+        .await
+        .expect("child");
+        conversation_service::update_status(
+            &db.conn,
+            child.id,
+            conversation::ConversationStatus::PendingReview,
+        )
+        .await
+        .expect("settle child");
+        let grandchild = conversation_service::create_with_delegation(
+            &db.conn,
+            folder_id,
+            AgentType::Codex,
+            Some("grandchild".into()),
+            None,
+            Some(DelegationLink {
+                parent_conversation_id: child.id,
+                parent_tool_use_id: "tu-2".into(),
+                delegation_call_id: "call-2".into(),
+                assistant: None,
+            }),
+        )
+        .await
+        .expect("grandchild");
+
+        let (broadcaster, emitter) = sync_test_emitter();
+        let mut rx = broadcaster.subscribe();
+        let (recorder, _guard) = capture::record();
+
+        emit_ancestor_sidebar_upserts(&emitter, &db.conn, grandchild.id).await;
+
+        let first = rx.try_recv().expect("parent upsert");
+        assert_eq!(first.channel, CONVERSATION_CHANGED_EVENT);
+        assert_eq!(first.payload["kind"], "upsert");
+        assert_eq!(first.payload["summary"]["id"], child.id);
+        assert_eq!(first.payload["summary"]["running_child_count"], 1);
+
+        let second = rx.try_recv().expect("root upsert");
+        assert_eq!(second.channel, CONVERSATION_CHANGED_EVENT);
+        assert_eq!(second.payload["kind"], "upsert");
+        assert_eq!(second.payload["summary"]["id"], root_id);
+        assert_eq!(second.payload["summary"]["running_child_count"], 1);
+
+        assert!(rx.try_recv().is_err(), "only ancestors are broadcast");
+        assert!(
+            recorder.take().is_empty(),
+            "ancestor projection refresh emits no extension row-changed event"
         );
     }
 

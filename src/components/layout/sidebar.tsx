@@ -44,6 +44,7 @@ import {
   SidebarConversationList,
   type SidebarConversationListHandle,
 } from "@/components/conversations/sidebar-conversation-list"
+import { isConversationTreeRunning } from "@/components/conversations/sidebar-conversation-grouping"
 import { HarnessUpdatesBadge } from "@/components/harness/harness-updates-badge"
 import { ExtensionIcon } from "@/components/extensions/extension-icon"
 import {
@@ -318,7 +319,7 @@ export function Sidebar() {
       if (tagActive && !matchesTagFilter(conv, tagFilter)) continue
       if (attention?.has(conv.id)) {
         awaiting += 1
-      } else if (conv.status === "in_progress") {
+      } else if (isConversationTreeRunning(conv)) {
         running += 1
       }
     }

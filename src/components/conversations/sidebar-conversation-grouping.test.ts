@@ -20,6 +20,9 @@ import {
   selectChatConversationsWithReuse,
   selectPinnedWithReuse,
   classifyRecentConversation,
+  collectActiveSubtreeParentIds,
+  hasConversationActiveDescendant,
+  isConversationActive,
   selectRecentConversationsWithReuse,
   worktreeChildrenByParent,
   worktreeHeaderAlias,
@@ -2087,7 +2090,7 @@ describe("classifyRecentConversation", () => {
     conv(id, 10, { status, updated_at: new Date(ms).toISOString() })
   const now = local(21)
 
-  it("puts a running conversation in priorities whatever its stamp", () => {
+  it("puts a running conversation or any tree with a running/awaiting sub-session in priorities whatever its stamp", () => {
     expect(
       classifyRecentConversation(at(1, local(1), "in_progress"), now)
     ).toBe("priorities")
@@ -2095,6 +2098,77 @@ describe("classifyRecentConversation", () => {
     expect(
       classifyRecentConversation(at(2, local(21, 9), "pending_review"), now)
     ).toBe("today")
+
+    // Settled root whose DB aggregate reports a running descendant (collapsed / not yet fetched).
+    const idleRootWithRunningSummary = conv(3, 10, {
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+      updated_at: new Date(local(1)).toISOString(),
+    })
+    expect(classifyRecentConversation(idleRootWithRunningSummary, now)).toBe(
+      "priorities"
+    )
+    // Stays in priorities without flickering while lazy child fetch is in flight.
+    expect(
+      classifyRecentConversation(idleRootWithRunningSummary, now, {
+        childrenByParent: new Map([[3, []]]),
+        childrenLoading: new Set([3]),
+      })
+    ).toBe("priorities")
+
+    // Settled root whose loaded nested grandchild is running.
+    const idleRoot = conv(4, 10, {
+      status: "completed",
+      child_count: 1,
+      updated_at: new Date(local(1)).toISOString(),
+    })
+    const settledChild = conv(40, 10, {
+      parent_id: 4,
+      status: "pending_review",
+      child_count: 1,
+    })
+    const runningGrandchild = conv(400, 10, {
+      parent_id: 40,
+      status: "in_progress",
+    })
+    const loadedTree = new Map<number, readonly DbConversationSummary[]>([
+      [4, [settledChild]],
+      [40, [runningGrandchild]],
+    ])
+    expect(
+      classifyRecentConversation(idleRoot, now, {
+        childrenByParent: loadedTree,
+      })
+    ).toBe("priorities")
+    expect(
+      collectActiveSubtreeParentIds({
+        conversations: [idleRoot],
+        childrenByParent: loadedTree,
+      })
+    ).toEqual(new Set([4, 40]))
+
+    // Once the grandchild settles, live loaded state immediately drops out of priorities.
+    const settledTree = new Map<number, readonly DbConversationSummary[]>([
+      [4, [settledChild]],
+      [40, [{ ...runningGrandchild, status: "pending_review" }]],
+    ])
+    expect(
+      classifyRecentConversation({ ...idleRoot, running_child_count: 1 }, now, {
+        childrenByParent: settledTree,
+      })
+    ).toBe("previous30Days")
+    expect(hasConversationActiveDescendant(idleRoot, null, settledTree)).toBe(
+      false
+    )
+
+    // Awaiting sub-session also pulls the entire tree into priorities.
+    expect(
+      classifyRecentConversation(idleRoot, now, {
+        childrenByParent: settledTree,
+        attention: new Map([[400, "question"]]),
+      })
+    ).toBe("priorities")
   })
 
   it("dates by local calendar day", () => {
@@ -2225,6 +2299,65 @@ describe("buildRows Recent time grouping", () => {
       "conv:5",
     ])
   })
+
+  it("pulls an older root and its entire running sub-session tree into priorities even past recentLimit and showCompleted=false", () => {
+    const completedOldRoot = conv(99, 10, {
+      status: "completed",
+      child_count: 2,
+      running_child_count: 1,
+      updated_at: local(1),
+    })
+    const settledSibling = conv(991, 10, {
+      parent_id: 99,
+      status: "completed",
+    })
+    const runningAskChild = conv(992, 10, {
+      parent_id: 99,
+      kind: "ask",
+      status: "in_progress",
+    })
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [99, [runningAskChild, settledSibling]],
+    ])
+    const openFolders = new Set([10])
+    const idleNewer = [
+      conv(1, 10, { status: "pending_review", updated_at: local(21, 11) }),
+      conv(3, 10, { status: "pending_review", updated_at: local(21, 9) }),
+      conv(4, 10, { status: "pending_review", updated_at: local(17) }),
+    ]
+    const selected = selectRecentConversationsWithReuse(
+      [...idleNewer, completedOldRoot],
+      false,
+      openFolders,
+      [],
+      "all",
+      null,
+      childrenByParent
+    )
+    // Admitted despite root status === "completed" and showCompleted === false.
+    expect(selected.map((c) => c.id)).toEqual([1, 3, 4, 99])
+
+    // Even with recentLimit=2 (root #99 is 4th by updated_at!), the running
+    // tree is pulled onto page 1 under "priorities" ("进行中") with all children.
+    const rows = buildRows({
+      ...base,
+      recentConversations: selected,
+      recentLimit: 2,
+      recentGroupingMode: "time",
+      conversationExpanded: new Set([99]),
+      childrenByParent,
+    })
+    expect(recentKeys(rows)).toEqual([
+      "section",
+      "group:priorities:1",
+      "conv:99",
+      "conv:992",
+      "conv:991",
+      "group:today:1",
+      "conv:1",
+      "recent-more",
+    ])
+  })
 })
 
 describe("buildRows — per-folder preview limit", () => {
@@ -2333,5 +2466,45 @@ describe("buildRows — per-folder preview limit", () => {
       depth: 2,
       remaining: 2,
     })
+  })
+
+  it("keeps a tail conversation with a running sub-session visible in capped folders and admits active chat trees when showCompleted is false", () => {
+    const tailRunningSubtree = conv(8, 10, {
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const convsWithRunningTail = [
+      ...folderConvs.slice(0, 7),
+      tailRunningSubtree,
+    ]
+    const rows = buildRows({
+      ...previewBase,
+      byFolder: new Map([[10, convsWithRunningTail]]),
+      folderPreviewLimit: 5,
+    })
+    const convIds = rows
+      .filter((r) => r.kind === "conversation")
+      .map((r) => r.conversation.id)
+    expect(convIds).toEqual([1, 2, 3, 4, 5, 8])
+
+    const completedChatWithRunningChild = conv(50, 500, {
+      kind: "chat",
+      status: "completed",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const completedIdleChat = conv(51, 500, {
+      kind: "chat",
+      status: "completed",
+    })
+    expect(
+      selectChatConversationsWithReuse(
+        [completedChatWithRunningChild, completedIdleChat],
+        false,
+        []
+      ).map((c) => c.id)
+    ).toEqual([50])
+    expect(isConversationActive(completedChatWithRunningChild)).toBe(true)
   })
 })

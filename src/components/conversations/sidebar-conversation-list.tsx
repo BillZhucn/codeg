@@ -127,7 +127,11 @@ import {
   buildOwnerHeaderIndex,
   buildRows,
   buildSidebarLayout,
+  collectActiveSubtreeParentIds,
   EMPTY_SIDEBAR_LAYOUT,
+  isConversationActive,
+  isConversationTreeAwaiting,
+  isConversationTreeRunning,
   layoutFolderIds,
   layoutToEntries,
   locateEntry,
@@ -1301,6 +1305,17 @@ export function SidebarConversationList({
   const [conversationExpanded, setConversationExpanded] = useState<Set<number>>(
     () => new Set()
   )
+  // Parents auto-opened during this session because a descendant sub-session
+  // was running/awaiting (kept open when the run settles so rows don't vanish
+  // under the pointer, without persisting transient runs to localStorage).
+  const [sessionAutoExpanded, setSessionAutoExpanded] = useState<Set<number>>(
+    () => new Set()
+  )
+  // Active parents explicitly collapsed by the user during their current active
+  // streak; cleared once the subtree settles so future runs auto-expand again.
+  const [dismissedActiveSubtrees, setDismissedActiveSubtrees] = useState<
+    Set<number>
+  >(() => new Set())
   const [childrenByParent, setChildrenByParent] = useState<
     Map<number, DbConversationSummary[]>
   >(() => new Map())
@@ -1619,14 +1634,25 @@ export function SidebarConversationList({
 
   // Folder grouping source: pinned conversations are surfaced in the dedicated
   // Pinned section, and folderless chat conversations in the dedicated Chat
-  // section, so exclude both here; then apply the completed filter as before.
+  // section, so exclude both here; then apply the completed filter (preserving
+  // trees with active sub-sessions).
   const folderConversations = useMemo(() => {
     const base = listedConversations.filter(
       (c) => c.pinned_at == null && c.kind !== "chat"
     )
     if (showCompleted) return base
-    return base.filter((c) => c.status !== "completed")
-  }, [listedConversations, showCompleted])
+    return base.filter(
+      (c) =>
+        c.status !== "completed" ||
+        isConversationActive(c, attention, childrenByParent, childrenLoading)
+    )
+  }, [
+    listedConversations,
+    showCompleted,
+    attention,
+    childrenByParent,
+    childrenLoading,
+  ])
 
   // Flat "Chat" bucket: folderless chat-mode conversations, most-recently-updated
   // first, with reference reuse (so an unrelated status event doesn't rebuild it
@@ -1637,11 +1663,20 @@ export function SidebarConversationList({
     const next = selectChatConversationsWithReuse(
       listedConversations,
       showCompleted,
-      chatConvsRef.current
+      chatConvsRef.current,
+      attention,
+      childrenByParent,
+      childrenLoading
     )
     chatConvsRef.current = next
     return next
-  }, [listedConversations, showCompleted])
+  }, [
+    listedConversations,
+    showCompleted,
+    attention,
+    childrenByParent,
+    childrenLoading,
+  ])
   /* eslint-enable react-hooks/refs */
 
   // Pinned bucket: the FULL conversation list (ignores "Show completed" — a
@@ -1679,11 +1714,22 @@ export function SidebarConversationList({
       showCompleted,
       openFolderIds,
       recentConvsRef.current,
-      recentFilter
+      recentFilter,
+      attention,
+      childrenByParent,
+      childrenLoading
     )
     recentConvsRef.current = next
     return next
-  }, [listedConversations, showCompleted, openFolderIds, recentFilter])
+  }, [
+    listedConversations,
+    showCompleted,
+    openFolderIds,
+    recentFilter,
+    attention,
+    childrenByParent,
+    childrenLoading,
+  ])
   /* eslint-enable react-hooks/refs */
 
   const activityConvsRef = useRef<DbConversationSummary[]>([])
@@ -1695,11 +1741,21 @@ export function SidebarConversationList({
       showCompleted,
       openFolderIds,
       attention,
-      activityConvsRef.current
+      activityConvsRef.current,
+      childrenByParent,
+      childrenLoading
     )
     activityConvsRef.current = next
     return next
-  }, [listMode, listedConversations, showCompleted, openFolderIds, attention])
+  }, [
+    listMode,
+    listedConversations,
+    showCompleted,
+    openFolderIds,
+    attention,
+    childrenByParent,
+    childrenLoading,
+  ])
   /* eslint-enable react-hooks/refs */
 
   // Maps each open worktree child folder → its (open) root folder. A child is
@@ -1771,28 +1827,31 @@ export function SidebarConversationList({
   const folderRunningCounts = useMemo(() => {
     const map = new Map<number, number>()
     for (const conv of conversations) {
-      if (conv.status !== "in_progress") continue
+      if (!isConversationTreeRunning(conv, childrenByParent, childrenLoading)) {
+        continue
+      }
       const groupId = displayChildToParent.get(conv.folder_id) ?? conv.folder_id
       map.set(groupId, (map.get(groupId) ?? 0) + 1)
     }
     return map
-  }, [conversations, displayChildToParent])
+  }, [conversations, displayChildToParent, childrenByParent, childrenLoading])
 
   // Blocked sessions per display group — same shape and the same "count the FULL
   // list" rule as the running badge above, so neither the completed filter nor a
   // pin can hide a folder that is waiting on the user. Derived from the live
-  // attention index rather than from `conversations`, because that is where the
-  // fact lives (see `conversation-attention`).
+  // attention index (including loaded sub-sessions) rather than `conversations`.
   const folderAwaitingCounts = useMemo(() => {
     const map = new Map<number, number>()
     if (!attention || attention.size === 0) return map
     for (const conv of conversations) {
-      if (!attention.has(conv.id)) continue
+      if (!isConversationTreeAwaiting(conv, attention, childrenByParent)) {
+        continue
+      }
       const groupId = displayChildToParent.get(conv.folder_id) ?? conv.folder_id
       map.set(groupId, (map.get(groupId) ?? 0) + 1)
     }
     return map
-  }, [conversations, displayChildToParent, attention])
+  }, [conversations, displayChildToParent, attention, childrenByParent])
 
   // The REORDERABLE folders: worktree child folders are excluded (they follow
   // their parent, never reorder on their own). Hidden chat folders never reach
@@ -1867,6 +1926,42 @@ export function SidebarConversationList({
     }
   }, [containerRepoIds, folderIndex, ensureGitHead])
 
+  const activeSubtreeParentIds = useMemo(
+    () =>
+      collectActiveSubtreeParentIds({
+        conversations,
+        attention,
+        childrenByParent,
+        childrenLoading,
+      }),
+    [conversations, attention, childrenByParent, childrenLoading]
+  )
+
+  const effectiveConversationExpanded = useMemo(() => {
+    if (activeSubtreeParentIds.size === 0 && sessionAutoExpanded.size === 0) {
+      return conversationExpanded
+    }
+    const next = new Set(conversationExpanded)
+    for (const id of sessionAutoExpanded) {
+      next.add(id)
+    }
+    for (const id of activeSubtreeParentIds) {
+      if (!dismissedActiveSubtrees.has(id)) {
+        next.add(id)
+      }
+    }
+    return next
+  }, [
+    conversationExpanded,
+    sessionAutoExpanded,
+    activeSubtreeParentIds,
+    dismissedActiveSubtrees,
+  ])
+
+  const activeSubtreeParentIdsRef = useRef(activeSubtreeParentIds)
+  const dismissedActiveSubtreesRef = useRef(dismissedActiveSubtrees)
+  const effectiveConversationExpandedRef = useRef(effectiveConversationExpanded)
+
   // Flat row model for windowing — the pinned section, the folders section, and
   // every conversation live in this ONE array fed to the single Virtualizer (no
   // separate, un-virtualized pinned list). Label refreshes run independently
@@ -1876,7 +1971,7 @@ export function SidebarConversationList({
       return buildActivityRows({
         conversations: activityConversations,
         attention,
-        conversationExpanded,
+        conversationExpanded: effectiveConversationExpanded,
         childrenByParent,
         childrenLoading,
         currentTime: recentDayStart,
@@ -1901,8 +1996,9 @@ export function SidebarConversationList({
       folderPreviewLimit: tagFilterActive ? undefined : FOLDER_PREVIEW_SIZE,
       folderShowAll,
       activeConversation: selectedConversation,
+      attention,
       sectionOrder,
-      conversationExpanded,
+      conversationExpanded: effectiveConversationExpanded,
       childrenByParent,
       childrenLoading,
       containerChildren,
@@ -1938,7 +2034,7 @@ export function SidebarConversationList({
     recentGroupingMode,
     recentDayStart,
     sectionOrder,
-    conversationExpanded,
+    effectiveConversationExpanded,
     childrenByParent,
     childrenLoading,
     containerChildren,
@@ -1990,6 +2086,9 @@ export function SidebarConversationList({
   // so syncing them here, before paint, is as fresh as a render-time write.
   useIsomorphicLayoutEffect(() => {
     childrenByParentRef.current = childrenByParent
+    activeSubtreeParentIdsRef.current = activeSubtreeParentIds
+    dismissedActiveSubtreesRef.current = dismissedActiveSubtrees
+    effectiveConversationExpandedRef.current = effectiveConversationExpanded
     draggingRef.current = dragging
     rowsRef.current = rows
     layoutRef.current = layout
@@ -2293,6 +2392,17 @@ export function SidebarConversationList({
         next.set(id, merged)
         return next
       })
+      if (
+        activeSubtreeParentIdsRef.current.has(id) &&
+        !dismissedActiveSubtreesRef.current.has(id)
+      ) {
+        setSessionAutoExpanded((prev) => {
+          if (prev.has(id)) return prev
+          const next = new Set(prev)
+          next.add(id)
+          return next
+        })
+      }
     } catch {
       // Roll back the placeholder so a later toggle retries — unless live events
       // already populated it, in which case keep them.
@@ -2320,29 +2430,88 @@ export function SidebarConversationList({
   // so only the toggled card's prop flips and every other card memo holds.
   const toggleConversation = useCallback(
     (id: number) => {
-      setConversationExpanded((prev) => {
-        const next = new Set(prev)
-        if (next.has(id)) {
+      const wasExpanded = effectiveConversationExpandedRef.current.has(id)
+      if (wasExpanded) {
+        setConversationExpanded((prev) => {
+          if (!prev.has(id)) return prev
+          const next = new Set(prev)
           next.delete(id)
-        } else {
-          next.add(id)
-          void ensureChildrenLoaded(id)
+          saveConversationExpanded([...next])
+          return next
+        })
+        setSessionAutoExpanded((prev) => {
+          if (!prev.has(id)) return prev
+          const next = new Set(prev)
+          next.delete(id)
+          return next
+        })
+        if (activeSubtreeParentIdsRef.current.has(id)) {
+          setDismissedActiveSubtrees((prev) => {
+            if (prev.has(id)) return prev
+            const next = new Set(prev)
+            next.add(id)
+            return next
+          })
         }
-        saveConversationExpanded([...next])
-        return next
-      })
+      } else {
+        setDismissedActiveSubtrees((prev) => {
+          if (!prev.has(id)) return prev
+          const next = new Set(prev)
+          next.delete(id)
+          return next
+        })
+        setConversationExpanded((prev) => {
+          const next = new Set(prev)
+          next.add(id)
+          saveConversationExpanded([...next])
+          return next
+        })
+        void ensureChildrenLoaded(id)
+      }
     },
     [ensureChildrenLoaded]
   )
 
-  // Restore-time lazy load, driven by the RENDERED rows (not the raw persisted
-  // set): fetch children for every expanded parent actually visible in `rows`
-  // but not yet cached. Iterating `rows` keeps this to the reachable next level —
-  // a deep restored expansion re-materializes one level per pass as each level's
-  // children arrive and `rows` rebuilds — instead of flooding startup with
-  // requests for every persisted (possibly stale/deleted/deep) id. An effect (not
-  // a render-time microtask) keeps the side effect out of render; the
-  // cache/in-flight dedupe makes the repeated passes cheap and StrictMode-safe.
+  // Track active-streak auto-expansions and clear manual dismissals once a
+  // parent's subtree settles, so subsequent sub-session runs auto-expand again.
+  useEffect(() => {
+    return useAppWorkspaceStore.subscribe((state) => {
+      const dismissed = dismissedActiveSubtreesRef.current
+      const stillActive = collectActiveSubtreeParentIds({
+        conversations: state.conversations,
+        childrenByParent: childrenByParentRef.current,
+      })
+      if (stillActive.size > 0) {
+        setSessionAutoExpanded((prev) => {
+          let next: Set<number> | null = null
+          for (const id of stillActive) {
+            if (!dismissed.has(id) && !prev.has(id)) {
+              next = next ?? new Set(prev)
+              next.add(id)
+            }
+          }
+          return next ?? prev
+        })
+      }
+      if (dismissed.size === 0) return
+      setDismissedActiveSubtrees((prev) => {
+        if (prev.size === 0) return prev
+        let changed = false
+        const next = new Set<number>()
+        for (const id of prev) {
+          if (stillActive.has(id)) next.add(id)
+          else changed = true
+        }
+        return changed ? next : prev
+      })
+    })
+  }, [])
+
+  // Restore-time & active-subtree lazy load, driven by the RENDERED rows: fetch
+  // children for every expanded parent actually visible in `rows` (including
+  // ancestors auto-expanded because a descendant is running) that is not yet
+  // cached. Iterating `rows` materializes multi-level trees one level per pass
+  // instead of flooding startup with requests for stale ids.
   useEffect(() => {
     if (loading) return
     for (const row of rows) {
@@ -2350,14 +2519,14 @@ export function SidebarConversationList({
       const c = row.conversation
       if (
         c.child_count > 0 &&
-        conversationExpanded.has(c.id) &&
+        effectiveConversationExpanded.has(c.id) &&
         !childrenByParentRef.current.has(c.id) &&
         !childrenInFlightRef.current.has(c.id)
       ) {
         void ensureChildrenLoaded(c.id)
       }
     }
-  }, [rows, conversationExpanded, loading, ensureChildrenLoaded])
+  }, [rows, effectiveConversationExpanded, loading, ensureChildrenLoaded])
 
   // ── Sticky folder header overlay ──────────────────────────────────────────
   // Resolve the folder currently scrolled through and the iOS handoff offset
@@ -3841,7 +4010,7 @@ export function SidebarConversationList({
         onManageConversations={handleManageConversationsFor}
         depth={row.depth}
         hasChildren={conv.child_count > 0}
-        expanded={conversationExpanded.has(conv.id)}
+        expanded={effectiveConversationExpanded.has(conv.id)}
         onToggleExpand={toggleConversation}
         awaiting={attention?.get(conv.id) ?? null}
         activityMode={Boolean(row.activity)}
