@@ -19,10 +19,14 @@ import {
   reuseSet,
   selectChatConversationsWithReuse,
   selectPinnedWithReuse,
+  classifyActivityConversation,
   classifyRecentConversation,
   collectActiveSubtreeParentIds,
+  conversationTreeUpdatedAt,
   hasConversationActiveDescendant,
   isConversationActive,
+  isConversationTreeAwaiting,
+  selectActivityConversationsWithReuse,
   selectRecentConversationsWithReuse,
   worktreeChildrenByParent,
   worktreeHeaderAlias,
@@ -2506,5 +2510,141 @@ describe("buildRows — per-folder preview limit", () => {
       ).map((c) => c.id)
     ).toEqual([50])
     expect(isConversationActive(completedChatWithRunningChild)).toBe(true)
+  })
+
+  it("refreshes group update time from sub-sessions across Folder, Recent, Chat, Activity, and row timestamps", () => {
+    const now = new Date(2026, 11, 19, 15, 0, 0).getTime()
+    const fiveDaysAgo = new Date(2026, 11, 14, 9, 0, 0).toISOString()
+    const twoHoursAgo = new Date(2026, 11, 19, 13, 0, 0).toISOString()
+    const tenMinutesAgo = new Date(2026, 11, 19, 14, 50, 0).toISOString()
+    const oneMinuteAgo = new Date(2026, 11, 19, 14, 59, 0).toISOString()
+
+    // Collapsed root carrying backend-aggregated `tree_updated_at` outranks a
+    // sibling whose own `updated_at` is newer than root's own `updated_at`.
+    const rootWithCollapsedSubsession = conv(101, 10, {
+      status: "pending_review",
+      created_at: fiveDaysAgo,
+      updated_at: fiveDaysAgo,
+      tree_updated_at: tenMinutesAgo,
+      child_count: 1,
+    })
+    const middaySibling = conv(102, 10, {
+      status: "pending_review",
+      created_at: twoHoursAgo,
+      updated_at: twoHoursAgo,
+    })
+
+    expect(conversationTreeUpdatedAt(rootWithCollapsedSubsession)).toBe(
+      tenMinutesAgo
+    )
+    expect(
+      groupByFolderWithReuse(
+        [middaySibling, rootWithCollapsedSubsession],
+        "updated",
+        new Map()
+      )
+        .get(10)
+        ?.map((c) => c.id)
+    ).toEqual([101, 102])
+    expect(
+      selectRecentConversationsWithReuse(
+        [middaySibling, rootWithCollapsedSubsession],
+        true,
+        new Set([10]),
+        []
+      ).map((c) => c.id)
+    ).toEqual([101, 102])
+    expect(classifyRecentConversation(rootWithCollapsedSubsession, now)).toBe(
+      "today"
+    )
+    expect(
+      classifyActivityConversation(rootWithCollapsedSubsession, null, now)
+        .groupId
+    ).toBe("today")
+
+    // Loaded descendant in `childrenByParent` advances the group's update time
+    // even further (e.g. optimistic child status tick before ancestor upsert).
+    const olderRoot = conv(103, 10, {
+      status: "pending_review",
+      created_at: fiveDaysAgo,
+      updated_at: fiveDaysAgo,
+      child_count: 1,
+    })
+    const newerLoadedChild = conv(203, 10, {
+      status: "pending_review",
+      parent_id: 103,
+      created_at: oneMinuteAgo,
+      updated_at: oneMinuteAgo,
+    })
+    const childrenByParent = new Map([[103, [newerLoadedChild]]])
+
+    expect(conversationTreeUpdatedAt(olderRoot, childrenByParent)).toBe(
+      oneMinuteAgo
+    )
+    expect(
+      groupByFolderWithReuse(
+        [rootWithCollapsedSubsession, middaySibling, olderRoot],
+        "updated",
+        new Map(),
+        undefined,
+        childrenByParent
+      )
+        .get(10)
+        ?.map((c) => c.id)
+    ).toEqual([103, 101, 102])
+    expect(
+      selectActivityConversationsWithReuse(
+        [middaySibling, rootWithCollapsedSubsession, olderRoot],
+        true,
+        new Set([10]),
+        null,
+        [],
+        childrenByParent
+      ).map((c) => c.id)
+    ).toEqual([103, 101, 102])
+
+    // Root row timestamp reflects tree update time in updated-sorted / Recent /
+    // Activity views, while child rows keep reading their own `created_at`.
+    const rootFolderRow: ConversationRow = {
+      kind: "conversation",
+      conversation: olderRoot,
+      depth: 1,
+    }
+    const childRow: ConversationRow = {
+      kind: "conversation",
+      conversation: newerLoadedChild,
+      depth: 2,
+    }
+    expect(
+      conversationRowTimestamp(rootFolderRow, "updated", childrenByParent)
+    ).toBe(oneMinuteAgo)
+    expect(
+      conversationRowTimestamp(rootFolderRow, "created", childrenByParent)
+    ).toBe(fiveDaysAgo)
+    expect(
+      conversationRowTimestamp(
+        { ...rootFolderRow, recent: true },
+        "created",
+        childrenByParent
+      )
+    ).toBe(oneMinuteAgo)
+    expect(
+      conversationRowTimestamp(childRow, "updated", childrenByParent)
+    ).toBe(oneMinuteAgo)
+
+    // Upward `parentByConversationId` detects awaiting nested descendants before
+    // `childrenByParent` is expanded.
+    const parentByConversationId = new Map<number, number>([
+      [203, 103],
+      [303, 203],
+    ])
+    expect(
+      isConversationTreeAwaiting(
+        olderRoot,
+        new Map([[303, "question"]]),
+        undefined,
+        parentByConversationId
+      )
+    ).toBe(true)
   })
 })

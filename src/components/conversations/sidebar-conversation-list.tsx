@@ -1106,6 +1106,9 @@ export function SidebarConversationList({
   const folders = useAppWorkspaceStore((s) => s.folders)
   const allFolders = useAppWorkspaceStore((s) => s.allFolders)
   const conversations = useAppWorkspaceStore((s) => s.conversations)
+  const parentByConversationId = useAppWorkspaceStore(
+    (s) => s.parentByConversationId
+  )
   // Live HEAD branch per folder, for the container repos' "root" sub-group
   // labels. Safe to subscribe to from a list this hot: `applyGitHead` is
   // equality-guarded, so the Map reference only changes when a branch actually
@@ -1644,7 +1647,13 @@ export function SidebarConversationList({
     return base.filter(
       (c) =>
         c.status !== "completed" ||
-        isConversationActive(c, attention, childrenByParent, childrenLoading)
+        isConversationActive(
+          c,
+          attention,
+          childrenByParent,
+          childrenLoading,
+          parentByConversationId
+        )
     )
   }, [
     listedConversations,
@@ -1652,6 +1661,7 @@ export function SidebarConversationList({
     attention,
     childrenByParent,
     childrenLoading,
+    parentByConversationId,
   ])
 
   // Flat "Chat" bucket: folderless chat-mode conversations, most-recently-updated
@@ -1666,7 +1676,8 @@ export function SidebarConversationList({
       chatConvsRef.current,
       attention,
       childrenByParent,
-      childrenLoading
+      childrenLoading,
+      parentByConversationId
     )
     chatConvsRef.current = next
     return next
@@ -1676,6 +1687,7 @@ export function SidebarConversationList({
     attention,
     childrenByParent,
     childrenLoading,
+    parentByConversationId,
   ])
   /* eslint-enable react-hooks/refs */
 
@@ -1717,7 +1729,8 @@ export function SidebarConversationList({
       recentFilter,
       attention,
       childrenByParent,
-      childrenLoading
+      childrenLoading,
+      parentByConversationId
     )
     recentConvsRef.current = next
     return next
@@ -1729,6 +1742,7 @@ export function SidebarConversationList({
     attention,
     childrenByParent,
     childrenLoading,
+    parentByConversationId,
   ])
   /* eslint-enable react-hooks/refs */
 
@@ -1743,7 +1757,8 @@ export function SidebarConversationList({
       attention,
       activityConvsRef.current,
       childrenByParent,
-      childrenLoading
+      childrenLoading,
+      parentByConversationId
     )
     activityConvsRef.current = next
     return next
@@ -1755,6 +1770,7 @@ export function SidebarConversationList({
     attention,
     childrenByParent,
     childrenLoading,
+    parentByConversationId,
   ])
   /* eslint-enable react-hooks/refs */
 
@@ -1793,11 +1809,12 @@ export function SidebarConversationList({
       folderConversations,
       sortMode,
       byFolderRef.current,
-      displayChildToParent
+      displayChildToParent,
+      childrenByParent
     )
     byFolderRef.current = grouped
     return grouped
-  }, [folderConversations, sortMode, displayChildToParent])
+  }, [folderConversations, sortMode, displayChildToParent, childrenByParent])
   /* eslint-enable react-hooks/refs */
 
   // Counts the unfiltered-but-non-pinned conversations per display group, so the
@@ -1844,14 +1861,27 @@ export function SidebarConversationList({
     const map = new Map<number, number>()
     if (!attention || attention.size === 0) return map
     for (const conv of conversations) {
-      if (!isConversationTreeAwaiting(conv, attention, childrenByParent)) {
+      if (
+        !isConversationTreeAwaiting(
+          conv,
+          attention,
+          childrenByParent,
+          parentByConversationId
+        )
+      ) {
         continue
       }
       const groupId = displayChildToParent.get(conv.folder_id) ?? conv.folder_id
       map.set(groupId, (map.get(groupId) ?? 0) + 1)
     }
     return map
-  }, [conversations, displayChildToParent, attention, childrenByParent])
+  }, [
+    conversations,
+    displayChildToParent,
+    attention,
+    childrenByParent,
+    parentByConversationId,
+  ])
 
   // The REORDERABLE folders: worktree child folders are excluded (they follow
   // their parent, never reorder on their own). Hidden chat folders never reach
@@ -1933,8 +1963,15 @@ export function SidebarConversationList({
         attention,
         childrenByParent,
         childrenLoading,
+        parentByConversationId,
       }),
-    [conversations, attention, childrenByParent, childrenLoading]
+    [
+      conversations,
+      attention,
+      childrenByParent,
+      childrenLoading,
+      parentByConversationId,
+    ]
   )
 
   const effectiveConversationExpanded = useMemo(() => {
@@ -1974,6 +2011,7 @@ export function SidebarConversationList({
         conversationExpanded: effectiveConversationExpanded,
         childrenByParent,
         childrenLoading,
+        parentByConversationId,
         currentTime: recentDayStart,
       })
     }
@@ -2008,6 +2046,7 @@ export function SidebarConversationList({
       hideEmptyFolders: tagFilterActive,
       assistants: { expanded: assistantsExpanded, count: assistantsCount },
       recentGroupingMode,
+      parentByConversationId,
       currentTime: recentDayStart,
     })
   }, [
@@ -2032,6 +2071,7 @@ export function SidebarConversationList({
     folderShowAll,
     selectedConversation,
     recentGroupingMode,
+    parentByConversationId,
     recentDayStart,
     sectionOrder,
     effectiveConversationExpanded,
@@ -2361,6 +2401,7 @@ export function SidebarConversationList({
     })
     try {
       const fetched = await listChildConversations(id)
+      let liveFetchedForStore: DbConversationSummary[] = []
       setChildrenByParent((prev) => {
         // Drop any child tombstoned while the fetch was in flight — a stale
         // snapshot can still contain a since-deleted child (list_children
@@ -2383,6 +2424,7 @@ export function SidebarConversationList({
           (c) =>
             !tomb.has(c.id) && !seenRoots.has(c.id) && !listedRoots.has(c.id)
         )
+        liveFetchedForStore = liveFetched
         const buffered = prev.get(id)
         const merged =
           buffered && buffered.length > 0
@@ -2392,6 +2434,11 @@ export function SidebarConversationList({
         next.set(id, merged)
         return next
       })
+      if (liveFetchedForStore.length > 0) {
+        useAppWorkspaceStore
+          .getState()
+          .recordConversationParents(liveFetchedForStore)
+      }
       if (
         activeSubtreeParentIdsRef.current.has(id) &&
         !dismissedActiveSubtreesRef.current.has(id)
@@ -2480,6 +2527,7 @@ export function SidebarConversationList({
       const stillActive = collectActiveSubtreeParentIds({
         conversations: state.conversations,
         childrenByParent: childrenByParentRef.current,
+        parentByConversationId: state.parentByConversationId,
       })
       if (stillActive.size > 0) {
         setSessionAutoExpanded((prev) => {
@@ -3997,7 +4045,11 @@ export function SidebarConversationList({
         // Recent's and Chat's own rows read their last activity even while the
         // rest of the sidebar is sorted by creation time, and sub-sessions
         // their creation time even while it is sorted by activity.
-        relativeTimeAt={conversationRowTimestamp(row, sortMode)}
+        relativeTimeAt={conversationRowTimestamp(
+          row,
+          sortMode,
+          childrenByParent
+        )}
         relativeTimeClock={relativeClock}
         onSelect={handleSelect}
         onDoubleClick={handleDoubleClick}

@@ -632,10 +632,11 @@ pub async fn emit_conversation_upsert(
 }
 
 /// Refresh every live ancestor's sidebar summary (`child_count`,
-/// `running_child_count`) on [`CONVERSATION_CHANGED_EVENT`] when a descendant's
-/// status or linkage changes. No-op for root conversations (`parent_id` unset),
-/// and deliberately skips `BackendEvent::ConversationChanged` so extensions only
-/// hear about rows whose own persisted fields changed.
+/// `running_child_count`, `tree_updated_at`) on [`CONVERSATION_CHANGED_EVENT`]
+/// when a descendant's activity, status, or linkage changes. No-op for root
+/// conversations (`parent_id` unset), and deliberately skips
+/// `BackendEvent::ConversationChanged` so extensions only hear about rows whose
+/// own persisted fields changed.
 pub async fn emit_ancestor_sidebar_upserts(
     emitter: &EventEmitter,
     conn: &sea_orm::DatabaseConnection,
@@ -1170,6 +1171,7 @@ mod tests {
             running_child_count: 0,
             created_at: now,
             updated_at: now,
+            tree_updated_at: None,
             pinned_at: None,
             parent_id: Some(1),
             parent_tool_use_id: Some(parent_tool_use_id.into()),

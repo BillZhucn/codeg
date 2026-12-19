@@ -99,6 +99,76 @@ describe("applyConversationUpsert — rows the sidebar doesn't list", () => {
     expect(
       useAppWorkspaceStore.getState().conversations.map((c) => c.id)
     ).toEqual([1])
+    expect(useAppWorkspaceStore.getState().parentByConversationId.get(2)).toBe(
+      1
+    )
+  })
+
+  it("propagates sub-session activity timestamps and parent links to the root tree without perturbing stats", () => {
+    const store = useAppWorkspaceStore.getState()
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 10,
+        status: "pending_review",
+        message_count: 5,
+        updated_at: "2026-01-01T10:00:00.000Z",
+      })
+    )
+    const statsBefore = useAppWorkspaceStore.getState().stats
+
+    // Direct child + nested grandchild upserts advance root `tree_updated_at`.
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 11,
+        kind: "delegate",
+        parent_id: 10,
+        updated_at: "2026-01-01T11:00:00.000Z",
+      })
+    )
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 12,
+        kind: "delegate",
+        parent_id: 11,
+        updated_at: "2026-01-01T12:30:00.000Z",
+      })
+    )
+
+    const afterChildUpserts = useAppWorkspaceStore.getState()
+    expect(afterChildUpserts.conversations.map((c) => c.id)).toEqual([10])
+    expect(afterChildUpserts.conversations[0]?.tree_updated_at).toBe(
+      "2026-01-01T12:30:00.000Z"
+    )
+    expect(afterChildUpserts.stats).toBe(statsBefore)
+    expect(afterChildUpserts.parentByConversationId.get(11)).toBe(10)
+    expect(afterChildUpserts.parentByConversationId.get(12)).toBe(11)
+
+    // Optimistic local status patch on grandchild refreshes root `tree_updated_at`.
+    store.updateConversationLocal(12, { status: "completed" })
+    const afterLocalChildPatch = useAppWorkspaceStore.getState()
+    expect(afterLocalChildPatch.stats).toBe(statsBefore)
+    expect(
+      Date.parse(afterLocalChildPatch.conversations[0]?.tree_updated_at ?? "")
+    ).toBeGreaterThan(Date.parse("2026-01-01T12:30:00.000Z"))
+
+    // Deleting intermediate parent 11 severs the chain so orphaned 12 stops routing to 10.
+    store.applyConversationRemove(11)
+    expect(useAppWorkspaceStore.getState().parentByConversationId.has(11)).toBe(
+      false
+    )
+    const rootBeforeOrphanPatch =
+      useAppWorkspaceStore.getState().conversations[0]?.tree_updated_at
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 12,
+        kind: "delegate",
+        parent_id: 11,
+        updated_at: "2099-01-01T00:00:00.000Z",
+      })
+    )
+    expect(
+      useAppWorkspaceStore.getState().conversations[0]?.tree_updated_at
+    ).toBe(rootBeforeOrphanPatch)
   })
 })
 

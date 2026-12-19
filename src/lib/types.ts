@@ -624,6 +624,10 @@ export interface DbConversationSummary {
   running_child_count?: number
   created_at: string
   updated_at: string
+  /** Latest `updated_at` across live descendants at any depth when strictly
+   *  newer than `updated_at`. Drives sidebar recency sorting, time-bucket
+   *  grouping, and relative activity labels for the whole conversation tree. */
+  tree_updated_at?: string
   /** When the user pinned this conversation (ISO string), or null if not pinned.
    *  Drives the sidebar's "Pinned" section (sorted by this descending); a pinned
    *  conversation is shown there instead of in its folder group. */

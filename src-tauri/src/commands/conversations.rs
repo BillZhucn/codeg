@@ -2266,7 +2266,9 @@ pub async fn update_conversation_title(
     title: String,
 ) -> Result<(), AppCommandError> {
     update_conversation_title_core(&db.conn, conversation_id, title).await?;
-    emit_conversation_upsert(&EventEmitter::from_app(&app), &db.conn, conversation_id).await;
+    let emitter = EventEmitter::from_app(&app);
+    emit_conversation_upsert(&emitter, &db.conn, conversation_id).await;
+    emit_ancestor_sidebar_upserts(&emitter, &db.conn, conversation_id).await;
     sync_conversation_title_to_channels_core(&db.conn, &chat_channel_manager, conversation_id).await;
     Ok(())
 }
@@ -6263,6 +6265,7 @@ mod tests {
                 running_child_count: 0,
                 created_at: at(-100),
                 updated_at: at(0),
+                tree_updated_at: None,
                 pinned_at: None,
                 parent_id: None,
                 parent_tool_use_id: None,

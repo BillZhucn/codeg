@@ -86,6 +86,14 @@ pub struct DbConversationSummary {
     pub running_child_count: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Latest `updated_at` across this conversation's live (`deleted_at IS NULL`)
+    /// descendants at any depth when strictly newer than `updated_at`. Backfilled
+    /// alongside `child_count` and `running_child_count` so root and collapsed
+    /// parent rows sort and label by the entire conversation tree's latest
+    /// activity. Omitted from JSON when no live descendant is newer than
+    /// `updated_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_updated_at: Option<DateTime<Utc>>,
     /// Mirror of `conversation.pinned_at`: when set, the sidebar shows this row in
     /// its "Pinned" section (sorted by this timestamp descending) instead of its
     /// folder group. Serialized as `null` when absent so the frontend's

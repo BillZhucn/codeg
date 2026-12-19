@@ -20,6 +20,7 @@ import {
   useHarnessView,
 } from "@/contexts/harness-view-context"
 import enMessages from "@/i18n/messages/en.json"
+import type { AttentionIndex } from "@/lib/conversation-attention"
 import type { TagFilter } from "@/lib/conversation-tags"
 import {
   resetConversationTagsStore,
@@ -30,7 +31,10 @@ import {
   useFolderTabsStore,
 } from "@/stores/folder-tabs-store"
 import { resetSessionViewModeStore } from "@/stores/session-view-mode-store"
-import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import {
+  resetAppWorkspaceStore,
+  useAppWorkspaceStore,
+} from "@/stores/app-workspace-store"
 import type { DbConversationSummary, FolderDetail } from "@/lib/types"
 import { usePersonalAgentUi } from "@/stores/personal-agent-ui-store"
 
@@ -68,6 +72,7 @@ const mockState = vi.hoisted(() => ({
   roster: null as unknown[] | null,
   // The workbench route the sidebar is told it is on.
   routeId: "conversations",
+  attention: null as AttentionIndex | null,
 }))
 
 // The conversation list is irrelevant here — stub it so the test exercises only
@@ -159,6 +164,9 @@ vi.mock("@/hooks/use-shortcut-settings", () => ({
 vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }))
 vi.mock("@/hooks/use-appearance", () => ({
   useZoomLevel: () => ({ zoomLevel: 100, setZoomLevel: () => {} }),
+}))
+vi.mock("@/hooks/use-conversation-attention", () => ({
+  useConversationAttentionIndex: () => mockState.attention,
 }))
 
 /** Reports a number of available updates to the Harness provider, as the
@@ -943,8 +951,10 @@ describe("Sidebar — Activity mode switcher & Focus session toggle", () => {
   beforeEach(() => {
     localStorage.clear()
     resetSessionViewModeStore()
+    resetAppWorkspaceStore()
     spies.listProps = null
     mockState.activeFolder = { id: 7, path: "/x" }
+    mockState.attention = null
     useAppWorkspaceStore.setState({ conversations: [], folders: [] })
   })
 
@@ -998,6 +1008,40 @@ describe("Sidebar — Activity mode switcher & Focus session toggle", () => {
     const badge = activityTab.querySelector('[data-activity-badge="running"]')
     expect(badge?.getAttribute("title")).toBe("1 session running")
     expect(badge?.querySelector("[aria-hidden]")?.textContent).toBe("1")
+  })
+
+  it("shows awaiting badge on the Activity tab when a sub-session is blocked on user input", () => {
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 7 } as FolderDetail],
+      conversations: [
+        {
+          id: 30,
+          folder_id: 7,
+          status: "pending_review",
+          kind: "regular",
+          source: "ui",
+          child_count: 1,
+          running_child_count: 1,
+          tag_ids: [],
+        } as unknown as DbConversationSummary,
+      ],
+    })
+    useAppWorkspaceStore.getState().recordConversationParents([
+      { id: 31, parent_id: 30 },
+      { id: 32, parent_id: 31 },
+    ])
+    mockState.attention = new Map([[32, "permission"]])
+
+    renderSidebar()
+    const activityTab = screen.getByRole("tab", { name: /Activity/ })
+    expect(
+      activityTab.querySelector('[data-activity-badge="running"]')
+    ).toBeNull()
+    const awaitingBadge = activityTab.querySelector(
+      '[data-activity-badge="awaiting"]'
+    )
+    expect(awaitingBadge).not.toBeNull()
+    expect(awaitingBadge?.querySelector("[aria-hidden]")?.textContent).toBe("1")
   })
 
   it("toggles Focus session view from View options", async () => {
