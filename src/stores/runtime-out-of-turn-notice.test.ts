@@ -2129,4 +2129,111 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       "oc-1",
     ])
   })
+
+  it("counts images embedded in persisted tool results as equivalent to live image_generation blocks", async () => {
+    vi.useFakeTimers()
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const localImageReply: MessageTurn = {
+      id: "live-42-1",
+      role: "assistant",
+      blocks: [
+        {
+          type: "image_generation",
+          image: { data: "abc", mime_type: "image/png" },
+          status: "completed",
+        },
+        {
+          type: "image_generation",
+          image: { data: "def", mime_type: "image/png" },
+          status: "completed",
+        },
+      ],
+      timestamp: new Date(1_700_000_003_000).toISOString(),
+    }
+    const withoutImagesDisk = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("claude-1-user", "user", "read pdf", 2),
+        {
+          id: "claude-1-tool",
+          role: "assistant",
+          blocks: [
+            {
+              type: "tool_use",
+              tool_use_id: "toolu_1",
+              tool_name: "Read",
+              input_preview: "doc.pdf",
+            },
+          ],
+          timestamp: new Date(1_700_000_003_000).toISOString(),
+        },
+      ],
+      { in_flight_user_turn_id: null }
+    )
+    const withImagesDisk = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("claude-1-user", "user", "read pdf", 2),
+        {
+          id: "claude-1-tool-with-images",
+          role: "assistant",
+          blocks: [
+            {
+              type: "tool_use",
+              tool_use_id: "toolu_1",
+              tool_name: "Read",
+              input_preview: "doc.pdf",
+            },
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_1",
+              output_preview: null,
+              is_error: false,
+              images: [
+                { data: "abc", mime_type: "image/png" },
+                { data: "def", mime_type: "image/png" },
+              ],
+            },
+          ],
+          timestamp: new Date(1_700_000_003_000).toISOString(),
+        },
+      ],
+      { in_flight_user_turn_id: null }
+    )
+    seed({
+      detail: detailWithTurns(initialHistory),
+      localTurns: [makeTurn("opt-1", "user", "read pdf", 2), localImageReply],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet
+      .mockResolvedValueOnce(withoutImagesDisk)
+      .mockResolvedValueOnce(withImagesDisk)
+
+    const request = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+    await flush()
+
+    expect(mockGet).toHaveBeenCalledTimes(1)
+    expect(session()?.detailLoading).toBe(true)
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-1",
+      "live-42-1",
+    ])
+
+    await vi.advanceTimersByTimeAsync(500)
+    await request
+
+    expect(mockGet).toHaveBeenCalledTimes(2)
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toContain(
+      "claude-1-tool-with-images"
+    )
+  })
 })

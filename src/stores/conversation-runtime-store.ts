@@ -4707,6 +4707,7 @@ function summarizeReplyContent(turns: readonly MessageTurn[]) {
   const texts: string[] = []
   const errors: string[] = []
   const thinkingTexts: string[] = []
+  const unsettledToolUseIds = new Set<string>()
   let totalToolUses = 0
   let totalToolResults = 0
   let trailingToolUses = 0
@@ -4726,14 +4727,22 @@ function summarizeReplyContent(turns: readonly MessageTurn[]) {
           break
         }
         case "tool_use":
-          if (block.status !== "in_progress" && block.status !== "pending") {
+          if (block.status === "in_progress" || block.status === "pending") {
+            if (block.tool_use_id) unsettledToolUseIds.add(block.tool_use_id)
+          } else {
             totalToolUses += 1
             trailingToolUses += 1
           }
           break
         case "tool_result":
-          totalToolResults += 1
-          trailingToolResults += 1
+          if (
+            !block.tool_use_id ||
+            !unsettledToolUseIds.has(block.tool_use_id)
+          ) {
+            totalToolResults += 1
+            trailingToolResults += 1
+          }
+          if (block.images?.length) imageCount += block.images.length
           break
         case "turn_error":
           errors.push(normalizeReplyText(block.message))
