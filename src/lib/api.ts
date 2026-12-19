@@ -314,6 +314,7 @@ import type {
   TokenUsageReport,
   TokenUsageSyncResult,
   TokenUsageSyncStatus,
+  CodexResetStatus,
   UsageLimitsSettings,
   UsageLimitsSnapshot,
 } from "./types"
@@ -5305,6 +5306,16 @@ export async function usageLimitsSaveSettings(
   settings: UsageLimitsSettings
 ): Promise<UsageLimitsSnapshot> {
   return getTransport().call("usage_limits_save_settings", { settings })
+}
+
+/** Public, keyless Codex reset status from didcodexreset.com (cached in backend). */
+export async function usageLimitsCodexResetStatus(
+  options: { lang?: string; manual?: boolean } = {}
+): Promise<CodexResetStatus> {
+  return getTransport().call("usage_limits_codex_reset_status", {
+    lang: options.lang ?? null,
+    manual: options.manual ?? false,
+  })
 }
 
 // Automations

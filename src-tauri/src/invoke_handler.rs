@@ -803,6 +803,7 @@ mod group_18 {
         crate::commands::usage_limits::usage_limits_snapshot,
         crate::commands::usage_limits::usage_limits_refresh,
         crate::commands::usage_limits::usage_limits_save_settings,
+        crate::commands::usage_limits::usage_limits_codex_reset_status,
     }
 }
 

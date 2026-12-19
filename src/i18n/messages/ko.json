@@ -14520,7 +14520,53 @@
     "viewAllLimits": "모든 한도 보기",
     "composerReset": "{window} · {time} 재설정",
     "statusBarTitle": "상태 표시줄에 요약 표시",
-    "statusBarHint": "가장 빠듯한 한도 창 두 개를 표시합니다."
+    "statusBarHint": "가장 빠듯한 한도 창 두 개를 표시합니다.",
+    "codexResetTrackerTitle": "Codex 공개 초기화 추적",
+    "codexResetTrackerHint": "didcodexreset.com(비공식)에서 공개 초기화 정보를 읽기 전용으로 조회합니다. 자격 증명은 전송하지 않습니다.",
+    "pacing": {
+      "unitDay": "일",
+      "unitHour": "시간",
+      "markerTitle": "경과 {elapsed}% · 균등 기준 {baseline}%/{unit}",
+      "burnRateDay": "현재 {rate}%/일",
+      "burnRateHour": "현재 {rate}%/시간",
+      "budgetPerDay": "하루 사용 가능 {rate}%",
+      "budgetPerHour": "시간당 사용 가능 {rate}%",
+      "budgetBeforeReset": "초기화 전 총 {pct}% 남음",
+      "projectedEarly": "예상 {span} 일찍 소진",
+      "spanDays": "{count}일",
+      "spanHours": "{count}시간",
+      "spanMinutes": "{count}분",
+      "status": {
+        "exhausted": "소진됨",
+        "idle": "미사용",
+        "early": "초기 구간",
+        "relaxed": "여유 있음",
+        "on_track": "적정",
+        "fast": "다소 빠름",
+        "too_fast": "너무 빠름"
+      }
+    },
+    "codexReset": {
+      "title": "Codex 공개 초기화 추적",
+      "unofficialBadge": "비공식",
+      "statusPending": "예정된 초기화 있음",
+      "statusRecentGlobal": "24시간 내 전역 초기화",
+      "statusNonePending": "예정 없음",
+      "refresh": "공개 초기화 정보 새로고침",
+      "nextScheduled": "다음 예정",
+      "latestGlobal": "최근 전역 초기화",
+      "latestBanked": "최근 저장된 초기화",
+      "noScheduled": "예정된 공개 초기화가 없습니다.",
+      "noRecord": "기록이 없습니다.",
+      "typeGlobal": "전역",
+      "typeBanked": "저장됨",
+      "details": "자세히",
+      "source": "출처",
+      "unavailable": "공개 초기화 정보를 불러오지 못했습니다: {message}",
+      "disclaimer": "공개 공지는 개인 5h/7d 한도와 별개입니다. 자격 증명 없이 읽기 전용 요청만 보냅니다.",
+      "cardTitle": "공개 초기화 예정",
+      "beforeWeeklyBadge": "주간 초기화 이전"
+    }
   },
   "extensions": {
     "F0": {

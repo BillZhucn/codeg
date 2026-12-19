@@ -14520,7 +14520,53 @@
     "viewAllLimits": "View all limits",
     "composerReset": "{window} resets at {time}",
     "statusBarTitle": "Show a summary in the status bar",
-    "statusBarHint": "Shows the two tightest limit windows."
+    "statusBarHint": "Shows the two tightest limit windows.",
+    "codexResetTrackerTitle": "Track public Codex resets",
+    "codexResetTrackerHint": "Read-only status from didcodexreset.com (unofficial). Never sends credentials or account data.",
+    "pacing": {
+      "unitDay": "day",
+      "unitHour": "hr",
+      "markerTitle": "Time elapsed: {elapsed}% · even pace {baseline}%/{unit}",
+      "burnRateDay": "Pace {rate}%/day",
+      "burnRateHour": "Pace {rate}%/hr",
+      "budgetPerDay": "Avail {rate}%/day",
+      "budgetPerHour": "Avail {rate}%/hr",
+      "budgetBeforeReset": "{pct}% left before reset",
+      "projectedEarly": "Est. runs out {span} early",
+      "spanDays": "{count} d",
+      "spanHours": "{count} h",
+      "spanMinutes": "{count} min",
+      "status": {
+        "exhausted": "Exhausted",
+        "idle": "Unused",
+        "early": "Early",
+        "relaxed": "Below pace",
+        "on_track": "On pace",
+        "fast": "Ahead of pace",
+        "too_fast": "Burning fast"
+      }
+    },
+    "codexReset": {
+      "title": "Codex public reset tracker",
+      "unofficialBadge": "Unofficial",
+      "statusPending": "Scheduled reset pending",
+      "statusRecentGlobal": "Global reset within 24h",
+      "statusNonePending": "No pending schedule",
+      "refresh": "Refresh public reset tracker",
+      "nextScheduled": "Next scheduled",
+      "latestGlobal": "Latest global reset",
+      "latestBanked": "Latest banked reset",
+      "noScheduled": "No upcoming reset announced.",
+      "noRecord": "No record yet.",
+      "typeGlobal": "Global",
+      "typeBanked": "Banked",
+      "details": "Details",
+      "source": "Source",
+      "unavailable": "Could not load public reset info: {message}",
+      "disclaimer": "Public announcements are distinct from your personal 5h/7d windows. Uses read-only requests without sending credentials.",
+      "cardTitle": "Public reset scheduled",
+      "beforeWeeklyBadge": "Before weekly reset"
+    }
   },
   "extensions": {
     "F0": {

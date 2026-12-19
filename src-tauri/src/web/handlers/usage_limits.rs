@@ -6,9 +6,20 @@ use serde::Deserialize;
 use crate::app_error::AppCommandError;
 use crate::app_state::AppState;
 use crate::commands::usage_limits::{
-    usage_limits_refresh_core, usage_limits_save_settings_core, usage_limits_snapshot_core,
+    usage_limits_codex_reset_status_core, usage_limits_refresh_core,
+    usage_limits_save_settings_core, usage_limits_snapshot_core,
 };
+use crate::usage_limits::codex_reset::CodexResetStatus;
 use crate::usage_limits::model::{UsageLimitsSettings, UsageLimitsSnapshot};
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLimitsCodexResetParams {
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub manual: Option<bool>,
+}
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -61,4 +72,18 @@ pub async fn usage_limits_save_settings(
     )
     .await?;
     Ok(Json(snapshot))
+}
+
+pub async fn usage_limits_codex_reset_status(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<UsageLimitsCodexResetParams>,
+) -> Result<Json<CodexResetStatus>, AppCommandError> {
+    Ok(Json(
+        usage_limits_codex_reset_status_core(
+            &state.db,
+            params.lang,
+            params.manual.unwrap_or(false),
+        )
+        .await,
+    ))
 }

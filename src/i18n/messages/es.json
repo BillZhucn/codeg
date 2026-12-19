@@ -14520,7 +14520,53 @@
     "viewAllLimits": "Ver todos los límites",
     "composerReset": "{window}: se restablece a las {time}",
     "statusBarTitle": "Mostrar un resumen en la barra de estado",
-    "statusBarHint": "Muestra las dos ventanas de límite más ajustadas."
+    "statusBarHint": "Muestra las dos ventanas de límite más ajustadas.",
+    "codexResetTrackerTitle": "Seguir reinicios públicos de Codex",
+    "codexResetTrackerHint": "Estado de solo lectura de didcodexreset.com (no oficial). Nunca envía credenciales ni datos de cuenta.",
+    "pacing": {
+      "unitDay": "día",
+      "unitHour": "h",
+      "markerTitle": "Tiempo transcurrido: {elapsed}% · ritmo parejo {baseline}%/{unit}",
+      "burnRateDay": "Ritmo {rate}%/día",
+      "burnRateHour": "Ritmo {rate}%/h",
+      "budgetPerDay": "Disp. {rate}%/día",
+      "budgetPerHour": "Disp. {rate}%/h",
+      "budgetBeforeReset": "{pct}% restante antes del reinicio",
+      "projectedEarly": "Se agota aprox. {span} antes",
+      "spanDays": "{count} d",
+      "spanHours": "{count} h",
+      "spanMinutes": "{count} min",
+      "status": {
+        "exhausted": "Agotado",
+        "idle": "Sin uso",
+        "early": "Inicio",
+        "relaxed": "Por debajo",
+        "on_track": "En ritmo",
+        "fast": "Algo rápido",
+        "too_fast": "Muy rápido"
+      }
+    },
+    "codexReset": {
+      "title": "Rastreador público de reinicios de Codex",
+      "unofficialBadge": "No oficial",
+      "statusPending": "Reinicio programado pendiente",
+      "statusRecentGlobal": "Reinicio global en 24h",
+      "statusNonePending": "Sin reinicio pendiente",
+      "refresh": "Actualizar rastreador público",
+      "nextScheduled": "Próximo programado",
+      "latestGlobal": "Último reinicio global",
+      "latestBanked": "Último reinicio guardado",
+      "noScheduled": "No hay próximos reinicios anunciados.",
+      "noRecord": "Aún sin registros.",
+      "typeGlobal": "Global",
+      "typeBanked": "Guardado",
+      "details": "Detalles",
+      "source": "Fuente",
+      "unavailable": "No se pudieron cargar los reinicios públicos: {message}",
+      "disclaimer": "Los anuncios públicos son distintos a tus ventanas 5h/7d. Solo peticiones de lectura sin enviar credenciales.",
+      "cardTitle": "Reinicio público programado",
+      "beforeWeeklyBadge": "Antes del reinicio semanal"
+    }
   },
   "extensions": {
     "F0": {

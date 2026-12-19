@@ -1,6 +1,12 @@
 "use client"
 
-import { Puzzle, RefreshCw, Wallet } from "lucide-react"
+import {
+  CalendarClock,
+  ExternalLink,
+  Puzzle,
+  RefreshCw,
+  Wallet,
+} from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 import { useCallback } from "react"
 
@@ -10,6 +16,7 @@ import {
   useEnabledExtensions,
   useExtensionName,
 } from "@/components/extensions/use-extension-ui"
+import { BrowserLink } from "@/components/ui/browser-link"
 import { Button } from "@/components/ui/button"
 import { getAgentLabel } from "@/lib/custom-agents"
 import { useExtensionText } from "@/lib/extensions/text"
@@ -20,6 +27,7 @@ import type {
 } from "@/lib/extensions/types.gen"
 import type {
   AgentType,
+  CodexResetStatus,
   UsageBalance,
   UsageFigures,
   UsageProblem,
@@ -33,14 +41,26 @@ import {
   latestTimestamp,
   maskAccount,
   orderWindows,
+  resetClock,
   resetPhrase,
   shownPercent,
   timeAgo,
   usageTone,
   type UsageTone,
 } from "@/lib/usage-limits/format"
+import {
+  computeWindowPacing,
+  formatPaceRate,
+  formatPaceSpan,
+  type PacingStatus,
+} from "@/lib/usage-limits/pacing"
 import type { LimitsReadout } from "@/lib/usage-limits/view-prefs"
 import { cn } from "@/lib/utils"
+import {
+  codexResetDataOf,
+  didCodexResetSiteUrl,
+  isPendingScheduledReset,
+} from "./codex-reset-tracker"
 
 const SOURCE_AGENT: Partial<Record<UsageSource, AgentType>> = {
   claude: "claude_code",
@@ -253,25 +273,58 @@ function useWindowPeriodBadge() {
   }
 }
 
+const PACING_BADGE_TONE: Record<PacingStatus, string> = {
+  exhausted: "bg-destructive/15 text-destructive",
+  too_fast: "bg-destructive/15 text-destructive",
+  fast: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+  relaxed: "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+  on_track: "bg-muted text-muted-foreground",
+  idle: "bg-muted text-muted-foreground",
+  early: "bg-muted text-muted-foreground",
+}
+
 export function WindowBar({
   window,
   readout,
   now,
   meta,
+  showPacing = false,
 }: {
   window: UsageWindow
   readout: LimitsReadout
   now: number
   /** Replaces the reset time (a spend window shows its money instead). */
   meta?: string | null
+  /** Shows the elapsed-time marker and burn-rate / budget line on the main page. */
+  showPacing?: boolean
 }) {
   const t = useTranslations("UsageLimits")
+  const locale = useLocale()
   const label = useWindowLabel()
   const periodBadge = useWindowPeriodBadge()(window)
   const resetText = useResetText()
   const tone = usageTone(window.used_percent)
   const pct = shownPercent(window.used_percent, readout)
   const trailing = meta ?? resetText(window.resets_at, now)
+  const pacing = showPacing ? computeWindowPacing(window, now) : null
+  const markerPct = pacing
+    ? readout === "used"
+      ? pacing.elapsedPercent
+      : 100 - pacing.elapsedPercent
+    : null
+  const unitText = pacing
+    ? pacing.unit === "day"
+      ? t("pacing.unitDay")
+      : t("pacing.unitHour")
+    : ""
+  const shortfallText = (() => {
+    if (!pacing?.projectedExhaustion) return null
+    const span = formatPaceSpan(pacing.projectedExhaustion.shortfallMs)
+    if (span.kind === "days") return t("pacing.spanDays", { count: span.days })
+    if (span.kind === "hours")
+      return t("pacing.spanHours", { count: span.hours })
+    return t("pacing.spanMinutes", { count: span.minutes })
+  })()
   return (
     <div data-testid="usage-window">
       <div className="flex items-baseline justify-between gap-2 text-xs">
@@ -298,22 +351,94 @@ export function WindowBar({
           {trailing ? <span> · {trailing}</span> : null}
         </span>
       </div>
-      <div
-        className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted"
-        role="progressbar"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={pct}
-        aria-label={label(window)}
-      >
+      <div className="relative mt-1.5">
         <div
-          className={cn(
-            "h-full rounded-full transition-[width]",
-            TONE_BAR[tone]
-          )}
-          style={{ width: `${pct}%` }}
-        />
+          className="h-1.5 overflow-hidden rounded-full bg-muted"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={pct}
+          aria-label={label(window)}
+        >
+          <div
+            className={cn(
+              "h-full rounded-full transition-[width]",
+              TONE_BAR[tone]
+            )}
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+        {pacing && markerPct !== null ? (
+          <span
+            data-testid="usage-window-pace-marker"
+            className="pointer-events-auto absolute top-1/2 h-3 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-foreground/60 ring-1 ring-card"
+            style={{ left: `${markerPct}%` }}
+            title={t("pacing.markerTitle", {
+              elapsed: Math.round(pacing.elapsedPercent),
+              baseline: formatPaceRate(pacing.baselinePerUnit, locale),
+              unit: unitText,
+            })}
+          />
+        ) : null}
       </div>
+      {pacing ? (
+        <div
+          data-testid="usage-window-pacing"
+          className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.6875rem] leading-tight text-muted-foreground tabular-nums"
+        >
+          <span
+            className={cn(
+              "inline-flex items-center rounded px-1 py-px text-[0.625rem] font-semibold",
+              PACING_BADGE_TONE[pacing.status]
+            )}
+          >
+            {t(`pacing.status.${pacing.status}`)}
+          </span>
+          {pacing.burnRatePerUnit !== null && pacing.status !== "exhausted" ? (
+            <span>
+              {t(
+                pacing.unit === "day"
+                  ? "pacing.burnRateDay"
+                  : "pacing.burnRateHour",
+                { rate: formatPaceRate(pacing.burnRatePerUnit, locale) }
+              )}
+            </span>
+          ) : null}
+          {pacing.remainingBudget.kind === "per_day" ? (
+            <span>
+              {t("pacing.budgetPerDay", {
+                rate: formatPaceRate(pacing.remainingBudget.rate, locale),
+              })}
+            </span>
+          ) : pacing.remainingBudget.kind === "per_hour" ? (
+            <span>
+              {t("pacing.budgetPerHour", {
+                rate: formatPaceRate(pacing.remainingBudget.rate, locale),
+              })}
+            </span>
+          ) : pacing.remainingBudget.kind === "before_reset_total" ? (
+            <span>
+              {t("pacing.budgetBeforeReset", {
+                pct: formatPaceRate(
+                  pacing.remainingBudget.remainingPercent,
+                  locale
+                ),
+              })}
+            </span>
+          ) : null}
+          {shortfallText ? (
+            <span
+              className={
+                pacing.status === "too_fast"
+                  ? "font-medium text-destructive"
+                  : "font-medium text-amber-600 dark:text-amber-400"
+              }
+            >
+              {t("pacing.projectedEarly", { span: shortfallText })}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -509,11 +634,13 @@ export function UsageLimitCard({
   readout,
   now,
   onRefresh,
+  codexReset = null,
 }: {
   report: UsageReport
   readout: LimitsReadout
   now: number
   onRefresh: (id: string) => void
+  codexReset?: CodexResetStatus | null
 }) {
   const t = useTranslations("UsageLimits")
   const tExt = useTranslations("extensions.B7")
@@ -536,6 +663,38 @@ export function UsageLimitCard({
     latestTimestamp(report.live_at, report.succeeded_at) ?? report.checked_at
   const windows = figures ? orderWindows(figures.windows) : []
   const extra = figures?.balances.find((b) => b.id === "extra_usage")
+  const pendingCodexReset =
+    report.source === "codex"
+      ? (() => {
+          const next = codexResetDataOf(codexReset)?.next_scheduled
+          return isPendingScheduledReset(next, now) ? next : null
+        })()
+      : null
+  const pendingBeforeWeekly = (() => {
+    if (!pendingCodexReset?.effective_at) return false
+    const weekly = windows.find((w) => w.kind === "weekly" && w.resets_at)
+    if (!weekly?.resets_at) return false
+    const resetMs = Date.parse(pendingCodexReset.effective_at)
+    const weeklyMs = Date.parse(weekly.resets_at)
+    return (
+      !Number.isNaN(resetMs) && !Number.isNaN(weeklyMs) && resetMs < weeklyMs
+    )
+  })()
+  const pendingCountdown = (() => {
+    if (!pendingCodexReset?.effective_at) return null
+    const phrase = resetPhrase(pendingCodexReset.effective_at, now, locale)
+    if (!phrase) return null
+    if (phrase.kind === "at") return t("resetAt", { time: phrase.text })
+    if (phrase.hours === 0 && phrase.minutes === 0) return t("resetSoon")
+    return phrase.hours > 0
+      ? t("resetInHours", { hours: phrase.hours, minutes: phrase.minutes })
+      : t("resetInMinutes", { minutes: phrase.minutes })
+  })()
+  const pendingClock = (() => {
+    if (!pendingCodexReset?.effective_at) return null
+    const ms = Date.parse(pendingCodexReset.effective_at)
+    return Number.isNaN(ms) ? null : resetClock(ms, now, locale)
+  })()
 
   let note: { text: string; tone: "amber" | "gray" } | null = null
   if (report.state.kind === "unavailable") {
@@ -662,6 +821,7 @@ export function UsageLimitCard({
               window={window}
               readout={readout}
               now={now}
+              showPacing
               meta={
                 window.id === "monthly_spend" &&
                 extra?.used != null &&
@@ -697,6 +857,52 @@ export function UsageLimitCard({
         <p className="text-xs text-muted-foreground">
           {t("resetCredits", { count: figures.reset_credits })}
         </p>
+      ) : null}
+
+      {pendingCodexReset ? (
+        <div
+          data-testid="codex-card-scheduled-reset"
+          className="rounded-lg border border-sky-500/25 bg-sky-500/8 px-3 py-2 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <CalendarClock
+              className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400"
+              aria-hidden="true"
+            />
+            <span className="font-medium text-sky-800 dark:text-sky-200">
+              {t("codexReset.cardTitle")}
+            </span>
+            {pendingBeforeWeekly ? (
+              <span className="rounded bg-sky-500/15 px-1.5 py-px text-[0.625rem] font-semibold text-sky-700 dark:text-sky-300">
+                {t("codexReset.beforeWeeklyBadge")}
+              </span>
+            ) : null}
+            {pendingCountdown ? (
+              <span className="ms-auto text-[0.6875rem] font-medium text-sky-700 dark:text-sky-300 tabular-nums">
+                {pendingCountdown}
+                {pendingClock ? ` · ${pendingClock}` : ""}
+              </span>
+            ) : null}
+          </div>
+          {pendingCodexReset.translated_text?.trim() ||
+          pendingCodexReset.text.trim() ? (
+            <p className="mt-1 line-clamp-2 text-[0.6875rem] leading-relaxed text-muted-foreground">
+              {pendingCodexReset.translated_text?.trim() ||
+                pendingCodexReset.text.trim()}
+            </p>
+          ) : null}
+          <div className="mt-1">
+            <BrowserLink
+              href={
+                pendingCodexReset.detail_url ?? didCodexResetSiteUrl(locale)
+              }
+              className="inline-flex items-center gap-0.5 text-[0.6875rem] text-sky-700 hover:underline dark:text-sky-300"
+            >
+              <span>{t("codexReset.details")}</span>
+              <ExternalLink className="size-2.5" aria-hidden="true" />
+            </BrowserLink>
+          </div>
+        </div>
       ) : null}
     </article>
   )

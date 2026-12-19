@@ -142,6 +142,19 @@ export function UsageLimitsSettingsDialog({
               aria-label={t("statusBarTitle")}
             />
           </SettingRow>
+          <SettingRow
+            title={t("codexResetTrackerTitle")}
+            hint={t("codexResetTrackerHint")}
+          >
+            <Switch
+              checked={settings.codex_reset_tracker ?? true}
+              disabled={!settings.enabled}
+              onCheckedChange={(codex_reset_tracker) =>
+                save({ ...settings, codex_reset_tracker })
+              }
+              aria-label={t("codexResetTrackerTitle")}
+            />
+          </SettingRow>
           {rows.length > 0 ? (
             <div>
               <div className="text-[0.8125rem] font-medium">
