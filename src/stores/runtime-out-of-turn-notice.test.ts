@@ -1397,18 +1397,125 @@ describe("retireLocalTurns on out-of-turn reload", () => {
     ])
   })
 
-  it("isolates a mid-fetch duplicate prompt from the covered snapshot so retiredThroughRel does not move backward", async () => {
+  it("preserves a cancelled partial round when a mid-fetch duplicate prompt completes and persists first", async () => {
+    vi.useFakeTimers()
     let resolveFirst: (detail: DbConversationDetail) => void = () => {}
-    mockGet.mockImplementationOnce(
-      () =>
-        new Promise<DbConversationDetail>((resolve) => {
-          resolveFirst = resolve
-        })
-    )
     const initialHistory = [
       makeTurn("turn-0", "user", "first prompt", 0),
       makeTurn("turn-1", "assistant", "first reply", 1),
     ]
+    const singlePersisted = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("agy-2-user", "user", "continue", 4),
+        makeTurn("agy-2", "assistant", "full", 5),
+      ],
+      {
+        turns_offset: 0,
+        turns_total: 4,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      }
+    )
+    mockGet
+      .mockImplementationOnce(
+        () =>
+          new Promise<DbConversationDetail>((resolve) => {
+            resolveFirst = resolve
+          })
+      )
+      .mockResolvedValue(singlePersisted)
+
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns: [
+        makeTurn("opt-1", "user", "continue", 2),
+        makeTurn("live-42-1", "assistant", "partial", 3),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+
+    const request = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    actions().appendOptimisticTurn(
+      CID,
+      makeTurn("opt-2", "user", "continue", 4),
+      "tok-2"
+    )
+    actions().completeTurn(CID, {
+      id: "live-42-2",
+      role: "assistant",
+      content: [{ type: "text", text: "full" }],
+      startedAt: 1_700_000_005_000,
+    })
+
+    resolveFirst(singlePersisted)
+    await vi.runAllTimersAsync()
+    await request
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-1",
+      "live-42-1",
+      "opt-2",
+      "live-42-live-42-2",
+    ])
+    expect(session()?.batchBoundaryIndex).toBe(2)
+  })
+
+  it("retries and retires both duplicate-prompt rounds once a mid-fetch duplicate also flushes", async () => {
+    vi.useFakeTimers()
+    let resolveFirst: (detail: DbConversationDetail) => void = () => {}
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const round1Persisted = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("agy-1-user", "user", "continue", 2),
+        makeTurn("agy-1", "assistant", "r1", 3),
+        makeTurn("agy-bg-1", "assistant", "background update", 3.5),
+      ],
+      {
+        turns_offset: 0,
+        turns_total: 5,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      }
+    )
+    const bothPersisted = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("agy-1-user", "user", "continue", 2),
+        makeTurn("agy-1", "assistant", "r1", 3),
+        makeTurn("agy-bg-1", "assistant", "background update", 3.5),
+        makeTurn("agy-2-user", "user", "continue", 4),
+        makeTurn("agy-2", "assistant", "r2", 5),
+      ],
+      {
+        turns_offset: 0,
+        turns_total: 7,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      }
+    )
+    mockGet
+      .mockImplementationOnce(
+        () =>
+          new Promise<DbConversationDetail>((resolve) => {
+            resolveFirst = resolve
+          })
+      )
+      .mockResolvedValueOnce(bothPersisted)
+
     seed({
       detail: detailWithTurns(initialHistory, {
         turns_offset: 0,
@@ -1423,7 +1530,7 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       pendingOutOfTurnContent: true,
     })
 
-    const firstRequest = actions().refetchDetail(CID, {
+    const request = actions().refetchDetail(CID, {
       preserveLive: true,
       retireLocalTurns: true,
     })
@@ -1440,26 +1547,156 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       startedAt: 1_700_000_005_000,
     })
 
-    const firstDiskTurns = [
-      ...initialHistory,
-      makeTurn("agy-2-user", "user", "continue", 2),
-      makeTurn("agy-1", "assistant", "r1", 3),
-      makeTurn("agy-bg-1", "assistant", "background update", 3.5),
-    ]
-    resolveFirst(
-      detailWithTurns(firstDiskTurns, {
-        turns_offset: 0,
-        turns_total: 5,
-        prefix_hash: "cbf29ce484222325",
-        in_flight_user_turn_id: null,
-      })
-    )
-    await firstRequest
+    resolveFirst(round1Persisted)
+    await flush()
 
+    expect(mockGet).toHaveBeenCalledTimes(1)
+    expect(session()?.detailLoading).toBe(true)
     expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-1",
+      "live-42-1",
       "opt-2",
       "live-42-live-42-2",
     ])
-    expect(session()?.batchBoundaryIndex).toBe(5)
+
+    await vi.advanceTimersByTimeAsync(500)
+    await request
+
+    expect(mockGet).toHaveBeenCalledTimes(2)
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.detailLoading).toBe(false)
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+  })
+
+  it("does not let an unstamped in-flight duplicate prompt falsely retire an unpersisted cancelled round", async () => {
+    vi.useFakeTimers()
+    let resolveFirst: (detail: DbConversationDetail) => void = () => {}
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const singlePersisted = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("agy-2-user", "user", "continue", 4),
+        makeTurn("agy-2", "assistant", "full", 5),
+      ],
+      {
+        turns_offset: 0,
+        turns_total: 4,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      }
+    )
+    mockGet
+      .mockImplementationOnce(
+        () =>
+          new Promise<DbConversationDetail>((resolve) => {
+            resolveFirst = resolve
+          })
+      )
+      .mockResolvedValue(singlePersisted)
+
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns: [
+        makeTurn("opt-1", "user", "continue", 2),
+        makeTurn("live-42-1", "assistant", "partial", 3),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+
+    const request = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    actions().appendOptimisticTurn(
+      CID,
+      makeTurn("opt-2", "user", "continue", 4),
+      "tok-2"
+    )
+
+    resolveFirst(singlePersisted)
+    await vi.runAllTimersAsync()
+    await request
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-1",
+      "live-42-1",
+    ])
+    expect(session()?.optimisticTurns.map((t) => t.id)).toEqual(["opt-2"])
+    expect(session()?.batchBoundaryIndex).toBe(2)
+  })
+
+  it("does not retire a cancelled duplicate prompt against an unflushed later round's persisted prompt", async () => {
+    vi.useFakeTimers()
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const promptOnly = detailWithTurns(
+      [...initialHistory, makeTurn("agy-2-user", "user", "continue", 4)],
+      {
+        turns_offset: 0,
+        turns_total: 3,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      }
+    )
+    const fullReply = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("agy-2-user", "user", "continue", 4),
+        makeTurn("agy-2", "assistant", "r2", 5),
+      ],
+      {
+        turns_offset: 0,
+        turns_total: 4,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      }
+    )
+    mockGet.mockResolvedValueOnce(promptOnly).mockResolvedValue(fullReply)
+
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns: [
+        makeTurn("opt-cancel", "user", "continue", 2),
+        makeTurn("opt-2", "user", "continue", 4),
+        makeTurn("live-42-2", "assistant", "r2", 5),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+
+    const request = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+    await flush()
+
+    expect(mockGet).toHaveBeenCalledTimes(1)
+    expect(session()?.detailLoading).toBe(true)
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-cancel",
+      "opt-2",
+      "live-42-2",
+    ])
+
+    await vi.runAllTimersAsync()
+    await request
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual(["opt-cancel"])
+    expect(session()?.batchBoundaryIndex).toBe(4)
   })
 })
