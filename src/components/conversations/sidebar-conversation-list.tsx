@@ -2401,7 +2401,24 @@ export function SidebarConversationList({
     })
     try {
       const fetched = await listChildConversations(id)
-      let liveFetchedForStore: DbConversationSummary[] = []
+      const filterLiveFetched = (items: readonly DbConversationSummary[]) => {
+        if (items.length === 0) return []
+        const tomb = deletedChildIdsRef.current
+        const seenRoots = rootIdsRef.current
+        const listedRoots = new Set(
+          useAppWorkspaceStore.getState().conversations.map((c) => c.id)
+        )
+        return items.filter(
+          (c) =>
+            !tomb.has(c.id) && !seenRoots.has(c.id) && !listedRoots.has(c.id)
+        )
+      }
+      const initialLiveFetched = filterLiveFetched(fetched)
+      if (initialLiveFetched.length > 0) {
+        useAppWorkspaceStore
+          .getState()
+          .recordConversationParents(initialLiveFetched)
+      }
       setChildrenByParent((prev) => {
         // Drop any child tombstoned while the fetch was in flight — a stale
         // snapshot can still contain a since-deleted child (list_children
@@ -2413,18 +2430,7 @@ export function SidebarConversationList({
         // snapshot must not nest it back. Known as a root either from its
         // `parent_id`-less upsert or from the root list — a refresh after a
         // reconnect carries it when the upsert itself was missed.
-        const tomb = deletedChildIdsRef.current
-        const seenRoots = rootIdsRef.current
-        const listedRoots = new Set(
-          fetched.length > 0
-            ? useAppWorkspaceStore.getState().conversations.map((c) => c.id)
-            : []
-        )
-        const liveFetched = fetched.filter(
-          (c) =>
-            !tomb.has(c.id) && !seenRoots.has(c.id) && !listedRoots.has(c.id)
-        )
-        liveFetchedForStore = liveFetched
+        const liveFetched = filterLiveFetched(fetched)
         const buffered = prev.get(id)
         const merged =
           buffered && buffered.length > 0
@@ -2434,11 +2440,6 @@ export function SidebarConversationList({
         next.set(id, merged)
         return next
       })
-      if (liveFetchedForStore.length > 0) {
-        useAppWorkspaceStore
-          .getState()
-          .recordConversationParents(liveFetchedForStore)
-      }
       if (
         activeSubtreeParentIdsRef.current.has(id) &&
         !dismissedActiveSubtreesRef.current.has(id)

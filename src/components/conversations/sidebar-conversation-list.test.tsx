@@ -2800,6 +2800,15 @@ describe("SidebarConversationList — active sub-session trees", () => {
     expect(recentGroups()).toContain("priorities")
     expect(listChildrenSpy).toHaveBeenCalledWith(500)
     expect(listChildrenSpy).toHaveBeenCalledWith(501)
+    expect(
+      useAppWorkspaceStore.getState().parentByConversationId.get(501)
+    ).toBe(500)
+    expect(
+      useAppWorkspaceStore.getState().parentByConversationId.get(502)
+    ).toBe(500)
+    expect(
+      useAppWorkspaceStore.getState().parentByConversationId.get(503)
+    ).toBe(501)
 
     // Entire running tree (root + children + running grandchild) is rendered.
     expect(
@@ -2825,5 +2834,63 @@ describe("SidebarConversationList — active sub-session trees", () => {
     )
     fireEvent.click(collapseButtons[0])
     expect(document.querySelector('[data-conversation-id="503"]')).toBeNull()
+  })
+
+  it("registers parent links in the workspace store for all concurrently resolved child fetches", async () => {
+    const rootA = conv(600, 1, {
+      title: "Root A",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const rootB = conv(610, 1, {
+      title: "Root B",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const childA = conv(601, 1, {
+      title: "Child A",
+      parent_id: 600,
+      status: "in_progress",
+    })
+    const childB = conv(611, 1, {
+      title: "Child B",
+      parent_id: 610,
+      status: "in_progress",
+    })
+
+    const resolvers = new Map<
+      number,
+      (items: DbConversationSummary[]) => void
+    >()
+    listChildrenSpy.mockImplementation(
+      (parentId: number) =>
+        new Promise<DbConversationSummary[]>((resolve) => {
+          resolvers.set(parentId, resolve)
+        })
+    )
+
+    useAppWorkspaceStore.setState({ conversations: [rootA, rootB] })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted />
+      </NextIntlClientProvider>
+    )
+
+    expect(resolvers.has(600)).toBe(true)
+    expect(resolvers.has(610)).toBe(true)
+
+    // Resolve both child fetches in the same microtask batch before React commits.
+    await act(async () => {
+      resolvers.get(600)?.([childA])
+      resolvers.get(610)?.([childB])
+      await Promise.resolve()
+    })
+
+    const parentMap = useAppWorkspaceStore.getState().parentByConversationId
+    expect(parentMap.get(601)).toBe(600)
+    expect(parentMap.get(611)).toBe(610)
   })
 })
