@@ -25,8 +25,15 @@ vi.mock("@/lib/transport", () => ({
 
 import { openProjectBootWindow, openSettingsWindow } from "@/lib/api"
 import { openPersonalAgentPage } from "@/lib/personal-agent-open"
+import { closeCurrentWindow } from "@/lib/platform"
 
-import { appNavigation, isAppPath, openAppPath } from "./open-app-path"
+import {
+  appNavigation,
+  isAppPath,
+  isAuxiliaryAppPathname,
+  openAppPath,
+  returnFromInPlaceAppPage,
+} from "./open-app-path"
 import { enterRelayShell, leaveRelayShell } from "./testing"
 
 let assign: MockInstance<(url: string) => void>
@@ -36,6 +43,8 @@ beforeEach(() => {
   assign = vi.spyOn(appNavigation, "assign").mockImplementation(() => {})
   open = vi.fn(() => null)
   vi.stubGlobal("open", open)
+  sessionStorage.clear()
+  window.history.replaceState(null, "", "/")
   transportCall.mockReset()
 })
 
@@ -126,5 +135,32 @@ describe("app windows inside the Shell", () => {
     await expect(openSettingsWindow("appearance")).rejects.toThrow(/Popup/)
     expect(open).toHaveBeenCalledWith("", "settings-appearance")
     expect(assign).not.toHaveBeenCalled()
+  })
+
+  it("remembers the workspace route across auxiliary sub-pages and returns to it", async () => {
+    window.history.replaceState(null, "", "/workspace?pa=today#top")
+    transportCall.mockResolvedValue({ path: "/settings/appearance" })
+    await openSettingsWindow("appearance")
+    expect(assign).toHaveBeenCalledWith("/settings/appearance")
+
+    // Navigating between auxiliary pages does not overwrite the saved workspace URL.
+    window.history.replaceState(null, "", "/settings/appearance")
+    openAppPath("/commit?folderId=7", "commit-7")
+    expect(assign).toHaveBeenCalledWith("/commit?folderId=7")
+
+    window.history.replaceState(null, "", "/commit?folderId=7")
+    assign.mockClear()
+    await closeCurrentWindow()
+    expect(assign).toHaveBeenCalledWith("/workspace?pa=today#top")
+  })
+
+  it("falls back to /workspace when returning without a stored workspace path", () => {
+    expect(isAuxiliaryAppPathname("/settings/general")).toBe(true)
+    expect(isAuxiliaryAppPathname("/commit")).toBe(true)
+    expect(isAuxiliaryAppPathname("/workspace")).toBe(false)
+
+    window.history.replaceState(null, "", "/settings/general")
+    returnFromInPlaceAppPage()
+    expect(assign).toHaveBeenCalledWith("/workspace")
   })
 })

@@ -9,6 +9,58 @@
 
 import { isRelayEmbedded } from "./embedded"
 
+const IN_PLACE_RETURN_PATH_KEY = "codeg_in_place_return_path"
+
+const AUXILIARY_PATH_PREFIXES = [
+  "/settings",
+  "/commit",
+  "/push",
+  "/merge",
+  "/import-sessions",
+  "/stash",
+  "/project-boot",
+] as const
+
+function normalizeAppPathname(pathname: string): string {
+  const noHtml = pathname.replace(/\/index\.html$/, "").replace(/\.html$/, "")
+  const trimmed = noHtml.replace(/\/+$/, "")
+  return trimmed || "/"
+}
+
+/** Whether `pathname` is one of the auxiliary pages that normally open in a separate window/tab. */
+export function isAuxiliaryAppPathname(pathname: string): boolean {
+  const normalized = normalizeAppPathname(pathname)
+  return AUXILIARY_PATH_PREFIXES.some(
+    (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`)
+  )
+}
+
+function isSavableWorkspacePathname(pathname: string): boolean {
+  const normalized = normalizeAppPathname(pathname)
+  return (
+    normalized !== "/" &&
+    normalized !== "/login" &&
+    !isAuxiliaryAppPathname(normalized)
+  )
+}
+
+function rememberInPlaceReturnPath(destPath: string): void {
+  if (typeof window === "undefined") return
+  try {
+    const dest = new URL(destPath, window.location.href)
+    if (isAuxiliaryAppPathname(dest.pathname)) {
+      if (isSavableWorkspacePathname(window.location.pathname)) {
+        const current = `${window.location.pathname}${window.location.search}${window.location.hash}`
+        sessionStorage.setItem(IN_PLACE_RETURN_PATH_KEY, current)
+      }
+    } else {
+      sessionStorage.removeItem(IN_PLACE_RETURN_PATH_KEY)
+    }
+  } catch {
+    // Ignore storage or URL parsing errors
+  }
+}
+
 /** Where in-place navigation goes; replaceable so tests can watch it (jsdom
  *  can neither navigate nor let `location.assign` be spied on). */
 export const appNavigation = {
@@ -36,6 +88,29 @@ export function opensAppPagesInPlace(): boolean {
 }
 
 /**
+ * Return from an auxiliary page that replaced the workspace in place inside
+ * the relay Shell, restoring the saved workspace URL or `/workspace`.
+ */
+export function returnFromInPlaceAppPage(fallback = "/workspace"): void {
+  let target = fallback
+  if (typeof window !== "undefined") {
+    try {
+      const saved = sessionStorage.getItem(IN_PLACE_RETURN_PATH_KEY)
+      sessionStorage.removeItem(IN_PLACE_RETURN_PATH_KEY)
+      if (saved && isAppPath(saved)) {
+        const parsed = new URL(saved, window.location.href)
+        if (isSavableWorkspacePathname(parsed.pathname)) {
+          target = `${parsed.pathname}${parsed.search}${parsed.hash}`
+        }
+      }
+    } catch {
+      // Fall back to /workspace
+    }
+  }
+  appNavigation.assign(target)
+}
+
+/**
  * Open the app page at `path` in the window named `target` (a new tab for
  * `_blank`) — or, inside the relay Shell, in this frame. An address on another
  * origin is not an app page and always opens as asked.
@@ -49,6 +124,7 @@ export function openAppPath(
   features?: string
 ): Window | null {
   if (opensAppPagesInPlace() && isAppPath(path)) {
+    rememberInPlaceReturnPath(path)
     appNavigation.assign(path)
     return null
   }
