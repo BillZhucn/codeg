@@ -40,9 +40,10 @@ export interface PersistedBrowserTab {
   /** The device the tab shows its page as (`BrowserTabSeed.device`). Written
    *  only for a tablet, a phone or a custom device, for the same reason. */
   device?: EmulatedBrowserDevice
-  /** The conversation that opened this browser tab, when known. Written only
-   *  when set so older persisted records remain valid. */
-  conversationId?: number
+  /** Conversations currently referencing this browser tab in session-file
+   *  mode. Written only when non-empty so older persisted records remain
+   *  valid. */
+  conversationIds?: number[]
 }
 
 const KEY_PREFIX = "browser:tabs:"
@@ -68,22 +69,58 @@ function isWebUrl(url: string): boolean {
   }
 }
 
+function normalizeConversationIds(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const unique = new Set<number>()
+  for (const id of raw) {
+    if (typeof id === "number" && Number.isInteger(id) && id > 0) {
+      unique.add(id)
+    }
+  }
+  if (unique.size === 0) return undefined
+  return [...unique].sort((a, b) => a - b)
+}
+
+/** Sorted conversation IDs currently referencing `tabId` in session-file refs. */
+export function browserTabConversationIds(
+  tabId: string,
+  sessionRefs?: Readonly<Record<string, readonly string[]>>
+): number[] | undefined {
+  if (!sessionRefs) return undefined
+  const unique = new Set<number>()
+  for (const [scope, refs] of Object.entries(sessionRefs)) {
+    if (!scope.startsWith("conv:") || !refs.includes(tabId)) continue
+    const id = Number(scope.slice(5))
+    if (Number.isInteger(id) && id > 0) unique.add(id)
+  }
+  if (unique.size === 0) return undefined
+  return [...unique].sort((a, b) => a - b)
+}
+
+function sameConversationIds(
+  a?: readonly number[],
+  b?: readonly number[]
+): boolean {
+  const la = a?.length ?? 0
+  const lb = b?.length ?? 0
+  if (la !== lb) return false
+  for (let i = 0; i < la; i++) {
+    if (a![i] !== b![i]) return false
+  }
+  return true
+}
+
 /** Accept only what a restorer can act on; everything else is dropped, never
  *  thrown on — a corrupt entry must not take the whole list with it. */
 function sanitize(raw: unknown): PersistedBrowserTab | null {
   if (!raw || typeof raw !== "object") return null
-  const { url, title, folderId, profile, remote, device, conversationId } =
+  const { url, title, folderId, profile, remote, device, conversationIds } =
     raw as Record<string, unknown>
   if (typeof url !== "string" || !isWebUrl(url)) return null
   // A device this build does not know is a desktop: the page comes back,
   // filling the pane.
   const emulated = parseEmulatedBrowserDevice(device)
-  const validConversationId =
-    typeof conversationId === "number" &&
-    Number.isInteger(conversationId) &&
-    conversationId > 0
-      ? conversationId
-      : undefined
+  const validConversationIds = normalizeConversationIds(conversationIds)
   return {
     url,
     title: typeof title === "string" ? title : "",
@@ -94,9 +131,7 @@ function sanitize(raw: unknown): PersistedBrowserTab | null {
     profile: isBrowserProfileId(profile) ? profile : DEFAULT_BROWSER_PROFILE_ID,
     ...(remote === true ? { remote: true as const } : {}),
     ...(emulated ? { device: emulated } : {}),
-    ...(validConversationId != null
-      ? { conversationId: validConversationId }
-      : {}),
+    ...(validConversationIds ? { conversationIds: validConversationIds } : {}),
   }
 }
 
@@ -142,17 +177,22 @@ export function writePersistedBrowserTabs(
     }
     const stored: StoredShape = {
       version: BROWSER_TABS_STORAGE_VERSION,
-      tabs: tabs.map((tab) => ({
-        url: tab.url,
-        title: tab.title,
-        folderId: tab.folderId,
-        profile: tab.profile,
-        ...(tab.remote ? { remote: true as const } : {}),
-        ...(tab.device ? { device: tab.device } : {}),
-        ...(tab.conversationId != null
-          ? { conversationId: tab.conversationId }
-          : {}),
-      })),
+      tabs: tabs.map((tab) => {
+        const validConversationIds = normalizeConversationIds(
+          tab.conversationIds
+        )
+        return {
+          url: tab.url,
+          title: tab.title,
+          folderId: tab.folderId,
+          profile: tab.profile,
+          ...(tab.remote ? { remote: true as const } : {}),
+          ...(tab.device ? { device: tab.device } : {}),
+          ...(validConversationIds
+            ? { conversationIds: validConversationIds }
+            : {}),
+        }
+      }),
     }
     localStorage.setItem(key, JSON.stringify(stored))
   } catch {
@@ -173,7 +213,8 @@ export function writePersistedBrowserTabs(
  */
 export function snapshotBrowserTabs(
   fileTabs: readonly FileWorkspaceTab[],
-  stateOf: (workspaceTabId: string) => BrowserTabState | null
+  stateOf: (workspaceTabId: string) => BrowserTabState | null,
+  sessionRefs?: Readonly<Record<string, readonly string[]>>
 ): PersistedBrowserTab[] {
   const out: PersistedBrowserTab[] = []
   for (const tab of fileTabs) {
@@ -183,6 +224,7 @@ export function snapshotBrowserTabs(
       (candidate) => candidate && isWebUrl(candidate)
     )
     if (!url) continue
+    const conversationIds = browserTabConversationIds(tab.id, sessionRefs)
     out.push({
       url,
       title: state?.title || tab.title,
@@ -190,9 +232,7 @@ export function snapshotBrowserTabs(
       profile: tab.browser.profile,
       ...(tab.browser.remote ? { remote: true as const } : {}),
       ...(tab.browser.device ? { device: tab.browser.device } : {}),
-      ...(tab.openedByConversationId != null && tab.openedByConversationId > 0
-        ? { conversationId: tab.openedByConversationId }
-        : {}),
+      ...(conversationIds ? { conversationIds } : {}),
     })
   }
   return out
@@ -210,7 +250,7 @@ export function samePersistedBrowserTabs(
       a[i].folderId !== b[i].folderId ||
       a[i].profile !== b[i].profile ||
       a[i].remote !== b[i].remote ||
-      a[i].conversationId !== b[i].conversationId ||
+      !sameConversationIds(a[i].conversationIds, b[i].conversationIds) ||
       !sameBrowserDevice(a[i].device, b[i].device)
     ) {
       return false

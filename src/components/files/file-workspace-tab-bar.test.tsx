@@ -685,4 +685,48 @@ describe("FileWorkspaceTabBar — session groups & quick close", () => {
       { sessionScope: "conv:102" }
     )
   })
+
+  it("passes allScopes when closing the ungrouped group in session mode", async () => {
+    const convA: TabItem = {
+      id: "tab-a",
+      kind: "conversation",
+      conversationId: 101,
+      agentType: "codex",
+      folderId: 1,
+      title: "Session A",
+      isPinned: true,
+    }
+    useTabStore.setState({
+      tabs: [convA],
+      rawTabs: [convA],
+      activeTabId: "tab-a",
+    })
+    const sessionTab = fileTab("/repo/in-a.ts")
+    const orphanTab = fileTab("/repo/canvas-bg.ts")
+    mocks.fileTabs = [sessionTab]
+    mocks.allFileTabs = [sessionTab, orphanTab]
+    useSessionFileTabsStore.setState({
+      enabled: true,
+      fileRefs: {
+        "conv:101": [sessionTab.id],
+      },
+      fileSelection: {
+        "conv:101": sessionTab.id,
+      },
+    })
+
+    renderStrip()
+    await act(async () => {
+      screen.getByTestId("file-tabs-group-trigger").click()
+    })
+
+    const closeGroupButtons = screen.getAllByTestId("close-file-session-group")
+    expect(closeGroupButtons).toHaveLength(2)
+    await act(async () => {
+      closeGroupButtons[1].click()
+    })
+    expect(mocks.closeFileTabsByIds).toHaveBeenCalledWith([orphanTab.id], {
+      allScopes: true,
+    })
+  })
 })

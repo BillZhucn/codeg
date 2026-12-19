@@ -476,8 +476,9 @@ export interface RestorableBrowserTab {
   remote?: boolean
   /** See `BrowserTabSeed.device`. */
   device?: EmulatedBrowserDevice
-  /** The conversation that opened this browser tab, when known. */
-  conversationId?: number
+  /** Conversations currently referencing this browser tab in session-file
+   *  mode, when known. */
+  conversationIds?: number[]
 }
 
 interface WorkspaceViewValue {
@@ -1067,6 +1068,9 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   // dirty-close confirm answered "cancel" would leave a buffer that no scope
   // references, invisible while tabs follow the folder.
   const pendingForgetRef = useRef<Set<string>>(new Set())
+  const pendingBrowserRestoreScopesRef = useRef<Map<string, number[]>>(
+    new Map()
+  )
   const committedMembershipRef = useRef("")
   useLayoutEffect(() => {
     const pending = pendingForgetRef.current
@@ -1102,6 +1106,15 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     )
     for (const tab of fileTabs) {
       if (sessionReferenced.has(tab.id)) continue
+      const restoreConvIds = pendingBrowserRestoreScopesRef.current.get(tab.id)
+      if (restoreConvIds) {
+        pendingBrowserRestoreScopesRef.current.delete(tab.id)
+        for (const convId of restoreConvIds) {
+          sessionStore.addFile(tab.id, `conv:${convId}`, false)
+        }
+        sessionReferenced.add(tab.id)
+        continue
+      }
       if (tab.openedByConversationId != null) {
         sessionStore.addFile(
           tab.id,
@@ -1119,6 +1132,9 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           sessionReferenced.add(tab.id)
         }
       }
+    }
+    for (const id of [...pendingBrowserRestoreScopesRef.current.keys()]) {
+      if (!live.has(id)) pendingBrowserRestoreScopesRef.current.delete(id)
     }
   }, [fileTabs])
   // Turning folder tabs on keeps the file the user is looking at, when the new
@@ -1904,23 +1920,37 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           !remote && browserProfileExists(prefs, entry.profile)
             ? entry.profile
             : DEFAULT_BROWSER_PROFILE_ID
+        const conversationIds = Array.isArray(entry.conversationIds)
+          ? [
+              ...new Set(
+                entry.conversationIds.filter(
+                  (id) =>
+                    typeof id === "number" && Number.isInteger(id) && id > 0
+                )
+              ),
+            ].sort((a, b) => a - b)
+          : []
+        const record: FileWorkspaceTab = {
+          ...browserTabRecord(
+            randomUUID(),
+            entry.url,
+            entry.folderId,
+            null,
+            profile,
+            entry.title,
+            remote,
+            entry.device
+          ),
+          ...(conversationIds.length > 0
+            ? { openedByConversationId: conversationIds[0] }
+            : {}),
+        }
+        if (conversationIds.length > 0) {
+          pendingBrowserRestoreScopesRef.current.set(record.id, conversationIds)
+        }
         candidates.push({
           key: `${remote ? "remote" : profile} ${normalized}`,
-          record: {
-            ...browserTabRecord(
-              randomUUID(),
-              entry.url,
-              entry.folderId,
-              null,
-              profile,
-              entry.title,
-              remote,
-              entry.device
-            ),
-            ...(entry.conversationId != null
-              ? { openedByConversationId: entry.conversationId }
-              : {}),
-          },
+          record,
         })
       }
       if (candidates.length === 0) return

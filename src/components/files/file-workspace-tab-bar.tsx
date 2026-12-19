@@ -893,7 +893,9 @@ function FileTabsSessionPopover({
                       group.tabs.map((item) => item.id),
                       group.sessionScope
                         ? { sessionScope: group.sessionScope }
-                        : undefined
+                        : scopedBySession
+                          ? { allScopes: true }
+                          : undefined
                     )
                   }
                   className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"

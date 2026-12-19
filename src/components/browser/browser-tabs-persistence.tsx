@@ -14,6 +14,7 @@ import {
   getBrowserPrefs,
 } from "@/lib/browser/browser-prefs"
 import {
+  browserTabConversationIds,
   readPersistedBrowserTabs,
   samePersistedBrowserTabs,
   snapshotBrowserTabs,
@@ -25,6 +26,7 @@ import {
   subscribeBrowserTabs,
 } from "@/lib/browser/browser-tab-store"
 import { getCurrentWindowLabel } from "@/lib/browser/window-label"
+import { useSessionFileTabsStore } from "@/stores/session-file-tabs-store"
 
 /** Coalesces a burst of changes (a page load moves URL and title in two
  *  events) into one localStorage write. */
@@ -55,6 +57,7 @@ export function BrowserTabsPersistence() {
   const { restoreBrowserTabs } = useWorkspaceActions()
   const { fileTabs: visibleFileTabs, allFileTabs } = useWorkspaceFileTabs()
   const fileTabs = allFileTabs ?? visibleFileTabs
+  const sessionFileRefs = useSessionFileTabsStore((s) => s.fileRefs)
   const [ready, setReady] = useState(false)
   // Latest-state mirror for the timers below (synced post-commit, like the
   // workspace provider does for its own action callbacks).
@@ -99,12 +102,13 @@ export function BrowserTabsPersistence() {
     () =>
       fileTabs
         .filter((tab) => tab.kind === "browser")
-        .map(
-          (tab) =>
-            `${tab.id}\u0000${tab.browser.profile}\u0000${tab.browser.initialUrl}\u0000${tab.title}\u0000${browserDeviceKey(tab.browser.device)}\u0000${tab.openedByConversationId ?? ""}`
-        )
+        .map((tab) => {
+          const convIds =
+            browserTabConversationIds(tab.id, sessionFileRefs)?.join(",") ?? ""
+          return `${tab.id}\u0000${tab.browser.profile}\u0000${tab.browser.initialUrl}\u0000${tab.title}\u0000${browserDeviceKey(tab.browser.device)}\u0000${convIds}`
+        })
         .join("\u0001"),
-    [fileTabs]
+    [fileTabs, sessionFileRefs]
   )
 
   useEffect(() => {
@@ -113,7 +117,8 @@ export function BrowserTabsPersistence() {
     const save = () => {
       const snapshot = snapshotBrowserTabs(
         fileTabsRef.current,
-        getBrowserTabState
+        getBrowserTabState,
+        useSessionFileTabsStore.getState().fileRefs
       )
       if (
         lastWrittenRef.current &&

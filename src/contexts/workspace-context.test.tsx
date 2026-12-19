@@ -6252,4 +6252,67 @@ describe("WorkspaceProvider files-follow-session", () => {
       "ask:88",
     ])
   })
+
+  it("restores browser tabs into all persisted conversationIds and not unrelated sessions", () => {
+    const tabA: TabItem = {
+      id: "conv-tab-10",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 10,
+      agentType: "codex",
+      title: "Session A",
+      isPinned: true,
+    }
+    const tabB: TabItem = {
+      id: "conv-tab-20",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 20,
+      agentType: "codex",
+      title: "Session B",
+      isPinned: true,
+    }
+    const tabC: TabItem = {
+      id: "conv-tab-30",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 30,
+      agentType: "codex",
+      title: "Session C",
+      isPinned: true,
+    }
+    act(() => {
+      useTabStore.setState({
+        rawTabs: [tabA, tabB, tabC],
+        tabs: [tabA, tabB, tabC],
+        activeTabId: tabA.id,
+      })
+    })
+    const ws = () => scopedWorkspace
+    act(() => {
+      ws().restoreBrowserTabs([
+        {
+          url: "https://shared.example/",
+          title: "Shared",
+          folderId: 1,
+          profile: "default",
+          conversationIds: [20, 30],
+        },
+      ])
+    })
+
+    expect(ws().fileTabs).toHaveLength(0)
+
+    act(() => {
+      useTabStore.setState({ activeTabId: tabB.id })
+    })
+    expect(ws().fileTabs).toHaveLength(1)
+    expect(ws().fileTabs[0]?.kind).toBe("browser")
+
+    act(() => {
+      useTabStore.setState({ activeTabId: tabC.id })
+    })
+    expect(ws().fileTabs).toHaveLength(1)
+    expect(ws().fileTabs[0]?.kind).toBe("browser")
+  })
 })
