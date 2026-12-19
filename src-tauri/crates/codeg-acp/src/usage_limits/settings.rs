@@ -77,5 +77,7 @@ mod tests {
         assert_eq!(parsed.interval_mins, 10);
         // Saved before the status bar summary existed: it shows.
         assert!(parsed.status_bar);
+        // Saved before the Codex public reset tracker existed: it shows.
+        assert!(parsed.codex_reset_tracker);
     }
 }

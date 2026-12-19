@@ -21,7 +21,12 @@ import {
 } from "@/lib/usage-limits/format"
 import { useNow } from "@/lib/usage-limits/use-now"
 import { useUsageViewPrefs } from "@/lib/usage-limits/view-prefs"
+import { useCodexResetStore } from "@/stores/codex-reset-store"
 import { useUsageLimitsStore } from "@/stores/usage-limits-store"
+import {
+  CodexResetTrackerSection,
+  codexResetWaitMs,
+} from "./codex-reset-tracker"
 import { useNotApplicableText } from "./not-applicable"
 import { UsageLimitCard } from "./usage-limit-card"
 import { UsageLimitsSettingsDialog } from "./usage-limits-settings-dialog"
@@ -40,6 +45,9 @@ export function UsageLimitsPanel() {
   const snapshot = useUsageLimitsStore((s) => s.snapshot)
   const watch = useUsageLimitsStore((s) => s.watch)
   const offer = useUsageLimitsStore((s) => s.offer)
+  const codexResetStatus = useCodexResetStore((s) => s.status)
+  const codexResetLoading = useCodexResetStore((s) => s.loading)
+  const fetchCodexReset = useCodexResetStore((s) => s.fetch)
   const readout = useUsageViewPrefs((s) => s.readout)
   const setReadout = useUsageViewPrefs((s) => s.setReadout)
   const { agents } = useAcpAgents()
@@ -48,28 +56,6 @@ export function UsageLimitsPanel() {
   const now = useNow(30_000)
 
   useEffect(() => watch(), [watch])
-
-  // The backend skips a location read too recently (or told to wait), and
-  // answers with nothing changed: when none of the asked-for ones started,
-  // say why and for how long rather than look dead.
-  const refresh = (ids?: string[]) => {
-    usageLimitsRefresh({ ids, manual: true })
-      .then((next) => {
-        offer(next)
-        const asked = next.reports.filter((r) => !ids || ids.includes(r.id))
-        if (asked.length === 0 || asked.some((r) => r.fetching)) return
-        const at = Date.now()
-        const wait = Math.min(...asked.map((r) => refreshWait(r, at)))
-        if (wait <= 0) return
-        const seconds = Math.ceil(wait / 1000)
-        toast.info(
-          seconds < 120
-            ? t("refreshWaitSeconds", { seconds })
-            : t("refreshWaitMinutes", { minutes: Math.ceil(seconds / 60) })
-        )
-      })
-      .catch((error) => toast.error(toErrorMessage(error)))
-  }
 
   // Only agents this window lists, enabled and installed.
   const rows = useMemo(() => {
@@ -83,6 +69,81 @@ export function UsageLimitsPanel() {
     () => (snapshot ? sortReports(snapshot.reports) : []),
     [snapshot]
   )
+  const hasCodex =
+    reports.some((r) => r.source === "codex") ||
+    rows.some((row) => row.agent_type === "codex")
+  const codexResetEnabled = Boolean(
+    snapshot?.settings.enabled &&
+    (snapshot.settings.codex_reset_tracker ?? true) &&
+    hasCodex
+  )
+
+  useEffect(() => {
+    if (!codexResetEnabled) return
+    const refreshIfVisible = () => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        return
+      }
+      void fetchCodexReset(locale, false)
+    }
+    refreshIfVisible()
+    const timer = window.setInterval(refreshIfVisible, 60_000)
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", refreshIfVisible)
+    }
+    return () => {
+      window.clearInterval(timer)
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", refreshIfVisible)
+      }
+    }
+  }, [codexResetEnabled, locale, fetchCodexReset])
+
+  const toastRefreshWait = (waitMs: number) => {
+    if (waitMs <= 0) return
+    const seconds = Math.ceil(waitMs / 1000)
+    toast.info(
+      seconds < 120
+        ? t("refreshWaitSeconds", { seconds })
+        : t("refreshWaitMinutes", { minutes: Math.ceil(seconds / 60) })
+    )
+  }
+
+  const refreshCodexReset = () => {
+    const prev = useCodexResetStore.getState().status
+    const prevKey = prev
+      ? `${prev.fetched_at ?? ""}|${prev.retry_at ?? ""}|${prev.next_read_at ?? ""}`
+      : ""
+    void fetchCodexReset(locale, true).then((next) => {
+      if (!next) return
+      const nextKey = `${next.fetched_at ?? ""}|${next.retry_at ?? ""}|${next.next_read_at ?? ""}`
+      if (prev && nextKey === prevKey) {
+        toastRefreshWait(codexResetWaitMs(next, Date.now()))
+      }
+    })
+  }
+
+  // The backend skips a location read too recently (or told to wait), and
+  // answers with nothing changed: when none of the asked-for ones started,
+  // say why and for how long rather than look dead.
+  const refresh = (ids?: string[]) => {
+    if (!ids && codexResetEnabled) {
+      void fetchCodexReset(locale, true)
+    }
+    usageLimitsRefresh({ ids, manual: true })
+      .then((next) => {
+        offer(next)
+        const asked = next.reports.filter((r) => !ids || ids.includes(r.id))
+        if (asked.length === 0 || asked.some((r) => r.fetching)) return
+        const at = Date.now()
+        const wait = Math.min(...asked.map((r) => refreshWait(r, at)))
+        toastRefreshWait(wait)
+      })
+      .catch((error) => toast.error(toErrorMessage(error)))
+  }
   const without = rows.filter((row) => row.status.kind !== "report")
   const lastUpdate = latestTimestamp(
     ...reports.flatMap((r) => [r.succeeded_at, r.live_at])
@@ -174,10 +235,24 @@ export function UsageLimitsPanel() {
                   readout={readout}
                   now={now}
                   onRefresh={(id) => refresh([id])}
+                  codexReset={
+                    report.source === "codex" && codexResetEnabled
+                      ? codexResetStatus
+                      : null
+                  }
                 />
               ))}
             </div>
           )}
+
+          {codexResetEnabled ? (
+            <CodexResetTrackerSection
+              status={codexResetStatus}
+              loading={codexResetLoading}
+              now={now}
+              onRefresh={refreshCodexReset}
+            />
+          ) : null}
 
           {snapshot.settings.enabled && without.length > 0 ? (
             <NotApplicableList rows={without} describe={notApplicableText} />

@@ -14520,7 +14520,53 @@
     "viewAllLimits": "查看全部額度",
     "composerReset": "{window} · {time} 重置",
     "statusBarTitle": "在狀態列顯示摘要",
-    "statusBarHint": "顯示最緊張的兩個額度視窗。"
+    "statusBarHint": "顯示最緊張的兩個額度視窗。",
+    "codexResetTrackerTitle": "追蹤 Codex 公開重設公告",
+    "codexResetTrackerHint": "從 didcodexreset.com（非官方）唯讀取得公開重設資訊，不傳送任何憑證或帳號資料。",
+    "pacing": {
+      "unitDay": "天",
+      "unitHour": "時",
+      "markerTitle": "時間已過 {elapsed}% · 等速基準 {baseline}%/{unit}",
+      "burnRateDay": "目前 {rate}%/天",
+      "burnRateHour": "目前 {rate}%/時",
+      "budgetPerDay": "每天可用 {rate}%",
+      "budgetPerHour": "每小時可用 {rate}%",
+      "budgetBeforeReset": "重設前共可用 {pct}%",
+      "projectedEarly": "預計提前 {span} 耗盡",
+      "spanDays": "{count} 天",
+      "spanHours": "{count} 小時",
+      "spanMinutes": "{count} 分鐘",
+      "status": {
+        "exhausted": "已耗盡",
+        "idle": "未消耗",
+        "early": "剛重設",
+        "relaxed": "充裕",
+        "on_track": "正常",
+        "fast": "偏快",
+        "too_fast": "過快"
+      }
+    },
+    "codexReset": {
+      "title": "Codex 公開重設追蹤",
+      "unofficialBadge": "非官方",
+      "statusPending": "有待生效排程",
+      "statusRecentGlobal": "24h 內有全域重設",
+      "statusNonePending": "暫無新排程",
+      "refresh": "重新整理公開重設資訊",
+      "nextScheduled": "下次排程",
+      "latestGlobal": "上次全域重設",
+      "latestBanked": "上次重設卡",
+      "noScheduled": "暫無待生效的公開重設排程。",
+      "noRecord": "暫無紀錄。",
+      "typeGlobal": "全域",
+      "typeBanked": "重設卡",
+      "details": "詳情",
+      "source": "原文",
+      "unavailable": "取得公開重設資訊失敗：{message}",
+      "disclaimer": "公開公告不等同於個人 5h/7d 視窗；僅發起公開唯讀請求，不傳送任何帳號憑證。",
+      "cardTitle": "公開重設排程",
+      "beforeWeeklyBadge": "早於本週重設"
+    }
   },
   "extensions": {
     "F0": {

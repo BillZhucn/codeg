@@ -14520,7 +14520,53 @@
     "viewAllLimits": "عرض كل الحدود",
     "composerReset": "{window} · يُعاد التعيين في {time}",
     "statusBarTitle": "إظهار ملخص في شريط الحالة",
-    "statusBarHint": "يعرض أضيق نافذتَي حدود."
+    "statusBarHint": "يعرض أضيق نافذتَي حدود.",
+    "codexResetTrackerTitle": "تتبع إعادات التعيين العامة لـ Codex",
+    "codexResetTrackerHint": "حالة للقراءة فقط من didcodexreset.com (غير رسمي). لا يرسل أي بيانات اعتماد أو حساب.",
+    "pacing": {
+      "unitDay": "يوم",
+      "unitHour": "ساعة",
+      "markerTitle": "الوقت المنقضي: {elapsed}% · المعدل المتوازن {baseline}%/{unit}",
+      "burnRateDay": "المعدل {rate}%/يوم",
+      "burnRateHour": "المعدل {rate}%/ساعة",
+      "budgetPerDay": "المتاح {rate}%/يوم",
+      "budgetPerHour": "المتاح {rate}%/ساعة",
+      "budgetBeforeReset": "متبقٍ {pct}% قبل التصفير",
+      "projectedEarly": "متوقع النفاد أبكر بـ {span}",
+      "spanDays": "{count} ي",
+      "spanHours": "{count} س",
+      "spanMinutes": "{count} د",
+      "status": {
+        "exhausted": "مستنفد",
+        "idle": "غير مستخدم",
+        "early": "بداية",
+        "relaxed": "مريح",
+        "on_track": "متوازن",
+        "fast": "أسرع قليلاً",
+        "too_fast": "سريع جداً"
+      }
+    },
+    "codexReset": {
+      "title": "متتبع التصفير العام لـ Codex",
+      "unofficialBadge": "غير رسمي",
+      "statusPending": "تصفير مجدول قيد الانتظار",
+      "statusRecentGlobal": "تصفير عام خلال 24 ساعة",
+      "statusNonePending": "لا يوجد جدول قادم",
+      "refresh": "تحديث متتبع التصفير العام",
+      "nextScheduled": "الجدول القادم",
+      "latestGlobal": "آخر تصفير عام",
+      "latestBanked": "آخر تصفير محفوظ",
+      "noScheduled": "لا توجد إعادة تعيين قادمة معلنة.",
+      "noRecord": "لا يوجد سجل بعد.",
+      "typeGlobal": "عام",
+      "typeBanked": "محفوظ",
+      "details": "التفاصيل",
+      "source": "المصدر",
+      "unavailable": "تعذر تحميل معلومات التصفير العام: {message}",
+      "disclaimer": "الإعلانات العامة تختلف عن نوافذ 5h/7d الشخصية. طلبات قراءة فقط بدون إرسال أي بيانات اعتماد.",
+      "cardTitle": "تصفير عام مجدول",
+      "beforeWeeklyBadge": "قبل التصفير الأسبوعي"
+    }
   },
   "extensions": {
     "F0": {
