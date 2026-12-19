@@ -167,6 +167,12 @@ jobs:
       - name: Browser agent typecheck
         run: pnpm browser:agent:types
 
+      - name: Relay Shell bundle check
+        run: pnpm relay:shell:check
+
+      - name: Relay Shell typecheck
+        run: pnpm relay:shell:types
+
       - name: Unit tests (vitest)
         run: pnpm test
 

@@ -3,15 +3,12 @@
 import { Suspense, useCallback, useEffect, useState } from "react"
 import { useSearchParams } from "next/navigation"
 import { useTranslations } from "next-intl"
-const getCurrentWindow = async () => {
-  const m = await import("@tauri-apps/api/window")
-  return m.getCurrentWindow()
-}
 import { Loader2 } from "lucide-react"
 import { MergeWorkspace } from "@/components/merge/merge-workspace"
 import { AppTitleBar } from "@/components/layout/app-title-bar"
 import { AppToaster } from "@/components/ui/app-toaster"
 import { getFolder } from "@/lib/api"
+import { closeCurrentWindow } from "@/lib/platform"
 import type { FolderDetail } from "@/lib/types"
 import { RemoteConnectionGate } from "@/contexts/remote-connection-context"
 
@@ -43,8 +40,7 @@ function MergePageInner() {
 
   const closeWindow = useCallback(async () => {
     try {
-      const win = await getCurrentWindow()
-      await win.close()
+      await closeCurrentWindow()
     } catch (err) {
       console.error("[MergePage] failed to close window:", err)
     }

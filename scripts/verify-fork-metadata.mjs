@@ -33,15 +33,31 @@ function resolveWorkspaceCrates(cargoTomlText) {
     }
   }
 
-  const names = []
+  const crates = []
   for (const dirRel of crateDirs) {
-    const raw = readUtf8NoBom(path.posix.join(dirRel, "Cargo.toml"))
+    const manifestRel = path.posix.join(dirRel, "Cargo.toml")
+    const raw = readUtf8NoBom(manifestRel)
     const pkgSection = raw.match(/\[package\][\s\S]*?(?=\n\[|\s*$)/)
     const nameMatch = pkgSection?.[0].match(/^name\s*=\s*"([^"]+)"/m)
-    assert(nameMatch, `${dirRel}/Cargo.toml missing [package].name`)
-    names.push(nameMatch[1])
+    assert(nameMatch, `${manifestRel} missing [package].name`)
+    const inheritsWorkspaceVersion = /^version\.workspace\s*=\s*true\b/m.test(
+      pkgSection[0]
+    )
+    const explicitVersionMatch = pkgSection[0].match(
+      /^version\s*=\s*"([^"]+)"/m
+    )
+    assert(
+      inheritsWorkspaceVersion !== Boolean(explicitVersionMatch),
+      `${manifestRel} must declare either version.workspace = true or an explicit [package].version`
+    )
+    crates.push({
+      name: nameMatch[1],
+      manifestRel,
+      inheritsWorkspaceVersion,
+      explicitVersion: explicitVersionMatch ? explicitVersionMatch[1] : null,
+    })
   }
-  return names.sort()
+  return crates.sort((a, b) => a.name.localeCompare(b.name))
 }
 
 function fail(message) {
@@ -103,14 +119,17 @@ const WORKSPACE_CRATES = resolveWorkspaceCrates(cargoToml)
 assert(WORKSPACE_CRATES.length > 0, "No workspace crates resolved")
 
 const lockBlocks = cargoLock.split(/\r?\n\r?\n/)
-for (const crateName of WORKSPACE_CRATES) {
+for (const crate of WORKSPACE_CRATES) {
+  const expectedVersion = crate.inheritsWorkspaceVersion
+    ? appVersion
+    : crate.explicitVersion
   const block = lockBlocks.find((b) =>
-    new RegExp(`^name = "${crateName}"$`, "m").test(b)
+    new RegExp(`^name = "${crate.name}"$`, "m").test(b)
   )
-  assert(block, `Cargo.lock missing package entry for ${crateName}`)
+  assert(block, `Cargo.lock missing package entry for ${crate.name}`)
   assert(
-    new RegExp(`^version = "${appVersion}"$`, "m").test(block),
-    `Cargo.lock crate ${crateName} is not at version ${appVersion}`
+    new RegExp(`^version = "${expectedVersion}"$`, "m").test(block),
+    `Cargo.lock crate ${crate.name} is not at expected version ${expectedVersion}`
   )
 }
 

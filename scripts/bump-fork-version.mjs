@@ -5,23 +5,55 @@ import { fileURLToPath } from "node:url"
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 
-const WORKSPACE_CRATES = [
-  "codeg",
-  "codeg-acp",
-  "codeg-base",
-  "codeg-cli",
-  "codeg-computer-helper",
-  "codeg-core",
-  "codeg-db-schema",
-  "codeg-extension",
-  "codeg-harness",
-  "codeg-history",
-  "codeg-macros",
-  "codeg-mcp",
-  "codeg-personal-agent",
-  "codeg-protocol",
-  "codeg-work",
-]
+function resolveProductWorkspaceCrates(cargoTomlText) {
+  const wsMatch = cargoTomlText.match(/\[workspace\][\s\S]*?(?=\n\[|\s*$)/)
+  if (!wsMatch) fail("src-tauri/Cargo.toml missing [workspace] section")
+  const membersMatch = wsMatch[0].match(/members\s*=\s*\[([\s\S]*?)\]/)
+  if (!membersMatch) {
+    fail("src-tauri/Cargo.toml [workspace] missing members array")
+  }
+  const patterns = Array.from(membersMatch[1].matchAll(/"([^"]+)"/g)).map(
+    (m) => m[1]
+  )
+  if (patterns.length === 0) {
+    fail("src-tauri/Cargo.toml workspace members is empty")
+  }
+
+  const crateDirs = new Set()
+  for (const pat of patterns) {
+    if (pat === ".") {
+      crateDirs.add("src-tauri")
+    } else if (pat.endsWith("/*")) {
+      const baseRel = path.posix.join("src-tauri", pat.slice(0, -2))
+      const baseAbs = path.join(ROOT, baseRel)
+      for (const entry of fs.readdirSync(baseAbs, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const manifestRel = path.posix.join(baseRel, entry.name, "Cargo.toml")
+        if (fs.existsSync(path.join(ROOT, manifestRel))) {
+          crateDirs.add(path.posix.join(baseRel, entry.name))
+        }
+      }
+    } else {
+      crateDirs.add(path.posix.join("src-tauri", pat))
+    }
+  }
+
+  const names = []
+  for (const dirRel of crateDirs) {
+    const manifestRel = path.posix.join(dirRel, "Cargo.toml")
+    const raw = readUtf8NoBom(manifestRel)
+    const pkgSection = raw.match(/\[package\][\s\S]*?(?=\n\[|\s*$)/)
+    const nameMatch = pkgSection?.[0].match(/^name\s*=\s*"([^"]+)"/m)
+    if (!nameMatch) fail(`${manifestRel} missing [package].name`)
+    if (/^version\.workspace\s*=\s*true\b/m.test(pkgSection[0])) {
+      names.push(nameMatch[1])
+    }
+  }
+  if (names.length === 0) {
+    fail("No workspace-versioned crates resolved from src-tauri/Cargo.toml")
+  }
+  return names.sort()
+}
 
 const VERSION_RE = /^\d+\.\d+\.\d+(-rc\.\d+)?$/
 
@@ -162,9 +194,11 @@ function updateCargoToml(version) {
 }
 
 function updateCargoLock(version) {
+  const cargoToml = readUtf8NoBom("src-tauri/Cargo.toml")
+  const workspaceCrates = resolveProductWorkspaceCrates(cargoToml)
   const relPath = "src-tauri/Cargo.lock"
   let content = readUtf8NoBom(relPath)
-  for (const crateName of WORKSPACE_CRATES) {
+  for (const crateName of workspaceCrates) {
     const escaped = crateName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
     const re = new RegExp(
       `(\\[\\[package\\]\\]\\r?\\nname = "${escaped}"\\r?\\nversion = )"([^"]+)"`,

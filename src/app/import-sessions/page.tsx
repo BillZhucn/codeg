@@ -7,7 +7,7 @@ import { AppTitleBar } from "@/components/layout/app-title-bar"
 import { AppToaster } from "@/components/ui/app-toaster"
 import { ImportSessionsWindow } from "@/components/import-sessions/import-sessions-window"
 import { RemoteConnectionGate } from "@/contexts/remote-connection-context"
-import { isDesktop } from "@/lib/platform"
+import { closeCurrentWindow } from "@/lib/platform"
 
 const TOAST_DURATION_MS = 6000
 
@@ -17,16 +17,11 @@ function ImportSessionsPageInner() {
   const focusPath = searchParams.get("focusPath")
 
   const closeWindow = useCallback(async () => {
-    if (isDesktop()) {
-      try {
-        const { getCurrentWindow } = await import("@tauri-apps/api/window")
-        await getCurrentWindow().close()
-        return
-      } catch (err) {
-        console.error("[ImportSessionsPage] failed to close window:", err)
-      }
+    try {
+      await closeCurrentWindow()
+    } catch (err) {
+      console.error("[ImportSessionsPage] failed to close window:", err)
     }
-    window.close()
   }, [])
 
   useEffect(() => {

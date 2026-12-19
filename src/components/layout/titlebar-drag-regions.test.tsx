@@ -1,10 +1,12 @@
-import { render, screen } from "@testing-library/react"
+import { fireEvent, render, screen } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import type { ReactNode } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
 import type { TabItem as TabItemData } from "@/contexts/tab-context"
+import { appNavigation } from "@/lib/relay/open-app-path"
+import { enterRelayShell, leaveRelayShell } from "@/lib/relay/testing"
 import { isWindowDragPress } from "@/lib/window-drag-region"
 
 const h = vi.hoisted(() => ({
@@ -224,7 +226,9 @@ describe("Top-bar window drag regions", () => {
   })
 
   afterEach(() => {
+    leaveRelayShell()
     delete tauri.__TAURI_INTERNALS__
+    vi.restoreAllMocks()
   })
 
   it("keeps LeftEdgeChrome padding and button gaps draggable while buttons stay clickable", () => {
@@ -266,6 +270,21 @@ describe("Top-bar window drag regions", () => {
 
     expect(isWindowDragPress(composedPathOf(leftFiller))).toBe(true)
     expect(isWindowDragPress(composedPathOf(menuBtn))).toBe(false)
+  })
+
+  it("renders a relay in-place close control on AppTitleBar when embedded in the Shell", () => {
+    delete tauri.__TAURI_INTERNALS__
+    enterRelayShell(null)
+    const assign = vi
+      .spyOn(appNavigation, "assign")
+      .mockImplementation(() => {})
+    sessionStorage.setItem("codeg_in_place_return_path", "/workspace?pa=today")
+
+    renderWithIntl(<AppTitleBar center={<span>Settings</span>} />)
+    const closeBtn = screen.getByRole("button", { name: "Close window" })
+    fireEvent.click(closeBtn)
+
+    expect(assign).toHaveBeenCalledWith("/workspace?pa=today")
   })
 
   it("keeps WorkbenchPageTitle container and static heading draggable while back button is clickable", () => {

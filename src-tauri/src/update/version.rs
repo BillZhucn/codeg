@@ -26,7 +26,7 @@ pub const RELEASE_DOWNLOAD_BASE: &str =
 /// Synced upstream `spacering-net/codeg` release tag (without `v`).
 /// Comparing upstream's latest release against this base catches both upstream
 /// hotfixes (e.g. `v0.54.1`) and new minor/major versions (e.g. `v0.55.0`).
-pub const FORK_UPSTREAM_BASE_VERSION: &str = "0.55.0";
+pub const FORK_UPSTREAM_BASE_VERSION: &str = "0.56.0";
 
 pub const FORK_RELEASES_API_URL: &str =
     "https://api.github.com/repos/BillZhucn/codeg/releases/latest";

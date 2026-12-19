@@ -1,8 +1,15 @@
 "use client"
 
 import type { ReactNode } from "react"
+import { X } from "lucide-react"
+import { useTranslations } from "next-intl"
+import { Button } from "@/components/ui/button"
 import { usePlatform } from "@/hooks/use-platform"
 import { useIsMobile } from "@/hooks/use-mobile"
+import {
+  opensAppPagesInPlace,
+  returnFromInPlaceAppPage,
+} from "@/lib/relay/open-app-path"
 import { cn } from "@/lib/utils"
 import { WindowControls } from "./window-controls"
 
@@ -13,6 +20,24 @@ interface AppTitleBarProps {
   className?: string
   rowClassName?: string
   showWindowControls?: boolean
+}
+
+function InPlaceCloseButton() {
+  const t = useTranslations("Folder.windowControls")
+  const label = t("closeWindow")
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      className="h-7 w-7"
+      aria-label={label}
+      title={label}
+      onClick={() => returnFromInPlaceAppPage()}
+    >
+      <X className="h-4 w-4" />
+    </Button>
+  )
 }
 
 export function AppTitleBar({
@@ -28,6 +53,8 @@ export function AppTitleBar({
   const isDesktopRuntime =
     typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
   const hasDesktopWindowChrome = showWindowControls && isDesktopRuntime
+  const showsInPlaceClose =
+    showWindowControls && !isDesktopRuntime && opensAppPagesInPlace()
   // Windows and Linux both render custom controls on the right (macOS keeps
   // native traffic lights on the left via the overlay title bar).
   const usesRightControls = (isWindows || isLinux) && hasDesktopWindowChrome
@@ -62,15 +89,16 @@ export function AppTitleBar({
         >
           {left}
         </div>
-        {right ? (
+        {right || showsInPlaceClose ? (
           <div
             data-tauri-drag-region
             className={cn(
-              "ml-auto flex h-full shrink-0 items-center",
+              "ml-auto flex h-full shrink-0 items-center gap-1",
               usesRightControls && "mr-4"
             )}
           >
             {right}
+            {showsInPlaceClose ? <InPlaceCloseButton /> : null}
           </div>
         ) : null}
       </div>
