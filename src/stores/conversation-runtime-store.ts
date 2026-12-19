@@ -2792,8 +2792,10 @@ function withPromptMarks(
 /**
  * Show `blocks` (a rewritten prompt's approved display copy) in place of the
  * live copy of user turn `id` (plan deltas D46). Only the turns this client
- * holds in memory: a persisted turn already is what the agent got. The very
- * same object when nothing differs.
+ * holds in memory: a persisted turn already is what the agent got. Clears
+ * stale client-only `wire_prompt_text` / `wire_prompt_resources` because
+ * `blocks` already carry the backend's projected copy
+ * (`user_blocks_from_prompt`). The very same object when nothing differs.
  */
 function withRewrittenUserTurn(
   session: ConversationRuntimeSession,
@@ -2805,9 +2807,15 @@ function withRewrittenUserTurn(
     let changed = false
     const next = turns.map((turn) => {
       if (turn.id !== id || turn.role !== "user") return turn
-      if (userTurnContentKey(turn) === key) return turn
+      const hasWirePromptMeta =
+        turn.wire_prompt_text != null || turn.wire_prompt_resources != null
+      if (userTurnContentKey(turn) === key && !hasWirePromptMeta) return turn
       changed = true
-      return { ...turn, blocks }
+      if (!hasWirePromptMeta) return { ...turn, blocks }
+      const nextTurn: MessageTurn = { ...turn, blocks }
+      delete nextTurn.wire_prompt_text
+      delete nextTurn.wire_prompt_resources
+      return nextTurn
     })
     return changed ? next : turns
   }

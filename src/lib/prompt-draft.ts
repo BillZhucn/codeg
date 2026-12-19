@@ -184,10 +184,6 @@ export function normalizePromptTextAndResources(
       const beforeTrimmed = before.trimEnd()
       if (beforeTrimmed.endsWith(ref)) {
         before = beforeTrimmed.slice(0, beforeTrimmed.length - ref.length)
-        const count = standInCounts.get(ref) ?? 0
-        if (count > 0) {
-          standInCounts.set(ref, count - 1)
-        }
       }
       out += before
       cursor = start + match[0].length

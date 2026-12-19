@@ -2719,6 +2719,13 @@ describe("retireLocalTurns on out-of-turn reload", () => {
         `${uri}\n<context ref="${uri}">\nBrowser page snapshot\n</context>`,
       ])
     ).toEqual({ text: uri, resources: [uri] })
+    expect(
+      normalizePromptTextAndResources([
+        `${uri}\n<context ref="${uri}">\n1\n</context>`,
+        uri,
+        `<context ref="${uri}">\n2\n</context>`,
+      ])
+    ).toEqual({ text: "", resources: [uri, uri] })
 
     const initialHistory = [
       makeTurn("turn-0", "user", "first prompt", 0),
@@ -2908,6 +2915,251 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       "acp-bg-1",
       "acp-2-user",
       "acp-2",
+    ])
+  })
+
+  it("retires a rewritten prompt after clearing stale wire_prompt_text and wire_prompt_resources", async () => {
+    const uri = "https://example.com/page"
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const imgBlock = {
+      type: "image" as const,
+      data: "iVBORw0KGgo=",
+      mime_type: "image/png",
+      uri: null,
+    }
+    const localPrompt: MessageTurn = {
+      id: "opt-rw-1",
+      role: "user",
+      blocks: [imgBlock, { type: "text", text: "Attached 1 attachment" }],
+      timestamp: new Date(1_700_000_002_000).toISOString(),
+      wire_prompt_text: "",
+      wire_prompt_resources: [uri],
+    }
+    const rewrittenTurn: MessageTurn = {
+      id: "opt-rw-1",
+      role: "user",
+      blocks: [
+        imgBlock,
+        { type: "text", text: "rewritten prompt from extension" },
+      ],
+      timestamp: localPrompt.timestamp,
+    }
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns: [],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: false,
+    })
+
+    actions().appendOptimisticTurn(CID, localPrompt, localPrompt.id)
+    actions().appendViewerUserTurn(CID, rewrittenTurn, {
+      rewrite: { sendId: "sr-1", extensions: ["acme.board"] },
+    })
+
+    const afterRewrite = useConversationRuntimeStore.getState()
+    const storedOpt = session()?.optimisticTurns[0]
+    expect(storedOpt?.blocks).toEqual(rewrittenTurn.blocks)
+    expect(storedOpt?.wire_prompt_text).toBeUndefined()
+    expect(storedOpt?.wire_prompt_resources).toBeUndefined()
+
+    // Repeated rewrite echo is strictly idempotent once stale metadata is gone.
+    actions().appendViewerUserTurn(CID, rewrittenTurn, {
+      rewrite: { sendId: "sr-1", extensions: ["acme.board"] },
+    })
+    expect(useConversationRuntimeStore.getState()).toBe(afterRewrite)
+
+    actions().completeTurn(CID, {
+      id: "live-rw-1",
+      role: "assistant",
+      content: [{ type: "text", text: "rewritten reply" }],
+      startedAt: 1_700_000_003_000,
+    })
+    actions().markOutOfTurnContent(CID)
+
+    const persistedRewritten: MessageTurn = {
+      id: "acp-rw-user",
+      role: "user",
+      blocks: [
+        { type: "text", text: "rewritten prompt from extension" },
+        imgBlock,
+      ],
+      timestamp: localPrompt.timestamp,
+    }
+    mockGet.mockResolvedValueOnce(
+      detailWithTurns(
+        [
+          ...initialHistory,
+          persistedRewritten,
+          makeTurn("acp-rw-1", "assistant", "rewritten reply", 3),
+          makeTurn("acp-bg-1", "assistant", "swarm update", 4),
+        ],
+        {
+          turns_offset: 0,
+          turns_total: 5,
+          prefix_hash: "cbf29ce484222325",
+          in_flight_user_turn_id: null,
+        }
+      )
+    )
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "acp-rw-user",
+      "acp-rw-1",
+      "acp-bg-1",
+    ])
+  })
+
+  it("clears stale wire metadata on replacesCopy even when visible blocks match and reanchors mid-fetch", async () => {
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    // Visible blocks already equal the replacement copy, while wire_prompt_text
+    // stayed stale. replacesCopy must still strip the stale metadata.
+    const localHeld: MessageTurn = {
+      id: "opt-held-1",
+      role: "user",
+      blocks: [{ type: "text", text: "held display copy" }],
+      timestamp: new Date(1_700_000_002_000).toISOString(),
+      wire_prompt_text: "stale original wire text",
+      wire_prompt_resources: ["https://example.com/stale"],
+    }
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns: [
+        localHeld,
+        makeTurn("live-held-1", "assistant", "held reply", 3),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+
+    actions().appendViewerUserTurn(
+      CID,
+      {
+        id: "opt-held-1",
+        role: "user",
+        blocks: [{ type: "text", text: "held display copy" }],
+        timestamp: localHeld.timestamp,
+      },
+      { replacesCopy: true }
+    )
+    expect(session()?.localTurns[0]?.wire_prompt_text).toBeUndefined()
+    expect(session()?.localTurns[0]?.wire_prompt_resources).toBeUndefined()
+
+    // Mid-fetch rewrite tail re-anchoring: second optimistic prompt carries
+    // stale wire metadata, gets rewritten before the first reload resolves,
+    // anchors at index 5, then retires cleanly on the next reload.
+    let resolveFirst: (detail: DbConversationDetail) => void = () => {}
+    mockGet.mockImplementationOnce(
+      () =>
+        new Promise<DbConversationDetail>((resolve) => {
+          resolveFirst = resolve
+        })
+    )
+    const firstRequest = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    const midFetchOriginal: MessageTurn = {
+      id: "opt-rw-2",
+      role: "user",
+      blocks: [{ type: "text", text: "Attached 1 attachment" }],
+      timestamp: new Date(1_700_000_004_000).toISOString(),
+      wire_prompt_text: "",
+      wire_prompt_resources: ["https://example.com/old"],
+    }
+    const midFetchRewritten: MessageTurn = {
+      id: "opt-rw-2",
+      role: "user",
+      blocks: [{ type: "text", text: "rewritten mid-fetch prompt" }],
+      timestamp: midFetchOriginal.timestamp,
+    }
+    actions().appendOptimisticTurn(CID, midFetchOriginal, "tok-rw-2")
+    actions().appendViewerUserTurn(CID, midFetchRewritten, {
+      rewrite: { sendId: "sr-2", extensions: ["acme.board"] },
+    })
+    actions().completeTurn(CID, {
+      id: "live-rw-2",
+      role: "assistant",
+      content: [{ type: "text", text: "mid-fetch reply" }],
+      startedAt: 1_700_000_005_000,
+    })
+
+    const firstDiskTurns = [
+      ...initialHistory,
+      makeTurn("acp-held-user", "user", "held display copy", 2),
+      makeTurn("acp-held-1", "assistant", "held reply", 3),
+      makeTurn("acp-bg-1", "assistant", "background update", 3.5),
+      makeTurn("acp-rw-2-user", "user", "rewritten mid-fetch prompt", 4),
+    ]
+    resolveFirst(
+      detailWithTurns(firstDiskTurns, {
+        turns_offset: 0,
+        turns_total: 6,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      })
+    )
+    await firstRequest
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-rw-2",
+      "live-42-live-rw-2",
+    ])
+    expect(session()?.batchBoundaryIndex).toBe(5)
+
+    actions().markOutOfTurnContent(CID)
+    mockGet.mockResolvedValueOnce(
+      detailWithTurns(
+        [
+          ...firstDiskTurns,
+          makeTurn("acp-rw-2", "assistant", "mid-fetch reply", 5),
+        ],
+        {
+          turns_offset: 0,
+          turns_total: 7,
+          prefix_hash: "cbf29ce484222325",
+          in_flight_user_turn_id: null,
+        }
+      )
+    )
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(session()?.localTurns).toEqual([])
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "acp-held-user",
+      "acp-held-1",
+      "acp-bg-1",
+      "acp-rw-2-user",
+      "acp-rw-2",
     ])
   })
 })
