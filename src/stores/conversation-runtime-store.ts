@@ -4589,75 +4589,28 @@ function holdsUnseenTurnReply(
 }
 
 /**
- * Whether `detail` covers every round in `localTurns`.
- *
- * Delegates to `holdsUnseenTurnReply` when the trailing local turn is a reply.
- * When `localTurns` instead ends on a reply-less `user` turn (e.g. a prompt
- * cancelled before any assistant output arrived, which `COMPLETE_TURN` still
- * promotes), the flushed transcript may legitimately end on that prompt, so
- * only prompt coverage up to `end` is required.
+ * Shared content-aware round matcher comparing `localTurns` in order against
+ * `turns[rangeStart..end)`. Uses prompt content keys and reply presence so an
+ * unrelated persisted prompt (e.g. a cron/background prompt) or an ambiguous
+ * duplicate prompt (e.g. `"continue"`) cannot falsely cover an unpersisted
+ * cancelled prompt.
  */
-function holdsCoveredLocalTurns(
-  detail: DbConversationDetail,
-  batchBoundaryIndex: number | null,
+function matchCoveredLocalRounds(
+  turns: MessageTurn[],
+  rangeStart: number,
+  end: number,
   localTurns: MessageTurn[]
-): boolean {
-  if (localTurns.length === 0) return true
-  if (localTurns[localTurns.length - 1].role !== "user") {
-    return holdsUnseenTurnReply(detail, batchBoundaryIndex, localTurns)
-  }
-  const turns = detail.turns
-  const inFlightId = detail.in_flight_user_turn_id ?? null
-  const end =
-    inFlightId === null
-      ? turns.length
-      : turns.findIndex((t) => t.role === "user" && t.id === inFlightId)
-  if (end <= 0) return false
-  const prompts = localTurns.filter((t) => t.role === "user")
-  const lastPrompt = prompts[prompts.length - 1]
-  if (!lastPrompt) return true
-  const start =
-    batchBoundaryIndex === null
-      ? -1
-      : batchBoundaryIndex - turnsOffsetOf(detail)
-  if (start >= 0) {
-    let onDisk = 0
-    for (let i = start; i < end; i++) {
-      if (turns[i].role === "user") onDisk++
-    }
-    return onDisk >= prompts.length
-  }
-  for (let i = end - 1; i >= 0; i--) {
-    if (turns[i].role !== "user") continue
-    return userTurnContentKey(turns[i]) === userTurnContentKey(lastPrompt)
-  }
-  return false
-}
-
-/**
- * IDs of the rounds in `localTurns` whose prompt (and reply, when present) can
- * be matched in order against `detail.turns` after `batchBoundaryIndex`.
- * Used on retry exhaustion when accepting a non-empty refreshed detail so
- * persisted rounds are retired without deleting an unpersisted turn (e.g. a
- * reply-less cancelled prompt) or duplicating an already-persisted later round.
- */
-function coveredLocalTurnIds(
-  detail: DbConversationDetail,
-  batchBoundaryIndex: number | null,
-  localTurns: MessageTurn[]
-): string[] {
-  if (localTurns.length === 0 || batchBoundaryIndex === null) return []
-  const turns = detail.turns
-  const inFlightId = detail.in_flight_user_turn_id ?? null
-  const end =
-    inFlightId === null
-      ? turns.length
-      : turns.findIndex((t) => t.role === "user" && t.id === inFlightId)
-  const start = batchBoundaryIndex - turnsOffsetOf(detail)
-  if (start < 0 || end <= start) return []
-
+): {
+  retired: string[]
+  firstLocalUserPos: number
+  localRoundCount: number
+  matchedRoundCount: number
+  firstMatchedPos: number
+  lastMatchedPersistedIdx: number
+  persistedRoundCount: number
+} {
   const persistedUserIndices: number[] = []
-  for (let i = start; i < end; i++) {
+  for (let i = rangeStart; i < end; i++) {
     if (turns[i].role === "user") persistedUserIndices.push(i)
   }
   const persistedRounds = persistedUserIndices.map((pos, idx) => {
@@ -4666,6 +4619,7 @@ function coveredLocalTurnIds(
         ? persistedUserIndices[idx + 1]
         : end
     return {
+      pos,
       key: userTurnContentKey(turns[pos]),
       hasReply: nextPos > pos + 1,
     }
@@ -4681,6 +4635,7 @@ function coveredLocalTurnIds(
         ? localUserIndices[idx + 1]
         : localTurns.length
     return {
+      pos,
       key: userTurnContentKey(localTurns[pos]),
       hasReply: nextPos > pos + 1,
       ids: localTurns.slice(pos, nextPos).map((t) => t.id),
@@ -4709,6 +4664,9 @@ function coveredLocalTurnIds(
 
   const retired: string[] = []
   let pCursor = 0
+  let matchedRoundCount = 0
+  let firstMatchedPos = -1
+  let lastMatchedPersistedIdx = -1
   for (const local of localRounds) {
     const ambiguous =
       (localKeyCounts.get(local.key) ?? 0) >
@@ -4735,10 +4693,100 @@ function coveredLocalTurnIds(
     }
     if (matchedIdx !== -1) {
       retired.push(...local.ids)
+      if (firstMatchedPos === -1) {
+        firstMatchedPos = persistedRounds[matchedIdx].pos
+      }
+      lastMatchedPersistedIdx = matchedIdx
+      matchedRoundCount += 1
       pCursor = matchedIdx + 1
     }
   }
-  return retired
+  return {
+    retired,
+    firstLocalUserPos: localUserIndices[0] ?? -1,
+    localRoundCount: localRounds.length,
+    matchedRoundCount,
+    firstMatchedPos,
+    lastMatchedPersistedIdx,
+    persistedRoundCount: persistedRounds.length,
+  }
+}
+
+/**
+ * Whether `detail` covers every round in `localTurns`.
+ *
+ * Uses `matchCoveredLocalRounds` whenever `localTurns` holds prompts so every
+ * local prompt (and reply, when present) must match an actual persisted round
+ * in order — preventing an unrelated background/cron prompt from covering an
+ * unpersisted cancelled prompt on the fast path. Prompt-less `localTurns`
+ * (e.g. a viewer reply promoted mid-turn) fall back to checking for a
+ * trailing non-user turn before `end`.
+ */
+function holdsCoveredLocalTurns(
+  detail: DbConversationDetail,
+  batchBoundaryIndex: number | null,
+  localTurns: MessageTurn[]
+): boolean {
+  if (localTurns.length === 0) return true
+  const turns = detail.turns
+  const inFlightId = detail.in_flight_user_turn_id ?? null
+  const end =
+    inFlightId === null
+      ? turns.length
+      : turns.findIndex((t) => t.role === "user" && t.id === inFlightId)
+  const start =
+    batchBoundaryIndex === null
+      ? -1
+      : batchBoundaryIndex - turnsOffsetOf(detail)
+  if (end <= 0 || (start >= 0 && end <= start)) return false
+
+  const rangeStart = start >= 0 ? start : 0
+  const match = matchCoveredLocalRounds(turns, rangeStart, end, localTurns)
+  if (match.localRoundCount === 0) {
+    return turns[end - 1].role !== "user"
+  }
+  if (match.matchedRoundCount !== match.localRoundCount) return false
+  if (match.firstLocalUserPos > 0) {
+    if (
+      match.firstMatchedPos <= rangeStart ||
+      !turns
+        .slice(rangeStart, match.firstMatchedPos)
+        .some((t) => t.role !== "user")
+    ) {
+      return false
+    }
+  }
+  if (
+    start < 0 &&
+    match.lastMatchedPersistedIdx !== match.persistedRoundCount - 1
+  ) {
+    return false
+  }
+  return true
+}
+
+/**
+ * IDs of the rounds in `localTurns` whose prompt (and reply, when present) can
+ * be matched in order against `detail.turns` after `batchBoundaryIndex`.
+ * Used on retry exhaustion when accepting a non-empty refreshed detail so
+ * persisted rounds are retired without deleting an unpersisted turn (e.g. a
+ * reply-less cancelled prompt) or duplicating an already-persisted later round.
+ */
+function coveredLocalTurnIds(
+  detail: DbConversationDetail,
+  batchBoundaryIndex: number | null,
+  localTurns: MessageTurn[]
+): string[] {
+  if (localTurns.length === 0 || batchBoundaryIndex === null) return []
+  const turns = detail.turns
+  const inFlightId = detail.in_flight_user_turn_id ?? null
+  const end =
+    inFlightId === null
+      ? turns.length
+      : turns.findIndex((t) => t.role === "user" && t.id === inFlightId)
+  const start = batchBoundaryIndex - turnsOffsetOf(detail)
+  if (start < 0 || end <= start) return []
+  return matchCoveredLocalRounds(turns, start, end, localTurns).retired
 }
 
 function holdsExactlyTurns(
