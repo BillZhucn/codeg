@@ -4103,7 +4103,14 @@
         "saveRuleSuccessProject": "Regra salva para este projeto (ativa imediatamente)",
         "saveRuleSessionNote": "Aplica imediatamente em memória apenas para esta sessão e limpa ao desconectar.",
         "saveRuleProjectNote": "Salva no banco do Codeg para este workspace e aplicada imediatamente sem reiniciar.",
-        "saveRuleSuccessWithRestart": "Regra salva em Antigravity settings.json (reinicie {count} sessão(ões) ativa(s) para aplicar)"
+        "saveRuleSuccessWithRestart": "Regra salva em Antigravity settings.json (reinicie {count} sessão(ões) ativa(s) para aplicar)",
+        "rejectWithNoteToggle": "Rejeitar com nota",
+        "rejectWithNoteQuoteHeader": "Solicitação de permissão rejeitada",
+        "rejectWithNoteIncludeContext": "Incluir esta solicitação",
+        "rejectWithNotePlaceholder": "Explique por que rejeitou ou diga ao agente o que fazer em vez disso…",
+        "rejectWithNoteHint": "Rejeita uma vez e envia sua nota ao agente",
+        "rejectWithNoteCancel": "Cancelar",
+        "rejectWithNoteSend": "Rejeitar e enviar"
       },
       "questionDialog": {
         "title": "O agente está fazendo uma pergunta",

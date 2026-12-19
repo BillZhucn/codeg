@@ -129,11 +129,12 @@ import {
   shouldQueueDirectSend,
   shouldRejectDuplicateCreate,
 } from "@/lib/queue-flush"
-import { TurnBusyError } from "@/lib/turn-busy"
+import { isNoActiveTurnRejection, TurnBusyError } from "@/lib/turn-busy"
 import { deliverQueuedSteer } from "@/lib/queued-steer"
 import {
   deniedDraftBlocks,
   draftFromDisplayCopy,
+  heldPromptOf,
   PromptDeniedError,
   type HeldPrompt,
 } from "@/lib/extensions/acp-compat"
@@ -917,6 +918,7 @@ const ConversationTabView = memo(function ConversationTabView({
     handleSetConfigOption,
     handleCancel,
     handleRespondPermission,
+    handleRespondPermissionAsync,
     admitting,
     sendsPending,
   } = useConnectionLifecycle({
@@ -3485,6 +3487,69 @@ const ConversationTabView = memo(function ConversationTabView({
     [feedbackSteer]
   )
 
+  const handleRejectPermissionWithNote = useCallback(
+    async (requestId: string, optionId: string, message: string) => {
+      await handleRespondPermissionAsync(requestId, optionId)
+      const trimmed = message.trim()
+      if (!trimmed) return
+
+      const enqueueRejectionNote = (text: string, held?: HeldPrompt | null) => {
+        const modeId = selectedModeIdRef.current
+        if (held) {
+          mqEnqueue(draftFromDisplayCopy(held.display), modeId, {
+            promptHandle: held.handle,
+          })
+        } else {
+          mqEnqueue(
+            { blocks: [{ type: "text", text }], displayText: text },
+            modeId
+          )
+        }
+        toast.info(tCmp("steerQueuedInstead"))
+      }
+
+      if (
+        feedback.featureEnabled &&
+        feedback.steerAvailable &&
+        feedback.channel === "native" &&
+        connStatusRef.current === "prompting" &&
+        trimmed.length <= 4000
+      ) {
+        try {
+          await feedbackSteer(trimmed)
+          return
+        } catch (err: unknown) {
+          if (err instanceof PromptDeniedError) {
+            if (!err.cancelled) {
+              toast.error(tExt("steerDenied"), { description: err.reason })
+            }
+            handBackToComposer([{ type: "text", text: trimmed }])
+            return
+          }
+          if (isNoActiveTurnRejection(err)) {
+            enqueueRejectionNote(trimmed, heldPromptOf(err))
+            return
+          }
+          enqueueRejectionNote(trimmed)
+          return
+        }
+      }
+
+      enqueueRejectionNote(trimmed)
+    },
+    [
+      handleRespondPermissionAsync,
+      mqEnqueue,
+      tCmp,
+      feedback.featureEnabled,
+      feedback.steerAvailable,
+      feedback.channel,
+      feedbackSteer,
+      tExt,
+      handBackToComposer,
+    ]
+  )
+
   // Click-to-insert for a queued row: send THAT item into the running turn
   // over the same live-feedback channel the composer's mid-turn dropdown uses.
   // The block/text encoding is the shared `buildSteerPayload` — one call site,
@@ -3591,6 +3656,7 @@ const ConversationTabView = memo(function ConversationTabView({
       onCancel={handleCancel}
       admitting={admitting}
       onRespondPermission={handleRespondPermission}
+      onRejectPermissionWithNote={handleRejectPermissionWithNote}
       onAnswerQuestion={handleAnswerQuestion}
       onAnswerAskQuestion={handleAnswerAskQuestion}
       onAnswerPlanApproval={handleAnswerPlanApproval}

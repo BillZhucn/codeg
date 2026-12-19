@@ -4103,7 +4103,14 @@
         "saveRuleSuccessProject": "Règle enregistrée pour ce projet (active immédiatement)",
         "saveRuleSessionNote": "S'applique immédiatement en mémoire pour cette session et est effacée à la déconnexion.",
         "saveRuleProjectNote": "Enregistrée dans la base Codeg pour cet espace de travail et appliquée sans redémarrer.",
-        "saveRuleSuccessWithRestart": "Règle enregistrée dans Antigravity settings.json (redémarrez {count} session(s) active(s) pour appliquer)"
+        "saveRuleSuccessWithRestart": "Règle enregistrée dans Antigravity settings.json (redémarrez {count} session(s) active(s) pour appliquer)",
+        "rejectWithNoteToggle": "Refuser avec note",
+        "rejectWithNoteQuoteHeader": "Demande d’autorisation refusée",
+        "rejectWithNoteIncludeContext": "Inclure cette demande",
+        "rejectWithNotePlaceholder": "Expliquez votre refus ou indiquez à l’agent quoi faire à la place…",
+        "rejectWithNoteHint": "Refuse une fois et envoie votre note à l’agent",
+        "rejectWithNoteCancel": "Annuler",
+        "rejectWithNoteSend": "Refuser et envoyer"
       },
       "questionDialog": {
         "title": "L'agent pose une question",

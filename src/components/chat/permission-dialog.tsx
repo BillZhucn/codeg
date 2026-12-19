@@ -18,11 +18,13 @@ import {
   Search,
   KeyRound,
   Loader2,
+  MessageSquareText,
 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
+import { Textarea } from "@/components/ui/textarea"
 import {
   Select,
   SelectContent,
@@ -38,9 +40,11 @@ import { acpAntigravityAddPermissionRule } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { copyTextToClipboard } from "@/lib/utils"
 import {
+  buildPermissionRejectionMessage,
   parsePermissionOptionChanges,
   parsePermissionToolCall,
   suggestAntigravityPermissionRules,
+  summarizePermissionRequestForQuote,
   type PermissionChangeScope,
   type PermissionInputField,
   type PermissionOptionChange,
@@ -55,6 +59,11 @@ import type {
 interface PermissionDialogProps {
   permission: PendingPermission | null
   onRespond: (requestId: string, optionId: string) => void
+  onRejectWithNote?: (
+    requestId: string,
+    optionId: string,
+    message: string
+  ) => Promise<void>
   /**
    * Which agent asked. Only used to localise option labels an agent hardcodes
    * in one language (`deepseek-acp` ships Simplified Chinese with no locale
@@ -127,6 +136,7 @@ function PermissionInputFieldList({
 export function PermissionDialog({
   permission,
   onRespond,
+  onRejectWithNote,
   agentType,
   connectionId,
   workspacePath,
@@ -194,6 +204,23 @@ export function PermissionDialog({
     edited: false,
   })
   const [savingRule, setSavingRule] = useState(false)
+  const [rejectNoteState, setRejectNoteState] = useState<{
+    requestId: string
+    open: boolean
+    draft: string
+    includeContext: boolean
+  }>({
+    requestId: "",
+    open: false,
+    draft: "",
+    includeContext: true,
+  })
+  const [submittingRejectNote, setSubmittingRejectNote] = useState(false)
+  const rejectNoteInFlightRef = useRef(false)
+  const quoteSummaryLines = useMemo(
+    () => summarizePermissionRequestForQuote(parsed),
+    [parsed]
+  )
   const [jsonOpenRequestId, setJsonOpenRequestId] = useState<string | null>(
     null
   )
@@ -216,6 +243,16 @@ export function PermissionDialog({
   const commandCopied = copiedCommandRequestId === currentRequestId
   const isCurrentRuleState = ruleState.requestId === currentRequestId
   const ruleDrawerOpen = isCurrentRuleState ? ruleState.open : false
+  const isCurrentRejectNoteState =
+    rejectNoteState.requestId === currentRequestId
+  const rejectDrawerOpen = isCurrentRejectNoteState
+    ? rejectNoteState.open
+    : false
+  const rejectDraft = isCurrentRejectNoteState ? rejectNoteState.draft : ""
+  const rejectIncludeContext = isCurrentRejectNoteState
+    ? rejectNoteState.includeContext
+    : true
+  const controlsBusy = savingRule || submittingRejectNote
   const rawScope: AntigravityPermissionScope = isCurrentRuleState
     ? ruleState.scope
     : defaultScope
@@ -240,6 +277,7 @@ export function PermissionDialog({
     options.find((opt) => opt.kind === "reject_once") ??
     options.find((opt) => opt.kind === "reject_always") ??
     null
+  const canRejectWithNote = Boolean(rejectOption && onRejectWithNote)
   const primarySettleOption =
     ruleBucket === "allow"
       ? allowOption
@@ -321,6 +359,38 @@ export function PermissionDialog({
       toast.error(`${t("saveRuleFailed")}: ${toErrorMessage(error)}`)
     } finally {
       setSavingRule(false)
+    }
+  }
+
+  const handleRejectWithNote = async () => {
+    if (!rejectOption || !onRejectWithNote) return
+    if (rejectNoteInFlightRef.current || savingRule) return
+    const message = buildPermissionRejectionMessage(parsed, rejectDraft, {
+      includeRequestContext: rejectIncludeContext,
+      headerLabel: t("rejectWithNoteQuoteHeader"),
+    })
+    if (!message) return
+    rejectNoteInFlightRef.current = true
+    setSubmittingRejectNote(true)
+    try {
+      await onRejectWithNote(
+        permission.request_id,
+        rejectOption.option_id,
+        message
+      )
+      if (latestRequestIdRef.current === currentRequestId) {
+        setRejectNoteState({
+          requestId: currentRequestId,
+          open: false,
+          draft: "",
+          includeContext: rejectIncludeContext,
+        })
+      }
+    } catch {
+      // Preserve draft and keep drawer open so the user can retry.
+    } finally {
+      rejectNoteInFlightRef.current = false
+      setSubmittingRejectNote(false)
     }
   }
 
@@ -915,6 +985,113 @@ export function PermissionDialog({
         </div>
       )}
 
+      {canRejectWithNote && rejectDrawerOpen && (
+        <div className="mt-3 space-y-2 rounded-lg border border-border/70 bg-muted/30 p-2.5">
+          <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
+              <input
+                checked={rejectIncludeContext}
+                className="h-3.5 w-3.5 rounded border-border accent-primary"
+                disabled={submittingRejectNote}
+                onChange={(e) =>
+                  setRejectNoteState({
+                    requestId: currentRequestId,
+                    open: true,
+                    draft: rejectDraft,
+                    includeContext: e.target.checked,
+                  })
+                }
+                type="checkbox"
+              />
+              <span>{t("rejectWithNoteIncludeContext")}</span>
+            </label>
+            {rejectIncludeContext && quoteSummaryLines.length > 0 && (
+              <span
+                className="min-w-0 flex-1 truncate font-mono opacity-80"
+                title={quoteSummaryLines.join(" · ")}
+              >
+                {quoteSummaryLines.join(" · ")}
+              </span>
+            )}
+          </div>
+          <Textarea
+            autoFocus
+            className="min-h-16 text-xs"
+            disabled={submittingRejectNote}
+            onChange={(e) =>
+              setRejectNoteState({
+                requestId: currentRequestId,
+                open: true,
+                draft: e.target.value,
+                includeContext: rejectIncludeContext,
+              })
+            }
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault()
+                setRejectNoteState({
+                  requestId: currentRequestId,
+                  open: false,
+                  draft: rejectDraft,
+                  includeContext: rejectIncludeContext,
+                })
+                return
+              }
+              if (
+                e.key === "Enter" &&
+                !e.shiftKey &&
+                !e.nativeEvent.isComposing &&
+                e.nativeEvent.keyCode !== 229
+              ) {
+                e.preventDefault()
+                if (rejectDraft.trim() && !submittingRejectNote) {
+                  void handleRejectWithNote()
+                }
+              }
+            }}
+            placeholder={t("rejectWithNotePlaceholder")}
+            rows={2}
+            value={rejectDraft}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-2xs text-muted-foreground">
+              {t("rejectWithNoteHint")}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <Button
+                className="h-7 px-2.5 text-xs"
+                disabled={submittingRejectNote}
+                onClick={() =>
+                  setRejectNoteState({
+                    requestId: currentRequestId,
+                    open: false,
+                    draft: rejectDraft,
+                    includeContext: rejectIncludeContext,
+                  })
+                }
+                size="sm"
+                type="button"
+                variant="ghost"
+              >
+                {t("rejectWithNoteCancel")}
+              </Button>
+              <Button
+                className="h-7 px-2.5 text-xs"
+                disabled={submittingRejectNote || !rejectDraft.trim()}
+                onClick={() => void handleRejectWithNote()}
+                size="sm"
+                type="button"
+              >
+                {submittingRejectNote ? (
+                  <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                ) : null}
+                {t("rejectWithNoteSend")}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* `_meta.permission.defaultToNo` (claude-agent-acp ≥0.77.0) marks an ask
           that "must not be approvable by a stray keystroke". codeg pre-selects
           nothing and binds no key, and the adapter already sends the reject
@@ -931,7 +1108,7 @@ export function PermissionDialog({
               key={opt.option_id}
               variant={emphasized ? "default" : "outline"}
               className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
-              disabled={savingRule}
+              disabled={controlsBusy}
               title={opt.name}
               onClick={() => onRespond(permission.request_id, opt.option_id)}
             >
@@ -939,6 +1116,36 @@ export function PermissionDialog({
             </Button>
           )
         })}
+        {canRejectWithNote && (
+          <Button
+            className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start gap-1.5 rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
+            disabled={controlsBusy}
+            onClick={() => {
+              const nextOpen = !rejectDrawerOpen
+              setRejectNoteState({
+                requestId: currentRequestId,
+                open: nextOpen,
+                draft: rejectDraft,
+                includeContext: rejectIncludeContext,
+              })
+              if (nextOpen && ruleDrawerOpen) {
+                setRuleState({
+                  requestId: currentRequestId,
+                  open: false,
+                  scope: ruleScope,
+                  bucket: ruleBucket,
+                  draft: ruleDraft,
+                  edited: isCurrentRuleState ? ruleState.edited : false,
+                })
+              }
+            }}
+            type="button"
+            variant="outline"
+          >
+            <MessageSquareText className="h-3.5 w-3.5" />
+            {t("rejectWithNoteToggle")}
+          </Button>
+        )}
         {canSaveAntigravityRule &&
           !highRiskGuard &&
           allowOption &&
@@ -947,7 +1154,7 @@ export function PermissionDialog({
               {connectionId ? (
                 <Button
                   className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
-                  disabled={savingRule}
+                  disabled={controlsBusy}
                   onClick={() =>
                     handleSaveRule(allowOption.option_id, {
                       bucket: "allow",
@@ -965,7 +1172,7 @@ export function PermissionDialog({
               {workspacePath ? (
                 <Button
                   className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
-                  disabled={savingRule}
+                  disabled={controlsBusy}
                   onClick={() =>
                     handleSaveRule(allowOption.option_id, {
                       bucket: "allow",
@@ -985,17 +1192,26 @@ export function PermissionDialog({
         {canSaveAntigravityRule && (
           <Button
             className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start gap-1.5 rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
-            disabled={savingRule}
-            onClick={() =>
+            disabled={controlsBusy}
+            onClick={() => {
+              const nextOpen = !ruleDrawerOpen
               setRuleState({
                 requestId: currentRequestId,
-                open: !ruleDrawerOpen,
+                open: nextOpen,
                 scope: ruleScope,
                 bucket: ruleBucket,
                 draft: ruleDraft,
                 edited: isCurrentRuleState ? ruleState.edited : false,
               })
-            }
+              if (nextOpen && rejectDrawerOpen) {
+                setRejectNoteState({
+                  requestId: currentRequestId,
+                  open: false,
+                  draft: rejectDraft,
+                  includeContext: rejectIncludeContext,
+                })
+              }
+            }}
             type="button"
             variant="outline"
           >

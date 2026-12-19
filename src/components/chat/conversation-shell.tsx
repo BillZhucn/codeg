@@ -71,6 +71,11 @@ interface ConversationShellProps {
   /** Pass-through: see `MessageInput.isAdmitting`. */
   admitting?: boolean
   onRespondPermission: (requestId: string, optionId: string) => void
+  onRejectPermissionWithNote?: (
+    requestId: string,
+    optionId: string,
+    message: string
+  ) => Promise<void>
   onAnswerQuestion: (answer: string) => void
   onAnswerAskQuestion: (
     questionId: string,
@@ -192,6 +197,7 @@ export function ConversationShell({
   onCancel,
   admitting = false,
   onRespondPermission,
+  onRejectPermissionWithNote,
   onAnswerQuestion,
   onAnswerAskQuestion,
   onAnswerPlanApproval,
@@ -282,6 +288,7 @@ export function ConversationShell({
               <PermissionDialog
                 permission={pendingPermission}
                 onRespond={onRespondPermission}
+                onRejectWithNote={onRejectPermissionWithNote}
                 agentType={agentType}
                 connectionId={connectionId}
                 workspacePath={defaultPath ?? null}

@@ -32,9 +32,19 @@ vi.mock("@/components/chat/permission-dialog", async () => {
   const { useTranscriptRoot } =
     await import("@/components/ai-elements/markdown-local-image")
   return {
-    PermissionDialog: function PermissionDialog() {
+    PermissionDialog: function PermissionDialog(props: {
+      onRejectWithNote?: unknown
+    }) {
       const root = useTranscriptRoot()
-      return <div data-testid="permission" data-root={String(root)} />
+      return (
+        <div
+          data-testid="permission"
+          data-root={String(root)}
+          data-has-reject-with-note={String(
+            props.onRejectWithNote !== undefined
+          )}
+        />
+      )
     },
   }
 })
@@ -184,10 +194,14 @@ describe("ConversationShell cards below the transcript", () => {
   })
 
   it("aligns PermissionDialog with the chat content column", () => {
+    const onRejectPermissionWithNote = vi.fn().mockResolvedValue(undefined)
     renderShell({
       pendingPermission: { request_id: "p1" } as never,
+      onRejectPermissionWithNote,
     })
-    const wrapper = screen.getByTestId("permission").parentElement
+    const dialog = screen.getByTestId("permission")
+    expect(dialog).toHaveAttribute("data-has-reject-with-note", "true")
+    const wrapper = dialog.parentElement
     expect(wrapper).toHaveClass(
       "mx-auto",
       "w-full",

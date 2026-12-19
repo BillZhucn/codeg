@@ -88,6 +88,15 @@
 
 - **避免沙盒内嵌套 `pwsh`**：Windows 商店/应用别名 `WindowsApps\pwsh.exe`（App Execution Alias）在 Windows 沙盒（Codex / Antigravity）内会被拒绝访问（`The file cannot be accessed by the system`）。因此，**单条原生二进制命令（`git`、`node`、`rg`、`python` 等）应直接调用原二进制，不要在沙盒内额外嵌套 `pwsh` 包装或把多条命令揉进超长 `-Command { ... }` 块**，以免反复触发宿主提权弹窗并破坏前缀免审批匹配。
 - **PowerShell 脚本与 UTF-8 无 BOM**：仅在确实需要运行 PowerShell 脚本时使用 PowerShell 7（`pwsh -NoLogo -NoProfile`），不要调用 Windows PowerShell 5.1（`powershell.exe`）或 `cmd.exe`；读写文件或管道传输非 ASCII 文本时保持 UTF-8 无 BOM（`-Encoding utf8NoBOM`、`[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`、`PYTHONIOENCODING=utf-8`）。
+
+### 5.1 日常命令的前缀可匹配约定
+
+为降低不必要的权限弹窗并让规则推荐更易命中，日常工具调用也应尽量保持单条、无串联、可前缀匹配（注意：这只是合作式交互约定，后端 Rust 的 `strict_single` 守卫保持不变，仍是最终硬安全边界）：
+
+- **一件事一条命令**：不要用 `;`、`&&`、`||` 或 `|` 把多个操作拼成一条命令，宁可拆成两次独立调用。
+- **优先使用工具原生参数**：例如用 `git log -n 20`、`git grep` 或专用检索工具，替代 `git log | Select-Object -First 20`、`Get-ChildItem | Select-String` 等管道组合；尽量传字面量，少用 `$VAR`、`$(...)` 或 `$LASTEXITCODE`。
+- **直接调用目标二进制**：直接运行 `git`、`node`、`pnpm`、`cargo` 等命令本身，不要在非必要时外包 `pwsh -Command`、`env`、`timeout` 等壳层，也避免无谓使用 `git -c`、`git -C`、`cargo --config` 等前置注入/切换参数。
+- **文件读写走专用工具**：优先使用文件读取、编辑与写入工具，避免通过 shell 重定向（`>`、`>>`、`cat`、`Set-Content`）绕行。
 - **宿主进程与当前会话保护**：**严禁智能体强杀正在运行的 `codeg.exe` 进程、严禁在回合进行中断开或移动当前正在执行本任务的宿主会话，也严禁智能体代为触发客户端升级或重启**；用户本人可在确认重要会话空闲后，通过客户端内带活跃会话确认保护的「重启以更新」或手动运行本地构建或下载的安装包完成升级。
 - **沙盒与 GUI 约束**：无论何时**智能体均禁止私自启动 Windows 沙盒或弹出 GUI 窗口**。
 

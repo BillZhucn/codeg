@@ -4103,7 +4103,14 @@
         "saveRuleSuccessProject": "Regel für dieses Projekt gespeichert (sofort aktiv)",
         "saveRuleSessionNote": "Gilt sofort im Speicher nur für diese Sitzung und wird beim Trennen gelöscht.",
         "saveRuleProjectNote": "In der Codeg-Datenbank für diesen Workspace gespeichert und ohne Neustart sofort aktiv.",
-        "saveRuleSuccessWithRestart": "Regel in Antigravity settings.json gespeichert ({count} aktive Sitzung(en) zur Übernahme neu starten)"
+        "saveRuleSuccessWithRestart": "Regel in Antigravity settings.json gespeichert ({count} aktive Sitzung(en) zur Übernahme neu starten)",
+        "rejectWithNoteToggle": "Mit Notiz ablehnen",
+        "rejectWithNoteQuoteHeader": "Abgelehnte Berechtigungsanfrage",
+        "rejectWithNoteIncludeContext": "Diese Anfrage beifügen",
+        "rejectWithNotePlaceholder": "Erkläre den Grund oder sage dem Agenten, wie er vorgehen soll…",
+        "rejectWithNoteHint": "Lehnt einmalig ab und sendet deine Notiz an den Agenten",
+        "rejectWithNoteCancel": "Abbrechen",
+        "rejectWithNoteSend": "Ablehnen & Senden"
       },
       "questionDialog": {
         "title": "Agent stellt eine Frage",

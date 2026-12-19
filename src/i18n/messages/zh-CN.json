@@ -4103,7 +4103,14 @@
         "saveRuleSuccessProject": "已保存到本项目规则（立即生效）",
         "saveRuleSessionNote": "仅在当前会话内存中立即生效，断开会话后自动清除。",
         "saveRuleProjectNote": "保存在 Codeg 本地数据库中，仅对该项目生效且无需重启会话。",
-        "saveRuleSuccessWithRestart": "规则已写入 Antigravity settings.json（需重启 {count} 个运行中的会话生效）"
+        "saveRuleSuccessWithRestart": "规则已写入 Antigravity settings.json（需重启 {count} 个运行中的会话生效）",
+        "rejectWithNoteToggle": "拒绝并说明",
+        "rejectWithNoteQuoteHeader": "已拒绝权限申请",
+        "rejectWithNoteIncludeContext": "附带当前申请内容",
+        "rejectWithNotePlaceholder": "说明拒绝原因，或告诉 Agent 如何调整…",
+        "rejectWithNoteHint": "拒绝本次申请并附带说明发给 Agent",
+        "rejectWithNoteCancel": "取消",
+        "rejectWithNoteSend": "拒绝并发送"
       },
       "questionDialog": {
         "title": "代理正在提问",

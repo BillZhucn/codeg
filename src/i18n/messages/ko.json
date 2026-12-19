@@ -4103,7 +4103,14 @@
         "saveRuleSuccessProject": "이 프로젝트 규칙에 저장됨(즉시 적용)",
         "saveRuleSessionNote": "현재 세션 메모리에만 즉시 적용되며 연결 종료 시 지워집니다.",
         "saveRuleProjectNote": "Codeg 데이터베이스에 저장되며 재시작 없이 이 작업 공간에 즉시 적용됩니다.",
-        "saveRuleSuccessWithRestart": "Antigravity settings.json에 저장되었습니다 (적용하려면 활성 세션 {count}개를 재시작하세요)"
+        "saveRuleSuccessWithRestart": "Antigravity settings.json에 저장되었습니다 (적용하려면 활성 세션 {count}개를 재시작하세요)",
+        "rejectWithNoteToggle": "메모와 함께 거부",
+        "rejectWithNoteQuoteHeader": "거부된 권한 요청",
+        "rejectWithNoteIncludeContext": "이 요청 포함",
+        "rejectWithNotePlaceholder": "거부 이유나 에이전트가 대신 할 작업을 입력하세요…",
+        "rejectWithNoteHint": "한 번 거부하고 메모를 에이전트에게 보냅니다",
+        "rejectWithNoteCancel": "취소",
+        "rejectWithNoteSend": "거부 및 전송"
       },
       "questionDialog": {
         "title": "에이전트가 질문하고 있습니다",

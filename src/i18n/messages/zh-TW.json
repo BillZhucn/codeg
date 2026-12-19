@@ -4103,7 +4103,14 @@
         "saveRuleSuccessProject": "已儲存至本專案規則（立即生效）",
         "saveRuleSessionNote": "僅於目前工作階段記憶體中立即生效，中斷連線後自動清除。",
         "saveRuleProjectNote": "儲存於 Codeg 本機資料庫中，僅對此專案生效且無需重新啟動工作階段。",
-        "saveRuleSuccessWithRestart": "規則已儲存至 Antigravity settings.json（需重啟 {count} 個執行中的工作階段才會生效）"
+        "saveRuleSuccessWithRestart": "規則已儲存至 Antigravity settings.json（需重啟 {count} 個執行中的工作階段才會生效）",
+        "rejectWithNoteToggle": "拒絕並說明",
+        "rejectWithNoteQuoteHeader": "已拒絕權限申請",
+        "rejectWithNoteIncludeContext": "附帶目前申請內容",
+        "rejectWithNotePlaceholder": "說明拒絕原因，或告訴 Agent 如何調整…",
+        "rejectWithNoteHint": "拒絕本次申請並附帶說明發送給 Agent",
+        "rejectWithNoteCancel": "取消",
+        "rejectWithNoteSend": "拒絕並傳送"
       },
       "questionDialog": {
         "title": "代理正在提問",
