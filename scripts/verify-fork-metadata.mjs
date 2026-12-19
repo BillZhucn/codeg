@@ -222,7 +222,21 @@ for (const [file, keys] of localeKeys.entries()) {
   )
 }
 
-// 4. Optional tag parity check (`--tag vX.Y.Z`)
+// 4. Verify AGENTS.md byte budget and extracted maintenance handbook
+const AGENTS_MD_MAX_BYTES = 20 * 1024
+const agentsMd = readUtf8NoBom("AGENTS.md")
+const agentsMdBytes = Buffer.byteLength(agentsMd, "utf8")
+assert(
+  agentsMdBytes <= AGENTS_MD_MAX_BYTES,
+  `AGENTS.md is ${agentsMdBytes} bytes, exceeding ${AGENTS_MD_MAX_BYTES}-byte limit; keep detailed runbooks in docs/fork-maintenance.md`
+)
+readUtf8NoBom("docs/fork-maintenance.md")
+assert(
+  agentsMd.includes("docs/fork-maintenance.md"),
+  "AGENTS.md must reference docs/fork-maintenance.md"
+)
+
+// 5. Optional tag parity check (`--tag vX.Y.Z`)
 const tagFlagIdx = process.argv.indexOf("--tag")
 if (tagFlagIdx !== -1) {
   const tagArg = process.argv[tagFlagIdx + 1]
@@ -235,5 +249,5 @@ if (tagFlagIdx !== -1) {
 }
 
 console.log(
-  `OK: version=${appVersion}, upstreamBase=${upstreamVersion}, ${WORKSPACE_CRATES.length} crates, ${locales.length} locales verified`
+  `OK: version=${appVersion}, upstreamBase=${upstreamVersion}, ${WORKSPACE_CRATES.length} crates, ${locales.length} locales, AGENTS.md=${agentsMdBytes}B verified`
 )

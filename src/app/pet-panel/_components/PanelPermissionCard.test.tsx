@@ -80,4 +80,48 @@ describe("PanelPermissionCard", () => {
     fireEvent.click(allow)
     expect(acpRespondPermission).toHaveBeenCalledTimes(1)
   })
+
+  it("contains and clamps long option labels without horizontal overflow", () => {
+    const longLabel =
+      "Yes, and don't ask again for commands that start with `& $env:LOCALAPPDATA\\Microsoft\\WindowsApps\\pwsh.exe -NoLogo -NoProfile -NonInteractive -Command { ... }`"
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <PanelPermissionCard
+          connectionId="c1"
+          permission={{
+            ...permission,
+            options: [
+              {
+                option_id: "allow-prefix",
+                name: longLabel,
+                kind: "allow_always",
+              },
+              { option_id: "reject", name: "Reject", kind: "reject_once" },
+            ],
+          }}
+        />
+      </NextIntlClientProvider>
+    )
+
+    const button = screen.getByRole("button", { name: longLabel })
+    expect(button).toHaveClass(
+      "max-w-full",
+      "min-w-0",
+      "shrink",
+      "whitespace-normal",
+      "[overflow-wrap:anywhere]"
+    )
+    expect(button).not.toHaveClass("shrink-0", "whitespace-nowrap")
+    expect(button).toHaveAttribute("title", longLabel)
+
+    const labelSpan = button.querySelector("span")!
+    expect(labelSpan).toHaveClass("min-w-0", "line-clamp-2")
+
+    fireEvent.click(button)
+    expect(acpRespondPermission).toHaveBeenCalledWith(
+      "c1",
+      "r1",
+      "allow-prefix"
+    )
+  })
 })
