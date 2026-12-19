@@ -138,6 +138,10 @@ export interface UseConnectionLifecycleReturn {
   ) => void
   handleCancel: () => void
   handleRespondPermission: (requestId: string, optionId: string) => void
+  handleRespondPermissionAsync: (
+    requestId: string,
+    optionId: string
+  ) => Promise<void>
   /**
    * A prompt this surface sent is still being admitted — the extensions'
    * `prompt.before` hooks run before the agent's turn starts, so the
@@ -742,6 +746,14 @@ export function useConnectionLifecycle({
     [connRespondPermission, contextKey, touchActivity]
   )
 
+  const handleRespondPermissionAsync = useCallback(
+    (requestId: string, optionId: string) => {
+      touchActivity(contextKey)
+      return connRespondPermission(requestId, optionId)
+    },
+    [connRespondPermission, contextKey, touchActivity]
+  )
+
   return {
     conn,
     modeLoading,
@@ -753,6 +765,7 @@ export function useConnectionLifecycle({
     handleSetConfigOption,
     handleCancel,
     handleRespondPermission,
+    handleRespondPermissionAsync,
     admitting,
     sendsPending,
   }

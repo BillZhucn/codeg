@@ -1,4 +1,5 @@
 import { liftShellWrapper } from "@/lib/activity/command"
+import { buildQuotedMarkdown } from "@/lib/message-quote"
 import { normalizeToolName } from "@/lib/tool-call-normalization"
 import {
   countUnifiedDiffLineChanges,
@@ -2223,4 +2224,139 @@ export function suggestAntigravityPermissionRule(
   parsed?: ParsedPermissionToolCall
 ): string | null {
   return suggestAntigravityPermissionRules(toolCall, parsed)[0]?.rule ?? null
+}
+
+const MAX_REJECTION_SUMMARY_TOTAL_CHARS = 320
+const MAX_REJECTION_COMMAND_CHARS = 240
+const MAX_REJECTION_CWD_CHARS = 120
+const MAX_REJECTION_FIELD_CHARS = 240
+
+function collapseWhitespaceSingleLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim()
+}
+
+function truncateWithEllipsis(text: string, maxChars: number): string {
+  if (maxChars <= 0) return ""
+  const chars = Array.from(text)
+  if (chars.length <= maxChars) return text
+  if (maxChars === 1) return "…"
+  return `${chars.slice(0, maxChars - 1).join("")}…`
+}
+
+/**
+ * Produce 1–3 compact, single-line summary strings describing a permission
+ * request for quoting inside a "reject with note" message. Avoids raw diffs
+ * and raw JSON dumps, capping the combined length at 320 chars.
+ */
+export function summarizePermissionRequestForQuote(
+  parsed: ParsedPermissionToolCall
+): string[] {
+  const headingRaw = parsed.networkHost
+    ? "Network access"
+    : (parsed.description ?? parsed.title)
+  const heading = collapseWhitespaceSingleLine(headingRaw)
+  const kind = collapseWhitespaceSingleLine(parsed.normalizedKind)
+  const line1 =
+    kind &&
+    kind !== "other" &&
+    heading &&
+    !heading.toLowerCase().includes(kind.toLowerCase())
+      ? `${heading} (${kind})`
+      : heading || kind || "tool"
+
+  const lines: string[] = [line1]
+
+  if (parsed.command) {
+    const cmd = truncateWithEllipsis(
+      collapseWhitespaceSingleLine(parsed.command),
+      MAX_REJECTION_COMMAND_CHARS
+    )
+    if (cmd && cmd.toLowerCase() !== heading.toLowerCase()) lines.push(cmd)
+    if (parsed.cwd) {
+      const cwd = truncateWithEllipsis(
+        collapseWhitespaceSingleLine(parsed.cwd),
+        MAX_REJECTION_CWD_CHARS
+      )
+      if (cwd) lines.push(`cwd: ${cwd}`)
+    }
+  } else if (parsed.fileChanges.length > 0) {
+    const shown = parsed.fileChanges
+      .slice(0, 3)
+      .map((change) => collapseWhitespaceSingleLine(change.path))
+      .filter(Boolean)
+    if (shown.length > 0) {
+      const extra = parsed.fileChanges.length - 3
+      const suffix = extra > 0 ? ` (+${extra} more)` : ""
+      lines.push(`${shown.join(", ")}${suffix}`)
+    }
+  } else if (parsed.networkHost) {
+    lines.push(`host: ${collapseWhitespaceSingleLine(parsed.networkHost)}`)
+  } else if (parsed.url || parsed.query) {
+    if (parsed.url) {
+      lines.push(
+        `url: ${truncateWithEllipsis(collapseWhitespaceSingleLine(parsed.url), MAX_REJECTION_FIELD_CHARS)}`
+      )
+    }
+    if (parsed.query) {
+      lines.push(
+        `query: ${truncateWithEllipsis(collapseWhitespaceSingleLine(parsed.query), MAX_REJECTION_FIELD_CHARS)}`
+      )
+    }
+  } else if (parsed.modeTarget) {
+    lines.push(`mode: ${collapseWhitespaceSingleLine(parsed.modeTarget)}`)
+  } else if (parsed.inputFields.length > 0) {
+    const entries: string[] = []
+    for (const field of parsed.inputFields.slice(0, 3)) {
+      const key = field.path.join(".")
+      const val = collapseWhitespaceSingleLine(field.value)
+      if (!key && !val) continue
+      entries.push(`${key}=${val}`)
+    }
+    if (entries.length > 0) {
+      lines.push(
+        truncateWithEllipsis(entries.join(", "), MAX_REJECTION_FIELD_CHARS)
+      )
+    }
+  }
+
+  const bounded: string[] = []
+  let remaining = MAX_REJECTION_SUMMARY_TOTAL_CHARS
+  for (const rawLine of lines) {
+    const cleaned = collapseWhitespaceSingleLine(rawLine)
+    if (!cleaned || remaining <= 0) continue
+    const sepCost = bounded.length > 0 ? 1 : 0
+    if (remaining <= sepCost) break
+    const room = remaining - sepCost
+    const clipped = truncateWithEllipsis(cleaned, room)
+    bounded.push(clipped)
+    remaining -= sepCost + Array.from(clipped).length
+    if (bounded.length >= 3) break
+  }
+  return bounded
+}
+
+/**
+ * Format the follow-up message sent to the agent when the user clicks
+ * "Reject with note". When `includeRequestContext` is enabled (the default),
+ * prefixes the note with a Markdown blockquote built via `buildQuotedMarkdown`
+ * so Codeg's existing transcript renderer displays it natively.
+ */
+export function buildPermissionRejectionMessage(
+  parsed: ParsedPermissionToolCall,
+  note: string,
+  options?: { includeRequestContext?: boolean; headerLabel?: string }
+): string {
+  const trimmedNote = note.trim()
+  if (!trimmedNote) return ""
+  if (options?.includeRequestContext === false) return trimmedNote
+
+  const summary = summarizePermissionRequestForQuote(parsed)
+  if (summary.length === 0) return trimmedNote
+
+  const header = options?.headerLabel?.trim()
+  const quoteLines = header
+    ? [`[${header}] ${summary[0]}`, ...summary.slice(1)]
+    : summary
+  const quoted = buildQuotedMarkdown(quoteLines.join("\n"))
+  return quoted ? `${quoted}\n\n${trimmedNote}` : trimmedNote
 }

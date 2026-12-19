@@ -4103,7 +4103,14 @@
         "saveRuleSuccessProject": "このプロジェクトにルールを保存しました（即時有効）",
         "saveRuleSessionNote": "このセッションのメモリ上ですぐに有効になり、切断時に消去されます。",
         "saveRuleProjectNote": "Codeg のローカル DB に保存され、再起動なしでこのワークスペースに即座に適用されます。",
-        "saveRuleSuccessWithRestart": "Antigravity settings.json に保存しました（反映には実行中の {count} セッションの再起動が必要です）"
+        "saveRuleSuccessWithRestart": "Antigravity settings.json に保存しました（反映には実行中の {count} セッションの再起動が必要です）",
+        "rejectWithNoteToggle": "メモ付きで拒否",
+        "rejectWithNoteQuoteHeader": "拒否した権限リクエスト",
+        "rejectWithNoteIncludeContext": "このリクエストを含める",
+        "rejectWithNotePlaceholder": "拒否理由やエージェントへの代替指示を入力…",
+        "rejectWithNoteHint": "今回は拒否してメモをエージェントに送信します",
+        "rejectWithNoteCancel": "キャンセル",
+        "rejectWithNoteSend": "拒否して送信"
       },
       "questionDialog": {
         "title": "エージェントが質問しています",

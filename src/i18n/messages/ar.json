@@ -4103,7 +4103,14 @@
         "saveRuleSuccessProject": "تم حفظ القاعدة لهذا المشروع (فعّالة فوراً)",
         "saveRuleSessionNote": "تطبق فوراً في الذاكرة لهذه الجلسة فقط وتُمسح عند قطع الاتصال.",
         "saveRuleProjectNote": "تُحفظ في قاعدة بيانات Codeg لمساحة العمل هذه وتطبق فوراً دون إعادة تشغيل.",
-        "saveRuleSuccessWithRestart": "تم حفظ القاعدة في Antigravity settings.json (أعد تشغيل {count} جلسة نشطة لتطبيقها)"
+        "saveRuleSuccessWithRestart": "تم حفظ القاعدة في Antigravity settings.json (أعد تشغيل {count} جلسة نشطة لتطبيقها)",
+        "rejectWithNoteToggle": "رفض مع ملاحظة",
+        "rejectWithNoteQuoteHeader": "طلب إذن مرفوض",
+        "rejectWithNoteIncludeContext": "تضمين هذا الطلب",
+        "rejectWithNotePlaceholder": "اشرح سبب الرفض أو أخبر الوكيل بما يجب فعله بدلاً من ذلك…",
+        "rejectWithNoteHint": "يرفض مرة واحدة ويرسل ملاحظتك إلى الوكيل",
+        "rejectWithNoteCancel": "إلغاء",
+        "rejectWithNoteSend": "رفض وإرسال"
       },
       "questionDialog": {
         "title": "الوكيل يطرح سؤالاً",
