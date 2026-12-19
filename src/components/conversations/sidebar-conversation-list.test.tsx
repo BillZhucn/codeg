@@ -2893,4 +2893,52 @@ describe("SidebarConversationList — active sub-session trees", () => {
     expect(parentMap.get(601)).toBe(600)
     expect(parentMap.get(611)).toBe(610)
   })
+
+  it("keeps a manually collapsed active subtree closed when its pending initial child fetch resolves", async () => {
+    const activeRoot = conv(700, 1, {
+      title: "Root With Pending Fetch",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const runningChild = conv(701, 1, {
+      title: "Running Child After Collapse",
+      parent_id: 700,
+      status: "in_progress",
+    })
+
+    let resolveChildren!: (items: DbConversationSummary[]) => void
+    listChildrenSpy.mockImplementationOnce(
+      () =>
+        new Promise<DbConversationSummary[]>((resolve) => {
+          resolveChildren = resolve
+        })
+    )
+
+    useAppWorkspaceStore.setState({ conversations: [activeRoot] })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted />
+      </NextIntlClientProvider>
+    )
+
+    // Auto-expanded while child fetch is still in flight; user collapses it now.
+    const collapseButtons = screen.getAllByLabelText(
+      enMessages.Folder.conversationCard.collapseSubsessions
+    )
+    fireEvent.click(collapseButtons[0])
+
+    // Completing the pending fetch must register parent links without reopening.
+    await act(async () => {
+      resolveChildren([runningChild])
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(
+      useAppWorkspaceStore.getState().parentByConversationId.get(701)
+    ).toBe(700)
+    expect(document.querySelector('[data-conversation-id="701"]')).toBeNull()
+  })
 })

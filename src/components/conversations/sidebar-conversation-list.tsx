@@ -1141,6 +1141,7 @@ export function SidebarConversationList({
   // ONE subscription for the whole list: each card is then handed a plain value
   // and a re-render touches only the rows whose mark actually changed.
   const attention = useConversationAttentionIndex()
+  const attentionRef = useRef(attention)
 
   const activeTabId = useTabStore((s) => s.activeTabId)
   const tabs = useTabStore((s) => s.tabs)
@@ -1332,6 +1333,7 @@ export function SidebarConversationList({
   const [childrenLoading, setChildrenLoading] = useState<Set<number>>(
     () => new Set()
   )
+  const childrenLoadingRef = useRef(childrenLoading)
   // Tombstones for soft-deleted child ids (FIFO-bounded in the sync hook) so a
   // stale fetch snapshot or out-of-order upsert can't resurrect a deleted child —
   // the child-cache analog of the context's root deletion guard.
@@ -2125,7 +2127,9 @@ export function SidebarConversationList({
   // effect declared further down (layout effects run in declaration order) —
   // so syncing them here, before paint, is as fresh as a render-time write.
   useIsomorphicLayoutEffect(() => {
+    attentionRef.current = attention
     childrenByParentRef.current = childrenByParent
+    childrenLoadingRef.current = childrenLoading
     activeSubtreeParentIdsRef.current = activeSubtreeParentIds
     dismissedActiveSubtreesRef.current = dismissedActiveSubtrees
     effectiveConversationExpandedRef.current = effectiveConversationExpanded
@@ -2529,9 +2533,19 @@ export function SidebarConversationList({
   useEffect(() => {
     return useAppWorkspaceStore.subscribe((state) => {
       const dismissed = dismissedActiveSubtreesRef.current
+      const committedLoading = childrenLoadingRef.current
+      const inFlight = childrenInFlightRef.current
+      const effectiveLoading =
+        inFlight.size === 0
+          ? committedLoading
+          : committedLoading.size === 0
+            ? inFlight
+            : new Set([...committedLoading, ...inFlight])
       const stillActive = collectActiveSubtreeParentIds({
         conversations: state.conversations,
+        attention: attentionRef.current,
         childrenByParent: childrenByParentRef.current,
+        childrenLoading: effectiveLoading,
         parentByConversationId: state.parentByConversationId,
       })
       if (stillActive.size > 0) {
