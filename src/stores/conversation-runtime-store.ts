@@ -919,13 +919,13 @@ function recaptureTailBatchStart(
       const survivingPromptKeys = new Set(
         [...session.localTurns, ...session.optimisticTurns]
           .filter((t) => t.role === "user")
-          .map((t) => userTurnContentKey(t))
+          .map((t) => canonicalPromptMatchKey(t))
       )
       if (survivingPromptKeys.size > 0) {
         for (let i = scanFrom; i < anchorRel; i++) {
           if (
             turns[i].role === "user" &&
-            survivingPromptKeys.has(userTurnContentKey(turns[i]))
+            survivingPromptKeys.has(canonicalPromptMatchKey(turns[i]))
           ) {
             anchorRel = i
             break
@@ -2693,6 +2693,35 @@ function userTurnContentKey(turn: MessageTurn): string {
       }
     })
   )
+}
+
+/**
+ * Canonical prompt signature for matching local user rounds against persisted
+ * rounds during background-reload retirement and tail re-anchoring.
+ *
+ * Unlike `userTurnContentKey` (which preserves exact block order for verbatim
+ * viewer-echo dedup), this normalizes block ordering and trivial whitespace
+ * because `buildOptimisticUserTurnFromDraft` emits `[image..., text]` while
+ * parsers (Antigravity, CodeBuddy, Codex, OpenCode) emit `[text, image...]`,
+ * and parsers may drop empty text blocks.
+ */
+function canonicalPromptMatchKey(turn: MessageTurn): string {
+  const text = userTurnText(turn)
+  const images: Array<{ i: string; d: string }> = []
+  const other: ContentBlock[] = []
+  for (const b of turn.blocks) {
+    switch (b.type) {
+      case "text":
+        break
+      case "image":
+        images.push({ i: b.mime_type.toLowerCase(), d: b.data })
+        break
+      default:
+        other.push(b)
+        break
+    }
+  }
+  return JSON.stringify({ t: text, i: images, o: other })
 }
 
 function sameInstanceIds(
@@ -4877,7 +4906,7 @@ function matchCoveredLocalRounds(
     return {
       pos,
       nextPos,
-      key: userTurnContentKey(turns[pos]),
+      key: canonicalPromptMatchKey(turns[pos]),
       hasReply: nextPos > pos + 1,
       replyTurns: turns.slice(pos + 1, nextPos),
     }
@@ -4894,7 +4923,7 @@ function matchCoveredLocalRounds(
         : localTurns.length
     return {
       pos,
-      key: userTurnContentKey(localTurns[pos]),
+      key: canonicalPromptMatchKey(localTurns[pos]),
       hasReply: nextPos > pos + 1,
       ids: localTurns.slice(pos, nextPos).map((t) => t.id),
       replyTurns: localTurns.slice(pos + 1, nextPos),
@@ -4912,7 +4941,7 @@ function matchCoveredLocalRounds(
   }
   const extraPromptKeys = new Set<string>()
   for (const prompt of extraAmbiguousPrompts) {
-    const key = userTurnContentKey(prompt)
+    const key = canonicalPromptMatchKey(prompt)
     extraPromptKeys.add(key)
     localKeyCounts.set(key, (localKeyCounts.get(key) ?? 0) + 1)
     const tk0 = typedKey(key, false)

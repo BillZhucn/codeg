@@ -2236,4 +2236,172 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       "claude-1-tool-with-images"
     )
   })
+
+  it("matches image prompts regardless of live [image, text] vs persisted [text, image] block order", async () => {
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const imgBlock = {
+      type: "image" as const,
+      data: "iVBORw0KGgo=",
+      mime_type: "image/png",
+      uri: null,
+    }
+    const localPrompt: MessageTurn = {
+      id: "opt-1",
+      role: "user",
+      blocks: [imgBlock, { type: "text", text: "describe this" }],
+      timestamp: new Date(1_700_000_002_000).toISOString(),
+    }
+    const persistedPrompt: MessageTurn = {
+      id: "agy-2-user",
+      role: "user",
+      blocks: [{ type: "text", text: "describe this" }, imgBlock],
+      timestamp: new Date(1_700_000_002_000).toISOString(),
+    }
+    seed({
+      detail: detailWithTurns(initialHistory),
+      localTurns: [
+        localPrompt,
+        makeTurn("live-42-1", "assistant", "it is a screenshot", 3),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet.mockResolvedValueOnce(
+      detailWithTurns([
+        ...initialHistory,
+        persistedPrompt,
+        makeTurn("agy-1", "assistant", "it is a screenshot", 3),
+        makeTurn("agy-bg-1", "assistant", "swarm update", 4),
+      ])
+    )
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(mockGet).toHaveBeenCalledTimes(1)
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "agy-2-user",
+      "agy-1",
+      "agy-bg-1",
+    ])
+  })
+
+  it("keeps the batch anchor at a surviving mid-fetch image prompt persisted in [text, image] order", async () => {
+    let resolveFirst: (detail: DbConversationDetail) => void = () => {}
+    mockGet.mockImplementationOnce(
+      () =>
+        new Promise<DbConversationDetail>((resolve) => {
+          resolveFirst = resolve
+        })
+    )
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const imgBlock = {
+      type: "image" as const,
+      data: "iVBORw0KGgo=",
+      mime_type: "image/png",
+      uri: null,
+    }
+    const localMidFetchPrompt: MessageTurn = {
+      id: "opt-2",
+      role: "user",
+      blocks: [imgBlock, { type: "text", text: "check image" }],
+      timestamp: new Date(1_700_000_004_000).toISOString(),
+    }
+    const persistedMidFetchPrompt: MessageTurn = {
+      id: "agy-2-user",
+      role: "user",
+      blocks: [{ type: "text", text: "check image" }, imgBlock],
+      timestamp: new Date(1_700_000_004_000).toISOString(),
+    }
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns: [
+        makeTurn("opt-1", "user", "p1", 2),
+        makeTurn("live-42-1", "assistant", "r1", 3),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+
+    const firstRequest = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    actions().appendOptimisticTurn(CID, localMidFetchPrompt, "tok-2")
+    actions().completeTurn(CID, {
+      id: "live-42-2",
+      role: "assistant",
+      content: [{ type: "text", text: "looks good" }],
+      startedAt: 1_700_000_005_000,
+    })
+
+    const firstDiskTurns = [
+      ...initialHistory,
+      makeTurn("agy-1-user", "user", "p1", 2),
+      makeTurn("agy-1", "assistant", "r1", 3),
+      makeTurn("agy-bg-1", "assistant", "background update", 3.5),
+      persistedMidFetchPrompt,
+    ]
+    resolveFirst(
+      detailWithTurns(firstDiskTurns, {
+        turns_offset: 0,
+        turns_total: 6,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      })
+    )
+    await firstRequest
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-2",
+      "live-42-live-42-2",
+    ])
+    expect(session()?.batchBoundaryIndex).toBe(5)
+
+    actions().markOutOfTurnContent(CID)
+    mockGet.mockResolvedValueOnce(
+      detailWithTurns(
+        [...firstDiskTurns, makeTurn("agy-2", "assistant", "looks good", 5)],
+        {
+          turns_offset: 0,
+          turns_total: 7,
+          prefix_hash: "cbf29ce484222325",
+          in_flight_user_turn_id: null,
+        }
+      )
+    )
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(session()?.localTurns).toEqual([])
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "agy-1-user",
+      "agy-1",
+      "agy-bg-1",
+      "agy-2-user",
+      "agy-2",
+    ])
+  })
 })
