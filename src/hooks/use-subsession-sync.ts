@@ -8,6 +8,7 @@ import {
 } from "react"
 import { subscribeAskReattached } from "@/lib/ask-reattach-events"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import {
   CONVERSATION_CHANGED_EVENT,
   type ConversationChange,
@@ -229,6 +230,11 @@ export function useSubsessionSync(params: {
     const offReattach = subscribeAskReattached(
       ({ conversationId, parentId }) => {
         rootIdsRef.current.delete(conversationId)
+        useAppWorkspaceStore
+          .getState()
+          .recordConversationParents([
+            { id: conversationId, parent_id: parentId },
+          ])
         setChildrenByParent((prev) => {
           if (!prev.has(parentId)) return prev
           const next = new Map(prev)

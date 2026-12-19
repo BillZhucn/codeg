@@ -1821,11 +1821,13 @@ fn conv_to_summary(r: conversation::Model) -> DbConversationSummary {
         git_branch: r.git_branch,
         external_id: r.external_id,
         message_count: r.message_count as u32,
-        // Pure mapper: `child_count` is backfilled by `fill_child_counts` over
-        // the returned set, never queried per-row here.
+        // Pure mapper: `child_count`, `running_child_count`, and `tree_updated_at`
+        // are backfilled by `fill_summary_extras` over the returned set, never queried per-row.
         child_count: 0,
+        running_child_count: 0,
         created_at: r.created_at,
         updated_at: r.updated_at,
+        tree_updated_at: None,
         pinned_at: r.pinned_at,
         parent_id: r.parent_id,
         parent_tool_use_id: r.parent_tool_use_id,
@@ -1880,16 +1882,173 @@ async fn fill_child_counts(
     Ok(())
 }
 
-/// Backfill what a summary carries but its row does not: `child_count` and
-/// `tag_ids`, each with ONE query over the whole set. Every summary that leaves
-/// this module for the UI goes through here — the sidebar replaces a row
-/// wholesale on each `conversation://changed` upsert, so a path that skipped the
-/// tags would wipe them from the sidebar until the next full refresh.
+const MAX_ANCESTOR_WALK_DEPTH: usize = 32;
+const SUBTREE_PARENT_QUERY_CHUNK: usize = 500;
+
+struct SubtreeChildNode {
+    id: i32,
+    in_progress: bool,
+    updated_at: chrono::DateTime<Utc>,
+}
+
+fn aggregate_subtree_node(
+    node_id: i32,
+    children_by_parent: &HashMap<i32, Vec<SubtreeChildNode>>,
+    memo: &mut HashMap<i32, (u32, Option<chrono::DateTime<Utc>>)>,
+    visiting: &mut std::collections::HashSet<i32>,
+    depth: usize,
+) -> (u32, Option<chrono::DateTime<Utc>>) {
+    if depth >= MAX_ANCESTOR_WALK_DEPTH {
+        return (0, None);
+    }
+    if let Some(&cached) = memo.get(&node_id) {
+        return cached;
+    }
+    if !visiting.insert(node_id) {
+        return (0, None);
+    }
+    let mut running: u32 = 0;
+    let mut latest: Option<chrono::DateTime<Utc>> = None;
+    let mut hit_cycle = false;
+    if let Some(children) = children_by_parent.get(&node_id) {
+        for child in children {
+            if child.in_progress {
+                running = running.saturating_add(1);
+            }
+            latest = Some(match latest {
+                Some(prev) if prev >= child.updated_at => prev,
+                _ => child.updated_at,
+            });
+            if visiting.contains(&child.id) {
+                hit_cycle = true;
+                continue;
+            }
+            let (sub_running, sub_latest) = aggregate_subtree_node(
+                child.id,
+                children_by_parent,
+                memo,
+                visiting,
+                depth + 1,
+            );
+            running = running.saturating_add(sub_running);
+            if let Some(sub_dt) = sub_latest {
+                latest = Some(match latest {
+                    Some(prev) if prev >= sub_dt => prev,
+                    _ => sub_dt,
+                });
+            }
+        }
+    }
+    visiting.remove(&node_id);
+    let out = (running, latest);
+    if !hit_cycle {
+        memo.insert(node_id, out);
+    }
+    out
+}
+
+/// Backfill each summary's descendant aggregates (`running_child_count` and
+/// `tree_updated_at`) across all live (`deleted_at IS NULL`) descendants.
+///
+/// Runs immediately after [`fill_child_counts`], so any summary with
+/// `child_count == 0` has no live direct children and takes a zero-query fast
+/// path (covering single-row `get_by_id` on leaf conversations and childless
+/// workspace lists). When one or more summaries have live children, descendants
+/// are walked top-down in batched `parent_id IN (...) AND deleted_at IS NULL`
+/// queries backed by `idx_conversation_parent_id` (bounded by
+/// [`MAX_ANCESTOR_WALK_DEPTH`] and guarded against cycles), avoiding unindexed
+/// table-wide status scans and automatically stopping at soft-deleted
+/// intermediate parents.
+async fn fill_subtree_aggregates(
+    conn: &DatabaseConnection,
+    summaries: &mut [DbConversationSummary],
+) -> Result<(), DbError> {
+    for s in summaries.iter_mut() {
+        s.running_child_count = 0;
+        s.tree_updated_at = None;
+    }
+    let mut frontier: Vec<i32> = summaries
+        .iter()
+        .filter(|s| s.child_count > 0)
+        .map(|s| s.id)
+        .collect();
+    if frontier.is_empty() {
+        return Ok(());
+    }
+
+    let mut queried_parents: std::collections::HashSet<i32> =
+        std::collections::HashSet::with_capacity(frontier.len());
+    let mut children_by_parent: HashMap<i32, Vec<SubtreeChildNode>> = HashMap::new();
+
+    for _ in 0..MAX_ANCESTOR_WALK_DEPTH {
+        frontier.retain(|id| queried_parents.insert(*id));
+        if frontier.is_empty() {
+            break;
+        }
+        let batch = std::mem::take(&mut frontier);
+        for chunk in batch.chunks(SUBTREE_PARENT_QUERY_CHUNK) {
+            let rows: Vec<(
+                i32,
+                Option<i32>,
+                conversation::ConversationStatus,
+                chrono::DateTime<Utc>,
+            )> = conversation::Entity::find()
+                .select_only()
+                .column(conversation::Column::Id)
+                .column(conversation::Column::ParentId)
+                .column(conversation::Column::Status)
+                .column(conversation::Column::UpdatedAt)
+                .filter(conversation::Column::ParentId.is_in(chunk.iter().copied()))
+                .filter(conversation::Column::DeletedAt.is_null())
+                .into_tuple()
+                .all(conn)
+                .await?;
+            for (id, parent_id, status, updated_at) in rows {
+                let Some(pid) = parent_id else {
+                    continue;
+                };
+                children_by_parent
+                    .entry(pid)
+                    .or_default()
+                    .push(SubtreeChildNode {
+                        id,
+                        in_progress: status == conversation::ConversationStatus::InProgress,
+                        updated_at,
+                    });
+                if !queried_parents.contains(&id) {
+                    frontier.push(id);
+                }
+            }
+        }
+    }
+
+    let mut memo: HashMap<i32, (u32, Option<chrono::DateTime<Utc>>)> =
+        HashMap::with_capacity(children_by_parent.len());
+    let mut visiting: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    for s in summaries.iter_mut() {
+        if s.child_count == 0 {
+            continue;
+        }
+        let (running, latest_desc) =
+            aggregate_subtree_node(s.id, &children_by_parent, &mut memo, &mut visiting, 0);
+        s.running_child_count = running;
+        s.tree_updated_at = latest_desc.filter(|&dt| dt > s.updated_at);
+    }
+    Ok(())
+}
+
+/// Backfill what a summary carries but its row does not: `child_count`,
+/// `running_child_count`, `tree_updated_at`, and `tag_ids`, each with batched
+/// queries over the whole set. Every summary that leaves this module for the UI
+/// goes through here — the sidebar replaces a row wholesale on each
+/// `conversation://changed` upsert, so a path that skipped the tags or counts
+/// would wipe them from the sidebar until the next full refresh.
 async fn fill_summary_extras(
     conn: &DatabaseConnection,
     summaries: &mut [DbConversationSummary],
 ) -> Result<(), DbError> {
     fill_child_counts(conn, summaries).await?;
+    fill_subtree_aggregates(conn, summaries).await?;
     if summaries.is_empty() {
         return Ok(());
     }
@@ -1975,6 +2134,51 @@ pub async fn get_by_id(
     let mut summary = conv_to_summary(conv);
     fill_summary_extras(conn, std::slice::from_mut(&mut summary)).await?;
     Ok(summary)
+}
+
+/// Live (`deleted_at IS NULL`) ancestor summaries strictly above
+/// `conversation_id`, ordered bottom-up (`[parent, grandparent, ..., root]`).
+///
+/// Fast path for root rows (`parent_id IS NULL`): one primary-key lookup and an
+/// immediate empty return. Walks at most [`MAX_ANCESTOR_WALK_DEPTH`] hops, stops
+/// on missing or soft-deleted intermediate ancestors (and on cycles), and fills
+/// `child_count` / `running_child_count` / `tag_ids` once across the whole chain.
+#[codeg_macros::boxed_async]
+pub async fn get_ancestor_summaries(
+    conn: &DatabaseConnection,
+    conversation_id: i32,
+) -> Result<Vec<DbConversationSummary>, DbError> {
+    let first_parent: Option<Option<i32>> = conversation::Entity::find_by_id(conversation_id)
+        .select_only()
+        .column(conversation::Column::ParentId)
+        .into_tuple()
+        .one(conn)
+        .await?;
+    let Some(Some(parent_id)) = first_parent else {
+        return Ok(Vec::new());
+    };
+    let mut visited = std::collections::HashSet::from([conversation_id]);
+    let mut summaries = Vec::new();
+    let mut cur = Some(parent_id);
+    for _ in 0..MAX_ANCESTOR_WALK_DEPTH {
+        let Some(pid) = cur else {
+            break;
+        };
+        if !visited.insert(pid) {
+            break;
+        }
+        let Some(ancestor) = conversation::Entity::find_by_id(pid)
+            .filter(conversation::Column::DeletedAt.is_null())
+            .one(conn)
+            .await?
+        else {
+            break;
+        };
+        cur = ancestor.parent_id;
+        summaries.push(conv_to_summary(ancestor));
+    }
+    fill_summary_extras(conn, &mut summaries).await?;
+    Ok(summaries)
 }
 
 /// Resolve a `codeg://session/<ref>` path to a live (non-deleted) conversation.
@@ -5557,6 +5761,181 @@ mod tests {
             discard_unbound(&db.conn, 9_999, None)
                 .await
                 .expect("unknown"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn running_child_count_aggregates_nested_descendants_and_stops_at_deleted_parents() {
+        use crate::acp::delegation::link::DelegationLink;
+        use sea_orm::sea_query::Expr;
+
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-running-descendants").await;
+        let root = create(&db.conn, folder, AgentType::ClaudeCode, None, None)
+            .await
+            .expect("root");
+        update_status(
+            &db.conn,
+            root.id,
+            conversation::ConversationStatus::PendingReview,
+        )
+        .await
+        .expect("settle root");
+        assert_eq!(
+            get_by_id(&db.conn, root.id)
+                .await
+                .expect("childless root")
+                .tree_updated_at,
+            None,
+            "childless fast path leaves tree_updated_at unset"
+        );
+
+        let base_time = Utc::now();
+        let stamp_row = |id: i32, dt: chrono::DateTime<Utc>| {
+            let conn = db.conn.clone();
+            async move {
+                conversation::Entity::update_many()
+                    .col_expr(conversation::Column::UpdatedAt, Expr::value(dt))
+                    .filter(conversation::Column::Id.eq(id))
+                    .exec(&conn)
+                    .await
+                    .expect("stamp updated_at");
+            }
+        };
+        let t_root = base_time - chrono::Duration::minutes(30);
+        let t_ask = base_time - chrono::Duration::minutes(20);
+        let t_child = base_time - chrono::Duration::minutes(15);
+        let t_grand = base_time - chrono::Duration::minutes(5);
+        stamp_row(root.id, t_root).await;
+
+        // Direct ask child (starts InProgress on insert).
+        let ask = create_ask(&db.conn, root.id, folder, AgentType::Codex, None, None)
+            .await
+            .expect("ask");
+        stamp_row(ask.id, t_ask).await;
+        // Delegation child -> grandchild chain.
+        let child = create_with_delegation(
+            &db.conn,
+            folder,
+            AgentType::Codex,
+            Some("child".into()),
+            None,
+            Some(DelegationLink {
+                parent_conversation_id: root.id,
+                parent_tool_use_id: "tu-child".into(),
+                delegation_call_id: "call-child".into(),
+                assistant: None,
+            }),
+        )
+        .await
+        .expect("child");
+        update_status(
+            &db.conn,
+            child.id,
+            conversation::ConversationStatus::PendingReview,
+        )
+        .await
+        .expect("settle child");
+        stamp_row(child.id, t_child).await;
+        let grandchild = create_with_delegation(
+            &db.conn,
+            folder,
+            AgentType::Codex,
+            Some("grandchild".into()),
+            None,
+            Some(DelegationLink {
+                parent_conversation_id: child.id,
+                parent_tool_use_id: "tu-grand".into(),
+                delegation_call_id: "call-grand".into(),
+                assistant: None,
+            }),
+        )
+        .await
+        .expect("grandchild");
+        stamp_row(grandchild.id, t_grand).await;
+
+        let roots = list_all(&db.conn, Some(vec![folder]), None, None, None, None, false)
+            .await
+            .expect("list roots");
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].running_child_count, 2, "ask + grandchild are both running");
+        assert_eq!(
+            roots[0].tree_updated_at,
+            Some(t_grand),
+            "root tree_updated_at reflects newest live descendant"
+        );
+
+        let direct_children = list_children(&db.conn, root.id).await.expect("list children");
+        let child_summary = direct_children
+            .iter()
+            .find(|c| c.id == child.id)
+            .expect("child summary");
+        assert_eq!(
+            child_summary.running_child_count, 1,
+            "settled intermediate child still reports running grandchild"
+        );
+        assert_eq!(
+            child_summary.tree_updated_at,
+            Some(t_grand),
+            "intermediate child tree_updated_at reflects its newer grandchild"
+        );
+
+        let ancestors = get_ancestor_summaries(&db.conn, grandchild.id)
+            .await
+            .expect("ancestors");
+        assert_eq!(
+            ancestors.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![child.id, root.id]
+        );
+        assert_eq!(ancestors[0].running_child_count, 1);
+        assert_eq!(ancestors[0].tree_updated_at, Some(t_grand));
+        assert_eq!(ancestors[1].running_child_count, 2);
+        assert_eq!(ancestors[1].tree_updated_at, Some(t_grand));
+
+        // Settling ask drops root's count to 1 and advances ask's updated_at past
+        // grandchild, which propagates into root's tree_updated_at.
+        let t_ask_settled = base_time - chrono::Duration::minutes(1);
+        update_status(
+            &db.conn,
+            ask.id,
+            conversation::ConversationStatus::PendingReview,
+        )
+        .await
+        .expect("settle ask");
+        stamp_row(ask.id, t_ask_settled).await;
+        let root_after_ask = get_by_id(&db.conn, root.id).await.expect("root summary");
+        assert_eq!(root_after_ask.running_child_count, 1);
+        assert_eq!(root_after_ask.tree_updated_at, Some(t_ask_settled));
+
+        // Soft-deleting intermediate child blocks the orphaned running grandchild
+        // from keeping root active or inflating tree_updated_at if grandchild was newer.
+        let t_orphan_grand = base_time + chrono::Duration::minutes(2);
+        stamp_row(grandchild.id, t_orphan_grand).await;
+        soft_delete(&db.conn, child.id).await.expect("delete child");
+        let root_after_delete = get_by_id(&db.conn, root.id)
+            .await
+            .expect("root summary after intermediate delete");
+        assert_eq!(root_after_delete.running_child_count, 0);
+        assert_eq!(
+            root_after_delete.tree_updated_at,
+            Some(t_ask_settled),
+            "orphaned grandchild under deleted parent must not advance root tree_updated_at"
+        );
+        assert!(
+            get_ancestor_summaries(&db.conn, grandchild.id)
+                .await
+                .expect("ancestors after intermediate delete")
+                .is_empty()
+        );
+
+        // When root itself becomes newer than every live descendant, tree_updated_at omits.
+        stamp_row(root.id, base_time + chrono::Duration::minutes(5)).await;
+        assert_eq!(
+            get_by_id(&db.conn, root.id)
+                .await
+                .expect("root newer than descendants")
+                .tree_updated_at,
             None
         );
     }

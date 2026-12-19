@@ -23,6 +23,7 @@ import {
   SidebarConversationList,
   type SidebarConversationListHandle,
 } from "./sidebar-conversation-list"
+import * as api from "@/lib/api"
 import { FOLDER_PREVIEW_SIZE } from "./sidebar-conversation-grouping"
 import type { DbConversationSummary, FolderDetail } from "@/lib/types"
 import type { SidebarSectionOrder } from "@/lib/sidebar-view-mode-storage"
@@ -2699,5 +2700,298 @@ describe("SidebarConversationList — folder session preview & expand", () => {
     )
 
     expect(document.body.textContent).toContain("conv-201")
+  })
+})
+
+describe("SidebarConversationList — active sub-session trees", () => {
+  let listChildrenSpy: MockInstance<typeof api.listChildConversations>
+
+  beforeEach(() => {
+    localStorage.clear()
+    resetAppWorkspaceStore()
+    resetFolderTabsStore()
+    store.activeTabId = null
+    store.tabSpec = []
+    const folders = [folder(1, "Folder 1")]
+    useAppWorkspaceStore.setState({
+      folders,
+      allFolders: folders,
+      conversationsLoading: false,
+      conversationsError: null,
+      ...stableWorkspaceFns,
+    })
+    listChildrenSpy = vi.spyOn(api, "listChildConversations")
+  })
+
+  afterEach(() => {
+    listChildrenSpy.mockRestore()
+    vi.useRealTimers()
+    localStorage.clear()
+  })
+
+  it("pulls an idle root and its multi-level running sub-session tree into Recent In Progress and auto-expands all active levels", async () => {
+    const now = new Date(2026, 10, 21, 12).getTime()
+    vi.useFakeTimers({ now, shouldAdvanceTime: true })
+
+    const newerIdleConvs = Array.from({ length: 12 }, (_, idx) =>
+      conv(200 + idx, 1, {
+        status: "pending_review",
+        updated_at: new Date(now - (idx + 1) * MINUTE).toISOString(),
+      })
+    )
+    const olderCompletedRoot = conv(500, 1, {
+      title: "Root With Running Subtree",
+      status: "completed",
+      child_count: 2,
+      running_child_count: 1,
+      updated_at: new Date(2026, 9, 1, 12).toISOString(),
+    })
+    const settledChild = conv(501, 1, {
+      title: "Intermediate Child",
+      parent_id: 500,
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const siblingChild = conv(502, 1, {
+      title: "Completed Sibling Child",
+      parent_id: 500,
+      status: "completed",
+      child_count: 0,
+    })
+    const runningGrandchild = conv(503, 1, {
+      title: "Running Grandchild",
+      parent_id: 501,
+      status: "in_progress",
+      child_count: 0,
+    })
+
+    listChildrenSpy.mockImplementation(async (parentId: number) => {
+      if (parentId === 500) return [settledChild, siblingChild]
+      if (parentId === 501) return [runningGrandchild]
+      return []
+    })
+
+    useAppWorkspaceStore.setState({
+      conversations: [...newerIdleConvs, olderCompletedRoot],
+    })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted={false} showRecent />
+      </NextIntlClientProvider>
+    )
+
+    // Flush both levels of lazy child loading (500 -> 501 -> 503).
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const recentGroups = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>("[data-recent-time-group]")
+      ).map((el) => el.dataset.recentTimeGroup)
+
+    expect(recentGroups()).toContain("priorities")
+    expect(listChildrenSpy).toHaveBeenCalledWith(500)
+    expect(listChildrenSpy).toHaveBeenCalledWith(501)
+    expect(
+      useAppWorkspaceStore.getState().parentByConversationId.get(501)
+    ).toBe(500)
+    expect(
+      useAppWorkspaceStore.getState().parentByConversationId.get(502)
+    ).toBe(500)
+    expect(
+      useAppWorkspaceStore.getState().parentByConversationId.get(503)
+    ).toBe(501)
+
+    // Entire running tree (root + children + running grandchild) is rendered.
+    expect(
+      document.querySelector('[data-conversation-id="500"]')
+    ).not.toBeNull()
+    expect(
+      document.querySelector('[data-conversation-id="501"]')
+    ).not.toBeNull()
+    expect(
+      document.querySelector('[data-conversation-id="502"]')
+    ).not.toBeNull()
+    expect(
+      document.querySelector('[data-conversation-id="503"]')
+    ).not.toBeNull()
+
+    // Folder header running badge counts the active sub-session tree.
+    const folderBtn = document.querySelector('[data-folder-id="1"]')
+    expect(folderBtn?.textContent).toContain("1")
+
+    // User can still manually collapse the auto-expanded root while running.
+    const collapseButtons = screen.getAllByLabelText(
+      enMessages.Folder.conversationCard.collapseSubsessions
+    )
+    fireEvent.click(collapseButtons[0])
+    expect(document.querySelector('[data-conversation-id="503"]')).toBeNull()
+  })
+
+  it("registers parent links in the workspace store for all concurrently resolved child fetches", async () => {
+    const rootA = conv(600, 1, {
+      title: "Root A",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const rootB = conv(610, 1, {
+      title: "Root B",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const childA = conv(601, 1, {
+      title: "Child A",
+      parent_id: 600,
+      status: "in_progress",
+    })
+    const childB = conv(611, 1, {
+      title: "Child B",
+      parent_id: 610,
+      status: "in_progress",
+    })
+
+    const resolvers = new Map<
+      number,
+      (items: DbConversationSummary[]) => void
+    >()
+    listChildrenSpy.mockImplementation(
+      (parentId: number) =>
+        new Promise<DbConversationSummary[]>((resolve) => {
+          resolvers.set(parentId, resolve)
+        })
+    )
+
+    useAppWorkspaceStore.setState({ conversations: [rootA, rootB] })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted />
+      </NextIntlClientProvider>
+    )
+
+    expect(resolvers.has(600)).toBe(true)
+    expect(resolvers.has(610)).toBe(true)
+
+    // Resolve both child fetches in the same microtask batch before React commits.
+    await act(async () => {
+      resolvers.get(600)?.([childA])
+      resolvers.get(610)?.([childB])
+      await Promise.resolve()
+    })
+
+    const parentMap = useAppWorkspaceStore.getState().parentByConversationId
+    expect(parentMap.get(601)).toBe(600)
+    expect(parentMap.get(611)).toBe(610)
+  })
+
+  it("keeps a manually collapsed active subtree closed when its pending initial child fetch resolves", async () => {
+    const activeRoot = conv(700, 1, {
+      title: "Root With Pending Fetch",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const runningChild = conv(701, 1, {
+      title: "Running Child After Collapse",
+      parent_id: 700,
+      status: "in_progress",
+    })
+
+    let resolveChildren!: (items: DbConversationSummary[]) => void
+    listChildrenSpy.mockImplementationOnce(
+      () =>
+        new Promise<DbConversationSummary[]>((resolve) => {
+          resolveChildren = resolve
+        })
+    )
+
+    useAppWorkspaceStore.setState({ conversations: [activeRoot] })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted />
+      </NextIntlClientProvider>
+    )
+
+    // Auto-expanded while child fetch is still in flight; user collapses it now.
+    const collapseButtons = screen.getAllByLabelText(
+      enMessages.Folder.conversationCard.collapseSubsessions
+    )
+    fireEvent.click(collapseButtons[0])
+
+    // Completing the pending fetch must register parent links without reopening.
+    await act(async () => {
+      resolveChildren([runningChild])
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(
+      useAppWorkspaceStore.getState().parentByConversationId.get(701)
+    ).toBe(700)
+    expect(document.querySelector('[data-conversation-id="701"]')).toBeNull()
+  })
+
+  it("repairs a stale pre-request parent mapping when fetching the new parent's children while rejecting mid-flight reattachments", async () => {
+    const rootA = conv(800, 1, {
+      title: "Former Parent A",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 0,
+    })
+    const rootB = conv(810, 1, {
+      title: "New Parent B",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const movedAsk = conv(801, 1, {
+      title: "Moved Ask Child",
+      kind: "ask",
+      parent_id: 810,
+      status: "in_progress",
+    })
+
+    // Pre-existing stale link (801 -> 800) from before an offline re-parenting.
+    useAppWorkspaceStore.setState({ conversations: [rootA, rootB] })
+    useAppWorkspaceStore
+      .getState()
+      .applyConversationUpsert({ ...movedAsk, parent_id: 800 })
+    expect(
+      useAppWorkspaceStore.getState().parentByConversationId.get(801)
+    ).toBe(800)
+
+    listChildrenSpy.mockImplementation(async (parentId: number) => {
+      if (parentId === 810) return [movedAsk]
+      return []
+    })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted />
+      </NextIntlClientProvider>
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(
+      useAppWorkspaceStore.getState().parentByConversationId.get(801)
+    ).toBe(810)
+    expect(
+      document.querySelector('[data-conversation-id="801"]')
+    ).not.toBeNull()
   })
 })

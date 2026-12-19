@@ -1881,6 +1881,12 @@ impl CliRunService {
                         },
                     )
                     .await;
+                    crate::commands::conversations::emit_ancestor_sidebar_upserts(
+                        &self.emitter,
+                        &self.db.conn,
+                        conversation_id,
+                    )
+                    .await;
                 }
                 true
             }

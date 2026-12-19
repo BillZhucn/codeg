@@ -1983,6 +1983,7 @@ pub async fn create_ask_conversation_core(
     emit_conversation_upsert(emitter, conn, model.id).await;
     if let Some(parent_id) = model.parent_id {
         emit_conversation_upsert(emitter, conn, parent_id).await;
+        emit_ancestor_sidebar_upserts(emitter, conn, parent_id).await;
     }
     Ok(AskConversationCreated {
         conversation_id: model.id,
@@ -2082,6 +2083,7 @@ pub async fn detach_ask_conversation_core(
         emit_conversation_upsert(emitter, conn, conversation_id).await;
         if let Some(parent_id) = detached.former_parent_id {
             emit_conversation_upsert(emitter, conn, parent_id).await;
+            emit_ancestor_sidebar_upserts(emitter, conn, parent_id).await;
         }
     }
     Ok(())
@@ -2112,6 +2114,7 @@ pub async fn attach_ask_conversation_core(
     if let Some(attached) = attached {
         emit_conversation_upsert(emitter, conn, conversation_id).await;
         emit_conversation_upsert(emitter, conn, attached.parent_id).await;
+        emit_ancestor_sidebar_upserts(emitter, conn, attached.parent_id).await;
         emit_event(
             emitter,
             CONVERSATIONS_BULK_CHANGED_EVENT,
@@ -2219,7 +2222,9 @@ pub async fn update_conversation_status(
     status: String,
 ) -> Result<(), AppCommandError> {
     update_conversation_status_core(&db.conn, conversation_id, status).await?;
-    emit_conversation_upsert(&EventEmitter::from_app(&app), &db.conn, conversation_id).await;
+    let emitter = EventEmitter::from_app(&app);
+    emit_conversation_upsert(&emitter, &db.conn, conversation_id).await;
+    emit_ancestor_sidebar_upserts(&emitter, &db.conn, conversation_id).await;
     Ok(())
 }
 
@@ -2261,7 +2266,9 @@ pub async fn update_conversation_title(
     title: String,
 ) -> Result<(), AppCommandError> {
     update_conversation_title_core(&db.conn, conversation_id, title).await?;
-    emit_conversation_upsert(&EventEmitter::from_app(&app), &db.conn, conversation_id).await;
+    let emitter = EventEmitter::from_app(&app);
+    emit_conversation_upsert(&emitter, &db.conn, conversation_id).await;
+    emit_ancestor_sidebar_upserts(&emitter, &db.conn, conversation_id).await;
     sync_conversation_title_to_channels_core(&db.conn, &chat_channel_manager, conversation_id).await;
     Ok(())
 }
@@ -2362,6 +2369,7 @@ pub async fn delete_conversation_with_cleanup_core(
     // client converges — symmetric with the create-time parent re-emit.
     if let Some(parent_id) = parent_id {
         emit_conversation_upsert(emitter, conn, parent_id).await;
+        emit_ancestor_sidebar_upserts(emitter, conn, parent_id).await;
     }
     cleanup_tabs_for_deleted_conversation(emitter, conn, conversation_id).await;
     // Canvas references (pinned cards, custom-region memberships) survive the
@@ -6254,8 +6262,10 @@ mod tests {
                 external_id: None,
                 message_count: turns.len() as u32,
                 child_count: 0,
+                running_child_count: 0,
                 created_at: at(-100),
                 updated_at: at(0),
+                tree_updated_at: None,
                 pinned_at: None,
                 parent_id: None,
                 parent_tool_use_id: None,

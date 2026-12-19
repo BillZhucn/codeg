@@ -46,6 +46,10 @@ import {
   SidebarConversationList,
   type SidebarConversationListHandle,
 } from "@/components/conversations/sidebar-conversation-list"
+import {
+  isConversationTreeAwaiting,
+  isConversationTreeRunning,
+} from "@/components/conversations/sidebar-conversation-grouping"
 import { HarnessUpdatesBadge } from "@/components/harness/harness-updates-badge"
 import { ExtensionIcon } from "@/components/extensions/extension-icon"
 import {
@@ -277,6 +281,9 @@ export function Sidebar() {
   const filesFollowSession = useSessionFileTabsStore((s) => s.enabled)
   const setFilesFollowSession = useSessionFileTabsStore((s) => s.setEnabled)
   const conversations = useAppWorkspaceStore((s) => s.conversations)
+  const parentByConversationId = useAppWorkspaceStore(
+    (s) => s.parentByConversationId
+  )
   const folders = useAppWorkspaceStore((s) => s.folders)
   const attention = useConversationAttentionIndex()
   // Controlled only so the tag filter's "Manage tags…" can close the menu on
@@ -320,14 +327,28 @@ export function Sidebar() {
       if (conv.kind !== "chat" && !openFolderIds.has(conv.folder_id)) continue
       if (!showAssistant && conv.source === "personal_agent") continue
       if (tagActive && !matchesTagFilter(conv, tagFilter)) continue
-      if (attention?.has(conv.id)) {
+      if (
+        isConversationTreeAwaiting(
+          conv,
+          attention,
+          undefined,
+          parentByConversationId
+        )
+      ) {
         awaiting += 1
-      } else if (conv.status === "in_progress") {
+      } else if (isConversationTreeRunning(conv)) {
         running += 1
       }
     }
     return { awaitingCount: awaiting, runningCount: running }
-  }, [conversations, openFolderIds, showAssistant, tagFilter, attention])
+  }, [
+    conversations,
+    openFolderIds,
+    showAssistant,
+    tagFilter,
+    attention,
+    parentByConversationId,
+  ])
 
   useEffect(() => {
     // Hydrate from localStorage after mount to keep SSR/CSR markup consistent.
