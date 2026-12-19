@@ -741,9 +741,11 @@ fn load_subagent_graph_from_conn(conn: &Connection) -> SubagentSummaryGraph {
     }
     for list in graph.by_parent.values_mut() {
         list.sort_by(|a, b| {
-            a.last_modified_time
-                .cmp(&b.last_modified_time)
-                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+            compare_optional_teamwork_timestamps(
+                a.last_modified_time.as_deref(),
+                b.last_modified_time.as_deref(),
+            )
+            .then_with(|| a.conversation_id.cmp(&b.conversation_id))
         });
     }
     graph
@@ -1353,7 +1355,66 @@ fn teamwork_status_rank(status: &str) -> u8 {
     }
 }
 
-#[derive(Clone, Default)]
+fn normalize_teamwork_iso_timestamp_str(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 19
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b' '
+        && bytes[13] == b':'
+    {
+        s.replace_range(10..11, "T");
+    }
+    s
+}
+
+fn parse_teamwork_timestamp_utc(raw: &str) -> Option<DateTime<Utc>> {
+    let normalized = normalize_teamwork_iso_timestamp_str(raw);
+    DateTime::parse_from_rfc3339(&normalized)
+        .map(|dt| dt.with_timezone(&Utc))
+        .ok()
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%dT%H:%M:%S%.f")
+                .ok()
+                .map(|ndt| ndt.and_utc())
+        })
+}
+
+fn compare_optional_teamwork_timestamps(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
+    match (a, b) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(sa), Some(sb)) => {
+            match (
+                parse_teamwork_timestamp_utc(sa),
+                parse_teamwork_timestamp_utc(sb),
+            ) {
+                (Some(da), Some(db)) => da.cmp(&db),
+                _ => normalize_teamwork_iso_timestamp_str(sa)
+                    .cmp(&normalize_teamwork_iso_timestamp_str(sb)),
+            }
+        }
+    }
+}
+
+fn effective_teamwork_run_timestamp(run: &AntigravityTeamworkRun) -> Option<&str> {
+    match (run.updated_at.as_deref(), run.created_at.as_deref()) {
+        (Some(u), Some(c)) => {
+            if compare_optional_teamwork_timestamps(Some(c), Some(u)).is_gt() {
+                Some(c)
+            } else {
+                Some(u)
+            }
+        }
+        (Some(u), None) => Some(u),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+#[derive(Clone)]
 struct CachedTrajectoryTeamworkScan {
     fingerprint: super::sqlite_ro::SqliteHeaderFingerprint,
     last_idx: i64,
@@ -1698,7 +1759,10 @@ fn build_teamwork_run(
     let mut seen_member_ids: HashSet<String> = HashSet::new();
     let mut latest_mtime: Option<String> = None;
     let mut bump_mtime = |candidate: Option<&String>| {
-        if let Some(ts) = candidate.filter(|ts| latest_mtime.as_ref().is_none_or(|cur| *ts > cur)) {
+        if let Some(ts) = candidate.filter(|ts| {
+            compare_optional_teamwork_timestamps(Some(ts.as_str()), latest_mtime.as_deref())
+                .is_gt()
+        }) {
             latest_mtime = Some(ts.clone());
         }
     };
@@ -2001,15 +2065,23 @@ pub fn read_antigravity_teamwork_board(
         return None;
     }
 
-    // Order active runs first, then newest runs first so `runs[0]` is the
-    // primary run displayed in Session Details.
+    // Order active runs first, then newest runs first (falling back from
+    // `updated_at` to `created_at` for not-yet-indexed runs) so `runs[0]` is
+    // the primary run displayed in Session Details.
     runs.sort_by(|a, b| {
         let a_active = a.phase == "running" || a.phase == "interview";
         let b_active = b.phase == "running" || b.phase == "interview";
+        let a_ts = effective_teamwork_run_timestamp(a);
+        let b_ts = effective_teamwork_run_timestamp(b);
         b_active
             .cmp(&a_active)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| compare_optional_teamwork_timestamps(b_ts, a_ts))
+            .then_with(|| {
+                compare_optional_teamwork_timestamps(
+                    b.created_at.as_deref(),
+                    a.created_at.as_deref(),
+                )
+            })
             .then_with(|| b.sentinel_id.cmp(&a.sentinel_id))
     });
 
@@ -10220,13 +10292,8 @@ mod tests {
         let merged = read_antigravity_teamwork_board(dir.path(), root, false)
             .expect("merged runs should include both indexed and unindexed sentinels");
         assert_eq!(merged.runs.len(), 2);
-        let merged_ids: HashSet<&str> = merged
-            .runs
-            .iter()
-            .map(|r| r.sentinel_id.as_str())
-            .collect();
-        assert!(merged_ids.contains(sentinel));
-        assert!(merged_ids.contains(second_sentinel));
+        assert_eq!(merged.runs[0].sentinel_id, second_sentinel);
+        assert_eq!(merged.runs[1].sentinel_id, sentinel);
 
         // Unrelated non-teamwork session must return None without false matches
         // even when `scratch/teamwork` exists on disk.
