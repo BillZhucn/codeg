@@ -7,6 +7,7 @@ import {
 import { create } from "zustand"
 import { useShallow } from "zustand/react/shallow"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useSessionFileTabsStore } from "@/stores/session-file-tabs-store"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import {
   getFolderConversation,
@@ -1845,6 +1846,9 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     const index = prevState.rawTabs.findIndex((t) => t.id === tabId)
     if (index >= 0) {
       const closingTab = prevState.rawTabs[index]
+      if (closingTab.conversationId == null) {
+        useSessionFileTabsStore.getState().dropScope(`draft:${closingTab.id}`)
+      }
       if (options?.recordForReopen !== false) {
         pushClosedTab(snapshotConversationTab(closingTab, index))
       }
@@ -2729,6 +2733,9 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     folderId,
     workingDir
   ) => {
+    useSessionFileTabsStore
+      .getState()
+      .migrateScope(`draft:${tabId}`, `conv:${conversationId}`)
     const prevState = get()
     const nextTabs = prevState.rawTabs.flatMap((tab) => {
       if (tab.id === tabId) {

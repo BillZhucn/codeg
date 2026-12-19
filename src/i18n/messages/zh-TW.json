@@ -2522,7 +2522,9 @@
       "activityPrioritiesGroup": "優先事項",
       "activityEmpty": "暫無對話活動",
       "focusSessionMode": "專注單頁對話",
-      "focusSessionModeHint": "隱藏頂部對話分頁列，在單對話或分割檢視下均將標題列融入單行頂列；隨時可切回多分頁檢視。"
+      "focusSessionModeHint": "隱藏頂部對話分頁列，在單對話或分割檢視下均將標題列融入單行頂列；隨時可切回多分頁檢視。",
+      "filesFollowSession": "檔案欄跟隨對話",
+      "filesFollowSessionHint": "右側僅顯示目前對話開啟的檔案、預覽與停靠提問分頁，切回對話時自動還原。"
     },
     "conversation": {
       "reloadFailed": "會話重新載入失敗：{message}",
