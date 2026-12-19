@@ -304,6 +304,10 @@ export function PermissionDialog({
     draftKey: string
     data: AntigravityRuleInspection
   } | null>(null)
+  const [allowInspectionState, setAllowInspectionState] = useState<{
+    baseKey: string
+    data: AntigravityRuleInspection
+  } | null>(null)
   const inspectSeqRef = useRef(0)
   const [autocompleteOpenRequestId, setAutocompleteOpenRequestId] = useState<
     string | null
@@ -351,6 +355,7 @@ export function PermissionDialog({
     ? ruleState.bucket
     : defaultBucket
   const effectBaseKey = `${effectRequestId}\0${effectBucket}\0${workspacePath ?? ""}`
+  const allowBaseKey = `${effectRequestId}\0allow\0${workspacePath ?? ""}`
   const effectDraftTrimmed =
     effectIsCurrentRule && ruleState.edited ? ruleState.draft.trim() : ""
   const effectDraftKey = `${effectBaseKey}\0${effectDraftTrimmed}`
@@ -374,6 +379,12 @@ export function PermissionDialog({
             draftKey: effectDraftKey,
             data: res,
           })
+          if (effectBucket === "allow") {
+            setAllowInspectionState({
+              baseKey: allowBaseKey,
+              data: res,
+            })
+          }
         })
         .catch(() => {
           // Graceful fallback to local suggestions on inspection error.
@@ -386,6 +397,7 @@ export function PermissionDialog({
     workspacePath,
     effectBucket,
     effectBaseKey,
+    allowBaseKey,
     effectDraftKey,
     effectDraftTrimmed,
   ])
@@ -424,6 +436,10 @@ export function PermissionDialog({
     inspectionState && inspectionState.baseKey === effectBaseKey
       ? inspectionState.data
       : null
+  const activeAllowInspection =
+    allowInspectionState && allowInspectionState.baseKey === allowBaseKey
+      ? allowInspectionState.data
+      : null
   const activeValidation =
     activeInspection && inspectionState?.draftKey === effectDraftKey
       ? activeInspection.validation
@@ -437,9 +453,19 @@ export function PermissionDialog({
         explanationArg: item.explanation_arg,
       }))
     : localSuggestions
+  const allowSuggestions: NormalizedRuleSuggestion[] = activeAllowInspection
+    ? activeAllowInspection.suggestions.map((item) => ({
+        rule: item.rule,
+        labelKind: item.label_kind,
+        riskLevel: item.risk_level,
+        explanationKind: item.explanation_kind,
+        explanationArg: item.explanation_arg,
+      }))
+    : localSuggestions
   const suggestedRule = suggestions[0]?.rule ?? ""
-  const topSafeSuggestion =
-    suggestions.find((item) => item.riskLevel === "safe") ?? null
+  const allowSuggestedRule = allowSuggestions[0]?.rule ?? ""
+  const topSafeAllowSuggestion =
+    allowSuggestions.find((item) => item.riskLevel === "safe") ?? null
   const ruleDraft =
     isCurrentRuleState && ruleState.edited ? ruleState.draft : suggestedRule
   const selectedSuggestion =
@@ -457,8 +483,8 @@ export function PermissionDialog({
     ruleDraft,
     activeInspection?.completion_context ?? null
   )
-  const proactiveKey = topSafeSuggestion
-    ? `${currentRequestId}:${topSafeSuggestion.rule}`
+  const proactiveKey = topSafeAllowSuggestion
+    ? `${currentRequestId}:${topSafeAllowSuggestion.rule}`
     : null
 
   const canSaveAntigravityRule = agentType === "antigravity"
@@ -472,17 +498,20 @@ export function PermissionDialog({
     null
   const canRejectWithNote = Boolean(rejectOption && onRejectWithNote)
   const proactiveCount =
-    canSaveAntigravityRule && !highRiskGuard && topSafeSuggestion
-      ? getAntigravityRuleApprovalCount(workspacePath, topSafeSuggestion.rule)
+    canSaveAntigravityRule && !highRiskGuard && topSafeAllowSuggestion
+      ? getAntigravityRuleApprovalCount(
+          workspacePath,
+          topSafeAllowSuggestion.rule
+        )
       : 0
   const showProactiveBanner = Boolean(
     canSaveAntigravityRule &&
     !highRiskGuard &&
     allowOption &&
-    topSafeSuggestion &&
+    topSafeAllowSuggestion &&
     (connectionId || workspacePath) &&
     proactiveKey !== dismissedProactiveKey &&
-    shouldProactivelySuggestRule(workspacePath, topSafeSuggestion.rule)
+    shouldProactivelySuggestRule(workspacePath, topSafeAllowSuggestion.rule)
   )
   const primarySettleOption =
     ruleBucket === "allow"
@@ -1463,14 +1492,14 @@ export function PermissionDialog({
         </div>
       )}
 
-      {showProactiveBanner && topSafeSuggestion && allowOption && (
+      {showProactiveBanner && topSafeAllowSuggestion && allowOption && (
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/5 px-2.5 py-2 text-2xs">
           <div className="flex min-w-0 flex-1 items-center gap-1.5 text-foreground/90">
             <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
             <span className="min-w-0 break-words [overflow-wrap:anywhere]">
               {t("proactiveSuggestTitle", {
                 count: proactiveCount,
-                rule: topSafeSuggestion.rule,
+                rule: topSafeAllowSuggestion.rule,
               })}
             </span>
           </div>
@@ -1483,7 +1512,7 @@ export function PermissionDialog({
                   handleSaveRule(allowOption.option_id, {
                     bucket: "allow",
                     scope: "session",
-                    rule: topSafeSuggestion.rule,
+                    rule: topSafeAllowSuggestion.rule,
                   })
                 }
                 size="sm"
@@ -1501,7 +1530,7 @@ export function PermissionDialog({
                   handleSaveRule(allowOption.option_id, {
                     bucket: "allow",
                     scope: "project",
-                    rule: topSafeSuggestion.rule,
+                    rule: topSafeAllowSuggestion.rule,
                   })
                 }
                 size="sm"
@@ -1517,7 +1546,7 @@ export function PermissionDialog({
               onClick={() => {
                 dismissAntigravityRulePromotion(
                   workspacePath,
-                  topSafeSuggestion.rule
+                  topSafeAllowSuggestion.rule
                 )
                 setDismissedProactiveKey(proactiveKey)
               }}
@@ -1554,11 +1583,11 @@ export function PermissionDialog({
                   canSaveAntigravityRule &&
                   !highRiskGuard &&
                   opt.kind === "allow_once" &&
-                  topSafeSuggestion
+                  topSafeAllowSuggestion
                 ) {
                   recordManualAntigravityApproval(
                     workspacePath,
-                    topSafeSuggestion.rule
+                    topSafeAllowSuggestion.rule
                   )
                 }
                 onRespond(permission.request_id, opt.option_id)
@@ -1601,7 +1630,7 @@ export function PermissionDialog({
         {canSaveAntigravityRule &&
           !highRiskGuard &&
           allowOption &&
-          suggestedRule && (
+          allowSuggestedRule && (
             <>
               {connectionId ? (
                 <Button
@@ -1611,10 +1640,10 @@ export function PermissionDialog({
                     handleSaveRule(allowOption.option_id, {
                       bucket: "allow",
                       scope: "session",
-                      rule: suggestedRule,
+                      rule: allowSuggestedRule,
                     })
                   }
-                  title={suggestedRule}
+                  title={allowSuggestedRule}
                   type="button"
                   variant="outline"
                 >
@@ -1629,10 +1658,10 @@ export function PermissionDialog({
                     handleSaveRule(allowOption.option_id, {
                       bucket: "allow",
                       scope: "project",
-                      rule: suggestedRule,
+                      rule: allowSuggestedRule,
                     })
                   }
-                  title={suggestedRule}
+                  title={allowSuggestedRule}
                   type="button"
                   variant="outline"
                 >

@@ -1532,6 +1532,7 @@ describe("PermissionDialog", () => {
         permission={permission}
         onRespond={() => {}}
         agentType="antigravity"
+        connectionId="conn-1"
         workspacePath="/repo"
       />
     )
@@ -1558,6 +1559,8 @@ describe("PermissionDialog", () => {
   })
 
   it("shows unavailable reason for compound commands and lets users switch to Deny", async () => {
+    recordManualAntigravityApproval("/repo", "command(git push)")
+    recordManualAntigravityApproval("/repo", "command(git push)")
     vi.mocked(acpAntigravityInspectPermissionRules).mockImplementation(
       async ({ bucket }) => {
         if (bucket === "deny") {
@@ -1612,6 +1615,7 @@ describe("PermissionDialog", () => {
         permission={permission}
         onRespond={() => {}}
         agentType="antigravity"
+        connectionId="conn-1"
         workspacePath="/repo"
       />
     )
@@ -1629,6 +1633,14 @@ describe("PermissionDialog", () => {
         screen.getByRole("button", { name: "command(git push)" })
       ).toBeInTheDocument()
     })
+    // Deny-bucket suggestions must never leak into Allow shortcuts or proactive promotion.
+    expect(
+      screen.queryByRole("button", { name: "Allow for session" })
+    ).toBeNull()
+    expect(
+      screen.queryByRole("button", { name: "Allow for project" })
+    ).toBeNull()
+    expect(screen.queryByText(/Allowed \d+ times manually/)).toBeNull()
   })
 
   it("offers controlled autocomplete suggestions and proactive promotion after repeated approvals", async () => {
