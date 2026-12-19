@@ -115,6 +115,7 @@ export interface AppWorkspaceStoreState {
     reconcileParent?: { parentId: number; seqAtRequest: number }
   ) => void
   getParentMutationSeq: () => number
+  wasParentMutatedSince: (id: number, seq: number) => boolean
   getBranch: (folderId: number) => string | null | undefined
   setBranch: (folderId: number, branch: string | null) => void
   /** Equality-guarded merge of one folder's polled HEAD into branches/gitHeads. */
@@ -795,6 +796,8 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     },
 
     getParentMutationSeq: () => parentMutationSeq,
+
+    wasParentMutatedSince: (id, seq) => (parentLinkSeq.get(id) ?? 0) > seq,
 
     getBranch: (folderId) => get().branches.get(folderId),
 

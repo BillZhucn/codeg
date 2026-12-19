@@ -2941,4 +2941,57 @@ describe("SidebarConversationList — active sub-session trees", () => {
     ).toBe(700)
     expect(document.querySelector('[data-conversation-id="701"]')).toBeNull()
   })
+
+  it("repairs a stale pre-request parent mapping when fetching the new parent's children while rejecting mid-flight reattachments", async () => {
+    const rootA = conv(800, 1, {
+      title: "Former Parent A",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 0,
+    })
+    const rootB = conv(810, 1, {
+      title: "New Parent B",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const movedAsk = conv(801, 1, {
+      title: "Moved Ask Child",
+      kind: "ask",
+      parent_id: 810,
+      status: "in_progress",
+    })
+
+    // Pre-existing stale link (801 -> 800) from before an offline re-parenting.
+    useAppWorkspaceStore.setState({ conversations: [rootA, rootB] })
+    useAppWorkspaceStore
+      .getState()
+      .applyConversationUpsert({ ...movedAsk, parent_id: 800 })
+    expect(
+      useAppWorkspaceStore.getState().parentByConversationId.get(801)
+    ).toBe(800)
+
+    listChildrenSpy.mockImplementation(async (parentId: number) => {
+      if (parentId === 810) return [movedAsk]
+      return []
+    })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted />
+      </NextIntlClientProvider>
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(
+      useAppWorkspaceStore.getState().parentByConversationId.get(801)
+    ).toBe(810)
+    expect(
+      document.querySelector('[data-conversation-id="801"]')
+    ).not.toBeNull()
+  })
 })

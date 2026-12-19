@@ -2419,8 +2419,10 @@ export function SidebarConversationList({
           if (tomb.has(c.id) || seenRoots.has(c.id) || listedRoots.has(c.id)) {
             return false
           }
-          const currentParent = knownParents.get(c.id)
-          return currentParent === undefined || currentParent === id
+          if (storeState.wasParentMutatedSince(c.id, seqAtRequest)) {
+            return knownParents.get(c.id) === id
+          }
+          return true
         })
       }
       const initialLiveFetched = filterLiveFetched(fetched)
