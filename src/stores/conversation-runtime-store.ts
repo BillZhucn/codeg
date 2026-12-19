@@ -408,10 +408,16 @@ type Action =
        * refreshed detail while leaving surviving turns in `localTurns` (an
        * unpersisted cancelled prompt, or a turn promoted while the fetch was in
        * flight), advance the batch anchor to the tail of the loaded transcript
-       * (or the stamped in-flight prompt) instead of clearing it to `null`, so
-       * subsequent rounds keep verifiable coverage and windowed metadata sync.
+       * (or the surviving prompt's position) instead of clearing it to `null`,
+       * so subsequent rounds keep verifiable coverage and windowed metadata sync.
        */
       reanchorRemainingLocalTurns?: boolean
+      /**
+       * Relative index in `detail.turns` immediately after the last persisted
+       * round retired by this dispatch, bounding the scan for any surviving
+       * local prompt already on disk under a parser id.
+       */
+      retiredThroughRel?: number | null
     }
   | {
       type: "CLEAR_DETAIL_LOADING"
@@ -864,19 +870,61 @@ function recaptureBatchStart(
 }
 
 function recaptureTailBatchStart(
-  session: ConversationRuntimeSession
+  session: ConversationRuntimeSession,
+  prevBoundaryIndex: number | null,
+  retiredThroughRel: number | null
 ): BatchStartCapture {
   const detail = session.detail
   if (!detail) {
     return { baseline: null, boundaryIndex: null, boundaryHash: null }
   }
   const turns = detail.turns
-  const prompt = session.optimisticTurns[0]
-  const stamped =
-    prompt && detail.in_flight_user_turn_id === prompt.id
-      ? turns.findIndex((t) => t.role === "user" && t.id === prompt.id)
-      : -1
-  return captureAt(detail, stamped !== -1 ? stamped : turns.length)
+  let anchorRel = turns.length
+
+  // 1. Authoritative backend stamp for an in-flight prompt, whether it is
+  // still in `optimisticTurns` or was promoted into `localTurns` while this
+  // fetch was in flight.
+  const inFlightId = detail.in_flight_user_turn_id ?? null
+  const inFlightSurvives =
+    inFlightId !== null &&
+    (session.optimisticTurns[0]?.id === inFlightId ||
+      session.localTurns.some((t) => t.role === "user" && t.id === inFlightId))
+  if (inFlightSurvives) {
+    const stamped = turns.findIndex(
+      (t) => t.role === "user" && t.id === inFlightId
+    )
+    if (stamped !== -1) anchorRel = Math.min(anchorRel, stamped)
+  }
+
+  // 2. When the previous batch boundary is known in this window, also check
+  // for any surviving local prompt already persisted after the last retired
+  // round under a parser id (e.g. a mid-fetch completed turn whose prompt
+  // reached disk without its reply yet). Never scan before a known boundary
+  // (or when unknown), so an older historical prompt with identical text
+  // cannot pull the anchor backward.
+  const prevStart =
+    prevBoundaryIndex === null ? -1 : prevBoundaryIndex - turnsOffsetOf(detail)
+  if (prevStart >= 0) {
+    const scanFrom = Math.max(prevStart, retiredThroughRel ?? prevStart)
+    const survivingPromptKeys = new Set(
+      session.localTurns
+        .filter((t) => t.role === "user")
+        .map((t) => userTurnContentKey(t))
+    )
+    if (survivingPromptKeys.size > 0) {
+      for (let i = scanFrom; i < anchorRel; i++) {
+        if (
+          turns[i].role === "user" &&
+          survivingPromptKeys.has(userTurnContentKey(turns[i]))
+        ) {
+          anchorRel = i
+          break
+        }
+      }
+    }
+  }
+
+  return captureAt(detail, anchorRel)
 }
 
 interface BuiltStreamingTurns {
@@ -3118,7 +3166,11 @@ function reducer(
         nextSession.rebaseBatchOnNextLoad = false
         nextSession.pendingDropLiveTurnIds = undefined
         const capture = reanchorTail
-          ? recaptureTailBatchStart(nextSession)
+          ? recaptureTailBatchStart(
+              nextSession,
+              current.batchBoundaryIndex,
+              action.retiredThroughRel ?? null
+            )
           : recaptureBatchStart(nextSession)
         nextSession.historyAssistantBaseline = capture.baseline
         nextSession.batchBoundaryIndex = capture.boundaryIndex
@@ -4641,6 +4693,7 @@ function matchCoveredLocalRounds(
   localRoundCount: number
   matchedRoundCount: number
   firstMatchedPos: number
+  afterLastMatchedPos: number
 } {
   const persistedUserIndices: number[] = []
   for (let i = rangeStart; i < end; i++) {
@@ -4653,6 +4706,7 @@ function matchCoveredLocalRounds(
         : end
     return {
       pos,
+      nextPos,
       key: userTurnContentKey(turns[pos]),
       hasReply: nextPos > pos + 1,
     }
@@ -4699,6 +4753,7 @@ function matchCoveredLocalRounds(
   let pCursor = 0
   let matchedRoundCount = 0
   let firstMatchedPos = -1
+  let afterLastMatchedPos = rangeStart
   for (const local of localRounds) {
     const ambiguous =
       (localKeyCounts.get(local.key) ?? 0) >
@@ -4728,6 +4783,7 @@ function matchCoveredLocalRounds(
       if (firstMatchedPos === -1) {
         firstMatchedPos = persistedRounds[matchedIdx].pos
       }
+      afterLastMatchedPos = persistedRounds[matchedIdx].nextPos
       matchedRoundCount += 1
       pCursor = matchedIdx + 1
     }
@@ -4738,6 +4794,7 @@ function matchCoveredLocalRounds(
     localRoundCount: localRounds.length,
     matchedRoundCount,
     firstMatchedPos,
+    afterLastMatchedPos,
   }
 }
 
@@ -4784,30 +4841,6 @@ function holdsCoveredLocalTurns(
     }
   }
   return true
-}
-
-/**
- * IDs of the rounds in `localTurns` whose prompt (and reply, when present) can
- * be matched in order against `detail.turns` after `batchBoundaryIndex`.
- * Used on retry exhaustion when accepting a non-empty refreshed detail so
- * persisted rounds are retired without deleting an unpersisted turn (e.g. a
- * reply-less cancelled prompt) or duplicating an already-persisted later round.
- */
-function coveredLocalTurnIds(
-  detail: DbConversationDetail,
-  batchBoundaryIndex: number | null,
-  localTurns: MessageTurn[]
-): string[] {
-  if (localTurns.length === 0 || batchBoundaryIndex === null) return []
-  const turns = detail.turns
-  const inFlightId = detail.in_flight_user_turn_id ?? null
-  const end =
-    inFlightId === null
-      ? turns.length
-      : turns.findIndex((t) => t.role === "user" && t.id === inFlightId)
-  const start = batchBoundaryIndex - turnsOffsetOf(detail)
-  if (start < 0 || end <= start) return []
-  return matchCoveredLocalRounds(turns, start, end, localTurns).retired
 }
 
 function holdsExactlyTurns(
@@ -5926,6 +5959,21 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
               cancel()
               return
             }
+            const start =
+              batchBoundaryIndex === null
+                ? -1
+                : batchBoundaryIndex - turnsOffsetOf(detail)
+            const inFlightId = detail.in_flight_user_turn_id ?? null
+            const end =
+              inFlightId === null
+                ? detail.turns.length
+                : detail.turns.findIndex(
+                    (t) => t.role === "user" && t.id === inFlightId
+                  )
+            const matchLocal = (localTurns: MessageTurn[]) =>
+              batchBoundaryIndex !== null && start >= 0 && end > start
+                ? matchCoveredLocalRounds(detail.turns, start, end, localTurns)
+                : null
             const covered = holdsCoveredLocalTurns(
               detail,
               batchBoundaryIndex,
@@ -5933,14 +5981,15 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
             )
             if (covered) {
               const latest = get().byConversationId.get(conversationId)
+              const hasNewerLocal =
+                latest != null &&
+                latest.localTurns.length > attemptSnapshot.length
+              const targetLocal = hasNewerLocal
+                ? latest.localTurns
+                : attemptSnapshot
+              const matched = matchLocal(targetLocal)
               const extraCovered =
-                latest && latest.localTurns.length > attemptSnapshot.length
-                  ? coveredLocalTurnIds(
-                      detail,
-                      batchBoundaryIndex,
-                      latest.localTurns
-                    )
-                  : []
+                hasNewerLocal && matched ? matched.retired : []
               const retireIds =
                 attemptSnapshot.length > 0 || extraCovered.length > 0
                   ? Array.from(
@@ -5962,14 +6011,11 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
                 preserveLive: options.preserveLive ?? false,
                 dropLiveTurnIds,
                 reanchorRemainingLocalTurns: true,
+                retiredThroughRel: matched?.afterLastMatchedPos ?? null,
               })
               cancel()
               return
             }
-            const start =
-              batchBoundaryIndex === null
-                ? -1
-                : batchBoundaryIndex - turnsOffsetOf(detail)
             const canRetryForCoverage =
               detail.turns.length === 0 ||
               (batchBoundaryIndex !== null && start >= 0)
@@ -5987,11 +6033,8 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
               const targetLocal =
                 get().byConversationId.get(conversationId)?.localTurns ??
                 attemptSnapshot
-              const coveredIds = coveredLocalTurnIds(
-                detail,
-                batchBoundaryIndex,
-                targetLocal
-              )
+              const matched = matchLocal(targetLocal)
+              const coveredIds = matched?.retired ?? []
               const dropLiveTurnIds =
                 coveredIds.length > 0
                   ? options.dropLiveTurnIds?.length
@@ -6005,6 +6048,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
                 preserveLive: options.preserveLive ?? false,
                 dropLiveTurnIds,
                 reanchorRemainingLocalTurns: true,
+                retiredThroughRel: matched?.afterLastMatchedPos ?? null,
               })
               cancel()
               return
