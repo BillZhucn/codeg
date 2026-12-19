@@ -3162,4 +3162,528 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       "acp-rw-2",
     ])
   })
+
+  it("waits for persisted tool_result output before retiring a cancelled OpenCode tool-ending reply", async () => {
+    vi.useFakeTimers()
+    try {
+      const initialHistory = [
+        makeTurn("turn-0", "user", "first prompt", 0),
+        makeTurn("turn-1", "assistant", "first reply", 1),
+      ]
+      const localReply: MessageTurn = {
+        id: "live-42-1",
+        role: "assistant",
+        blocks: [
+          { type: "text", text: "Let me run the tests" },
+          {
+            type: "tool_use",
+            tool_use_id: "call_1",
+            tool_name: "bash",
+            input_preview: "npm test",
+            status: "completed",
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "call_1",
+            output_preview: "all tests passed",
+            is_error: false,
+          },
+        ],
+        timestamp: new Date(1_700_000_003_000).toISOString(),
+      }
+      const runningToolDisk = detailWithTurns(
+        [
+          ...initialHistory,
+          makeTurn("oc-1-user", "user", "run tests", 2),
+          {
+            id: "oc-1",
+            role: "assistant",
+            blocks: [
+              { type: "text", text: "Let me run the tests" },
+              {
+                type: "tool_use",
+                tool_use_id: "call_1",
+                tool_name: "bash",
+                input_preview: "npm test",
+                status: null,
+              },
+              {
+                type: "tool_result",
+                tool_use_id: "call_1",
+                output_preview: null,
+                is_error: false,
+              },
+            ],
+            timestamp: new Date(1_700_000_003_000).toISOString(),
+          },
+        ],
+        { in_flight_user_turn_id: null }
+      )
+      const completeToolDisk = detailWithTurns(
+        [
+          ...initialHistory,
+          makeTurn("oc-1-user", "user", "run tests", 2),
+          {
+            id: "oc-1",
+            role: "assistant",
+            blocks: [
+              { type: "text", text: "Let me run the tests" },
+              {
+                type: "tool_use",
+                tool_use_id: "call_1",
+                tool_name: "bash",
+                input_preview: "npm test",
+                status: null,
+              },
+              {
+                type: "tool_result",
+                tool_use_id: "call_1",
+                output_preview: "all tests passed",
+                is_error: false,
+              },
+            ],
+            timestamp: new Date(1_700_000_003_000).toISOString(),
+          },
+          makeTurn("oc-bg-1", "assistant", "background update", 4),
+        ],
+        { in_flight_user_turn_id: null }
+      )
+      seed({
+        detail: detailWithTurns(initialHistory),
+        localTurns: [makeTurn("opt-1", "user", "run tests", 2), localReply],
+        batchBoundaryIndex: 2,
+        pendingOutOfTurnContent: true,
+      })
+      mockGet
+        .mockResolvedValueOnce(runningToolDisk)
+        .mockResolvedValueOnce(completeToolDisk)
+
+      const request = actions().refetchDetail(CID, {
+        preserveLive: true,
+        retireLocalTurns: true,
+      })
+      await flush()
+
+      expect(mockGet).toHaveBeenCalledTimes(1)
+      expect(session()?.detailLoading).toBe(true)
+      expect(session()?.localTurns.map((t) => t.id)).toEqual([
+        "opt-1",
+        "live-42-1",
+      ])
+      expect(session()?.pendingOutOfTurnContent).toBe(true)
+
+      await vi.advanceTimersByTimeAsync(500)
+      await request
+
+      expect(mockGet).toHaveBeenCalledTimes(2)
+      expect(session()?.localTurns).toEqual([])
+      expect(session()?.pendingOutOfTurnContent).toBe(false)
+      expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+        "turn-0",
+        "turn-1",
+        "oc-1-user",
+        "oc-1",
+        "oc-bg-1",
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("rejects partial streaming tool output, per-id unpopulated trailing tools, and running subagent agent_stats, while retiring empty-output and reformatted tools", async () => {
+    vi.useFakeTimers()
+    try {
+      const initialHistory = [
+        makeTurn("turn-0", "user", "first prompt", 0),
+        makeTurn("turn-1", "assistant", "first reply", 1),
+      ]
+      const makeLocalCase = (
+        localBlocks: MessageTurn["blocks"],
+        partialDiskBlocks: MessageTurn["blocks"],
+        completeDiskBlocks: MessageTurn["blocks"]
+      ) => {
+        resetConversationRuntimeStore()
+        mockGet.mockReset()
+        seed({
+          detail: detailWithTurns(initialHistory),
+          localTurns: [
+            makeTurn("opt-1", "user", "p1", 2),
+            {
+              id: "live-42-1",
+              role: "assistant",
+              blocks: localBlocks,
+              timestamp: new Date(1_700_000_003_000).toISOString(),
+            },
+          ],
+          batchBoundaryIndex: 2,
+          pendingOutOfTurnContent: true,
+        })
+        mockGet
+          .mockResolvedValueOnce(
+            detailWithTurns(
+              [
+                ...initialHistory,
+                makeTurn("oc-1-user", "user", "p1", 2),
+                {
+                  id: "oc-1",
+                  role: "assistant",
+                  blocks: partialDiskBlocks,
+                  timestamp: new Date(1_700_000_003_000).toISOString(),
+                },
+              ],
+              { in_flight_user_turn_id: null }
+            )
+          )
+          .mockResolvedValueOnce(
+            detailWithTurns(
+              [
+                ...initialHistory,
+                makeTurn("oc-1-user", "user", "p1", 2),
+                {
+                  id: "oc-1",
+                  role: "assistant",
+                  blocks: completeDiskBlocks,
+                  timestamp: new Date(1_700_000_003_000).toISOString(),
+                },
+              ],
+              { in_flight_user_turn_id: null }
+            )
+          )
+      }
+
+      // Sub-case A: partial streaming prefix without exit_code/is_error waits.
+      makeLocalCase(
+        [
+          {
+            type: "tool_use",
+            tool_use_id: "call_1",
+            tool_name: "bash",
+            input_preview: "run",
+            status: "completed",
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "call_1",
+            output_preview: "step 1\nstep 2 done",
+            is_error: false,
+          },
+        ],
+        [
+          {
+            type: "tool_use",
+            tool_use_id: "call_1",
+            tool_name: "bash",
+            input_preview: "run",
+            status: null,
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "call_1",
+            output_preview: "step 1",
+            is_error: false,
+            exit_code: null,
+          },
+        ],
+        [
+          {
+            type: "tool_use",
+            tool_use_id: "call_1",
+            tool_name: "bash",
+            input_preview: "run",
+            status: null,
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "call_1",
+            output_preview: "step 1\nstep 2 done",
+            is_error: false,
+            exit_code: 0,
+          },
+        ]
+      )
+      let req = actions().refetchDetail(CID, {
+        preserveLive: true,
+        retireLocalTurns: true,
+      })
+      await flush()
+      expect(session()?.localTurns.map((t) => t.id)).toEqual([
+        "opt-1",
+        "live-42-1",
+      ])
+      await vi.advanceTimersByTimeAsync(500)
+      await req
+      expect(mockGet).toHaveBeenCalledTimes(2)
+      expect(session()?.localTurns).toEqual([])
+
+      // Sub-case B: per-ID mismatch even when populatedToolResults both equal 1.
+      makeLocalCase(
+        [
+          {
+            type: "tool_use",
+            tool_use_id: "call_1",
+            tool_name: "bash",
+            input_preview: "a",
+            status: "completed",
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "call_1",
+            output_preview: null,
+            is_error: false,
+          },
+          {
+            type: "tool_use",
+            tool_use_id: "call_2",
+            tool_name: "bash",
+            input_preview: "b",
+            status: "completed",
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "call_2",
+            output_preview: "ok",
+            is_error: false,
+          },
+        ],
+        [
+          {
+            type: "tool_use",
+            tool_use_id: "call_1",
+            tool_name: "bash",
+            input_preview: "a",
+            status: null,
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "call_1",
+            output_preview: null,
+            is_error: false,
+            exit_code: 0,
+          },
+          {
+            type: "tool_use",
+            tool_use_id: "call_2",
+            tool_name: "bash",
+            input_preview: "b",
+            status: null,
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "call_2",
+            output_preview: null,
+            is_error: false,
+          },
+        ],
+        [
+          {
+            type: "tool_use",
+            tool_use_id: "call_1",
+            tool_name: "bash",
+            input_preview: "a",
+            status: null,
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "call_1",
+            output_preview: null,
+            is_error: false,
+            exit_code: 0,
+          },
+          {
+            type: "tool_use",
+            tool_use_id: "call_2",
+            tool_name: "bash",
+            input_preview: "b",
+            status: null,
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "call_2",
+            output_preview: "ok",
+            is_error: false,
+          },
+        ]
+      )
+      req = actions().refetchDetail(CID, {
+        preserveLive: true,
+        retireLocalTurns: true,
+      })
+      await flush()
+      expect(session()?.localTurns.map((t) => t.id)).toEqual([
+        "opt-1",
+        "live-42-1",
+      ])
+      await vi.advanceTimersByTimeAsync(500)
+      await req
+      expect(mockGet).toHaveBeenCalledTimes(2)
+      expect(session()?.localTurns).toEqual([])
+
+      // Sub-case C: OpenCode running subagent with child tool calls must wait.
+      makeLocalCase(
+        [
+          {
+            type: "tool_use",
+            tool_use_id: "task_1",
+            tool_name: "Agent",
+            input_preview: "inspect",
+            status: "completed",
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "task_1",
+            output_preview: "done",
+            is_error: false,
+          },
+        ],
+        [
+          {
+            type: "tool_use",
+            tool_use_id: "task_1",
+            tool_name: "Agent",
+            input_preview: "inspect",
+            status: null,
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "task_1",
+            output_preview: null,
+            is_error: false,
+            agent_stats: {
+              status: "running",
+              tool_calls: [
+                {
+                  tool_name: "read",
+                  input_preview: null,
+                  output_preview: "x",
+                  is_error: false,
+                },
+              ],
+            },
+          },
+        ],
+        [
+          {
+            type: "tool_use",
+            tool_use_id: "task_1",
+            tool_name: "Agent",
+            input_preview: "inspect",
+            status: null,
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "task_1",
+            output_preview: "done",
+            is_error: false,
+            agent_stats: {
+              status: "completed",
+              tool_calls: [
+                {
+                  tool_name: "read",
+                  input_preview: null,
+                  output_preview: "x",
+                  is_error: false,
+                },
+              ],
+            },
+          },
+        ]
+      )
+      req = actions().refetchDetail(CID, {
+        preserveLive: true,
+        retireLocalTurns: true,
+      })
+      await flush()
+      expect(session()?.localTurns.map((t) => t.id)).toEqual([
+        "opt-1",
+        "live-42-1",
+      ])
+      await vi.advanceTimersByTimeAsync(500)
+      await req
+      expect(mockGet).toHaveBeenCalledTimes(2)
+      expect(session()?.localTurns).toEqual([])
+
+      // Sub-case D: empty-output and reformatted tools retire on first reload.
+      makeLocalCase(
+        [
+          {
+            type: "tool_use",
+            tool_use_id: "empty_1",
+            tool_name: "bash",
+            input_preview: "true",
+            status: "completed",
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "empty_1",
+            output_preview: null,
+            is_error: false,
+          },
+        ],
+        [
+          {
+            type: "tool_use",
+            tool_use_id: "empty_1",
+            tool_name: "bash",
+            input_preview: "true",
+            status: null,
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "empty_1",
+            output_preview: null,
+            is_error: false,
+          },
+        ],
+        []
+      )
+      await actions().refetchDetail(CID, {
+        preserveLive: true,
+        retireLocalTurns: true,
+      })
+      expect(mockGet).toHaveBeenCalledTimes(1)
+      expect(session()?.localTurns).toEqual([])
+
+      makeLocalCase(
+        [
+          {
+            type: "tool_use",
+            tool_use_id: "read_1",
+            tool_name: "read",
+            input_preview: "a.ts",
+            status: "completed",
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "read_1",
+            output_preview: "raw file text",
+            is_error: false,
+          },
+        ],
+        [
+          {
+            type: "tool_use",
+            tool_use_id: "read_1",
+            tool_name: "read",
+            input_preview: "a.ts",
+            status: null,
+          },
+          {
+            type: "tool_result",
+            tool_use_id: "read_1",
+            output_preview: '{"type":"read_output"}',
+            is_error: false,
+          },
+        ],
+        []
+      )
+      await actions().refetchDetail(CID, {
+        preserveLive: true,
+        retireLocalTurns: true,
+      })
+      expect(mockGet).toHaveBeenCalledTimes(1)
+      expect(session()?.localTurns).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

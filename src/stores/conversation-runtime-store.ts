@@ -4761,13 +4761,68 @@ function containsOrderedSubstrings(
   return true
 }
 
+function isUnsettledToolResultStatus(
+  status: string | null | undefined
+): boolean {
+  return (
+    status === "running" || status === "pending" || status === "in_progress"
+  )
+}
+
+function isPopulatedToolResult(
+  block: Extract<ContentBlock, { type: "tool_result" }>
+): boolean {
+  if (block.is_error) return true
+  if (
+    block.output_preview &&
+    normalizeReplyText(block.output_preview).length > 0
+  ) {
+    return true
+  }
+  if ((block.images?.length ?? 0) > 0) return true
+  if (block.exit_code != null) return true
+  if ((block.agent_transcript?.length ?? 0) > 0) return true
+  const stats = block.agent_stats
+  if (stats) {
+    if (
+      stats.status === "completed" ||
+      stats.status === "error" ||
+      stats.status === "failed"
+    ) {
+      return true
+    }
+    if (stats.total_duration_ms != null) return true
+    if ((stats.total_tool_use_count ?? 0) > 0) return true
+    if ((stats.tool_calls?.length ?? 0) > 0) return true
+    if ((stats.timeline?.length ?? 0) > 0) return true
+    if (
+      stats.recovered_result &&
+      normalizeReplyText(stats.recovered_result).length > 0
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 function summarizeReplyContent(turns: readonly MessageTurn[]) {
   const texts: string[] = []
   const errors: string[] = []
   const thinkingTexts: string[] = []
   const unsettledToolUseIds = new Set<string>()
+  const toolResultsById = new Map<
+    string,
+    {
+      settled: boolean
+      populated: boolean
+      outputText: string
+      hasExitCode: boolean
+      isError: boolean
+    }
+  >()
   let totalToolUses = 0
   let totalToolResults = 0
+  let populatedToolResults = 0
   let trailingToolUses = 0
   let trailingToolResults = 0
   let imageCount = 0
@@ -4785,23 +4840,53 @@ function summarizeReplyContent(turns: readonly MessageTurn[]) {
           break
         }
         case "tool_use":
-          if (block.status === "in_progress" || block.status === "pending") {
+          if (isUnsettledToolResultStatus(block.status)) {
             if (block.tool_use_id) unsettledToolUseIds.add(block.tool_use_id)
           } else {
             totalToolUses += 1
             trailingToolUses += 1
           }
           break
-        case "tool_result":
-          if (
-            !block.tool_use_id ||
-            !unsettledToolUseIds.has(block.tool_use_id)
-          ) {
+        case "tool_result": {
+          const settled =
+            (!block.tool_use_id ||
+              !unsettledToolUseIds.has(block.tool_use_id)) &&
+            !isUnsettledToolResultStatus(block.agent_stats?.status)
+          const outputText = block.output_preview
+            ? normalizeReplyText(block.output_preview)
+            : ""
+          const populated = settled && isPopulatedToolResult(block)
+          if (settled) {
             totalToolResults += 1
             trailingToolResults += 1
+            if (populated) populatedToolResults += 1
+          }
+          if (block.tool_use_id) {
+            const prev = toolResultsById.get(block.tool_use_id)
+            if (prev) {
+              toolResultsById.set(block.tool_use_id, {
+                settled: prev.settled || settled,
+                populated: prev.populated || populated,
+                outputText:
+                  outputText.length > prev.outputText.length
+                    ? outputText
+                    : prev.outputText,
+                hasExitCode: prev.hasExitCode || block.exit_code != null,
+                isError: prev.isError || block.is_error,
+              })
+            } else {
+              toolResultsById.set(block.tool_use_id, {
+                settled,
+                populated,
+                outputText,
+                hasExitCode: block.exit_code != null,
+                isError: block.is_error,
+              })
+            }
           }
           if (block.images?.length) imageCount += block.images.length
           break
+        }
         case "turn_error":
           errors.push(normalizeReplyText(block.message))
           trailingToolUses = 0
@@ -4827,6 +4912,8 @@ function summarizeReplyContent(turns: readonly MessageTurn[]) {
     errors,
     totalToolUses,
     totalToolResults,
+    populatedToolResults,
+    toolResultsById,
     trailingToolUses,
     trailingToolResults,
     imageCount,
@@ -4879,9 +4966,27 @@ function persistedCoversLocalReply(
   ) {
     if (
       persisted.totalToolUses < local.totalToolUses ||
-      persisted.totalToolResults < local.totalToolResults
+      persisted.totalToolResults < local.totalToolResults ||
+      persisted.populatedToolResults < local.populatedToolResults
     ) {
       return false
+    }
+    for (const [toolUseId, localResult] of local.toolResultsById) {
+      if (!localResult.settled) continue
+      const persistedResult = persisted.toolResultsById.get(toolUseId)
+      if (!persistedResult) continue
+      if (!persistedResult.settled) return false
+      if (localResult.populated && !persistedResult.populated) return false
+      if (
+        localResult.outputText.length > 0 &&
+        persistedResult.outputText.length > 0 &&
+        persistedResult.outputText.length < localResult.outputText.length &&
+        localResult.outputText.startsWith(persistedResult.outputText) &&
+        !persistedResult.hasExitCode &&
+        !persistedResult.isError
+      ) {
+        return false
+      }
     }
   }
   if (
