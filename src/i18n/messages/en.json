@@ -4103,7 +4103,14 @@
         "saveRuleSuccessProject": "Rule saved for this project (active immediately)",
         "saveRuleSessionNote": "Applies immediately in memory for this session only and clears when disconnected.",
         "saveRuleProjectNote": "Saved to Codeg's database for this workspace and applied immediately without restarting.",
-        "saveRuleSuccessWithRestart": "Rule saved to Antigravity settings.json (restart {count} active session(s) to apply)"
+        "saveRuleSuccessWithRestart": "Rule saved to Antigravity settings.json (restart {count} active session(s) to apply)",
+        "rejectWithNoteToggle": "Reject with note",
+        "rejectWithNoteQuoteHeader": "Rejected permission request",
+        "rejectWithNoteIncludeContext": "Include this request",
+        "rejectWithNotePlaceholder": "Explain why you rejected this or tell the agent what to do instead…",
+        "rejectWithNoteHint": "Rejects once and sends your note to the agent",
+        "rejectWithNoteCancel": "Cancel",
+        "rejectWithNoteSend": "Reject & Send"
       },
       "questionDialog": {
         "title": "Agent is asking a question",

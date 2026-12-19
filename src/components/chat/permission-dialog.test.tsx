@@ -1321,4 +1321,154 @@ describe("PermissionDialog", () => {
     fireEvent.click(button)
     expect(onRespond).toHaveBeenCalledWith("req-long-option", "allow-prefix")
   })
+
+  it("supports reject with note for non-Antigravity agents and attaches request context by default", async () => {
+    const onRejectWithNote = vi.fn().mockResolvedValue(undefined)
+    const permission: PendingPermission = {
+      request_id: "req-reject-note",
+      tool_call: {
+        title: "Run command",
+        kind: "execute",
+        rawInput: { command: "git status | cat", cwd: "D:/Git/codeg" },
+      },
+      options: baseOptions,
+    }
+
+    renderWithIntl(
+      <PermissionDialog
+        permission={permission}
+        onRespond={() => {}}
+        onRejectWithNote={onRejectWithNote}
+        agentType="claude_code"
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "Reject with note" }))
+    const textarea = screen.getByPlaceholderText(
+      "Explain why you rejected this or tell the agent what to do instead…"
+    )
+    const checkbox = screen.getByRole("checkbox", {
+      name: "Include this request",
+    })
+    expect(checkbox).toBeChecked()
+
+    fireEvent.change(textarea, {
+      target: { value: "Skip the pipe and run git status alone." },
+    })
+    // Shift+Enter and IME composition must not submit.
+    fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true })
+    fireEvent.keyDown(textarea, { key: "Enter", isComposing: true })
+    expect(onRejectWithNote).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(textarea, { key: "Enter" })
+    await waitFor(() => {
+      expect(onRejectWithNote).toHaveBeenCalledWith(
+        "req-reject-note",
+        "reject",
+        "> [Rejected permission request] Run command (bash)\n> git status | cat\n> cwd: D:/Git/codeg\n\nSkip the pipe and run git status alone."
+      )
+    })
+  })
+
+  it("omits reject with note when callback or reject option is absent", () => {
+    const permission: PendingPermission = {
+      request_id: "req-no-reject",
+      tool_call: { title: "ls", kind: "execute" },
+      options: [{ option_id: "allow", name: "Allow once", kind: "allow_once" }],
+    }
+
+    const { rerender } = renderWithIntl(
+      <PermissionDialog
+        permission={permission}
+        onRespond={() => {}}
+        onRejectWithNote={vi.fn()}
+      />
+    )
+    expect(
+      screen.queryByRole("button", { name: "Reject with note" })
+    ).toBeNull()
+
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <PermissionDialog
+          permission={{ ...permission, options: baseOptions }}
+          onRespond={() => {}}
+        />
+      </NextIntlClientProvider>
+    )
+    expect(
+      screen.queryByRole("button", { name: "Reject with note" })
+    ).toBeNull()
+  })
+
+  it("allows omitting request context, preserves draft on failure, and resets on request change", async () => {
+    const onRejectWithNote = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("refused"))
+      .mockResolvedValueOnce(undefined)
+    const permission: PendingPermission = {
+      request_id: "req-1",
+      tool_call: {
+        title: "Run command",
+        kind: "execute",
+        rawInput: { command: "echo hi" },
+      },
+      options: baseOptions,
+    }
+
+    const { rerender } = renderWithIntl(
+      <PermissionDialog
+        permission={permission}
+        onRespond={() => {}}
+        onRejectWithNote={onRejectWithNote}
+        agentType="antigravity"
+      />
+    )
+
+    // Opening reject-with-note closes the rule drawer.
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }))
+    expect(screen.getByPlaceholderText(/command\(git status\)/)).toBeVisible()
+    fireEvent.click(screen.getByRole("button", { name: "Reject with note" }))
+    expect(
+      screen.queryByPlaceholderText(/command\(git status\)/)
+    ).not.toBeInTheDocument()
+
+    const checkbox = screen.getByRole("checkbox", {
+      name: "Include this request",
+    })
+    fireEvent.click(checkbox)
+    expect(checkbox).not.toBeChecked()
+
+    const textarea = screen.getByPlaceholderText(
+      "Explain why you rejected this or tell the agent what to do instead…"
+    )
+    fireEvent.change(textarea, { target: { value: "Try another approach" } })
+    fireEvent.click(screen.getByRole("button", { name: "Reject & Send" }))
+
+    await waitFor(() => {
+      expect(onRejectWithNote).toHaveBeenCalledWith(
+        "req-1",
+        "reject",
+        "Try another approach"
+      )
+    })
+    expect(textarea).toHaveValue("Try another approach")
+
+    // Switching to another queued permission resets the drawer.
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <PermissionDialog
+          permission={{ ...permission, request_id: "req-2" }}
+          onRespond={() => {}}
+          onRejectWithNote={onRejectWithNote}
+          agentType="antigravity"
+        />
+      </NextIntlClientProvider>
+    )
+    expect(
+      screen.queryByPlaceholderText(
+        "Explain why you rejected this or tell the agent what to do instead…"
+      )
+    ).toBeNull()
+  })
 })

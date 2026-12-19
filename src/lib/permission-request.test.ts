@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest"
+import { parseQuoteBlocks } from "./message-quote"
 
 import {
+  buildPermissionRejectionMessage,
   parsePermissionOptionChanges,
   parsePermissionToolCall,
   suggestAntigravityPermissionRule,
   suggestAntigravityPermissionRules,
+  summarizePermissionRequestForQuote,
 } from "./permission-request"
 
 function metaWith(changes: unknown[]): Record<string, unknown> {
@@ -1177,6 +1180,131 @@ describe("suggestAntigravityPermissionRules — Rust matcher parity", () => {
     ).toEqual([
       { rule: "mcp(github/get_file)", labelKind: "mcp_tool" },
       { rule: "mcp(github/*)", labelKind: "mcp_server" },
+    ])
+  })
+})
+
+describe("summarizePermissionRequestForQuote & buildPermissionRejectionMessage", () => {
+  it("formats command and cwd cleanly and produces a parseable blockquote", () => {
+    const parsed = parsePermissionToolCall({
+      title: "Run command",
+      kind: "execute",
+      rawInput: {
+        command: "git log\n| head -n 20",
+        cwd: "D:/Git/codeg",
+      },
+    })
+
+    expect(summarizePermissionRequestForQuote(parsed)).toEqual([
+      "Run command (bash)",
+      "git log | head -n 20",
+      "cwd: D:/Git/codeg",
+    ])
+
+    const msg = buildPermissionRejectionMessage(
+      parsed,
+      "  Use git log -n 20 instead  ",
+      { headerLabel: "Rejected permission request" }
+    )
+    expect(msg).toBe(
+      "> [Rejected permission request] Run command (bash)\n> git log | head -n 20\n> cwd: D:/Git/codeg\n\nUse git log -n 20 instead"
+    )
+
+    const blocks = parseQuoteBlocks(msg)
+    expect(blocks).toHaveLength(2)
+    expect(blocks[0].kind).toBe("quote")
+    expect(blocks[1]).toEqual({
+      kind: "text",
+      text: "Use git log -n 20 instead",
+    })
+  })
+
+  it("summarizes file changes with truncation past three files", () => {
+    const parsed = parsePermissionToolCall({
+      title: "Edit files",
+      kind: "edit",
+      locations: [
+        { path: "src/a.ts" },
+        { path: "src/b.ts" },
+        { path: "src/c.ts" },
+        { path: "src/d.ts" },
+        { path: "src/e.ts" },
+      ],
+    })
+    expect(summarizePermissionRequestForQuote(parsed)).toEqual([
+      "Edit files",
+      "src/a.ts, src/b.ts, src/c.ts (+2 more)",
+    ])
+  })
+
+  it("summarizes networkHost, url/query, modeTarget, and generic inputFields", () => {
+    const networkParsed = parsePermissionToolCall({
+      title: "Network",
+      kind: "fetch",
+      _meta: { claudeCode: { toolName: "SandboxNetworkAccess" } },
+      rawInput: { host: "api.example.com" },
+    })
+    expect(summarizePermissionRequestForQuote(networkParsed)).toEqual([
+      "Network access (webfetch)",
+      "host: api.example.com",
+    ])
+
+    const webParsed = parsePermissionToolCall({
+      title: "Web fetch",
+      kind: "fetch",
+      rawInput: {
+        url: "https://example.com/docs",
+        query: "permission rules",
+      },
+    })
+    expect(summarizePermissionRequestForQuote(webParsed)).toEqual([
+      "Web fetch (webfetch)",
+      "url: https://example.com/docs",
+      "query: permission rules",
+    ])
+
+    const inputParsed = parsePermissionToolCall({
+      title: "mcp_demo_run",
+      kind: "other",
+      rawInput: { target: "alpha", retry: 2, dryRun: true, extra: "ignored" },
+    })
+    expect(summarizePermissionRequestForQuote(inputParsed)).toEqual([
+      "mcp_demo_run (tool)",
+      "target=alpha, retry=2, dryRun=true",
+    ])
+  })
+
+  it("caps total summary length at 320 chars and supports omitting context", () => {
+    const parsed = parsePermissionToolCall({
+      title: "Run command",
+      kind: "execute",
+      rawInput: {
+        command: "echo " + "x".repeat(400),
+        cwd: "D:/very/long/" + "segment/".repeat(30),
+      },
+    })
+    const summary = summarizePermissionRequestForQuote(parsed)
+    expect(summary.join("\n").length).toBeLessThanOrEqual(320)
+    expect(
+      buildPermissionRejectionMessage(parsed, "  no thanks  ", {
+        includeRequestContext: false,
+      })
+    ).toBe("no thanks")
+    expect(buildPermissionRejectionMessage(parsed, "   ")).toBe("")
+  })
+
+  it("omits duplicate command line when heading already equals the command", () => {
+    const parsed = parsePermissionToolCall({
+      title: "git status",
+      kind: "execute",
+      rawInput: {
+        command: "git status",
+        cwd: "D:/Git/codeg",
+      },
+    })
+    expect(summarizePermissionRequestForQuote(parsed)).toEqual([
+      "git status (bash)",
+      "cwd: D:/Git/codeg",
     ])
   })
 })
