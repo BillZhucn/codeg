@@ -4676,22 +4676,175 @@ function holdsUnseenTurnReply(
   return false
 }
 
+function normalizeReplyText(text: string): string {
+  return text.replace(/\s+/g, " ").trim()
+}
+
+function containsOrderedSubstrings(
+  haystack: string,
+  needles: readonly string[]
+): boolean {
+  let cursor = 0
+  for (const needle of needles) {
+    const idx = haystack.indexOf(needle, cursor)
+    if (idx === -1) return false
+    cursor = idx + needle.length
+  }
+  return true
+}
+
+function summarizeReplyContent(turns: readonly MessageTurn[]) {
+  const texts: string[] = []
+  const errors: string[] = []
+  const thinkingTexts: string[] = []
+  let totalToolUses = 0
+  let totalToolResults = 0
+  let trailingToolUses = 0
+  let trailingToolResults = 0
+  let imageCount = 0
+
+  for (const turn of turns) {
+    for (const block of turn.blocks) {
+      switch (block.type) {
+        case "text": {
+          const normalized = normalizeReplyText(block.text)
+          if (normalized) {
+            texts.push(normalized)
+            trailingToolUses = 0
+            trailingToolResults = 0
+          }
+          break
+        }
+        case "tool_use":
+          if (block.status !== "in_progress" && block.status !== "pending") {
+            totalToolUses += 1
+            trailingToolUses += 1
+          }
+          break
+        case "tool_result":
+          totalToolResults += 1
+          trailingToolResults += 1
+          break
+        case "turn_error":
+          errors.push(normalizeReplyText(block.message))
+          trailingToolUses = 0
+          trailingToolResults = 0
+          break
+        case "image":
+          imageCount += 1
+          break
+        case "image_generation":
+          if (block.image != null) imageCount += 1
+          break
+        case "thinking": {
+          const normalized = normalizeReplyText(block.text)
+          if (normalized) thinkingTexts.push(normalized)
+          break
+        }
+      }
+    }
+  }
+
+  return {
+    texts,
+    errors,
+    totalToolUses,
+    totalToolResults,
+    trailingToolUses,
+    trailingToolResults,
+    imageCount,
+    thinkingTexts,
+  }
+}
+
+/**
+ * Whether persisted turns for a round completely cover the local reply before
+ * retiring it. A round closed on disk by a later prompt belonging to this
+ * session (or a stamped in-flight prompt) is already whole; an open/trailing
+ * round must carry all normalized text/error/image/trailing-tool content so an
+ * incrementally persisted partial sub-turn (e.g. OpenCode/Gemini parsed before
+ * the in-flight stamp was checked) cannot drop the user's final answer.
+ */
+function persistedCoversLocalReply(
+  localReplyTurns: readonly MessageTurn[],
+  persistedReplyTurns: readonly MessageTurn[],
+  closedByFollowingUserPrompt: boolean
+): boolean {
+  if (persistedReplyTurns.length === 0) return false
+  if (closedByFollowingUserPrompt) return true
+
+  const local = summarizeReplyContent(localReplyTurns)
+  const persisted = summarizeReplyContent(persistedReplyTurns)
+
+  if (local.texts.length > 0) {
+    if (!containsOrderedSubstrings(persisted.texts.join(" "), local.texts)) {
+      return false
+    }
+  }
+  if (local.errors.length > 0) {
+    if (persisted.errors.length < local.errors.length) return false
+    const nonEmptyErrors = local.errors.filter(Boolean)
+    if (
+      nonEmptyErrors.length > 0 &&
+      !containsOrderedSubstrings(persisted.errors.join("\n"), nonEmptyErrors)
+    ) {
+      return false
+    }
+  }
+  if (persisted.imageCount < local.imageCount) return false
+  if (
+    local.trailingToolUses > 0 ||
+    local.trailingToolResults > 0 ||
+    (local.texts.length === 0 &&
+      local.errors.length === 0 &&
+      local.imageCount === 0 &&
+      (local.totalToolUses > 0 || local.totalToolResults > 0))
+  ) {
+    if (
+      persisted.totalToolUses < local.totalToolUses ||
+      persisted.totalToolResults < local.totalToolResults
+    ) {
+      return false
+    }
+  }
+  if (
+    local.texts.length === 0 &&
+    local.errors.length === 0 &&
+    local.imageCount === 0 &&
+    local.totalToolUses === 0 &&
+    local.totalToolResults === 0 &&
+    local.thinkingTexts.length > 0
+  ) {
+    if (
+      !containsOrderedSubstrings(
+        persisted.thinkingTexts.join(" "),
+        local.thinkingTexts
+      )
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 /**
  * Shared content-aware round matcher comparing `localTurns` in order against
- * `turns[rangeStart..end)`. Uses prompt content keys and reply presence so an
- * unrelated persisted prompt (e.g. a cron/background prompt) or an ambiguous
- * duplicate prompt (e.g. `"continue"`) cannot falsely cover an unpersisted
- * cancelled prompt.
+ * `turns[rangeStart..end)`. Uses prompt content keys and reply completeness so
+ * an unrelated persisted prompt (e.g. a cron/background prompt), an ambiguous
+ * duplicate prompt (e.g. `"continue"`), or an incrementally persisted partial
+ * reply cannot falsely cover a local round.
  */
 function matchCoveredLocalRounds(
   turns: MessageTurn[],
   rangeStart: number,
   end: number,
   localTurns: MessageTurn[],
-  extraAmbiguousPrompts: readonly MessageTurn[] = []
+  extraAmbiguousPrompts: readonly MessageTurn[] = [],
+  hasStampedInFlightAfter = false
 ): {
   retired: string[]
   afterLastMatchedPos: number
+  blockedByIncompleteReply: boolean
 } {
   const persistedUserIndices: number[] = []
   for (let i = rangeStart; i < end; i++) {
@@ -4707,6 +4860,7 @@ function matchCoveredLocalRounds(
       nextPos,
       key: userTurnContentKey(turns[pos]),
       hasReply: nextPos > pos + 1,
+      replyTurns: turns.slice(pos + 1, nextPos),
     }
   })
 
@@ -4724,6 +4878,7 @@ function matchCoveredLocalRounds(
       key: userTurnContentKey(localTurns[pos]),
       hasReply: nextPos > pos + 1,
       ids: localTurns.slice(pos, nextPos).map((t) => t.id),
+      replyTurns: localTurns.slice(pos + 1, nextPos),
     }
   })
 
@@ -4736,8 +4891,10 @@ function matchCoveredLocalRounds(
     const tk = typedKey(round.key, round.hasReply)
     localTypedCounts.set(tk, (localTypedCounts.get(tk) ?? 0) + 1)
   }
+  const extraPromptKeys = new Set<string>()
   for (const prompt of extraAmbiguousPrompts) {
     const key = userTurnContentKey(prompt)
+    extraPromptKeys.add(key)
     localKeyCounts.set(key, (localKeyCounts.get(key) ?? 0) + 1)
     const tk0 = typedKey(key, false)
     const tk1 = typedKey(key, true)
@@ -4755,26 +4912,59 @@ function matchCoveredLocalRounds(
     persistedTypedCounts.set(tk, (persistedTypedCounts.get(tk) ?? 0) + 1)
   }
 
+  const isClosedByFollowingUserPrompt = (
+    persistedIdx: number,
+    localIdx: number
+  ): boolean => {
+    if (hasStampedInFlightAfter) return true
+    if (persistedIdx + 1 >= persistedRounds.length) return false
+    const laterUserKeys = new Set(extraPromptKeys)
+    for (let k = localIdx + 1; k < localRounds.length; k++) {
+      laterUserKeys.add(localRounds[k].key)
+    }
+    if (laterUserKeys.size === 0) return false
+    for (let k = persistedIdx + 1; k < persistedRounds.length; k++) {
+      if (laterUserKeys.has(persistedRounds[k].key)) return true
+    }
+    return false
+  }
+
   const retired: string[] = []
   let afterLastMatchedPos = rangeStart
+  let blockedByIncompleteReply = false
   const leadingEnd = localUserIndices[0] ?? localTurns.length
   if (leadingEnd > 0) {
     const persistedLeadingEnd = persistedUserIndices[0] ?? end
-    if (
-      persistedLeadingEnd > rangeStart &&
-      turns
-        .slice(rangeStart, persistedLeadingEnd)
-        .some((t) => t.role !== "user")
-    ) {
-      for (let i = 0; i < leadingEnd; i++) {
-        retired.push(localTurns[i].id)
+    const persistedLeadingTurns =
+      persistedLeadingEnd > rangeStart
+        ? turns
+            .slice(rangeStart, persistedLeadingEnd)
+            .filter((t) => t.role !== "user")
+        : []
+    if (persistedLeadingTurns.length > 0) {
+      const leadingClosed =
+        hasStampedInFlightAfter ||
+        persistedRounds.some((r) => localKeyCounts.has(r.key))
+      if (
+        persistedCoversLocalReply(
+          localTurns.slice(0, leadingEnd),
+          persistedLeadingTurns,
+          leadingClosed
+        )
+      ) {
+        for (let i = 0; i < leadingEnd; i++) {
+          retired.push(localTurns[i].id)
+        }
+        afterLastMatchedPos = persistedLeadingEnd
+      } else {
+        blockedByIncompleteReply = true
       }
-      afterLastMatchedPos = persistedLeadingEnd
     }
   }
 
   let pCursor = 0
-  for (const local of localRounds) {
+  for (let localIdx = 0; localIdx < localRounds.length; localIdx++) {
+    const local = localRounds[localIdx]
     const persistedKeyCount = persistedKeyCounts.get(local.key) ?? 0
     if (persistedKeyCount === 0) continue
     const ambiguous = (localKeyCounts.get(local.key) ?? 0) > persistedKeyCount
@@ -4801,11 +4991,25 @@ function matchCoveredLocalRounds(
     for (let j = pCursor; j < persistedRounds.length; j++) {
       const persisted = persistedRounds[j]
       if (persisted.key !== local.key) continue
-      if (local.hasReply && !persisted.hasReply) {
-        blockedByPersistedPrompt = true
-        break
+      if (local.hasReply) {
+        if (!persisted.hasReply) {
+          blockedByPersistedPrompt = true
+          break
+        }
+        if (
+          !persistedCoversLocalReply(
+            local.replyTurns,
+            persisted.replyTurns,
+            isClosedByFollowingUserPrompt(j, localIdx)
+          )
+        ) {
+          blockedByPersistedPrompt = true
+          blockedByIncompleteReply = true
+          break
+        }
+      } else if (ambiguous && persisted.hasReply) {
+        continue
       }
-      if (ambiguous && persisted.hasReply !== local.hasReply) continue
       matchedIdx = j
       break
     }
@@ -4822,6 +5026,7 @@ function matchCoveredLocalRounds(
   return {
     retired,
     afterLastMatchedPos,
+    blockedByIncompleteReply,
   }
 }
 
@@ -5968,14 +6173,16 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
                     start,
                     end,
                     latestLocal,
-                    unstampedOptimistic
+                    unstampedOptimistic,
+                    inFlightId !== null && end > start
                   )
                 : null
             const retiredIds = matched?.retired ?? []
             const retiredSet = new Set(retiredIds)
             const covered =
-              attemptSnapshot.length === 0 ||
-              attemptSnapshot.every((t) => retiredSet.has(t.id))
+              !matched?.blockedByIncompleteReply &&
+              (attemptSnapshot.length === 0 ||
+                attemptSnapshot.every((t) => retiredSet.has(t.id)))
             const dispatchLoaded = (): void => {
               const dropLiveTurnIds =
                 retiredIds.length > 0

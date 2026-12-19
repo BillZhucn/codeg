@@ -1699,4 +1699,365 @@ describe("retireLocalTurns on out-of-turn reload", () => {
     expect(session()?.localTurns.map((t) => t.id)).toEqual(["opt-cancel"])
     expect(session()?.batchBoundaryIndex).toBe(4)
   })
+
+  it("retries instead of retiring a completed local reply against a partial persisted sub-turn", async () => {
+    vi.useFakeTimers()
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const toolBlocks: MessageTurn["blocks"] = [
+      {
+        type: "tool_use",
+        tool_use_id: "call-1",
+        tool_name: "read_file",
+        input_preview: "a.ts",
+      },
+      {
+        type: "tool_result",
+        tool_use_id: "call-1",
+        output_preview: "ok",
+        is_error: false,
+      },
+    ]
+    const localTurns: MessageTurn[] = [
+      makeTurn("opt-1", "user", "p1", 2),
+      {
+        id: "live-tool",
+        role: "assistant",
+        blocks: toolBlocks,
+        timestamp: new Date(1_700_000_003_000).toISOString(),
+      },
+      makeTurn("live-final", "assistant", "final answer", 4),
+    ]
+    const partialDisk = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("oc-1-user", "user", "p1", 2),
+        {
+          id: "oc-1-tool",
+          role: "assistant",
+          blocks: toolBlocks,
+          timestamp: new Date(1_700_000_003_000).toISOString(),
+        },
+      ],
+      { in_flight_user_turn_id: null }
+    )
+    const fullDisk = detailWithTurns(
+      [
+        ...partialDisk.turns,
+        makeTurn("oc-1-final", "assistant", "final answer", 4),
+      ],
+      { in_flight_user_turn_id: null }
+    )
+    seed({
+      detail: detailWithTurns(initialHistory),
+      localTurns,
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet.mockResolvedValueOnce(partialDisk).mockResolvedValueOnce(fullDisk)
+
+    const request = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+    await flush()
+
+    expect(mockGet).toHaveBeenCalledTimes(1)
+    expect(session()?.detailLoading).toBe(true)
+    expect(session()?.pendingOutOfTurnContent).toBe(true)
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-1",
+      "live-tool",
+      "live-final",
+    ])
+
+    await vi.advanceTimersByTimeAsync(500)
+    await request
+
+    expect(mockGet).toHaveBeenCalledTimes(2)
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.detailLoading).toBe(false)
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toContain(
+      "oc-1-final"
+    )
+  })
+
+  it("waits for a mid-fetch round's final answer when the first read only parsed its partial sub-turn", async () => {
+    vi.useFakeTimers()
+    let resolveFirst: (detail: DbConversationDetail) => void = () => {}
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const toolBlocks: MessageTurn["blocks"] = [
+      {
+        type: "tool_use",
+        tool_use_id: "call-2",
+        tool_name: "read_file",
+        input_preview: "b.ts",
+      },
+      {
+        type: "tool_result",
+        tool_use_id: "call-2",
+        output_preview: "ok",
+        is_error: false,
+      },
+    ]
+    const partialDisk = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("agy-1-user", "user", "p1", 2),
+        makeTurn("agy-1", "assistant", "r1", 3),
+        makeTurn("oc-2-user", "user", "p2", 4),
+        {
+          id: "oc-2-tool",
+          role: "assistant",
+          blocks: toolBlocks,
+          timestamp: new Date(1_700_000_005_000).toISOString(),
+        },
+      ],
+      { in_flight_user_turn_id: null }
+    )
+    const fullDisk = detailWithTurns(
+      [
+        ...partialDisk.turns,
+        makeTurn("oc-2-final", "assistant", "final answer", 6),
+      ],
+      { in_flight_user_turn_id: null }
+    )
+    mockGet
+      .mockImplementationOnce(
+        () =>
+          new Promise<DbConversationDetail>((resolve) => {
+            resolveFirst = resolve
+          })
+      )
+      .mockResolvedValueOnce(fullDisk)
+
+    seed({
+      detail: detailWithTurns(initialHistory),
+      localTurns: [
+        makeTurn("opt-1", "user", "p1", 2),
+        makeTurn("live-42-1", "assistant", "r1", 3),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+
+    const request = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    actions().appendOptimisticTurn(
+      CID,
+      makeTurn("opt-2", "user", "p2", 4),
+      "tok-2"
+    )
+    actions().completeTurn(CID, {
+      id: "live-42-2",
+      role: "assistant",
+      content: [
+        {
+          type: "tool_call",
+          info: {
+            tool_call_id: "call-2",
+            title: "read_file",
+            status: "completed",
+            kind: "read",
+            content: "ok",
+            raw_input: "b.ts",
+            raw_output_chunks: ["ok"],
+            raw_output_total_bytes: 2,
+            locations: null,
+            meta: null,
+          },
+        },
+        { type: "text", text: "final answer" },
+      ],
+      startedAt: 1_700_000_005_000,
+    })
+
+    resolveFirst(partialDisk)
+    await flush()
+
+    expect(mockGet).toHaveBeenCalledTimes(1)
+    expect(session()?.detailLoading).toBe(true)
+    expect(session()?.localTurns.map((t) => t.id)).toContain("opt-2")
+
+    await vi.advanceTimersByTimeAsync(500)
+    await request
+
+    expect(mockGet).toHaveBeenCalledTimes(2)
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.detailLoading).toBe(false)
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toContain(
+      "oc-2-final"
+    )
+  })
+
+  it("does not retire a local reply when disk only holds a truncated text prefix", async () => {
+    vi.useFakeTimers()
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const partialDisk = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("gem-1-user", "user", "p1", 2),
+        makeTurn("gem-1", "assistant", "Hello world,", 3),
+      ],
+      { in_flight_user_turn_id: null }
+    )
+    const fullDisk = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("gem-1-user", "user", "p1", 2),
+        makeTurn(
+          "gem-1",
+          "assistant",
+          "Hello world, complete final answer.",
+          3
+        ),
+      ],
+      { in_flight_user_turn_id: null }
+    )
+    seed({
+      detail: detailWithTurns(initialHistory),
+      localTurns: [
+        makeTurn("opt-1", "user", "p1", 2),
+        makeTurn(
+          "live-42-1",
+          "assistant",
+          "Hello world, complete final answer.",
+          3
+        ),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet.mockResolvedValueOnce(partialDisk).mockResolvedValueOnce(fullDisk)
+
+    const request = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+    await flush()
+
+    expect(mockGet).toHaveBeenCalledTimes(1)
+    expect(session()?.detailLoading).toBe(true)
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-1",
+      "live-42-1",
+    ])
+
+    await vi.advanceTimersByTimeAsync(500)
+    await request
+
+    expect(mockGet).toHaveBeenCalledTimes(2)
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.detailLoading).toBe(false)
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+  })
+
+  it("does not retire a reply ending in a tool call before its tool result persists", async () => {
+    vi.useFakeTimers()
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const localReply: MessageTurn = {
+      id: "live-42-1",
+      role: "assistant",
+      blocks: [
+        { type: "text", text: "Running check" },
+        {
+          type: "tool_use",
+          tool_use_id: "call-1",
+          tool_name: "bash",
+          input_preview: "ls",
+        },
+        {
+          type: "tool_result",
+          tool_use_id: "call-1",
+          output_preview: "ok",
+          is_error: false,
+        },
+      ],
+      timestamp: new Date(1_700_000_003_000).toISOString(),
+    }
+    const missingResultDisk = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("oc-1-user", "user", "p1", 2),
+        {
+          id: "oc-1",
+          role: "assistant",
+          blocks: [
+            { type: "text", text: "Running check" },
+            {
+              type: "tool_use",
+              tool_use_id: "call-1",
+              tool_name: "bash",
+              input_preview: "ls",
+            },
+          ],
+          timestamp: new Date(1_700_000_003_000).toISOString(),
+        },
+      ],
+      { in_flight_user_turn_id: null }
+    )
+    const completeWithBgDisk = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("oc-1-user", "user", "p1", 2),
+        {
+          id: "oc-1",
+          role: "assistant",
+          blocks: localReply.blocks,
+          timestamp: new Date(1_700_000_003_000).toISOString(),
+        },
+        makeTurn("oc-bg-1", "assistant", "background update", 4),
+      ],
+      { in_flight_user_turn_id: null }
+    )
+    seed({
+      detail: detailWithTurns(initialHistory),
+      localTurns: [makeTurn("opt-1", "user", "p1", 2), localReply],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet
+      .mockResolvedValueOnce(missingResultDisk)
+      .mockResolvedValueOnce(completeWithBgDisk)
+
+    const request = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+    await flush()
+
+    expect(mockGet).toHaveBeenCalledTimes(1)
+    expect(session()?.detailLoading).toBe(true)
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-1",
+      "live-42-1",
+    ])
+
+    await vi.advanceTimersByTimeAsync(500)
+    await request
+
+    expect(mockGet).toHaveBeenCalledTimes(2)
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.detailLoading).toBe(false)
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toContain(
+      "oc-bg-1"
+    )
+  })
 })
