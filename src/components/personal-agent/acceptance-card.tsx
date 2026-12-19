@@ -266,6 +266,7 @@ export function AcceptanceCard({ item }: { item: NoticeItem }) {
   const cardState = str(data, "state")
   const taskEnded = data.task_ended === true
   const asked = phase === "asked" && !superseded && cardState !== "stale"
+  // Not once the task moved on (merged, say): nothing to check again.
   const recheck =
     (phase === "void" || phase === "changed") &&
     !superseded &&

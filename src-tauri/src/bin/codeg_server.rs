@@ -823,9 +823,28 @@ async fn async_main(
     // disk; no second log line here.
     codeg_lib::web::handlers::files::purge_upload_staging().await;
 
-    // Fork customization: Codeg Web's SRN sign-in UI is removed, so skip
-    // starting `srn::web` on the server as well; the `/api/account/srn*`
-    // routes remain safe and report "not enabled" without touching disk/DB.
+    // The port-independent half of the web API, for the relay runtime: the
+    // same state and static pages this listener serves, the upload checks
+    // already done above.
+    codeg_lib::web::runtime::install_shared_web_runtime(Arc::new(
+        codeg_lib::web::runtime::SharedWebRuntime {
+            state: state.clone(),
+            static_dir: static_dir.clone(),
+        },
+    ));
+
+    // Fork customization: SpaceRing (SRN) account sign-in and hosted relay are
+    // disabled in the personal fork; keep `srn::web` and `srn::instance` idle
+    // while leaving `relay::start` active below for self-hosted relays.
+
+    // Relay access: connects to the relays when it is switched on. After the
+    // shared web runtime (the router tunnels feed) and the SpaceRing account
+    // (whose changes it follows).
+    codeg_lib::relay::start(
+        state.db.conn.clone(),
+        state.emitter.clone(),
+        state.event_broadcaster.clone(),
+    );
 
     // Build router
     let proxy_auth = match proxy_auth_config {
@@ -980,6 +999,9 @@ async fn async_main(
 /// The server's one shutdown path once its [`ExitTrigger`] fired (plan §5,
 /// deltas D54).
 async fn finish_server(state: &Arc<AppState>) {
+    // Relay tunnels told and closed and the relays left, while the state
+    // their requests run on still stands.
+    codeg_lib::relay::shut_down();
     // Open WebSocket handlers end with the server.
     state.web_server_state.shutdown_signal().trigger();
     // No CLI may find this process once it is going, so nothing starts new

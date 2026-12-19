@@ -35,8 +35,8 @@ vi.mock("@/components/layout/command-dropdown", () => ({
 vi.mock("@/components/layout/status-bar-quick-actions", () => ({
   StatusBarQuickActions: () => <span data-testid="quick-actions" />,
 }))
-vi.mock("@/components/layout/status-bar-web-service", () => ({
-  StatusBarWebService: () => null,
+vi.mock("@/components/layout/status-bar-remote-access", () => ({
+  StatusBarRemoteAccess: () => null,
 }))
 
 import { StatusBar } from "@/components/layout/status-bar"

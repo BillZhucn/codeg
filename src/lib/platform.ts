@@ -230,6 +230,12 @@ export async function openFileDialog(options?: {
   })
 }
 
+import {
+  isAuxiliaryAppPathname,
+  opensAppPagesInPlace,
+  returnFromInPlaceAppPage,
+} from "@/lib/relay/open-app-path"
+
 /**
  * Get the current Tauri window (desktop only).
  * Returns null in web mode.
@@ -245,13 +251,27 @@ export async function getCurrentWindow() {
 
 /**
  * Close the current window.
- * Desktop: closes Tauri window. Web: navigates back or closes tab.
+ * Desktop: closes Tauri window. Relay Shell auxiliary page: returns to workspace.
+ * Web popup/tab: closes tab or navigates back.
  */
 export async function closeCurrentWindow(): Promise<void> {
   if (isDesktop()) {
     const win = await getCurrentWindow()
     await win?.close()
-  } else {
-    window.history.back()
+    return
+  }
+  if (
+    typeof window !== "undefined" &&
+    opensAppPagesInPlace() &&
+    isAuxiliaryAppPathname(window.location.pathname)
+  ) {
+    returnFromInPlaceAppPage()
+    return
+  }
+  if (typeof window !== "undefined") {
+    window.close()
+    if (!window.closed && window.history.length > 1) {
+      window.history.back()
+    }
   }
 }
