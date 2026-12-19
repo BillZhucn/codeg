@@ -2647,4 +2647,59 @@ describe("buildRows — per-folder preview limit", () => {
       )
     ).toBe(true)
   })
+
+  it("reveals additional dated Recent conversations on the first Show more increment even when priority rows exceed two pages", () => {
+    const now = new Date(2026, 11, 19, 15, 0, 0).getTime()
+    const yesterdayIso = new Date(2026, 11, 18, 12, 0, 0).toISOString()
+    const activeRoots = Array.from({ length: 22 }, (_, i) =>
+      conv(800 + i, 10, {
+        status: "pending_review",
+        child_count: 1,
+        running_child_count: 1,
+        updated_at: new Date(now - (i + 1) * MINUTE).toISOString(),
+      })
+    )
+    const settledRoots = Array.from({ length: 15 }, (_, i) =>
+      conv(900 + i, 10, {
+        status: "pending_review",
+        updated_at: yesterdayIso,
+      })
+    )
+    const recentList = [...activeRoots, ...settledRoots]
+
+    const page1 = buildRows({
+      ...previewBase,
+      showRecent: true,
+      recentExpanded: true,
+      recentConversations: recentList,
+      recentLimit: RECENT_PAGE_SIZE,
+      currentTime: now,
+    })
+    const page1RecentConvs = page1.filter(
+      (r): r is ConversationRow =>
+        r.kind === "conversation" && Boolean(r.recent)
+    )
+    expect(page1RecentConvs).toHaveLength(22)
+    expect(page1).toContainEqual({ kind: "recent-more", remaining: 15 })
+
+    // First "Show more" click (`recentLimit = 20`) immediately reveals 10 dated rows.
+    const page2 = buildRows({
+      ...previewBase,
+      showRecent: true,
+      recentExpanded: true,
+      recentConversations: recentList,
+      recentLimit: RECENT_PAGE_SIZE * 2,
+      currentTime: now,
+    })
+    const page2RecentConvs = page2.filter(
+      (r): r is ConversationRow =>
+        r.kind === "conversation" && Boolean(r.recent)
+    )
+    expect(page2RecentConvs).toHaveLength(32)
+    expect(page2).toContainEqual({
+      kind: "recent-more",
+      remaining: 5,
+      canReset: true,
+    })
+  })
 })

@@ -2473,7 +2473,12 @@ export function buildRows(args: {
           }
         }
         priorityCount = priorityItems.length
-        const datedQuota = Math.max(0, cap - priorityCount)
+        const firstPageDatedQuota = Math.max(
+          0,
+          Math.min(cap, RECENT_PAGE_SIZE) - priorityCount
+        )
+        const extraDatedQuota = Math.max(0, cap - RECENT_PAGE_SIZE)
+        const datedQuota = firstPageDatedQuota + extraDatedQuota
         shown =
           priorityCount === 0
             ? recentConversations.slice(0, cap)
