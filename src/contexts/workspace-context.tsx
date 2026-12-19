@@ -634,14 +634,30 @@ function captureActiveSessionOrigin(background = false): FileTabSessionOrigin {
   }
 }
 
-function resolveCurrentSessionScope(): SessionFileScope | null {
+function getActiveSessionTab() {
   const { tabs, rawTabs, activeTabId } = useTabStore.getState()
-  const active = activeTabId
+  return activeTabId
     ? (tabs.find((t) => t.id === activeTabId) ??
-      rawTabs.find((t) => t.id === activeTabId) ??
-      null)
+        rawTabs.find((t) => t.id === activeTabId) ??
+        null)
     : null
-  return sessionScopeForTab(active)
+}
+
+function resolveCurrentSessionScope(): SessionFileScope | null {
+  return sessionScopeForTab(getActiveSessionTab())
+}
+
+function resolveSessionScopeForTabId(
+  originTabId: string | null,
+  originSessionScope: SessionFileScope | null
+): SessionFileScope | null {
+  if (!originTabId) return originSessionScope
+  const { tabs, rawTabs } = useTabStore.getState()
+  const tab =
+    tabs.find((t) => t.id === originTabId) ??
+    rawTabs.find((t) => t.id === originTabId)
+  if (tab) return sessionScopeForTab(tab)
+  return originSessionScope?.startsWith("conv:") ? originSessionScope : null
 }
 
 // Share one string instance when the git base equals the working copy —
@@ -2793,7 +2809,9 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       }
     ) => {
       const targetScope = openingScope(options?.folderId)
-      const targetSessionScope = resolveCurrentSessionScope()
+      const originTab = getActiveSessionTab()
+      const originTabId = originTab?.id ?? null
+      const originSessionScope = sessionScopeForTab(originTab)
       const targetFolderId =
         options?.folderId ??
         (typeof targetScope === "number" ? targetScope : undefined)
@@ -2807,6 +2825,10 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       // elsewhere (the transcript's file viewer drawer) need it to find the
       // tab this call created.
       await (async () => {
+        const targetSessionScope = resolveSessionScopeForTabId(
+          originTabId,
+          originSessionScope
+        )
         const isBackgroundSession =
           useSessionFileTabsStore.getState().enabled &&
           targetSessionScope != null &&

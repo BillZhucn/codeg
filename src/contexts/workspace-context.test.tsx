@@ -6315,4 +6315,70 @@ describe("WorkspaceProvider files-follow-session", () => {
     expect(ws().fileTabs).toHaveLength(1)
     expect(ws().fileTabs[0]?.kind).toBe("browser")
   })
+
+  it("attaches an async open from a draft to its migrated conv scope instead of recreating the draft", async () => {
+    let resolveHome: (home: string) => void = () => {}
+    vi.mocked(api.getHomeDirectory).mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveHome = resolve
+        })
+    )
+    const draftTab: TabItem = {
+      id: "draft-tab-async",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: null,
+      agentType: "codex",
+      title: "New chat",
+      isPinned: false,
+    }
+    const unrelatedTab: TabItem = {
+      id: "conv-tab-999",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 999,
+      agentType: "codex",
+      title: "Unrelated session",
+      isPinned: true,
+    }
+    act(() => {
+      useTabStore.setState({
+        rawTabs: [draftTab, unrelatedTab],
+        tabs: [draftTab, unrelatedTab],
+        activeTabId: draftTab.id,
+      })
+    })
+    const ws = () => scopedWorkspace
+    let openPromise: Promise<string | null>
+    await act(async () => {
+      openPromise = ws().openFilePreview("~/deferred.ts")
+      await Promise.resolve()
+    })
+
+    // Draft binds to conv:301 and user switches to unrelated conv:999 before home resolves.
+    act(() => {
+      useTabStore
+        .getState()
+        .bindConversationTab(draftTab.id, 301, "codex", "Bound async")
+      useTabStore.setState({ activeTabId: unrelatedTab.id })
+    })
+
+    await act(async () => {
+      resolveHome("/home/dev")
+      await openPromise!
+    })
+
+    expect(
+      useSessionFileTabsStore.getState().fileRefs[`draft:${draftTab.id}`]
+    ).toBeUndefined()
+    expect(ws().fileTabs).toHaveLength(0)
+
+    act(() => {
+      useTabStore.setState({ activeTabId: draftTab.id })
+    })
+    expect(ws().fileTabs.map((t) => t.path ?? t.id)).toEqual([
+      "/home/dev/deferred.ts",
+    ])
+  })
 })
