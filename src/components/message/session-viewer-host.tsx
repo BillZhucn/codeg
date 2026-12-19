@@ -368,18 +368,51 @@ function AgentSessionViewer({
       )
     }
   )
-  const runtimeTargetLive = useConversationRuntimeStore((state): boolean => {
-    if (!resolveFromTarget) return false
-    for (const entry of state.byConversationId.values()) {
-      if (entry.detail?.summary.external_id === request.sessionId) {
-        return Boolean(
-          entry.liveMessage != null ||
-          entry.detail?.in_flight_user_turn_id != null ||
-          entry.optimisticTurns.length > 0
-        )
+  const targetRuntimeConversationId = useConversationRuntimeStore(
+    (state): number | null => {
+      if (!resolveFromTarget) return null
+      const indexed =
+        state.conversationIdByExternalId.get(request.sessionId) ?? null
+      if (indexed != null) return indexed
+      for (const [id, entry] of state.byConversationId.entries()) {
+        if (entry.detail?.summary.external_id === request.sessionId) {
+          return id
+        }
       }
+      return null
     }
-    return false
+  )
+  const targetInsightsRunning = useTranscriptInsightsStore(
+    (state): boolean | null => {
+      if (!resolveFromTarget || targetRuntimeConversationId == null) {
+        return null
+      }
+      const insights =
+        state.byConversationId.get(targetRuntimeConversationId)?.insights ??
+        null
+      return insights ? Boolean(insights.nav.running) : null
+    }
+  )
+  const runtimeTargetLive = useConversationRuntimeStore((state): boolean => {
+    if (!resolveFromTarget || targetRuntimeConversationId == null) {
+      return false
+    }
+    const entry = state.byConversationId.get(targetRuntimeConversationId)
+    if (!entry) return false
+    if (
+      entry.liveMessage != null ||
+      entry.optimisticTurns.length > 0 ||
+      entry.activeTurnToken != null
+    ) {
+      return true
+    }
+    const hasLocallySettledTurn =
+      entry.localTurns.length > 0 ||
+      entry.lastTurnOwned ||
+      entry.backgroundTurns.some((b) => b.turn.role === "assistant")
+    return Boolean(
+      entry.detail?.in_flight_user_turn_id != null && !hasLocallySettledTurn
+    )
   })
   const transcriptSubagentLive = useTranscriptInsightsStore(
     (state): boolean | null => {
@@ -525,6 +558,9 @@ function AgentSessionViewer({
       if (transcriptSubagentLive != null) {
         return transcriptSubagentLive
       }
+      if (targetInsightsRunning != null) {
+        return targetInsightsRunning
+      }
       return runtimeTargetLive
     }
     return request.live
@@ -539,6 +575,7 @@ function AgentSessionViewer({
     request.teamworkSessionId,
     resolveFromTarget,
     runtimeTargetLive,
+    targetInsightsRunning,
     teamworkLoading,
     transcriptSubagentLive,
   ])

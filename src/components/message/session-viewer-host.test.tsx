@@ -18,6 +18,7 @@ import type {
   AntigravityTeamworkBoard,
   DbConversationSummary,
 } from "@/lib/types"
+import { useConversationRuntimeStore } from "@/stores/conversation-runtime-store"
 import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer"
 import { SessionViewerHost, useSessionViewerHost } from "./session-viewer-host"
 
@@ -1204,6 +1205,124 @@ describe("SessionViewerHost", () => {
         refreshing: false,
         error: null,
         refresh: vi.fn(async () => {}),
+      })
+    }
+  })
+
+  it("ignores stale detail.in_flight_user_turn_id after COMPLETE_TURN promotes localTurns for a conversation:// target", () => {
+    const TARGET_EXT_ID = "77777777-7777-4777-8777-777777777777"
+    const TARGET_CONV_ID = 4242
+
+    function RuntimeTargetOpener() {
+      const host = useSessionViewerHost()
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            host?.open({
+              kind: "agentSession",
+              sessionId: TARGET_EXT_ID,
+              agentType: "antigravity",
+              resolveLiveFromTarget: true,
+              live: false,
+            })
+          }
+        >
+          open runtime target
+        </button>
+      )
+    }
+
+    try {
+      useConversationRuntimeStore.getState().actions.reset()
+      useConversationRuntimeStore
+        .getState()
+        .actions.setExternalId(TARGET_CONV_ID, TARGET_EXT_ID)
+      useConversationRuntimeStore.getState().actions.setLiveMessage(
+        TARGET_CONV_ID,
+        {
+          id: "live-1",
+          role: "assistant",
+          content: [{ type: "text", text: "Streaming..." }],
+          startedAt: Date.now(),
+        },
+        true
+      )
+      // Simulate a mid-turn persisted detail snapshot carrying in_flight_user_turn_id.
+      const prevSession = useConversationRuntimeStore
+        .getState()
+        .byConversationId.get(TARGET_CONV_ID)!
+      const nextMap = new Map(
+        useConversationRuntimeStore.getState().byConversationId
+      )
+      nextMap.set(TARGET_CONV_ID, {
+        ...prevSession,
+        detail: {
+          summary: {
+            id: TARGET_CONV_ID,
+            folder_id: 1,
+            title: "Mid-turn target",
+            agent_type: "antigravity",
+            external_id: TARGET_EXT_ID,
+            status: "in_progress",
+            git_branch: null,
+            assistant_id: null,
+            assistant_name: null,
+            assistant_avatar: null,
+            bot_uid: null,
+            model: null,
+            parent_id: null,
+            created_at: "2026-12-19T20:00:00Z",
+            updated_at: "2026-12-19T20:00:00Z",
+          },
+          turns: [
+            {
+              id: "u1",
+              role: "user",
+              blocks: [{ type: "text", text: "Hello" }],
+              timestamp: "2026-12-19T20:00:00Z",
+            },
+          ],
+          session_stats: null,
+          in_flight_user_turn_id: "u1",
+        },
+      })
+      useConversationRuntimeStore.setState({ byConversationId: nextMap })
+
+      render(
+        <SessionViewerHost>
+          <RuntimeTargetOpener />
+        </SessionViewerHost>
+      )
+
+      act(() => {
+        screen.getByText("open runtime target").click()
+      })
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "true"
+      )
+
+      // COMPLETE_TURN drains liveMessage into localTurns while preserving detail
+      // (including its stale in_flight_user_turn_id: "u1").
+      act(() => {
+        useConversationRuntimeStore
+          .getState()
+          .actions.completeTurn(TARGET_CONV_ID)
+      })
+
+      expect(
+        useConversationRuntimeStore
+          .getState()
+          .byConversationId.get(TARGET_CONV_ID)?.detail?.in_flight_user_turn_id
+      ).toBe("u1")
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "false"
+      )
+    } finally {
+      act(() => {
+        useConversationRuntimeStore.getState().actions.reset()
       })
     }
   })
