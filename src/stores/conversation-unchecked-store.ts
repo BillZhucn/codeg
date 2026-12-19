@@ -338,6 +338,8 @@ export const useConversationUncheckedStore =
     markChecked: (id) => {
       if (id <= 0) return
       const current = get().uncheckedIds
+      if (!current.has(id)) return
+      stampStatusMutation(id)
       commitUnchecked(set, current, removeUncheckedId(current, null, id))
     },
 
@@ -346,7 +348,8 @@ export const useConversationUncheckedStore =
       if (current.size === 0) return
       let draft: Set<number> | null = null
       for (const id of ids) {
-        if (id <= 0) continue
+        if (id <= 0 || !current.has(id)) continue
+        stampStatusMutation(id)
         draft = removeUncheckedId(current, draft, id)
       }
       commitUnchecked(set, current, draft)
@@ -355,6 +358,9 @@ export const useConversationUncheckedStore =
     clearAllUnchecked: () => {
       const current = get().uncheckedIds
       if (current.size === 0) return
+      for (const id of current) {
+        stampStatusMutation(id)
+      }
       persistUncheckedIds(EMPTY_UNCHECKED_IDS)
       set({ uncheckedIds: EMPTY_UNCHECKED_IDS })
     },

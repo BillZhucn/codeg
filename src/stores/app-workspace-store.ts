@@ -1,6 +1,9 @@
 import { create } from "zustand"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
-import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
+import {
+  getUncheckedStatusMutationSeq,
+  useConversationUncheckedStore,
+} from "@/stores/conversation-unchecked-store"
 import {
   applySidebarLayout as apiApplySidebarLayout,
   createFolderGroup as apiCreateFolderGroup,
@@ -462,6 +465,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     refreshConversations: async () => {
       set({ conversationsLoading: true })
       const seqAtRequest = parentMutationSeq
+      const uncheckedSeqAtRequest = getUncheckedStatusMutationSeq()
       try {
         const rawList = await listAllConversations()
         const prevParents = get().parentByConversationId
@@ -512,7 +516,9 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
         const list = rawList.filter(
           (c) => !deletedIds.has(c.id) && !nextParents.has(c.id)
         )
-        useConversationUncheckedStore.getState().observeSnapshot(list)
+        useConversationUncheckedStore
+          .getState()
+          .observeSnapshot(list, { snapshotSeq: uncheckedSeqAtRequest })
         set({
           ...(nextParents !== prevParents
             ? { parentByConversationId: nextParents }
