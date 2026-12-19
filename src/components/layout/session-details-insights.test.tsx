@@ -11,7 +11,11 @@ import type { ReactNode } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
-import type { AntigravitySwarmBoard, DbConversationSummary } from "@/lib/types"
+import type {
+  AntigravitySwarmBoard,
+  AntigravityTeamworkBoard,
+  DbConversationSummary,
+} from "@/lib/types"
 import type { MessageNavEntry } from "@/components/message/conversation-message-nav"
 import { SessionViewerHostContext } from "@/components/message/session-viewer-host-context"
 import {
@@ -43,31 +47,54 @@ vi.mock("@/contexts/active-folder-context", () => ({
 vi.mock("@/components/agent-icon", () => ({
   AgentIcon: () => <span data-testid="agent-icon" />,
 }))
-const { mockAsks, mockChildSubAgents, mockDetach, mockUseSwarmBoard } =
-  vi.hoisted(() => ({
-    mockAsks: vi.fn<(parentId: number | null, kind: string) => unknown>(
-      () => null
-    ),
-    mockChildSubAgents: vi.fn<(parentId: number | null) => unknown>(() => null),
-    mockDetach: vi.fn(),
-    mockUseSwarmBoard: vi.fn<
-      (opts: unknown) => {
-        board: AntigravitySwarmBoard | null
-        loading: boolean
-        refreshing: boolean
-        error: string | null
-        refresh: () => Promise<void>
-      }
-    >(() => ({
-      board: null as AntigravitySwarmBoard | null,
-      loading: false,
-      refreshing: false,
-      error: null as string | null,
-      refresh: vi.fn(async () => {}),
-    })),
-  }))
+const {
+  mockAsks,
+  mockChildSubAgents,
+  mockDetach,
+  mockUseSwarmBoard,
+  mockUseTeamworkBoard,
+} = vi.hoisted(() => ({
+  mockAsks: vi.fn<(parentId: number | null, kind: string) => unknown>(
+    () => null
+  ),
+  mockChildSubAgents: vi.fn<(parentId: number | null) => unknown>(() => null),
+  mockDetach: vi.fn(),
+  mockUseSwarmBoard: vi.fn<
+    (opts: unknown) => {
+      board: AntigravitySwarmBoard | null
+      loading: boolean
+      refreshing: boolean
+      error: string | null
+      refresh: () => Promise<void>
+    }
+  >(() => ({
+    board: null as AntigravitySwarmBoard | null,
+    loading: false,
+    refreshing: false,
+    error: null as string | null,
+    refresh: vi.fn(async () => {}),
+  })),
+  mockUseTeamworkBoard: vi.fn<
+    (opts: unknown) => {
+      board: AntigravityTeamworkBoard | null
+      loading: boolean
+      refreshing: boolean
+      error: string | null
+      refresh: () => Promise<void>
+    }
+  >(() => ({
+    board: null as AntigravityTeamworkBoard | null,
+    loading: false,
+    refreshing: false,
+    error: null as string | null,
+    refresh: vi.fn(async () => {}),
+  })),
+}))
 vi.mock("@/hooks/use-antigravity-swarm-board", () => ({
   useAntigravitySwarmBoard: (opts: unknown) => mockUseSwarmBoard(opts),
+}))
+vi.mock("@/hooks/use-antigravity-teamwork-board", () => ({
+  useAntigravityTeamworkBoard: (opts: unknown) => mockUseTeamworkBoard(opts),
 }))
 vi.mock("@/hooks/use-ask-conversations", () => ({
   useLinkedConversations: (parentId: number | null, kind: string) =>
@@ -1194,6 +1221,135 @@ describe("SessionDetailsInsights", () => {
       expect(mockUseSwarmBoard).toHaveBeenLastCalledWith(
         expect.objectContaining({ liveHint: false })
       )
+    })
+  })
+
+  describe("Teamwork section", () => {
+    const SESSION = "aa78ddfa-8a62-4630-a134-bcb14915285f"
+    const SENTINEL_UUID = "158386c8-2363-4041-a661-acfaec409580"
+    const PEER_UUID = "fe817cf9-15fa-437e-ad94-c3f83cae2c20"
+
+    afterEach(() => {
+      mockUseTeamworkBoard.mockReset()
+      mockUseTeamworkBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+    })
+
+    it("renders teamwork members, deduplicates sentinel from sub-agents, and opens drawer/member transcript", () => {
+      const openViewer = vi.fn()
+      mockUseTeamworkBoard.mockReturnValue({
+        board: {
+          runs: [
+            {
+              sentinel_id: SENTINEL_UUID,
+              title: "Pup App Design Proposal",
+              mission: "Analyze repos",
+              phase: "running",
+              route: "General",
+              verdict: "PASS",
+              created_at: "2026-12-19T10:02:43Z",
+              updated_at: "2026-12-19T10:25:00Z",
+              delivered_files: [],
+              members: [
+                {
+                  conversation_id: SENTINEL_UUID,
+                  parent_conversation_id: SESSION,
+                  tier: "sentinel",
+                  agent_name: "teamwork",
+                  role: "Sentinel",
+                  status: "waiting",
+                  status_detail: null,
+                  milestone: null,
+                  owned_files: null,
+                  step_count: 20,
+                  last_modified_time: null,
+                },
+                {
+                  conversation_id: PEER_UUID,
+                  parent_conversation_id: SENTINEL_UUID,
+                  tier: "peer",
+                  agent_name: "teamwork_spec_miner",
+                  role: "Spec Miner",
+                  status: "working",
+                  status_detail: "In Progress",
+                  milestone: "M1",
+                  owned_files: "SPEC.md",
+                  step_count: 80,
+                  last_modified_time: null,
+                },
+              ],
+              documents: [],
+            },
+          ],
+        },
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      act(() =>
+        publishTranscriptInsights(CONVERSATION, "transcript", {
+          ...insights(),
+          subAgents: [
+            {
+              kind: "agentSession",
+              key: `call-1:session:${SENTINEL_UUID}`,
+              parentToolUseId: "call-1",
+              agentType: "antigravity",
+              sessionId: SENTINEL_UUID,
+              subagentType: "teamwork",
+              description: "Duplicate teamwork sentinel",
+              prompt: "Analyze repos",
+              status: "launched",
+              live: false,
+            },
+          ],
+        })
+      )
+
+      render(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <SessionViewerHostContext.Provider value={{ open: openViewer }}>
+            <SessionDetailsInsights
+              conversationId={CONVERSATION}
+              dbConversationId={267}
+              agentType="antigravity"
+              externalId={SESSION}
+              active
+            />
+          </SessionViewerHostContext.Provider>
+        </NextIntlClientProvider>
+      )
+
+      expect(screen.getByText("Pup App Design Proposal")).toBeInTheDocument()
+      expect(screen.getByText("2/2 active")).toBeInTheDocument()
+      expect(
+        screen.queryByText("Duplicate teamwork sentinel")
+      ).not.toBeInTheDocument()
+
+      fireEvent.click(screen.getByTestId("teamwork-open-board"))
+      expect(openViewer).toHaveBeenCalledWith({
+        kind: "teamworkBoard",
+        sessionId: SESSION,
+        liveHint: false,
+      })
+
+      fireEvent.click(screen.getByTestId(`teamwork-member-${PEER_UUID}`))
+      expect(openViewer).toHaveBeenCalledWith({
+        kind: "agentSession",
+        sessionId: PEER_UUID,
+        agentType: "antigravity",
+        subagentType: "teamwork_spec_miner",
+        description: "Spec Miner",
+        teamworkSessionId: SESSION,
+        live: true,
+      })
     })
   })
 })

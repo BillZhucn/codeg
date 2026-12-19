@@ -156,6 +156,27 @@ pub async fn get_antigravity_swarm_board(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GetAntigravityTeamworkBoardParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub include_docs: Option<bool>,
+}
+
+pub async fn get_antigravity_teamwork_board(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<GetAntigravityTeamworkBoardParams>,
+) -> Result<Json<Option<crate::parsers::antigravity::AntigravityTeamworkBoard>>, AppCommandError> {
+    let result = conv_commands::get_antigravity_teamwork_board_core(
+        &state.db.conn,
+        params.session_id,
+        params.include_docs,
+    )
+    .await?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GetFolderConversationParams {
     pub conversation_id: i32,
     /// Optional turn-window selectors (mutually exclusive). Absent = legacy

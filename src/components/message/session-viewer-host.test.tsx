@@ -13,11 +13,16 @@ import { useState } from "react"
 import { describe, expect, it, vi } from "vitest"
 
 import type { AdaptedToolCallPart } from "@/lib/adapters/ai-elements-adapter"
-import type { AntigravitySwarmBoard, DbConversationSummary } from "@/lib/types"
+import type {
+  AntigravitySwarmBoard,
+  AntigravityTeamworkBoard,
+  DbConversationSummary,
+} from "@/lib/types"
+import { useConversationRuntimeStore } from "@/stores/conversation-runtime-store"
 import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer"
 import { SessionViewerHost, useSessionViewerHost } from "./session-viewer-host"
 
-const { mockUseSwarmBoard } = vi.hoisted(() => ({
+const { mockUseSwarmBoard, mockUseTeamworkBoard } = vi.hoisted(() => ({
   mockUseSwarmBoard: vi.fn<
     (opts: unknown) => {
       board: AntigravitySwarmBoard | null
@@ -33,9 +38,27 @@ const { mockUseSwarmBoard } = vi.hoisted(() => ({
     error: null,
     refresh: vi.fn(async () => {}),
   })),
+  mockUseTeamworkBoard: vi.fn<
+    (opts: unknown) => {
+      board: AntigravityTeamworkBoard | null
+      loading: boolean
+      refreshing: boolean
+      error: string | null
+      refresh: () => Promise<void>
+    }
+  >(() => ({
+    board: null,
+    loading: false,
+    refreshing: false,
+    error: null,
+    refresh: vi.fn(async () => {}),
+  })),
 }))
 vi.mock("@/hooks/use-antigravity-swarm-board", () => ({
   useAntigravitySwarmBoard: (opts: unknown) => mockUseSwarmBoard(opts),
+}))
+vi.mock("@/hooks/use-antigravity-teamwork-board", () => ({
+  useAntigravityTeamworkBoard: (opts: unknown) => mockUseTeamworkBoard(opts),
 }))
 
 // Both viewers reach the runtime provider tree / the conversation API. Stub
@@ -110,6 +133,24 @@ vi.mock("./swarm-board-drawer", () => ({
     open ? (
       <div
         data-testid="swarm-board-viewer"
+        data-session-id={sessionId}
+        data-live={String(Boolean(liveHint))}
+      />
+    ) : null,
+}))
+vi.mock("./teamwork-board-drawer", () => ({
+  TeamworkBoardDrawer: ({
+    open,
+    sessionId,
+    liveHint,
+  }: {
+    open: boolean
+    sessionId: string
+    liveHint?: boolean
+  }) =>
+    open ? (
+      <div
+        data-testid="teamwork-board-viewer"
         data-session-id={sessionId}
         data-live={String(Boolean(liveHint))}
       />
@@ -764,6 +805,524 @@ describe("SessionViewerHost", () => {
         refreshing: false,
         error: null,
         refresh: vi.fn(async () => {}),
+      })
+    }
+  })
+
+  it("opens TeamworkBoardDrawer and updates teamwork member live flag when member finishes", () => {
+    const PARENT_ID = "aa78ddfa-8a62-4630-a134-bcb14915285f"
+    const PEER_ID = "fe817cf9-15fa-437e-ad94-c3f83cae2c20"
+
+    function TeamworkOpener() {
+      const host = useSessionViewerHost()
+      return (
+        <div>
+          <button
+            type="button"
+            onClick={() =>
+              host?.open({
+                kind: "teamworkBoard",
+                sessionId: PARENT_ID,
+                liveHint: true,
+              })
+            }
+          >
+            open teamwork board
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              host?.open({
+                kind: "agentSession",
+                sessionId: PEER_ID,
+                agentType: "antigravity",
+                teamworkSessionId: PARENT_ID,
+                live: true,
+              })
+            }
+          >
+            open teamwork member
+          </button>
+        </div>
+      )
+    }
+
+    try {
+      mockUseTeamworkBoard.mockReturnValue({
+        board: {
+          runs: [
+            {
+              sentinel_id: "158386c8-2363-4041-a661-acfaec409580",
+              title: "Teamwork",
+              mission: null,
+              phase: "running",
+              route: null,
+              verdict: null,
+              created_at: null,
+              updated_at: null,
+              delivered_files: [],
+              members: [
+                {
+                  conversation_id: PEER_ID,
+                  parent_conversation_id: null,
+                  tier: "peer",
+                  agent_name: "teamwork_spec_miner",
+                  role: "Spec Miner",
+                  status: "working",
+                  status_detail: null,
+                  milestone: null,
+                  owned_files: null,
+                  step_count: 10,
+                  last_modified_time: null,
+                },
+              ],
+              documents: [],
+            },
+          ],
+        },
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      const { rerender } = render(
+        <SessionViewerHost>
+          <TeamworkOpener />
+        </SessionViewerHost>
+      )
+
+      act(() => {
+        screen.getByText("open teamwork board").click()
+      })
+      expect(screen.getByTestId("teamwork-board-viewer")).toHaveAttribute(
+        "data-session-id",
+        PARENT_ID
+      )
+
+      act(() => {
+        screen.getByText("open teamwork member").click()
+      })
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "true"
+      )
+
+      mockUseTeamworkBoard.mockReturnValue({
+        board: {
+          runs: [
+            {
+              sentinel_id: "158386c8-2363-4041-a661-acfaec409580",
+              title: "Teamwork",
+              mission: null,
+              phase: "completed",
+              route: null,
+              verdict: "PASS",
+              created_at: null,
+              updated_at: null,
+              delivered_files: [],
+              members: [
+                {
+                  conversation_id: PEER_ID,
+                  parent_conversation_id: null,
+                  tier: "peer",
+                  agent_name: "teamwork_spec_miner",
+                  role: "Spec Miner",
+                  status: "completed",
+                  status_detail: "PASS",
+                  milestone: null,
+                  owned_files: null,
+                  step_count: 125,
+                  last_modified_time: null,
+                },
+              ],
+              documents: [],
+            },
+          ],
+        },
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      rerender(
+        <SessionViewerHost>
+          <TeamworkOpener />
+        </SessionViewerHost>
+      )
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "false"
+      )
+    } finally {
+      mockUseTeamworkBoard.mockReset()
+      mockUseTeamworkBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+    }
+  })
+
+  it("preserves live transcript updates and keeps polling while fallback teamwork board is not yet on disk", () => {
+    const PARENT_ID = "aa78ddfa-8a62-4630-a134-bcb14915285f"
+    const SENTINEL_ID = "158386c8-2363-4041-a661-acfaec409580"
+
+    function FallbackSentinelOpener() {
+      const host = useSessionViewerHost()
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            host?.open({
+              kind: "agentSession",
+              sessionId: SENTINEL_ID,
+              agentType: "antigravity",
+              teamworkSessionId: PARENT_ID,
+              live: true,
+            })
+          }
+        >
+          open fallback sentinel
+        </button>
+      )
+    }
+
+    try {
+      mockUseTeamworkBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      render(
+        <SessionViewerHost>
+          <FallbackSentinelOpener />
+        </SessionViewerHost>
+      )
+
+      act(() => {
+        screen.getByText("open fallback sentinel").click()
+      })
+
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "true"
+      )
+      expect(mockUseTeamworkBoard).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sessionId: PARENT_ID,
+          active: true,
+          memberConversationId: SENTINEL_ID,
+        })
+      )
+    } finally {
+      mockUseTeamworkBoard.mockReset()
+      mockUseTeamworkBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+    }
+  })
+
+  it("keeps live=false for completed conversation:// links and stops polling once an active target settles", () => {
+    const COMPLETED_ID = "88888888-8888-4888-8888-888888888888"
+    const SENTINEL_ID = "158386c8-2363-4041-a661-acfaec409580"
+
+    function ConversationLinkOpener() {
+      const host = useSessionViewerHost()
+      return (
+        <div>
+          <button
+            type="button"
+            onClick={() =>
+              host?.open({
+                kind: "agentSession",
+                sessionId: COMPLETED_ID,
+                agentType: "antigravity",
+                resolveLiveFromTarget: true,
+                live: false,
+              })
+            }
+          >
+            open completed link
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              host?.open({
+                kind: "agentSession",
+                sessionId: SENTINEL_ID,
+                agentType: "antigravity",
+                resolveLiveFromTarget: true,
+                live: false,
+              })
+            }
+          >
+            open active sentinel link
+          </button>
+        </div>
+      )
+    }
+
+    try {
+      mockUseTeamworkBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      const { rerender } = render(
+        <SessionViewerHost>
+          <ConversationLinkOpener />
+        </SessionViewerHost>
+      )
+
+      act(() => {
+        screen.getByText("open completed link").click()
+      })
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "false"
+      )
+      expect(mockUseTeamworkBoard).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sessionId: COMPLETED_ID,
+          active: true,
+          memberConversationId: COMPLETED_ID,
+          awaitUnmatchedMember: false,
+        })
+      )
+
+      mockUseTeamworkBoard.mockReturnValue({
+        board: {
+          runs: [
+            {
+              sentinel_id: SENTINEL_ID,
+              title: "Running Teamwork",
+              mission: null,
+              phase: "running",
+              route: null,
+              verdict: null,
+              created_at: null,
+              updated_at: null,
+              delivered_files: [],
+              members: [
+                {
+                  conversation_id: SENTINEL_ID,
+                  parent_conversation_id: null,
+                  tier: "sentinel",
+                  agent_name: "teamwork",
+                  role: "Sentinel",
+                  status: "waiting",
+                  status_detail: null,
+                  milestone: null,
+                  owned_files: null,
+                  step_count: 12,
+                  last_modified_time: null,
+                },
+              ],
+              documents: [],
+            },
+          ],
+        },
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      act(() => {
+        screen.getByText("open active sentinel link").click()
+      })
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "true"
+      )
+
+      mockUseTeamworkBoard.mockReturnValue({
+        board: {
+          runs: [
+            {
+              sentinel_id: SENTINEL_ID,
+              title: "Completed Teamwork",
+              mission: null,
+              phase: "completed",
+              route: null,
+              verdict: "PASS",
+              created_at: null,
+              updated_at: null,
+              delivered_files: [],
+              members: [
+                {
+                  conversation_id: SENTINEL_ID,
+                  parent_conversation_id: null,
+                  tier: "sentinel",
+                  agent_name: "teamwork",
+                  role: "Sentinel",
+                  status: "completed",
+                  status_detail: null,
+                  milestone: null,
+                  owned_files: null,
+                  step_count: 50,
+                  last_modified_time: null,
+                },
+              ],
+              documents: [],
+            },
+          ],
+        },
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      rerender(
+        <SessionViewerHost>
+          <ConversationLinkOpener />
+        </SessionViewerHost>
+      )
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "false"
+      )
+    } finally {
+      mockUseTeamworkBoard.mockReset()
+      mockUseTeamworkBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+    }
+  })
+
+  it("ignores stale detail.in_flight_user_turn_id after COMPLETE_TURN promotes localTurns for a conversation:// target", () => {
+    const TARGET_EXT_ID = "77777777-7777-4777-8777-777777777777"
+    const TARGET_CONV_ID = 4242
+
+    function RuntimeTargetOpener() {
+      const host = useSessionViewerHost()
+      return (
+        <button
+          type="button"
+          onClick={() =>
+            host?.open({
+              kind: "agentSession",
+              sessionId: TARGET_EXT_ID,
+              agentType: "antigravity",
+              resolveLiveFromTarget: true,
+              live: false,
+            })
+          }
+        >
+          open runtime target
+        </button>
+      )
+    }
+
+    try {
+      useConversationRuntimeStore.getState().actions.reset()
+      useConversationRuntimeStore
+        .getState()
+        .actions.setExternalId(TARGET_CONV_ID, TARGET_EXT_ID)
+      useConversationRuntimeStore.getState().actions.setLiveMessage(
+        TARGET_CONV_ID,
+        {
+          id: "live-1",
+          role: "assistant",
+          content: [{ type: "text", text: "Streaming..." }],
+          startedAt: Date.now(),
+        },
+        true
+      )
+      // Simulate a mid-turn persisted detail snapshot carrying in_flight_user_turn_id.
+      const prevSession = useConversationRuntimeStore
+        .getState()
+        .byConversationId.get(TARGET_CONV_ID)!
+      const nextMap = new Map(
+        useConversationRuntimeStore.getState().byConversationId
+      )
+      nextMap.set(TARGET_CONV_ID, {
+        ...prevSession,
+        detail: {
+          summary: {
+            id: TARGET_CONV_ID,
+            folder_id: 1,
+            title: "Mid-turn target",
+            agent_type: "antigravity",
+            external_id: TARGET_EXT_ID,
+            status: "in_progress",
+            git_branch: null,
+            assistant_id: null,
+            assistant_name: null,
+            assistant_avatar: null,
+            bot_uid: null,
+            model: null,
+            parent_id: null,
+            created_at: "2026-12-19T20:00:00Z",
+            updated_at: "2026-12-19T20:00:00Z",
+          },
+          turns: [
+            {
+              id: "u1",
+              role: "user",
+              blocks: [{ type: "text", text: "Hello" }],
+              timestamp: "2026-12-19T20:00:00Z",
+            },
+          ],
+          session_stats: null,
+          in_flight_user_turn_id: "u1",
+        },
+      })
+      useConversationRuntimeStore.setState({ byConversationId: nextMap })
+
+      render(
+        <SessionViewerHost>
+          <RuntimeTargetOpener />
+        </SessionViewerHost>
+      )
+
+      act(() => {
+        screen.getByText("open runtime target").click()
+      })
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "true"
+      )
+
+      // COMPLETE_TURN drains liveMessage into localTurns while preserving detail
+      // (including its stale in_flight_user_turn_id: "u1").
+      act(() => {
+        useConversationRuntimeStore
+          .getState()
+          .actions.completeTurn(TARGET_CONV_ID)
+      })
+
+      expect(
+        useConversationRuntimeStore
+          .getState()
+          .byConversationId.get(TARGET_CONV_ID)?.detail?.in_flight_user_turn_id
+      ).toBe("u1")
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "false"
+      )
+    } finally {
+      act(() => {
+        useConversationRuntimeStore.getState().actions.reset()
       })
     }
   })

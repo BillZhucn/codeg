@@ -4666,6 +4666,55 @@
         "error": "Swarm-Board konnte nicht geladen werden.",
         "fallbackRosterHint": "Aus dem Sitzungsverlauf synchronisiert; warte auf Board-Dateien."
       },
+      "teamworkBoard": {
+        "title": "Teamwork-Team",
+        "openBoard": "Board",
+        "refresh": "Teamwork-Board aktualisieren",
+        "memberCount": "{count, plural, one {# Mitglied} other {# Mitglieder}}",
+        "activeSummary": "{active}/{total} aktiv",
+        "stepCount": "{count, plural, one {# Schritt} other {# Schritte}}",
+        "runCount": "{count, plural, one {# Lauf} other {# Läufe}}",
+        "tabs": {
+          "overview": "Übersicht",
+          "docs": "Dokumente"
+        },
+        "phase": {
+          "interview": "Klärung",
+          "running": "Läuft",
+          "completed": "Abgeschlossen",
+          "idle": "Inaktiv"
+        },
+        "status": {
+          "working": "Aktiv",
+          "waiting": "Wartend",
+          "completed": "Fertig",
+          "failed": "Fehlgeschlagen",
+          "killed": "Beendet",
+          "idle": "Inaktiv"
+        },
+        "tier": {
+          "sentinel": "Sentinel",
+          "interviewer": "Interviewer",
+          "orchestrator": "Orchestrator",
+          "peer": "Mitglied"
+        },
+        "doc": {
+          "handoff": "Übergabe",
+          "briefing": "Briefing",
+          "spec": "Spezifikation",
+          "gate": "Prüfung",
+          "request": "Anfrage"
+        },
+        "missionTitle": "Auftrag",
+        "deliverablesTitle": "Ergebnisse",
+        "rosterTitle": "Mitglieder",
+        "openTranscript": "Unterhaltung des Mitglieds öffnen",
+        "emptyBoard": "Noch keine Teamwork-Aktivität.",
+        "emptyDocs": "Noch keine Teamwork-Dokumente vorhanden.",
+        "loading": "Teamwork-Board wird geladen…",
+        "error": "Teamwork-Board konnte nicht geladen werden.",
+        "fallbackRosterHint": "Aus dem Sitzungsverlauf synchronisiert; warte auf Teamwork-Dateien."
+      },
       "replyArtifacts": {
         "title": "Geänderte Dateien",
         "fileCount": "{count, plural, one {# Datei} other {# Dateien}}",

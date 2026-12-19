@@ -4666,6 +4666,55 @@
         "error": "Swarm 보드를 불러올 수 없습니다.",
         "fallbackRosterHint": "세션 기록에서 동기화됨 · 디스크 보드 파일 대기 중."
       },
+      "teamworkBoard": {
+        "title": "Teamwork 팀",
+        "openBoard": "보드",
+        "refresh": "Teamwork 보드 새로고침",
+        "memberCount": "멤버 {count}명",
+        "activeSummary": "{active}/{total} 활성",
+        "stepCount": "{count}단계",
+        "runCount": "{count}회 실행",
+        "tabs": {
+          "overview": "개요",
+          "docs": "문서"
+        },
+        "phase": {
+          "interview": "인터뷰 중",
+          "running": "실행 중",
+          "completed": "완료됨",
+          "idle": "유휴"
+        },
+        "status": {
+          "working": "작업 중",
+          "waiting": "대기 중",
+          "completed": "완료",
+          "failed": "실패",
+          "killed": "종료됨",
+          "idle": "유휴"
+        },
+        "tier": {
+          "sentinel": "센티넬",
+          "interviewer": "인터뷰어",
+          "orchestrator": "오케스트레이터",
+          "peer": "멤버"
+        },
+        "doc": {
+          "handoff": "인계 보고서",
+          "briefing": "브리핑",
+          "spec": "명세서",
+          "gate": "검증 결과",
+          "request": "원본 요청"
+        },
+        "missionTitle": "미션",
+        "deliverablesTitle": "산출물",
+        "rosterTitle": "멤버 명단",
+        "openTranscript": "멤버 대화 열기",
+        "emptyBoard": "아직 Teamwork 활동이 없습니다.",
+        "emptyDocs": "아직 기록된 Teamwork 문서가 없습니다.",
+        "loading": "Teamwork 보드 불러오는 중…",
+        "error": "Teamwork 보드를 불러올 수 없습니다.",
+        "fallbackRosterHint": "세션 기록에서 동기화됨 · 디스크 Teamwork 상태 대기 중."
+      },
       "replyArtifacts": {
         "title": "변경된 파일",
         "fileCount": "{count, plural, one {#개 파일} other {#개 파일}}",

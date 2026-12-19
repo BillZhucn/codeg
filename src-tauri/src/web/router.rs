@@ -163,6 +163,10 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::conversations::get_antigravity_swarm_board),
         )
         .route(
+            "/get_antigravity_teamwork_board",
+            post(handlers::conversations::get_antigravity_teamwork_board),
+        )
+        .route(
             "/list_all_conversations",
             post(handlers::conversations::list_all_conversations),
         )

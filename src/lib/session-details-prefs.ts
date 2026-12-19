@@ -19,6 +19,7 @@ import type { DiffViewMode } from "@/lib/diff-view-mode-prefs"
 export type SessionDetailsSection =
   | "plan"
   | "swarm"
+  | "teamwork"
   | "subAgents"
   | "askConversations"
   | "checkConversations"

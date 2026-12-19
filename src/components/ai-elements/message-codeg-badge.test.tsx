@@ -1,4 +1,4 @@
-import { render, waitFor } from "@testing-library/react"
+import { fireEvent, render, waitFor } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 
 // Exercise the REAL Streamdown pipeline (no streamdown mock) so the assertion
@@ -22,6 +22,7 @@ vi.mock("@/components/ai-elements/link-safety", () => ({
   useStreamdownLinkSafety: () => ({ enabled: false }),
 }))
 
+import { SessionViewerHostContext } from "@/components/message/session-viewer-host-context"
 import { MessageResponse } from "./message"
 import { ReasoningMarkdown } from "./reasoning"
 
@@ -88,6 +89,40 @@ describe("MessageResponse — codeg references survive sanitization (real Stream
     // Not mistaken for a reference badge.
     expect(container.querySelector("[data-reference-badge]")).toBeNull()
   })
+
+  it("renders an Antigravity conversation:// link as a clickable session badge instead of '[blocked]'", async () => {
+    const openViewer = vi.fn()
+    const sentinelId = "158386c8-2363-4041-a661-acfaec409580"
+    const { container } = render(
+      <SessionViewerHostContext.Provider value={{ open: openViewer }}>
+        <MessageResponse>
+          {`好嘞，[Teamwork 团队](conversation://${sentinelId}) 已正式开始执行。`}
+        </MessageResponse>
+      </SessionViewerHostContext.Provider>
+    )
+    await waitFor(() => {
+      expect(
+        container.querySelector(
+          `[data-antigravity-conversation-link='${sentinelId}']`
+        )
+      ).not.toBeNull()
+    })
+    expect(container.textContent).toContain("Teamwork 团队")
+    expect(container.textContent).not.toContain("[blocked]")
+
+    const btn = container.querySelector(
+      `[data-antigravity-conversation-link='${sentinelId}']`
+    ) as HTMLButtonElement
+    fireEvent.click(btn)
+    expect(openViewer).toHaveBeenCalledWith({
+      kind: "agentSession",
+      sessionId: sentinelId,
+      agentType: "antigravity",
+      description: "Teamwork 团队",
+      resolveLiveFromTarget: true,
+      live: false,
+    })
+  })
 })
 
 describe("ReasoningMarkdown — codeg references survive sanitization (real Streamdown)", () => {
@@ -106,6 +141,25 @@ describe("ReasoningMarkdown — codeg references survive sanitization (real Stre
     })
     expect(container.textContent).toContain("Codex CLI")
     expect(container.textContent).toContain("hi")
+    expect(container.textContent).not.toContain("[blocked]")
+  })
+
+  it("renders an Antigravity conversation:// link as a badge in reasoning blocks too", async () => {
+    const { container } = render(
+      <ReasoningMarkdown isStreaming={false}>
+        {
+          "Routing to [teamwork](conversation://158386c8-2363-4041-a661-acfaec409580)."
+        }
+      </ReasoningMarkdown>
+    )
+    await waitFor(() => {
+      expect(
+        container.querySelector(
+          "[data-reference-badge][data-ref-type='session']"
+        )
+      ).not.toBeNull()
+    })
+    expect(container.textContent).toContain("teamwork")
     expect(container.textContent).not.toContain("[blocked]")
   })
 })
