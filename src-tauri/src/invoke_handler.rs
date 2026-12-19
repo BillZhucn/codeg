@@ -669,6 +669,7 @@ mod group_15 {
         crate::commands::acp::acp_antigravity_login_cancel,
         crate::commands::acp::acp_antigravity_sign_out,
         crate::commands::acp::acp_antigravity_add_permission_rule,
+        crate::commands::acp::acp_antigravity_inspect_permission_rules,
         crate::commands::acp::acp_antigravity_get_policy,
         crate::commands::acp::acp_antigravity_update_policy,
         crate::commands::acp::acp_antigravity_get_session_rules,

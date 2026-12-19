@@ -1751,6 +1751,10 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::acp::acp_antigravity_add_permission_rule),
         )
         .route(
+            "/acp_antigravity_inspect_permission_rules",
+            post(handlers::acp::acp_antigravity_inspect_permission_rules),
+        )
+        .route(
             "/acp_antigravity_get_policy",
             post(handlers::acp::acp_antigravity_get_policy),
         )

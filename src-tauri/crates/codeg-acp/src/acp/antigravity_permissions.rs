@@ -27,7 +27,10 @@ use sea_orm::DatabaseConnection;
 use crate::acp::error::AcpError;
 use crate::acp::types::{
     AntigravityCodegPolicy, AntigravityPermissionBucket, AntigravityPermissionScope,
-    AntigravityRuleSet, AntigravityWorkspacePolicy,
+    AntigravityRuleBroadWarning, AntigravityRuleCompletionContext, AntigravityRuleInspection,
+    AntigravityRuleLabelKind, AntigravityRuleMismatchReason, AntigravityRuleRiskLevel,
+    AntigravityRuleScopeExplanationKind, AntigravityRuleSet, AntigravityRuleSuggestionItem,
+    AntigravityRuleUnavailableReason, AntigravityRuleValidationResult, AntigravityWorkspacePolicy,
 };
 use crate::db::service::app_metadata_service;
 
@@ -377,6 +380,13 @@ impl AntigravityPermissionRuntime {
         inner.session_rules.remove(connection_id.trim());
     }
 
+    pub fn high_risk_guard_enabled(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .high_risk_guard
+    }
+
     /// Evaluate an incoming Antigravity `session/request_permission` against
     /// session/project rules and the built-in high-risk guard.
     pub fn evaluate(
@@ -579,8 +589,18 @@ fn pick_meta_terminal_cwd(
 
 /// Extract command, MCP target, file paths, and URL from an ACP permission request.
 pub fn extract_permission_target(req: &RequestPermissionRequest) -> ExtractedTarget {
-    let mut target = ExtractedTarget::default();
-    let kind = req.tool_call.fields.kind.as_ref();
+    let locations: Vec<String> = req
+        .tool_call
+        .fields
+        .locations
+        .as_deref()
+        .map(|items| {
+            items
+                .iter()
+                .map(|loc| Path::new(&loc.path).to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
     let title = req
         .tool_call
         .fields
@@ -594,6 +614,96 @@ pub fn extract_permission_target(req: &RequestPermissionRequest) -> ExtractedTar
         .raw_input
         .as_ref()
         .and_then(serde_json::Value::as_object);
+    extract_permission_target_from_parts(
+        req.tool_call.fields.kind.as_ref(),
+        title,
+        raw_obj,
+        &locations,
+        req.tool_call.meta.as_ref(),
+        req.meta.as_ref(),
+    )
+}
+
+fn tool_kind_from_str(raw: &str) -> Option<ToolKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "read" => Some(ToolKind::Read),
+        "edit" | "write" => Some(ToolKind::Edit),
+        "delete" => Some(ToolKind::Delete),
+        "move" => Some(ToolKind::Move),
+        "search" => Some(ToolKind::Search),
+        "execute" => Some(ToolKind::Execute),
+        "think" => Some(ToolKind::Think),
+        "fetch" => Some(ToolKind::Fetch),
+        "switch_mode" => Some(ToolKind::SwitchMode),
+        "other" | "tool" | "mcp" => Some(ToolKind::Other),
+        _ => None,
+    }
+}
+
+fn extract_permission_target_from_json(tool_call: &serde_json::Value) -> (ExtractedTarget, bool) {
+    let Some(obj) = tool_call.as_object() else {
+        return (ExtractedTarget::default(), false);
+    };
+    let kind = obj
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .and_then(tool_kind_from_str);
+    let title = pick_json_str(obj, &["title", "tool_name", "toolName", "name"]);
+    let raw_obj = [
+        "rawInput",
+        "raw_input",
+        "input",
+        "arguments",
+        "params",
+        "payload",
+    ]
+    .into_iter()
+    .find_map(|key| obj.get(key).and_then(serde_json::Value::as_object));
+    let locations: Vec<String> = obj
+        .get("locations")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.as_object()
+                        .and_then(|loc| loc.get("path"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let tool_meta = obj
+        .get("_meta")
+        .or_else(|| obj.get("meta"))
+        .and_then(serde_json::Value::as_object);
+    let has_explicit_mcp = raw_obj.is_some_and(|raw| {
+        pick_json_str(raw, &["ServerName", "serverName", "server_name"]).is_some()
+            && pick_json_str(raw, &["ToolName", "toolName", "tool_name"]).is_some()
+    });
+    let target = extract_permission_target_from_parts(
+        kind.as_ref(),
+        title,
+        raw_obj,
+        &locations,
+        tool_meta,
+        tool_meta,
+    );
+    (target, has_explicit_mcp)
+}
+
+fn extract_permission_target_from_parts(
+    kind: Option<&ToolKind>,
+    title: Option<&str>,
+    raw_obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    locations: &[String],
+    tool_meta: Option<&serde_json::Map<String, serde_json::Value>>,
+    req_meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> ExtractedTarget {
+    let mut target = ExtractedTarget::default();
 
     if let Some(obj) = raw_obj {
         if let Some(cmd) = pick_json_str(obj, &["CommandLine", "command", "cmd"]) {
@@ -617,8 +727,8 @@ pub fn extract_permission_target(req: &RequestPermissionRequest) -> ExtractedTar
         }
     }
     if target.command_cwd.is_none() {
-        target.command_cwd = pick_meta_terminal_cwd(req.tool_call.meta.as_ref())
-            .or_else(|| pick_meta_terminal_cwd(req.meta.as_ref()));
+        target.command_cwd = pick_meta_terminal_cwd(tool_meta)
+            .or_else(|| pick_meta_terminal_cwd(req_meta));
     }
     if target.command.is_none() && matches!(kind, Some(ToolKind::Execute)) {
         if let Some(t) = title {
@@ -626,7 +736,7 @@ pub fn extract_permission_target(req: &RequestPermissionRequest) -> ExtractedTar
         }
     }
 
-    target.mcp_target = extract_mcp_target(req, raw_obj, kind, title);
+    target.mcp_target = extract_mcp_target_from_parts(req_meta, tool_meta, raw_obj, kind, title);
 
     target.file_op = match kind {
         Some(ToolKind::Read | ToolKind::Search) => Some(FileOp::Read),
@@ -634,11 +744,8 @@ pub fn extract_permission_target(req: &RequestPermissionRequest) -> ExtractedTar
         _ => None,
     };
 
-    if let Some(locations) = req.tool_call.fields.locations.as_deref() {
-        for loc in locations {
-            let p = Path::new(&loc.path).to_string_lossy().into_owned();
-            push_unique_string(&mut target.file_paths, &p);
-        }
+    for p in locations {
+        push_unique_string(&mut target.file_paths, p);
     }
     if let Some(obj) = raw_obj {
         for key in [
@@ -670,8 +777,9 @@ pub fn extract_permission_target(req: &RequestPermissionRequest) -> ExtractedTar
     target
 }
 
-fn extract_mcp_target(
-    req: &RequestPermissionRequest,
+fn extract_mcp_target_from_parts(
+    req_meta: Option<&serde_json::Map<String, serde_json::Value>>,
+    tool_meta: Option<&serde_json::Map<String, serde_json::Value>>,
     raw_obj: Option<&serde_json::Map<String, serde_json::Value>>,
     kind: Option<&ToolKind>,
     title: Option<&str>,
@@ -685,17 +793,26 @@ fn extract_mcp_target(
     }
 
     let is_execute = matches!(kind, Some(ToolKind::Execute));
-    let permission_title = req
-        .meta
-        .as_ref()
+    let allow_slash_mcp = matches!(kind, None | Some(ToolKind::Other));
+    let permission_title = req_meta
         .and_then(|m| m.get("permission"))
         .and_then(serde_json::Value::as_object)
         .and_then(|p| p.get("title"))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let claude_tool_name = tool_meta
+        .and_then(|m| m.get("claudeCode"))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|c| c.get("toolName"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    for raw_candidate in [permission_title, title].into_iter().flatten() {
+    for raw_candidate in [claude_tool_name, permission_title, title]
+        .into_iter()
+        .flatten()
+    {
         let stripped = strip_ascii_prefix_ci(raw_candidate, "run ")
             .unwrap_or(raw_candidate)
             .trim();
@@ -725,6 +842,17 @@ fn extract_mcp_target(
                 if server.contains('-') && is_ident_segment(server) && is_ident_segment(tool) {
                     return Some(format!("{server}/{tool}"));
                 }
+            }
+        }
+        if allow_slash_mcp {
+            if let Some((server, tool)) = stripped.split_once('/').filter(|(s, t)| {
+                !t.contains('/')
+                    && !s.contains('.')
+                    && !t.contains('.')
+                    && is_ident_segment(s)
+                    && is_ident_segment(t)
+            }) {
+                return Some(format!("{server}/{tool}"));
             }
         }
     }
@@ -5242,6 +5370,821 @@ fn is_sensitive_command_arg(raw: &str, cwd: &str) -> bool {
     stripped_redir.len() < trimmed.len() && is_sensitive_path_in_cwd(stripped_redir, cwd)
 }
 
+const RULE_SUBCOMMAND_CLIS: &[&str] = &[
+    "git", "cargo", "pnpm", "npm", "yarn", "gh", "docker", "kubectl", "go", "rustup", "pip", "uv",
+];
+
+const RULE_BROAD_SUBCOMMANDS: &[&str] = &[
+    "uv run",
+    "uv tool",
+    "npm exec",
+    "npm x",
+    "pnpm exec",
+    "pnpm dlx",
+    "yarn dlx",
+    "yarn exec",
+    "docker run",
+    "docker exec",
+    "kubectl exec",
+    "kubectl run",
+    "go run",
+    "cargo run",
+    "gh extension",
+];
+
+const RULE_BROAD_EXECUTABLES: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "wsl",
+    "env",
+    "sudo",
+    "xargs",
+    "python",
+    "python3",
+    "py",
+    "node",
+    "deno",
+    "bun",
+    "ruby",
+    "perl",
+    "php",
+    "npx",
+    "pnpx",
+    "bunx",
+    "uvx",
+    "ash",
+    "mksh",
+    "eval",
+    "exec",
+    "iex",
+    "invoke-expression",
+    "invoke-command",
+    "start-process",
+    "command",
+    "nohup",
+    "setsid",
+    "timeout",
+    "watch",
+    "doas",
+    "su",
+    "runas",
+    "pythonw",
+    "tsx",
+    "ts-node",
+    "agy",
+    "codex",
+    "claude",
+    "gemini",
+];
+
+fn is_rule_subcommand_cli(exe_base: &str) -> bool {
+    RULE_SUBCOMMAND_CLIS
+        .iter()
+        .any(|cli| cli.eq_ignore_ascii_case(exe_base))
+}
+
+fn is_rule_broad_subcommand(exe_base: &str, sub: &str) -> bool {
+    let pair = format!(
+        "{} {}",
+        exe_base.to_ascii_lowercase(),
+        sub.to_ascii_lowercase()
+    );
+    RULE_BROAD_SUBCOMMANDS.contains(&pair.as_str())
+}
+
+fn has_rule_broad_subcommand_prefix(exe_base: &str) -> bool {
+    let prefix = format!("{} ", exe_base.to_ascii_lowercase());
+    RULE_BROAD_SUBCOMMANDS
+        .iter()
+        .any(|entry| entry.starts_with(&prefix))
+}
+
+fn is_rule_broad_executable(exe_base: &str) -> bool {
+    let lower = exe_base.to_ascii_lowercase();
+    RULE_BROAD_EXECUTABLES.contains(&lower.as_str())
+}
+
+fn sanitize_rule_arg(value: &str) -> Option<String> {
+    let single = value.trim();
+    if single.is_empty() || single.contains(['\n', '\r', ')']) {
+        return None;
+    }
+    Some(single.to_string())
+}
+
+fn rule_executable(token: &str) -> Option<String> {
+    if !executable_has_dir(token) {
+        if token.contains(['"', '\'', '`', '$', '(', ')']) {
+            return None;
+        }
+        return Some(command_executable_basename(token));
+    }
+    let slashed = token.replace('\\', "/");
+    if slashed.contains(['"', '\'', '`', '$', '(', ')']) {
+        return None;
+    }
+    if slashed.chars().any(char::is_whitespace) {
+        Some(format!("\"{slashed}\""))
+    } else {
+        Some(slashed)
+    }
+}
+
+fn is_subcommand_word(word: &str) -> bool {
+    !word.starts_with('-')
+        && word.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+fn is_windows_drive_root(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
+}
+
+fn push_verified_suggestion(
+    out: &mut Vec<AntigravityRuleSuggestionItem>,
+    seen: &mut HashSet<String>,
+    target: &ExtractedTarget,
+    cwd: &str,
+    strict_single: bool,
+    item: AntigravityRuleSuggestionItem,
+) {
+    if out.len() >= 6 || !seen.insert(item.rule.clone()) {
+        return;
+    }
+    if rule_matches_target(&item.rule, target, cwd, strict_single) {
+        out.push(item);
+    }
+}
+
+fn collect_command_candidates(
+    effective: &str,
+    target: &ExtractedTarget,
+    cwd: &str,
+    strict_single: bool,
+    broad_segment_explanation: bool,
+    out: &mut Vec<AntigravityRuleSuggestionItem>,
+    seen: &mut HashSet<String>,
+) -> bool {
+    let trimmed = effective.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        return false;
+    }
+    let entries = tokenize_shell_word_entries(trimmed, host_shell_mode());
+    let Some(first_entry) = entries.first() else {
+        return false;
+    };
+    let Some(first) = rule_executable(&first_entry.value) else {
+        return false;
+    };
+    if first.contains([';', '|', '&', '>', '<', '$', '`', '\'', '(', ')'])
+        || sanitize_rule_arg(&first).is_none()
+    {
+        return false;
+    }
+    let exe_base = command_executable_basename(&first_entry.value).to_ascii_lowercase();
+    let runs_arbitrary = is_rule_broad_executable(&exe_base)
+        || has_rule_broad_subcommand_prefix(&exe_base);
+
+    if let Some(second_entry) = entries.get(1) {
+        let second = second_entry.value.as_str();
+        let second_quoted = trimmed
+            .get(second_entry.raw_start..)
+            .is_some_and(|tail| tail.starts_with(['\'', '"']));
+        if is_rule_subcommand_cli(&exe_base)
+            && !is_rule_broad_subcommand(&exe_base, second)
+            && !second_quoted
+            && is_subcommand_word(second)
+        {
+            let arg = format!("{first} {second}");
+            push_verified_suggestion(
+                out,
+                seen,
+                target,
+                cwd,
+                strict_single,
+                AntigravityRuleSuggestionItem {
+                    rule: format!("command({arg})"),
+                    label_kind: AntigravityRuleLabelKind::Subcommand,
+                    risk_level: AntigravityRuleRiskLevel::Safe,
+                    explanation_kind: if broad_segment_explanation {
+                        AntigravityRuleScopeExplanationKind::CommandBroadSegment
+                    } else {
+                        AntigravityRuleScopeExplanationKind::CommandSubcommandStrict
+                    },
+                    explanation_arg: arg,
+                },
+            );
+        }
+
+        if let Some(safe_exact) = trimmed
+            .get(second_entry.raw_start..)
+            .map(str::trim)
+            .and_then(|rest| sanitize_rule_arg(&format!("{first} {rest}")))
+        {
+            push_verified_suggestion(
+                out,
+                seen,
+                target,
+                cwd,
+                strict_single,
+                AntigravityRuleSuggestionItem {
+                    rule: format!("command({safe_exact})"),
+                    label_kind: AntigravityRuleLabelKind::Exact,
+                    risk_level: AntigravityRuleRiskLevel::Safe,
+                    explanation_kind: if broad_segment_explanation {
+                        AntigravityRuleScopeExplanationKind::CommandBroadSegment
+                    } else {
+                        AntigravityRuleScopeExplanationKind::CommandExactStrict
+                    },
+                    explanation_arg: safe_exact,
+                },
+            );
+        }
+    }
+
+    if !runs_arbitrary {
+        push_verified_suggestion(
+            out,
+            seen,
+            target,
+            cwd,
+            strict_single,
+            AntigravityRuleSuggestionItem {
+                rule: format!("command({first})"),
+                label_kind: AntigravityRuleLabelKind::Command,
+                risk_level: AntigravityRuleRiskLevel::Broad,
+                explanation_kind: if broad_segment_explanation {
+                    AntigravityRuleScopeExplanationKind::CommandBroadSegment
+                } else {
+                    AntigravityRuleScopeExplanationKind::CommandWholeStrict
+                },
+                explanation_arg: first,
+            },
+        );
+    }
+
+    runs_arbitrary
+}
+
+fn compile_rule_regex_ok(arg: &str) -> bool {
+    match arg.strip_prefix("regex:") {
+        Some(re_pat) => RegexBuilder::new(re_pat)
+            .size_limit(MAX_REGEX_COMPILED_BYTES)
+            .build()
+            .is_ok(),
+        None => true,
+    }
+}
+
+fn classify_rule_explanation(
+    action: RuleAction,
+    arg: &str,
+    strict_single: bool,
+) -> (AntigravityRuleScopeExplanationKind, String) {
+    let trimmed = arg.trim();
+    match action {
+        RuleAction::Command => {
+            if trimmed == "*" {
+                (
+                    AntigravityRuleScopeExplanationKind::CommandWildcard,
+                    "*".to_string(),
+                )
+            } else if trimmed.starts_with("regex:") {
+                (
+                    AntigravityRuleScopeExplanationKind::CommandRegex,
+                    trimmed.to_string(),
+                )
+            } else if !strict_single {
+                (
+                    AntigravityRuleScopeExplanationKind::CommandBroadSegment,
+                    trimmed.to_string(),
+                )
+            } else if let Some(pat) = CommandRulePattern::parse(trimmed) {
+                if pat.args.is_empty() {
+                    (
+                        AntigravityRuleScopeExplanationKind::CommandWholeStrict,
+                        trimmed.to_string(),
+                    )
+                } else if pat.args.len() == 1 && is_rule_subcommand_cli(&pat.exe_base) {
+                    (
+                        AntigravityRuleScopeExplanationKind::CommandSubcommandStrict,
+                        trimmed.to_string(),
+                    )
+                } else {
+                    (
+                        AntigravityRuleScopeExplanationKind::CommandExactStrict,
+                        trimmed.to_string(),
+                    )
+                }
+            } else {
+                (
+                    AntigravityRuleScopeExplanationKind::CommandExactStrict,
+                    trimmed.to_string(),
+                )
+            }
+        }
+        RuleAction::Mcp => {
+            if trimmed == "*" || trimmed == "*/*" {
+                (
+                    AntigravityRuleScopeExplanationKind::McpAll,
+                    trimmed.to_string(),
+                )
+            } else if let Some(server) = trimmed.strip_suffix("/*") {
+                (
+                    AntigravityRuleScopeExplanationKind::McpServer,
+                    server.to_string(),
+                )
+            } else {
+                (
+                    AntigravityRuleScopeExplanationKind::McpTool,
+                    trimmed.to_string(),
+                )
+            }
+        }
+        RuleAction::ReadFile => {
+            if trimmed.contains(['*', '?']) || trimmed.starts_with("regex:") {
+                (
+                    AntigravityRuleScopeExplanationKind::ReadFileGlob,
+                    trimmed.to_string(),
+                )
+            } else if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+                (
+                    AntigravityRuleScopeExplanationKind::ReadFileDirectory,
+                    trimmed.to_string(),
+                )
+            } else {
+                (
+                    AntigravityRuleScopeExplanationKind::ReadFileExact,
+                    trimmed.to_string(),
+                )
+            }
+        }
+        RuleAction::WriteFile => {
+            if trimmed.contains(['*', '?']) || trimmed.starts_with("regex:") {
+                (
+                    AntigravityRuleScopeExplanationKind::WriteFileGlob,
+                    trimmed.to_string(),
+                )
+            } else if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+                (
+                    AntigravityRuleScopeExplanationKind::WriteFileDirectory,
+                    trimmed.to_string(),
+                )
+            } else {
+                (
+                    AntigravityRuleScopeExplanationKind::WriteFileExact,
+                    trimmed.to_string(),
+                )
+            }
+        }
+        RuleAction::ReadUrl | RuleAction::ExecuteUrl | RuleAction::DownloadUrl => {
+            if trimmed.contains("://") {
+                (
+                    AntigravityRuleScopeExplanationKind::UrlExact,
+                    trimmed.to_string(),
+                )
+            } else if trimmed == "*"
+                || trimmed.contains(['*', '?'])
+                || trimmed.starts_with("regex:")
+            {
+                (
+                    AntigravityRuleScopeExplanationKind::UrlPattern,
+                    trimmed.to_string(),
+                )
+            } else {
+                (
+                    AntigravityRuleScopeExplanationKind::UrlHost,
+                    trimmed.to_string(),
+                )
+            }
+        }
+    }
+}
+
+fn classify_broad_warning(
+    action: RuleAction,
+    arg: &str,
+    bucket: AntigravityPermissionBucket,
+) -> Option<AntigravityRuleBroadWarning> {
+    if matches!(bucket, AntigravityPermissionBucket::Deny) {
+        return None;
+    }
+    let trimmed = arg.trim();
+    match action {
+        RuleAction::Command => {
+            if matches!(trimmed, "*" | "regex:.*" | "regex:.+" | "regex:^.*$") {
+                return Some(AntigravityRuleBroadWarning::WildcardCommand);
+            }
+            if let Some(pat) = CommandRulePattern::parse(trimmed) {
+                if pat.args.is_empty()
+                    && (is_rule_broad_executable(&pat.exe_base)
+                        || has_rule_broad_subcommand_prefix(&pat.exe_base))
+                {
+                    return Some(AntigravityRuleBroadWarning::BroadExecutable);
+                }
+                if pat.args.len() == 1 && is_rule_broad_subcommand(&pat.exe_base, &pat.args[0]) {
+                    return Some(AntigravityRuleBroadWarning::BroadSubcommand);
+                }
+            }
+            None
+        }
+        RuleAction::ReadFile | RuleAction::WriteFile => {
+            let norm = trimmed.replace('\\', "/");
+            let is_drive_wildcard = norm.len() >= 2
+                && norm.as_bytes()[0].is_ascii_alphabetic()
+                && norm.as_bytes()[1] == b':'
+                && matches!(&norm[2..], "" | "/" | "/*" | "/**");
+            if matches!(norm.as_str(), "/" | "/*" | "/**" | "*" | "**")
+                || is_windows_drive_root(&norm)
+                || is_drive_wildcard
+            {
+                Some(AntigravityRuleBroadWarning::RootOrDrivePath)
+            } else {
+                None
+            }
+        }
+        RuleAction::Mcp => {
+            if matches!(trimmed, "*" | "*/*" | "regex:.*") {
+                Some(AntigravityRuleBroadWarning::AllMcpTools)
+            } else {
+                None
+            }
+        }
+        RuleAction::ReadUrl | RuleAction::ExecuteUrl | RuleAction::DownloadUrl => None,
+    }
+}
+
+fn validate_draft_rule(
+    draft: &str,
+    target: &ExtractedTarget,
+    cwd: &str,
+    bucket: AntigravityPermissionBucket,
+    strict_single: bool,
+    high_risk_hit: bool,
+) -> AntigravityRuleValidationResult {
+    let Some((action, arg)) = parse_rule(draft) else {
+        return AntigravityRuleValidationResult {
+            syntax_valid: false,
+            matches_current: false,
+            mismatch_reason: Some(AntigravityRuleMismatchReason::InvalidSyntax),
+            broad_warning: None,
+            explanation_kind: None,
+            explanation_arg: None,
+        };
+    };
+
+    let syntax_valid = match action {
+        RuleAction::Command => {
+            arg == "*"
+                || (arg.starts_with("regex:") && compile_rule_regex_ok(arg))
+                || (!arg.starts_with("regex:") && CommandRulePattern::parse(arg).is_some())
+        }
+        _ => compile_rule_regex_ok(arg),
+    };
+
+    if !syntax_valid {
+        return AntigravityRuleValidationResult {
+            syntax_valid: false,
+            matches_current: false,
+            mismatch_reason: Some(AntigravityRuleMismatchReason::InvalidSyntax),
+            broad_warning: None,
+            explanation_kind: None,
+            explanation_arg: None,
+        };
+    }
+
+    let (exp_kind, exp_arg) = classify_rule_explanation(action, arg, strict_single);
+    let broad_warning = classify_broad_warning(action, arg, bucket);
+
+    let blocked_high_risk = strict_single && high_risk_hit;
+    let matches_current = !blocked_high_risk && rule_matches_target(draft, target, cwd, strict_single);
+    let mismatch_reason = if matches_current {
+        None
+    } else if blocked_high_risk {
+        Some(AntigravityRuleMismatchReason::OverriddenByHighRiskGuard)
+    } else if strict_single && action == RuleAction::Command && target.command.is_some() {
+        let cmd = target.command.as_deref().unwrap_or("");
+        if cmd.chars().any(is_typographic_quote) {
+            Some(AntigravityRuleMismatchReason::StrictSingleBlockedByTypographicQuotes)
+        } else if strict_allow_launcher_chain_unsafe(cmd) {
+            Some(AntigravityRuleMismatchReason::StrictSingleBlockedByMetachars)
+        } else {
+            Some(AntigravityRuleMismatchReason::PatternMismatch)
+        }
+    } else {
+        let action_ok = match action {
+            RuleAction::Command => target.command.is_some(),
+            RuleAction::Mcp => target.mcp_target.is_some(),
+            RuleAction::ReadFile => {
+                target.file_op == Some(FileOp::Read) && !target.file_paths.is_empty()
+            }
+            RuleAction::WriteFile => {
+                target.file_op == Some(FileOp::Write) && !target.file_paths.is_empty()
+            }
+            RuleAction::ReadUrl | RuleAction::ExecuteUrl | RuleAction::DownloadUrl => {
+                target.url.is_some()
+            }
+        };
+        if action_ok {
+            Some(AntigravityRuleMismatchReason::PatternMismatch)
+        } else {
+            Some(AntigravityRuleMismatchReason::ActionMismatch)
+        }
+    };
+
+    AntigravityRuleValidationResult {
+        syntax_valid: true,
+        matches_current,
+        mismatch_reason,
+        broad_warning,
+        explanation_kind: Some(exp_kind),
+        explanation_arg: Some(exp_arg),
+    }
+}
+
+/// Read-only inspection helper that reuses the exact runtime target extractor,
+/// rule parser, high-risk detector, and matcher without loosening any policy.
+pub fn inspect_permission_rules(
+    tool_call: &serde_json::Value,
+    cwd: Option<&str>,
+    bucket: AntigravityPermissionBucket,
+    draft_rule: Option<&str>,
+    high_risk_guard: bool,
+) -> AntigravityRuleInspection {
+    let (target, has_explicit_mcp) = extract_permission_target_from_json(tool_call);
+    let cwd_str = cwd.unwrap_or("").trim();
+    let strict_single = matches!(bucket, AntigravityPermissionBucket::Allow);
+    let high_risk_hit = high_risk_guard && detect_high_risk_in_cwd(&target, cwd_str).is_some();
+
+    let mut suggestions: Vec<AntigravityRuleSuggestionItem> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut unavailable_reason: Option<AntigravityRuleUnavailableReason> = None;
+
+    if strict_single && high_risk_hit {
+        unavailable_reason = Some(AntigravityRuleUnavailableReason::HighRiskGuarded);
+    } else if let Some(safe_mcp) = target
+        .mcp_target
+        .as_deref()
+        .filter(|_| target.command.is_none() || has_explicit_mcp)
+        .and_then(sanitize_rule_arg)
+    {
+        push_verified_suggestion(
+            &mut suggestions,
+            &mut seen,
+            &target,
+            cwd_str,
+            strict_single,
+            AntigravityRuleSuggestionItem {
+                rule: format!("mcp({safe_mcp})"),
+                label_kind: AntigravityRuleLabelKind::McpTool,
+                risk_level: AntigravityRuleRiskLevel::Safe,
+                explanation_kind: AntigravityRuleScopeExplanationKind::McpTool,
+                explanation_arg: safe_mcp.clone(),
+            },
+        );
+        if let Some((server, _)) = safe_mcp.split_once('/') {
+            let server = server.trim();
+            if !server.is_empty() {
+                push_verified_suggestion(
+                    &mut suggestions,
+                    &mut seen,
+                    &target,
+                    cwd_str,
+                    strict_single,
+                    AntigravityRuleSuggestionItem {
+                        rule: format!("mcp({server}/*)"),
+                        label_kind: AntigravityRuleLabelKind::McpServer,
+                        risk_level: AntigravityRuleRiskLevel::Broad,
+                        explanation_kind: AntigravityRuleScopeExplanationKind::McpServer,
+                        explanation_arg: server.to_string(),
+                    },
+                );
+            }
+        }
+    } else if let Some(cmd) = target.command.as_deref() {
+        let cmd_trimmed = cmd.trim();
+        if strict_single {
+            if strict_allow_launcher_chain_unsafe(cmd_trimmed) {
+                unavailable_reason = Some(if cmd_trimmed.chars().any(is_typographic_quote) {
+                    AntigravityRuleUnavailableReason::TypographicQuotes
+                } else {
+                    AntigravityRuleUnavailableReason::CompoundOrMetacharCommand
+                });
+            } else {
+                let mut forms = vec![unwrap_recursively(cmd_trimmed)];
+                if forms[0] != cmd_trimmed {
+                    forms.push(cmd_trimmed.to_string());
+                }
+                for unwrapped in unwrap_command_launchers(cmd_trimmed) {
+                    if !forms.contains(&unwrapped.inner_cmd) {
+                        forms.push(unwrapped.inner_cmd);
+                    }
+                }
+                let mut saw_broad_only = false;
+                for form in &forms {
+                    if collect_command_candidates(
+                        form,
+                        &target,
+                        cwd_str,
+                        true,
+                        false,
+                        &mut suggestions,
+                        &mut seen,
+                    ) {
+                        saw_broad_only = true;
+                    }
+                }
+                if suggestions.is_empty() && saw_broad_only {
+                    unavailable_reason =
+                        Some(AntigravityRuleUnavailableReason::BroadInterpreterOnly);
+                }
+            }
+        } else {
+            let (forms, _) = collect_command_forms(cmd_trimmed);
+            let is_compound = strict_allow_launcher_chain_unsafe(cmd_trimmed);
+            for form in &forms {
+                if suggestions.len() >= 6 {
+                    break;
+                }
+                collect_command_candidates(
+                    form,
+                    &target,
+                    cwd_str,
+                    false,
+                    is_compound,
+                    &mut suggestions,
+                    &mut seen,
+                );
+            }
+        }
+    } else if let (Some(file_op), Some(first_path)) = (target.file_op, target.file_paths.first()) {
+        if let Some(safe_path) = sanitize_rule_arg(&first_path.replace('\\', "/")) {
+            let (action_name, exact_kind, dir_kind) = match file_op {
+                FileOp::Read => (
+                    "read_file",
+                    AntigravityRuleScopeExplanationKind::ReadFileExact,
+                    AntigravityRuleScopeExplanationKind::ReadFileDirectory,
+                ),
+                FileOp::Write => (
+                    "write_file",
+                    AntigravityRuleScopeExplanationKind::WriteFileExact,
+                    AntigravityRuleScopeExplanationKind::WriteFileDirectory,
+                ),
+            };
+            push_verified_suggestion(
+                &mut suggestions,
+                &mut seen,
+                &target,
+                cwd_str,
+                strict_single,
+                AntigravityRuleSuggestionItem {
+                    rule: format!("{action_name}({safe_path})"),
+                    label_kind: AntigravityRuleLabelKind::File,
+                    risk_level: AntigravityRuleRiskLevel::Safe,
+                    explanation_kind: exact_kind,
+                    explanation_arg: safe_path.clone(),
+                },
+            );
+            if let Some(slash) = safe_path.rfind('/').filter(|&idx| idx > 0) {
+                let parent = &safe_path[..=slash];
+                if parent != "/" && !is_windows_drive_root(parent) {
+                    push_verified_suggestion(
+                        &mut suggestions,
+                        &mut seen,
+                        &target,
+                        cwd_str,
+                        strict_single,
+                        AntigravityRuleSuggestionItem {
+                            rule: format!("{action_name}({parent})"),
+                            label_kind: AntigravityRuleLabelKind::Directory,
+                            risk_level: AntigravityRuleRiskLevel::Broad,
+                            explanation_kind: dir_kind,
+                            explanation_arg: parent.to_string(),
+                        },
+                    );
+                }
+            }
+        }
+    } else if let Some(raw_url) = target.url.as_deref() {
+        if let Some(safe_url) = sanitize_rule_arg(raw_url) {
+            push_verified_suggestion(
+                &mut suggestions,
+                &mut seen,
+                &target,
+                cwd_str,
+                strict_single,
+                AntigravityRuleSuggestionItem {
+                    rule: format!("read_url({safe_url})"),
+                    label_kind: AntigravityRuleLabelKind::Url,
+                    risk_level: AntigravityRuleRiskLevel::Safe,
+                    explanation_kind: AntigravityRuleScopeExplanationKind::UrlExact,
+                    explanation_arg: safe_url.clone(),
+                },
+            );
+            if let Some(host) = url::Url::parse(raw_url)
+                .ok()
+                .and_then(|u| u.host_str().and_then(sanitize_rule_arg))
+            {
+                push_verified_suggestion(
+                    &mut suggestions,
+                    &mut seen,
+                    &target,
+                    cwd_str,
+                    strict_single,
+                    AntigravityRuleSuggestionItem {
+                        rule: format!("read_url({host})"),
+                        label_kind: AntigravityRuleLabelKind::UrlHost,
+                        risk_level: AntigravityRuleRiskLevel::Broad,
+                        explanation_kind: AntigravityRuleScopeExplanationKind::UrlHost,
+                        explanation_arg: host,
+                    },
+                );
+            }
+        }
+    }
+
+    if suggestions.is_empty() && unavailable_reason.is_none() {
+        unavailable_reason = Some(AntigravityRuleUnavailableReason::UnsupportedToolType);
+    }
+
+    let validation = draft_rule
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|draft| {
+            validate_draft_rule(draft, &target, cwd_str, bucket, strict_single, high_risk_hit)
+        });
+
+    let mut command_tokens: Vec<String> = Vec::new();
+    if let Some(cmd) = target.command.as_deref() {
+        let primary = unwrap_recursively(cmd);
+        for word in tokenize_shell_words(&primary, host_shell_mode()) {
+            if command_tokens.len() >= 6 {
+                break;
+            }
+            if !word.is_empty() && !command_tokens.contains(&word) {
+                command_tokens.push(word);
+            }
+        }
+    }
+    let mut file_paths: Vec<String> = Vec::new();
+    for path in &target.file_paths {
+        if file_paths.len() >= 6 {
+            break;
+        }
+        let slash = path.replace('\\', "/");
+        if !slash.is_empty() && !file_paths.contains(&slash) {
+            file_paths.push(slash.clone());
+        }
+        if file_paths.len() < 6 {
+            if let Some(idx) = slash.rfind('/').filter(|&idx| idx > 0) {
+                let parent = &slash[..=idx];
+                if parent != "/"
+                    && !is_windows_drive_root(parent)
+                    && !file_paths.iter().any(|p| p == parent)
+                {
+                    file_paths.push(parent.to_string());
+                }
+            }
+        }
+    }
+    let (mcp_server, mcp_tool) = target
+        .mcp_target
+        .as_deref()
+        .map(|m| match m.split_once('/') {
+            Some((s, t)) => (Some(s.to_string()), Some(t.to_string())),
+            None => (None, Some(m.to_string())),
+        })
+        .unwrap_or((None, None));
+    let url_host = target
+        .url
+        .as_deref()
+        .and_then(|u| url::Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(str::to_string));
+
+    AntigravityRuleInspection {
+        suggestions,
+        unavailable_reason,
+        validation,
+        completion_context: AntigravityRuleCompletionContext {
+            command_tokens,
+            file_paths,
+            mcp_server,
+            mcp_tool,
+            url_host,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7545,6 +8488,240 @@ mod tests {
         assert_eq!(
             runtime.evaluate("c1", "/repo", &cmd_req("Remove-Item a -Recurse:$false -Force")),
             AntigravityEvalDecision::Unmatched
+        );
+    }
+
+    #[test]
+    fn inspect_permission_rules_verifies_allow_and_compound_deny_candidates() {
+        let single_cmd = serde_json::json!({
+            "kind": "execute",
+            "title": "git status",
+            "rawInput": { "CommandLine": "git status", "Cwd": "/repo" }
+        });
+        let allow = inspect_permission_rules(
+            &single_cmd,
+            Some("/repo"),
+            AntigravityPermissionBucket::Allow,
+            Some("command(git status)"),
+            true,
+        );
+        assert_eq!(
+            allow.suggestions.first().map(|s| s.rule.as_str()),
+            Some("command(git status)")
+        );
+        assert_eq!(allow.unavailable_reason, None);
+        let val = allow.validation.expect("validation present");
+        assert!(val.syntax_valid);
+        assert!(val.matches_current);
+        assert_eq!(val.broad_warning, None);
+
+        let compound = serde_json::json!({
+            "kind": "execute",
+            "title": "cd /repo && git push --force",
+            "rawInput": { "CommandLine": "cd /repo && git push --force", "Cwd": "/repo" }
+        });
+        let compound_allow = inspect_permission_rules(
+            &compound,
+            Some("/repo"),
+            AntigravityPermissionBucket::Allow,
+            Some("command(git push)"),
+            false,
+        );
+        assert!(compound_allow.suggestions.is_empty());
+        assert_eq!(
+            compound_allow.unavailable_reason,
+            Some(AntigravityRuleUnavailableReason::CompoundOrMetacharCommand)
+        );
+        let compound_val = compound_allow.validation.expect("validation present");
+        assert!(!compound_val.matches_current);
+        assert_eq!(
+            compound_val.mismatch_reason,
+            Some(AntigravityRuleMismatchReason::StrictSingleBlockedByMetachars)
+        );
+
+        let compound_deny = inspect_permission_rules(
+            &compound,
+            Some("/repo"),
+            AntigravityPermissionBucket::Deny,
+            Some("command(git push)"),
+            true,
+        );
+        assert!(
+            compound_deny
+                .suggestions
+                .iter()
+                .any(|s| s.rule == "command(git push)")
+        );
+        let deny_val = compound_deny.validation.expect("validation present");
+        assert!(deny_val.matches_current);
+        assert_eq!(deny_val.broad_warning, None);
+    }
+
+    #[test]
+    fn inspect_permission_rules_flags_broad_and_high_risk_and_mcp_slash() {
+        let pwsh_val = inspect_permission_rules(
+            &serde_json::json!({
+                "kind": "execute",
+                "rawInput": { "CommandLine": "echo hi" }
+            }),
+            Some("/repo"),
+            AntigravityPermissionBucket::Allow,
+            Some("command(pwsh)"),
+            true,
+        );
+        assert_eq!(
+            pwsh_val.validation.as_ref().and_then(|v| v.broad_warning),
+            Some(AntigravityRuleBroadWarning::BroadExecutable)
+        );
+        assert_eq!(
+            pwsh_val.validation.as_ref().and_then(|v| v.mismatch_reason),
+            Some(AntigravityRuleMismatchReason::PatternMismatch)
+        );
+
+        let root_val = inspect_permission_rules(
+            &serde_json::json!({
+                "kind": "edit",
+                "rawInput": { "TargetFile": "D:/work/a.rs" }
+            }),
+            Some("D:/work"),
+            AntigravityPermissionBucket::Allow,
+            Some("write_file(D:/)"),
+            true,
+        );
+        assert_eq!(
+            root_val.validation.as_ref().and_then(|v| v.broad_warning),
+            Some(AntigravityRuleBroadWarning::RootOrDrivePath)
+        );
+
+        let high_risk = inspect_permission_rules(
+            &serde_json::json!({
+                "kind": "execute",
+                "rawInput": { "CommandLine": "rm -rf /tmp/foo" }
+            }),
+            Some("/repo"),
+            AntigravityPermissionBucket::Allow,
+            Some("command(rm)"),
+            true,
+        );
+        assert!(high_risk.suggestions.is_empty());
+        assert_eq!(
+            high_risk.unavailable_reason,
+            Some(AntigravityRuleUnavailableReason::HighRiskGuarded)
+        );
+        assert_eq!(
+            high_risk.validation.as_ref().and_then(|v| v.mismatch_reason),
+            Some(AntigravityRuleMismatchReason::OverriddenByHighRiskGuard)
+        );
+
+        let mcp_slash = inspect_permission_rules(
+            &serde_json::json!({
+                "kind": "other",
+                "title": "codeg-mcp/browser_snapshot",
+                "rawInput": { "args": { "tabId": "1" } }
+            }),
+            Some("/repo"),
+            AntigravityPermissionBucket::Allow,
+            None,
+            true,
+        );
+        assert_eq!(
+            mcp_slash.suggestions.first().map(|s| s.rule.as_str()),
+            Some("mcp(codeg-mcp/browser_snapshot)")
+        );
+        assert_eq!(
+            mcp_slash.completion_context.mcp_server.as_deref(),
+            Some("codeg-mcp")
+        );
+        assert_eq!(
+            mcp_slash.completion_context.mcp_tool.as_deref(),
+            Some("browser_snapshot")
+        );
+
+        let mcp_explicit = inspect_permission_rules(
+            &serde_json::json!({
+                "kind": "other",
+                "rawInput": {
+                    "ServerName": "codeg-mcp",
+                    "ToolName": "run_x",
+                    "command": "echo ignore-me"
+                }
+            }),
+            Some("/repo"),
+            AntigravityPermissionBucket::Allow,
+            Some("mcp(*)"),
+            true,
+        );
+        assert_eq!(
+            mcp_explicit.suggestions.first().map(|s| s.rule.as_str()),
+            Some("mcp(codeg-mcp/run_x)")
+        );
+        assert_eq!(
+            mcp_explicit.validation.as_ref().and_then(|v| v.broad_warning),
+            Some(AntigravityRuleBroadWarning::AllMcpTools)
+        );
+    }
+
+    #[test]
+    fn inspect_permission_rules_reports_unsupported_and_typographic_quotes() {
+        let typographic = inspect_permission_rules(
+            &serde_json::json!({
+                "kind": "execute",
+                "rawInput": { "CommandLine": "git commit -m \u{201C}hello\u{201D}" }
+            }),
+            Some("/repo"),
+            AntigravityPermissionBucket::Allow,
+            Some("command(git commit)"),
+            true,
+        );
+        assert!(typographic.suggestions.is_empty());
+        assert_eq!(
+            typographic.unavailable_reason,
+            Some(AntigravityRuleUnavailableReason::TypographicQuotes)
+        );
+        assert_eq!(
+            typographic.validation.as_ref().and_then(|v| v.mismatch_reason),
+            Some(AntigravityRuleMismatchReason::StrictSingleBlockedByTypographicQuotes)
+        );
+
+        let unsupported = inspect_permission_rules(
+            &serde_json::json!({
+                "kind": "think",
+                "title": "Plan next step",
+                "rawInput": { "query": "hello" }
+            }),
+            Some("/repo"),
+            AntigravityPermissionBucket::Allow,
+            Some("not_a_rule"),
+            true,
+        );
+        assert!(unsupported.suggestions.is_empty());
+        assert_eq!(
+            unsupported.unavailable_reason,
+            Some(AntigravityRuleUnavailableReason::UnsupportedToolType)
+        );
+        assert_eq!(
+            unsupported.validation.as_ref().and_then(|v| v.mismatch_reason),
+            Some(AntigravityRuleMismatchReason::InvalidSyntax)
+        );
+        assert_eq!(
+            unsupported.validation.as_ref().and_then(|v| v.explanation_kind),
+            None
+        );
+
+        let relative_path = inspect_permission_rules(
+            &serde_json::json!({
+                "kind": "other",
+                "title": "src/main.rs"
+            }),
+            Some("/repo"),
+            AntigravityPermissionBucket::Allow,
+            None,
+            true,
+        );
+        assert!(relative_path.suggestions.is_empty());
+        assert_eq!(
+            relative_path.unavailable_reason,
+            Some(AntigravityRuleUnavailableReason::UnsupportedToolType)
         );
     }
 }

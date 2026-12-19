@@ -2131,6 +2131,117 @@ pub struct AddAntigravityPermissionRuleResult {
     pub affected_sessions: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AntigravityRuleLabelKind {
+    Subcommand,
+    Command,
+    Exact,
+    McpTool,
+    McpServer,
+    File,
+    Directory,
+    Url,
+    UrlHost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AntigravityRuleRiskLevel {
+    Safe,
+    Broad,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AntigravityRuleUnavailableReason {
+    CompoundOrMetacharCommand,
+    TypographicQuotes,
+    BroadInterpreterOnly,
+    UnsupportedToolType,
+    HighRiskGuarded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AntigravityRuleMismatchReason {
+    InvalidSyntax,
+    StrictSingleBlockedByMetachars,
+    StrictSingleBlockedByTypographicQuotes,
+    OverriddenByHighRiskGuard,
+    ActionMismatch,
+    PatternMismatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AntigravityRuleBroadWarning {
+    WildcardCommand,
+    BroadExecutable,
+    BroadSubcommand,
+    RootOrDrivePath,
+    AllMcpTools,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AntigravityRuleScopeExplanationKind {
+    CommandSubcommandStrict,
+    CommandExactStrict,
+    CommandWholeStrict,
+    CommandBroadSegment,
+    CommandWildcard,
+    CommandRegex,
+    McpTool,
+    McpServer,
+    McpAll,
+    ReadFileExact,
+    ReadFileDirectory,
+    ReadFileGlob,
+    WriteFileExact,
+    WriteFileDirectory,
+    WriteFileGlob,
+    UrlExact,
+    UrlHost,
+    UrlPattern,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityRuleSuggestionItem {
+    pub rule: String,
+    pub label_kind: AntigravityRuleLabelKind,
+    pub risk_level: AntigravityRuleRiskLevel,
+    pub explanation_kind: AntigravityRuleScopeExplanationKind,
+    pub explanation_arg: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityRuleValidationResult {
+    pub syntax_valid: bool,
+    pub matches_current: bool,
+    pub mismatch_reason: Option<AntigravityRuleMismatchReason>,
+    pub broad_warning: Option<AntigravityRuleBroadWarning>,
+    pub explanation_kind: Option<AntigravityRuleScopeExplanationKind>,
+    pub explanation_arg: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityRuleCompletionContext {
+    pub command_tokens: Vec<String>,
+    pub file_paths: Vec<String>,
+    pub mcp_server: Option<String>,
+    pub mcp_tool: Option<String>,
+    pub url_host: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityRuleInspection {
+    pub suggestions: Vec<AntigravityRuleSuggestionItem>,
+    pub unavailable_reason: Option<AntigravityRuleUnavailableReason>,
+    pub validation: Option<AntigravityRuleValidationResult>,
+    pub completion_context: AntigravityRuleCompletionContext,
+}
+
 /// Result of probing `cursor-agent status --format json` for the Cursor
 /// settings panel's auth card. Parsed defensively: unknown shapes surface as
 /// `raw_status` so the panel can still show something useful.

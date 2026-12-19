@@ -4110,7 +4110,57 @@
         "rejectWithNotePlaceholder": "说明拒绝原因，或告诉 Agent 如何调整…",
         "rejectWithNoteHint": "拒绝本次申请并附带说明发给 Agent",
         "rejectWithNoteCancel": "取消",
-        "rejectWithNoteSend": "拒绝并发送"
+        "rejectWithNoteSend": "拒绝并发送",
+        "ruleScopeLabel": "保存后会匹配：",
+        "ruleScopeExplain": {
+          "command_subcommand_strict": "仅单条以 {arg} 开头的命令（不含管道、多段拼接或配置注入参数）。",
+          "command_exact_strict": "仅单条匹配 {arg} 的命令（不含管道或多段拼接）。",
+          "command_whole_strict": "任意单条 {arg} 命令（不限参数，范围较宽，不含管道或多段拼接）。",
+          "command_broad_segment": "任意包含 {arg} 的命令段（包括管道或多段拼接命令中的子段）。",
+          "command_wildcard": "匹配所有命令。",
+          "command_regex": "匹配符合正则 {arg} 的命令。",
+          "mcp_tool": "匹配单个 MCP 工具 {arg}。",
+          "mcp_server": "匹配服务 {arg} 下的所有 MCP 工具。",
+          "mcp_all": "匹配所有服务上的全部 MCP 工具。",
+          "read_file_exact": "匹配读取文件 {arg}。",
+          "read_file_directory": "匹配读取目录 {arg} 下的文件。",
+          "read_file_glob": "匹配读取符合 {arg} 的路径。",
+          "write_file_exact": "匹配写入文件 {arg}。",
+          "write_file_directory": "匹配写入目录 {arg} 下的文件。",
+          "write_file_glob": "匹配写入符合 {arg} 的路径。",
+          "url_exact": "匹配 URL {arg}。",
+          "url_host": "匹配主机 {arg} 及其子域名。",
+          "url_pattern": "匹配符合 {arg} 的 URL。"
+        },
+        "ruleUnavailable": {
+          "compound_or_metachar_command": "该命令包含管道、多段拼接、变量展开或重定向，安全策略不允许通过 Allow 规则自动放行（可切到「拒绝/询问」选择子命令）。",
+          "typographic_quotes": "该命令包含弯引号，PowerShell 与 POSIX 解析结果不一致，Allow 规则不会自动放行。",
+          "broad_interpreter_only": "当前仅识别到壳层/解释器或可执行任意代码的启动器，系统不会推荐整条放行规则。",
+          "unsupported_tool_type": "该请求类型暂不在 7 类 Antigravity 规则动作支持范围内。",
+          "high_risk_guarded": "该请求命中内置高危守卫，无法通过 Allow 规则自动放行；可改用「询问」或「拒绝」规则。"
+        },
+        "ruleSwitchToDeny": "切到拒绝规则",
+        "ruleMatchOk": "可命中当前请求",
+        "ruleMatchFail": "不会命中当前请求：{reason}",
+        "ruleMismatch": {
+          "invalid_syntax": "规则语法无效（例如 command(...)、mcp(...)、read_file(...)）。",
+          "strict_single_blocked_by_metachars": "Allow 规则会拒绝包含管道、多段拼接、变量展开或重定向的命令。",
+          "strict_single_blocked_by_typographic_quotes": "Allow 规则会拒绝包含弯引号的命令。",
+          "overridden_by_high_risk_guard": "高危守卫优先级高于 Allow 规则，此请求仍会强制人工确认。",
+          "action_mismatch": "规则动作与当前请求类型不匹配。",
+          "pattern_mismatch": "规则内容与当前命令、工具、路径或 URL 不匹配。"
+        },
+        "ruleBroadWarningTitle": "范围过宽警告",
+        "ruleBroadWarning": {
+          "wildcard_command": "此规则将匹配所有命令，等同于关闭审批。",
+          "broad_executable": "此规则允许整个壳层、解释器或启动器执行任意代码。",
+          "broad_subcommand": "该子命令可执行任意代码或外部程序。",
+          "root_or_drive_path": "此规则将授权访问整个磁盘分区或根目录。",
+          "all_mcp_tools": "此规则将授权访问所有服务下的全部 MCP 工具。"
+        },
+        "ruleAutocompleteLabel": "补全建议",
+        "proactiveSuggestTitle": "你已手动允许过 {count} 次 {rule}，要沉淀为规则吗？",
+        "proactiveSuggestDismiss": "暂不提示"
       },
       "questionDialog": {
         "title": "代理正在提问",
