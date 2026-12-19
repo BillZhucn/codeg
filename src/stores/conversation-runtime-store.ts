@@ -4755,24 +4755,28 @@ function matchCoveredLocalRounds(
   let firstMatchedPos = -1
   let afterLastMatchedPos = rangeStart
   for (const local of localRounds) {
-    const ambiguous =
-      (localKeyCounts.get(local.key) ?? 0) >
-      (persistedKeyCounts.get(local.key) ?? 0)
+    const persistedKeyCount = persistedKeyCounts.get(local.key) ?? 0
+    if (persistedKeyCount === 0) continue
+    const ambiguous = (localKeyCounts.get(local.key) ?? 0) > persistedKeyCount
     if (ambiguous) {
       const tk = typedKey(local.key, local.hasReply)
-      if (
-        (localTypedCounts.get(tk) ?? 0) > (persistedTypedCounts.get(tk) ?? 0)
-      ) {
-        continue
+      const persistedTypedCount = persistedTypedCounts.get(tk) ?? 0
+      if (persistedTypedCount === 0) continue
+      if ((localTypedCounts.get(tk) ?? 0) > persistedTypedCount) {
+        // Stop before advancing `afterLastMatchedPos` past an unretired
+        // persisted candidate for this ambiguous surviving round.
+        break
       }
     }
     let matchedIdx = -1
+    let blockedByPersistedPrompt = false
     for (let j = pCursor; j < persistedRounds.length; j++) {
       const persisted = persistedRounds[j]
       if (persisted.key !== local.key) continue
       if (ambiguous) {
         if (persisted.hasReply !== local.hasReply) continue
       } else if (local.hasReply && !persisted.hasReply) {
+        blockedByPersistedPrompt = true
         continue
       }
       matchedIdx = j
@@ -4786,6 +4790,10 @@ function matchCoveredLocalRounds(
       afterLastMatchedPos = persistedRounds[matchedIdx].nextPos
       matchedRoundCount += 1
       pCursor = matchedIdx + 1
+    } else if (blockedByPersistedPrompt) {
+      // Preserve the boundary before a persisted prompt whose reply has not
+      // reached disk yet so later distinct rounds cannot jump past it.
+      break
     }
   }
   return {
@@ -5980,16 +5988,28 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
               attemptSnapshot
             )
             if (covered) {
+              const snapshotMatch = matchLocal(attemptSnapshot)
+              const snapshotThrough = snapshotMatch?.afterLastMatchedPos ?? null
               const latest = get().byConversationId.get(conversationId)
-              const hasNewerLocal =
+              const extraTurns =
                 latest != null &&
                 latest.localTurns.length > attemptSnapshot.length
-              const targetLocal = hasNewerLocal
-                ? latest.localTurns
-                : attemptSnapshot
-              const matched = matchLocal(targetLocal)
-              const extraCovered =
-                hasNewerLocal && matched ? matched.retired : []
+                  ? latest.localTurns.slice(attemptSnapshot.length)
+                  : []
+              const extraStart = snapshotThrough ?? start
+              const extraMatch =
+                extraTurns.length > 0 &&
+                batchBoundaryIndex !== null &&
+                extraStart >= 0 &&
+                end > extraStart
+                  ? matchCoveredLocalRounds(
+                      detail.turns,
+                      extraStart,
+                      end,
+                      extraTurns
+                    )
+                  : null
+              const extraCovered = extraMatch?.retired ?? []
               const retireIds =
                 attemptSnapshot.length > 0 || extraCovered.length > 0
                   ? Array.from(
@@ -5999,6 +6019,10 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
                       ])
                     )
                   : undefined
+              const retiredThroughRel =
+                extraCovered.length > 0
+                  ? (extraMatch?.afterLastMatchedPos ?? snapshotThrough)
+                  : snapshotThrough
               const dropLiveTurnIds = retireIds
                 ? options.dropLiveTurnIds?.length
                   ? [...options.dropLiveTurnIds, ...retireIds]
@@ -6011,7 +6035,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
                 preserveLive: options.preserveLive ?? false,
                 dropLiveTurnIds,
                 reanchorRemainingLocalTurns: true,
-                retiredThroughRel: matched?.afterLastMatchedPos ?? null,
+                retiredThroughRel,
               })
               cancel()
               return

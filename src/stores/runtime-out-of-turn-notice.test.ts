@@ -1302,4 +1302,164 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       "agy-2",
     ])
   })
+
+  it("stops before an ambiguous unretired round so a later distinct round cannot push the batch boundary past it", async () => {
+    vi.useFakeTimers()
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const localTurns = [
+      makeTurn("opt-1", "user", "continue", 2),
+      makeTurn("live-42-1", "assistant", "partial", 3),
+      makeTurn("opt-2", "user", "continue", 4),
+      makeTurn("live-42-2", "assistant", "full", 5),
+      makeTurn("opt-3", "user", "distinct", 6),
+      makeTurn("live-42-3", "assistant", "distinct reply", 7),
+    ]
+    const firstDiskTurns = [
+      ...initialHistory,
+      makeTurn("agy-2-user", "user", "continue", 4),
+      makeTurn("agy-1", "assistant", "full", 5),
+      makeTurn("agy-3-user", "user", "distinct", 6),
+      makeTurn("agy-3", "assistant", "distinct reply", 7),
+    ]
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns,
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet.mockResolvedValue(
+      detailWithTurns(firstDiskTurns, {
+        turns_offset: 0,
+        turns_total: 6,
+        prefix_hash: "cbf29ce484222325",
+      })
+    )
+
+    const firstRequest = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+    await vi.runAllTimersAsync()
+    await firstRequest
+
+    expect(session()?.batchBoundaryIndex).toBe(2)
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-1",
+      "live-42-1",
+      "opt-2",
+      "live-42-2",
+      "opt-3",
+      "live-42-3",
+    ])
+
+    const secondDiskTurns = [
+      ...initialHistory,
+      makeTurn("agy-1-user", "user", "continue", 2),
+      makeTurn("agy-0", "assistant", "partial", 3),
+      makeTurn("agy-2-user", "user", "continue", 4),
+      makeTurn("agy-1", "assistant", "full", 5),
+      makeTurn("agy-3-user", "user", "distinct", 6),
+      makeTurn("agy-3", "assistant", "distinct reply", 7),
+    ]
+    actions().markOutOfTurnContent(CID)
+    mockGet.mockResolvedValue(
+      detailWithTurns(secondDiskTurns, {
+        turns_offset: 0,
+        turns_total: 8,
+        prefix_hash: "cbf29ce484222325",
+      })
+    )
+
+    const secondRequest = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+    await vi.runAllTimersAsync()
+    await secondRequest
+
+    expect(session()?.localTurns).toEqual([])
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "agy-1-user",
+      "agy-0",
+      "agy-2-user",
+      "agy-1",
+      "agy-3-user",
+      "agy-3",
+    ])
+  })
+
+  it("isolates a mid-fetch duplicate prompt from the covered snapshot so retiredThroughRel does not move backward", async () => {
+    let resolveFirst: (detail: DbConversationDetail) => void = () => {}
+    mockGet.mockImplementationOnce(
+      () =>
+        new Promise<DbConversationDetail>((resolve) => {
+          resolveFirst = resolve
+        })
+    )
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns: [
+        makeTurn("opt-1", "user", "continue", 2),
+        makeTurn("live-42-1", "assistant", "r1", 3),
+      ],
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+
+    const firstRequest = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    actions().appendOptimisticTurn(
+      CID,
+      makeTurn("opt-2", "user", "continue", 4),
+      "tok-2"
+    )
+    actions().completeTurn(CID, {
+      id: "live-42-2",
+      role: "assistant",
+      content: [{ type: "text", text: "r2" }],
+      startedAt: 1_700_000_005_000,
+    })
+
+    const firstDiskTurns = [
+      ...initialHistory,
+      makeTurn("agy-2-user", "user", "continue", 2),
+      makeTurn("agy-1", "assistant", "r1", 3),
+      makeTurn("agy-bg-1", "assistant", "background update", 3.5),
+    ]
+    resolveFirst(
+      detailWithTurns(firstDiskTurns, {
+        turns_offset: 0,
+        turns_total: 5,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      })
+    )
+    await firstRequest
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-2",
+      "live-42-live-42-2",
+    ])
+    expect(session()?.batchBoundaryIndex).toBe(5)
+  })
 })
