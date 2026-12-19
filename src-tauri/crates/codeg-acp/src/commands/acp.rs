@@ -18,6 +18,7 @@ use crate::acp::preflight::{self, PreflightResult};
 use crate::acp::registry;
 use crate::acp::types::{
     AcpAgentInfo, AddAntigravityPermissionRuleResult, AgentDiagnosticsReport, AgentSkillItem,
+    AntigravityRuleInspection,
     AgentSkillLayout, AgentSkillScope, AntigravityCodegPolicy, AntigravityCodegPolicyPatch,
     AntigravityPermissionBucket, AntigravityPermissionScope, AntigravitySessionRulesSnapshot,
     AntigravitySettings, AntigravityStructuredConfig, CodexGranularApproval, CodexSandboxSettings,
@@ -16260,6 +16261,37 @@ pub async fn acp_antigravity_clear_session_rules_core(
     Ok(())
 }
 
+#[codeg_macros::boxed_async]
+pub async fn acp_antigravity_inspect_permission_rules_core(
+    tool_call: serde_json::Value,
+    cwd: Option<String>,
+    bucket: AntigravityPermissionBucket,
+    draft_rule: Option<String>,
+    manager: &ConnectionManager,
+) -> Result<AntigravityRuleInspection, AcpError> {
+    let high_risk_guard = manager.antigravity_permissions().high_risk_guard_enabled();
+    Ok(antigravity_permissions::inspect_permission_rules(
+        &tool_call,
+        cwd.as_deref(),
+        bucket,
+        draft_rule.as_deref(),
+        high_risk_guard,
+    ))
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn acp_antigravity_inspect_permission_rules(
+    tool_call: serde_json::Value,
+    cwd: Option<String>,
+    bucket: AntigravityPermissionBucket,
+    draft_rule: Option<String>,
+    manager: State<'_, ConnectionManager>,
+) -> Result<AntigravityRuleInspection, AcpError> {
+    acp_antigravity_inspect_permission_rules_core(tool_call, cwd, bucket, draft_rule, &manager)
+        .await
+}
+
 #[cfg(feature = "tauri-runtime")]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn acp_antigravity_clear_session_rules(
@@ -22311,6 +22343,29 @@ wire_api = "chat"
         let runtime_snap = manager.antigravity_permissions().snapshot_policy();
         assert!(!runtime_snap.high_risk_guard);
         assert_eq!(runtime_snap.workspaces, persisted.workspaces);
+    }
+
+    #[tokio::test]
+    async fn antigravity_inspect_permission_rules_respects_runtime_guard() {
+        let manager = ConnectionManager::new();
+        let tool_call = serde_json::json!({
+            "kind": "execute",
+            "rawInput": { "CommandLine": "rm -rf /tmp/demo" }
+        });
+        let guarded = acp_antigravity_inspect_permission_rules_core(
+            tool_call.clone(),
+            Some("/repo".to_string()),
+            AntigravityPermissionBucket::Allow,
+            Some("command(rm)".to_string()),
+            &manager,
+        )
+        .await
+        .expect("inspect with guard enabled");
+        assert!(guarded.suggestions.is_empty());
+        assert_eq!(
+            guarded.unavailable_reason,
+            Some(crate::acp::types::AntigravityRuleUnavailableReason::HighRiskGuarded)
+        );
     }
 
     #[tokio::test]

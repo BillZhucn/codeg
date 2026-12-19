@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("@/lib/api", () => ({
   acpAntigravityAddPermissionRule: vi.fn(),
+  acpAntigravityInspectPermissionRules: vi.fn(),
 }))
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
@@ -17,7 +18,14 @@ vi.mock("@/lib/utils", async (importOriginal) => {
 })
 
 import { toast } from "sonner"
-import { acpAntigravityAddPermissionRule } from "@/lib/api"
+import {
+  acpAntigravityAddPermissionRule,
+  acpAntigravityInspectPermissionRules,
+} from "@/lib/api"
+import {
+  recordManualAntigravityApproval,
+  resetAntigravityRuleFrequencyForTests,
+} from "@/lib/antigravity-rule-frequency"
 import { copyTextToClipboard } from "@/lib/utils"
 import { PermissionDialog } from "./permission-dialog"
 import enMessages from "@/i18n/messages/en.json"
@@ -50,7 +58,11 @@ const baseOptions = [
 describe("PermissionDialog", () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    resetAntigravityRuleFrequencyForTests()
     vi.mocked(copyTextToClipboard).mockResolvedValue(true)
+    vi.mocked(acpAntigravityInspectPermissionRules).mockResolvedValue(
+      undefined as never
+    )
   })
   // `deepseek-acp` hardcodes its approval buttons in Simplified Chinese and has
   // no locale switch, so the dialog re-labels them from the option ids.
@@ -1470,5 +1482,219 @@ describe("PermissionDialog", () => {
         "Explain why you rejected this or tell the agent what to do instead…"
       )
     ).toBeNull()
+  })
+
+  it("renders backend suggestions, scope explanation, live validation, and broad-rule warning", async () => {
+    vi.mocked(acpAntigravityInspectPermissionRules).mockImplementation(
+      async ({ draftRule }) => ({
+        suggestions: [
+          {
+            rule: "command(git diff)",
+            label_kind: "subcommand",
+            risk_level: "safe",
+            explanation_kind: "command_subcommand_strict",
+            explanation_arg: "git diff",
+          },
+        ],
+        unavailable_reason: null,
+        validation: draftRule
+          ? {
+              syntax_valid: true,
+              matches_current: false,
+              mismatch_reason: "pattern_mismatch",
+              broad_warning: "broad_executable",
+              explanation_kind: "command_whole_strict",
+              explanation_arg: "pwsh",
+            }
+          : null,
+        completion_context: {
+          command_tokens: ["git", "diff"],
+          file_paths: [],
+          mcp_server: null,
+          mcp_tool: null,
+          url_host: null,
+        },
+      })
+    )
+
+    const permission: PendingPermission = {
+      request_id: "req-inspect",
+      tool_call: {
+        title: "Run command",
+        kind: "execute",
+        rawInput: { CommandLine: "git diff --stat" },
+      },
+      options: baseOptions,
+    }
+
+    renderWithIntl(
+      <PermissionDialog
+        permission={permission}
+        onRespond={() => {}}
+        agentType="antigravity"
+        workspacePath="/repo"
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }))
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Single command starting with git diff/)
+      ).toBeInTheDocument()
+    })
+
+    const input = screen.getByPlaceholderText(/command\(git status\)/)
+    fireEvent.change(input, { target: { value: "command(pwsh)" } })
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Will not match this request:/)
+      ).toBeInTheDocument()
+    })
+    expect(screen.getByText(/Broad rule warning/)).toBeInTheDocument()
+    expect(
+      screen.getByText(/allows an entire shell, interpreter, or launcher/)
+    ).toBeInTheDocument()
+  })
+
+  it("shows unavailable reason for compound commands and lets users switch to Deny", async () => {
+    vi.mocked(acpAntigravityInspectPermissionRules).mockImplementation(
+      async ({ bucket }) => {
+        if (bucket === "deny") {
+          return {
+            suggestions: [
+              {
+                rule: "command(git push)",
+                label_kind: "subcommand",
+                risk_level: "safe",
+                explanation_kind: "command_broad_segment",
+                explanation_arg: "git push",
+              },
+            ],
+            unavailable_reason: null,
+            validation: null,
+            completion_context: {
+              command_tokens: ["git", "push"],
+              file_paths: [],
+              mcp_server: null,
+              mcp_tool: null,
+              url_host: null,
+            },
+          }
+        }
+        return {
+          suggestions: [],
+          unavailable_reason: "compound_or_metachar_command",
+          validation: null,
+          completion_context: {
+            command_tokens: ["cd", "/repo"],
+            file_paths: [],
+            mcp_server: null,
+            mcp_tool: null,
+            url_host: null,
+          },
+        }
+      }
+    )
+
+    const permission: PendingPermission = {
+      request_id: "req-compound",
+      tool_call: {
+        title: "Run command",
+        kind: "execute",
+        rawInput: { CommandLine: "cd /repo && git push --force" },
+      },
+      options: baseOptions,
+    }
+
+    renderWithIntl(
+      <PermissionDialog
+        permission={permission}
+        onRespond={() => {}}
+        agentType="antigravity"
+        workspacePath="/repo"
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }))
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Switch to Deny" })
+      ).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Deny" }))
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "command(git push)" })
+      ).toBeInTheDocument()
+    })
+  })
+
+  it("offers controlled autocomplete suggestions and proactive promotion after repeated approvals", async () => {
+    recordManualAntigravityApproval("/repo", "command(git status)")
+    recordManualAntigravityApproval("/repo", "command(git status)")
+
+    vi.mocked(acpAntigravityInspectPermissionRules).mockResolvedValue({
+      suggestions: [
+        {
+          rule: "command(git status)",
+          label_kind: "subcommand",
+          risk_level: "safe",
+          explanation_kind: "command_subcommand_strict",
+          explanation_arg: "git status",
+        },
+      ],
+      unavailable_reason: null,
+      validation: null,
+      completion_context: {
+        command_tokens: ["git", "status"],
+        file_paths: [],
+        mcp_server: "codeg-mcp",
+        mcp_tool: "browser_snapshot",
+        url_host: null,
+      },
+    })
+
+    const permission: PendingPermission = {
+      request_id: "req-proactive",
+      tool_call: {
+        title: "git status",
+        kind: "execute",
+        rawInput: { CommandLine: "git status" },
+      },
+      options: baseOptions,
+    }
+
+    renderWithIntl(
+      <PermissionDialog
+        permission={permission}
+        onRespond={() => {}}
+        agentType="antigravity"
+        connectionId="conn-1"
+        workspacePath="/repo"
+      />
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Allowed 2 times manually: command\(git status\)/)
+      ).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }))
+    expect(
+      screen.queryByText(/Allowed 2 times manually: command\(git status\)/)
+    ).toBeNull()
+
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }))
+    const input = screen.getByPlaceholderText(/command\(git status\)/)
+    fireEvent.focus(input)
+    fireEvent.change(input, { target: { value: "mcp(" } })
+    const option = await screen.findByRole("option", {
+      name: "mcp(codeg-mcp/browser_snapshot)",
+    })
+    fireEvent.mouseDown(option)
+    expect(input).toHaveValue("mcp(codeg-mcp/browser_snapshot)")
   })
 })

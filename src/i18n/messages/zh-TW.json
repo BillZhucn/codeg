@@ -4110,7 +4110,57 @@
         "rejectWithNotePlaceholder": "說明拒絕原因，或告訴 Agent 如何調整…",
         "rejectWithNoteHint": "拒絕本次申請並附帶說明發送給 Agent",
         "rejectWithNoteCancel": "取消",
-        "rejectWithNoteSend": "拒絕並傳送"
+        "rejectWithNoteSend": "拒絕並傳送",
+        "ruleScopeLabel": "儲存後會比對：",
+        "ruleScopeExplain": {
+          "command_subcommand_strict": "僅單條以 {arg} 開頭的命令（不含管道、多段串接或設定注入參數）。",
+          "command_exact_strict": "僅單條比對 {arg} 的命令（不含管道或多段串接）。",
+          "command_whole_strict": "任意單條 {arg} 命令（不限參數，範圍較寬，不含管道或多段串接）。",
+          "command_broad_segment": "任意包含 {arg} 的命令段（包括管道或多段串接命令中的子段）。",
+          "command_wildcard": "比對所有命令。",
+          "command_regex": "比對符合正則 {arg} 的命令。",
+          "mcp_tool": "比對單一 MCP 工具 {arg}。",
+          "mcp_server": "比對服務 {arg} 下的所有 MCP 工具。",
+          "mcp_all": "比對所有服務上的全部 MCP 工具。",
+          "read_file_exact": "比對讀取檔案 {arg}。",
+          "read_file_directory": "比對讀取目錄 {arg} 下的檔案。",
+          "read_file_glob": "比對讀取符合 {arg} 的路徑。",
+          "write_file_exact": "比對寫入檔案 {arg}。",
+          "write_file_directory": "比對寫入目錄 {arg} 下的檔案。",
+          "write_file_glob": "比對寫入符合 {arg} 的路徑。",
+          "url_exact": "比對 URL {arg}。",
+          "url_host": "比對主機 {arg} 及其子網域。",
+          "url_pattern": "比對符合 {arg} 的 URL。"
+        },
+        "ruleUnavailable": {
+          "compound_or_metachar_command": "此命令包含管道、多段串接、變數展開或重新導向，安全策略不允許透過 Allow 規則自動放行。",
+          "typographic_quotes": "此命令包含彎引號，PowerShell 與 POSIX 解析結果不一致，Allow 規則不會自動放行。",
+          "broad_interpreter_only": "僅偵測到殼層／直譯器或可執行任意程式碼的啟動器，不會推薦整條放行規則。",
+          "unsupported_tool_type": "此請求類型暫不在 7 類 Antigravity 規則動作支援範圍內。",
+          "high_risk_guarded": "此請求命中內建高危守衛，無法透過 Allow 規則自動放行。"
+        },
+        "ruleSwitchToDeny": "切到拒絕規則",
+        "ruleMatchOk": "可比對目前請求",
+        "ruleMatchFail": "不會比對目前請求：{reason}",
+        "ruleMismatch": {
+          "invalid_syntax": "規則語法無效（例如 command(...)、mcp(...)、read_file(...)）。",
+          "strict_single_blocked_by_metachars": "Allow 規則會拒絕包含管道、多段串接、變數展開或重新導向的命令。",
+          "strict_single_blocked_by_typographic_quotes": "Allow 規則會拒絕包含彎引號的命令。",
+          "overridden_by_high_risk_guard": "高危守衛優先順序高於 Allow 規則，此請求仍會強制人工確認。",
+          "action_mismatch": "規則動作與目前請求類型不符。",
+          "pattern_mismatch": "規則內容與目前命令、工具、路徑或 URL 不符。"
+        },
+        "ruleBroadWarningTitle": "範圍過寬警告",
+        "ruleBroadWarning": {
+          "wildcard_command": "此規則將比對所有命令，等同於關閉審批。",
+          "broad_executable": "此規則允許整個殼層、直譯器或啟動器執行任意程式碼。",
+          "broad_subcommand": "此子命令可執行任意程式碼或外部程式。",
+          "root_or_drive_path": "此規則將授權存取整個磁碟分割區或根目錄。",
+          "all_mcp_tools": "此規則將授權存取所有服務下的全部 MCP 工具。"
+        },
+        "ruleAutocompleteLabel": "補全建議",
+        "proactiveSuggestTitle": "你已手動允許過 {count} 次 {rule}，要沉澱為規則嗎？",
+        "proactiveSuggestDismiss": "暫不提示"
       },
       "questionDialog": {
         "title": "代理正在提問",
