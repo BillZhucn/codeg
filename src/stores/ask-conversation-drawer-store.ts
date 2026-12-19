@@ -118,11 +118,13 @@ export const useAskConversationDrawerStore =
       discardArmed: false,
       creatingKey: null,
       openExisting: (args) => {
-        useConversationUncheckedStore
-          .getState()
-          .markChecked(args.conversationId)
         const current = get().target
-        if (current?.conversationId === args.conversationId) return true
+        if (current?.conversationId === args.conversationId) {
+          useConversationUncheckedStore
+            .getState()
+            .markChecked(args.conversationId)
+          return true
+        }
         if (!mayLeave()) return false
         release()
         set({
@@ -136,6 +138,9 @@ export const useAskConversationDrawerStore =
             initialSend: null,
           },
         })
+        useConversationUncheckedStore
+          .getState()
+          .markChecked(args.conversationId)
         return true
       },
       openNew: ({ configValues, ...args }) => {

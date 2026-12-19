@@ -7,6 +7,7 @@ import {
 import { leafIds } from "@/lib/tab-group-layout"
 import { useFolderTabsStore } from "@/stores/folder-tabs-store"
 import { useSessionViewModeStore } from "@/stores/session-view-mode-store"
+import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 import { BrowserEvalConfirm } from "@/components/browser/browser-eval-confirm"
 import { BrowserEventsBridge } from "@/components/browser/browser-events-bridge"
 import { BrowserScreenshotMarkupHost } from "@/components/browser/browser-screenshot-markup"
@@ -293,6 +294,13 @@ function KeptMountedSurface({
 function WorkspaceContent({ children }: { children: React.ReactNode }) {
   const { mode, filesMaximized, conversationMaximized } = useWorkspaceView()
   const { setActivePane } = useWorkspaceActions()
+  useEffect(() => {
+    const store = useConversationUncheckedStore.getState()
+    store.setConversationPaneVisible(!filesMaximized)
+    return () => {
+      store.setConversationPaneVisible(true)
+    }
+  }, [filesMaximized])
   const panelGroupRef = useRef<ImperativePanelGroupHandle | null>(null)
   const fusionLayoutRef = useRef<[number, number]>(DEFAULT_FUSION_LAYOUT)
   const desiredLayoutRef = useRef<[number, number]>(DEFAULT_FUSION_LAYOUT)
@@ -674,6 +682,14 @@ function MobileWorkspaceContent({ children }: { children: React.ReactNode }) {
 
   const showConversation =
     mode === "conversation" || activePane === "conversation"
+
+  useEffect(() => {
+    const store = useConversationUncheckedStore.getState()
+    store.setConversationPaneVisible(showConversation)
+    return () => {
+      store.setConversationPaneVisible(true)
+    }
+  }, [showConversation])
 
   // The mobile file view is a pane swap, not a route: without a history entry
   // behind it, a back gesture falls straight through the /workspace navigation

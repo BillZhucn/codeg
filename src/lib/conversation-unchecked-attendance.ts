@@ -19,9 +19,11 @@ export function getCurrentlyAttendedConversationIds(): number[] {
   if (route !== null && route !== "conversations") return []
 
   const ids: number[] = []
+  const { conversationPaneVisible, dockedAskConversationId } =
+    useConversationUncheckedStore.getState()
   const tabState = useTabStore.getState()
   const activeTabId = tabState.activeTabId
-  if (activeTabId != null) {
+  if (conversationPaneVisible !== false && activeTabId != null) {
     const activeTab =
       tabState.tabs?.find((t) => t.id === activeTabId) ??
       tabState.rawTabs?.find((t) => t.id === activeTabId)
@@ -51,10 +53,12 @@ export function getCurrentlyAttendedConversationIds(): number[] {
     ids.push(drawerId)
   }
 
-  const dockedId =
-    useConversationUncheckedStore.getState().dockedAskConversationId
-  if (dockedId != null && dockedId > 0 && !ids.includes(dockedId)) {
-    ids.push(dockedId)
+  if (
+    dockedAskConversationId != null &&
+    dockedAskConversationId > 0 &&
+    !ids.includes(dockedAskConversationId)
+  ) {
+    ids.push(dockedAskConversationId)
   }
 
   return ids

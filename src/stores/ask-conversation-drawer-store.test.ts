@@ -1,6 +1,10 @@
-import { beforeEach, describe, expect, it } from "vitest"
+import { beforeEach, afterEach, describe, expect, it } from "vitest"
 
 import { getSavedPrefsForConnect } from "@/lib/selector-prefs-storage"
+import {
+  resetConversationUncheckedStore,
+  useConversationUncheckedStore,
+} from "./conversation-unchecked-store"
 import { useAskConversationDrawerStore } from "./ask-conversation-drawer-store"
 
 const draft = {
@@ -30,11 +34,16 @@ function openExisting(conversationId: number) {
 }
 
 beforeEach(() => {
+  resetConversationUncheckedStore()
   useAskConversationDrawerStore.setState({
     target: null,
     discardArmed: false,
     creatingKey: null,
   })
+})
+
+afterEach(() => {
+  resetConversationUncheckedStore()
 })
 
 describe("ask conversation drawer store", () => {
@@ -133,6 +142,21 @@ describe("ask conversation drawer store", () => {
     // The unsent ask on show keeps its place.
     expect(useAskConversationDrawerStore.getState().target?.agentType).toBe(
       "claude_code"
+    )
+  })
+
+  it("clears an unchecked marker only after openExisting succeeds", () => {
+    useConversationUncheckedStore.setState({ uncheckedIds: new Set([42]) })
+    openNew()
+
+    expect(openExisting(42)).toBe(false)
+    expect(useConversationUncheckedStore.getState().uncheckedIds.has(42)).toBe(
+      true
+    )
+
+    expect(openExisting(42)).toBe(true)
+    expect(useConversationUncheckedStore.getState().uncheckedIds.has(42)).toBe(
+      false
     )
   })
 })

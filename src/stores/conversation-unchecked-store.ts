@@ -159,6 +159,7 @@ export interface StatusTransitionOptions {
 export interface ConversationUncheckedState {
   uncheckedIds: ReadonlySet<number>
   dockedAskConversationId: number | null
+  conversationPaneVisible: boolean
   hydrate: () => void
   observeSnapshot: (
     summaries: readonly Pick<
@@ -188,6 +189,7 @@ export interface ConversationUncheckedState {
   ) => void
   observeConversationRemoved: (id: number) => void
   setDockedAskConversationId: (id: number | null) => void
+  setConversationPaneVisible: (visible: boolean) => void
 }
 
 function commitUnchecked(
@@ -205,6 +207,7 @@ export const useConversationUncheckedStore =
   create<ConversationUncheckedState>()((set, get) => ({
     uncheckedIds: EMPTY_UNCHECKED_IDS,
     dockedAskConversationId: null,
+    conversationPaneVisible: true,
 
     hydrate: () => {
       if (typeof window === "undefined") return
@@ -374,6 +377,12 @@ export const useConversationUncheckedStore =
         get().markChecked(id)
       }
     },
+
+    setConversationPaneVisible: (visible) => {
+      if (get().conversationPaneVisible !== visible) {
+        set({ conversationPaneVisible: visible })
+      }
+    },
   }))
 
 export function followStoredUncheckedResults(event: StorageEvent): void {
@@ -410,6 +419,7 @@ export function resetConversationUncheckedStore(opts?: {
   useConversationUncheckedStore.setState({
     uncheckedIds: EMPTY_UNCHECKED_IDS,
     dockedAskConversationId: null,
+    conversationPaneVisible: true,
   })
 }
 
@@ -420,6 +430,7 @@ registerBackendScopedStoreReset(() => {
   useConversationUncheckedStore.setState({
     uncheckedIds: EMPTY_UNCHECKED_IDS,
     dockedAskConversationId: null,
+    conversationPaneVisible: true,
   })
   useConversationUncheckedStore.getState().hydrate()
 })
