@@ -135,7 +135,7 @@ import {
   computeStickyState,
   conversationRowTimestamp,
   flatIndexOfConversation,
-  folderHeaderFlatIndices,
+  stickyBoundaryFlatIndices,
   FOLDER_PREVIEW_SIZE,
   groupByFolderWithReuse,
   headerIndexForFolder,
@@ -1980,9 +1980,12 @@ export function SidebarConversationList({
   // imperative scroll handler via refs — never passed to a memoized child — so
   // they have zero effect on the card/header memo path.
   const ownerHeaderIndex = useMemo(() => buildOwnerHeaderIndex(rows), [rows])
-  const headerFlatIndices = useMemo(() => folderHeaderFlatIndices(rows), [rows])
+  const stickyBoundaryIndices = useMemo(
+    () => stickyBoundaryFlatIndices(rows),
+    [rows]
+  )
   const ownerHeaderIndexRef = useRef(ownerHeaderIndex)
-  const headerFlatIndicesRef = useRef(headerFlatIndices)
+  const stickyBoundaryIndicesRef = useRef(stickyBoundaryIndices)
 
   // Every reader of these snapshots runs after commit — pointer/scroll
   // listeners, rAF callbacks, passive effects, and the sticky-header layout
@@ -1997,7 +2000,7 @@ export function SidebarConversationList({
     reorderingRef.current = reordering
     dragSlotsRef.current = dragSlots
     ownerHeaderIndexRef.current = ownerHeaderIndex
-    headerFlatIndicesRef.current = headerFlatIndices
+    stickyBoundaryIndicesRef.current = stickyBoundaryIndices
   })
 
   useImperativeHandle(ref, () => ({
@@ -2367,12 +2370,13 @@ export function SidebarConversationList({
   const recomputeSticky = useCallback(() => {
     const handle = virtualizerRef.current
     const currentRows = rowsRef.current
-    const headers = headerFlatIndicesRef.current
+    const boundaries = stickyBoundaryIndicesRef.current
+    const owners = ownerHeaderIndexRef.current
     if (
       !handle ||
       draggingRef.current !== null ||
       currentRows.length === 0 ||
-      headers.length === 0
+      boundaries.length === 0
     ) {
       setStickyFolderId((prev) => (prev === null ? prev : null))
       return
@@ -2382,17 +2386,23 @@ export function SidebarConversationList({
       0,
       Math.min(currentRows.length - 1, handle.findItemIndex(scrollOffset))
     )
-    const activeHeaderIndex = ownerHeaderIndexRef.current[topIndex]
-    if (activeHeaderIndex < 0) {
+    const activeHeaderIndex = owners[topIndex]
+    if (
+      activeHeaderIndex < 0 ||
+      activeHeaderIndex + 1 >= currentRows.length ||
+      owners[activeHeaderIndex + 1] !== activeHeaderIndex
+    ) {
       setStickyFolderId((prev) => (prev === null ? prev : null))
       return
     }
-    const nextHeaderIndex = nextHeaderAfter(headers, activeHeaderIndex)
+    const nextBoundaryIndex = nextHeaderAfter(boundaries, activeHeaderIndex)
     const { visible, translateY } = computeStickyState({
       scrollOffset,
       activeHeaderOffset: handle.getItemOffset(activeHeaderIndex),
       nextHeaderOffset:
-        nextHeaderIndex == null ? null : handle.getItemOffset(nextHeaderIndex),
+        nextBoundaryIndex == null
+          ? null
+          : handle.getItemOffset(nextBoundaryIndex),
       headerHeight: handle.getItemSize(activeHeaderIndex) || 32,
     })
     if (overlayRef.current) {
@@ -3924,7 +3934,10 @@ export function SidebarConversationList({
       ) : (
         <ContextMenu>
           <ContextMenuTrigger asChild>
-            <div className="flex-1 min-h-0 relative">
+            {/* `overflow-hidden` clips the floating sticky folder header overlay
+                when its push-up handoff `translateY` goes negative so it cannot
+                bleed upward over the sidebar mode tabs or tag filter bar. */}
+            <div className="flex-1 min-h-0 relative overflow-hidden">
               <ScrollArea
                 onViewportRef={handleViewportRef}
                 className={cn(

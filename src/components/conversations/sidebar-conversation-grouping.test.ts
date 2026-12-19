@@ -21,6 +21,7 @@ import {
   selectPinnedWithReuse,
   classifyRecentConversation,
   selectRecentConversationsWithReuse,
+  stickyBoundaryFlatIndices,
   worktreeChildrenByParent,
   worktreeHeaderAlias,
   type ConversationRow,
@@ -1819,6 +1820,22 @@ describe("sticky overlay helpers", () => {
     })
   })
 
+  describe("stickyBoundaryFlatIndices", () => {
+    it("collects folder, folder-group, and section indices in ascending order", () => {
+      const withBoundaries: SidebarRow[] = [
+        { kind: "section", section: "folders", expanded: true, count: 2 }, // 0
+        { kind: "folder", folderId: 10 }, // 1
+        { kind: "root-group", folderId: 10 }, // 2
+        { kind: "conversation", conversation: conv(1, 10), depth: 1 }, // 3
+        { kind: "empty", folderId: 10, totalConversationCount: 0 }, // 4
+        { kind: "folder-group", groupId: 7, expanded: true }, // 5
+        { kind: "folder", folderId: 20 }, // 6
+        { kind: "section", section: "recent", expanded: true, count: 0 }, // 7
+      ]
+      expect(stickyBoundaryFlatIndices(withBoundaries)).toEqual([0, 1, 5, 6, 7])
+    })
+  })
+
   describe("nextHeaderAfter", () => {
     it("returns the next header index strictly after the active one", () => {
       const headers = [0, 3, 4]
@@ -1876,6 +1893,29 @@ describe("sticky overlay helpers", () => {
       // d === headerHeight is the exclusive boundary → no push yet.
       expect(computeStickyState({ ...base, scrollOffset: 64 })).toEqual({
         visible: true,
+        translateY: 0,
+      })
+    })
+
+    it("hides the overlay for a collapsed or zero-child folder", () => {
+      // Next boundary starts immediately after the 32px header itself.
+      expect(
+        computeStickyState({
+          scrollOffset: 48,
+          activeHeaderOffset: 32,
+          nextHeaderOffset: 64,
+          headerHeight: 32,
+        })
+      ).toEqual({ visible: false, translateY: 0 })
+    })
+
+    it("hides the overlay when scrollOffset reaches or overshoots the next boundary", () => {
+      expect(computeStickyState({ ...base, scrollOffset: 96 })).toEqual({
+        visible: false,
+        translateY: 0,
+      })
+      expect(computeStickyState({ ...base, scrollOffset: 100 })).toEqual({
+        visible: false,
         translateY: 0,
       })
     })
