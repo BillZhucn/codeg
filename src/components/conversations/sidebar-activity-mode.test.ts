@@ -313,4 +313,87 @@ describe("buildActivityRows", () => {
       "2026-01-02T00:00:00.000Z"
     )
   })
+
+  it("pulls an entire conversation tree into Priorities when only a child or grandchild sub-session is running or awaiting", () => {
+    const completedParentWithRunningGrandchild = conv(20, 10, {
+      status: "completed",
+      child_count: 1,
+      running_child_count: 1,
+      updated_at: dayIso(15, 10),
+    })
+    const settledChild = conv(21, 10, {
+      parent_id: 20,
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const runningGrandchild = conv(22, 10, {
+      parent_id: 21,
+      status: "in_progress",
+    })
+    const idleParentWithAwaitingAsk = conv(30, 10, {
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+      updated_at: dayIso(20, 9),
+    })
+    const awaitingAsk = conv(31, 10, {
+      parent_id: 30,
+      kind: "ask",
+      status: "in_progress",
+    })
+    const todayIdle = conv(40, 10, {
+      status: "pending_review",
+      updated_at: dayIso(0, 14),
+    })
+
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [20, [settledChild]],
+      [21, [runningGrandchild]],
+      [30, [awaitingAsk]],
+    ])
+    const attention: AttentionIndex = new Map([[31, "permission"]])
+
+    const selected = selectActivityConversationsWithReuse(
+      [
+        todayIdle,
+        completedParentWithRunningGrandchild,
+        idleParentWithAwaitingAsk,
+      ],
+      false,
+      new Set([10]),
+      attention,
+      [],
+      childrenByParent
+    )
+    // Tier 0 (awaiting descendant: 30) > Tier 1 (running grandchild: 20) > Tier 2 (today idle: 40)
+    expect(selected.map((c) => c.id)).toEqual([30, 20, 40])
+
+    const rows = buildActivityRows({
+      conversations: selected,
+      attention,
+      conversationExpanded: new Set([20, 21, 30]),
+      childrenByParent,
+      currentTime: NOW,
+    })
+
+    expect(
+      rows.map((r) =>
+        r.kind === "activity-group"
+          ? `group:${r.groupId}:${r.count}`
+          : r.kind === "conversation"
+            ? `conv:${r.conversation.id}@${r.depth}`
+            : r.kind
+      )
+    ).toEqual([
+      "group:priorities:2",
+      "conv:30@0",
+      "conv:31@1",
+      "conv:20@0",
+      "conv:21@1",
+      "conv:22@2",
+      "group:today:1",
+      "conv:40@0",
+    ])
+  })
 })

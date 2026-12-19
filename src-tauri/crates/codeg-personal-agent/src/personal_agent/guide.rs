@@ -848,13 +848,28 @@ impl PersonalAgentEngine {
         };
         if let Some(conversation_id) = d.conversation_id {
             use crate::db::entities::conversation::ConversationStatus;
-            let _ = crate::db::service::conversation_service::update_status_if(
+            if crate::db::service::conversation_service::update_status_if(
                 &self.db.conn,
                 conversation_id,
                 ConversationStatus::InProgress,
                 ConversationStatus::PendingReview,
             )
-            .await;
+            .await
+            .unwrap_or(false)
+            {
+                crate::commands::conversation_ops::emit_conversation_upsert(
+                    &self.emitter,
+                    &self.db.conn,
+                    conversation_id,
+                )
+                .await;
+                crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(
+                    &self.emitter,
+                    &self.db.conn,
+                    conversation_id,
+                )
+                .await;
+            }
         }
     }
 

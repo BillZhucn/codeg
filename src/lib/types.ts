@@ -618,8 +618,16 @@ export interface DbConversationSummary {
    *  `fill_child_counts` aggregate). `child_count > 0` means this conversation is
    *  expandable into its sub-session subtree — drives the sidebar chevron. */
   child_count: number
+  /** Number of live descendant conversations (at any depth) currently
+   *  `in_progress` (omitted when 0). Lets root and collapsed parent rows
+   *  surface active sub-session trees before lazy child fetches complete. */
+  running_child_count?: number
   created_at: string
   updated_at: string
+  /** Latest `updated_at` across live descendants at any depth when strictly
+   *  newer than `updated_at`. Drives sidebar recency sorting, time-bucket
+   *  grouping, and relative activity labels for the whole conversation tree. */
+  tree_updated_at?: string
   /** When the user pinned this conversation (ISO string), or null if not pinned.
    *  Drives the sidebar's "Pinned" section (sorted by this descending); a pinned
    *  conversation is shown there instead of in its folder group. */

@@ -282,6 +282,12 @@ pub async fn write_turn_status(
         },
     )
     .await;
+    crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(
+        emitter,
+        db_conn,
+        conversation_id,
+    )
+    .await;
     Ok(())
 }
 
@@ -331,6 +337,12 @@ async fn write_dropped_turn_status(
                 conversation_id,
                 status,
             },
+        )
+        .await;
+        crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(
+            emitter,
+            db_conn,
+            conversation_id,
         )
         .await;
     }
@@ -759,6 +771,8 @@ async fn handle_terminal_event(
         },
     )
     .await;
+    crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(&entry.emitter, db_conn, cid)
+        .await;
     Ok(())
 }
 
@@ -3069,6 +3083,8 @@ async fn converge_settled_lagged_turn(
             },
         )
         .await;
+        crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(emitter, db_conn, cid)
+            .await;
     }
     if let Some(b) = broker {
         let stop_reason = if abnormal { "unknown" } else { "end_turn" };

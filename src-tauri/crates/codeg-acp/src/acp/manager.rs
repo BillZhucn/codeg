@@ -3132,6 +3132,12 @@ impl ConnectionManager {
                         },
                     )
                     .await;
+                    crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(
+                        &task_emitter,
+                        &db_conn,
+                        target_conv_id,
+                    )
+                    .await;
 
                     let user_prompt_preview = user_prompt_text_preview(&blocks);
                     let first_prompt_title = delegation_child_title_seed(&blocks);
@@ -3269,6 +3275,12 @@ impl ConnectionManager {
                                             conversation_id: target_conv_id,
                                             status: ConversationStatus::Cancelled,
                                         },
+                                    )
+                                    .await;
+                                    crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(
+                                        &task_emitter,
+                                        &db_conn,
+                                        target_conv_id,
                                     )
                                     .await;
                                 }
@@ -3581,6 +3593,12 @@ impl ConnectionManager {
                             parent_id,
                         )
                         .await;
+                        crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(
+                            &task_emitter,
+                            &db_conn,
+                            parent_id,
+                        )
+                        .await;
                     }
                     crate::commands::conversation_ops::emit_preserved_conversation(
                         &task_emitter,
@@ -3639,6 +3657,12 @@ impl ConnectionManager {
                     conversation_id: cid,
                     status: ConversationStatus::InProgress,
                 },
+            )
+            .await;
+            crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(
+                &emitter,
+                &db.conn,
+                cid,
             )
             .await;
         }
@@ -3856,6 +3880,12 @@ impl ConnectionManager {
                                     conversation_id: cid,
                                     status: ConversationStatus::Cancelled,
                                 },
+                            )
+                            .await;
+                            crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(
+                                &emitter,
+                                &db.conn,
+                                cid,
                             )
                             .await;
                         }
@@ -4864,6 +4894,12 @@ impl ConnectionManager {
                         },
                     )
                     .await;
+                    crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(
+                        &emitter,
+                        db,
+                        cid,
+                    )
+                    .await;
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -5272,6 +5308,10 @@ impl ConnectionManager {
                 {
                     if let Some(parent_id) = sibling.parent_id {
                         crate::commands::conversation_ops::emit_conversation_upsert(
+                            &emitter, &db_conn, parent_id,
+                        )
+                        .await;
+                        crate::commands::conversation_ops::emit_ancestor_sidebar_upserts(
                             &emitter, &db_conn, parent_id,
                         )
                         .await;
