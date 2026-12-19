@@ -907,19 +907,29 @@ function recaptureTailBatchStart(
     prevBoundaryIndex === null ? -1 : prevBoundaryIndex - turnsOffsetOf(detail)
   if (prevStart >= 0) {
     const scanFrom = Math.max(prevStart, retiredThroughRel ?? prevStart)
-    const survivingPromptKeys = new Set(
-      [...session.localTurns, ...session.optimisticTurns]
-        .filter((t) => t.role === "user")
-        .map((t) => userTurnContentKey(t))
-    )
-    if (survivingPromptKeys.size > 0) {
-      for (let i = scanFrom; i < anchorRel; i++) {
-        if (
-          turns[i].role === "user" &&
-          survivingPromptKeys.has(userTurnContentKey(turns[i]))
-        ) {
-          anchorRel = i
-          break
+    if (
+      session.localTurns.length > 0 &&
+      session.localTurns[0].role !== "user"
+    ) {
+      // Preserve the leading-reply boundary when an unmatched prompt-less
+      // reply survives so its persisted counterpart stays inside the window
+      // for future reloads.
+      anchorRel = Math.min(anchorRel, scanFrom)
+    } else {
+      const survivingPromptKeys = new Set(
+        [...session.localTurns, ...session.optimisticTurns]
+          .filter((t) => t.role === "user")
+          .map((t) => userTurnContentKey(t))
+      )
+      if (survivingPromptKeys.size > 0) {
+        for (let i = scanFrom; i < anchorRel; i++) {
+          if (
+            turns[i].role === "user" &&
+            survivingPromptKeys.has(userTurnContentKey(turns[i]))
+          ) {
+            anchorRel = i
+            break
+          }
         }
       }
     }
@@ -4958,6 +4968,11 @@ function matchCoveredLocalRounds(
         afterLastMatchedPos = persistedLeadingEnd
       } else {
         blockedByIncompleteReply = true
+        return {
+          retired,
+          afterLastMatchedPos,
+          blockedByIncompleteReply,
+        }
       }
     }
   }

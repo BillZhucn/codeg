@@ -2060,4 +2060,73 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       "oc-bg-1"
     )
   })
+
+  it("preserves the batch anchor for a surviving prompt-less reply until its persisted counterpart completes", async () => {
+    vi.useFakeTimers()
+    const initialHistory = [makeTurn("turn-0", "user", "viewer prompt", 0)]
+    const incompleteDisk = detailWithTurns(
+      [...initialHistory, makeTurn("oc-1", "assistant", "Hello world,", 1)],
+      {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      }
+    )
+    const completeDisk = detailWithTurns(
+      [
+        ...initialHistory,
+        makeTurn("oc-1", "assistant", "Hello world, complete final answer.", 1),
+      ],
+      {
+        turns_offset: 0,
+        turns_total: 2,
+        prefix_hash: "cbf29ce484222325",
+        in_flight_user_turn_id: null,
+      }
+    )
+    seed({
+      detail: detailWithTurns(initialHistory, {
+        turns_offset: 0,
+        turns_total: 1,
+        prefix_hash: "cbf29ce484222325",
+      }),
+      localTurns: [
+        makeTurn(
+          "live-42-1",
+          "assistant",
+          "Hello world, complete final answer.",
+          1
+        ),
+      ],
+      batchBoundaryIndex: 1,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet.mockResolvedValue(incompleteDisk)
+
+    const firstRequest = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+    await vi.runAllTimersAsync()
+    await firstRequest
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual(["live-42-1"])
+    expect(session()?.batchBoundaryIndex).toBe(1)
+
+    actions().markOutOfTurnContent(CID)
+    mockGet.mockResolvedValue(completeDisk)
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "oc-1",
+    ])
+  })
 })
