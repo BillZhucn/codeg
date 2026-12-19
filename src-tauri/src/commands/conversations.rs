@@ -429,6 +429,51 @@ pub async fn get_antigravity_swarm_board(
     get_antigravity_swarm_board_core(&db.conn, session_id, posts_limit).await
 }
 
+/// Read an Antigravity session's `/teamwork` run hierarchy and state files read-only.
+pub async fn get_antigravity_teamwork_board_core(
+    conn: &sea_orm::DatabaseConnection,
+    session_id: String,
+    include_docs: Option<bool>,
+) -> Result<Option<crate::parsers::antigravity::AntigravityTeamworkBoard>, AppCommandError> {
+    let env = agent_setting_service::load_agent_env(conn, AgentType::Antigravity).await;
+    let with_docs = include_docs.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        let cli_dir = crate::parsers::antigravity::resolve_antigravity_cli_dir_for_env(&env);
+        let primary = crate::parsers::antigravity::read_antigravity_teamwork_board(
+            &cli_dir,
+            &session_id,
+            with_docs,
+        );
+        if primary.is_some() {
+            return primary;
+        }
+        let default_cli_dir = crate::parsers::antigravity::resolve_antigravity_cli_dir();
+        if default_cli_dir != cli_dir {
+            return crate::parsers::antigravity::read_antigravity_teamwork_board(
+                &default_cli_dir,
+                &session_id,
+                with_docs,
+            );
+        }
+        None
+    })
+    .await
+    .map_err(|e| {
+        AppCommandError::task_execution_failed("Failed to load Antigravity teamwork board")
+            .with_detail(e.to_string())
+    })
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn get_antigravity_teamwork_board(
+    db: tauri::State<'_, AppDatabase>,
+    session_id: String,
+    include_docs: Option<bool>,
+) -> Result<Option<crate::parsers::antigravity::AntigravityTeamworkBoard>, AppCommandError> {
+    get_antigravity_teamwork_board_core(&db.conn, session_id, include_docs).await
+}
+
 /// Every parsable session on this machine, read in one blocking pass with
 /// each agent's launch environment — shared by the folder/stats/sidebar
 /// aggregates below.

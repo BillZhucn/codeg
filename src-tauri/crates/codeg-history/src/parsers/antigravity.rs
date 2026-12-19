@@ -562,6 +562,1250 @@ pub fn read_antigravity_swarm_board(
     })
 }
 
+/// Snapshot of Antigravity `/teamwork` runs associated with a parent session,
+/// assembled read-only from `<cli_dir>/conversation_summaries.db`,
+/// `<cli_dir>/conversations/<session_id>.db`, and
+/// `<cli_dir>/scratch/teamwork/<sentinel_id>/.agents/teamwork/`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityTeamworkBoard {
+    pub runs: Vec<AntigravityTeamworkRun>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityTeamworkRun {
+    pub sentinel_id: String,
+    pub title: Option<String>,
+    pub mission: Option<String>,
+    /// Normalized lifecycle phase: `"interview" | "running" | "completed" | "idle"`.
+    pub phase: String,
+    pub route: Option<String>,
+    pub verdict: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub delivered_files: Vec<String>,
+    pub members: Vec<AntigravityTeamworkMember>,
+    pub documents: Vec<AntigravityTeamworkDocument>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityTeamworkMember {
+    pub conversation_id: String,
+    pub parent_conversation_id: Option<String>,
+    /// Hierarchy tier: `"sentinel" | "interviewer" | "orchestrator" | "peer"`.
+    pub tier: String,
+    pub agent_name: String,
+    pub role: String,
+    /// Normalized status: `"working" | "waiting" | "completed" | "failed" | "killed"`.
+    pub status: String,
+    pub status_detail: Option<String>,
+    pub milestone: Option<String>,
+    pub owned_files: Option<String>,
+    pub step_count: usize,
+    pub last_modified_time: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AntigravityTeamworkDocument {
+    pub key: String,
+    pub title: String,
+    pub file_name: String,
+    pub content: String,
+}
+
+const TEAMWORK_FILE_READ_CAP: u64 = 256 * 1024;
+const TEAMWORK_HEADER_READ_CAP: u64 = 16 * 1024;
+const TEAMWORK_DOC_TEXT_CAP: usize = 64_000;
+
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let lossy = String::from_utf8_lossy(&buf);
+    let cleaned = lossy.trim_end_matches('\u{FFFD}').trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
+#[derive(Debug, Clone, Default)]
+struct SummarySubagentRow {
+    conversation_id: String,
+    parent_conversation_id: String,
+    title: Option<String>,
+    agent_name: String,
+    status: String,
+    step_count: usize,
+    last_modified_time: Option<String>,
+    not_fully_idle: bool,
+    killed: bool,
+}
+
+#[derive(Default)]
+struct SubagentSummaryGraph {
+    by_parent: HashMap<String, Vec<SummarySubagentRow>>,
+    by_id: HashMap<String, SummarySubagentRow>,
+}
+
+struct CachedSubagentGraph {
+    fingerprint: super::sqlite_ro::SqliteHeaderFingerprint,
+    graph: Arc<SubagentSummaryGraph>,
+}
+
+fn subagent_graph_cache() -> &'static Mutex<HashMap<PathBuf, CachedSubagentGraph>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSubagentGraph>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_subagent_graph_from_conn(conn: &Connection) -> SubagentSummaryGraph {
+    let mut cols = HashSet::new();
+    if let Ok(mut info_stmt) = conn.prepare("PRAGMA table_info(conversation_summaries)") {
+        if let Ok(rows) = info_stmt.query_map([], |row| row.get::<_, String>(1)) {
+            for col in rows.flatten() {
+                cols.insert(col);
+            }
+        }
+    }
+    if !cols.contains("conversation_id") || !cols.contains("parent_conversation_id") {
+        return SubagentSummaryGraph::default();
+    }
+
+    let col_text = |name: &str| {
+        if cols.contains(name) {
+            format!("COALESCE({name}, '')")
+        } else {
+            "''".to_string()
+        }
+    };
+    let col_int = |name: &str| {
+        if cols.contains(name) {
+            format!("COALESCE({name}, 0)")
+        } else {
+            "0".to_string()
+        }
+    };
+
+    let sql = format!(
+        "SELECT conversation_id, parent_conversation_id, {}, {}, {}, {}, {}, {}, {} \
+         FROM conversation_summaries \
+         WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != ''",
+        col_text("title"),
+        col_text("agent_name"),
+        col_text("status"),
+        col_int("step_count"),
+        col_text("last_modified_time"),
+        col_int("not_fully_idle"),
+        col_int("killed"),
+    );
+
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return SubagentSummaryGraph::default();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        let conversation_id: String = row.get(0)?;
+        let parent_conversation_id: String = row.get(1)?;
+        let title_raw: String = row.get(2)?;
+        let agent_name: String = row.get(3)?;
+        let status: String = row.get(4)?;
+        let step_count_raw: i64 = row.get(5)?;
+        let mtime_raw: String = row.get(6)?;
+        let busy_raw: i64 = row.get(7)?;
+        let killed_raw: i64 = row.get(8)?;
+        Ok(SummarySubagentRow {
+            conversation_id,
+            parent_conversation_id,
+            title: non_empty_trimmed(Some(title_raw)),
+            agent_name: agent_name.trim().to_string(),
+            status: status.trim().to_string(),
+            step_count: usize::try_from(step_count_raw.max(0)).unwrap_or(0),
+            last_modified_time: non_empty_trimmed(Some(mtime_raw)),
+            not_fully_idle: busy_raw != 0,
+            killed: killed_raw != 0,
+        })
+    }) else {
+        return SubagentSummaryGraph::default();
+    };
+
+    let mut graph = SubagentSummaryGraph::default();
+    for item in rows.flatten() {
+        if !crate::parsers::is_safe_subagent_id(&item.conversation_id)
+            || !crate::parsers::is_safe_subagent_id(&item.parent_conversation_id)
+            || item.conversation_id == item.parent_conversation_id
+        {
+            continue;
+        }
+        graph
+            .by_parent
+            .entry(item.parent_conversation_id.clone())
+            .or_default()
+            .push(item.clone());
+        graph.by_id.insert(item.conversation_id.clone(), item);
+    }
+    for list in graph.by_parent.values_mut() {
+        list.sort_by(|a, b| {
+            a.last_modified_time
+                .cmp(&b.last_modified_time)
+                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+        });
+    }
+    graph
+}
+
+fn load_subagent_graph_cached(summary_db: &Path) -> Arc<SubagentSummaryGraph> {
+    if !summary_db.is_file() {
+        return Arc::new(SubagentSummaryGraph::default());
+    }
+    let Some(fp_before) = super::sqlite_ro::header_fingerprint(summary_db) else {
+        return Arc::new(
+            super::sqlite_ro::with_read_tx(
+                summary_db,
+                probe_summary_db,
+                load_subagent_graph_from_conn,
+            )
+            .unwrap_or_default(),
+        );
+    };
+    if let Ok(cache) = subagent_graph_cache().lock() {
+        if let Some(entry) = cache.get(summary_db) {
+            if entry.fingerprint == fp_before {
+                return Arc::clone(&entry.graph);
+            }
+        }
+    }
+    let Some(loaded) =
+        super::sqlite_ro::with_read_tx(summary_db, probe_summary_db, load_subagent_graph_from_conn)
+    else {
+        return Arc::new(SubagentSummaryGraph::default());
+    };
+    let graph = Arc::new(loaded);
+    if super::sqlite_ro::header_fingerprint(summary_db).as_ref() == Some(&fp_before) {
+        if let Ok(mut cache) = subagent_graph_cache().lock() {
+            cache.insert(
+                summary_db.to_path_buf(),
+                CachedSubagentGraph {
+                    fingerprint: fp_before,
+                    graph: Arc::clone(&graph),
+                },
+            );
+        }
+    }
+    graph
+}
+
+fn teamwork_state_dir(cli_dir: &Path, sentinel_id: &str) -> PathBuf {
+    cli_dir
+        .join("scratch")
+        .join("teamwork")
+        .join(sentinel_id)
+        .join(".agents")
+        .join("teamwork")
+}
+
+fn is_teamwork_agent_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("teamwork")
+        || (trimmed.len() >= 9 && trimmed.as_bytes()[..9].eq_ignore_ascii_case(b"teamwork_"))
+}
+
+fn humanize_teamwork_agent_name(agent_name: &str, tier: &str) -> String {
+    let lower = agent_name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "teamwork" | "sentinel" => return "Sentinel".to_string(),
+        "teamwork_interviewer" => return "Task Interviewer".to_string(),
+        "teamwork_orchestrator" => return "Orchestrator".to_string(),
+        "teamwork_spec_miner" => return "Spec Miner".to_string(),
+        "teamwork_spec_reviewer" => return "Spec Reviewer".to_string(),
+        "teamwork_implementer" => return "Implementer".to_string(),
+        "teamwork_test_writer" => return "Gate 1 Verifier".to_string(),
+        "teamwork_reviewer" => return "Gate 2 Reviewer".to_string(),
+        "teamwork_challenger" => return "Empirical Challenger".to_string(),
+        "teamwork_victory_auditor" => return "Victory Auditor".to_string(),
+        _ => {}
+    }
+    let stripped = lower.strip_prefix("teamwork_").unwrap_or(&lower);
+    if stripped.is_empty() {
+        return match tier {
+            "sentinel" => "Sentinel".to_string(),
+            "interviewer" => "Task Interviewer".to_string(),
+            "orchestrator" => "Orchestrator".to_string(),
+            _ => "Peer".to_string(),
+        };
+    }
+    stripped
+        .split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Default)]
+struct ParsedTeamworkBriefing {
+    created_at: Option<String>,
+    mission: Option<String>,
+    route: Option<String>,
+    raw_phase: Option<String>,
+    audit_verdict: Option<String>,
+    preferred_orch_dir: Option<String>,
+    delivered_files: Vec<String>,
+}
+
+fn strip_markdown_decorations(text: &str) -> String {
+    text.trim()
+        .trim_matches('`')
+        .trim_matches('*')
+        .trim()
+        .to_string()
+}
+
+fn extract_markdown_kv<'a>(line: &'a str, key_lower: &str) -> Option<&'a str> {
+    let bullet = line.trim().strip_prefix('-')?.trim();
+    let cleaned = bullet.trim_start_matches('*').trim();
+    let (left, right) = cleaned.split_once(':')?;
+    let key = left.trim_end_matches('*').trim();
+    key.eq_ignore_ascii_case(key_lower).then(|| right.trim())
+}
+
+fn parse_teamwork_briefing(raw: &str) -> ParsedTeamworkBriefing {
+    let mut out = ParsedTeamworkBriefing::default();
+    let mut section = String::new();
+    let mut mission_lines = Vec::new();
+    let mut in_delivered_list = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            in_delivered_list = false;
+            if out.created_at.is_none() {
+                let ts = rest
+                    .split_once('—')
+                    .map(|(_, r)| r)
+                    .or_else(|| rest.split_once("--").map(|(_, r)| r))
+                    .or_else(|| rest.split_once(" - ").map(|(_, r)| r))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(ts) = ts {
+                    out.created_at = Some(ts.to_string());
+                }
+            }
+            continue;
+        }
+        if let Some(sec) = trimmed.strip_prefix("## ") {
+            in_delivered_list = false;
+            section = sec.trim().to_ascii_lowercase();
+            continue;
+        }
+
+        if section == "mission" {
+            if !trimmed.is_empty() {
+                mission_lines.push(trimmed);
+            }
+            continue;
+        }
+
+        if section.contains("active orchestrator") {
+            if let Some(val) = extract_markdown_kv(trimmed, "Orchestrator state folder") {
+                let unquoted = strip_markdown_decorations(val);
+                let trimmed_sep = unquoted.trim_end_matches(['/', '\\']);
+                if let Some(base) = trimmed_sep
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                {
+                    out.preferred_orch_dir = Some(base.to_string());
+                }
+            }
+            continue;
+        }
+
+        if section.contains("routing") {
+            if let Some(val) = extract_markdown_kv(trimmed, "Path") {
+                let cleaned = strip_markdown_decorations(val);
+                if !cleaned.is_empty() {
+                    out.route = Some(cleaned);
+                }
+            }
+            continue;
+        }
+
+        if section.contains("user context") {
+            if let Some(val) = extract_markdown_kv(trimmed, "Delivered results") {
+                in_delivered_list = true;
+                let inline = strip_markdown_decorations(val);
+                if !inline.is_empty() && !inline.eq_ignore_ascii_case("none") {
+                    out.delivered_files.push(inline);
+                }
+                continue;
+            }
+            if in_delivered_list {
+                let is_indented_bullet =
+                    (line.starts_with("  ") || line.starts_with('\t')) && trimmed.starts_with("- ");
+                if is_indented_bullet {
+                    if let Some(item) = trimmed.strip_prefix("- ") {
+                        let cleaned = item.trim();
+                        if !cleaned.is_empty() && out.delivered_files.len() < 24 {
+                            out.delivered_files.push(cleaned.to_string());
+                        }
+                    }
+                    continue;
+                }
+                if !trimmed.is_empty() {
+                    in_delivered_list = false;
+                }
+            }
+            continue;
+        }
+
+        if section.contains("project status") {
+            if let Some(val) = extract_markdown_kv(trimmed, "Phase") {
+                let cleaned = strip_markdown_decorations(val);
+                if !cleaned.is_empty() {
+                    out.raw_phase = Some(cleaned);
+                }
+            }
+            continue;
+        }
+
+        if section.contains("victory audit") {
+            if let Some(val) = extract_markdown_kv(trimmed, "Verdict") {
+                let cleaned = strip_markdown_decorations(val);
+                if !cleaned.is_empty()
+                    && !cleaned.eq_ignore_ascii_case("n/a")
+                    && !cleaned.eq_ignore_ascii_case("none")
+                {
+                    out.audit_verdict = Some(cleaned);
+                }
+            }
+        }
+    }
+
+    if !mission_lines.is_empty() {
+        out.mission = Some(mission_lines.join(" "));
+    }
+    out
+}
+
+fn parse_original_request_meta(raw: &str) -> (Option<String>, Option<String>) {
+    let mut created_at = None;
+    let mut first_line = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(sec) = trimmed.strip_prefix("## ") {
+            if created_at.is_none() && sec.to_ascii_lowercase().contains("initial request") {
+                let ts = sec
+                    .split_once('—')
+                    .map(|(_, r)| r)
+                    .or_else(|| sec.split_once("--").map(|(_, r)| r))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(ts) = ts {
+                    created_at = Some(ts.to_string());
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        if first_line.is_none() {
+            first_line = Some(truncate_str(trimmed, 120));
+            if created_at.is_some() {
+                break;
+            }
+        }
+    }
+    (created_at, first_line)
+}
+
+fn parse_spec_title(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let Some(heading) = line.trim().strip_prefix("# ") else {
+            continue;
+        };
+        let trimmed = heading.trim();
+        let stripped = trimmed
+            .strip_prefix("SPEC.md")
+            .or_else(|| trimmed.strip_prefix("SPEC"))
+            .map(|rest| {
+                rest.trim()
+                    .trim_start_matches('—')
+                    .trim_start_matches("--")
+                    .trim_start_matches('-')
+                    .trim_start_matches(':')
+                    .trim()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed);
+        if !stripped.is_empty() && !stripped.eq_ignore_ascii_case("SPEC.md") {
+            return Some(truncate_str(stripped, 140));
+        }
+    }
+    None
+}
+
+fn parse_gate_verdict(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("## ") && upper.contains("VERDICT:") {
+            if let Some((_, rhs)) = trimmed.split_once(':') {
+                let verdict = strip_markdown_decorations(rhs);
+                if !verdict.is_empty() {
+                    return Some(truncate_str(&verdict, 80));
+                }
+            }
+        }
+        if let Some(val) = extract_markdown_kv(trimmed, "Verdict") {
+            let verdict = strip_markdown_decorations(val);
+            if !verdict.is_empty() && !verdict.eq_ignore_ascii_case("n/a") {
+                return Some(truncate_str(&verdict, 80));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct ParsedPeerRow {
+    order: usize,
+    conversation_id: String,
+    role: Option<String>,
+    agent_name: Option<String>,
+    milestone: Option<String>,
+    owned_files: Option<String>,
+    status_detail: Option<String>,
+}
+
+fn split_markdown_table_cells(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or_else(|| trimmed.strip_prefix('|').unwrap_or(trimmed));
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '|' {
+            cells.push(current.trim().trim_matches('`').trim().to_string());
+            current.clear();
+            continue;
+        }
+        current.push(ch);
+    }
+    cells.push(current.trim().trim_matches('`').trim().to_string());
+    (!cells.is_empty()).then_some(cells)
+}
+
+fn is_markdown_separator_row(cells: &[String]) -> bool {
+    cells.iter().all(|c| {
+        let t = c.trim();
+        !t.is_empty() && t.chars().all(|ch| ch == '-' || ch == ':')
+    })
+}
+
+fn extract_safe_conversation_id(cell: &str) -> Option<String> {
+    for token in cell.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
+        let candidate = token.trim();
+        if candidate.len() == 36
+            && candidate.char_indices().all(|(i, ch)| match i {
+                8 | 13 | 18 | 23 => ch == '-',
+                _ => ch.is_ascii_hexdigit(),
+            })
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    let cleaned = strip_markdown_decorations(cell);
+    crate::parsers::is_safe_subagent_id(&cleaned).then_some(cleaned)
+}
+
+fn parse_teamwork_peers_table(raw: &str) -> Vec<ParsedPeerRow> {
+    let mut col_role = None;
+    let mut col_id = None;
+    let mut col_agent = None;
+    let mut col_milestone = None;
+    let mut col_files = None;
+    let mut col_status = None;
+    let mut in_table = false;
+    let mut out = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !in_table {
+            let Some(headers) = split_markdown_table_cells(trimmed) else {
+                continue;
+            };
+            let mut found_id = None;
+            let mut found_role = None;
+            for (idx, h) in headers.iter().enumerate() {
+                let lower = h.to_ascii_lowercase();
+                if found_id.is_none()
+                    && (lower.contains("conversation id") || lower.contains("session id"))
+                {
+                    found_id = Some(idx);
+                } else if found_role.is_none() && lower.contains("role") {
+                    found_role = Some(idx);
+                } else if col_agent.is_none()
+                    && (lower.contains("subagent type")
+                        || lower.contains("agent type")
+                        || lower == "type")
+                {
+                    col_agent = Some(idx);
+                } else if col_milestone.is_none() && lower.contains("milestone") {
+                    col_milestone = Some(idx);
+                } else if col_files.is_none()
+                    && (lower.contains("owned")
+                        || lower.contains("file")
+                        || lower.contains("path")
+                        || lower.contains("scope"))
+                {
+                    col_files = Some(idx);
+                } else if col_status.is_none() && lower.contains("status") {
+                    col_status = Some(idx);
+                }
+            }
+            if found_id.is_some() && found_role.is_some() {
+                col_id = found_id;
+                col_role = found_role;
+                in_table = true;
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            break;
+        }
+        let Some(cells) = split_markdown_table_cells(trimmed) else {
+            break;
+        };
+        if is_markdown_separator_row(&cells) {
+            continue;
+        }
+        let Some(id_cell) = col_id.and_then(|i| cells.get(i)) else {
+            continue;
+        };
+        let Some(conversation_id) = extract_safe_conversation_id(id_cell) else {
+            continue;
+        };
+        let cell_at = |idx: Option<usize>| -> Option<String> {
+            let raw_val = idx.and_then(|i| cells.get(i))?;
+            let v = raw_val.trim();
+            (!v.is_empty() && v != "-" && v != "—").then(|| v.to_string())
+        };
+        out.push(ParsedPeerRow {
+            order: out.len(),
+            conversation_id,
+            role: cell_at(col_role),
+            agent_name: cell_at(col_agent),
+            milestone: cell_at(col_milestone),
+            owned_files: cell_at(col_files),
+            status_detail: cell_at(col_status),
+        });
+    }
+    out
+}
+
+fn resolve_orchestrator_state_dir(state_dir: &Path, preferred_name: Option<&str>) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(state_dir).ok()?;
+    let mut candidates: Vec<(String, Option<std::time::SystemTime>, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.')
+            || name.eq_ignore_ascii_case("interviewer")
+            || name.eq_ignore_ascii_case("messages")
+        {
+            continue;
+        }
+        let path = entry.path();
+        let looks_like_orch = name.to_ascii_lowercase().contains("orchestrator")
+            || path.join("PEERS.md").is_file()
+            || path.join("SPEC.md").is_file()
+            || path.join("GATE_RESULT.md").is_file();
+        if !looks_like_orch {
+            continue;
+        }
+        if preferred_name.is_some_and(|pref| pref == name) {
+            return Some(path);
+        }
+        let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+        candidates.push((name, mtime, path));
+    }
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    candidates.into_iter().next().map(|(_, _, path)| path)
+}
+
+struct MemberStatusCtx {
+    run_completed: bool,
+    interview_finished: bool,
+    has_gate_or_handoff: bool,
+}
+
+fn normalize_teamwork_member_status(
+    tier: &str,
+    summary: Option<&SummarySubagentRow>,
+    peer_status: Option<&str>,
+    ctx: &MemberStatusCtx,
+) -> String {
+    let is_running = summary.is_some_and(|s| {
+        !s.killed && (s.not_fully_idle || s.status.to_ascii_uppercase().contains("RUNNING"))
+    });
+    if is_running {
+        return "working".to_string();
+    }
+    if let Some(raw_peer) = peer_status {
+        let lower = raw_peer.to_ascii_lowercase();
+        if lower.contains("fail") || lower.contains("error") || lower.contains("reject") {
+            return "failed".to_string();
+        }
+        if (lower.contains("working")
+            || lower.contains("running")
+            || lower.contains("in progress")
+            || lower.contains("active"))
+            && summary.is_none_or(|s| !s.killed && s.status.is_empty())
+        {
+            return "working".to_string();
+        }
+        if lower.contains("pass") || lower.contains("done") || lower.contains("complete") {
+            return "completed".to_string();
+        }
+    }
+    if ctx.run_completed
+        && (tier == "sentinel"
+            || peer_status.is_some()
+            || summary.is_some_and(|s| s.step_count > 0))
+    {
+        return "completed".to_string();
+    }
+    if tier == "interviewer"
+        && ctx.interview_finished
+        && summary.is_some_and(|s| s.step_count > 0)
+    {
+        return "completed".to_string();
+    }
+    if tier == "orchestrator"
+        && ctx.has_gate_or_handoff
+        && summary.is_some_and(|s| s.step_count > 0)
+    {
+        return "completed".to_string();
+    }
+    if summary.is_some_and(|s| s.killed) {
+        return "killed".to_string();
+    }
+    "waiting".to_string()
+}
+
+fn classify_tier2_member(agent_name: &str) -> &'static str {
+    let lower = agent_name.trim().to_ascii_lowercase();
+    if lower.contains("interviewer") {
+        "interviewer"
+    } else if lower.contains("orchestrator") {
+        "orchestrator"
+    } else {
+        "peer"
+    }
+}
+
+fn teamwork_tier_rank(tier: &str) -> u8 {
+    match tier {
+        "sentinel" => 0,
+        "interviewer" => 1,
+        "orchestrator" => 2,
+        _ => 3,
+    }
+}
+
+fn teamwork_status_rank(status: &str) -> u8 {
+    match status {
+        "working" => 0,
+        "waiting" => 1,
+        "failed" => 2,
+        "completed" => 3,
+        "killed" => 4,
+        _ => 5,
+    }
+}
+
+fn teamwork_trajectory_sentinels(cli_dir: &Path, session_id: &str) -> Vec<String> {
+    let sessions_dir = cli_dir.join(SESSIONS_DIR_NAME);
+    let db_path = sessions_dir.join(format!("{session_id}.db"));
+    if !is_non_empty_file(&db_path) {
+        return Vec::new();
+    }
+    let steps = open_trajectory(&db_path)
+        .map(|conn| read_steps(&conn, &db_path))
+        .unwrap_or_default()
+        .steps;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for step in &steps {
+        let Some(call) = correlating_call(step)
+            .filter(|call| call.name == INVOKE_SUBAGENT_TOOL_NAME && !call.id.is_empty())
+        else {
+            continue;
+        };
+        let Some(child) = step.launched_subagent() else {
+            continue;
+        };
+        let child_id = child.conversation_id.trim();
+        if !crate::parsers::is_safe_subagent_id(child_id) {
+            continue;
+        }
+        let is_tw_type = serde_json::from_str::<serde_json::Value>(&call.arguments_json)
+            .ok()
+            .and_then(|v| {
+                v.get("TypeName")
+                    .and_then(serde_json::Value::as_str)
+                    .map(is_teamwork_agent_name)
+            })
+            .unwrap_or(false);
+        if (is_tw_type || teamwork_state_dir(cli_dir, child_id).is_dir())
+            && seen.insert(child_id.to_string())
+        {
+            out.push(child_id.to_string());
+        }
+    }
+    out
+}
+
+fn build_teamwork_run(
+    cli_dir: &Path,
+    sentinel_id: &str,
+    graph: &SubagentSummaryGraph,
+    include_docs: bool,
+) -> Option<AntigravityTeamworkRun> {
+    let state_dir = teamwork_state_dir(cli_dir, sentinel_id);
+    let has_state_dir = state_dir.is_dir();
+    let sentinel_summary = graph.by_id.get(sentinel_id);
+    let tier2_children = graph
+        .by_parent
+        .get(sentinel_id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    if !has_state_dir && sentinel_summary.is_none() && tier2_children.is_empty() {
+        return None;
+    }
+
+    let briefing_path = state_dir.join("BRIEFING.md");
+    let request_path = state_dir.join("ORIGINAL_REQUEST.md");
+    let handoff_path = state_dir.join("handoff.md");
+
+    let briefing_raw = has_state_dir
+        .then(|| read_bounded_utf8(&briefing_path, TEAMWORK_FILE_READ_CAP))
+        .flatten();
+    let parsed_briefing = briefing_raw
+        .as_deref()
+        .map(parse_teamwork_briefing)
+        .unwrap_or_default();
+
+    let request_raw = has_state_dir
+        .then(|| read_bounded_utf8(&request_path, TEAMWORK_FILE_READ_CAP))
+        .flatten();
+    let (request_created_at, request_first_line) = request_raw
+        .as_deref()
+        .map(parse_original_request_meta)
+        .unwrap_or((None, None));
+
+    let handoff_exists = has_state_dir && handoff_path.is_file();
+    let handoff_raw = (handoff_exists && include_docs)
+        .then(|| read_bounded_utf8(&handoff_path, TEAMWORK_FILE_READ_CAP))
+        .flatten();
+
+    let orch_dir = has_state_dir
+        .then(|| {
+            resolve_orchestrator_state_dir(&state_dir, parsed_briefing.preferred_orch_dir.as_deref())
+        })
+        .flatten();
+
+    let peers_raw = orch_dir
+        .as_ref()
+        .and_then(|dir| read_bounded_utf8(&dir.join("PEERS.md"), TEAMWORK_FILE_READ_CAP));
+    let parsed_peers = peers_raw
+        .as_deref()
+        .map(parse_teamwork_peers_table)
+        .unwrap_or_default();
+    let mut peers_by_id: HashMap<String, ParsedPeerRow> = HashMap::new();
+    for row in &parsed_peers {
+        peers_by_id.insert(row.conversation_id.clone(), row.clone());
+    }
+
+    let spec_cap = if include_docs {
+        TEAMWORK_FILE_READ_CAP
+    } else {
+        TEAMWORK_HEADER_READ_CAP
+    };
+    let spec_raw = orch_dir
+        .as_ref()
+        .and_then(|dir| read_bounded_utf8(&dir.join("SPEC.md"), spec_cap));
+    let spec_title = spec_raw.as_deref().and_then(parse_spec_title);
+
+    let gate_path = orch_dir.as_ref().map(|dir| dir.join("GATE_RESULT.md"));
+    let gate_exists = gate_path.as_ref().is_some_and(|p| p.is_file());
+    let gate_cap = if include_docs {
+        TEAMWORK_FILE_READ_CAP
+    } else {
+        TEAMWORK_HEADER_READ_CAP
+    };
+    let gate_raw = gate_path
+        .as_ref()
+        .and_then(|p| read_bounded_utf8(p, gate_cap));
+    let gate_verdict = gate_raw.as_deref().and_then(parse_gate_verdict);
+
+    let phase_says_complete = parsed_briefing.raw_phase.as_deref().is_some_and(|p| {
+        let lower = p.to_ascii_lowercase();
+        lower.starts_with("complete") || lower.starts_with("done")
+    });
+    let run_completed = handoff_exists || phase_says_complete;
+    let interview_finished = request_raw.is_some() || orch_dir.is_some() || run_completed;
+    let status_ctx = MemberStatusCtx {
+        run_completed,
+        interview_finished,
+        has_gate_or_handoff: gate_exists || handoff_exists,
+    };
+
+    let mut members: Vec<AntigravityTeamworkMember> = Vec::new();
+    let mut seen_member_ids: HashSet<String> = HashSet::new();
+    let mut latest_mtime: Option<String> = None;
+    let mut bump_mtime = |candidate: Option<&String>| {
+        if let Some(ts) = candidate.filter(|ts| latest_mtime.as_ref().is_none_or(|cur| *ts > cur)) {
+            latest_mtime = Some(ts.clone());
+        }
+    };
+
+    // Tier 1: Sentinel
+    seen_member_ids.insert(sentinel_id.to_string());
+    bump_mtime(sentinel_summary.and_then(|s| s.last_modified_time.as_ref()));
+    let sentinel_agent = sentinel_summary
+        .map(|s| s.agent_name.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("teamwork")
+        .to_string();
+    members.push(AntigravityTeamworkMember {
+        conversation_id: sentinel_id.to_string(),
+        parent_conversation_id: sentinel_summary.map(|s| s.parent_conversation_id.clone()),
+        tier: "sentinel".to_string(),
+        role: humanize_teamwork_agent_name(&sentinel_agent, "sentinel"),
+        agent_name: sentinel_agent,
+        status: normalize_teamwork_member_status("sentinel", sentinel_summary, None, &status_ctx),
+        status_detail: None,
+        milestone: None,
+        owned_files: None,
+        step_count: sentinel_summary.map_or(0, |s| s.step_count),
+        last_modified_time: sentinel_summary.and_then(|s| s.last_modified_time.clone()),
+    });
+
+    // Tier 2 (Interviewer / Orchestrator / Auditor) & Tier 3 (Peers)
+    let mut tier3_rows: Vec<&SummarySubagentRow> = Vec::new();
+    for child in tier2_children {
+        if !seen_member_ids.insert(child.conversation_id.clone()) {
+            continue;
+        }
+        bump_mtime(child.last_modified_time.as_ref());
+        let tier = classify_tier2_member(&child.agent_name);
+        let peer_meta = peers_by_id.get(&child.conversation_id);
+        let agent_name = if !child.agent_name.is_empty() {
+            child.agent_name.clone()
+        } else {
+            peer_meta
+                .and_then(|p| p.agent_name.clone())
+                .unwrap_or_else(|| tier.to_string())
+        };
+        let role = peer_meta
+            .and_then(|p| p.role.clone())
+            .or_else(|| child.title.clone())
+            .unwrap_or_else(|| humanize_teamwork_agent_name(&agent_name, tier));
+        let status_detail = peer_meta.and_then(|p| p.status_detail.clone());
+        members.push(AntigravityTeamworkMember {
+            conversation_id: child.conversation_id.clone(),
+            parent_conversation_id: Some(child.parent_conversation_id.clone()),
+            tier: tier.to_string(),
+            agent_name,
+            role,
+            status: normalize_teamwork_member_status(
+                tier,
+                Some(child),
+                status_detail.as_deref(),
+                &status_ctx,
+            ),
+            status_detail,
+            milestone: peer_meta.and_then(|p| p.milestone.clone()),
+            owned_files: peer_meta.and_then(|p| p.owned_files.clone()),
+            step_count: child.step_count,
+            last_modified_time: child.last_modified_time.clone(),
+        });
+
+        if let Some(grandchildren) = graph.by_parent.get(&child.conversation_id) {
+            for grand in grandchildren {
+                tier3_rows.push(grand);
+            }
+        }
+    }
+
+    for grand in tier3_rows {
+        if !seen_member_ids.insert(grand.conversation_id.clone()) {
+            continue;
+        }
+        bump_mtime(grand.last_modified_time.as_ref());
+        let peer_meta = peers_by_id.get(&grand.conversation_id);
+        let agent_name = if !grand.agent_name.is_empty() {
+            grand.agent_name.clone()
+        } else {
+            peer_meta
+                .and_then(|p| p.agent_name.clone())
+                .unwrap_or_else(|| "teamwork_peer".to_string())
+        };
+        let role = peer_meta
+            .and_then(|p| p.role.clone())
+            .or_else(|| grand.title.clone())
+            .unwrap_or_else(|| humanize_teamwork_agent_name(&agent_name, "peer"));
+        let status_detail = peer_meta.and_then(|p| p.status_detail.clone());
+        members.push(AntigravityTeamworkMember {
+            conversation_id: grand.conversation_id.clone(),
+            parent_conversation_id: Some(grand.parent_conversation_id.clone()),
+            tier: "peer".to_string(),
+            agent_name,
+            role,
+            status: normalize_teamwork_member_status(
+                "peer",
+                Some(grand),
+                status_detail.as_deref(),
+                &status_ctx,
+            ),
+            status_detail,
+            milestone: peer_meta.and_then(|p| p.milestone.clone()),
+            owned_files: peer_meta.and_then(|p| p.owned_files.clone()),
+            step_count: grand.step_count,
+            last_modified_time: grand.last_modified_time.clone(),
+        });
+    }
+
+    // Include any PEERS.md entry not yet in `conversation_summaries.db`.
+    let default_orch_id = members
+        .iter()
+        .find(|m| m.tier == "orchestrator")
+        .map(|m| m.conversation_id.clone());
+    for peer in &parsed_peers {
+        if !seen_member_ids.insert(peer.conversation_id.clone()) {
+            continue;
+        }
+        let summary = graph.by_id.get(&peer.conversation_id);
+        bump_mtime(summary.and_then(|s| s.last_modified_time.as_ref()));
+        let agent_name = peer
+            .agent_name
+            .clone()
+            .or_else(|| {
+                summary
+                    .map(|s| s.agent_name.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "teamwork_peer".to_string());
+        let role = peer
+            .role
+            .clone()
+            .unwrap_or_else(|| humanize_teamwork_agent_name(&agent_name, "peer"));
+        members.push(AntigravityTeamworkMember {
+            conversation_id: peer.conversation_id.clone(),
+            parent_conversation_id: summary
+                .map(|s| s.parent_conversation_id.clone())
+                .or_else(|| default_orch_id.clone()),
+            tier: "peer".to_string(),
+            agent_name,
+            role,
+            status: normalize_teamwork_member_status(
+                "peer",
+                summary,
+                peer.status_detail.as_deref(),
+                &status_ctx,
+            ),
+            status_detail: peer.status_detail.clone(),
+            milestone: peer.milestone.clone(),
+            owned_files: peer.owned_files.clone(),
+            step_count: summary.map_or(0, |s| s.step_count),
+            last_modified_time: summary.and_then(|s| s.last_modified_time.clone()),
+        });
+    }
+
+    members.sort_by(|a, b| {
+        teamwork_tier_rank(&a.tier)
+            .cmp(&teamwork_tier_rank(&b.tier))
+            .then_with(|| {
+                let a_order = peers_by_id.get(&a.conversation_id).map(|p| p.order);
+                let b_order = peers_by_id.get(&b.conversation_id).map(|p| p.order);
+                match (a_order, b_order) {
+                    (Some(ao), Some(bo)) => ao.cmp(&bo),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => teamwork_status_rank(&a.status)
+                        .cmp(&teamwork_status_rank(&b.status))
+                        .then_with(|| a.conversation_id.cmp(&b.conversation_id)),
+                }
+            })
+    });
+
+    let has_orchestrator = members.iter().any(|m| m.tier == "orchestrator") || orch_dir.is_some();
+    let has_active_interviewer = members.iter().any(|m| {
+        m.tier == "interviewer" && (m.status == "working" || m.status == "waiting")
+    });
+    let has_active_any = members
+        .iter()
+        .any(|m| m.status == "working" || m.status == "waiting");
+
+    let phase = if run_completed {
+        "completed".to_string()
+    } else if !has_orchestrator
+        && (has_active_interviewer || (has_state_dir && state_dir.join("interviewer").is_dir()))
+    {
+        "interview".to_string()
+    } else if has_active_any {
+        "running".to_string()
+    } else {
+        "idle".to_string()
+    };
+
+    let title = spec_title
+        .or(request_first_line)
+        .or_else(|| parsed_briefing.mission.as_deref().map(|m| truncate_str(m, 120)))
+        .or_else(|| sentinel_summary.and_then(|s| s.title.clone()));
+    let verdict = gate_verdict.or(parsed_briefing.audit_verdict);
+    let created_at = parsed_briefing
+        .created_at
+        .or(request_created_at)
+        .or_else(|| sentinel_summary.and_then(|s| s.last_modified_time.clone()));
+
+    let mut documents = Vec::new();
+    if include_docs {
+        let mut push_doc = |key: &str, doc_title: &str, file_name: &str, raw: Option<&str>| {
+            if let Some(content) = raw.filter(|s| !s.trim().is_empty()) {
+                documents.push(AntigravityTeamworkDocument {
+                    key: key.to_string(),
+                    title: doc_title.to_string(),
+                    file_name: file_name.to_string(),
+                    content: truncate_str(content, TEAMWORK_DOC_TEXT_CAP),
+                });
+            }
+        };
+        push_doc("handoff", "Handoff", "handoff.md", handoff_raw.as_deref());
+        push_doc("briefing", "Briefing", "BRIEFING.md", briefing_raw.as_deref());
+        push_doc("spec", "Spec", "SPEC.md", spec_raw.as_deref());
+        push_doc("gate", "Gate Result", "GATE_RESULT.md", gate_raw.as_deref());
+        push_doc(
+            "request",
+            "Original Request",
+            "ORIGINAL_REQUEST.md",
+            request_raw.as_deref(),
+        );
+    }
+
+    Some(AntigravityTeamworkRun {
+        sentinel_id: sentinel_id.to_string(),
+        title,
+        mission: parsed_briefing.mission,
+        phase,
+        route: parsed_briefing.route,
+        verdict,
+        created_at,
+        updated_at: latest_mtime,
+        delivered_files: parsed_briefing.delivered_files,
+        members,
+        documents,
+    })
+}
+
+/// Read Antigravity `/teamwork` runs and member hierarchies for `session_id`
+/// without holding long-lived file handles.
+pub fn read_antigravity_teamwork_board(
+    cli_dir: &Path,
+    session_id: &str,
+    include_docs: bool,
+) -> Option<AntigravityTeamworkBoard> {
+    if !crate::parsers::is_safe_subagent_id(session_id) {
+        return None;
+    }
+    let summary_db = cli_dir.join(SUMMARY_DB_NAME);
+    let graph = load_subagent_graph_cached(&summary_db);
+
+    let mut sentinel_ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(children) = graph.by_parent.get(session_id) {
+        for child in children {
+            if (is_teamwork_agent_name(&child.agent_name)
+                || teamwork_state_dir(cli_dir, &child.conversation_id).is_dir())
+                && seen.insert(child.conversation_id.clone())
+            {
+                sentinel_ids.push(child.conversation_id.clone());
+            }
+        }
+    }
+
+    if sentinel_ids.is_empty() {
+        if teamwork_state_dir(cli_dir, session_id).is_dir() {
+            seen.insert(session_id.to_string());
+            sentinel_ids.push(session_id.to_string());
+        } else if cli_dir.join("scratch").join("teamwork").is_dir() || !summary_db.is_file() {
+            for launched_id in teamwork_trajectory_sentinels(cli_dir, session_id) {
+                if seen.insert(launched_id.clone()) {
+                    sentinel_ids.push(launched_id);
+                }
+            }
+        }
+    }
+
+    if sentinel_ids.is_empty() {
+        return None;
+    }
+
+    let mut runs: Vec<AntigravityTeamworkRun> = sentinel_ids
+        .iter()
+        .filter_map(|sid| build_teamwork_run(cli_dir, sid, &graph, include_docs))
+        .collect();
+
+    if runs.is_empty() {
+        return None;
+    }
+
+    // Order active runs first, then newest runs first so `runs[0]` is the
+    // primary run displayed in Session Details.
+    runs.sort_by(|a, b| {
+        let a_active = a.phase == "running" || a.phase == "interview";
+        let b_active = b.phase == "running" || b.phase == "interview";
+        b_active
+            .cmp(&a_active)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| b.sentinel_id.cmp(&a.sentinel_id))
+    });
+
+    Some(AntigravityTeamworkBoard { runs })
+}
+
 /// 按需将旧版独立 `agy_acp_server` 下的会话迁移到原生 `agy acp` 目录。
 ///
 /// 旧版服务端将会话保存在 `<gemini_home>/antigravity-acp/conversations/<id>.db`
@@ -8511,5 +9755,229 @@ mod tests {
         assert!(board.plan.is_none());
         assert!(board.posts.is_empty());
         assert_eq!(board.total_posts, 0);
+    }
+
+    #[test]
+    fn read_antigravity_teamwork_board_rejects_unsafe_ids_and_missing_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_antigravity_teamwork_board(dir.path(), "", false), None);
+        assert_eq!(
+            read_antigravity_teamwork_board(dir.path(), "../escape", false),
+            None
+        );
+        assert_eq!(
+            read_antigravity_teamwork_board(dir.path(), "a/b", false),
+            None
+        );
+        assert_eq!(
+            read_antigravity_teamwork_board(
+                dir.path(),
+                "aa78ddfa-8a62-4630-a134-bcb14915285f",
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn read_antigravity_teamwork_board_assembles_hierarchy_peers_and_docs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = "aa78ddfa-8a62-4630-a134-bcb14915285f";
+        let sentinel = "158386c8-2363-4041-a661-acfaec409580";
+        let interviewer = "f46c5a35-b185-48a6-b10d-9d010669bf9f";
+        let orchestrator = "c316d71c-23e9-4103-a54b-485248f1906a";
+        let miner = "fe817cf9-15fa-437e-ad94-c3f83cae2c20";
+        let implementer = "4c686651-01a8-4870-98e2-c19692a90400";
+        let verifier = "67f67da4-34f3-4911-8e8d-4e646ab2fe71";
+
+        let summary_db = dir.path().join(SUMMARY_DB_NAME);
+        {
+            let conn = Connection::open(&summary_db).unwrap();
+            conn.execute(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time TEXT NOT NULL DEFAULT '',
+                    workspace_uris TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                    killed INTEGER NOT NULL DEFAULT 0
+                )",
+                [],
+            )
+            .unwrap();
+            let insert = "INSERT INTO conversation_summaries \
+                (conversation_id, step_count, last_modified_time, status, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed) \
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+            conn.execute(
+                insert,
+                rusqlite::params![
+                    sentinel,
+                    50,
+                    "2026-12-19 10:29:00+00:00",
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "teamwork",
+                    root,
+                    1,
+                    0,
+                    0
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                insert,
+                rusqlite::params![
+                    interviewer,
+                    14,
+                    "2026-12-19 10:06:57+00:00",
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "teamwork_interviewer",
+                    sentinel,
+                    2,
+                    0,
+                    1
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                insert,
+                rusqlite::params![
+                    orchestrator,
+                    42,
+                    "2026-12-19 10:28:40+00:00",
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "teamwork_orchestrator",
+                    sentinel,
+                    2,
+                    0,
+                    1
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                insert,
+                rusqlite::params![
+                    miner,
+                    125,
+                    "2026-12-19 10:27:27+00:00",
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "teamwork_spec_miner",
+                    orchestrator,
+                    3,
+                    0,
+                    1
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                insert,
+                rusqlite::params![
+                    implementer,
+                    60,
+                    "2026-12-19 10:27:55+00:00",
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    "teamwork_implementer",
+                    orchestrator,
+                    3,
+                    1,
+                    0
+                ],
+            )
+            .unwrap();
+        }
+
+        let state_dir = dir
+            .path()
+            .join("scratch")
+            .join("teamwork")
+            .join(sentinel)
+            .join(".agents")
+            .join("teamwork");
+        let orch_dir = state_dir.join("teamwork_orchestrator_r1");
+        std::fs::create_dir_all(&orch_dir).unwrap();
+        std::fs::write(
+            state_dir.join("BRIEFING.md"),
+            "# BRIEFING — 2026-12-19T10:02:43Z\n\n\
+             ## Mission\nAnalyze reference repos and draft proposal.\n\n\
+             ## Active Orchestrator\n- Orchestrator state folder: C:\\scratch\\teamwork_orchestrator_r1\\\n\n\
+             ## Routing Decision\n- **Path**: General (`teamwork_orchestrator`)\n\n\
+             ## User Context\n- **Delivered results**:\n  - `D:\\Git\\pup\\01-report.md`\n\n\
+             ## Project Status\n- **Phase**: running\n",
+        )
+        .unwrap();
+        std::fs::write(
+            state_dir.join("ORIGINAL_REQUEST.md"),
+            "# Original User Request\n## Initial Request — 2026-12-19T10:09:19Z\nDraft pup design.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            orch_dir.join("SPEC.md"),
+            "# SPEC.md — Pup App Design Proposal\n\n## 1. Constraints\nNo code.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            orch_dir.join("PEERS.md"),
+            "# Active Peers\n\n\
+             | Role | Subagent Type | Conversation ID | Owned Files | Status |\n\
+             | :--- | :--- | :--- | :--- | :--- |\n\
+             | Spec Miner | `teamwork_spec_miner` | `fe817cf9-15fa-437e-ad94-c3f83cae2c20` | `SPEC.md` | Idle (Stage 1 PASS) |\n\
+             | Report Author | `teamwork_implementer` | `4c686651-01a8-4870-98e2-c19692a90400` | `01-report.md` | In Progress |\n\
+             | Gate 1 Verifier | `teamwork_test_writer` | `67f67da4-34f3-4911-8e8d-4e646ab2fe71` | `GATE_RESULT.md` | Idle (Gate 1 PASS) |\n",
+        )
+        .unwrap();
+        std::fs::write(
+            orch_dir.join("GATE_RESULT.md"),
+            "# GATE 1 VERIFICATION RESULT\n\n## GATE 1 VERDICT: PASS\n",
+        )
+        .unwrap();
+
+        let overview = read_antigravity_teamwork_board(dir.path(), root, false)
+            .expect("teamwork overview should parse");
+        assert_eq!(overview.runs.len(), 1);
+        let run = &overview.runs[0];
+        assert_eq!(run.sentinel_id, sentinel);
+        assert_eq!(run.title.as_deref(), Some("Pup App Design Proposal"));
+        assert_eq!(
+            run.mission.as_deref(),
+            Some("Analyze reference repos and draft proposal.")
+        );
+        assert_eq!(run.phase, "running");
+        assert_eq!(run.verdict.as_deref(), Some("PASS"));
+        assert_eq!(run.created_at.as_deref(), Some("2026-12-19T10:02:43Z"));
+        assert_eq!(run.delivered_files, vec!["`D:\\Git\\pup\\01-report.md`"]);
+        assert!(run.documents.is_empty());
+
+        let member_summary: Vec<(&str, &str, &str)> = run
+            .members
+            .iter()
+            .map(|m| (m.tier.as_str(), m.role.as_str(), m.status.as_str()))
+            .collect();
+        assert_eq!(
+            member_summary,
+            vec![
+                ("sentinel", "Sentinel", "waiting"),
+                ("interviewer", "Task Interviewer", "completed"),
+                ("orchestrator", "Orchestrator", "completed"),
+                ("peer", "Spec Miner", "completed"),
+                ("peer", "Report Author", "working"),
+                ("peer", "Gate 1 Verifier", "completed"),
+            ]
+        );
+        assert_eq!(run.members[3].step_count, 125);
+        assert_eq!(run.members[3].owned_files.as_deref(), Some("SPEC.md"));
+        assert_eq!(run.members[5].conversation_id, verifier);
+
+        let full = read_antigravity_teamwork_board(dir.path(), root, true)
+            .expect("teamwork full board should include docs");
+        let doc_keys: Vec<&str> = full.runs[0]
+            .documents
+            .iter()
+            .map(|d| d.key.as_str())
+            .collect();
+        assert_eq!(doc_keys, vec!["briefing", "spec", "gate", "request"]);
     }
 }

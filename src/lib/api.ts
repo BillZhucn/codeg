@@ -47,6 +47,7 @@ import type {
   MessageCheck,
   AgentType,
   AntigravitySwarmBoard,
+  AntigravityTeamworkBoard,
   CliAccessStatus,
   CliToolStatus,
   AgentDelegationDefaults,
@@ -347,6 +348,16 @@ export async function getAntigravitySwarmBoard(
   return getTransport().call("get_antigravity_swarm_board", {
     sessionId,
     postsLimit: postsLimit ?? null,
+  })
+}
+
+export async function getAntigravityTeamworkBoard(
+  sessionId: string,
+  includeDocs?: boolean
+): Promise<AntigravityTeamworkBoard | null> {
+  return getTransport().call("get_antigravity_teamwork_board", {
+    sessionId,
+    includeDocs: includeDocs ?? false,
   })
 }
 

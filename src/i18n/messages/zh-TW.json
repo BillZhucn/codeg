@@ -4609,6 +4609,55 @@
         "error": "無法載入 Swarm 看板。",
         "fallbackRosterHint": "已從工作階段紀錄先行同步成員名冊，等待磁碟看板檔案寫入。"
       },
+      "teamworkBoard": {
+        "title": "Teamwork 團隊",
+        "openBoard": "看板",
+        "refresh": "重新整理 Teamwork 看板",
+        "memberCount": "{count} 名成員",
+        "activeSummary": "{active}/{total} 活躍",
+        "stepCount": "{count} 步",
+        "runCount": "共 {count} 輪",
+        "tabs": {
+          "overview": "概覽",
+          "docs": "協作文件"
+        },
+        "phase": {
+          "interview": "訪談確認中",
+          "running": "執行中",
+          "completed": "已完成",
+          "idle": "閒置"
+        },
+        "status": {
+          "working": "工作中",
+          "waiting": "待命中",
+          "completed": "已完成",
+          "failed": "失敗",
+          "killed": "已終止",
+          "idle": "閒置"
+        },
+        "tier": {
+          "sentinel": "哨兵",
+          "interviewer": "訪談員",
+          "orchestrator": "編排器",
+          "peer": "成員"
+        },
+        "doc": {
+          "handoff": "交付總結",
+          "briefing": "任務簡報",
+          "spec": "技術規範",
+          "gate": "驗收結果",
+          "request": "原始需求"
+        },
+        "missionTitle": "任務目標",
+        "deliverablesTitle": "交付產物",
+        "rosterTitle": "團隊名冊",
+        "openTranscript": "開啟成員對話",
+        "emptyBoard": "尚無 Teamwork 團隊資料。",
+        "emptyDocs": "尚無已寫入磁碟的 Teamwork 協作文件。",
+        "loading": "正在載入 Teamwork 看板…",
+        "error": "無法載入 Teamwork 看板。",
+        "fallbackRosterHint": "已從工作階段紀錄先行識別 Teamwork 哨兵，等待磁碟狀態寫入。"
+      },
       "replyArtifacts": {
         "title": "變更檔案",
         "fileCount": "{count} 個檔案",

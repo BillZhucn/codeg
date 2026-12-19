@@ -26,6 +26,7 @@ import {
   ShieldCheck,
   Unlink,
   Users,
+  Workflow,
 } from "lucide-react"
 
 import { AgentIcon } from "@/components/agent-icon"
@@ -44,6 +45,10 @@ import { SelectionAskComposer } from "@/components/message/selection-ask-compose
 import { SessionViewerHost } from "@/components/message/session-viewer-host"
 import { useSessionViewerHost } from "@/components/message/session-viewer-host-context"
 import { SwarmStatusBadge } from "@/components/message/swarm-board-drawer"
+import {
+  TeamworkPhaseBadge,
+  TeamworkStatusBadge,
+} from "@/components/message/teamwork-board-drawer"
 import { Badge } from "@/components/ui/badge"
 import {
   AlertDialog,
@@ -60,6 +65,7 @@ import {
   type LinkedConversationKind,
 } from "@/hooks/use-ask-conversations"
 import { useAntigravitySwarmBoard } from "@/hooks/use-antigravity-swarm-board"
+import { useAntigravityTeamworkBoard } from "@/hooks/use-antigravity-teamwork-board"
 import { useChildSubAgentConversations } from "@/hooks/use-child-subagent-conversations"
 import type { StepStatus } from "@/lib/activity/types"
 import { shortAgentId } from "@/lib/collab-tool"
@@ -71,13 +77,16 @@ import {
 import {
   dedupeDbChildSubAgents,
   EMPTY_SUB_AGENT_ITEMS,
+  isDelegationSubAgent,
   mergeConversationSubAgents,
   subAgentItemKey,
+  type AgentSessionSubAgentItem,
   type TranscriptSwarmSummary,
 } from "@/lib/session-subagents"
 import type {
   AgentType,
   AntigravitySwarmBoard,
+  AntigravityTeamworkBoard,
   ConversationStatus,
   DbConversationSummary,
   PlanEntryInfo,
@@ -173,15 +182,65 @@ export function SessionDetailsInsights({
     liveHint,
     postsLimit: 0,
   })
-  const swarmSessionIds = useMemo(() => {
+  const {
+    board: teamworkBoard,
+    refreshing: teamworkRefreshing,
+    refresh: refreshTeamwork,
+  } = useAntigravityTeamworkBoard({
+    sessionId: swarmSessionId,
+    active: active && swarmSessionId != null,
+    liveHint,
+    includeDocs: false,
+  })
+  const publishedSubAgents = useTranscriptInsightsPart(
+    conversationId,
+    (i) => i.subAgents ?? null
+  )
+  const transcriptTeamworkSentinels = useMemo(() => {
+    if (!publishedSubAgents || publishedSubAgents.length === 0) return []
+    const out: AgentSessionSubAgentItem[] = []
+    const seen = new Set<string>()
+    for (const item of publishedSubAgents) {
+      if (
+        !isDelegationSubAgent(item) &&
+        item.kind === "agentSession" &&
+        item.agentType === "antigravity" &&
+        item.subagentType?.toLowerCase() === "teamwork" &&
+        !seen.has(item.sessionId)
+      ) {
+        seen.add(item.sessionId)
+        out.push(item)
+      }
+    }
+    return out
+  }, [publishedSubAgents])
+  const excludedSubAgentSessionIds = useMemo(() => {
     const ids = new Set<string>()
     for (const member of swarmBoard?.members ?? []) {
       if (member.conversation_id && member.conversation_id !== swarmSessionId) {
         ids.add(member.conversation_id)
       }
     }
+    for (const run of teamworkBoard?.runs ?? []) {
+      if (run.sentinel_id && run.sentinel_id !== swarmSessionId) {
+        ids.add(run.sentinel_id)
+      }
+      for (const member of run.members) {
+        if (
+          member.conversation_id &&
+          member.conversation_id !== swarmSessionId
+        ) {
+          ids.add(member.conversation_id)
+        }
+      }
+    }
+    for (const item of transcriptTeamworkSentinels) {
+      if (item.sessionId && item.sessionId !== swarmSessionId) {
+        ids.add(item.sessionId)
+      }
+    }
     return ids
-  }, [swarmBoard, swarmSessionId])
+  }, [swarmBoard, teamworkBoard, transcriptTeamworkSentinels, swarmSessionId])
 
   return (
     // The sections are the tab's own children, spaced like the rest of it.
@@ -195,10 +254,18 @@ export function SessionDetailsInsights({
         liveHint={liveHint}
         onRefresh={() => void refreshSwarm()}
       />
+      <TeamworkSection
+        teamworkSessionId={swarmSessionId}
+        board={teamworkBoard}
+        fallbackSentinels={transcriptTeamworkSentinels}
+        refreshing={teamworkRefreshing}
+        liveHint={liveHint}
+        onRefresh={() => void refreshTeamwork()}
+      />
       <SubAgentsSection
         conversationId={conversationId}
         dbConversationId={dbConversationId}
-        excludeSessionIds={swarmSessionIds}
+        excludeSessionIds={excludedSubAgentSessionIds}
       />
       <LinkedConversationsSection
         kind="ask"
@@ -764,6 +831,280 @@ function SwarmSection({
   )
 }
 
+function TeamworkSection({
+  teamworkSessionId,
+  board,
+  fallbackSentinels,
+  refreshing,
+  liveHint,
+  onRefresh,
+}: {
+  teamworkSessionId: string | null
+  board: AntigravityTeamworkBoard | null
+  fallbackSentinels: readonly AgentSessionSubAgentItem[]
+  refreshing: boolean
+  liveHint: boolean
+  onRefresh: () => void
+}) {
+  const t = useTranslations("Folder.chat.teamworkBoard")
+  const viewerHost = useSessionViewerHost()
+  const [open, setOpen] = useSessionDetailsSectionOpen("teamwork")
+
+  const primaryRun = board && board.runs.length > 0 ? board.runs[0] : null
+
+  const displayMembers = useMemo(() => {
+    if (primaryRun && primaryRun.members.length > 0) {
+      return primaryRun.members.map((member) => ({
+        conversationId: member.conversation_id,
+        role: member.role,
+        tier: member.tier,
+        agentName: member.agent_name,
+        status: member.status,
+        stepCount: member.step_count,
+        detail:
+          [member.milestone, member.owned_files, member.status_detail]
+            .filter(Boolean)
+            .join(" · ") || null,
+      }))
+    }
+    if (fallbackSentinels.length > 0) {
+      return fallbackSentinels.map((item) => ({
+        conversationId: item.sessionId,
+        role: item.description ?? "Sentinel",
+        tier: "sentinel",
+        agentName: item.subagentType ?? "teamwork",
+        status:
+          item.live || item.status === "running" || item.status === "launched"
+            ? "working"
+            : item.status === "failed"
+              ? "failed"
+              : "completed",
+        stepCount: 0,
+        detail: item.prompt,
+      }))
+    }
+    return []
+  }, [primaryRun, fallbackSentinels])
+
+  if (primaryRun == null && fallbackSentinels.length === 0) return null
+
+  const activeCount = displayMembers.filter(
+    (m) => m.status === "working" || m.status === "waiting"
+  ).length
+  const title = primaryRun?.title || t("title")
+  const summary =
+    activeCount > 0
+      ? t("activeSummary", {
+          active: activeCount,
+          total: displayMembers.length,
+        })
+      : t("memberCount", { count: displayMembers.length })
+
+  const headerAction = teamworkSessionId ? (
+    <div className="flex shrink-0 items-center gap-0.5">
+      <button
+        type="button"
+        data-testid="teamwork-section-refresh"
+        onClick={onRefresh}
+        disabled={refreshing}
+        aria-label={t("refresh")}
+        title={t("refresh")}
+        className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50"
+      >
+        <RefreshCw
+          aria-hidden="true"
+          className={cn("size-3.5", refreshing && "animate-spin")}
+        />
+      </button>
+      {primaryRun != null && viewerHost ? (
+        <button
+          type="button"
+          data-testid="teamwork-open-board"
+          onClick={() =>
+            viewerHost.open({
+              kind: "teamworkBoard",
+              sessionId: teamworkSessionId,
+              liveHint,
+            })
+          }
+          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-2xs font-medium text-muted-foreground outline-none transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        >
+          <span>{t("openBoard")}</span>
+          <ArrowUpRightIcon
+            aria-hidden="true"
+            className="size-3 rtl:-scale-x-100"
+          />
+        </button>
+      ) : null}
+    </div>
+  ) : null
+
+  return (
+    <InsightsSection
+      icon={<Workflow />}
+      title={title}
+      summary={summary}
+      open={open}
+      onOpenChange={setOpen}
+      headerAction={headerAction}
+    >
+      {open && (
+        <div
+          data-testid="teamwork-section-body"
+          className="ws-msg-scope max-h-72 space-y-px overflow-y-auto overscroll-contain"
+        >
+          {primaryRun ? (
+            <div className="mb-1 flex flex-wrap items-center gap-1.5 pb-0.5">
+              <TeamworkPhaseBadge phase={primaryRun.phase} />
+              {primaryRun.verdict ? (
+                <Badge
+                  variant="outline"
+                  className="h-4.5 gap-1 px-1.5 text-[10px]"
+                >
+                  <ShieldCheck aria-hidden="true" className="size-2.5" />
+                  {primaryRun.verdict}
+                </Badge>
+              ) : null}
+              {board && board.runs.length > 1 ? (
+                <span className="ms-auto text-2xs text-muted-foreground tabular-nums">
+                  {t("runCount", { count: board.runs.length })}
+                </span>
+              ) : null}
+            </div>
+          ) : (
+            <p className="pb-1 text-2xs text-muted-foreground">
+              {t("fallbackRosterHint")}
+            </p>
+          )}
+          {displayMembers.map((member) => {
+            const canOpen = Boolean(
+              viewerHost &&
+              member.conversationId &&
+              member.conversationId !== teamworkSessionId
+            )
+            const stepStatus: StepStatus =
+              member.status === "working" || member.status === "waiting"
+                ? "running"
+                : member.status === "failed"
+                  ? "failed"
+                  : "succeeded"
+            const isOrchestrator = member.tier === "orchestrator"
+            const isSentinel = member.tier === "sentinel"
+
+            const body = (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="flex h-5 w-5 shrink-0 items-center justify-center"
+                >
+                  <RailIcon
+                    glyph={
+                      <AgentIcon agentType="antigravity" className="size-4" />
+                    }
+                    status={stepStatus}
+                    label={member.role}
+                  />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex h-5 min-w-0 items-center gap-1.5 text-xs">
+                    <span
+                      dir="auto"
+                      className={cn(
+                        "min-w-0 truncate font-semibold text-foreground",
+                        canOpen &&
+                          "transition-colors group-hover/teamwork:text-primary"
+                      )}
+                    >
+                      {member.role}
+                    </span>
+                    {isOrchestrator ? (
+                      <Badge
+                        variant="secondary"
+                        className="h-4 shrink-0 px-1 text-[10px]"
+                      >
+                        {t("tier.orchestrator")}
+                      </Badge>
+                    ) : isSentinel ? (
+                      <Badge
+                        variant="secondary"
+                        className="h-4 shrink-0 px-1 text-[10px]"
+                      >
+                        {t("tier.sentinel")}
+                      </Badge>
+                    ) : null}
+                    {member.stepCount > 0 ? (
+                      <span className="hidden shrink-0 text-2xs text-muted-foreground tabular-nums sm:inline">
+                        {t("stepCount", { count: member.stepCount })}
+                      </span>
+                    ) : null}
+                    <span className="ms-auto shrink-0">
+                      <TeamworkStatusBadge status={member.status} />
+                    </span>
+                    <span className="flex w-3.5 shrink-0 justify-center">
+                      {canOpen ? (
+                        <ArrowUpRightIcon
+                          aria-hidden="true"
+                          className="size-3.5 text-muted-foreground transition-colors group-hover/teamwork:text-primary rtl:-scale-x-100"
+                        />
+                      ) : null}
+                    </span>
+                  </span>
+                  {member.detail ? (
+                    <span
+                      dir="auto"
+                      className="block truncate text-2xs text-muted-foreground"
+                    >
+                      {member.detail}
+                    </span>
+                  ) : null}
+                </span>
+              </>
+            )
+
+            const rowClass =
+              "flex w-full min-w-0 items-start gap-2 rounded-lg py-1"
+            return canOpen ? (
+              <button
+                key={member.conversationId}
+                type="button"
+                data-testid={`teamwork-member-${member.conversationId}`}
+                title={t("openTranscript")}
+                onClick={() =>
+                  viewerHost?.open({
+                    kind: "agentSession",
+                    sessionId: member.conversationId,
+                    agentType: "antigravity",
+                    subagentType: member.agentName,
+                    description: member.role,
+                    ...(teamworkSessionId ? { teamworkSessionId } : {}),
+                    live:
+                      member.status === "working" ||
+                      member.status === "waiting",
+                  })
+                }
+                className={cn(
+                  rowClass,
+                  "group/teamwork text-start outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                )}
+              >
+                {body}
+              </button>
+            ) : (
+              <div
+                key={member.conversationId}
+                data-testid={`teamwork-member-${member.conversationId}`}
+                className={rowClass}
+              >
+                {body}
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </InsightsSection>
+  )
+}
+
 /**
  * Unified conversation-level list of every sub-agent spawned or linked under
  * this session — combining transcript sub-agent calls (Codex, Claude Code,
@@ -791,7 +1132,7 @@ function SubAgentsSection({
   const dbChildren = useChildSubAgentConversations(dbConversationId)
   const [open, setOpen] = useSessionDetailsSectionOpen("subAgents")
 
-  const transcriptItems = useMemo(() => {
+  const rawTranscriptItems = useMemo(() => {
     if (publishedSubAgents && publishedSubAgents.length > 0) {
       return mergeConversationSubAgents(publishedSubAgents)
     }
@@ -802,13 +1143,25 @@ function SubAgentsSection({
     return EMPTY_SUB_AGENT_ITEMS
   }, [publishedSubAgents, nav])
 
+  const transcriptItems = useMemo(() => {
+    if (!excludeSessionIds || excludeSessionIds.size === 0) {
+      return rawTranscriptItems
+    }
+    return rawTranscriptItems.filter(
+      (item) =>
+        isDelegationSubAgent(item) ||
+        item.kind !== "agentSession" ||
+        !excludeSessionIds.has(item.sessionId)
+    )
+  }, [rawTranscriptItems, excludeSessionIds])
+
   const extraDbChildren = useMemo(() => {
-    const deduped = dedupeDbChildSubAgents(transcriptItems, dbChildren)
+    const deduped = dedupeDbChildSubAgents(rawTranscriptItems, dbChildren)
     if (!excludeSessionIds || excludeSessionIds.size === 0) return deduped
     return deduped.filter(
       (child) => !child.external_id || !excludeSessionIds.has(child.external_id)
     )
-  }, [transcriptItems, dbChildren, excludeSessionIds])
+  }, [rawTranscriptItems, dbChildren, excludeSessionIds])
 
   const handleRevealTurn = useCallback(
     (turnId: string | null | undefined, turnIndex?: number | null) => {

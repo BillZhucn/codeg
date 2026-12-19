@@ -60,6 +60,13 @@ export function rehypePluginsAllowingCodeg(
       Array.isArray(plugin) ? plugin : [plugin]
     ) as [RehypePlugin, SanitizeSchema?]
     const href = schema?.protocols?.href ?? []
+    const allowedSchemes = ["codeg", "conversation"]
+    const nextHref = [...href]
+    for (const scheme of allowedSchemes) {
+      if (!nextHref.includes(scheme)) {
+        nextHref.push(scheme)
+      }
+    }
     const tagNames = schema?.tagNames ?? []
     const next: SanitizeSchema = {
       ...schema,
@@ -88,7 +95,7 @@ export function rehypePluginsAllowingCodeg(
       },
       protocols: {
         ...schema?.protocols,
-        href: href.includes("codeg") ? href : [...href, "codeg"],
+        href: nextHref,
       },
     }
     return [sanitizePlugin, next] as RehypePlugin

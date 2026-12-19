@@ -37,11 +37,14 @@ import {
   type SessionViewerHostValue,
   type SessionViewerRequest,
   type SwarmBoardRequest,
+  type TeamworkBoardRequest,
 } from "@/components/message/session-viewer-host-context"
 import { SubAgentSessionDialog } from "@/components/message/sub-agent-session-dialog"
 import { SubagentSessionDialog } from "@/components/message/subagent-session-dialog"
 import { SwarmBoardDrawer } from "@/components/message/swarm-board-drawer"
+import { TeamworkBoardDrawer } from "@/components/message/teamwork-board-drawer"
 import { useAntigravitySwarmBoard } from "@/hooks/use-antigravity-swarm-board"
+import { useAntigravityTeamworkBoard } from "@/hooks/use-antigravity-teamwork-board"
 import {
   useDelegationCardModel,
   type DelegationCardSource,
@@ -147,6 +150,15 @@ export function SessionViewerHost({
       )}
       {request?.kind === "swarmBoard" && (
         <SwarmBoardViewer
+          key={request.sessionId}
+          request={request}
+          conversationId={conversationId}
+          open={open}
+          onOpenChange={setOpen}
+        />
+      )}
+      {request?.kind === "teamworkBoard" && (
+        <TeamworkBoardViewer
           key={request.sessionId}
           request={request}
           conversationId={conversationId}
@@ -304,6 +316,34 @@ function SwarmBoardViewer({
   )
 }
 
+function TeamworkBoardViewer({
+  request,
+  conversationId,
+  open,
+  onOpenChange,
+}: {
+  request: TeamworkBoardRequest
+  conversationId: number | null
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}) {
+  const liveHint = useTranscriptInsightsStore((state) => {
+    if (conversationId == null) return request.liveHint === true
+    return Boolean(
+      state.byConversationId.get(conversationId)?.insights.nav.running
+    )
+  })
+
+  return (
+    <TeamworkBoardDrawer
+      sessionId={request.sessionId}
+      liveHint={liveHint}
+      open={open}
+      onOpenChange={onOpenChange}
+    />
+  )
+}
+
 function AgentSessionViewer({
   request,
   open,
@@ -323,15 +363,49 @@ function AgentSessionViewer({
     memberConversationId: request.sessionId,
     postsLimit: 0,
   })
+  const trackTeamworkMember = Boolean(
+    open && request.teamworkSessionId && request.live
+  )
+  const { board: teamworkBoard, loading: teamworkLoading } =
+    useAntigravityTeamworkBoard({
+      sessionId: request.teamworkSessionId ?? null,
+      active: trackTeamworkMember,
+      liveHint: false,
+      memberConversationId: request.sessionId,
+      includeDocs: false,
+    })
   const live = React.useMemo(() => {
-    if (!request.swarmSessionId) return request.live
-    if (!board) return loading ? request.live : false
-    const member = board.members.find(
-      (m) => m.conversation_id === request.sessionId
-    )
-    if (!member) return false
-    return member.status === "working" || member.status === "waiting"
-  }, [board, loading, request.live, request.sessionId, request.swarmSessionId])
+    if (request.swarmSessionId) {
+      if (!board) return loading ? request.live : false
+      const member = board.members.find(
+        (m) => m.conversation_id === request.sessionId
+      )
+      if (!member) return false
+      return member.status === "working" || member.status === "waiting"
+    }
+    if (request.teamworkSessionId) {
+      if (!teamworkBoard) return teamworkLoading ? request.live : false
+      for (const run of teamworkBoard.runs) {
+        const member = run.members.find(
+          (m) => m.conversation_id === request.sessionId
+        )
+        if (member) {
+          return member.status === "working" || member.status === "waiting"
+        }
+      }
+      return false
+    }
+    return request.live
+  }, [
+    board,
+    loading,
+    request.live,
+    request.sessionId,
+    request.swarmSessionId,
+    request.teamworkSessionId,
+    teamworkBoard,
+    teamworkLoading,
+  ])
 
   return (
     <SubagentSessionDialog
