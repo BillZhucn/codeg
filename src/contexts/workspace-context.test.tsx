@@ -6381,4 +6381,138 @@ describe("WorkspaceProvider files-follow-session", () => {
       "/home/dev/deferred.ts",
     ])
   })
+
+  it("registers deduplicated background browser opens in the requesting session without stealing focus", async () => {
+    const tabA: TabItem = {
+      id: "conv-tab-a",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 501,
+      agentType: "codex",
+      title: "Session A",
+      isPinned: true,
+    }
+    const tabB: TabItem = {
+      id: "conv-tab-b",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 502,
+      agentType: "codex",
+      title: "Session B",
+      isPinned: true,
+    }
+    act(() => {
+      useTabStore.setState({
+        rawTabs: [tabA, tabB],
+        tabs: [tabA, tabB],
+        activeTabId: tabB.id,
+      })
+    })
+    const ws = () => scopedWorkspace
+    let browserTabId: string | null = null
+    act(() => {
+      browserTabId = ws().openBrowserTab("https://deduped.example/")
+    })
+    expect(browserTabId).not.toBeNull()
+
+    act(() => {
+      useTabStore.setState({ activeTabId: tabA.id })
+    })
+    await act(async () => {
+      await ws().openFilePreview("/repo/a.ts")
+    })
+    const aFileTabId = ws().activeFileTabId
+
+    let reopenedId: string | null = null
+    act(() => {
+      reopenedId = ws().openBrowserTab("https://deduped.example/", {
+        activate: false,
+      })
+    })
+    expect(reopenedId).toBe(browserTabId)
+    expect(ws().fileTabs.map((t) => t.path ?? t.id)).toEqual([
+      "/repo/a.ts",
+      browserTabId,
+    ])
+    expect(ws().activeFileTabId).toBe(aFileTabId)
+
+    act(() => {
+      useTabStore.setState({ activeTabId: tabB.id })
+    })
+    expect(ws().fileTabs.map((t) => t.id)).toEqual([browserTabId])
+  })
+
+  it("does not resurrect explicitly dropped conversation or draft scopes on subsequent buffer changes", async () => {
+    const convA: TabItem = {
+      id: "conv-tab-401",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 401,
+      agentType: "codex",
+      title: "Session 401",
+      isPinned: true,
+    }
+    const draftTab: TabItem = {
+      id: "draft-close-test",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: null,
+      agentType: "codex",
+      title: "Temp draft",
+      isPinned: false,
+    }
+    const convOther: TabItem = {
+      id: "conv-tab-402",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 402,
+      agentType: "codex",
+      title: "Session 402",
+      isPinned: true,
+    }
+    act(() => {
+      useTabStore.setState({
+        rawTabs: [convA, draftTab, convOther],
+        tabs: [convA, draftTab, convOther],
+        activeTabId: convA.id,
+      })
+    })
+    const ws = () => scopedWorkspace
+    await act(async () => {
+      await ws().openFilePreview("/repo/from-401.ts")
+    })
+    act(() => {
+      useTabStore.setState({ activeTabId: draftTab.id })
+    })
+    await act(async () => {
+      await ws().openFilePreview("/repo/from-draft.ts")
+    })
+
+    // Delete conv:401 and close draft-close-test (both drop their session scopes).
+    act(() => {
+      platformEvents.emit(CONVERSATION_CHANGED_EVENT, {
+        kind: "deleted",
+        id: 401,
+      })
+      useTabStore.getState().closeTab(draftTab.id, { recordForReopen: false })
+      useTabStore.setState({ activeTabId: convOther.id })
+    })
+    expect(
+      useSessionFileTabsStore.getState().fileRefs["conv:401"]
+    ).toBeUndefined()
+    expect(
+      useSessionFileTabsStore.getState().fileRefs[`draft:${draftTab.id}`]
+    ).toBeUndefined()
+
+    // Trigger post-commit reconciliation by opening an unrelated file.
+    await act(async () => {
+      await ws().openFilePreview("/repo/other.ts")
+    })
+    expect(
+      useSessionFileTabsStore.getState().fileRefs["conv:401"]
+    ).toBeUndefined()
+    expect(
+      useSessionFileTabsStore.getState().fileRefs[`draft:${draftTab.id}`]
+    ).toBeUndefined()
+  })
 })

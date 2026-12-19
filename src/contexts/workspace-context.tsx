@@ -1087,6 +1087,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   const pendingBrowserRestoreScopesRef = useRef<Map<string, number[]>>(
     new Map()
   )
+  const reconciledSessionTabIdsRef = useRef<Set<string>>(new Set())
   const committedMembershipRef = useRef("")
   useLayoutEffect(() => {
     const pending = pendingForgetRef.current
@@ -1120,8 +1121,17 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     const sessionReferenced = new Set(
       Object.values(sessionStore.fileRefs).flat()
     )
+    const reconciledSessionIds = reconciledSessionTabIdsRef.current
+    for (const id of [...reconciledSessionIds]) {
+      if (!live.has(id)) reconciledSessionIds.delete(id)
+    }
     for (const tab of fileTabs) {
-      if (sessionReferenced.has(tab.id)) continue
+      if (reconciledSessionIds.has(tab.id)) continue
+      reconciledSessionIds.add(tab.id)
+      if (sessionReferenced.has(tab.id)) {
+        pendingBrowserRestoreScopesRef.current.delete(tab.id)
+        continue
+      }
       const restoreConvIds = pendingBrowserRestoreScopesRef.current.get(tab.id)
       if (restoreConvIds) {
         pendingBrowserRestoreScopesRef.current.delete(tab.id)
@@ -1725,8 +1735,12 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         useFolderTabsStore
           .getState()
           .addFile(existing.id, targetScope, activate !== false)
-        if (targetSessionScope != null && activate !== false) {
-          sessionStore.addFile(existing.id, targetSessionScope, true)
+        if (targetSessionScope != null) {
+          sessionStore.addFile(
+            existing.id,
+            targetSessionScope,
+            activate !== false
+          )
         }
         if (activate === "tab") {
           // Selected in its target scope by `addFile` above. A tab shared with
@@ -1773,8 +1787,8 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       useFolderTabsStore
         .getState()
         .addFile(record.id, targetScope, activate !== false)
-      if (targetSessionScope != null && activate !== false) {
-        sessionStore.addFile(record.id, targetSessionScope, true)
+      if (targetSessionScope != null) {
+        sessionStore.addFile(record.id, targetSessionScope, activate !== false)
       }
       const insert = (prev: FileWorkspaceTab[]) => {
         if (prev.some((tab) => tab.id === record.id)) return prev
