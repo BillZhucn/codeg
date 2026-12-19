@@ -637,6 +637,7 @@ pub async fn emit_conversation_upsert(
 /// conversations (`parent_id` unset), and deliberately skips
 /// `BackendEvent::ConversationChanged` so extensions only hear about rows whose
 /// own persisted fields changed.
+#[codeg_macros::boxed_async]
 pub async fn emit_ancestor_sidebar_upserts(
     emitter: &EventEmitter,
     conn: &sea_orm::DatabaseConnection,
