@@ -12,6 +12,10 @@ import {
   followStoredSessionViewModePreference,
   useSessionViewModeStore,
 } from "@/stores/session-view-mode-store"
+import {
+  followStoredSessionFileTabsPreference,
+  useSessionFileTabsStore,
+} from "@/stores/session-file-tabs-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useAcpActions } from "@/contexts/acp-connections-context"
 import { useWorkspaceActions } from "@/contexts/workspace-context"
@@ -106,6 +110,16 @@ export function TabProvider({ children }: TabProviderProps) {
       window.removeEventListener(
         "storage",
         followStoredSessionViewModePreference
+      )
+  }, [])
+
+  useEffect(() => {
+    useSessionFileTabsStore.getState().hydratePreference()
+    window.addEventListener("storage", followStoredSessionFileTabsPreference)
+    return () =>
+      window.removeEventListener(
+        "storage",
+        followStoredSessionFileTabsPreference
       )
   }, [])
 

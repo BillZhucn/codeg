@@ -31,6 +31,7 @@ import {
   useFolderTabsStore,
 } from "@/stores/folder-tabs-store"
 import { resetSessionViewModeStore } from "@/stores/session-view-mode-store"
+import { resetSessionFileTabsStore } from "@/stores/session-file-tabs-store"
 import {
   resetAppWorkspaceStore,
   useAppWorkspaceStore,
@@ -952,6 +953,7 @@ describe("Sidebar — Activity mode switcher & Focus session toggle", () => {
     localStorage.clear()
     resetSessionViewModeStore()
     resetAppWorkspaceStore()
+    resetSessionFileTabsStore()
     spies.listProps = null
     mockState.activeFolder = { id: 7, path: "/x" }
     mockState.attention = null
@@ -1054,5 +1056,19 @@ describe("Sidebar — Activity mode switcher & Focus session toggle", () => {
 
     await userEvent.click(focusOption)
     expect(localStorage.getItem("workspace:session-view-mode")).toBe("tabs")
+  })
+
+  it("toggles Files follow session from View options", async () => {
+    renderSidebar()
+    await userEvent.click(screen.getByRole("button", { name: "View options" }))
+    const option = screen.getByRole("menuitemcheckbox", {
+      name: "Files follow session",
+    })
+    expect(option.getAttribute("aria-checked")).toBe("true")
+
+    await userEvent.click(option)
+    expect(localStorage.getItem("workspace:files-follow-session:local")).toBe(
+      "false"
+    )
   })
 })

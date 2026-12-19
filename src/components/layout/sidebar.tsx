@@ -13,6 +13,7 @@ import {
   DraftingCompass,
   Crosshair,
   Eye,
+  Files,
   FolderSync,
   FolderTree,
   ListChevronsDownUp,
@@ -38,6 +39,7 @@ import { useTasksView } from "@/contexts/tasks-view-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useFolderTabsStore } from "@/stores/folder-tabs-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useSessionFileTabsStore } from "@/stores/session-file-tabs-store"
 import { useSessionViewModeStore } from "@/stores/session-view-mode-store"
 import { useConversationAttentionIndex } from "@/hooks/use-conversation-attention"
 import {
@@ -276,6 +278,8 @@ export function Sidebar() {
   const setTabsFollowFolder = useFolderTabsStore((s) => s.setEnabled)
   const sessionViewMode = useSessionViewModeStore((s) => s.mode)
   const setSessionViewMode = useSessionViewModeStore((s) => s.setMode)
+  const filesFollowSession = useSessionFileTabsStore((s) => s.enabled)
+  const setFilesFollowSession = useSessionFileTabsStore((s) => s.setEnabled)
   const conversations = useAppWorkspaceStore((s) => s.conversations)
   const parentByConversationId = useAppWorkspaceStore(
     (s) => s.parentByConversationId
@@ -694,6 +698,15 @@ export function Sidebar() {
               >
                 <PanelTop className="text-muted-foreground" />
                 {t("focusSessionMode")}
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem
+                checked={filesFollowSession}
+                onCheckedChange={setFilesFollowSession}
+                onSelect={(event) => event.preventDefault()}
+                title={t("filesFollowSessionHint")}
+              >
+                <Files className="text-muted-foreground" />
+                {t("filesFollowSession")}
               </DropdownMenuCheckboxItem>
               <DropdownMenuSeparator />
               <DropdownMenuLabel>{t("sortBy")}</DropdownMenuLabel>

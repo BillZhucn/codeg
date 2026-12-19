@@ -2522,7 +2522,9 @@
       "activityPrioritiesGroup": "Prioritäten",
       "activityEmpty": "Keine aktuellen Aktivitäten",
       "focusSessionMode": "Fokus-Einzelansicht",
-      "focusSessionModeHint": "Hält jeden Unterhaltungsbereich – einzeln wie geteilt – in einer aufgeräumten Kopfzeile ohne Tableiste. Wechsel jederzeit möglich."
+      "focusSessionModeHint": "Hält jeden Unterhaltungsbereich – einzeln wie geteilt – in einer aufgeräumten Kopfzeile ohne Tableiste. Wechsel jederzeit möglich.",
+      "filesFollowSession": "Dateien folgen der Sitzung",
+      "filesFollowSessionHint": "Zeigt nur die Dateien, Vorschauen und angedockten Rückfragen der aktiven Sitzung und stellt sie beim Zurückwechseln automatisch wieder her."
     },
     "conversation": {
       "reloadFailed": "Konversation konnte nicht neu geladen werden: {message}",
