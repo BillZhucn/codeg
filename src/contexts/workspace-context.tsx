@@ -647,17 +647,30 @@ function resolveCurrentSessionScope(): SessionFileScope | null {
   return sessionScopeForTab(getActiveSessionTab())
 }
 
+function browserRestoreKey(tab: FileWorkspaceTab): string | null {
+  return tab.kind === "browser"
+    ? `${tab.browser.remote === true ? "remote" : tab.browser.profile} ${normalizeUrlForDedupe(tab.browser.initialUrl) ?? ""}`
+    : null
+}
+
 function resolveSessionScopeForTabId(
   originTabId: string | null,
   originSessionScope: SessionFileScope | null
-): SessionFileScope | null {
-  if (!originTabId) return originSessionScope
+): { scope: SessionFileScope | null; closedOrigin: boolean } {
+  if (!originTabId) {
+    return { scope: originSessionScope, closedOrigin: false }
+  }
   const { tabs, rawTabs } = useTabStore.getState()
   const tab =
     tabs.find((t) => t.id === originTabId) ??
     rawTabs.find((t) => t.id === originTabId)
-  if (tab) return sessionScopeForTab(tab)
-  return originSessionScope?.startsWith("conv:") ? originSessionScope : null
+  if (tab) {
+    return { scope: sessionScopeForTab(tab), closedOrigin: false }
+  }
+  if (originSessionScope?.startsWith("conv:")) {
+    return { scope: originSessionScope, closedOrigin: false }
+  }
+  return { scope: null, closedOrigin: true }
 }
 
 // Share one string instance when the git base equals the working copy —
@@ -1092,7 +1105,11 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   useLayoutEffect(() => {
     const pending = pendingForgetRef.current
     const membership = fileTabs.map((tab) => tab.id).join("\n")
-    if (pending.size === 0 && membership === committedMembershipRef.current) {
+    if (
+      pending.size === 0 &&
+      pendingBrowserRestoreScopesRef.current.size === 0 &&
+      membership === committedMembershipRef.current
+    ) {
       return
     }
     committedMembershipRef.current = membership
@@ -1125,22 +1142,24 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     for (const id of [...reconciledSessionIds]) {
       if (!live.has(id)) reconciledSessionIds.delete(id)
     }
-    for (const tab of fileTabs) {
-      if (reconciledSessionIds.has(tab.id)) continue
-      reconciledSessionIds.add(tab.id)
-      if (sessionReferenced.has(tab.id)) {
-        pendingBrowserRestoreScopesRef.current.delete(tab.id)
-        continue
-      }
-      const restoreConvIds = pendingBrowserRestoreScopesRef.current.get(tab.id)
-      if (restoreConvIds) {
-        pendingBrowserRestoreScopesRef.current.delete(tab.id)
+    if (pendingBrowserRestoreScopesRef.current.size > 0) {
+      for (const tab of fileTabs) {
+        const key = browserRestoreKey(tab)
+        if (!key) continue
+        const restoreConvIds = pendingBrowserRestoreScopesRef.current.get(key)
+        if (!restoreConvIds) continue
+        pendingBrowserRestoreScopesRef.current.delete(key)
         for (const convId of restoreConvIds) {
           sessionStore.addFile(tab.id, `conv:${convId}`, false)
         }
         sessionReferenced.add(tab.id)
-        continue
+        reconciledSessionIds.add(tab.id)
       }
+    }
+    for (const tab of fileTabs) {
+      if (reconciledSessionIds.has(tab.id)) continue
+      reconciledSessionIds.add(tab.id)
+      if (sessionReferenced.has(tab.id)) continue
       if (tab.openedByConversationId != null) {
         sessionStore.addFile(
           tab.id,
@@ -1158,9 +1177,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           sessionReferenced.add(tab.id)
         }
       }
-    }
-    for (const id of [...pendingBrowserRestoreScopesRef.current.keys()]) {
-      if (!live.has(id)) pendingBrowserRestoreScopesRef.current.delete(id)
     }
   }, [fileTabs])
   // Turning folder tabs on keeps the file the user is looking at, when the new
@@ -1931,10 +1947,13 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       if (entries.length === 0) return
       // Same one-tab-per-URL rule as `openBrowserTab`, so a page already open
       // is not duplicated.
-      const keyOf = (tab: FileWorkspaceTab) =>
-        tab.kind === "browser"
-          ? `${tab.browser.remote === true ? "remote" : tab.browser.profile} ${normalizeUrlForDedupe(tab.browser.initialUrl) ?? ""}`
-          : null
+      const existingByKey = new Map<string, FileWorkspaceTab>()
+      for (const tab of fileTabsRef.current) {
+        const existingKey = browserRestoreKey(tab)
+        if (existingKey && !existingByKey.has(existingKey)) {
+          existingByKey.set(existingKey, tab)
+        }
+      }
       // Records are built once, outside the updater, so a replayed updater
       // inserts the same ids.
       const candidates: { key: string; record: FileWorkspaceTab }[] = []
@@ -1960,6 +1979,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
               ),
             ].sort((a, b) => a - b)
           : []
+        const key = `${remote ? "remote" : profile} ${normalized}`
         const record: FileWorkspaceTab = {
           ...browserTabRecord(
             randomUUID(),
@@ -1976,12 +1996,25 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             : {}),
         }
         if (conversationIds.length > 0) {
-          pendingBrowserRestoreScopesRef.current.set(record.id, conversationIds)
+          const existing = existingByKey.get(key)
+          if (existing) {
+            const sessionStore = useSessionFileTabsStore.getState()
+            for (const convId of conversationIds) {
+              sessionStore.addFile(existing.id, `conv:${convId}`, false)
+            }
+          } else {
+            const prevIds = pendingBrowserRestoreScopesRef.current.get(key)
+            pendingBrowserRestoreScopesRef.current.set(
+              key,
+              prevIds
+                ? [...new Set([...prevIds, ...conversationIds])].sort(
+                    (a, b) => a - b
+                  )
+                : conversationIds
+            )
+          }
         }
-        candidates.push({
-          key: `${remote ? "remote" : profile} ${normalized}`,
-          record,
-        })
+        candidates.push({ key, record })
       }
       if (candidates.length === 0) return
       // No scope registration here: the updater must not write the store
@@ -1992,7 +2025,9 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         // Merge, never replace: a tab opened before the restore ran (a deep
         // link, an agent request — the capability probe is a round trip) must
         // not cost the user the whole stored set.
-        const open = new Set(prev.flatMap((tab) => keyOf(tab) ?? []))
+        const open = new Set(
+          prev.flatMap((tab) => browserRestoreKey(tab) ?? [])
+        )
         const records: FileWorkspaceTab[] = []
         for (const { key, record } of candidates) {
           if (open.has(key)) continue
@@ -2833,16 +2868,20 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       if (!absPath) return null
       const io = splitAbsPath(absPath)
       if (!io) return null
+      const originResolution = resolveSessionScopeForTabId(
+        originTabId,
+        originSessionScope
+      )
+      if (options?.background !== true && originResolution.closedOrigin) {
+        return null
+      }
+      const targetSessionScope = originResolution.scope
       // The load runs in an inner closure purely so every early `return`
       // below stays a plain "stop here" — the resolved absolute path is the
       // caller's answer either way, and surfaces that mirror the tab
       // elsewhere (the transcript's file viewer drawer) need it to find the
       // tab this call created.
       await (async () => {
-        const targetSessionScope = resolveSessionScopeForTabId(
-          originTabId,
-          originSessionScope
-        )
         const isBackgroundSession =
           useSessionFileTabsStore.getState().enabled &&
           targetSessionScope != null &&

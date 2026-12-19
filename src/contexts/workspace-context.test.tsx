@@ -6515,4 +6515,134 @@ describe("WorkspaceProvider files-follow-session", () => {
       useSessionFileTabsStore.getState().fileRefs[`draft:${draftTab.id}`]
     ).toBeUndefined()
   })
+
+  it("merges restored conversationIds into a deduplicated browser tab opened before restore", () => {
+    const tabA: TabItem = {
+      id: "conv-tab-10",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 10,
+      agentType: "codex",
+      title: "Session A",
+      isPinned: true,
+    }
+    const tabB: TabItem = {
+      id: "conv-tab-20",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 20,
+      agentType: "codex",
+      title: "Session B",
+      isPinned: true,
+    }
+    const tabC: TabItem = {
+      id: "conv-tab-30",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 30,
+      agentType: "codex",
+      title: "Session C",
+      isPinned: true,
+    }
+    act(() => {
+      useTabStore.setState({
+        rawTabs: [tabA, tabB, tabC],
+        tabs: [tabA, tabB, tabC],
+        activeTabId: tabA.id,
+      })
+    })
+    const ws = () => scopedWorkspace
+    let earlyId: string | null = null
+    act(() => {
+      earlyId = ws().openBrowserTab("https://early.example/")
+    })
+    expect(earlyId).not.toBeNull()
+
+    act(() => {
+      ws().restoreBrowserTabs([
+        {
+          url: "https://early.example/",
+          title: "Early",
+          folderId: 1,
+          profile: "default",
+          conversationIds: [20, 30],
+        },
+      ])
+    })
+
+    expect(ws().allFileTabs).toHaveLength(1)
+    expect(ws().fileTabs.map((t) => t.id)).toEqual([earlyId])
+
+    act(() => {
+      useTabStore.setState({ activeTabId: tabB.id })
+    })
+    expect(ws().fileTabs.map((t) => t.id)).toEqual([earlyId])
+
+    act(() => {
+      useTabStore.setState({ activeTabId: tabC.id })
+    })
+    expect(ws().fileTabs.map((t) => t.id)).toEqual([earlyId])
+  })
+
+  it("cancels pending foreground opens from closed drafts without polluting replacement sessions", async () => {
+    let resolveHome: (home: string) => void = () => {}
+    vi.mocked(api.getHomeDirectory).mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveHome = resolve
+        })
+    )
+    const draftTab: TabItem = {
+      id: "draft-abandoned",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: null,
+      agentType: "codex",
+      title: "Abandoned draft",
+      isPinned: false,
+    }
+    const replacementTab: TabItem = {
+      id: "conv-tab-998",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 998,
+      agentType: "codex",
+      title: "Replacement session",
+      isPinned: true,
+    }
+    act(() => {
+      useTabStore.setState({
+        rawTabs: [draftTab, replacementTab],
+        tabs: [draftTab, replacementTab],
+        activeTabId: draftTab.id,
+      })
+    })
+    const ws = () => scopedWorkspace
+    let openPromise: Promise<string | null>
+    await act(async () => {
+      openPromise = ws().openFilePreview("~/abandoned.ts")
+      await Promise.resolve()
+    })
+
+    act(() => {
+      useTabStore.getState().closeTab(draftTab.id, { recordForReopen: false })
+      useTabStore.setState({ activeTabId: replacementTab.id })
+    })
+
+    let resolved: string | null = "unset"
+    await act(async () => {
+      resolveHome("/home/dev")
+      resolved = await openPromise!
+    })
+
+    expect(resolved).toBeNull()
+    expect(ws().fileTabs).toHaveLength(0)
+    expect(ws().mode).toBe("conversation")
+    expect(
+      useSessionFileTabsStore.getState().fileRefs[`draft:${draftTab.id}`]
+    ).toBeUndefined()
+    expect(
+      useSessionFileTabsStore.getState().fileRefs["conv:998"]
+    ).toBeUndefined()
+  })
 })
