@@ -4606,8 +4606,6 @@ function matchCoveredLocalRounds(
   localRoundCount: number
   matchedRoundCount: number
   firstMatchedPos: number
-  lastMatchedPersistedIdx: number
-  persistedRoundCount: number
 } {
   const persistedUserIndices: number[] = []
   for (let i = rangeStart; i < end; i++) {
@@ -4666,7 +4664,6 @@ function matchCoveredLocalRounds(
   let pCursor = 0
   let matchedRoundCount = 0
   let firstMatchedPos = -1
-  let lastMatchedPersistedIdx = -1
   for (const local of localRounds) {
     const ambiguous =
       (localKeyCounts.get(local.key) ?? 0) >
@@ -4696,7 +4693,6 @@ function matchCoveredLocalRounds(
       if (firstMatchedPos === -1) {
         firstMatchedPos = persistedRounds[matchedIdx].pos
       }
-      lastMatchedPersistedIdx = matchedIdx
       matchedRoundCount += 1
       pCursor = matchedIdx + 1
     }
@@ -4707,20 +4703,21 @@ function matchCoveredLocalRounds(
     localRoundCount: localRounds.length,
     matchedRoundCount,
     firstMatchedPos,
-    lastMatchedPersistedIdx,
-    persistedRoundCount: persistedRounds.length,
   }
 }
 
 /**
  * Whether `detail` covers every round in `localTurns`.
  *
- * Uses `matchCoveredLocalRounds` whenever `localTurns` holds prompts so every
- * local prompt (and reply, when present) must match an actual persisted round
- * in order — preventing an unrelated background/cron prompt from covering an
- * unpersisted cancelled prompt on the fast path. Prompt-less `localTurns`
- * (e.g. a viewer reply promoted mid-turn) fall back to checking for a
- * trailing non-user turn before `end`.
+ * Requires a known batch boundary (`batchBoundaryIndex !== null` and `start >=
+ * 0`) before allowing wholesale retirement: without it, an older historical
+ * round with identical prompt text (e.g. `"continue"`) could falsely cover a
+ * new unpersisted cancelled prompt. Uses `matchCoveredLocalRounds` whenever
+ * `localTurns` holds prompts so every local prompt (and reply, when present)
+ * must match an actual persisted round in order — preventing an unrelated
+ * background/cron prompt from covering an unpersisted cancelled prompt on the
+ * fast path. Prompt-less `localTurns` (e.g. a viewer reply promoted mid-turn)
+ * fall back to checking for a trailing non-user turn before `end`.
  */
 function holdsCoveredLocalTurns(
   detail: DbConversationDetail,
@@ -4728,39 +4725,28 @@ function holdsCoveredLocalTurns(
   localTurns: MessageTurn[]
 ): boolean {
   if (localTurns.length === 0) return true
+  if (batchBoundaryIndex === null) return false
   const turns = detail.turns
   const inFlightId = detail.in_flight_user_turn_id ?? null
   const end =
     inFlightId === null
       ? turns.length
       : turns.findIndex((t) => t.role === "user" && t.id === inFlightId)
-  const start =
-    batchBoundaryIndex === null
-      ? -1
-      : batchBoundaryIndex - turnsOffsetOf(detail)
-  if (end <= 0 || (start >= 0 && end <= start)) return false
+  const start = batchBoundaryIndex - turnsOffsetOf(detail)
+  if (start < 0 || end <= start) return false
 
-  const rangeStart = start >= 0 ? start : 0
-  const match = matchCoveredLocalRounds(turns, rangeStart, end, localTurns)
+  const match = matchCoveredLocalRounds(turns, start, end, localTurns)
   if (match.localRoundCount === 0) {
     return turns[end - 1].role !== "user"
   }
   if (match.matchedRoundCount !== match.localRoundCount) return false
   if (match.firstLocalUserPos > 0) {
     if (
-      match.firstMatchedPos <= rangeStart ||
-      !turns
-        .slice(rangeStart, match.firstMatchedPos)
-        .some((t) => t.role !== "user")
+      match.firstMatchedPos <= start ||
+      !turns.slice(start, match.firstMatchedPos).some((t) => t.role !== "user")
     ) {
       return false
     }
-  }
-  if (
-    start < 0 &&
-    match.lastMatchedPersistedIdx !== match.persistedRoundCount - 1
-  ) {
-    return false
   }
   return true
 }
@@ -5930,7 +5916,17 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
               cancel()
               return
             }
-            if (n + 1 < UNSEEN_TURN_RESYNC_DELAYS_MS.length) {
+            const start =
+              batchBoundaryIndex === null
+                ? -1
+                : batchBoundaryIndex - turnsOffsetOf(detail)
+            const canRetryForCoverage =
+              detail.turns.length === 0 ||
+              (batchBoundaryIndex !== null && start >= 0)
+            if (
+              canRetryForCoverage &&
+              n + 1 < UNSEEN_TURN_RESYNC_DELAYS_MS.length
+            ) {
               timer = setTimeout(
                 () => attempt(n + 1),
                 UNSEEN_TURN_RESYNC_DELAYS_MS[n + 1]

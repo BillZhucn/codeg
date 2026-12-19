@@ -226,6 +226,7 @@ describe("MessageListView: load background activity pill", () => {
     seed({
       detail: makeDetail(initialHistory),
       localTurns: promotedRound,
+      batchBoundaryIndex: 2,
       pendingOutOfTurnContent: true,
     })
 
@@ -295,6 +296,7 @@ describe("MessageListView: load background activity pill", () => {
         content: [{ type: "text", text: "streaming reply" }],
         startedAt: Date.parse(at(6)),
       },
+      batchBoundaryIndex: 2,
       pendingOutOfTurnContent: true,
     })
 

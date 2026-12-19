@@ -367,6 +367,7 @@ describe("retireLocalTurns on out-of-turn reload", () => {
     seed({
       detail: detailWithTurns(initialHistory),
       localTurns: preClickLocal,
+      batchBoundaryIndex: 2,
       pendingOutOfTurnContent: true,
     })
 
@@ -866,7 +867,6 @@ describe("retireLocalTurns on out-of-turn reload", () => {
   })
 
   it("preserves an unpersisted cancelled prompt when batchBoundaryIndex is null", async () => {
-    vi.useFakeTimers()
     const initialHistory = [
       makeTurn("turn-0", "user", "first prompt", 0),
       makeTurn("turn-1", "assistant", "first reply", 1),
@@ -889,22 +889,12 @@ describe("retireLocalTurns on out-of-turn reload", () => {
     })
     mockGet.mockResolvedValue(detailWithTurns(diskTurns))
 
-    const request = actions().refetchDetail(CID, {
+    await actions().refetchDetail(CID, {
       preserveLive: true,
       retireLocalTurns: true,
     })
-    await flush()
 
-    expect(session()?.localTurns.map((t) => t.id)).toEqual([
-      "opt-cancel",
-      "opt-2",
-      "live-42-2",
-    ])
-    expect(session()?.detailLoading).toBe(true)
-
-    await vi.runAllTimersAsync()
-    await request
-
+    expect(mockGet).toHaveBeenCalledTimes(1)
     expect(session()?.detailLoading).toBe(false)
     expect(session()?.detailError).toBeNull()
     expect(session()?.pendingOutOfTurnContent).toBe(false)
@@ -919,5 +909,35 @@ describe("retireLocalTurns on out-of-turn reload", () => {
     expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toContain(
       "opt-cancel"
     )
+  })
+
+  it("does not let an older matching prompt cover a cancelled local prompt when batchBoundaryIndex is null", async () => {
+    const diskTurns = [
+      makeTurn("old-user", "user", "continue", 0),
+      makeTurn("old-reply", "assistant", "old reply", 1),
+    ]
+    seed({
+      detail: null,
+      localTurns: [makeTurn("opt-cancel", "user", "continue", 10)],
+      batchBoundaryIndex: null,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet.mockResolvedValue(detailWithTurns(diskTurns))
+
+    await actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+
+    expect(mockGet).toHaveBeenCalledTimes(1)
+    expect(session()?.detailLoading).toBe(false)
+    expect(session()?.detailError).toBeNull()
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(session()?.localTurns.map((t) => t.id)).toEqual(["opt-cancel"])
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "old-user",
+      "old-reply",
+      "opt-cancel",
+    ])
   })
 })
