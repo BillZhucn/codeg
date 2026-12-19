@@ -12,6 +12,7 @@ interface CodexResetStoreState {
 }
 
 let inFlightKey: string | null = null
+let requestSeq = 0
 
 export const useCodexResetStore = create<CodexResetStoreState>((set, get) => ({
   status: null,
@@ -22,17 +23,23 @@ export const useCodexResetStore = create<CodexResetStoreState>((set, get) => ({
     if (!manual && inFlightKey === key) {
       return get().status
     }
+    const seq = ++requestSeq
     inFlightKey = key
     set({ loading: true })
     try {
       const next = await usageLimitsCodexResetStatus({ lang, manual })
+      if (seq !== requestSeq) {
+        return get().status
+      }
       set({ status: next, lang, loading: false })
       return next
     } catch {
-      set({ loading: false })
+      if (seq === requestSeq) {
+        set({ loading: false })
+      }
       return get().status
     } finally {
-      if (inFlightKey === key) {
+      if (seq === requestSeq && inFlightKey === key) {
         inFlightKey = null
       }
     }
@@ -40,6 +47,7 @@ export const useCodexResetStore = create<CodexResetStoreState>((set, get) => ({
 }))
 
 registerBackendScopedStoreReset(() => {
+  requestSeq += 1
   inFlightKey = null
   useCodexResetStore.setState({ status: null, lang: null, loading: false })
 })

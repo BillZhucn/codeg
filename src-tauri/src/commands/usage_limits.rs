@@ -6,7 +6,7 @@ use crate::app_error::AppCommandError;
 use crate::db::AppDatabase;
 use crate::usage_limits::codex_reset::{self, CodexResetStatus};
 use crate::usage_limits::model::{UsageLimitsSettings, UsageLimitsSnapshot};
-use crate::usage_limits::{service, settings as usage_settings};
+use crate::usage_limits::service;
 use crate::web::event_bridge::EventEmitter;
 
 pub async fn usage_limits_codex_reset_status_core(
@@ -14,11 +14,7 @@ pub async fn usage_limits_codex_reset_status_core(
     lang: Option<String>,
     manual: bool,
 ) -> CodexResetStatus {
-    let settings = usage_settings::load(&db.conn).await;
-    if !settings.enabled || !settings.codex_reset_tracker {
-        return CodexResetStatus::disabled();
-    }
-    codex_reset::fetch_status(lang, manual).await
+    codex_reset::status(db, lang, manual).await
 }
 
 pub async fn usage_limits_snapshot_core(db: &AppDatabase, data_dir: &Path) -> UsageLimitsSnapshot {

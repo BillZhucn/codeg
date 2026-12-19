@@ -234,9 +234,11 @@ fn should_serve_cached(slot: &CacheSlot, now: DateTime<Utc>, manual: bool) -> bo
     if manual {
         return false;
     }
-    slot.status
-        .fetched_at
-        .is_some_and(|at| at + chrono::Duration::seconds(AUTO_TTL_SECS) > now)
+    matches!(slot.status.state, CodexResetState::Available(_))
+        && slot
+            .status
+            .fetched_at
+            .is_some_and(|at| at + chrono::Duration::seconds(AUTO_TTL_SECS) > now)
 }
 
 async fn fetch_with<F, Fut>(
@@ -250,10 +252,11 @@ where
     F: FnOnce(String, DateTime<Utc>) -> Fut,
     Fut: std::future::Future<Output = Result<CodexResetSnapshotData, FetchFailure>>,
 {
-    if let Some(slot) = cache.get(&lang) {
-        if should_serve_cached(slot, now, manual) {
-            return slot.status.clone();
-        }
+    if let Some(slot) = cache
+        .get(&lang)
+        .filter(|slot| should_serve_cached(slot, now, manual))
+    {
+        return slot.status.clone();
     }
 
     let previous = cache.get(&lang).cloned();
@@ -360,10 +363,25 @@ async fn fetch_remote(url: String, now: DateTime<Utc>) -> Result<CodexResetSnaps
     parse_status_response(&answer.body).map_err(FetchFailure::Other)
 }
 
+/// Reads usage-limits settings and returns either `Disabled` or the cached
+/// public Codex reset status. Boxed once here so the root crate avoids
+/// directly awaiting `settings::load`.
+#[codeg_macros::boxed_async]
+pub async fn status(
+    db: &crate::db::AppDatabase,
+    lang: Option<String>,
+    manual: bool,
+) -> CodexResetStatus {
+    let settings = super::settings::load(&db.conn).await;
+    if !settings.enabled || !settings.codex_reset_tracker {
+        return CodexResetStatus::disabled();
+    }
+    fetch_status(lang, manual).await
+}
+
 /// Fetches the latest public Codex reset status with in-memory TTL and
 /// backoff caching. Holds the async mutex across the request to deduplicate
 /// concurrent callers without spamming `didcodexreset.com`.
-#[codeg_macros::boxed_async]
 pub async fn fetch_status(lang: Option<String>, manual: bool) -> CodexResetStatus {
     let normalized = normalize_lang(lang.as_deref());
     let mut cache = CACHE.lock().await;
@@ -583,6 +601,7 @@ mod tests {
 
         // Even manual call during 429 backoff stays cached.
         let calls_ref = Arc::clone(&calls);
+        let sample_retry = sample.clone();
         let _ = fetch_with(
             &mut cache,
             Some("zh-CN"),
@@ -590,10 +609,29 @@ mod tests {
             t_rl + chrono::Duration::seconds(120),
             move |_url, _now| async move {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
-                Ok(sample)
+                Ok(sample_retry)
             },
         )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Once 429 backoff expires, even an auto call retries even though
+        // `fetched_at` (t0) is still within the 15-minute success TTL.
+        let calls_ref = Arc::clone(&calls);
+        let t_after_backoff = t_rl + chrono::Duration::seconds(181);
+        let recovered = fetch_with(
+            &mut cache,
+            Some("zh-CN"),
+            false,
+            t_after_backoff,
+            move |_url, _now| async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(sample)
+            },
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(matches!(recovered.state, CodexResetState::Available(_)));
+        assert_eq!(recovered.fetched_at, Some(t_after_backoff));
     }
 }
