@@ -727,4 +727,96 @@ describe("retireLocalTurns on out-of-turn reload", () => {
       "opt-2",
     ])
   })
+
+  it("keeps an unpersisted cancelled prompt before another completed round without duplicating the later round", async () => {
+    vi.useFakeTimers()
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const localTurns = [
+      makeTurn("opt-cancel", "user", "never persisted", 2),
+      makeTurn("opt-2", "user", "later prompt", 4),
+      makeTurn("live-42-2", "assistant", "later reply", 5),
+    ]
+    const diskTurns = [
+      ...initialHistory,
+      makeTurn("agy-bg-1", "assistant", "background update", 3),
+      makeTurn("agy-2-user", "user", "later prompt", 4),
+      makeTurn("agy-2", "assistant", "later reply", 5),
+    ]
+    seed({
+      detail: detailWithTurns(initialHistory),
+      localTurns,
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet.mockResolvedValue(detailWithTurns(diskTurns))
+
+    const request = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+    await vi.runAllTimersAsync()
+    await request
+
+    expect(session()?.detailLoading).toBe(false)
+    expect(session()?.detailError).toBeNull()
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(session()?.localTurns.map((t) => t.id)).toEqual(["opt-cancel"])
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "agy-bg-1",
+      "agy-2-user",
+      "agy-2",
+      "opt-cancel",
+    ])
+  })
+
+  it("disambiguates duplicate prompt text using reply presence when retiring covered rounds", async () => {
+    vi.useFakeTimers()
+    const initialHistory = [
+      makeTurn("turn-0", "user", "first prompt", 0),
+      makeTurn("turn-1", "assistant", "first reply", 1),
+    ]
+    const localTurns = [
+      makeTurn("opt-cancel", "user", "continue", 2),
+      makeTurn("opt-2", "user", "continue", 4),
+      makeTurn("live-42-2", "assistant", "later reply", 5),
+    ]
+    const diskTurns = [
+      ...initialHistory,
+      makeTurn("agy-bg-1", "assistant", "background update", 3),
+      makeTurn("agy-2-user", "user", "continue", 4),
+      makeTurn("agy-2", "assistant", "later reply", 5),
+    ]
+    seed({
+      detail: detailWithTurns(initialHistory),
+      localTurns,
+      batchBoundaryIndex: 2,
+      pendingOutOfTurnContent: true,
+    })
+    mockGet.mockResolvedValue(detailWithTurns(diskTurns))
+
+    const request = actions().refetchDetail(CID, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
+    await vi.runAllTimersAsync()
+    await request
+
+    expect(session()?.detailLoading).toBe(false)
+    expect(session()?.detailError).toBeNull()
+    expect(session()?.pendingOutOfTurnContent).toBe(false)
+    expect(session()?.localTurns.map((t) => t.id)).toEqual(["opt-cancel"])
+    expect(getTimelineTurns(CID).map((entry) => entry.turn.id)).toEqual([
+      "turn-0",
+      "turn-1",
+      "agy-bg-1",
+      "agy-2-user",
+      "agy-2",
+      "opt-cancel",
+    ])
+  })
 })

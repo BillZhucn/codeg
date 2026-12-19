@@ -4635,27 +4635,110 @@ function holdsCoveredLocalTurns(
 }
 
 /**
- * Longest leading round prefix of `localTurns` that `detail` already covers.
+ * IDs of the rounds in `localTurns` whose prompt (and reply, when present) can
+ * be matched in order against `detail.turns` after `batchBoundaryIndex`.
  * Used on retry exhaustion when accepting a non-empty refreshed detail so
- * earlier persisted rounds are retired without dropping an uncovered trailing
- * turn (such as a cancelled prompt that never flushed to disk).
+ * persisted rounds are retired without deleting an unpersisted turn (e.g. a
+ * reply-less cancelled prompt) or duplicating an already-persisted later round.
  */
-function coveredLocalTurnPrefixIds(
+function coveredLocalTurnIds(
   detail: DbConversationDetail,
   batchBoundaryIndex: number | null,
   localTurns: MessageTurn[]
 ): string[] {
-  for (let i = localTurns.length - 1; i >= 1; i--) {
-    if (localTurns[i].role !== "user") continue
-    const prefix = localTurns.slice(0, i)
-    if (
-      prefix.some((t) => t.role === "user") &&
-      holdsCoveredLocalTurns(detail, batchBoundaryIndex, prefix)
-    ) {
-      return prefix.map((t) => t.id)
+  if (localTurns.length === 0 || batchBoundaryIndex === null) return []
+  const turns = detail.turns
+  const inFlightId = detail.in_flight_user_turn_id ?? null
+  const end =
+    inFlightId === null
+      ? turns.length
+      : turns.findIndex((t) => t.role === "user" && t.id === inFlightId)
+  const start = batchBoundaryIndex - turnsOffsetOf(detail)
+  if (start < 0 || end <= start) return []
+
+  const persistedUserIndices: number[] = []
+  for (let i = start; i < end; i++) {
+    if (turns[i].role === "user") persistedUserIndices.push(i)
+  }
+  const persistedRounds = persistedUserIndices.map((pos, idx) => {
+    const nextPos =
+      idx + 1 < persistedUserIndices.length
+        ? persistedUserIndices[idx + 1]
+        : end
+    return {
+      key: userTurnContentKey(turns[pos]),
+      hasReply: nextPos > pos + 1,
+    }
+  })
+
+  const localUserIndices: number[] = []
+  for (let i = 0; i < localTurns.length; i++) {
+    if (localTurns[i].role === "user") localUserIndices.push(i)
+  }
+  const localRounds = localUserIndices.map((pos, idx) => {
+    const nextPos =
+      idx + 1 < localUserIndices.length
+        ? localUserIndices[idx + 1]
+        : localTurns.length
+    return {
+      key: userTurnContentKey(localTurns[pos]),
+      hasReply: nextPos > pos + 1,
+      ids: localTurns.slice(pos, nextPos).map((t) => t.id),
+    }
+  })
+
+  const typedKey = (key: string, hasReply: boolean) =>
+    `${hasReply ? 1 : 0}:${key}`
+  const localKeyCounts = new Map<string, number>()
+  const localTypedCounts = new Map<string, number>()
+  for (const round of localRounds) {
+    localKeyCounts.set(round.key, (localKeyCounts.get(round.key) ?? 0) + 1)
+    const tk = typedKey(round.key, round.hasReply)
+    localTypedCounts.set(tk, (localTypedCounts.get(tk) ?? 0) + 1)
+  }
+  const persistedKeyCounts = new Map<string, number>()
+  const persistedTypedCounts = new Map<string, number>()
+  for (const round of persistedRounds) {
+    persistedKeyCounts.set(
+      round.key,
+      (persistedKeyCounts.get(round.key) ?? 0) + 1
+    )
+    const tk = typedKey(round.key, round.hasReply)
+    persistedTypedCounts.set(tk, (persistedTypedCounts.get(tk) ?? 0) + 1)
+  }
+
+  const retired: string[] = []
+  let pCursor = 0
+  for (const local of localRounds) {
+    const ambiguous =
+      (localKeyCounts.get(local.key) ?? 0) >
+      (persistedKeyCounts.get(local.key) ?? 0)
+    if (ambiguous) {
+      const tk = typedKey(local.key, local.hasReply)
+      if (
+        (localTypedCounts.get(tk) ?? 0) > (persistedTypedCounts.get(tk) ?? 0)
+      ) {
+        continue
+      }
+    }
+    let matchedIdx = -1
+    for (let j = pCursor; j < persistedRounds.length; j++) {
+      const persisted = persistedRounds[j]
+      if (persisted.key !== local.key) continue
+      if (ambiguous) {
+        if (persisted.hasReply !== local.hasReply) continue
+      } else if (local.hasReply && !persisted.hasReply) {
+        continue
+      }
+      matchedIdx = j
+      break
+    }
+    if (matchedIdx !== -1) {
+      retired.push(...local.ids)
+      pCursor = matchedIdx + 1
     }
   }
-  return []
+  return retired
 }
 
 function holdsExactlyTurns(
@@ -5807,16 +5890,16 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
               return
             }
             if (detail.turns.length > 0) {
-              const coveredPrefixIds = coveredLocalTurnPrefixIds(
+              const coveredIds = coveredLocalTurnIds(
                 detail,
                 batchBoundaryIndex,
                 attemptSnapshot
               )
               const dropLiveTurnIds =
-                coveredPrefixIds.length > 0
+                coveredIds.length > 0
                   ? options.dropLiveTurnIds?.length
-                    ? [...options.dropLiveTurnIds, ...coveredPrefixIds]
-                    : coveredPrefixIds
+                    ? [...options.dropLiveTurnIds, ...coveredIds]
+                    : coveredIds
                   : options.dropLiveTurnIds
               dispatch({
                 type: "FETCH_DETAIL_SUCCESS",
