@@ -119,7 +119,8 @@ describe("MessageResponse — codeg references survive sanitization (real Stream
       sessionId: sentinelId,
       agentType: "antigravity",
       description: "Teamwork 团队",
-      live: true,
+      resolveLiveFromTarget: true,
+      live: false,
     })
   })
 })

@@ -1031,4 +1031,180 @@ describe("SessionViewerHost", () => {
       })
     }
   })
+
+  it("keeps live=false for completed conversation:// links and stops polling once an active target settles", () => {
+    const COMPLETED_ID = "88888888-8888-4888-8888-888888888888"
+    const SENTINEL_ID = "158386c8-2363-4041-a661-acfaec409580"
+
+    function ConversationLinkOpener() {
+      const host = useSessionViewerHost()
+      return (
+        <div>
+          <button
+            type="button"
+            onClick={() =>
+              host?.open({
+                kind: "agentSession",
+                sessionId: COMPLETED_ID,
+                agentType: "antigravity",
+                resolveLiveFromTarget: true,
+                live: false,
+              })
+            }
+          >
+            open completed link
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              host?.open({
+                kind: "agentSession",
+                sessionId: SENTINEL_ID,
+                agentType: "antigravity",
+                resolveLiveFromTarget: true,
+                live: false,
+              })
+            }
+          >
+            open active sentinel link
+          </button>
+        </div>
+      )
+    }
+
+    try {
+      mockUseTeamworkBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      const { rerender } = render(
+        <SessionViewerHost>
+          <ConversationLinkOpener />
+        </SessionViewerHost>
+      )
+
+      act(() => {
+        screen.getByText("open completed link").click()
+      })
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "false"
+      )
+      expect(mockUseTeamworkBoard).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sessionId: COMPLETED_ID,
+          active: true,
+          memberConversationId: COMPLETED_ID,
+          awaitUnmatchedMember: false,
+        })
+      )
+
+      mockUseTeamworkBoard.mockReturnValue({
+        board: {
+          runs: [
+            {
+              sentinel_id: SENTINEL_ID,
+              title: "Running Teamwork",
+              mission: null,
+              phase: "running",
+              route: null,
+              verdict: null,
+              created_at: null,
+              updated_at: null,
+              delivered_files: [],
+              members: [
+                {
+                  conversation_id: SENTINEL_ID,
+                  parent_conversation_id: null,
+                  tier: "sentinel",
+                  agent_name: "teamwork",
+                  role: "Sentinel",
+                  status: "waiting",
+                  status_detail: null,
+                  milestone: null,
+                  owned_files: null,
+                  step_count: 12,
+                  last_modified_time: null,
+                },
+              ],
+              documents: [],
+            },
+          ],
+        },
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      act(() => {
+        screen.getByText("open active sentinel link").click()
+      })
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "true"
+      )
+
+      mockUseTeamworkBoard.mockReturnValue({
+        board: {
+          runs: [
+            {
+              sentinel_id: SENTINEL_ID,
+              title: "Completed Teamwork",
+              mission: null,
+              phase: "completed",
+              route: null,
+              verdict: "PASS",
+              created_at: null,
+              updated_at: null,
+              delivered_files: [],
+              members: [
+                {
+                  conversation_id: SENTINEL_ID,
+                  parent_conversation_id: null,
+                  tier: "sentinel",
+                  agent_name: "teamwork",
+                  role: "Sentinel",
+                  status: "completed",
+                  status_detail: null,
+                  milestone: null,
+                  owned_files: null,
+                  step_count: 50,
+                  last_modified_time: null,
+                },
+              ],
+              documents: [],
+            },
+          ],
+        },
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+
+      rerender(
+        <SessionViewerHost>
+          <ConversationLinkOpener />
+        </SessionViewerHost>
+      )
+      expect(screen.getByTestId("agent-session-viewer")).toHaveAttribute(
+        "data-live",
+        "false"
+      )
+    } finally {
+      mockUseTeamworkBoard.mockReset()
+      mockUseTeamworkBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: vi.fn(async () => {}),
+      })
+    }
+  })
 })

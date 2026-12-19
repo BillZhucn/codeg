@@ -191,7 +191,8 @@ export function MarkdownLink({
               sessionId: targetSessionId,
               agentType: "antigravity",
               description: label,
-              live: true,
+              resolveLiveFromTarget: true,
+              live: false,
             })
           }}
           className="inline-flex max-w-full -translate-y-[1.5px] cursor-pointer appearance-none items-center rounded-sm align-middle leading-none hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"

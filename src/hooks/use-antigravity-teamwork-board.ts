@@ -12,6 +12,11 @@ export interface UseAntigravityTeamworkBoardOptions {
   active: boolean
   liveHint?: boolean
   memberConversationId?: string | null
+  /** When tracking `memberConversationId`, keep polling while `matchedMember`
+   *  is not yet in `board` (e.g. newly launched sentinel before scratch files
+   *  appear). Defaults to `true`; callers probing an arbitrary session id that
+   *  may not belong to Teamwork pass `false` once no live launch hint exists. */
+  awaitUnmatchedMember?: boolean
   includeDocs?: boolean
 }
 
@@ -51,6 +56,7 @@ export function useAntigravityTeamworkBoard({
   active,
   liveHint = false,
   memberConversationId = null,
+  awaitUnmatchedMember = true,
   includeDocs = false,
 }: UseAntigravityTeamworkBoardOptions): UseAntigravityTeamworkBoardResult {
   const fetchKey = sessionId ? `${sessionId}:${includeDocs ? "1" : "0"}` : null
@@ -196,6 +202,7 @@ export function useAntigravityTeamworkBoard({
 
   const awaitingTrackedMember = Boolean(
     memberConversationId &&
+    awaitUnmatchedMember &&
     error == null &&
     matchedMember == null &&
     (board == null || board.runs.some((run) => isActivePhase(run.phase)))

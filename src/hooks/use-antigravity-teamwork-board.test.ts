@@ -151,4 +151,30 @@ describe("useAntigravityTeamworkBoard", () => {
       "158386c8-2363-4041-a661-acfaec409580"
     )
   })
+
+  it("does not keep polling an absent board when awaitUnmatchedMember is false", async () => {
+    vi.useFakeTimers()
+    mockGetTeamworkBoard.mockResolvedValue(null)
+
+    const { result } = renderHook(() =>
+      useAntigravityTeamworkBoard({
+        sessionId: "99999999-9999-4999-8999-999999999999",
+        active: true,
+        liveHint: false,
+        memberConversationId: "99999999-9999-4999-8999-999999999999",
+        awaitUnmatchedMember: false,
+      })
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(result.current.board).toBeNull()
+    expect(mockGetTeamworkBoard).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000)
+    })
+    expect(mockGetTeamworkBoard).toHaveBeenCalledTimes(1)
+  })
 })
