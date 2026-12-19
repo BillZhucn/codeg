@@ -535,7 +535,77 @@ describe("browser tab persistence", () => {
         },
       ])
     ).toBe(false)
+    expect(
+      samePersistedBrowserTabs(a, [
+        {
+          url: "https://a.example/",
+          title: "A",
+          folderId: 1,
+          profile: "default",
+          conversationIds: [2],
+        },
+      ])
+    ).toBe(false)
     expect(samePersistedBrowserTabs(a, [])).toBe(false)
+  })
+
+  it("persists current session conversationIds rather than opener metadata", () => {
+    const tab = browserTab("shared", "https://shared.example/", {
+      openedByConversationId: 10,
+    } as Partial<FileWorkspaceTab>)
+    // A (10) opened the page and later closed its ref; only B (20) keeps it.
+    expect(
+      snapshotBrowserTabs([tab], () => null, {
+        "conv:20": [tab.id],
+        "draft:d1": [tab.id],
+      })
+    ).toEqual([
+      {
+        url: "https://shared.example/",
+        title: "example.com",
+        folderId: 1,
+        profile: "default",
+        conversationIds: [20],
+      },
+    ])
+    // If only a draft still holds the tab, do not fall back to openedByConversationId (10).
+    expect(
+      snapshotBrowserTabs([tab], () => null, {
+        "draft:d1": [tab.id],
+      })
+    ).toEqual([
+      {
+        url: "https://shared.example/",
+        title: "example.com",
+        folderId: 1,
+        profile: "default",
+      },
+    ])
+
+    localStorage.setItem(
+      KEY,
+      JSON.stringify({
+        version: BROWSER_TABS_STORAGE_VERSION,
+        tabs: [
+          {
+            url: "https://shared.example/",
+            title: "Shared",
+            folderId: 1,
+            profile: "default",
+            conversationIds: [30, -1, 0, 1.5, 20, 30, "x"],
+          },
+        ],
+      })
+    )
+    expect(readPersistedBrowserTabs("main")).toEqual([
+      {
+        url: "https://shared.example/",
+        title: "Shared",
+        folderId: 1,
+        profile: "default",
+        conversationIds: [20, 30],
+      },
+    ])
   })
 })
 

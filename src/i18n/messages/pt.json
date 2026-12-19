@@ -2522,7 +2522,9 @@
       "activityPrioritiesGroup": "Prioridades",
       "activityEmpty": "Nenhuma atividade recente",
       "focusSessionMode": "Modo de sessão em foco",
-      "focusSessionModeHint": "Mantém cada painel de conversa (simples ou dividido) em uma barra superior única e limpa. Volte para a barra de abas a qualquer momento."
+      "focusSessionModeHint": "Mantém cada painel de conversa (simples ou dividido) em uma barra superior única e limpa. Volte para a barra de abas a qualquer momento.",
+      "filesFollowSession": "Arquivos acompanham a sessão",
+      "filesFollowSessionHint": "Exibe apenas os arquivos, visualizações e perguntas fixadas da sessão ativa, restaurando-os ao retornar."
     },
     "conversation": {
       "reloadFailed": "Falha ao recarregar conversa: {message}",

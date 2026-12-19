@@ -2522,7 +2522,9 @@
       "activityPrioritiesGroup": "优先事项",
       "activityEmpty": "暂无会话活动",
       "focusSessionMode": "专注单页会话",
-      "focusSessionModeHint": "隐藏顶部会话标签条，在单会话或分屏下均将标题栏融入单行顶栏；随时可切回多标签页视图。"
+      "focusSessionModeHint": "隐藏顶部会话标签条，在单会话或分屏下均将标题栏融入单行顶栏；随时可切回多标签页视图。",
+      "filesFollowSession": "文件栏跟随会话",
+      "filesFollowSessionHint": "右侧仅显示当前会话打开的文件、预览和停靠提问标签，切回会话时自动恢复。"
     },
     "conversation": {
       "reloadFailed": "会话重新加载失败：{message}",

@@ -46,6 +46,10 @@ import {
   setBrowserTabState,
 } from "@/lib/browser/browser-tab-store"
 import {
+  resetSessionFileTabsStore,
+  useSessionFileTabsStore,
+} from "@/stores/session-file-tabs-store"
+import {
   BrowserTabsPersistence,
   resetBrowserTabsPersistenceForTests,
 } from "./browser-tabs-persistence"
@@ -82,11 +86,13 @@ describe("BrowserTabsPersistence", () => {
     mocks.fileTabs = []
     resetBrowserTabsPersistenceForTests()
     resetBrowserTabStoreForTests()
+    resetSessionFileTabsStore()
   })
   afterEach(() => {
     vi.useRealTimers()
     resetBrowserTabsPersistenceForTests()
     resetBrowserTabStoreForTests()
+    resetSessionFileTabsStore()
   })
 
   it("restores the stored tabs once, then persists what the strip shows", async () => {
@@ -308,5 +314,41 @@ describe("BrowserTabsPersistence", () => {
         profile: "default",
       },
     ])
+  })
+
+  it("re-persists browser tabs when session-file references change", async () => {
+    const tab = {
+      ...browserTab("shared", "https://shared.example/"),
+      openedByConversationId: 10,
+    } as FileWorkspaceTab
+    mocks.fileTabs = [tab]
+    useSessionFileTabsStore.setState({
+      enabled: true,
+      fileRefs: {
+        "conv:10": [tab.id],
+        "conv:20": [tab.id],
+      },
+      fileSelection: {
+        "conv:10": tab.id,
+        "conv:20": tab.id,
+      },
+    })
+    render(<BrowserTabsPersistence />)
+    await flush()
+    await act(async () => {
+      vi.advanceTimersByTime(500)
+    })
+    expect(readPersistedBrowserTabs("main")[0]?.conversationIds).toEqual([
+      10, 20,
+    ])
+
+    // Session 10 closes its reference while openedByConversationId stays 10.
+    act(() => {
+      useSessionFileTabsStore.getState().removeFile(tab.id, "conv:10")
+    })
+    await act(async () => {
+      vi.advanceTimersByTime(500)
+    })
+    expect(readPersistedBrowserTabs("main")[0]?.conversationIds).toEqual([20])
   })
 })

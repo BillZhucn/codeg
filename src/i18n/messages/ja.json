@@ -2522,7 +2522,9 @@
       "activityPrioritiesGroup": "優先事項",
       "activityEmpty": "最近のアクティビティはありません",
       "focusSessionMode": "フォーカス単ページ表示",
-      "focusSessionModeHint": "上部のタブバーを隠し、単一・分割表示のどちらでもヘッダーを 1 行のトップバーに統合します。いつでもタブ表示に戻せます。"
+      "focusSessionModeHint": "上部のタブバーを隠し、単一・分割表示のどちらでもヘッダーを 1 行のトップバーに統合します。いつでもタブ表示に戻せます。",
+      "filesFollowSession": "ファイル欄をセッションに追従",
+      "filesFollowSessionHint": "アクティブなセッションのファイル・プレビュー・質問タブのみを表示し、戻ったときに自動で復元します。"
     },
     "conversation": {
       "reloadFailed": "会話の再読み込みに失敗しました: {message}",

@@ -2522,7 +2522,9 @@
       "activityPrioritiesGroup": "Priorités",
       "activityEmpty": "Aucune activité récente",
       "focusSessionMode": "Vue session concentrée",
-      "focusSessionModeHint": "Garde chaque panneau de conversation (simple ou scindé) dans une barre supérieure unique épurée. Revenez à la barre d’onglets à tout moment."
+      "focusSessionModeHint": "Garde chaque panneau de conversation (simple ou scindé) dans une barre supérieure unique épurée. Revenez à la barre d’onglets à tout moment.",
+      "filesFollowSession": "Les fichiers suivent la session",
+      "filesFollowSessionHint": "Affiche uniquement les fichiers, aperçus et questions ancrées de la session active, et les restaure lorsque vous y revenez."
     },
     "conversation": {
       "reloadFailed": "Échec du rechargement de la conversation : {message}",
