@@ -4588,6 +4588,76 @@ function holdsUnseenTurnReply(
   return false
 }
 
+/**
+ * Whether `detail` covers every round in `localTurns`.
+ *
+ * Delegates to `holdsUnseenTurnReply` when the trailing local turn is a reply.
+ * When `localTurns` instead ends on a reply-less `user` turn (e.g. a prompt
+ * cancelled before any assistant output arrived, which `COMPLETE_TURN` still
+ * promotes), the flushed transcript may legitimately end on that prompt, so
+ * only prompt coverage up to `end` is required.
+ */
+function holdsCoveredLocalTurns(
+  detail: DbConversationDetail,
+  batchBoundaryIndex: number | null,
+  localTurns: MessageTurn[]
+): boolean {
+  if (localTurns.length === 0) return true
+  if (localTurns[localTurns.length - 1].role !== "user") {
+    return holdsUnseenTurnReply(detail, batchBoundaryIndex, localTurns)
+  }
+  const turns = detail.turns
+  const inFlightId = detail.in_flight_user_turn_id ?? null
+  const end =
+    inFlightId === null
+      ? turns.length
+      : turns.findIndex((t) => t.role === "user" && t.id === inFlightId)
+  if (end <= 0) return false
+  const prompts = localTurns.filter((t) => t.role === "user")
+  const lastPrompt = prompts[prompts.length - 1]
+  if (!lastPrompt) return true
+  const start =
+    batchBoundaryIndex === null
+      ? -1
+      : batchBoundaryIndex - turnsOffsetOf(detail)
+  if (start >= 0) {
+    let onDisk = 0
+    for (let i = start; i < end; i++) {
+      if (turns[i].role === "user") onDisk++
+    }
+    return onDisk >= prompts.length
+  }
+  for (let i = end - 1; i >= 0; i--) {
+    if (turns[i].role !== "user") continue
+    return userTurnContentKey(turns[i]) === userTurnContentKey(lastPrompt)
+  }
+  return false
+}
+
+/**
+ * Longest leading round prefix of `localTurns` that `detail` already covers.
+ * Used on retry exhaustion when accepting a non-empty refreshed detail so
+ * earlier persisted rounds are retired without dropping an uncovered trailing
+ * turn (such as a cancelled prompt that never flushed to disk).
+ */
+function coveredLocalTurnPrefixIds(
+  detail: DbConversationDetail,
+  batchBoundaryIndex: number | null,
+  localTurns: MessageTurn[]
+): string[] {
+  for (let i = localTurns.length - 1; i >= 1; i--) {
+    if (localTurns[i].role !== "user") continue
+    const prefix = localTurns.slice(0, i)
+    if (
+      prefix.some((t) => t.role === "user") &&
+      holdsCoveredLocalTurns(detail, batchBoundaryIndex, prefix)
+    ) {
+      return prefix.map((t) => t.id)
+    }
+  }
+  return []
+}
+
 function holdsExactlyTurns(
   turns: MessageTurn[],
   ids: ReadonlySet<string>
@@ -5704,9 +5774,11 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
               cancel()
               return
             }
-            const covered =
-              attemptSnapshot.length === 0 ||
-              holdsUnseenTurnReply(detail, batchBoundaryIndex, attemptSnapshot)
+            const covered = holdsCoveredLocalTurns(
+              detail,
+              batchBoundaryIndex,
+              attemptSnapshot
+            )
             if (covered) {
               const retireIds =
                 attemptSnapshot.length > 0
@@ -5732,6 +5804,28 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
                 () => attempt(n + 1),
                 UNSEEN_TURN_RESYNC_DELAYS_MS[n + 1]
               )
+              return
+            }
+            if (detail.turns.length > 0) {
+              const coveredPrefixIds = coveredLocalTurnPrefixIds(
+                detail,
+                batchBoundaryIndex,
+                attemptSnapshot
+              )
+              const dropLiveTurnIds =
+                coveredPrefixIds.length > 0
+                  ? options.dropLiveTurnIds?.length
+                    ? [...options.dropLiveTurnIds, ...coveredPrefixIds]
+                    : coveredPrefixIds
+                  : options.dropLiveTurnIds
+              dispatch({
+                type: "FETCH_DETAIL_SUCCESS",
+                conversationId,
+                detail,
+                preserveLive: options.preserveLive ?? false,
+                dropLiveTurnIds,
+              })
+              cancel()
               return
             }
             dispatch({ type: "CLEAR_DETAIL_LOADING", conversationId })
