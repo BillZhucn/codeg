@@ -3522,8 +3522,8 @@ const ConversationTabView = memo(function ConversationTabView({
           if (err instanceof PromptDeniedError) {
             if (!err.cancelled) {
               toast.error(tExt("steerDenied"), { description: err.reason })
-              handBackToComposer([{ type: "text", text: trimmed }])
             }
+            handBackToComposer([{ type: "text", text: trimmed }])
             return
           }
           if (isNoActiveTurnRejection(err)) {
