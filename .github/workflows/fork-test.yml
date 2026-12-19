@@ -70,7 +70,7 @@ jobs:
               awk '!/^(\.docs\/|docs\/)/ && (!/\.md$/ || /^src-tauri\/genui\//)' "${DIFF_FILE}" > "${NON_DOC_FILE}"
               if [[ -s "${NON_DOC_FILE}" ]] && {
                 grep -qvE '^src-tauri/' "${NON_DOC_FILE}" ||
-                grep -qE '^src-tauri/(.*\.(c?js|mjs|tsx?)$|science/science\.toml$|tests/fixtures/nav_outline_vector\.json$|src/commands/(config_sync/appearance|canvas)\.rs$|crates/codeg-acp/src/commands/acp\.rs$|crates/codeg-protocol/src/models/personal_agent_bots\.rs$|crates/codeg-extension/schema/samples/manifest-theme\.json$|genui/|tauri\.conf\.json$)' "${NON_DOC_FILE}"
+                grep -qE '^src-tauri/(.*\.(c?js|mjs|tsx?)$|apps/codeg-relay/shell/|science/science\.toml$|tests/fixtures/nav_outline_vector\.json$|src/commands/(config_sync/appearance|canvas)\.rs$|crates/codeg-acp/src/commands/acp\.rs$|crates/codeg-protocol/src/models/personal_agent_bots\.rs$|crates/codeg-extension/schema/samples/manifest-theme\.json$|genui/|tauri\.conf\.json$)' "${NON_DOC_FILE}"
               }; then
                 echo "run_frontend=true" >> "$GITHUB_OUTPUT"
               else
@@ -124,6 +124,14 @@ jobs:
       - name: Browser agent typecheck
         if: steps.scope.outputs.run_frontend == 'true'
         run: pnpm browser:agent:types
+
+      - name: Relay Shell bundle check
+        if: steps.scope.outputs.run_frontend == 'true'
+        run: pnpm relay:shell:check
+
+      - name: Relay Shell typecheck
+        if: steps.scope.outputs.run_frontend == 'true'
+        run: pnpm relay:shell:types
 
       - name: Unit tests (vitest)
         if: steps.scope.outputs.run_frontend == 'true'

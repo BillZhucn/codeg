@@ -356,6 +356,7 @@ impl PersonalAgentEngine {
                     self.expire_notice(n.id).await;
                     self.emit(PersonalAgentChange::Status);
                 }
+                self.emit(PersonalAgentChange::Dispatch { id: r.dispatch_id });
             }
         }
     }
@@ -407,7 +408,10 @@ impl PersonalAgentEngine {
             VerificationState::Asked => self.round_still_current(r).await,
             VerificationState::Void | VerificationState::Changed => {
                 match self.resolve_acceptance_task(r.dispatch_id).await {
-                    Ok(Some((_, task))) => Some(task.status == WorkTaskStatus::Review),
+                    Ok(Some((_, task))) => Some(matches!(
+                        task.status,
+                        WorkTaskStatus::Review | WorkTaskStatus::Merging
+                    )),
                     Ok(None) => Some(false),
                     Err(_) => None,
                 }
@@ -2193,6 +2197,10 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
                 )
                 .await
                 .map(|_| ()),
+            // A card closed since asks for nothing.
+            "recheck" if notice.state != NoticeState::Open => {
+                Err("this card no longer applies".into())
+            }
             "recheck" => self.recheck(&r).await,
             _ => Err(format!(
                 "an acceptance card takes revise, accept or recheck, not `{action}`"
@@ -2404,9 +2412,9 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
         let rounds = vsvc::rounds_of(&self.db.conn, d.id).await.unwrap_or_default();
         // A round a later one replaced (checked again) asks nothing more.
         let superseded = rounds.last().is_some_and(|last| last.id != r.id);
-        let task_in_review = task
-            .as_ref()
-            .is_some_and(|t| t.status == WorkTaskStatus::Review);
+        let task_in_review = task.as_ref().is_some_and(|t| {
+            matches!(t.status, WorkTaskStatus::Review | WorkTaskStatus::Merging)
+        });
         let asked_live = task.as_ref().is_some_and(|t| {
             t.status == WorkTaskStatus::Review
                 && t.run_seq == r.run_seq

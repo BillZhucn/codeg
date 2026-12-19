@@ -2,7 +2,7 @@
   "name": "codeg",
   "private": true,
   "version": "0.55.3",
-  "upstreamVersion": "0.55.0",
+  "upstreamVersion": "0.56.0",
   "packageManager": "pnpm@11.9.0",
   "scripts": {
     "dev": "next dev --turbopack",
@@ -19,6 +19,9 @@
     "browser:agent:check": "node scripts/build-browser-agent.mjs --check",
     "browser:agent:types": "tsc -p browser-agent/tsconfig.json",
     "browser:agent:probe": "node browser-agent/probe.mjs",
+    "relay:shell": "node scripts/build-relay-shell.mjs",
+    "relay:shell:check": "node scripts/build-relay-shell.mjs --check",
+    "relay:shell:types": "tsc -p relay-shell/tsconfig.json",
     "ext:types": "node scripts/ext/gen-extension-types.mjs",
     "tauri:prepare-sidecars": "node src-tauri/scripts/prepare-sidecars.mjs",
     "tauri:before-dev": "pnpm tauri:prepare-sidecars && pnpm dev",
