@@ -388,21 +388,25 @@ type Action =
        */
       preserveLive?: boolean
       /**
-       * Live turns this response supersedes, by id. Set only by a fork: it
-       * re-points the row at a session whose history stops at the chosen turn,
-       * so the turns THIS session streamed on the old session are stale — but
-       * only the ones that existed when the fork was requested. Anything the
-       * user started in the meantime (a queued auto-flush, a send racing the
-       * fork RPC, another client's turn) is not in the list and survives.
+       * Live turns this response supersedes, by id. Used by a fork (which
+       * re-points the row at a session whose history stops at the chosen turn)
+       * and by out-of-turn background reloads (`retireLocalTurns`), so turns
+       * that existed when the reload was requested are retired while anything
+       * the user started in the meantime (a queued auto-flush, a send racing
+       * the RPC, another client's turn) is not in the list and survives.
        *
        * Riding on the detail dispatch rather than clearing separately is what
        * makes the three failure modes impossible instead of merely unlikely:
        * one dispatch means no frame renders the new history beside the old
        * turns, a failed fetch dispatches `FETCH_DETAIL_ERROR` and so drops
        * nothing, and a response that lands late still only removes what the
-       * fork actually invalidated.
+       * caller actually invalidated.
        */
       dropLiveTurnIds?: string[]
+    }
+  | {
+      type: "CLEAR_DETAIL_LOADING"
+      conversationId: number
     }
   | {
       type: "MARK_OUT_OF_TURN_CONTENT"
@@ -3108,6 +3112,15 @@ function reducer(
         detailError: action.error,
       }))
 
+    case "CLEAR_DETAIL_LOADING": {
+      const current = state.byConversationId.get(action.conversationId)
+      if (!current || !current.detailLoading) return state
+      return updateSessionInState(state, action.conversationId, (s) => ({
+        ...s,
+        detailLoading: false,
+      }))
+    }
+
     // Session-existence guarded for the same reason as the LOAD_OLDER cases
     // below: an event for a conversation whose tab already closed must not
     // resurrect a ghost session just to hang a pill on it.
@@ -4192,7 +4205,11 @@ export interface RuntimeActions {
    *  place, such as the send after an edited message's rewind. */
   refetchDetail: (
     conversationId: number,
-    options?: { preserveLive?: boolean; dropLiveTurnIds?: string[] }
+    options?: {
+      preserveLive?: boolean
+      dropLiveTurnIds?: string[]
+      retireLocalTurns?: boolean
+    }
   ) => Promise<void>
   /**
    * Load one page of older history above the current window and prepend it
@@ -4515,6 +4532,12 @@ function cancelUnseenTurnResync(conversationId: number): void {
   unseenTurnResyncCancels.get(conversationId)?.()
 }
 
+const retireRetryCancels = new Map<number, () => void>()
+
+function cancelRetireRetry(conversationId: number): void {
+  retireRetryCancels.get(conversationId)?.()
+}
+
 /**
  * Whether a fresh read of the transcript holds everything `promoted` (what the
  * promotion left in `localTurns`, all of which the read replaces) stood for,
@@ -4563,6 +4586,193 @@ function holdsUnseenTurnReply(
     return userTurnContentKey(turns[i]) === userTurnContentKey(endedPrompt)
   }
   return false
+}
+
+/**
+ * Shared content-aware round matcher comparing `localTurns` in order against
+ * `turns[rangeStart..end)`. Uses prompt content keys and reply presence so an
+ * unrelated persisted prompt (e.g. a cron/background prompt) or an ambiguous
+ * duplicate prompt (e.g. `"continue"`) cannot falsely cover an unpersisted
+ * cancelled prompt.
+ */
+function matchCoveredLocalRounds(
+  turns: MessageTurn[],
+  rangeStart: number,
+  end: number,
+  localTurns: MessageTurn[]
+): {
+  retired: string[]
+  firstLocalUserPos: number
+  localRoundCount: number
+  matchedRoundCount: number
+  firstMatchedPos: number
+} {
+  const persistedUserIndices: number[] = []
+  for (let i = rangeStart; i < end; i++) {
+    if (turns[i].role === "user") persistedUserIndices.push(i)
+  }
+  const persistedRounds = persistedUserIndices.map((pos, idx) => {
+    const nextPos =
+      idx + 1 < persistedUserIndices.length
+        ? persistedUserIndices[idx + 1]
+        : end
+    return {
+      pos,
+      key: userTurnContentKey(turns[pos]),
+      hasReply: nextPos > pos + 1,
+    }
+  })
+
+  const localUserIndices: number[] = []
+  for (let i = 0; i < localTurns.length; i++) {
+    if (localTurns[i].role === "user") localUserIndices.push(i)
+  }
+  const localRounds = localUserIndices.map((pos, idx) => {
+    const nextPos =
+      idx + 1 < localUserIndices.length
+        ? localUserIndices[idx + 1]
+        : localTurns.length
+    return {
+      pos,
+      key: userTurnContentKey(localTurns[pos]),
+      hasReply: nextPos > pos + 1,
+      ids: localTurns.slice(pos, nextPos).map((t) => t.id),
+    }
+  })
+
+  const typedKey = (key: string, hasReply: boolean) =>
+    `${hasReply ? 1 : 0}:${key}`
+  const localKeyCounts = new Map<string, number>()
+  const localTypedCounts = new Map<string, number>()
+  for (const round of localRounds) {
+    localKeyCounts.set(round.key, (localKeyCounts.get(round.key) ?? 0) + 1)
+    const tk = typedKey(round.key, round.hasReply)
+    localTypedCounts.set(tk, (localTypedCounts.get(tk) ?? 0) + 1)
+  }
+  const persistedKeyCounts = new Map<string, number>()
+  const persistedTypedCounts = new Map<string, number>()
+  for (const round of persistedRounds) {
+    persistedKeyCounts.set(
+      round.key,
+      (persistedKeyCounts.get(round.key) ?? 0) + 1
+    )
+    const tk = typedKey(round.key, round.hasReply)
+    persistedTypedCounts.set(tk, (persistedTypedCounts.get(tk) ?? 0) + 1)
+  }
+
+  const retired: string[] = []
+  let pCursor = 0
+  let matchedRoundCount = 0
+  let firstMatchedPos = -1
+  for (const local of localRounds) {
+    const ambiguous =
+      (localKeyCounts.get(local.key) ?? 0) >
+      (persistedKeyCounts.get(local.key) ?? 0)
+    if (ambiguous) {
+      const tk = typedKey(local.key, local.hasReply)
+      if (
+        (localTypedCounts.get(tk) ?? 0) > (persistedTypedCounts.get(tk) ?? 0)
+      ) {
+        continue
+      }
+    }
+    let matchedIdx = -1
+    for (let j = pCursor; j < persistedRounds.length; j++) {
+      const persisted = persistedRounds[j]
+      if (persisted.key !== local.key) continue
+      if (ambiguous) {
+        if (persisted.hasReply !== local.hasReply) continue
+      } else if (local.hasReply && !persisted.hasReply) {
+        continue
+      }
+      matchedIdx = j
+      break
+    }
+    if (matchedIdx !== -1) {
+      retired.push(...local.ids)
+      if (firstMatchedPos === -1) {
+        firstMatchedPos = persistedRounds[matchedIdx].pos
+      }
+      matchedRoundCount += 1
+      pCursor = matchedIdx + 1
+    }
+  }
+  return {
+    retired,
+    firstLocalUserPos: localUserIndices[0] ?? -1,
+    localRoundCount: localRounds.length,
+    matchedRoundCount,
+    firstMatchedPos,
+  }
+}
+
+/**
+ * Whether `detail` covers every round in `localTurns`.
+ *
+ * Requires a known batch boundary (`batchBoundaryIndex !== null` and `start >=
+ * 0`) before allowing wholesale retirement: without it, an older historical
+ * round with identical prompt text (e.g. `"continue"`) could falsely cover a
+ * new unpersisted cancelled prompt. Uses `matchCoveredLocalRounds` whenever
+ * `localTurns` holds prompts so every local prompt (and reply, when present)
+ * must match an actual persisted round in order — preventing an unrelated
+ * background/cron prompt from covering an unpersisted cancelled prompt on the
+ * fast path. Prompt-less `localTurns` (e.g. a viewer reply promoted mid-turn)
+ * fall back to checking for a trailing non-user turn before `end`.
+ */
+function holdsCoveredLocalTurns(
+  detail: DbConversationDetail,
+  batchBoundaryIndex: number | null,
+  localTurns: MessageTurn[]
+): boolean {
+  if (localTurns.length === 0) return true
+  if (batchBoundaryIndex === null) return false
+  const turns = detail.turns
+  const inFlightId = detail.in_flight_user_turn_id ?? null
+  const end =
+    inFlightId === null
+      ? turns.length
+      : turns.findIndex((t) => t.role === "user" && t.id === inFlightId)
+  const start = batchBoundaryIndex - turnsOffsetOf(detail)
+  if (start < 0 || end <= start) return false
+
+  const match = matchCoveredLocalRounds(turns, start, end, localTurns)
+  if (match.localRoundCount === 0) {
+    return turns[end - 1].role !== "user"
+  }
+  if (match.matchedRoundCount !== match.localRoundCount) return false
+  if (match.firstLocalUserPos > 0) {
+    if (
+      match.firstMatchedPos <= start ||
+      !turns.slice(start, match.firstMatchedPos).some((t) => t.role !== "user")
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * IDs of the rounds in `localTurns` whose prompt (and reply, when present) can
+ * be matched in order against `detail.turns` after `batchBoundaryIndex`.
+ * Used on retry exhaustion when accepting a non-empty refreshed detail so
+ * persisted rounds are retired without deleting an unpersisted turn (e.g. a
+ * reply-less cancelled prompt) or duplicating an already-persisted later round.
+ */
+function coveredLocalTurnIds(
+  detail: DbConversationDetail,
+  batchBoundaryIndex: number | null,
+  localTurns: MessageTurn[]
+): string[] {
+  if (localTurns.length === 0 || batchBoundaryIndex === null) return []
+  const turns = detail.turns
+  const inFlightId = detail.in_flight_user_turn_id ?? null
+  const end =
+    inFlightId === null
+      ? turns.length
+      : turns.findIndex((t) => t.role === "user" && t.id === inFlightId)
+  const start = batchBoundaryIndex - turnsOffsetOf(detail)
+  if (start < 0 || end <= start) return []
+  return matchCoveredLocalRounds(turns, start, end, localTurns).retired
 }
 
 function holdsExactlyTurns(
@@ -5578,6 +5788,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     // Skip fetch if session has active data (ongoing conversation)
     if (session && sessionHoldsActiveTurns(session)) return
 
+    cancelRetireRetry(conversationId)
     const generation = bumpFetchGeneration(conversationId)
     dispatch({ type: "FETCH_DETAIL_START", conversationId })
     getFolderConversation(conversationId, { tailTurns: TAIL_TURNS_DEFAULT })
@@ -5597,7 +5808,11 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
 
   const refetchDetail = (
     conversationId: number,
-    options?: { preserveLive?: boolean; dropLiveTurnIds?: string[] }
+    options?: {
+      preserveLive?: boolean
+      dropLiveTurnIds?: string[]
+      retireLocalTurns?: boolean
+    }
   ): Promise<void> => {
     // The session key is not always a fetchable DB id: a conversation started
     // as a new-chat draft keeps its virtual (negative) key for the tab's whole
@@ -5607,29 +5822,158 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     // backend for a nonexistent conversation, errors silently, and the stale
     // live buffers — e.g. an async sub-agent card frozen on its launch ack —
     // never flip to their persisted terminal state.
+    cancelRetireRetry(conversationId)
     const session = get().byConversationId.get(conversationId)
     const fetchId = session?.dbConversationId ?? conversationId
     const generation = bumpFetchGeneration(conversationId)
     dispatch({ type: "FETCH_DETAIL_START", conversationId })
-    return fetchDetailWindowed(fetchId, session?.detail ?? null)
-      .then((detail) => {
-        if (!isLatestGeneration(conversationId, generation)) return
-        dispatch({
-          type: "FETCH_DETAIL_SUCCESS",
-          conversationId,
-          detail,
-          preserveLive: options?.preserveLive ?? false,
-          dropLiveTurnIds: options?.dropLiveTurnIds,
+
+    if (!options?.retireLocalTurns) {
+      return fetchDetailWindowed(fetchId, session?.detail ?? null)
+        .then((detail) => {
+          if (!isLatestGeneration(conversationId, generation)) return
+          dispatch({
+            type: "FETCH_DETAIL_SUCCESS",
+            conversationId,
+            detail,
+            preserveLive: options?.preserveLive ?? false,
+            dropLiveTurnIds: options?.dropLiveTurnIds,
+          })
         })
-      })
-      .catch((error: unknown) => {
-        if (!isLatestGeneration(conversationId, generation)) return
-        dispatch({
-          type: "FETCH_DETAIL_ERROR",
-          conversationId,
-          error: toErrorMessage(error),
+        .catch((error: unknown) => {
+          if (!isLatestGeneration(conversationId, generation)) return
+          dispatch({
+            type: "FETCH_DETAIL_ERROR",
+            conversationId,
+            error: toErrorMessage(error),
+          })
         })
-      })
+    }
+
+    return new Promise<void>((resolve) => {
+      let cancelled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const cancel = (): void => {
+        if (cancelled) return
+        cancelled = true
+        if (timer) clearTimeout(timer)
+        if (retireRetryCancels.get(conversationId) === cancel) {
+          retireRetryCancels.delete(conversationId)
+        }
+        resolve()
+      }
+      retireRetryCancels.set(conversationId, cancel)
+
+      const attempt = (n: number): void => {
+        if (cancelled || !isLatestGeneration(conversationId, generation)) {
+          cancel()
+          return
+        }
+        const cur = get().byConversationId.get(conversationId)
+        if (!cur) {
+          cancel()
+          return
+        }
+        // Snapshot at each attempt so a turn promoted during the retry wait is
+        // checked for coverage and retired with the later read, while a turn
+        // promoted while this read is in flight stays outside the list and
+        // survives.
+        const attemptSnapshot = cur.localTurns
+        const batchBoundaryIndex = cur.batchBoundaryIndex
+        const attemptFetchId = cur.dbConversationId ?? conversationId
+        fetchDetailWindowed(attemptFetchId, cur.detail)
+          .then((detail) => {
+            if (
+              cancelled ||
+              !isLatestGeneration(conversationId, generation) ||
+              !get().byConversationId.has(conversationId)
+            ) {
+              cancel()
+              return
+            }
+            const covered = holdsCoveredLocalTurns(
+              detail,
+              batchBoundaryIndex,
+              attemptSnapshot
+            )
+            if (covered) {
+              const retireIds =
+                attemptSnapshot.length > 0
+                  ? attemptSnapshot.map((t) => t.id)
+                  : undefined
+              const dropLiveTurnIds = retireIds
+                ? options.dropLiveTurnIds?.length
+                  ? [...options.dropLiveTurnIds, ...retireIds]
+                  : retireIds
+                : options.dropLiveTurnIds
+              dispatch({
+                type: "FETCH_DETAIL_SUCCESS",
+                conversationId,
+                detail,
+                preserveLive: options.preserveLive ?? false,
+                dropLiveTurnIds,
+              })
+              cancel()
+              return
+            }
+            const start =
+              batchBoundaryIndex === null
+                ? -1
+                : batchBoundaryIndex - turnsOffsetOf(detail)
+            const canRetryForCoverage =
+              detail.turns.length === 0 ||
+              (batchBoundaryIndex !== null && start >= 0)
+            if (
+              canRetryForCoverage &&
+              n + 1 < UNSEEN_TURN_RESYNC_DELAYS_MS.length
+            ) {
+              timer = setTimeout(
+                () => attempt(n + 1),
+                UNSEEN_TURN_RESYNC_DELAYS_MS[n + 1]
+              )
+              return
+            }
+            if (detail.turns.length > 0) {
+              const coveredIds = coveredLocalTurnIds(
+                detail,
+                batchBoundaryIndex,
+                attemptSnapshot
+              )
+              const dropLiveTurnIds =
+                coveredIds.length > 0
+                  ? options.dropLiveTurnIds?.length
+                    ? [...options.dropLiveTurnIds, ...coveredIds]
+                    : coveredIds
+                  : options.dropLiveTurnIds
+              dispatch({
+                type: "FETCH_DETAIL_SUCCESS",
+                conversationId,
+                detail,
+                preserveLive: options.preserveLive ?? false,
+                dropLiveTurnIds,
+              })
+              cancel()
+              return
+            }
+            dispatch({ type: "CLEAR_DETAIL_LOADING", conversationId })
+            cancel()
+          })
+          .catch((error: unknown) => {
+            if (cancelled || !isLatestGeneration(conversationId, generation)) {
+              cancel()
+              return
+            }
+            dispatch({
+              type: "FETCH_DETAIL_ERROR",
+              conversationId,
+              error: toErrorMessage(error),
+            })
+            cancel()
+          })
+      }
+
+      attempt(0)
+    })
   }
 
   /**
@@ -6446,11 +6790,13 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
       cancelViewerDetailSync(conversationId)
       unseenTurnEnds.delete(conversationId)
       cancelUnseenTurnResync(conversationId)
+      cancelRetireRetry(conversationId)
       dispatch({ type: "REMOVE_CONVERSATION", conversationId })
     },
     reset: () => {
       unseenTurnEnds.clear()
       for (const cancel of [...unseenTurnResyncCancels.values()]) cancel()
+      for (const cancel of [...retireRetryCancels.values()]) cancel()
       dispatch({ type: "RESET" })
     },
   }
@@ -6572,6 +6918,8 @@ export function resetConversationRuntimeStore(): void {
   unseenTurnEnds.clear()
   for (const cancel of [...unseenTurnResyncCancels.values()]) cancel()
   unseenTurnResyncCancels.clear()
+  for (const cancel of [...retireRetryCancels.values()]) cancel()
+  retireRetryCancels.clear()
   for (const pending of pendingSessionReleases.values()) clearTimeout(pending)
   pendingSessionReleases.clear()
   timelineCache = new WeakMap()
