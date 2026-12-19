@@ -382,14 +382,19 @@ async fn needs_of(
                                     .filter(|r| Some(r.id) == round_id);
                                 let task = task_id.and_then(|id| tasks.get(&id));
                                 let live = match (round, task) {
-                                    (Some(r), Some(t)) if t.status == WorkTaskStatus::Review => {
-                                        match r.state {
-                                            VerificationState::Asked => r.run_seq == t.run_seq,
-                                            VerificationState::Void
-                                            | VerificationState::Changed => true,
-                                            _ => false,
+                                    (Some(r), Some(t)) => match r.state {
+                                        VerificationState::Asked => {
+                                            t.status == WorkTaskStatus::Review
+                                                && r.run_seq == t.run_seq
                                         }
-                                    }
+                                        VerificationState::Void | VerificationState::Changed => {
+                                            matches!(
+                                                t.status,
+                                                WorkTaskStatus::Review | WorkTaskStatus::Merging
+                                            )
+                                        }
+                                        _ => false,
+                                    },
                                     _ => false,
                                 };
                                 if !live {

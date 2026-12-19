@@ -2517,8 +2517,16 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
         row.dispatch_id = Some(d.id);
         row.segment_id = self.state.lock().await.connection_segment;
         row.data = Some(payload.clone());
+        let unacted_superseded = payload["superseded"].as_bool() == Some(true)
+            && matches!(
+                r.state,
+                VerificationState::Asked
+                    | VerificationState::Void
+                    | VerificationState::Changed
+            );
         let effective_state = match (state, payload["state"].as_str()) {
             (NoticeState::Open, Some("stale")) => NoticeState::Expired,
+            (NoticeState::Open, _) if unacted_superseded => NoticeState::Expired,
             (NoticeState::Open, Some("acted")) => NoticeState::Acted,
             _ => state,
         };
@@ -2586,8 +2594,16 @@ back). You may disagree with the check: say why in `reason`.\n{}\n</codeg-accept
         let payload = self.acceptance_payload(r, &d).await;
         let _ = svc::set_notice_payload(&self.db.conn, notice_id, &payload).await;
         // An open question or recheck that no longer applies is closed.
+        let unacted_superseded = payload["superseded"].as_bool() == Some(true)
+            && matches!(
+                r.state,
+                VerificationState::Asked
+                    | VerificationState::Void
+                    | VerificationState::Changed
+            );
         if matches!(r.state, VerificationState::Stale)
             || payload["state"].as_str() == Some("stale")
+            || unacted_superseded
         {
             self.expire_notice(notice_id).await;
         } else if payload["state"].as_str() == Some("acted") {
