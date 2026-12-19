@@ -17,6 +17,7 @@ import {
   resetExtensionsStore,
   useExtensionsStore,
 } from "@/stores/extensions-store"
+import { useCodexResetStore } from "@/stores/codex-reset-store"
 import { useUsageLimitsStore } from "@/stores/usage-limits-store"
 import { ComposerUsageLimits } from "./composer-usage-limits"
 import { UsageLimitsPanel } from "./usage-limits-panel"
@@ -25,6 +26,7 @@ const h = vi.hoisted(() => ({
   snapshot: vi.fn(),
   refresh: vi.fn(),
   save: vi.fn(),
+  codexReset: vi.fn(),
   info: vi.fn(),
   error: vi.fn(),
 }))
@@ -35,6 +37,7 @@ vi.mock("@/lib/api", () => ({
   usageLimitsSnapshot: h.snapshot,
   usageLimitsRefresh: h.refresh,
   usageLimitsSaveSettings: h.save,
+  usageLimitsCodexResetStatus: h.codexReset,
 }))
 vi.mock("@/lib/platform", () => ({
   subscribe: async () => () => {},
@@ -61,6 +64,7 @@ const snapshot: UsageLimitsSnapshot = {
     interval_mins: 10,
     disabled_agents: [],
     status_bar: true,
+    codex_reset_tracker: true,
   },
   reports: [
     {
@@ -124,9 +128,21 @@ describe("UsageLimitsPanel", () => {
     localStorage.clear()
     resetExtensionsStore()
     useUsageLimitsStore.setState({ snapshot: null })
+    useCodexResetStore.setState({ status: null, lang: null, loading: false })
     useUsageViewPrefs.setState({ readout: "used" })
     h.snapshot.mockResolvedValue(snapshot)
     h.refresh.mockResolvedValue(snapshot)
+    h.codexReset.mockResolvedValue({
+      state: {
+        kind: "available",
+        latest_global: null,
+        latest_banked: null,
+        next_scheduled: null,
+      },
+      fetched_at: new Date().toISOString(),
+      next_read_at: null,
+      retry_at: null,
+    })
   })
 
   it("draws a card per account and the agents without limits", async () => {
@@ -216,6 +232,198 @@ describe("UsageLimitsPanel", () => {
       expect(useUsageLimitsStore.getState().snapshot?.revision).toBe(2)
     )
     expect(h.info).not.toHaveBeenCalled()
+  })
+
+  it("shows window pacing marker, burn rate, remaining budget and early exhaustion warning", async () => {
+    const weeklyResetsAt = new Date(
+      Date.now() + 3.5 * 24 * 60 * 60_000
+    ).toISOString()
+    const pacedSnapshot: UsageLimitsSnapshot = {
+      ...snapshot,
+      reports: [
+        {
+          ...snapshot.reports[0],
+          state: {
+            kind: "available",
+            windows: [
+              {
+                id: "weekly",
+                kind: "weekly",
+                label: "Weekly",
+                scope_label: null,
+                used_percent: 80,
+                resets_at: weeklyResetsAt,
+                duration_mins: 10_080,
+                model_scope: [],
+              },
+            ],
+            balances: [],
+            reset_credits: null,
+          },
+        },
+      ],
+    }
+    h.snapshot.mockResolvedValue(pacedSnapshot)
+    h.refresh.mockResolvedValue(pacedSnapshot)
+    render(withIntl(<UsageLimitsPanel />))
+    const card = await screen.findByTestId("usage-limit-card")
+    expect(
+      within(card).getByTestId("usage-window-pace-marker")
+    ).toBeInTheDocument()
+    const pacing = within(card).getByTestId("usage-window-pacing")
+    expect(within(pacing).getByText("Burning fast")).toBeInTheDocument()
+    expect(within(pacing).getByText(/Pace .*\/day/)).toBeInTheDocument()
+    expect(within(pacing).getByText(/Avail .*\/day/)).toBeInTheDocument()
+    expect(
+      within(pacing).getByText(/Est\. runs out .* early/)
+    ).toBeInTheDocument()
+  })
+
+  it("renders the Codex public reset tracker section and inline pending callout", async () => {
+    const user = userEvent.setup()
+    const pendingAt = new Date(Date.now() + 8 * 60 * 60_000).toISOString()
+    const weeklyResetsAt = new Date(
+      Date.now() + 4 * 24 * 60 * 60_000
+    ).toISOString()
+    const withWeekly: UsageLimitsSnapshot = {
+      ...snapshot,
+      reports: [
+        {
+          ...snapshot.reports[0],
+          state: {
+            kind: "available",
+            windows: [
+              {
+                id: "weekly",
+                kind: "weekly",
+                label: "Weekly",
+                scope_label: null,
+                used_percent: 45,
+                resets_at: weeklyResetsAt,
+                duration_mins: 10_080,
+                model_scope: [],
+              },
+            ],
+            balances: [],
+            reset_credits: 1,
+          },
+        },
+      ],
+    }
+    const fetchedAt = new Date().toISOString()
+    const nextReadAt = new Date(Date.now() + 45_000).toISOString()
+    const resetStatus = {
+      state: {
+        kind: "available" as const,
+        next_scheduled: {
+          id: "sched-1",
+          kind: "reset_scheduled",
+          reset_type: "global",
+          announced_at: fetchedAt,
+          effective_at: pendingAt,
+          completed_at: null,
+          text: "Reset landing soon.",
+          translated_text: null,
+          author_name: "Tibo",
+          author_handle: "thsottiaux",
+          source_url: "https://x.com/thsottiaux/status/1",
+          detail_url: "https://didcodexreset.com/history/1",
+          schedule_state: "pending",
+          schedule_constraint: "deadline",
+          schedule_timezone: "PST",
+        },
+        latest_global: {
+          id: "glob-1",
+          kind: "reset_completed",
+          reset_type: "global",
+          announced_at: new Date(Date.now() - 2 * 60 * 60_000).toISOString(),
+          effective_at: null,
+          completed_at: null,
+          text: "Reset landed.",
+          translated_text: null,
+          author_name: "Tibo",
+          author_handle: "thsottiaux",
+          source_url: null,
+          detail_url: "https://didcodexreset.com/history/2",
+          schedule_state: null,
+          schedule_constraint: null,
+          schedule_timezone: null,
+        },
+        latest_banked: {
+          id: "bank-1",
+          kind: "reset_completed",
+          reset_type: "banked",
+          announced_at: new Date(
+            Date.now() - 5 * 24 * 60 * 60_000
+          ).toISOString(),
+          effective_at: null,
+          completed_at: null,
+          text: "Banked reset is online.",
+          translated_text: null,
+          author_name: "Tibo",
+          author_handle: "thsottiaux",
+          source_url: null,
+          detail_url: null,
+          schedule_state: null,
+          schedule_constraint: null,
+          schedule_timezone: null,
+        },
+      },
+      fetched_at: fetchedAt,
+      next_read_at: nextReadAt,
+      retry_at: null,
+    }
+    h.snapshot.mockResolvedValue(withWeekly)
+    h.refresh.mockResolvedValue(withWeekly)
+    h.codexReset.mockResolvedValue(resetStatus)
+
+    render(withIntl(<UsageLimitsPanel />))
+    const card = await screen.findByTestId("usage-limit-card")
+    const callout = await within(card).findByTestId(
+      "codex-card-scheduled-reset"
+    )
+    expect(within(callout).getByText("Before weekly reset")).toBeInTheDocument()
+    expect(within(callout).getByText("Reset landing soon.")).toBeInTheDocument()
+
+    const tracker = await screen.findByTestId("codex-reset-tracker")
+    expect(within(tracker).getByText("Reset landed.")).toBeInTheDocument()
+    expect(
+      within(tracker).getByText("Banked reset is online.")
+    ).toBeInTheDocument()
+    expect(
+      within(tracker).getByRole("link", { name: /didcodexreset\.com/i })
+    ).toHaveAttribute("href", "https://didcodexreset.com/")
+
+    // Manual refresh returning the identical cached snapshot triggers cooldown toast.
+    await user.click(
+      within(tracker).getByRole("button", {
+        name: "Refresh public reset tracker",
+      })
+    )
+    await waitFor(() =>
+      expect(h.codexReset).toHaveBeenCalledWith({ lang: "en", manual: true })
+    )
+    await waitFor(() =>
+      expect(h.info).toHaveBeenCalledWith(
+        expect.stringMatching(/Checked a moment ago\. Refresh again in \d+ s\./)
+      )
+    )
+  })
+
+  it("hides the Codex public reset tracker when disabled in settings", async () => {
+    const disabledTracker: UsageLimitsSnapshot = {
+      ...snapshot,
+      settings: { ...snapshot.settings, codex_reset_tracker: false },
+    }
+    h.snapshot.mockResolvedValue(disabledTracker)
+    h.refresh.mockResolvedValue(disabledTracker)
+    render(withIntl(<UsageLimitsPanel />))
+    await screen.findByTestId("usage-limit-card")
+    expect(screen.queryByTestId("codex-reset-tracker")).not.toBeInTheDocument()
+    expect(
+      screen.queryByTestId("codex-card-scheduled-reset")
+    ).not.toBeInTheDocument()
+    expect(h.codexReset).not.toHaveBeenCalled()
   })
 })
 

@@ -14518,7 +14518,53 @@
     "viewAllLimits": "Alle Limits anzeigen",
     "composerReset": "{window} · setzt um {time} zurück",
     "statusBarTitle": "Zusammenfassung in der Statusleiste",
-    "statusBarHint": "Zeigt die zwei am stärksten ausgelasteten Limit-Fenster."
+    "statusBarHint": "Zeigt die zwei am stärksten ausgelasteten Limit-Fenster.",
+    "codexResetTrackerTitle": "Öffentliche Codex-Resets verfolgen",
+    "codexResetTrackerHint": "Schreibgeschützter Status von didcodexreset.com (inoffiziell). Sendet niemals Zugangsdaten oder Kontodaten.",
+    "pacing": {
+      "unitDay": "Tag",
+      "unitHour": "Std.",
+      "markerTitle": "Zeit vergangen: {elapsed}% · Gleichmaß {baseline}%/{unit}",
+      "burnRateDay": "Tempo {rate}%/Tag",
+      "burnRateHour": "Tempo {rate}%/Std.",
+      "budgetPerDay": "Verfügbar {rate}%/Tag",
+      "budgetPerHour": "Verfügbar {rate}%/Std.",
+      "budgetBeforeReset": "{pct}% bis Reset übrig",
+      "projectedEarly": "Vorauss. {span} früher leer",
+      "spanDays": "{count} T",
+      "spanHours": "{count} Std.",
+      "spanMinutes": "{count} Min.",
+      "status": {
+        "exhausted": "Erschöpft",
+        "idle": "Ungenutzt",
+        "early": "Früh",
+        "relaxed": "Unter Tempo",
+        "on_track": "Im Plan",
+        "fast": "Etwas schnell",
+        "too_fast": "Zu schnell"
+      }
+    },
+    "codexReset": {
+      "title": "Öffentlicher Codex-Reset-Tracker",
+      "unofficialBadge": "Inoffiziell",
+      "statusPending": "Geplanter Reset ausstehend",
+      "statusRecentGlobal": "Globaler Reset in letzten 24 Std.",
+      "statusNonePending": "Kein Reset geplant",
+      "refresh": "Öffentlichen Reset-Tracker aktualisieren",
+      "nextScheduled": "Nächster geplanter Reset",
+      "latestGlobal": "Letzter globaler Reset",
+      "latestBanked": "Letzter gespeicherter Reset",
+      "noScheduled": "Kein kommender Reset angekündigt.",
+      "noRecord": "Noch kein Eintrag.",
+      "typeGlobal": "Global",
+      "typeBanked": "Gespeichert",
+      "details": "Details",
+      "source": "Quelle",
+      "unavailable": "Öffentliche Reset-Infos nicht geladen: {message}",
+      "disclaimer": "Öffentliche Ankündigungen sind von persönlichen 5h/7d-Fenstern getrennt. Nur schreibgeschützte Anfragen ohne Zugangsdaten.",
+      "cardTitle": "Öffentlicher Reset geplant",
+      "beforeWeeklyBadge": "Vor Wochen-Reset"
+    }
   },
   "extensions": {
     "F0": {

@@ -14518,7 +14518,53 @@
     "viewAllLimits": "すべての利用枠を見る",
     "composerReset": "{window}・{time} にリセット",
     "statusBarTitle": "ステータスバーに概要を表示",
-    "statusBarHint": "最も逼迫している 2 つの枠を表示します。"
+    "statusBarHint": "最も逼迫している 2 つの枠を表示します。",
+    "codexResetTrackerTitle": "Codex 公開リセットを追跡",
+    "codexResetTrackerHint": "didcodexreset.com（非公式）から公開リセット情報を読み取り専用で取得します。認証情報は送信しません。",
+    "pacing": {
+      "unitDay": "日",
+      "unitHour": "時間",
+      "markerTitle": "経過 {elapsed}% · 均等ペース {baseline}%/{unit}",
+      "burnRateDay": "現在 {rate}%/日",
+      "burnRateHour": "現在 {rate}%/時間",
+      "budgetPerDay": "残り {rate}%/日",
+      "budgetPerHour": "残り {rate}%/時間",
+      "budgetBeforeReset": "リセットまで計 {pct}%",
+      "projectedEarly": "{span} 早く枯渇する見込み",
+      "spanDays": "{count} 日",
+      "spanHours": "{count} 時間",
+      "spanMinutes": "{count} 分",
+      "status": {
+        "exhausted": "枯渇",
+        "idle": "未使用",
+        "early": "開始直後",
+        "relaxed": "余裕あり",
+        "on_track": "適正",
+        "fast": "やや速い",
+        "too_fast": "速すぎ"
+      }
+    },
+    "codexReset": {
+      "title": "Codex 公開リセット追跡",
+      "unofficialBadge": "非公式",
+      "statusPending": "予定リセットあり",
+      "statusRecentGlobal": "24時間以内に全体リセット",
+      "statusNonePending": "新しい予定なし",
+      "refresh": "公開リセット情報を更新",
+      "nextScheduled": "次回の予定",
+      "latestGlobal": "前回の全体リセット",
+      "latestBanked": "前回のリセット権",
+      "noScheduled": "公開されているリセット予定はありません。",
+      "noRecord": "記録はまだありません。",
+      "typeGlobal": "全体",
+      "typeBanked": "リセット権",
+      "details": "詳細",
+      "source": "出典",
+      "unavailable": "公開リセット情報を取得できませんでした: {message}",
+      "disclaimer": "公開お知らせは個人の 5h/7d 枠とは異なります。認証情報を送らない読み取り専用リクエストです。",
+      "cardTitle": "公開リセット予定",
+      "beforeWeeklyBadge": "週次リセットより前"
+    }
   },
   "extensions": {
     "F0": {

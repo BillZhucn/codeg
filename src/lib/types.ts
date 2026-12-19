@@ -5906,6 +5906,48 @@ export interface UsageLimitsSettings {
   disabled_agents: AgentType[]
   /** The tightest windows in the status bar. */
   status_bar: boolean
+  /** Fetch public Codex reset announcements from didcodexreset.com. */
+  codex_reset_tracker: boolean
+}
+
+export interface CodexResetRecord {
+  id: string
+  kind: string
+  reset_type: string | null
+  announced_at: string | null
+  effective_at: string | null
+  completed_at: string | null
+  text: string
+  translated_text: string | null
+  author_name: string | null
+  author_handle: string | null
+  source_url: string | null
+  detail_url: string | null
+  schedule_state: string | null
+  schedule_constraint: string | null
+  schedule_timezone: string | null
+}
+
+export interface CodexResetSnapshotData {
+  latest_global: CodexResetRecord | null
+  latest_banked: CodexResetRecord | null
+  next_scheduled: CodexResetRecord | null
+}
+
+export type CodexResetState =
+  | ({ kind: "available" } & CodexResetSnapshotData)
+  | {
+      kind: "unavailable"
+      message: string
+      last: CodexResetSnapshotData | null
+    }
+  | { kind: "disabled" }
+
+export interface CodexResetStatus {
+  state: CodexResetState
+  fetched_at: string | null
+  next_read_at: string | null
+  retry_at: string | null
 }
 
 export interface UsageLimitsSnapshot {

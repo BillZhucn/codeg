@@ -315,6 +315,9 @@ pub struct UsageLimitsSettings {
     /// The tightest windows in the status bar (plan §9.2). While it shows,
     /// it is someone looking: the figures refresh as on the page.
     pub status_bar: bool,
+    /// Fetch public Codex reset announcements from didcodexreset.com (keyless,
+    /// read-only, never sends credentials).
+    pub codex_reset_tracker: bool,
 }
 
 impl Default for UsageLimitsSettings {
@@ -324,6 +327,7 @@ impl Default for UsageLimitsSettings {
             interval_mins: 10,
             disabled_agents: Vec::new(),
             status_bar: true,
+            codex_reset_tracker: true,
         }
     }
 }

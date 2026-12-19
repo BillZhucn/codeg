@@ -76,6 +76,7 @@ function snapshotWith(statusBar: boolean): UsageLimitsSnapshot {
       interval_mins: 10,
       disabled_agents: [],
       status_bar: statusBar,
+      codex_reset_tracker: true,
     },
     reports: [
       report("codex:1", "codex", [win("five_hour", 92), win("weekly", 41)]),

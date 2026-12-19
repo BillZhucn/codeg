@@ -14518,7 +14518,53 @@
     "viewAllLimits": "Ver todos os limites",
     "composerReset": "{window} · redefine às {time}",
     "statusBarTitle": "Mostrar um resumo na barra de status",
-    "statusBarHint": "Mostra as duas janelas de limite mais apertadas."
+    "statusBarHint": "Mostra as duas janelas de limite mais apertadas.",
+    "codexResetTrackerTitle": "Acompanhar resets públicos do Codex",
+    "codexResetTrackerHint": "Status somente leitura de didcodexreset.com (não oficial). Nunca envia credenciais nem dados da conta.",
+    "pacing": {
+      "unitDay": "dia",
+      "unitHour": "h",
+      "markerTitle": "Tempo decorrido: {elapsed}% · ritmo uniforme {baseline}%/{unit}",
+      "burnRateDay": "Ritmo {rate}%/dia",
+      "burnRateHour": "Ritmo {rate}%/h",
+      "budgetPerDay": "Disp. {rate}%/dia",
+      "budgetPerHour": "Disp. {rate}%/h",
+      "budgetBeforeReset": "{pct}% restante antes do reset",
+      "projectedEarly": "Prev. esgotar {span} antes",
+      "spanDays": "{count} d",
+      "spanHours": "{count} h",
+      "spanMinutes": "{count} min",
+      "status": {
+        "exhausted": "Esgotado",
+        "idle": "Sem uso",
+        "early": "Início",
+        "relaxed": "Folgado",
+        "on_track": "No ritmo",
+        "fast": "Um pouco rápido",
+        "too_fast": "Rápido demais"
+      }
+    },
+    "codexReset": {
+      "title": "Rastreador público de resets do Codex",
+      "unofficialBadge": "Não oficial",
+      "statusPending": "Reset agendado pendente",
+      "statusRecentGlobal": "Reset global nas últimas 24h",
+      "statusNonePending": "Sem novo agendamento",
+      "refresh": "Atualizar rastreador público",
+      "nextScheduled": "Próximo agendado",
+      "latestGlobal": "Último reset global",
+      "latestBanked": "Último reset guardado",
+      "noScheduled": "Nenhum próximo reset anunciado.",
+      "noRecord": "Sem registros ainda.",
+      "typeGlobal": "Global",
+      "typeBanked": "Guardado",
+      "details": "Detalhes",
+      "source": "Fonte",
+      "unavailable": "Falha ao carregar infos públicas de reset: {message}",
+      "disclaimer": "Anúncios públicos são distintos das suas janelas 5h/7d. Apenas requisições de leitura sem enviar credenciais.",
+      "cardTitle": "Reset público agendado",
+      "beforeWeeklyBadge": "Antes do reset semanal"
+    }
   },
   "extensions": {
     "F0": {

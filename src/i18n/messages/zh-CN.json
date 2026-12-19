@@ -14518,7 +14518,53 @@
     "viewAllLimits": "查看全部额度",
     "composerReset": "{window} · {time} 重置",
     "statusBarTitle": "在状态栏显示摘要",
-    "statusBarHint": "显示最紧张的两个额度窗口。"
+    "statusBarHint": "显示最紧张的两个额度窗口。",
+    "codexResetTrackerTitle": "追踪 Codex 公开重置公告",
+    "codexResetTrackerHint": "从 didcodexreset.com（非官方）只读获取公开重置信息，不发送任何凭证或账号数据。",
+    "pacing": {
+      "unitDay": "天",
+      "unitHour": "时",
+      "markerTitle": "时间已过 {elapsed}% · 匀速基准 {baseline}%/{unit}",
+      "burnRateDay": "当前 {rate}%/天",
+      "burnRateHour": "当前 {rate}%/时",
+      "budgetPerDay": "每天可用 {rate}%",
+      "budgetPerHour": "每小时可用 {rate}%",
+      "budgetBeforeReset": "重置前共可用 {pct}%",
+      "projectedEarly": "预计提前 {span} 耗尽",
+      "spanDays": "{count} 天",
+      "spanHours": "{count} 小时",
+      "spanMinutes": "{count} 分钟",
+      "status": {
+        "exhausted": "已耗尽",
+        "idle": "未消耗",
+        "early": "刚重置",
+        "relaxed": "宽裕",
+        "on_track": "正常",
+        "fast": "偏快",
+        "too_fast": "过快"
+      }
+    },
+    "codexReset": {
+      "title": "Codex 公开重置追踪",
+      "unofficialBadge": "非官方",
+      "statusPending": "有待生效排期",
+      "statusRecentGlobal": "24h 内有全局重置",
+      "statusNonePending": "暂无新排期",
+      "refresh": "刷新公开重置信息",
+      "nextScheduled": "下次排期",
+      "latestGlobal": "上次全局重置",
+      "latestBanked": "上次重置卡",
+      "noScheduled": "暂无待生效的公开重置排期。",
+      "noRecord": "暂无记录。",
+      "typeGlobal": "全局",
+      "typeBanked": "重置卡",
+      "details": "详情",
+      "source": "原文",
+      "unavailable": "获取公开重置信息失败：{message}",
+      "disclaimer": "公开公告不等同于个人 5h/7d 窗口；仅发起公开只读请求，不发送任何账号凭证。",
+      "cardTitle": "公开重置排期",
+      "beforeWeeklyBadge": "早于本周重置"
+    }
   },
   "extensions": {
     "F0": {

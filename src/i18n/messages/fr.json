@@ -14518,7 +14518,53 @@
     "viewAllLimits": "Voir toutes les limites",
     "composerReset": "{window} · réinitialisation à {time}",
     "statusBarTitle": "Afficher un résumé dans la barre d’état",
-    "statusBarHint": "Affiche les deux fenêtres de limite les plus tendues."
+    "statusBarHint": "Affiche les deux fenêtres de limite les plus tendues.",
+    "codexResetTrackerTitle": "Suivre les resets publics de Codex",
+    "codexResetTrackerHint": "Statut en lecture seule depuis didcodexreset.com (non officiel). N'envoie jamais d'identifiants.",
+    "pacing": {
+      "unitDay": "j",
+      "unitHour": "h",
+      "markerTitle": "Temps écoulé : {elapsed}% · rythme régulier {baseline}%/{unit}",
+      "burnRateDay": "Rythme {rate}%/j",
+      "burnRateHour": "Rythme {rate}%/h",
+      "budgetPerDay": "Dispo {rate}%/j",
+      "budgetPerHour": "Dispo {rate}%/h",
+      "budgetBeforeReset": "{pct}% restant avant reset",
+      "projectedEarly": "Épuisement prévu {span} plus tôt",
+      "spanDays": "{count} j",
+      "spanHours": "{count} h",
+      "spanMinutes": "{count} min",
+      "status": {
+        "exhausted": "Épuisé",
+        "idle": "Inutilisé",
+        "early": "Début",
+        "relaxed": "En avance",
+        "on_track": "Dans le rythme",
+        "fast": "Un peu rapide",
+        "too_fast": "Trop rapide"
+      }
+    },
+    "codexReset": {
+      "title": "Suivi public des resets Codex",
+      "unofficialBadge": "Non officiel",
+      "statusPending": "Reset programmé en attente",
+      "statusRecentGlobal": "Reset global sous 24h",
+      "statusNonePending": "Aucun reset prévu",
+      "refresh": "Actualiser le suivi public",
+      "nextScheduled": "Prochain programmé",
+      "latestGlobal": "Dernier reset global",
+      "latestBanked": "Dernier reset stocké",
+      "noScheduled": "Aucun prochain reset annoncé.",
+      "noRecord": "Aucun enregistrement.",
+      "typeGlobal": "Global",
+      "typeBanked": "Stocké",
+      "details": "Détails",
+      "source": "Source",
+      "unavailable": "Impossible de charger les infos publiques : {message}",
+      "disclaimer": "Les annonces publiques diffèrent de vos fenêtres 5h/7d personnelles. Requêtes en lecture seule sans identifiants.",
+      "cardTitle": "Reset public programmé",
+      "beforeWeeklyBadge": "Avant le reset hebdomadaire"
+    }
   },
   "extensions": {
     "F0": {
