@@ -1276,4 +1276,49 @@ describe("PermissionDialog", () => {
     ).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Copied" })).toBeNull()
   })
+
+  it("contains and clamps long permission option labels without horizontal overflow", () => {
+    const onRespond = vi.fn()
+    const longLabel =
+      "Yes, and don't ask again for commands that start with `& $env:LOCALAPPDATA\\Microsoft\\WindowsApps\\pwsh.exe -NoLogo -NoProfile -NonInteractive -Command { ... }`"
+    const permission: PendingPermission = {
+      request_id: "req-long-option",
+      tool_call: { title: "Run command", kind: "execute" },
+      options: [
+        { option_id: "allow-once", name: "Yes, proceed", kind: "allow_once" },
+        {
+          option_id: "allow-prefix",
+          name: longLabel,
+          kind: "allow_always",
+        },
+        {
+          option_id: "reject",
+          name: "No, and tell Codex what to do differently",
+          kind: "reject_once",
+        },
+      ],
+    }
+
+    renderWithIntl(
+      <PermissionDialog permission={permission} onRespond={onRespond} />
+    )
+
+    const button = screen.getByRole("button", { name: longLabel })
+    expect(button).toHaveClass(
+      "max-w-full",
+      "min-w-0",
+      "shrink",
+      "rounded-2xl",
+      "whitespace-normal",
+      "[overflow-wrap:anywhere]"
+    )
+    expect(button).not.toHaveClass("shrink-0", "whitespace-nowrap")
+    expect(button).toHaveAttribute("title", longLabel)
+
+    const labelSpan = button.querySelector("span")!
+    expect(labelSpan).toHaveClass("min-w-0", "line-clamp-3")
+
+    fireEvent.click(button)
+    expect(onRespond).toHaveBeenCalledWith("req-long-option", "allow-prefix")
+  })
 })

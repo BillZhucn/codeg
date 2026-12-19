@@ -406,14 +406,16 @@ export function PermissionDialog({
               more informative than the boilerplate subtitle it replaces, and
               the only place codex-acp ≥1.7.0 still carries it. Wraps rather
               than truncating: this is the sentence the decision rests on. */}
-          <p className="text-xs text-muted-foreground">
+          <p className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">
             {parsed.reason ??
               (networkHost
                 ? t("networkQuestion")
                 : (distinctInputNote ?? t("subtitle")))}
           </p>
           {(parsed.reason || networkHost) && distinctInputNote && (
-            <p className="text-xs text-muted-foreground">{distinctInputNote}</p>
+            <p className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+              {distinctInputNote}
+            </p>
           )}
           {autoReview && (
             <div className="flex items-center gap-1.5 text-2xs text-amber-600 dark:text-amber-400">
@@ -717,7 +719,7 @@ export function PermissionDialog({
                   <div key={opt.option_id} className="space-y-1">
                     {/* Names the button, since only some options carry a list
                         (claude tags the always-allow one alone). */}
-                    <div className="text-xs font-medium text-foreground/90">
+                    <div className="min-w-0 text-xs font-medium text-foreground/90 [overflow-wrap:anywhere]">
                       {opt.name}
                     </div>
                     {changes.map((change, index) => (
@@ -738,7 +740,7 @@ export function PermissionDialog({
                             {t(CHANGE_SCOPE_LABEL_KEYS[change.scope])}
                           </Badge>
                         )}
-                        <span className="min-w-0 break-words text-foreground/90">
+                        <span className="min-w-0 break-words [overflow-wrap:anywhere] text-foreground/90">
                           {change.description}
                         </span>
                       </div>
@@ -763,7 +765,7 @@ export function PermissionDialog({
                 return (
                   <Button
                     key={item.rule}
-                    className="h-6 max-w-full px-2 font-mono text-3xs"
+                    className="h-6 max-w-full min-w-0 shrink px-2 font-mono text-3xs"
                     disabled={savingRule}
                     onClick={() =>
                       setRuleState({
@@ -919,7 +921,7 @@ export function PermissionDialog({
           options first — so all that is left is the emphasis, which today puts
           the single filled button on "Allow". Inverting it keeps every option
           one click away while making the decline the one the eye lands on. */}
-      <div className="mt-3 flex flex-wrap gap-2">
+      <div className="mt-3 flex min-w-0 flex-wrap gap-2">
         {options.map((opt) => {
           const isReject = opt.kind.startsWith("reject")
           const preferReject = parsed.defaultToNo || Boolean(highRiskGuard)
@@ -928,11 +930,12 @@ export function PermissionDialog({
             <Button
               key={opt.option_id}
               variant={emphasized ? "default" : "outline"}
-              className="h-auto min-h-9 whitespace-normal break-words text-left"
+              className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
               disabled={savingRule}
+              title={opt.name}
               onClick={() => onRespond(permission.request_id, opt.option_id)}
             >
-              {opt.name}
+              <span className="min-w-0 line-clamp-3">{opt.name}</span>
             </Button>
           )
         })}
@@ -943,7 +946,7 @@ export function PermissionDialog({
             <>
               {connectionId ? (
                 <Button
-                  className="h-auto min-h-9"
+                  className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
                   disabled={savingRule}
                   onClick={() =>
                     handleSaveRule(allowOption.option_id, {
@@ -961,7 +964,7 @@ export function PermissionDialog({
               ) : null}
               {workspacePath ? (
                 <Button
-                  className="h-auto min-h-9"
+                  className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
                   disabled={savingRule}
                   onClick={() =>
                     handleSaveRule(allowOption.option_id, {
@@ -981,7 +984,7 @@ export function PermissionDialog({
           )}
         {canSaveAntigravityRule && (
           <Button
-            className="h-auto min-h-9 gap-1.5"
+            className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start gap-1.5 rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
             disabled={savingRule}
             onClick={() =>
               setRuleState({
