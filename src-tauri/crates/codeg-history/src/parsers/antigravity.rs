@@ -1086,37 +1086,44 @@ struct ParsedPeerRow {
     status_detail: Option<String>,
 }
 
+fn clean_markdown_table_cell(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+        if !inner.contains('`') {
+            return inner.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 fn split_markdown_table_cells(line: &str) -> Option<Vec<String>> {
     let trimmed = line.trim();
     if !trimmed.contains('|') {
         return None;
     }
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or_else(|| trimmed.strip_prefix('|').unwrap_or(trimmed));
+    let without_leading = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = if without_leading.ends_with("\\|") {
+        without_leading
+    } else {
+        without_leading.strip_suffix('|').unwrap_or(without_leading)
+    };
     let mut cells = Vec::new();
     let mut current = String::new();
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            current.push('|');
+            chars.next();
             continue;
         }
         if ch == '|' {
-            cells.push(current.trim().trim_matches('`').trim().to_string());
+            cells.push(clean_markdown_table_cell(&current));
             current.clear();
             continue;
         }
         current.push(ch);
     }
-    cells.push(current.trim().trim_matches('`').trim().to_string());
+    cells.push(clean_markdown_table_cell(&current));
     (!cells.is_empty()).then_some(cells)
 }
 
@@ -10207,8 +10214,8 @@ mod tests {
              | Role | Subagent Type | Conversation ID | Owned Files | Status |\n\
              | :--- | :--- | :--- | :--- | :--- |\n\
              | Spec Miner | `teamwork_spec_miner` | `fe817cf9-15fa-437e-ad94-c3f83cae2c20` | `SPEC.md` | Idle (Stage 1 PASS) |\n\
-             | Report Author | `teamwork_implementer` | `4c686651-01a8-4870-98e2-c19692a90400` | `01-report.md` | In Progress |\n\
-             | Gate 1 Verifier | `teamwork_test_writer` | `67f67da4-34f3-4911-8e8d-4e646ab2fe71` | `GATE_RESULT.md` | Idle (Gate 1 PASS) |\n",
+             | Report Author | `teamwork_implementer` | `4c686651-01a8-4870-98e2-c19692a90400` | `D:\\Git\\pup\\01-report.md` | In Progress |\n\
+             | Gate 1 Verifier | `teamwork_test_writer` | `67f67da4-34f3-4911-8e8d-4e646ab2fe71` | `GATE_RESULT.md`, `C:\\repo\\notes\\a\\|b.md` | Idle (Gate 1 PASS) |\n",
         )
         .unwrap();
         std::fs::write(
@@ -10251,6 +10258,14 @@ mod tests {
         );
         assert_eq!(run.members[3].step_count, 125);
         assert_eq!(run.members[3].owned_files.as_deref(), Some("SPEC.md"));
+        assert_eq!(
+            run.members[4].owned_files.as_deref(),
+            Some("D:\\Git\\pup\\01-report.md")
+        );
+        assert_eq!(
+            run.members[5].owned_files.as_deref(),
+            Some("`GATE_RESULT.md`, `C:\\repo\\notes\\a|b.md`")
+        );
         assert_eq!(run.members[5].conversation_id, verifier);
 
         let full = read_antigravity_teamwork_board(dir.path(), root, true)
