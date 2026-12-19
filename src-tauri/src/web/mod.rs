@@ -55,7 +55,12 @@ fn normalize_web_service_host(raw: &str) -> Option<&'static str> {
         .find(|candidate| *candidate == raw)
 }
 
+#[derive(Clone)]
 pub struct WebServerState {
+    inner: Arc<WebServerStateInner>,
+}
+
+struct WebServerStateInner {
     handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Coordinates shutdown of live WebSocket handlers. Sticky flag +
@@ -63,7 +68,7 @@ pub struct WebServerState {
     /// handshake completing during the stop window also exits without
     /// leaking an orphan task. Reused across stop→start cycles via
     /// `reset()` at the start of every successful bind.
-    pub(crate) shutdown_signal: Arc<ShutdownSignal>,
+    shutdown_signal: Arc<ShutdownSignal>,
     port: AtomicU16,
     token: Mutex<String>,
     /// Address the listener is bound to (`0.0.0.0` for a wildcard bind).
@@ -82,20 +87,22 @@ impl Default for WebServerState {
 impl WebServerState {
     pub fn new() -> Self {
         Self {
-            handle: Mutex::new(None),
-            shutdown_tx: Mutex::new(None),
-            shutdown_signal: Arc::new(ShutdownSignal::new()),
-            port: AtomicU16::new(0),
-            token: Mutex::new(String::new()),
-            host: Mutex::new("0.0.0.0".to_string()),
-            running: std::sync::atomic::AtomicBool::new(false),
+            inner: Arc::new(WebServerStateInner {
+                handle: Mutex::new(None),
+                shutdown_tx: Mutex::new(None),
+                shutdown_signal: Arc::new(ShutdownSignal::new()),
+                port: AtomicU16::new(0),
+                token: Mutex::new(String::new()),
+                host: Mutex::new("0.0.0.0".to_string()),
+                running: std::sync::atomic::AtomicBool::new(false),
+            }),
         }
     }
 
     /// Handle to the shutdown coordinator. Exposed so binaries / external
     /// callers (e.g. `codeg-server`) can pass it to `build_router`.
     pub fn shutdown_signal(&self) -> Arc<ShutdownSignal> {
-        self.shutdown_signal.clone()
+        self.inner.shutdown_signal.clone()
     }
 
     /// Mark the server as running from outside the Tauri command path.
@@ -106,17 +113,17 @@ impl WebServerState {
     /// owns the serve task itself, not this state. `stop_web_server`
     /// uses that absence to detect web mode and reject the call.
     pub fn mark_externally_running(&self, host: String, port: u16, token: String) {
-        self.port.store(port, Ordering::Relaxed);
-        *self.token.lock().unwrap() = token;
-        *self.host.lock().unwrap() = host;
-        self.running.store(true, Ordering::Release);
+        *self.inner.token.lock().unwrap() = token;
+        *self.inner.host.lock().unwrap() = host;
+        self.inner.port.store(port, Ordering::Release);
+        self.inner.running.store(true, Ordering::Release);
     }
 
     /// True when the serve task is owned externally (e.g. by `codeg-server`
     /// `axum::serve` in standalone mode), in which case stop/start through
     /// this state must be a no-op.
     pub fn is_externally_managed(&self) -> bool {
-        self.handle.lock().unwrap().is_none() && self.running.load(Ordering::Acquire)
+        self.inner.handle.lock().unwrap().is_none() && self.inner.running.load(Ordering::Acquire)
     }
 }
 
@@ -628,7 +635,7 @@ pub(crate) async fn do_start_web_server_with_state(
     host: Option<String>,
     token: Option<String>,
 ) -> Result<WebServerInfo, AppCommandError> {
-    let ws = &app_state.web_server_state;
+    let ws = &app_state.web_server_state.inner;
 
     // Atomically claim the running flag; concurrent starts see AlreadyExists.
     ws.running
@@ -695,6 +702,10 @@ pub(crate) async fn do_start_web_server_with_state(
     tracing::info!("[WEB] Starting web server on {}", addr);
     configure_browser_bridge(&advertised_host, actual_port);
 
+    *ws.token.lock().unwrap() = token.clone();
+    *ws.host.lock().unwrap() = advertised_host.clone();
+    ws.port.store(actual_port, Ordering::Release);
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
         let serve = axum::serve(listener, router).with_graceful_shutdown(async move {
@@ -707,9 +718,6 @@ pub(crate) async fn do_start_web_server_with_state(
 
     *ws.handle.lock().unwrap() = Some(handle);
     *ws.shutdown_tx.lock().unwrap() = Some(shutdown_tx);
-    ws.port.store(actual_port, Ordering::Relaxed);
-    *ws.token.lock().unwrap() = token.clone();
-    *ws.host.lock().unwrap() = advertised_host.clone();
     // running already true from compare_exchange; disarm guard so it doesn't flip back.
     guard.disarm();
 
@@ -771,16 +779,17 @@ pub fn describe_ports(ports: &[u16]) -> String {
 }
 
 pub(crate) async fn do_stop_web_server(state: &WebServerState) {
+    let inner = &state.inner;
     // The bridge listeners belong to this web service: no API, no grants.
     browser_bridge::configure(None);
-    let handle_opt = state.handle.lock().unwrap().take();
-    let shutdown_tx = state.shutdown_tx.lock().unwrap().take();
+    let handle_opt = inner.handle.lock().unwrap().take();
+    let shutdown_tx = inner.shutdown_tx.lock().unwrap().take();
 
     // Trigger first: sticky flag means any handshake completing during
     // the stop window also exits, not just currently-waiting handlers.
     // Without this, hyper's graceful drain would wait for live WS
     // connections and we'd always fall through to the abort branch.
-    state.shutdown_signal.trigger();
+    inner.shutdown_signal.trigger();
 
     // Signal graceful shutdown so axum stops accepting new connections
     // and drops the listening socket once the serve future resolves.
@@ -803,20 +812,24 @@ pub(crate) async fn do_stop_web_server(state: &WebServerState) {
 
     // Only release the running flag after the listener is guaranteed dropped,
     // so a concurrent start() cannot race into a bind() while the old socket lingers.
-    state.port.store(0, Ordering::Relaxed);
-    *state.token.lock().unwrap() = String::new();
-    *state.host.lock().unwrap() = "0.0.0.0".to_string();
-    state.running.store(false, Ordering::Release);
+    inner.port.store(0, Ordering::Release);
+    *inner.token.lock().unwrap() = String::new();
+    *inner.host.lock().unwrap() = "0.0.0.0".to_string();
+    inner.running.store(false, Ordering::Release);
     tracing::info!("[WEB] Web server stopped");
 }
 
 pub(crate) fn do_get_web_server_status(state: &WebServerState) -> Option<WebServerInfo> {
-    if !state.running.load(Ordering::Relaxed) {
+    let inner = &state.inner;
+    if !inner.running.load(Ordering::Acquire) {
         return None;
     }
-    let port = state.port.load(Ordering::Relaxed);
-    let host = state.host.lock().unwrap().clone();
-    let token = state.token.lock().unwrap().clone();
+    let port = inner.port.load(Ordering::Acquire);
+    if port == 0 {
+        return None;
+    }
+    let host = inner.host.lock().unwrap().clone();
+    let token = inner.token.lock().unwrap().clone();
     let addresses = addresses_for_bind(&host, port);
     Some(WebServerInfo {
         port,
@@ -854,7 +867,7 @@ pub(crate) async fn do_start_web_server_tauri(
     // signal, all of them the web service's alone.
     use tauri::Manager;
 
-    let ws = state;
+    let ws = &state.inner;
 
     // Atomically claim the running flag; concurrent starts see AlreadyExists.
     ws.running
@@ -921,6 +934,10 @@ pub(crate) async fn do_start_web_server_tauri(
     tracing::info!("[WEB] Starting web server on {}", addr);
     configure_browser_bridge(&advertised_host, actual_port);
 
+    *ws.token.lock().unwrap() = token.clone();
+    *ws.host.lock().unwrap() = advertised_host.clone();
+    ws.port.store(actual_port, Ordering::Release);
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
         let serve = axum::serve(listener, router).with_graceful_shutdown(async move {
@@ -933,9 +950,6 @@ pub(crate) async fn do_start_web_server_tauri(
 
     *ws.handle.lock().unwrap() = Some(handle);
     *ws.shutdown_tx.lock().unwrap() = Some(shutdown_tx);
-    ws.port.store(actual_port, Ordering::Relaxed);
-    *ws.token.lock().unwrap() = token.clone();
-    *ws.host.lock().unwrap() = advertised_host.clone();
     // running already true from compare_exchange; disarm guard so it doesn't flip back.
     guard.disarm();
     // One place for every desktop start: the Settings command, the status-bar
@@ -1290,5 +1304,21 @@ mod web_service_host_tests {
         let saved = load_web_service_config(&db.conn).await.unwrap();
         assert_eq!(saved.host.as_deref(), Some("127.0.0.1"));
         assert_eq!(saved.port, Some(3081));
+    }
+
+    #[tokio::test]
+    async fn cloned_web_server_state_shares_live_status_and_stop() {
+        let primary = super::WebServerState::new();
+        let shared = primary.clone();
+        assert!(super::do_get_web_server_status(&shared).is_none());
+
+        primary.mark_externally_running("127.0.0.1".into(), 3080, "shared-token".into());
+        let status = super::do_get_web_server_status(&shared).expect("shared handle sees listener");
+        assert_eq!(status.port, 3080);
+        assert_eq!(status.bind_host, "127.0.0.1");
+        assert_eq!(status.token, "shared-token");
+
+        super::do_stop_web_server(&shared).await;
+        assert!(super::do_get_web_server_status(&primary).is_none());
     }
 }

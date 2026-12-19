@@ -147,7 +147,12 @@ fn desktop_app_state(app: &tauri::AppHandle) -> AppState {
         data_dir: crate::paths::resolve_effective_data_dir(
             &app.path().app_data_dir().unwrap_or_default(),
         ),
-        web_server_state: super::WebServerState::new(), // placeholder; not used by handlers
+        // Share the desktop's live listener state so served direct-access
+        // browsers see the active port, bindHost and addresses, and can stop it.
+        web_server_state: app
+            .state::<super::WebServerState>()
+            .inner()
+            .clone(),
         // Reuse the manager Tauri registered and started, NOT a fresh one: a
         // fresh `ChatChannelManager` has an empty channel registry, so every
         // handler that renames a bound chat thread (`update_conversation_title`,

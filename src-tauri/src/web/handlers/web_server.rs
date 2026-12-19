@@ -108,11 +108,8 @@ pub async fn start_web_server(
 ) -> Result<Json<Value>, AppCommandError> {
     // In web mode, the server is already running (this handler itself is served by it).
     // This endpoint is mainly useful in Tauri mode. Return current status as a noop.
-    let ws = &state.web_server_state;
-    if ws.running.load(std::sync::atomic::Ordering::Relaxed) {
-        if let Some(info) = do_get_web_server_status(ws) {
-            return answer::<WebServerInfo>(&info, is_device(&auth));
-        }
+    if let Some(info) = do_get_web_server_status(&state.web_server_state) {
+        return answer::<WebServerInfo>(&info, is_device(&auth));
     }
     Err(AppCommandError::new(
         crate::app_error::AppErrorCode::InvalidInput,
@@ -138,6 +135,11 @@ pub async fn stop_web_server(
     // stopping may take this very request's connection with it.
     remember_web_service_running(&state.db.conn, false).await;
     do_stop_web_server(&state.web_server_state).await;
+    crate::web::event_bridge::emit_event(
+        &state.emitter,
+        crate::web::event_bridge::WEB_SERVICE_STATUS_CHANGED_EVENT,
+        crate::web::event_bridge::WebServiceStatusChanged { running: false },
+    );
     Ok(Json(()))
 }
 
