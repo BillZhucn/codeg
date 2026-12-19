@@ -7595,6 +7595,93 @@ export interface AddAntigravityPermissionRuleResult {
   affected_sessions: number
 }
 
+export type AntigravityRuleLabelKind =
+  | "subcommand"
+  | "command"
+  | "exact"
+  | "mcp_tool"
+  | "mcp_server"
+  | "file"
+  | "directory"
+  | "url"
+  | "url_host"
+
+export type AntigravityRuleRiskLevel = "safe" | "broad"
+
+export type AntigravityRuleUnavailableReason =
+  | "compound_or_metachar_command"
+  | "typographic_quotes"
+  | "broad_interpreter_only"
+  | "unsupported_tool_type"
+  | "high_risk_guarded"
+
+export type AntigravityRuleMismatchReason =
+  | "invalid_syntax"
+  | "strict_single_blocked_by_metachars"
+  | "strict_single_blocked_by_typographic_quotes"
+  | "overridden_by_high_risk_guard"
+  | "action_mismatch"
+  | "pattern_mismatch"
+
+export type AntigravityRuleBroadWarning =
+  | "wildcard_command"
+  | "broad_executable"
+  | "broad_subcommand"
+  | "root_or_drive_path"
+  | "all_mcp_tools"
+
+export type AntigravityRuleScopeExplanationKind =
+  | "command_subcommand_strict"
+  | "command_exact_strict"
+  | "command_whole_strict"
+  | "command_broad_segment"
+  | "command_wildcard"
+  | "command_regex"
+  | "mcp_tool"
+  | "mcp_server"
+  | "mcp_all"
+  | "read_file_exact"
+  | "read_file_directory"
+  | "read_file_glob"
+  | "write_file_exact"
+  | "write_file_directory"
+  | "write_file_glob"
+  | "url_exact"
+  | "url_host"
+  | "url_pattern"
+
+export interface AntigravityRuleSuggestionItem {
+  rule: string
+  label_kind: AntigravityRuleLabelKind
+  risk_level: AntigravityRuleRiskLevel
+  explanation_kind: AntigravityRuleScopeExplanationKind
+  explanation_arg: string
+}
+
+export interface AntigravityRuleValidationResult {
+  syntax_valid: boolean
+  matches_current: boolean
+  mismatch_reason: AntigravityRuleMismatchReason | null
+  broad_warning: AntigravityRuleBroadWarning | null
+  explanation_kind: AntigravityRuleScopeExplanationKind | null
+  explanation_arg: string | null
+}
+
+export interface AntigravityRuleCompletionContext {
+  command_tokens: string[]
+  file_paths: string[]
+  mcp_server: string | null
+  mcp_tool: string | null
+  url_host: string | null
+}
+
+export interface AntigravityRuleInspection {
+  suggestions: AntigravityRuleSuggestionItem[]
+  unavailable_reason: AntigravityRuleUnavailableReason | null
+  validation: AntigravityRuleValidationResult | null
+  completion_context: AntigravityRuleCompletionContext
+}
+
 /** Result of probing `cursor-agent status --format json` (auth card). */
 export interface CursorAuthStatus {
   installed: boolean

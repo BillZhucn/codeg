@@ -3,7 +3,9 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import {
+  AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronRight,
   Copy,
   ShieldAlert,
@@ -19,6 +21,7 @@ import {
   KeyRound,
   Loader2,
   MessageSquareText,
+  XCircle,
 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -36,7 +39,17 @@ import { CodeBlock } from "@/components/ai-elements/code-block"
 import { UnifiedDiffPreview } from "@/components/diff/unified-diff-preview"
 import { MessageResponse } from "@/components/ai-elements/message"
 import type { PendingPermission } from "@/contexts/acp-connections-context"
-import { acpAntigravityAddPermissionRule } from "@/lib/api"
+import {
+  acpAntigravityAddPermissionRule,
+  acpAntigravityInspectPermissionRules,
+} from "@/lib/api"
+import {
+  dismissAntigravityRulePromotion,
+  getAntigravityRuleApprovalCount,
+  markAntigravityRulePromoted,
+  recordManualAntigravityApproval,
+  shouldProactivelySuggestRule,
+} from "@/lib/antigravity-rule-frequency"
 import { toErrorMessage } from "@/lib/app-error"
 import { copyTextToClipboard } from "@/lib/utils"
 import {
@@ -54,7 +67,83 @@ import type {
   AgentType,
   AntigravityPermissionBucket,
   AntigravityPermissionScope,
+  AntigravityRuleInspection,
+  AntigravityRuleLabelKind,
+  AntigravityRuleRiskLevel,
+  AntigravityRuleScopeExplanationKind,
 } from "@/lib/types"
+
+const RULE_ACTION_PREFIXES = [
+  "command(",
+  "mcp(",
+  "read_file(",
+  "write_file(",
+  "read_url(",
+  "execute_url(",
+  "download_url(",
+] as const
+
+interface NormalizedRuleSuggestion {
+  rule: string
+  labelKind: AntigravityRuleLabelKind
+  riskLevel: AntigravityRuleRiskLevel
+  explanationKind: AntigravityRuleScopeExplanationKind | null
+  explanationArg: string | null
+}
+
+function isBroadLocalLabel(labelKind: AntigravityRuleLabelKind): boolean {
+  return (
+    labelKind === "command" ||
+    labelKind === "mcp_server" ||
+    labelKind === "directory" ||
+    labelKind === "url_host"
+  )
+}
+
+function buildRuleCompletions(
+  draft: string,
+  ctx: AntigravityRuleInspection["completion_context"] | null
+): string[] {
+  const candidates: string[] = [...RULE_ACTION_PREFIXES]
+  if (ctx?.mcp_server) {
+    if (ctx.mcp_tool) {
+      candidates.unshift(`mcp(${ctx.mcp_server}/${ctx.mcp_tool})`)
+    }
+    candidates.unshift(`mcp(${ctx.mcp_server}/*)`)
+  }
+  if (ctx && ctx.command_tokens.length > 0) {
+    if (ctx.command_tokens.length >= 2) {
+      candidates.unshift(
+        `command(${ctx.command_tokens[0]} ${ctx.command_tokens[1]})`
+      )
+    }
+    candidates.unshift(`command(${ctx.command_tokens[0]})`)
+  }
+  if (ctx) {
+    for (const filePath of ctx.file_paths) {
+      candidates.push(`read_file(${filePath})`)
+      candidates.push(`write_file(${filePath})`)
+    }
+    if (ctx.url_host) {
+      candidates.unshift(`read_url(${ctx.url_host})`)
+    }
+  }
+  const seen = new Set<string>()
+  const unique: string[] = []
+  for (const item of candidates) {
+    if (!item || seen.has(item)) continue
+    seen.add(item)
+    unique.push(item)
+  }
+  const query = draft.trim().toLowerCase()
+  const filtered = query
+    ? unique.filter((item) => {
+        const lower = item.toLowerCase()
+        return lower !== query && lower.includes(query)
+      })
+    : unique
+  return filtered.slice(0, 8)
+}
 
 interface PermissionDialogProps {
   permission: PendingPermission | null
@@ -169,14 +258,21 @@ export function PermissionDialog({
     return out
   }, [permission?.options])
 
-  const suggestions = useMemo(
+  const localSuggestions = useMemo<NormalizedRuleSuggestion[]>(
     () =>
       agentType === "antigravity" && permission?.tool_call
-        ? suggestAntigravityPermissionRules(permission.tool_call, parsed)
+        ? suggestAntigravityPermissionRules(permission.tool_call, parsed).map(
+            (item) => ({
+              rule: item.rule,
+              labelKind: item.labelKind,
+              riskLevel: isBroadLocalLabel(item.labelKind) ? "broad" : "safe",
+              explanationKind: null,
+              explanationArg: null,
+            })
+          )
         : [],
     [agentType, parsed, permission]
   )
-  const suggestedRule = suggestions[0]?.rule ?? ""
 
   const defaultScope: AntigravityPermissionScope = connectionId
     ? "session"
@@ -203,6 +299,23 @@ export function PermissionDialog({
     draft: "",
     edited: false,
   })
+  const [inspectionState, setInspectionState] = useState<{
+    baseKey: string
+    draftKey: string
+    data: AntigravityRuleInspection
+  } | null>(null)
+  const [allowInspectionState, setAllowInspectionState] = useState<{
+    baseKey: string
+    data: AntigravityRuleInspection
+  } | null>(null)
+  const inspectSeqRef = useRef(0)
+  const [autocompleteOpenRequestId, setAutocompleteOpenRequestId] = useState<
+    string | null
+  >(null)
+  const [autocompleteIndex, setAutocompleteIndex] = useState(0)
+  const [dismissedProactiveKey, setDismissedProactiveKey] = useState<
+    string | null
+  >(null)
   const [savingRule, setSavingRule] = useState(false)
   const [rejectNoteState, setRejectNoteState] = useState<{
     requestId: string
@@ -236,6 +349,59 @@ export function PermissionDialog({
   }, [permission?.request_id])
   useEffect(() => () => window.clearTimeout(copyTimerRef.current), [])
 
+  const effectRequestId = permission?.request_id ?? ""
+  const effectIsCurrentRule = ruleState.requestId === effectRequestId
+  const effectBucket: AntigravityPermissionBucket = effectIsCurrentRule
+    ? ruleState.bucket
+    : defaultBucket
+  const effectBaseKey = `${effectRequestId}\0${effectBucket}\0${workspacePath ?? ""}`
+  const allowBaseKey = `${effectRequestId}\0allow\0${workspacePath ?? ""}`
+  const effectDraftTrimmed =
+    effectIsCurrentRule && ruleState.edited ? ruleState.draft.trim() : ""
+  const effectDraftKey = `${effectBaseKey}\0${effectDraftTrimmed}`
+
+  useEffect(() => {
+    if (agentType !== "antigravity" || !permission?.tool_call) return
+    if (typeof acpAntigravityInspectPermissionRules !== "function") return
+    const seq = ++inspectSeqRef.current
+    const delayMs = effectDraftTrimmed ? 150 : 0
+    const timer = window.setTimeout(() => {
+      void acpAntigravityInspectPermissionRules({
+        toolCall: permission.tool_call,
+        cwd: workspacePath ?? null,
+        bucket: effectBucket,
+        draftRule: effectDraftTrimmed || null,
+      })
+        .then((res) => {
+          if (!res || seq !== inspectSeqRef.current) return
+          setInspectionState({
+            baseKey: effectBaseKey,
+            draftKey: effectDraftKey,
+            data: res,
+          })
+          if (effectBucket === "allow") {
+            setAllowInspectionState({
+              baseKey: allowBaseKey,
+              data: res,
+            })
+          }
+        })
+        .catch(() => {
+          // Graceful fallback to local suggestions on inspection error.
+        })
+    }, delayMs)
+    return () => window.clearTimeout(timer)
+  }, [
+    agentType,
+    permission?.tool_call,
+    workspacePath,
+    effectBucket,
+    effectBaseKey,
+    allowBaseKey,
+    effectDraftKey,
+    effectDraftTrimmed,
+  ])
+
   if (!permission) return null
 
   const currentRequestId = permission.request_id
@@ -243,6 +409,7 @@ export function PermissionDialog({
   const commandCopied = copiedCommandRequestId === currentRequestId
   const isCurrentRuleState = ruleState.requestId === currentRequestId
   const ruleDrawerOpen = isCurrentRuleState ? ruleState.open : false
+  const autocompleteOpen = autocompleteOpenRequestId === currentRequestId
   const isCurrentRejectNoteState =
     rejectNoteState.requestId === currentRequestId
   const rejectDrawerOpen = isCurrentRejectNoteState
@@ -265,8 +432,60 @@ export function PermissionDialog({
   const ruleBucket: AntigravityPermissionBucket = isCurrentRuleState
     ? ruleState.bucket
     : defaultBucket
+  const activeInspection =
+    inspectionState && inspectionState.baseKey === effectBaseKey
+      ? inspectionState.data
+      : null
+  const activeAllowInspection =
+    allowInspectionState && allowInspectionState.baseKey === allowBaseKey
+      ? allowInspectionState.data
+      : null
+  const activeValidation =
+    activeInspection && inspectionState?.draftKey === effectDraftKey
+      ? activeInspection.validation
+      : null
+  const suggestions: NormalizedRuleSuggestion[] = activeInspection
+    ? activeInspection.suggestions.map((item) => ({
+        rule: item.rule,
+        labelKind: item.label_kind,
+        riskLevel: item.risk_level,
+        explanationKind: item.explanation_kind,
+        explanationArg: item.explanation_arg,
+      }))
+    : localSuggestions
+  const allowSuggestions: NormalizedRuleSuggestion[] = activeAllowInspection
+    ? activeAllowInspection.suggestions.map((item) => ({
+        rule: item.rule,
+        labelKind: item.label_kind,
+        riskLevel: item.risk_level,
+        explanationKind: item.explanation_kind,
+        explanationArg: item.explanation_arg,
+      }))
+    : localSuggestions
+  const suggestedRule = suggestions[0]?.rule ?? ""
+  const allowSuggestedRule = allowSuggestions[0]?.rule ?? ""
+  const topSafeAllowSuggestion =
+    allowSuggestions.find((item) => item.riskLevel === "safe") ?? null
   const ruleDraft =
     isCurrentRuleState && ruleState.edited ? ruleState.draft : suggestedRule
+  const selectedSuggestion =
+    suggestions.find((item) => item.rule === ruleDraft.trim()) ?? null
+  const scopeExplanationKind =
+    activeValidation?.explanation_kind ??
+    selectedSuggestion?.explanationKind ??
+    null
+  const scopeExplanationArg =
+    activeValidation?.explanation_arg ??
+    selectedSuggestion?.explanationArg ??
+    null
+  const unavailableReason = activeInspection?.unavailable_reason ?? null
+  const completions = buildRuleCompletions(
+    ruleDraft,
+    activeInspection?.completion_context ?? null
+  )
+  const proactiveKey = topSafeAllowSuggestion
+    ? `${currentRequestId}:${topSafeAllowSuggestion.rule}`
+    : null
 
   const canSaveAntigravityRule = agentType === "antigravity"
   const allowOption =
@@ -278,6 +497,22 @@ export function PermissionDialog({
     options.find((opt) => opt.kind === "reject_always") ??
     null
   const canRejectWithNote = Boolean(rejectOption && onRejectWithNote)
+  const proactiveCount =
+    canSaveAntigravityRule && !highRiskGuard && topSafeAllowSuggestion
+      ? getAntigravityRuleApprovalCount(
+          workspacePath,
+          topSafeAllowSuggestion.rule
+        )
+      : 0
+  const showProactiveBanner = Boolean(
+    canSaveAntigravityRule &&
+    !highRiskGuard &&
+    allowOption &&
+    topSafeAllowSuggestion &&
+    (connectionId || workspacePath) &&
+    proactiveKey !== dismissedProactiveKey &&
+    shouldProactivelySuggestRule(workspacePath, topSafeAllowSuggestion.rule)
+  )
   const primarySettleOption =
     ruleBucket === "allow"
       ? allowOption
@@ -342,6 +577,9 @@ export function PermissionDialog({
                 })
               : t("saveRuleSuccess")
       toast.success(res.added ? successMsg : t("saveRuleDuplicate"))
+      if (targetBucket === "allow") {
+        markAntigravityRulePromoted(workspacePath, trimmed)
+      }
       if (latestRequestIdRef.current === requestId) {
         setRuleState({
           requestId,
@@ -858,6 +1096,36 @@ export function PermissionDialog({
               })}
             </div>
           )}
+          {suggestions.length === 0 && unavailableReason && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-2xs text-amber-700 dark:text-amber-300">
+              <span className="min-w-0 flex-1">
+                {t(`ruleUnavailable.${unavailableReason}`)}
+              </span>
+              {unavailableReason === "compound_or_metachar_command" &&
+                ruleBucket === "allow" && (
+                  <Button
+                    className="h-6 shrink-0 px-2 text-3xs"
+                    disabled={savingRule}
+                    onClick={() => {
+                      setRuleState({
+                        requestId: currentRequestId,
+                        open: true,
+                        scope: ruleScope,
+                        bucket: "deny",
+                        draft: "",
+                        edited: false,
+                      })
+                      setAutocompleteOpenRequestId(null)
+                    }}
+                    size="sm"
+                    type="button"
+                    variant="outline"
+                  >
+                    {t("ruleSwitchToDeny")}
+                  </Button>
+                )}
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-1.5">
             <Select
               disabled={savingRule}
@@ -913,9 +1181,11 @@ export function PermissionDialog({
                   open: true,
                   scope: ruleScope,
                   bucket: value,
-                  draft: ruleDraft,
+                  draft:
+                    isCurrentRuleState && ruleState.edited ? ruleDraft : "",
                   edited: isCurrentRuleState ? ruleState.edited : false,
                 })
+                setAutocompleteOpenRequestId(null)
               }}
               value={ruleBucket}
             >
@@ -933,23 +1203,108 @@ export function PermissionDialog({
                 <SelectItem value="deny">{t("saveRuleBucketDeny")}</SelectItem>
               </SelectContent>
             </Select>
-            <Input
-              aria-label={t("saveRulePlaceholder")}
-              className="h-7 min-w-44 flex-1 font-mono text-xs"
-              disabled={savingRule}
-              onChange={(e) =>
-                setRuleState({
-                  requestId: currentRequestId,
-                  open: true,
-                  scope: ruleScope,
-                  bucket: ruleBucket,
-                  draft: e.target.value,
-                  edited: true,
-                })
-              }
-              placeholder={t("saveRulePlaceholder")}
-              value={ruleDraft}
-            />
+            <div className="relative min-w-44 flex-1">
+              <Input
+                aria-autocomplete="list"
+                aria-expanded={autocompleteOpen && completions.length > 0}
+                aria-label={t("saveRulePlaceholder")}
+                className="h-7 w-full font-mono text-xs"
+                disabled={savingRule}
+                onBlur={() => setAutocompleteOpenRequestId(null)}
+                onChange={(e) => {
+                  setRuleState({
+                    requestId: currentRequestId,
+                    open: true,
+                    scope: ruleScope,
+                    bucket: ruleBucket,
+                    draft: e.target.value,
+                    edited: true,
+                  })
+                  setAutocompleteIndex(0)
+                  setAutocompleteOpenRequestId(currentRequestId)
+                }}
+                onFocus={() => setAutocompleteOpenRequestId(currentRequestId)}
+                onKeyDown={(e) => {
+                  if (!autocompleteOpen || completions.length === 0) return
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault()
+                    setAutocompleteIndex((prev) =>
+                      prev + 1 >= completions.length ? 0 : prev + 1
+                    )
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault()
+                    setAutocompleteIndex((prev) =>
+                      prev - 1 < 0 ? completions.length - 1 : prev - 1
+                    )
+                  } else if (e.key === "Escape") {
+                    e.preventDefault()
+                    setAutocompleteOpenRequestId(null)
+                  } else if (e.key === "Tab" || e.key === "Enter") {
+                    const chosen =
+                      completions[
+                        Math.min(autocompleteIndex, completions.length - 1)
+                      ]
+                    if (chosen) {
+                      e.preventDefault()
+                      setRuleState({
+                        requestId: currentRequestId,
+                        open: true,
+                        scope: ruleScope,
+                        bucket: ruleBucket,
+                        draft: chosen,
+                        edited: true,
+                      })
+                      if (!chosen.endsWith("(")) {
+                        setAutocompleteOpenRequestId(null)
+                      }
+                    }
+                  }
+                }}
+                placeholder={t("saveRulePlaceholder")}
+                value={ruleDraft}
+              />
+              {autocompleteOpen && completions.length > 0 && (
+                <ul
+                  aria-label={t("ruleAutocompleteLabel")}
+                  className="absolute left-0 right-0 top-full z-20 mt-1 max-h-44 overflow-y-auto rounded-md border border-border bg-popover p-1 shadow-md"
+                  role="listbox"
+                >
+                  {completions.map((item, idx) => {
+                    const active =
+                      idx ===
+                      Math.min(autocompleteIndex, completions.length - 1)
+                    return (
+                      <li
+                        aria-selected={active}
+                        className={`cursor-pointer truncate rounded px-2 py-1 font-mono text-3xs ${
+                          active
+                            ? "bg-accent text-accent-foreground"
+                            : "text-popover-foreground hover:bg-accent/60"
+                        }`}
+                        key={item}
+                        onMouseDown={(e) => {
+                          e.preventDefault()
+                          setRuleState({
+                            requestId: currentRequestId,
+                            open: true,
+                            scope: ruleScope,
+                            bucket: ruleBucket,
+                            draft: item,
+                            edited: true,
+                          })
+                          if (!item.endsWith("(")) {
+                            setAutocompleteOpenRequestId(null)
+                          }
+                        }}
+                        role="option"
+                      >
+                        {item}
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+            </div>
             {primarySettleOption && primarySettleLabel && (
               <Button
                 className="h-7 px-2.5 text-xs"
@@ -975,6 +1330,51 @@ export function PermissionDialog({
               {t("saveRuleOnly")}
             </Button>
           </div>
+          {ruleDraft.trim() && activeValidation && (
+            <div className="space-y-1">
+              <div
+                className={`flex items-start gap-1.5 text-2xs ${
+                  activeValidation.matches_current
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : "text-amber-600 dark:text-amber-400"
+                }`}
+              >
+                {activeValidation.matches_current ? (
+                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                )}
+                <span className="min-w-0">
+                  {activeValidation.matches_current
+                    ? t("ruleMatchOk")
+                    : t("ruleMatchFail", {
+                        reason: t(
+                          `ruleMismatch.${activeValidation.mismatch_reason ?? "pattern_mismatch"}`
+                        ),
+                      })}
+                </span>
+              </div>
+              {activeValidation.broad_warning && (
+                <div className="flex items-start gap-1.5 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1 text-2xs text-destructive">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span className="min-w-0">
+                    <span className="font-medium">
+                      {t("ruleBroadWarningTitle")}:{" "}
+                    </span>
+                    {t(`ruleBroadWarning.${activeValidation.broad_warning}`)}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+          {scopeExplanationKind && scopeExplanationArg !== null && (
+            <p className="text-2xs text-muted-foreground">
+              {t("ruleScopeLabel")}{" "}
+              {t(`ruleScopeExplain.${scopeExplanationKind}`, {
+                arg: scopeExplanationArg,
+              })}
+            </p>
+          )}
           <p className="text-2xs text-muted-foreground">
             {ruleScope === "session"
               ? t("saveRuleSessionNote")
@@ -1092,6 +1492,74 @@ export function PermissionDialog({
         </div>
       )}
 
+      {showProactiveBanner && topSafeAllowSuggestion && allowOption && (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/5 px-2.5 py-2 text-2xs">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 text-foreground/90">
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
+            <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+              {t("proactiveSuggestTitle", {
+                count: proactiveCount,
+                rule: topSafeAllowSuggestion.rule,
+              })}
+            </span>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {connectionId ? (
+              <Button
+                className="h-6 px-2 text-3xs"
+                disabled={controlsBusy}
+                onClick={() =>
+                  handleSaveRule(allowOption.option_id, {
+                    bucket: "allow",
+                    scope: "session",
+                    rule: topSafeAllowSuggestion.rule,
+                  })
+                }
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                {t("allowForSession")}
+              </Button>
+            ) : null}
+            {workspacePath ? (
+              <Button
+                className="h-6 px-2 text-3xs"
+                disabled={controlsBusy}
+                onClick={() =>
+                  handleSaveRule(allowOption.option_id, {
+                    bucket: "allow",
+                    scope: "project",
+                    rule: topSafeAllowSuggestion.rule,
+                  })
+                }
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                {t("allowForProject")}
+              </Button>
+            ) : null}
+            <Button
+              className="h-6 px-2 text-3xs"
+              disabled={controlsBusy}
+              onClick={() => {
+                dismissAntigravityRulePromotion(
+                  workspacePath,
+                  topSafeAllowSuggestion.rule
+                )
+                setDismissedProactiveKey(proactiveKey)
+              }}
+              size="sm"
+              type="button"
+              variant="ghost"
+            >
+              {t("proactiveSuggestDismiss")}
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* `_meta.permission.defaultToNo` (claude-agent-acp ≥0.77.0) marks an ask
           that "must not be approvable by a stray keystroke". codeg pre-selects
           nothing and binds no key, and the adapter already sends the reject
@@ -1110,7 +1578,20 @@ export function PermissionDialog({
               className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
               disabled={controlsBusy}
               title={opt.name}
-              onClick={() => onRespond(permission.request_id, opt.option_id)}
+              onClick={() => {
+                if (
+                  canSaveAntigravityRule &&
+                  !highRiskGuard &&
+                  opt.kind === "allow_once" &&
+                  topSafeAllowSuggestion
+                ) {
+                  recordManualAntigravityApproval(
+                    workspacePath,
+                    topSafeAllowSuggestion.rule
+                  )
+                }
+                onRespond(permission.request_id, opt.option_id)
+              }}
             >
               <span className="min-w-0 line-clamp-3">{opt.name}</span>
             </Button>
@@ -1149,7 +1630,7 @@ export function PermissionDialog({
         {canSaveAntigravityRule &&
           !highRiskGuard &&
           allowOption &&
-          suggestedRule && (
+          allowSuggestedRule && (
             <>
               {connectionId ? (
                 <Button
@@ -1159,10 +1640,10 @@ export function PermissionDialog({
                     handleSaveRule(allowOption.option_id, {
                       bucket: "allow",
                       scope: "session",
-                      rule: suggestedRule,
+                      rule: allowSuggestedRule,
                     })
                   }
-                  title={suggestedRule}
+                  title={allowSuggestedRule}
                   type="button"
                   variant="outline"
                 >
@@ -1177,10 +1658,10 @@ export function PermissionDialog({
                     handleSaveRule(allowOption.option_id, {
                       bucket: "allow",
                       scope: "project",
-                      rule: suggestedRule,
+                      rule: allowSuggestedRule,
                     })
                   }
-                  title={suggestedRule}
+                  title={allowSuggestedRule}
                   type="button"
                   variant="outline"
                 >

@@ -1387,6 +1387,33 @@ pub async fn acp_antigravity_add_permission_rule(
     Ok(Json(result))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAntigravityInspectPermissionRulesParams {
+    pub tool_call: serde_json::Value,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    pub bucket: crate::acp::types::AntigravityPermissionBucket,
+    #[serde(default)]
+    pub draft_rule: Option<String>,
+}
+
+pub async fn acp_antigravity_inspect_permission_rules(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpAntigravityInspectPermissionRulesParams>,
+) -> Result<Json<crate::acp::types::AntigravityRuleInspection>, AppCommandError> {
+    let result = acp_commands::acp_antigravity_inspect_permission_rules_core(
+        params.tool_call,
+        params.cwd,
+        params.bucket,
+        params.draft_rule,
+        &state.connection_manager,
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(result))
+}
+
 pub async fn acp_antigravity_get_policy(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<crate::acp::types::AntigravityCodegPolicy>, AppCommandError> {

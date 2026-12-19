@@ -4110,7 +4110,57 @@
         "rejectWithNotePlaceholder": "Expliquez votre refus ou indiquez à l’agent quoi faire à la place…",
         "rejectWithNoteHint": "Refuse une fois et envoie votre note à l’agent",
         "rejectWithNoteCancel": "Annuler",
-        "rejectWithNoteSend": "Refuser et envoyer"
+        "rejectWithNoteSend": "Refuser et envoyer",
+        "ruleScopeLabel": "Correspond à :",
+        "ruleScopeExplain": {
+          "command_subcommand_strict": "Single command starting with {arg} (no piping, chaining, or config-injection flags).",
+          "command_exact_strict": "Single command matching {arg} (no piping or chaining).",
+          "command_whole_strict": "Any single command using {arg} with any arguments (broad; no piping or chaining).",
+          "command_broad_segment": "Any command segment matching {arg} (including inside pipes or chained commands).",
+          "command_wildcard": "Matches every command.",
+          "command_regex": "Matches commands matching regex {arg}.",
+          "mcp_tool": "Matches MCP tool {arg}.",
+          "mcp_server": "Matches all MCP tools under server {arg}.",
+          "mcp_all": "Matches every MCP tool on every server.",
+          "read_file_exact": "Matches reading {arg}.",
+          "read_file_directory": "Matches reading files inside {arg}.",
+          "read_file_glob": "Matches reading paths matching {arg}.",
+          "write_file_exact": "Matches writing {arg}.",
+          "write_file_directory": "Matches writing files inside {arg}.",
+          "write_file_glob": "Matches writing paths matching {arg}.",
+          "url_exact": "Matches URL {arg}.",
+          "url_host": "Matches host {arg} and its subdomains.",
+          "url_pattern": "Matches URLs matching {arg}."
+        },
+        "ruleUnavailable": {
+          "compound_or_metachar_command": "This command uses pipes, chaining, variables, or redirection, so Allow rules cannot auto-approve it safely.",
+          "typographic_quotes": "This command contains typographic quotes, which PowerShell and POSIX parse differently, so Allow rules cannot auto-approve it.",
+          "broad_interpreter_only": "Only a shell/interpreter or arbitrary-code launcher was detected; broad whole-command Allow rules are never suggested.",
+          "unsupported_tool_type": "This request type cannot be represented as one of the 7 supported Antigravity rule actions.",
+          "high_risk_guarded": "Blocked from auto-allow by the built-in high-risk confirmation guard. Consider Ask or Deny rules instead."
+        },
+        "ruleSwitchToDeny": "Passer en Refuser",
+        "ruleMatchOk": "Correspond à cette demande",
+        "ruleMatchFail": "Ne correspondra pas : {reason}",
+        "ruleMismatch": {
+          "invalid_syntax": "Invalid rule syntax (expected e.g. command(...), mcp(...), read_file(...)).",
+          "strict_single_blocked_by_metachars": "Allow rules reject compound commands with pipes, chaining, variables, or redirection.",
+          "strict_single_blocked_by_typographic_quotes": "Allow rules reject commands containing typographic quotes.",
+          "overridden_by_high_risk_guard": "The high-risk guard always overrides Allow rules for this request.",
+          "action_mismatch": "The rule action does not match this request type.",
+          "pattern_mismatch": "The pattern does not match the current command, tool, path, or URL."
+        },
+        "ruleBroadWarningTitle": "Avertissement : règle trop large",
+        "ruleBroadWarning": {
+          "wildcard_command": "This matches every command and effectively bypasses approval.",
+          "broad_executable": "This allows an entire shell, interpreter, or launcher to run arbitrary code.",
+          "broad_subcommand": "This subcommand can execute arbitrary code or programs.",
+          "root_or_drive_path": "This grants access to an entire filesystem root or drive.",
+          "all_mcp_tools": "This grants access to every MCP tool across all servers."
+        },
+        "ruleAutocompleteLabel": "Suggestions de règles",
+        "proactiveSuggestTitle": "Autorisé {count} fois manuellement : {rule}. Enregistrer comme règle ?",
+        "proactiveSuggestDismiss": "Plus tard"
       },
       "questionDialog": {
         "title": "L'agent pose une question",

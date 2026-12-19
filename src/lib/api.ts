@@ -177,6 +177,7 @@ import type {
   AntigravitySessionRulesSnapshot,
   AntigravityStructuredConfig,
   AddAntigravityPermissionRuleResult,
+  AntigravityRuleInspection,
   CursorAuthStatus,
   CursorModelsResult,
   QoderAuthStatus,
@@ -1417,6 +1418,20 @@ export async function acpAntigravityAddPermissionRule(
     scope: options.scope ?? null,
     connectionId: options.connectionId ?? null,
     workspace: options.workspace ?? null,
+  })
+}
+
+export async function acpAntigravityInspectPermissionRules(params: {
+  toolCall: unknown
+  cwd?: string | null
+  bucket: AntigravityPermissionBucket
+  draftRule?: string | null
+}): Promise<AntigravityRuleInspection> {
+  return getTransport().call("acp_antigravity_inspect_permission_rules", {
+    toolCall: params.toolCall,
+    cwd: params.cwd ?? null,
+    bucket: params.bucket,
+    draftRule: params.draftRule ?? null,
   })
 }
 
