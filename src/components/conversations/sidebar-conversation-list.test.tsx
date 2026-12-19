@@ -710,6 +710,7 @@ describe("SidebarConversationList — sticky folder header overlay", () => {
     useAppWorkspaceStore.setState({
       folders,
       allFolders: folders,
+      folderGroups: [],
       conversations: [
         conv(11, 1),
         conv(12, 1),
@@ -819,6 +820,54 @@ describe("SidebarConversationList — sticky folder header overlay", () => {
     } finally {
       rectSpy.mockRestore()
     }
+  })
+
+  it("clips the sticky overlay within an overflow-hidden host container", () => {
+    virtuaCtl.scrollOffset = 40 // overlay shows folder 1
+    render(tree())
+    const f1 = document.querySelectorAll('[data-folder-id="1"]')
+    expect(f1.length).toBe(2)
+    const overlay = (f1[1] as HTMLElement).closest(".z-10")
+    expect(overlay).not.toBeNull()
+    expect(overlay?.parentElement?.classList.contains("overflow-hidden")).toBe(
+      true
+    )
+  })
+
+  it("does not mount a sticky overlay for a collapsed folder", () => {
+    localStorage.setItem(
+      "workspace:sidebar-folder-expanded",
+      JSON.stringify({ "1": false })
+    )
+    // rows: section(0@0) F1(1@32) F2(2@64) c21(3@96) ...
+    virtuaCtl.scrollOffset = 48 // halfway past collapsed folder 1
+    render(tree())
+    expect(headerCount(1)).toBe(1)
+  })
+
+  it("pushes the sticky overlay up against an incoming folder-group header", () => {
+    const folders = [
+      { ...folder(1, "Folder 1"), sort_order: 1, group_id: null },
+      { ...folder(2, "Folder 2"), sort_order: 1, group_id: 10 },
+    ] as FolderDetail[]
+    useAppWorkspaceStore.setState({
+      folders,
+      allFolders: folders,
+      folderGroups: [
+        { id: 10, name: "Group", color: "inherit", sort_order: 2 },
+      ],
+      conversations: [conv(11, 1), conv(12, 1), conv(21, 2)],
+    })
+    // rows: section(0@0) F1(1@32) c11(2@64) c12(3@96) group(4@128) F2(5@160) c21(6@192)
+    virtuaCtl.scrollOffset = 112 // d = 128 - 112 = 16 -> translateY(-16px)
+    render(tree())
+    const f1 = document.querySelectorAll('[data-folder-id="1"]')
+    expect(f1.length).toBe(2)
+    const overlay = (f1[1] as HTMLElement).closest(
+      ".z-10"
+    ) as HTMLElement | null
+    expect(overlay).not.toBeNull()
+    expect(overlay?.style.transform).toBe("translateY(-16px)")
   })
 })
 

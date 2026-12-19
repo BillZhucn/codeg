@@ -2667,6 +2667,26 @@ export function folderHeaderFlatIndices(rows: readonly SidebarRow[]): number[] {
 }
 
 /**
+ * Flat indices of every row that begins or ends a folder's sticky span
+ * (`folder`, `folder-group`, and `section` headers), in ascending order.
+ * Mirrors {@link buildOwnerHeaderIndex} so a sticky folder header yields
+ * cleanly not only to the next folder header, but also to an incoming
+ * folder-group or section header rather than covering it until snap-out.
+ */
+export function stickyBoundaryFlatIndices(
+  rows: readonly SidebarRow[]
+): number[] {
+  const indices: number[] = []
+  for (let i = 0; i < rows.length; i++) {
+    const kind = rows[i].kind
+    if (kind === "folder" || kind === "folder-group" || kind === "section") {
+      indices.push(i)
+    }
+  }
+  return indices
+}
+
+/**
  * The next folder header flat index strictly after `activeHeaderIndex`, or
  * `null` when `activeHeaderIndex` is the last folder. `headerIndices` must be
  * ascending (as produced by {@link folderHeaderFlatIndices}).
@@ -2716,13 +2736,27 @@ export function computeStickyState(args: {
 }): { visible: boolean; translateY: number } {
   const { scrollOffset, activeHeaderOffset, nextHeaderOffset, headerHeight } =
     args
-  const visible = scrollOffset > activeHeaderOffset
+  // A header with no owned rows below it (the next boundary starts right
+  // after the header itself) has nothing to stick over: mounting an overlay
+  // would never pause at translateY(0) and would only track the real row 1:1.
+  if (
+    nextHeaderOffset != null &&
+    nextHeaderOffset <= activeHeaderOffset + headerHeight
+  ) {
+    return { visible: false, translateY: 0 }
+  }
+  if (scrollOffset <= activeHeaderOffset) {
+    return { visible: false, translateY: 0 }
+  }
   let translateY = 0
-  if (visible && nextHeaderOffset != null) {
+  if (nextHeaderOffset != null) {
     const d = nextHeaderOffset - scrollOffset
-    if (d >= 0 && d < headerHeight) {
+    if (d <= 0) {
+      return { visible: false, translateY: 0 }
+    }
+    if (d < headerHeight) {
       translateY = Math.round(d - headerHeight)
     }
   }
-  return { visible, translateY }
+  return { visible: true, translateY }
 }
