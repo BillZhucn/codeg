@@ -13,6 +13,7 @@ mod codex_file_citations;
 mod codex_heartbeat;
 pub mod cursor;
 pub mod deepseek;
+pub(crate) mod detail_cache;
 pub mod gemini;
 pub mod grok;
 pub mod hermes;
@@ -825,6 +826,50 @@ pub fn subagent_transcripts_in(subagents_dir: &Path) -> Vec<PathBuf> {
     walk(subagents_dir, 0, &mut out);
     out.sort();
     out
+}
+
+/// Checked variant of [`subagent_transcript_paths`] that propagates directory
+/// enumeration errors instead of dropping them, so Windows `detail_cache`
+/// never publishes an incomplete snapshot.
+#[cfg_attr(unix, allow(dead_code))]
+pub(crate) fn subagent_transcript_paths_checked(
+    session_path: &Path,
+) -> Result<Vec<PathBuf>, detail_cache::ReadFailure> {
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        out: &mut Vec<PathBuf>,
+    ) -> Result<(), detail_cache::ReadFailure> {
+        #[cfg(test)]
+        detail_cache::test_hooks::record_dir_enum(dir)?;
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                if depth < SUBAGENT_DIR_MAX_DEPTH {
+                    walk(&path, depth + 1, out)?;
+                }
+            } else if path.extension().is_some_and(|x| x == "jsonl")
+                && (depth == 0
+                    || path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("agent-")))
+            {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(&session_path.with_extension("").join("subagents"), 0, &mut out)?;
+    out.sort();
+    Ok(out)
 }
 
 /// Add `extra` to the assistant turn that was speaking at `at` — the latest one
@@ -1920,6 +1965,245 @@ pub fn resolve_patch_line_numbers(turns: &mut [MessageTurn], cwd: Option<&str>) 
     }
 }
 
+/// Windows per-call patch cache limits (disabled unconditionally on Unix).
+#[cfg(not(unix))]
+const PATCH_FILE_CACHE_MAX_ENTRY_BYTES: usize = 512 * 1024;
+#[cfg(not(unix))]
+const PATCH_FILE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Tracked patch line-number resolution:
+/// - **Unix**: preserves exact baseline per-patch reads via
+///   [`detail_cache::read_checked_regular_file_bytes`] (**0 patch LRU**).
+/// - **Windows**: caches parsed file lines in a per-call LRU (512 KiB/file,
+///   16 MiB total) and records read-time `ExactContent` [`detail_cache::StrongFileToken`]
+///   states for every consulted patch target so interior-only rewrites of files
+///   larger than 8 KiB with preserved size and mtime invalidate `detail_cache`.
+#[cfg_attr(unix, allow(dead_code))]
+pub(crate) fn resolve_patch_line_numbers_tracking(
+    turns: &mut [MessageTurn],
+    cwd: Option<&str>,
+) -> Vec<(PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>)> {
+    #[cfg(unix)]
+    {
+        resolve_patch_line_numbers(turns, cwd);
+        Vec::new()
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut lru: detail_cache::ByteBoundedLru<PathBuf, Option<Vec<String>>> =
+            detail_cache::ByteBoundedLru::new(
+                4096,
+                PATCH_FILE_CACHE_MAX_BYTES,
+                PATCH_FILE_CACHE_MAX_ENTRY_BYTES,
+            );
+        let mut deps: HashMap<
+            PathBuf,
+            detail_cache::DependencyState<detail_cache::StrongFileToken>,
+        > = HashMap::new();
+
+        for turn in turns.iter_mut() {
+            for block in turn.blocks.iter_mut() {
+                if let ContentBlock::ToolUse {
+                    ref tool_name,
+                    ref mut input_preview,
+                    ..
+                } = block
+                {
+                    let name = tool_name.to_lowercase();
+                    if !matches!(
+                        name.as_str(),
+                        "apply_patch" | "edit" | "patch" | "applypatch"
+                    ) {
+                        continue;
+                    }
+                    if let Some(resolved) = input_preview
+                        .as_deref()
+                        .filter(|text| text.contains("@@\n") || text.contains("@@\r\n"))
+                        .and_then(|text| {
+                            resolve_patch_text_tracked_win(text, cwd, &mut lru, &mut deps)
+                        })
+                    {
+                        *input_preview = Some(resolved);
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<_> = deps.into_iter().collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+}
+
+#[cfg(not(unix))]
+fn record_patch_dep(
+    deps: &mut HashMap<PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>>,
+    path: PathBuf,
+    next: detail_cache::DependencyState<detail_cache::StrongFileToken>,
+) {
+    match deps.get(&path) {
+        None => {
+            deps.insert(path, next);
+        }
+        Some(existing) if existing == &next => {}
+        Some(_) => {
+            deps.insert(path, detail_cache::DependencyState::Unverifiable);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn load_file_lines_tracked_win(
+    path: &str,
+    cwd: Option<&str>,
+    lru: &mut detail_cache::ByteBoundedLru<PathBuf, Option<Vec<String>>>,
+    deps: &mut HashMap<PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>>,
+) -> Option<Vec<String>> {
+    use detail_cache::{DependencyState, ReadFailure};
+
+    let read_one = |candidate: &Path,
+                    lru: &mut detail_cache::ByteBoundedLru<PathBuf, Option<Vec<String>>>,
+                    deps: &mut HashMap<
+        PathBuf,
+        DependencyState<detail_cache::StrongFileToken>,
+    >|
+     -> Option<Vec<String>> {
+        if let Some(cached) = lru.get(candidate) {
+            return cached.clone();
+        }
+        let result = (|| -> Result<(Vec<String>, usize, detail_cache::StrongFileToken), ReadFailure> {
+            let (file, meta_before) = detail_cache::with_reader_tag(
+                detail_cache::ReaderTag::Patch,
+                || detail_cache::open_checked_regular_file(candidate),
+            )?;
+            let mut bytes = Vec::new();
+            let mut reader = file;
+            std::io::Read::read_to_end(&mut reader, &mut bytes)?;
+            let meta_after = detail_cache::fd_fstat_retry_once(&reader, candidate)?;
+            let before_key = (meta_before.len(), meta_before.modified().ok());
+            let after_key = (meta_after.len(), meta_after.modified().ok());
+            if before_key != after_key || bytes.len() as u64 != meta_after.len() {
+                return Err(ReadFailure::Io(
+                    std::io::ErrorKind::Other,
+                    "file changed during patch read".to_string(),
+                ));
+            }
+            let token = detail_cache::exact_token_from_bytes(
+                &bytes,
+                meta_after.len(),
+                meta_after.modified().ok(),
+            );
+            let content = String::from_utf8(bytes).map_err(|_| {
+                ReadFailure::Io(
+                    std::io::ErrorKind::InvalidData,
+                    "patch target is not valid UTF-8".to_string(),
+                )
+            })?;
+            let lines: Vec<String> = content.lines().map(str::to_string).collect();
+            let est = lines.iter().map(|s| s.len() + 24).sum::<usize>();
+            Ok((lines, est, token))
+        })();
+
+        match result {
+            Ok((lines, est, token)) => {
+                record_patch_dep(deps, candidate.to_path_buf(), DependencyState::Verified(token));
+                if est <= PATCH_FILE_CACHE_MAX_ENTRY_BYTES {
+                    lru.insert(candidate.to_path_buf(), Some(lines.clone()), est);
+                }
+                Some(lines)
+            }
+            Err(err) if err.is_not_found() => {
+                record_patch_dep(deps, candidate.to_path_buf(), DependencyState::Absent);
+                lru.insert(candidate.to_path_buf(), None, 64);
+                None
+            }
+            Err(_) => {
+                record_patch_dep(deps, candidate.to_path_buf(), DependencyState::Unverifiable);
+                None
+            }
+        }
+    };
+
+    let p = Path::new(path);
+    if p.is_absolute() {
+        if let Some(lines) = read_one(p, lru, deps) {
+            return Some(lines);
+        }
+    }
+    if let Some(base) = cwd {
+        let full = Path::new(base).join(path);
+        if let Some(lines) = read_one(&full, lru, deps) {
+            return Some(lines);
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn resolve_patch_text_tracked_win(
+    patch: &str,
+    cwd: Option<&str>,
+    lru: &mut detail_cache::ByteBoundedLru<PathBuf, Option<Vec<String>>>,
+    deps: &mut HashMap<PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>>,
+) -> Option<String> {
+    let mut output = String::with_capacity(patch.len() + 256);
+    let mut current_file_path: Option<String> = None;
+    let mut file_lines: Option<Vec<String>> = None;
+    let mut any_resolved = false;
+
+    let lines: Vec<&str> = patch.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+
+        if let Some(rest) = line
+            .strip_prefix("*** Update File: ")
+            .or_else(|| line.strip_prefix("*** Add File: "))
+        {
+            let path = rest.trim();
+            current_file_path = Some(path.to_string());
+            file_lines = load_file_lines_tracked_win(path, cwd, lru, deps);
+            output.push_str(line);
+            output.push('\n');
+            i += 1;
+            continue;
+        }
+
+        if line == "@@" {
+            if let (Some(ref fl), true) = (&file_lines, current_file_path.is_some()) {
+                let hunk_lines = collect_hunk_lines(&lines, i + 1);
+                if let Some((old_start, old_count, new_count)) = find_hunk_position(fl, &hunk_lines)
+                {
+                    let new_start = old_start;
+                    output.push_str(&format!(
+                        "@@ -{},{} +{},{} @@\n",
+                        old_start, old_count, new_start, new_count
+                    ));
+                    any_resolved = true;
+                    i += 1;
+                    continue;
+                }
+            }
+            output.push_str(line);
+            output.push('\n');
+            i += 1;
+            continue;
+        }
+
+        output.push_str(line);
+        output.push('\n');
+        i += 1;
+    }
+
+    if any_resolved {
+        Some(output)
+    } else {
+        None
+    }
+}
+
 /// Resolve a single patch text, replacing bare `@@` with `@@ -N,M +N,M @@`.
 pub fn resolve_patch_text(patch: &str, cwd: Option<&str>) -> Option<String> {
     let mut output = String::with_capacity(patch.len() + 256);
@@ -1987,19 +2271,26 @@ pub fn resolve_patch_text(patch: &str, cwd: Option<&str>) -> Option<String> {
 
 /// Load file lines from disk, trying both absolute path and cwd-relative.
 pub fn load_file_lines(path: &str, cwd: Option<&str>) -> Option<Vec<String>> {
-    use std::fs;
     use std::path::Path;
+
+    let read_lines = |target: &Path| -> Option<Vec<String>> {
+        let bytes = detail_cache::with_reader_tag(detail_cache::ReaderTag::Patch, || {
+            detail_cache::read_checked_regular_file_bytes(target, None).ok()
+        })?;
+        let content = String::from_utf8(bytes).ok()?;
+        Some(content.lines().map(|l| l.to_string()).collect())
+    };
 
     let p = Path::new(path);
     if p.is_absolute() {
-        if let Ok(content) = fs::read_to_string(p) {
-            return Some(content.lines().map(|l| l.to_string()).collect());
+        if let Some(lines) = read_lines(p) {
+            return Some(lines);
         }
     }
     if let Some(base) = cwd {
         let full = Path::new(base).join(path);
-        if let Ok(content) = fs::read_to_string(&full) {
-            return Some(content.lines().map(|l| l.to_string()).collect());
+        if let Some(lines) = read_lines(&full) {
+            return Some(lines);
         }
     }
     None
@@ -2795,6 +3086,10 @@ mod tests {
         path_eq_for_matching, subagent_transcript_paths, title_from_user_text,
     };
     use crate::models::{MessageTurn, SessionStats, TurnRole, TurnUsage};
+    #[cfg(not(unix))]
+    use super::{detail_cache, resolve_patch_line_numbers_tracking};
+    #[cfg(not(unix))]
+    use crate::models::ContentBlock;
 
     #[test]
     fn folded_spend_rides_the_turn_speaking_then_matched_by_time_not_order() {
@@ -3375,5 +3670,79 @@ mod tests {
             "C:\\Users\\demo\\workspace\\codeg",
             "C:/Users/demo/workspace/codeg"
         ));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn resolve_patch_line_numbers_tracking_catches_interior_rewrite_above_8kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("big-patch.txt");
+        let mut file_lines: Vec<String> =
+            (0..600).map(|i| format!("line-{i:04}-abcdefgh")).collect();
+        let body_a = file_lines.join("\n");
+        assert!(body_a.len() > 8 * 1024);
+        let sentinel_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::write(&target, &body_a).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap();
+        f.set_modified(sentinel_time).unwrap();
+        drop(f);
+
+        let patch = format!(
+            "*** Update File: {}\n@@\n line-0300-abcdefgh\n-line-0301-abcdefgh\n+line-0301-replaced\n",
+            target.display()
+        );
+        let mut turns = [MessageTurn {
+            id: "t1".to_string(),
+            role: TurnRole::Assistant,
+            blocks: vec![ContentBlock::ToolUse {
+                tool_use_id: Some("tu1".to_string()),
+                tool_name: "apply_patch".to_string(),
+                input_preview: Some(patch),
+                status: None,
+                meta: None,
+            }],
+            timestamp: chrono::Utc::now(),
+            usage: None,
+            duration_ms: None,
+            model: None,
+            completed_at: None,
+            agent_message_id: None,
+            send_id: None,
+            extension_appended: Vec::new(),
+        }];
+        let deps_before = resolve_patch_line_numbers_tracking(&mut turns, None);
+        assert_eq!(deps_before.len(), 1);
+        assert_eq!(deps_before[0].0, target);
+        let tok_before = deps_before[0].1.clone();
+        assert!(tok_before.is_verified());
+        let resolved_first = match &turns[0].blocks[0] {
+            ContentBlock::ToolUse { input_preview, .. } => input_preview.clone().unwrap(),
+            _ => unreachable!(),
+        };
+        assert!(resolved_first.contains("@@ -301,"));
+
+        // Interior-only rewrite (> 8 KiB) preserving exact size and mtime.
+        file_lines.swap(300, 305);
+        file_lines.swap(301, 306);
+        let body_b = file_lines.join("\n");
+        assert_eq!(body_a.len(), body_b.len());
+        std::fs::write(&target, &body_b).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap();
+        f.set_modified(sentinel_time).unwrap();
+        drop(f);
+
+        let tok_after = detail_cache::strong_file_token_exact(&target);
+        assert!(tok_after.is_verified());
+        assert_ne!(
+            tok_before, tok_after,
+            "ExactContent patch dep must detect interior-only rewrite above 8 KiB"
+        );
     }
 }
