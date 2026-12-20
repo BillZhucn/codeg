@@ -58,50 +58,70 @@ struct HopRecord {
 #[derive(Default)]
 struct HopTable {
     next_token: u64,
-    records: HashMap<i32, HopRecord>,
+    records: HashMap<i32, Vec<HopRecord>>,
 }
 
 struct HopReservation {
     target_session_id: i32,
     token: u64,
-    previous: Option<HopRecord>,
 }
 
 impl HopTable {
+    fn prune_expired(&mut self, now: Instant) {
+        self.records.retain(|_, stack| {
+            stack.retain(|rec| rec.expires_at > now);
+            !stack.is_empty()
+        });
+    }
+
+    fn current_hop(hops: &HashMap<i32, Vec<HopRecord>>, conv_id: i32, now: Instant) -> Option<u32> {
+        hops.get(&conv_id)?
+            .iter()
+            .rev()
+            .find(|rec| rec.expires_at > now)
+            .map(|rec| rec.hop)
+    }
+
     fn reserve(&mut self, target_session_id: i32, hop: u32, now: Instant) -> HopReservation {
-        self.records.retain(|_, rec| rec.expires_at > now);
+        self.prune_expired(now);
         let token = self.next_token;
         self.next_token = self.next_token.wrapping_add(1);
-        let previous = self.records.insert(
-            target_session_id,
-            HopRecord {
+        self.records
+            .entry(target_session_id)
+            .or_default()
+            .push(HopRecord {
                 hop,
                 expires_at: now + HOP_TTL,
                 token,
-            },
-        );
+            });
         HopReservation {
             target_session_id,
             token,
-            previous,
+        }
+    }
+
+    fn commit(&mut self, reservation: HopReservation, now: Instant) {
+        self.prune_expired(now);
+        let Some(stack) = self.records.get_mut(&reservation.target_session_id) else {
+            return;
+        };
+        if let Some(idx) = stack.iter().position(|rec| rec.token == reservation.token) {
+            // Entries strictly older than the newest committed reservation can
+            // never become visible again when remaining reservations roll back.
+            stack.drain(..idx);
         }
     }
 
     fn rollback(&mut self, reservation: HopReservation, now: Instant) {
-        self.records.retain(|_, rec| rec.expires_at > now);
-        if self
-            .records
-            .get(&reservation.target_session_id)
-            .is_some_and(|cur| cur.token == reservation.token)
-        {
-            match reservation.previous {
-                Some(prev) if prev.expires_at > now => {
-                    self.records.insert(reservation.target_session_id, prev);
-                }
-                _ => {
-                    self.records.remove(&reservation.target_session_id);
-                }
-            }
+        self.prune_expired(now);
+        let remove_key = if let Some(stack) = self.records.get_mut(&reservation.target_session_id) {
+            stack.retain(|rec| rec.token != reservation.token);
+            stack.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            self.records.remove(&reservation.target_session_id);
         }
     }
 }
@@ -144,7 +164,7 @@ impl DbSessionMessaging {
     ) -> Result<u32, u32> {
         let mut hops = self.hops.lock().await;
         let now = Instant::now();
-        hops.records.retain(|_, rec| rec.expires_at > now);
+        hops.prune_expired(now);
         if caller_latest_turn_is_human {
             if let Some(cid) = caller_conv_id {
                 hops.records.remove(&cid);
@@ -156,6 +176,11 @@ impl DbSessionMessaging {
     async fn reserve_hop(&self, target_session_id: i32, hop: u32) -> HopReservation {
         let mut hops = self.hops.lock().await;
         hops.reserve(target_session_id, hop, Instant::now())
+    }
+
+    async fn commit_hop(&self, reservation: HopReservation) {
+        let mut hops = self.hops.lock().await;
+        hops.commit(reservation, Instant::now());
     }
 
     async fn rollback_hop(&self, reservation: HopReservation) {
@@ -248,6 +273,7 @@ impl DbSessionMessaging {
                             );
                         }
                     };
+                    self.commit_hop(reservation).await;
                     return SendSessionMessageOutcome::delivered(
                         target_session_id,
                         delivery,
@@ -312,14 +338,17 @@ impl DbSessionMessaging {
             .and_then(PromptSendOutcome::into_result);
 
         match send_res {
-            Ok(_) => SendSessionMessageOutcome::delivered(
-                target_session_id,
-                SessionMessageDelivery::StartedTurn,
-                target_agent,
-                target_title,
-                next_hop,
-                MAX_SESSION_MESSAGE_HOPS,
-            ),
+            Ok(_) => {
+                self.commit_hop(reservation).await;
+                SendSessionMessageOutcome::delivered(
+                    target_session_id,
+                    SessionMessageDelivery::StartedTurn,
+                    target_agent,
+                    target_title,
+                    next_hop,
+                    MAX_SESSION_MESSAGE_HOPS,
+                )
+            }
             Err(e) => {
                 self.rollback_hop(reservation).await;
                 SendSessionMessageOutcome::refused(
@@ -694,14 +723,17 @@ impl SessionMessagingAccess for DbSessionMessaging {
             .and_then(PromptSendOutcome::into_result);
 
         match send_res {
-            Ok(_) => SendSessionMessageOutcome::delivered(
-                target_session_id,
-                SessionMessageDelivery::ResumedAndStarted,
-                target_agent,
-                target_title,
-                next_hop,
-                MAX_SESSION_MESSAGE_HOPS,
-            ),
+            Ok(_) => {
+                self.commit_hop(reservation).await;
+                SendSessionMessageOutcome::delivered(
+                    target_session_id,
+                    SessionMessageDelivery::ResumedAndStarted,
+                    target_agent,
+                    target_title,
+                    next_hop,
+                    MAX_SESSION_MESSAGE_HOPS,
+                )
+            }
             Err(e) => {
                 self.rollback_hop(reservation).await;
                 // Only disconnect a freshly spawned connection when no other
@@ -741,7 +773,7 @@ fn should_disconnect_after_spawn_send_error(err: &AcpError, turn_in_flight: bool
 }
 
 fn compute_next_hop(
-    hops: &HashMap<i32, HopRecord>,
+    hops: &HashMap<i32, Vec<HopRecord>>,
     caller_conv_id: Option<i32>,
     caller_latest_turn_is_human: bool,
     now: Instant,
@@ -750,9 +782,7 @@ fn compute_next_hop(
         0
     } else {
         caller_conv_id
-            .and_then(|cid| hops.get(&cid))
-            .filter(|rec| rec.expires_at > now)
-            .map(|rec| rec.hop)
+            .and_then(|cid| HopTable::current_hop(hops, cid, now))
             .unwrap_or(0)
     };
     let next = caller_hop + 1;
@@ -948,11 +978,11 @@ mod tests {
 
         hops.insert(
             1,
-            HopRecord {
+            vec![HopRecord {
                 hop: MAX_SESSION_MESSAGE_HOPS,
                 expires_at: now + Duration::from_secs(60),
                 token: 1,
-            },
+            }],
         );
         assert_eq!(
             compute_next_hop(&hops, Some(1), false, now),
@@ -974,22 +1004,46 @@ mod tests {
 
         // Reserve hop 1 on empty slot, then roll back -> removed.
         let r1 = table.reserve(10, 1, now);
-        assert_eq!(table.records.get(&10).map(|r| r.hop), Some(1));
+        assert_eq!(HopTable::current_hop(&table.records, 10, now), Some(1));
         table.rollback(r1, now);
         assert!(!table.records.contains_key(&10));
 
-        // Seed hop 2, reserve hop 3, roll back -> restored to hop 2.
-        let _r2 = table.reserve(10, 2, now);
+        // Seed committed hop 2, reserve hop 3, roll back -> restored to hop 2.
+        let r2 = table.reserve(10, 2, now);
+        table.commit(r2, now);
         let r3 = table.reserve(10, 3, now);
-        assert_eq!(table.records.get(&10).map(|r| r.hop), Some(3));
+        assert_eq!(HopTable::current_hop(&table.records, 10, now), Some(3));
         table.rollback(r3, now);
-        assert_eq!(table.records.get(&10).map(|r| r.hop), Some(2));
+        assert_eq!(HopTable::current_hop(&table.records, 10, now), Some(2));
 
-        // Newer delivery supersedes r4 -> rolling back r4 is a no-op.
+        // Newer delivery supersedes r4 -> rolling back r4 preserves r5.
         let r4 = table.reserve(10, 4, now);
-        let _r5 = table.reserve(10, 5, now);
+        let r5 = table.reserve(10, 5, now);
         table.rollback(r4, now);
-        assert_eq!(table.records.get(&10).map(|r| r.hop), Some(5));
+        assert_eq!(HopTable::current_hop(&table.records, 10, now), Some(5));
+        table.commit(r5, now);
+
+        // Two overlapping failed deliveries never resurrect the first failure.
+        let a = table.reserve(10, 6, now);
+        let b = table.reserve(10, 3, now);
+        table.rollback(a, now);
+        assert_eq!(HopTable::current_hop(&table.records, 10, now), Some(3));
+        table.rollback(b, now);
+        assert_eq!(HopTable::current_hop(&table.records, 10, now), Some(5));
+
+        // If the earlier overlapping delivery commits and the newer fails, keep the committed one.
+        let c = table.reserve(10, 6, now);
+        let d = table.reserve(10, 4, now);
+        table.commit(c, now);
+        table.rollback(d, now);
+        assert_eq!(HopTable::current_hop(&table.records, 10, now), Some(6));
+
+        // If the newer overlapping delivery commits and the earlier fails, keep the newer one.
+        let e = table.reserve(10, 2, now);
+        let f = table.reserve(10, 3, now);
+        table.commit(f, now);
+        table.rollback(e, now);
+        assert_eq!(HopTable::current_hop(&table.records, 10, now), Some(3));
     }
 
     #[test]
