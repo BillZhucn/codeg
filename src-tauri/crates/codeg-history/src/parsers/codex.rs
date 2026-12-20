@@ -2487,6 +2487,37 @@ impl CodexParser {
                 }
                 Err(_) => return HashMap::new(),
             };
+            if matches!(read, detail_cache::MutableRead::Oversized(_)) {
+                let Ok((file, _)) =
+                    detail_cache::with_reader_tag(detail_cache::ReaderTag::Index, || {
+                        detail_cache::open_checked_regular_file(&index_path)
+                    })
+                else {
+                    return HashMap::new();
+                };
+                let mut titles = HashMap::new();
+                for line in BufReader::new(file).lines() {
+                    let line = match line {
+                        Ok(line) => line,
+                        Err(_) => break,
+                    };
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    let session_id = value.get("id").and_then(serde_json::Value::as_str);
+                    let thread_name = value
+                        .get("thread_name")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(codex_thread_title);
+                    if let (Some(id), Some(name)) = (session_id, thread_name) {
+                        titles.insert(id.to_string(), name);
+                    }
+                }
+                return titles;
+            }
             let titles = parse_index_bytes(read.bytes());
             if can_store {
                 if let Some(tok) = read.verified_token() {

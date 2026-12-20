@@ -926,30 +926,36 @@ pub(crate) fn read_checked_regular_file_bytes(
     Ok(bytes)
 }
 
-/// Read a mutable sidecar file in a single open.
+/// Read a mutable sidecar file in a single open, enforcing `max_bytes` BEFORE
+/// reading file contents and bounding the read in case the file grows mid-read.
 ///
-/// - Unix: returns [`MutableRead::Uncached`] (1 open, zero validation hashing).
-/// - Windows: returns [`MutableRead::Verified`] with an exact SHA-256 token
-///   when `<= max_bytes`, or [`MutableRead::Oversized`] otherwise.
+/// - Unix: returns [`MutableRead::Oversized`] when `> max_bytes`, or
+///   [`MutableRead::Uncached`] otherwise (1 open, zero validation hashing).
+/// - Windows: returns [`MutableRead::Oversized`] when `> max_bytes`,
+///   [`MutableRead::Verified`] with an exact SHA-256 token when stable, or
+///   [`MutableRead::Uncached`] on concurrent drift.
 #[allow(dead_code)]
 pub(crate) fn read_mutable_bytes(path: &Path, max_bytes: usize) -> Result<MutableRead, ReadFailure> {
     let (mut file, meta_before) = open_checked_regular_file(path)?;
+    if meta_before.len() > max_bytes as u64 {
+        return Ok(MutableRead::Oversized(Vec::new()));
+    }
+
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Ok(MutableRead::Oversized(Vec::new()));
+    }
 
     #[cfg(unix)]
     {
-        let _ = (max_bytes, meta_before);
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
         Ok(MutableRead::Uncached(bytes))
     }
 
     #[cfg(not(unix))]
     {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        if bytes.len() > max_bytes {
-            return Ok(MutableRead::Oversized(bytes));
-        }
         let meta_after = fd_fstat_retry_once(&file, path)?;
         let before_key = (meta_before.len(), meta_before.modified().ok());
         let after_key = (meta_after.len(), meta_after.modified().ok());
@@ -1334,5 +1340,14 @@ mod tests {
             },
         )));
         assert!(with_stats >= base + 16 * 1024);
+    }
+
+    #[test]
+    fn read_mutable_bytes_enforces_max_bytes_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.bin");
+        std::fs::write(&path, vec![b'x'; 2048]).unwrap();
+        let read = read_mutable_bytes(&path, 1024).expect("returns Oversized cleanly");
+        assert!(matches!(read, MutableRead::Oversized(ref bytes) if bytes.is_empty()));
     }
 }

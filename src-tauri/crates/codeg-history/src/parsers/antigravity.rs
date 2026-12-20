@@ -5745,14 +5745,38 @@ fn read_saved_upload_checked(
     if !path.is_absolute() {
         return (None, None, super::detail_cache::DependencyState::Absent);
     }
-    let Ok(canon) = std::fs::canonicalize(path) else {
-        return (None, None, super::detail_cache::DependencyState::Absent);
+    let canon = match std::fs::canonicalize(path) {
+        Ok(canon) => canon,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Keep tracking the unresolved absolute path so restoring the
+            // upload invalidates any cached detail that omitted it.
+            return (
+                None,
+                Some(path.to_path_buf()),
+                super::detail_cache::DependencyState::Absent,
+            );
+        }
+        Err(_) => {
+            return (
+                None,
+                Some(path.to_path_buf()),
+                super::detail_cache::DependencyState::Unverifiable,
+            );
+        }
     };
     let Some(db_dir) = db_path.parent() else {
-        return (None, None, super::detail_cache::DependencyState::Absent);
+        return (
+            None,
+            Some(canon),
+            super::detail_cache::DependencyState::Unverifiable,
+        );
     };
     let Ok(canon_db_dir) = std::fs::canonicalize(db_dir) else {
-        return (None, None, super::detail_cache::DependencyState::Absent);
+        return (
+            None,
+            Some(canon),
+            super::detail_cache::DependencyState::Unverifiable,
+        );
     };
     let allowed = canon.starts_with(&canon_db_dir)
         || db_dir
@@ -11349,5 +11373,27 @@ mod tests {
                 .summary_sqlite_open_attempts,
             1
         );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn missing_absolute_upload_still_tracks_dependency_for_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_upload = dir.path().join("restored-later.png");
+        let media = UserMedia {
+            mime_type: "image/png".to_string(),
+            uri: missing_upload.to_string_lossy().into_owned(),
+            data: Vec::new(),
+        };
+        let db_path = dir.path().join("s.db");
+        let (bytes, tracked_path, state) = read_saved_upload_checked(&media, &db_path);
+        assert!(bytes.is_none());
+        assert_eq!(tracked_path.as_deref(), Some(missing_upload.as_path()));
+        assert_eq!(state, super::super::detail_cache::DependencyState::Absent);
+
+        std::fs::write(&missing_upload, b"png-bytes").unwrap();
+        let live_state = super::super::detail_cache::strong_file_token_exact(&missing_upload);
+        assert!(live_state.is_verified());
+        assert_ne!(live_state, state);
     }
 }
