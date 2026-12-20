@@ -12,6 +12,7 @@ import {
 import type { CSSProperties, ReactNode, RefObject } from "react"
 import {
   Virtualizer,
+  type CacheSnapshot,
   type CustomContainerComponentProps,
   type VirtualizerHandle,
 } from "virtua"
@@ -60,9 +61,19 @@ const KEEP_MOUNTED_HYSTERESIS_PX = 160
 /** Maximum animation frames to wait for virtua/DOM layout when restoring scroll on reveal. */
 const MAX_RESTORE_ATTEMPTS = 10
 
+/** Quiet period after anchor scroll restoration during which synthetic unmeasured scroll events cannot clobber the saved anchor. */
+const ANCHOR_RESTORE_SETTLE_MS = 250
+
 interface SavedScrollState {
   scrollTop: number
   isAtBottom: boolean
+  anchorKey: string | null
+  anchorOffset: number
+  virtualizerCache: CacheSnapshot | null
+  cacheRowCount: number
+  cacheFirstItemKey: string | null
+  cacheLastItemKey: string | null
+  cacheHasOlder: boolean
 }
 
 const tabScrollCache = new Map<string | number, SavedScrollState>()
@@ -422,6 +433,18 @@ function VirtualizedMessageThreadImpl<T>({
   const lastKnownScrollRef = useRef<SavedScrollState | null>(null)
   const pendingRestoreRef = useRef<SavedScrollState | null>(null)
   const restoreFrameRef = useRef<number | null>(null)
+  const anchorRestoreActiveRef = useRef(false)
+  const anchorRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  )
+
+  const clearAnchorRestoreGuard = useCallback(() => {
+    anchorRestoreActiveRef.current = false
+    if (anchorRestoreTimerRef.current != null) {
+      clearTimeout(anchorRestoreTimerRef.current)
+      anchorRestoreTimerRef.current = null
+    }
+  }, [])
 
   const readCurrentIsAtBottom = useCallback(
     (viewport: HTMLElement): boolean => {
@@ -442,14 +465,65 @@ function VirtualizedMessageThreadImpl<T>({
     []
   )
 
+  const findAnchorRowIndex = useCallback(
+    (anchorKey: string | null): number | null => {
+      if (anchorKey == null) return null
+      const { items: currentItems, getItemKey: currentGetItemKey } =
+        itemsRef.current
+      for (let i = 0; i < currentItems.length; i += 1) {
+        if (currentGetItemKey(currentItems[i]!, i) === anchorKey) {
+          return i + rowOffsetRef.current
+        }
+      }
+      return null
+    },
+    []
+  )
+
   const recordScrollPosition = useCallback(() => {
     if (isSurfaceHiddenRef.current) return
     if (pendingRestoreRef.current !== null) return
+    if (anchorRestoreActiveRef.current) return
     const viewport = scrollRef.current
     if (!viewport || viewport.clientHeight <= 0) return
+    const scrollTop = viewport.scrollTop
+    const isAtBottom = readCurrentIsAtBottom(viewport)
+    const handle = virtualizerHandleRef.current
+    const { items: currentItems, getItemKey: currentGetItemKey } =
+      itemsRef.current
+    const currentRowOffset = rowOffsetRef.current
+
+    let anchorKey: string | null = null
+    let anchorOffset = 0
+    if (!isAtBottom && handle && currentItems.length > 0) {
+      const virtuaIndex = handle.findItemIndex(Math.max(0, scrollTop))
+      const itemIndex = virtuaIndex - currentRowOffset
+      if (itemIndex >= 0 && itemIndex < currentItems.length) {
+        anchorKey = currentGetItemKey(currentItems[itemIndex]!, itemIndex)
+        anchorOffset = Math.max(
+          0,
+          scrollTop - handle.getItemOffset(virtuaIndex)
+        )
+      }
+    }
+
     const next: SavedScrollState = {
-      scrollTop: viewport.scrollTop,
-      isAtBottom: readCurrentIsAtBottom(viewport),
+      scrollTop,
+      isAtBottom,
+      anchorKey,
+      anchorOffset,
+      virtualizerCache: handle?.cache ?? null,
+      cacheRowCount: currentItems.length + currentRowOffset,
+      cacheFirstItemKey:
+        currentItems.length > 0 ? currentGetItemKey(currentItems[0]!, 0) : null,
+      cacheLastItemKey:
+        currentItems.length > 0
+          ? currentGetItemKey(
+              currentItems[currentItems.length - 1]!,
+              currentItems.length - 1
+            )
+          : null,
+      cacheHasOlder: loadOlderStateRef.current.hasOlder,
     }
     lastKnownScrollRef.current = next
     const key = scrollRestoreKeyRef.current
@@ -457,6 +531,51 @@ function VirtualizedMessageThreadImpl<T>({
       tabScrollCache.set(key, next)
     }
   }, [scrollRef, readCurrentIsAtBottom])
+
+  const refreshCachedVirtualizerSnapshot = useCallback(() => {
+    const existing = lastKnownScrollRef.current
+    const handle = virtualizerHandleRef.current
+    const key = scrollRestoreKeyRef.current
+    if (
+      !existing ||
+      !handle ||
+      key == null ||
+      !tabScrollCache.has(key) ||
+      pendingRestoreRef.current !== null ||
+      anchorRestoreActiveRef.current
+    ) {
+      return
+    }
+    const { items: currentItems, getItemKey: currentGetItemKey } =
+      itemsRef.current
+    if (currentItems.length === 0) return
+    const snapshot = handle.cache ?? null
+    if (!snapshot) return
+    const currentRowOffset = rowOffsetRef.current
+    const updated: SavedScrollState = {
+      ...existing,
+      virtualizerCache: snapshot,
+      cacheRowCount: currentItems.length + currentRowOffset,
+      cacheFirstItemKey: currentGetItemKey(currentItems[0]!, 0),
+      cacheLastItemKey: currentGetItemKey(
+        currentItems[currentItems.length - 1]!,
+        currentItems.length - 1
+      ),
+      cacheHasOlder: loadOlderStateRef.current.hasOlder,
+    }
+    lastKnownScrollRef.current = updated
+    tabScrollCache.set(key, updated)
+  }, [])
+
+  const armAnchorRestoreGuard = useCallback(() => {
+    clearAnchorRestoreGuard()
+    anchorRestoreActiveRef.current = true
+    anchorRestoreTimerRef.current = setTimeout(() => {
+      anchorRestoreTimerRef.current = null
+      anchorRestoreActiveRef.current = false
+      recordScrollPosition()
+    }, ANCHOR_RESTORE_SETTLE_MS)
+  }, [clearAnchorRestoreGuard, recordScrollPosition])
 
   const cancelPendingRestoreFrames = useCallback(() => {
     if (restoreFrameRef.current != null) {
@@ -466,7 +585,11 @@ function VirtualizedMessageThreadImpl<T>({
   }, [])
 
   const applySavedScroll = useCallback(
-    (viewport: HTMLElement, saved: SavedScrollState) => {
+    (
+      viewport: HTMLElement,
+      saved: SavedScrollState,
+      anchorRowIndex: number | null
+    ) => {
       if (saved.isAtBottom) {
         if (scrollToBottomRef.current) {
           scrollToBottomRef.current({ animation: "instant" })
@@ -475,7 +598,21 @@ function VirtualizedMessageThreadImpl<T>({
         }
       } else {
         stopScroll()
-        viewport.scrollTop = saved.scrollTop
+        const handle = virtualizerHandleRef.current
+        if (anchorRowIndex !== null && handle) {
+          armAnchorRestoreGuard()
+          const targetTop = Math.max(
+            0,
+            handle.getItemOffset(anchorRowIndex) + saved.anchorOffset
+          )
+          viewport.scrollTop = targetTop
+          handle.scrollToIndex(anchorRowIndex, {
+            align: "start",
+            offset: saved.anchorOffset,
+          })
+        } else {
+          viewport.scrollTop = saved.scrollTop
+        }
       }
       lastKnownScrollRef.current = saved
       const key = scrollRestoreKeyRef.current
@@ -483,7 +620,7 @@ function VirtualizedMessageThreadImpl<T>({
         tabScrollCache.set(key, saved)
       }
     },
-    [stopScroll]
+    [stopScroll, armAnchorRestoreGuard]
   )
 
   const attemptRestoreRef = useRef<(attemptsLeft: number) => void>(null)
@@ -493,6 +630,10 @@ function VirtualizedMessageThreadImpl<T>({
   }, [cancelPendingRestoreFrames])
 
   useLayoutEffect(() => {
+    rowOffsetRef.current = rowOffset
+    loadOlderStateRef.current = { hasOlder, isLoadingOlder, onLoadOlder }
+    viewportTopListenerRef.current = onViewportTopChange
+    itemsRef.current = { items, getItemKey }
     isSurfaceHiddenRef.current = isSurfaceHidden
     scrollRestoreKeyRef.current = scrollRestoreKey
     stickStateRef.current = stickState
@@ -511,20 +652,27 @@ function VirtualizedMessageThreadImpl<T>({
         restoreFrameRef.current = null
         return
       }
+      const handle = virtualizerHandleRef.current
+      const anchorRowIndex =
+        !pending.isAtBottom && handle
+          ? findAnchorRowIndex(pending.anchorKey)
+          : null
       const hasHeight = viewport.clientHeight > 0
       const canSetOffset =
         pending.isAtBottom ||
         pending.scrollTop === 0 ||
-        viewport.scrollHeight >= pending.scrollTop + viewport.clientHeight
+        (anchorRowIndex !== null
+          ? viewport.scrollHeight > 0
+          : viewport.scrollHeight >= pending.scrollTop + viewport.clientHeight)
       if (hasHeight && canSetOffset) {
-        applySavedScroll(viewport, pending)
+        applySavedScroll(viewport, pending, anchorRowIndex)
         pendingRestoreRef.current = null
         restoreFrameRef.current = null
         return
       }
       if (attemptsLeft <= 0) {
         if (hasHeight) {
-          applySavedScroll(viewport, pending)
+          applySavedScroll(viewport, pending, anchorRowIndex)
         }
         pendingRestoreRef.current = null
         restoreFrameRef.current = null
@@ -545,13 +693,18 @@ function VirtualizedMessageThreadImpl<T>({
     prevRestoreKeyRef.current = scrollRestoreKey
 
     if (isSurfaceHidden) {
+      if (!wasHidden) {
+        refreshCachedVirtualizerSnapshot()
+      }
       cancelPendingRestoreFrames()
       pendingRestoreRef.current = null
+      clearAnchorRestoreGuard()
       return
     }
 
     let target: SavedScrollState | null = null
     if (isInitialMount || keyChanged) {
+      clearAnchorRestoreGuard()
       const cached =
         scrollRestoreKey != null
           ? (tabScrollCache.get(scrollRestoreKey) ?? null)
@@ -577,6 +730,8 @@ function VirtualizedMessageThreadImpl<T>({
     isSurfaceHidden,
     scrollRestoreKey,
     stopScroll,
+    refreshCachedVirtualizerSnapshot,
+    clearAnchorRestoreGuard,
     cancelPendingRestoreFrames,
     scheduleRestore,
   ])
@@ -598,11 +753,17 @@ function VirtualizedMessageThreadImpl<T>({
     recordScrollPosition,
   ])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     return () => {
+      refreshCachedVirtualizerSnapshot()
       cancelPendingRestoreFrames()
+      clearAnchorRestoreGuard()
     }
-  }, [cancelPendingRestoreFrames])
+  }, [
+    refreshCachedVirtualizerSnapshot,
+    cancelPendingRestoreFrames,
+    clearAnchorRestoreGuard,
+  ])
 
   useEffect(() => {
     const viewport = scrollRef.current
@@ -623,6 +784,14 @@ function VirtualizedMessageThreadImpl<T>({
         pendingRestoreRef.current = null
         cancelPendingRestoreFrames()
       }
+      if (anchorRestoreActiveRef.current) {
+        clearAnchorRestoreGuard()
+      }
+    }
+    const onKeyDownCancelRestore = (event: KeyboardEvent) => {
+      if (SCROLL_KEYS.has(event.key)) {
+        cancelRestoreOnUserInput()
+      }
     }
 
     const parent = viewport.parentElement
@@ -635,6 +804,10 @@ function VirtualizedMessageThreadImpl<T>({
     viewport.addEventListener("touchstart", cancelRestoreOnUserInput, {
       passive: true,
     })
+    viewport.addEventListener("pointerdown", cancelRestoreOnUserInput, {
+      passive: true,
+    })
+    viewport.addEventListener("keydown", onKeyDownCancelRestore)
     return () => {
       parent?.removeEventListener("scroll", onScrollCapture, { capture: true })
       viewport.removeEventListener("scroll", onScrollCapture, {
@@ -643,15 +816,15 @@ function VirtualizedMessageThreadImpl<T>({
       viewport.removeEventListener("scroll", onNativeScroll)
       viewport.removeEventListener("wheel", cancelRestoreOnUserInput)
       viewport.removeEventListener("touchstart", cancelRestoreOnUserInput)
+      viewport.removeEventListener("pointerdown", cancelRestoreOnUserInput)
+      viewport.removeEventListener("keydown", onKeyDownCancelRestore)
     }
-  }, [scrollRef, recordScrollPosition, cancelPendingRestoreFrames])
-
-  useEffect(() => {
-    rowOffsetRef.current = rowOffset
-    loadOlderStateRef.current = { hasOlder, isLoadingOlder, onLoadOlder }
-    viewportTopListenerRef.current = onViewportTopChange
-    itemsRef.current = { items, getItemKey }
-  })
+  }, [
+    scrollRef,
+    recordScrollPosition,
+    cancelPendingRestoreFrames,
+    clearAnchorRestoreGuard,
+  ])
 
   // The row at the viewport's top, reported when it changes. Read a frame
   // after whatever moved it, when virtua has laid the rows out.
@@ -798,9 +971,12 @@ function VirtualizedMessageThreadImpl<T>({
     if (isSurfaceHiddenRef.current || (handle && handle.viewportSize <= 0)) {
       return
     }
+    if (anchorRestoreActiveRef.current) {
+      clearAnchorRestoreGuard()
+    }
     recordScrollPosition()
     updateKeptRows(handle?.scrollOffset ?? 0)
-  }, [recordScrollPosition, updateKeptRows])
+  }, [clearAnchorRestoreGuard, recordScrollPosition, updateKeptRows])
 
   // Make the scroll viewport focusable so the browser's native keyboard
   // scrolling (Arrow keys, PageUp/PageDown, Home/End, Space) works — matching
@@ -905,6 +1081,21 @@ function VirtualizedMessageThreadImpl<T>({
     () => (hasOlder ? [LOAD_OLDER_ROW, ...items] : items),
     [hasOlder, items]
   )
+  const initialVirtualizerCache = useMemo<CacheSnapshot | undefined>(() => {
+    if (scrollRestoreKey == null || items.length === 0) return undefined
+    const cached = tabScrollCache.get(scrollRestoreKey)
+    if (!cached?.virtualizerCache) return undefined
+    if (
+      cached.cacheRowCount === rows.length &&
+      cached.cacheHasOlder === hasOlder &&
+      cached.cacheFirstItemKey === getItemKey(items[0]!, 0) &&
+      cached.cacheLastItemKey ===
+        getItemKey(items[items.length - 1]!, items.length - 1)
+    ) {
+      return cached.virtualizerCache
+    }
+    return undefined
+  }, [scrollRestoreKey, items, rows.length, hasOlder, getItemKey])
   const total = items.length
   const renderRow = (row: T | typeof LOAD_OLDER_ROW, index: number) => {
     if (row === LOAD_OLDER_ROW) {
@@ -967,6 +1158,7 @@ function VirtualizedMessageThreadImpl<T>({
             bufferSize={bufferSize}
             shift={shift}
             keepMounted={keepMounted}
+            cache={initialVirtualizerCache}
             onScroll={handleScroll}
             onScrollEnd={handleScrollEnd}
             data={rows}
