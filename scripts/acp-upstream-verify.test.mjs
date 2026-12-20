@@ -1,0 +1,542 @@
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import test from "node:test"
+import { fileURLToPath } from "node:url"
+
+import {
+  ANTIGRAVITY_PLATFORMS,
+  applyBumpToRepo,
+  assertInsideSandbox,
+  buildBumpBranchName,
+  compareSemver,
+  compareSmokeResults,
+  extractCodexNestedVersion,
+  extractNodeFloor,
+  isStableSemver,
+  parsePinnedRegistry,
+  renderPrBody,
+  renderReport,
+  runCheck,
+  runSingleSmoke,
+} from "./acp-upstream-verify.mjs"
+import { validateTopicBranch } from "./fork-pr-workflow.mjs"
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = path.resolve(SCRIPT_DIR, "..")
+
+const REGISTRY_REL = "src-tauri/crates/codeg-core/src/acp/registry.rs"
+const LATEST_RELEASE_REL =
+  "src-tauri/crates/codeg-acp/src/acp/latest_release.rs"
+const PREFLIGHT_REL = "src-tauri/crates/codeg-acp/src/acp/preflight.rs"
+
+function makeFixtureRepo(eol = "\n") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codeg-acp-fixture-"))
+  const copy = (rel) => {
+    const src = path.join(REPO_ROOT, rel)
+    const dst = path.join(root, rel)
+    fs.mkdirSync(path.dirname(dst), { recursive: true })
+    const normalized = fs.readFileSync(src, "utf8").replace(/\r?\n/g, eol)
+    fs.writeFileSync(dst, normalized, "utf8")
+  }
+  copy(REGISTRY_REL)
+  copy(LATEST_RELEASE_REL)
+  copy(PREFLIGHT_REL)
+  return root
+}
+
+function makeFakeDigest(ch) {
+  return ch.repeat(64)
+}
+
+test("parsePinnedRegistry parses live repository registry.rs cleanly", () => {
+  const registryText = fs.readFileSync(
+    path.join(REPO_ROOT, REGISTRY_REL),
+    "utf8"
+  )
+  const parsed = parsePinnedRegistry(registryText)
+
+  assert.ok(isStableSemver(parsed.antigravity.version))
+  for (const spec of ANTIGRAVITY_PLATFORMS) {
+    const entry = parsed.antigravity.platforms[spec.platform]
+    assert.ok(entry, `missing ${spec.platform}`)
+    assert.match(entry.url, new RegExp(parsed.antigravity.version))
+    assert.match(entry.sha256, /^[0-9a-f]{64}$/)
+  }
+
+  assert.ok(isStableSemver(parsed.codex.version))
+  assert.equal(
+    parsed.codex.package,
+    `@agentclientprotocol/codex-acp@${parsed.codex.version}`
+  )
+  assert.ok(isStableSemver(parsed.codex.nestedVersionFallback))
+
+  assert.ok(isStableSemver(parsed.claude.version))
+  assert.equal(
+    parsed.claude.package,
+    `@agentclientprotocol/claude-agent-acp@${parsed.claude.version}`
+  )
+})
+
+test("version, node floor, nested version, and branch helpers behave strictly", () => {
+  assert.equal(isStableSemver("1.6.1"), true)
+  assert.equal(isStableSemver("v2.17.0"), true)
+  assert.equal(isStableSemver("1.6.1-rc.1"), false)
+  assert.equal(isStableSemver("latest"), false)
+
+  assert.equal(compareSemver("1.6.1", "1.5.32"), 1)
+  assert.equal(compareSemver("1.5.32", "1.6.1"), -1)
+  assert.equal(compareSemver("v2.16.1", "2.16.1"), 0)
+
+  assert.equal(extractNodeFloor(">=22"), "22.0.0")
+  assert.equal(extractNodeFloor(">=20.3.0"), "20.3.0")
+  assert.equal(extractNodeFloor("invalid"), null)
+
+  assert.equal(extractCodexNestedVersion("^0.178.0"), "0.178.0")
+  assert.equal(extractCodexNestedVersion("~0.179.1"), "0.179.1")
+  assert.equal(extractCodexNestedVersion("workspace:*"), null)
+
+  for (const [agent, ver] of [
+    ["antigravity", "v1.6.1"],
+    ["codex", "2.17.0"],
+    ["claude", "0.119.0"],
+  ]) {
+    const branch = buildBumpBranchName(agent, ver)
+    assert.equal(validateTopicBranch(branch), branch)
+  }
+})
+
+test("assertInsideSandbox rejects escapes, repo root, home dir, and prod config dirs", () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "codeg-sbx-test-"))
+  const home = path.join(sandbox, "fake-home")
+  const root = path.join(sandbox, "isolated")
+  const repo = path.join(sandbox, "repo")
+  fs.mkdirSync(root, { recursive: true })
+  try {
+    const inside = path.join(root, "state", "antigravity")
+    assert.equal(
+      assertInsideSandbox(inside, root, { repoRoot: repo, homeDir: home }),
+      path.resolve(inside)
+    )
+    assert.throws(
+      () =>
+        assertInsideSandbox(path.join(root, "..", "escape"), root, {
+          repoRoot: repo,
+          homeDir: home,
+        }),
+      /Sandbox violation/
+    )
+    assert.throws(
+      () => assertInsideSandbox(home, home, { repoRoot: repo, homeDir: home }),
+      /Sandbox violation/
+    )
+    assert.throws(
+      () =>
+        assertInsideSandbox(path.join(home, ".gemini", "x"), home, {
+          repoRoot: repo,
+          homeDir: home,
+        }),
+      /Sandbox violation/
+    )
+    assert.throws(
+      () => assertInsideSandbox(repo, repo, { repoRoot: repo, homeDir: home }),
+      /Sandbox violation/
+    )
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test("runCheck marks updates accurately and requires all 6 Antigravity digests", async () => {
+  const completeAssets = ANTIGRAVITY_PLATFORMS.map((spec, idx) => ({
+    name: spec.asset,
+    browser_download_url: `https://github.com/google-antigravity/antigravity-cli/releases/download/9.9.9/${spec.asset}`,
+    digest: `sha256:${makeFakeDigest(String(idx))}`,
+  }))
+  const report = await runCheck({
+    agent: "all",
+    repoRoot: REPO_ROOT,
+    fetchJsonFn: async (url) => {
+      if (url.includes("antigravity-cli")) {
+        return {
+          tag_name: "9.9.9",
+          draft: false,
+          prerelease: false,
+          html_url: "https://example.test/agy/9.9.9",
+          published_at: "2026-12-20T00:00:00Z",
+          body: "New release",
+          assets: completeAssets,
+        }
+      }
+      if (url.includes("codex-acp")) {
+        return {
+          version: "9.1.0",
+          engines: { node: ">=22" },
+          dependencies: { "@openai/codex": "^0.999.0" },
+        }
+      }
+      return {
+        version: "0.0.1",
+        engines: { node: ">=22" },
+        dependencies: { "@anthropic-ai/claude-agent-sdk": "0.1.0" },
+      }
+    },
+    fetchNotesFn: async () => ({
+      url: "https://example.test/notes",
+      publishedAt: "2026-12-20T00:00:00Z",
+      body: "notes",
+    }),
+  })
+  assert.equal(report.agents.antigravity.updateAvailable, true)
+  assert.equal(report.agents.codex.updateAvailable, true)
+  assert.equal(report.agents.codex.nodeFloor, "22.0.0")
+  assert.equal(report.agents.codex.nestedVersion, "0.999.0")
+  assert.equal(report.agents.claude.updateAvailable, false)
+
+  const missingDigestReport = await runCheck({
+    agent: "antigravity",
+    repoRoot: REPO_ROOT,
+    fetchJsonFn: async () => ({
+      tag_name: "9.9.9",
+      draft: false,
+      prerelease: false,
+      assets: completeAssets.slice(0, 5),
+    }),
+  })
+  assert.equal(missingDigestReport.agents.antigravity.updateAvailable, false)
+  assert.equal(missingDigestReport.agents.antigravity.missingAssets.length, 1)
+})
+
+test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and no BOM", () => {
+  for (const eol of ["\r\n", "\n"]) {
+    const fixture = makeFixtureRepo(eol)
+    try {
+      const agyPlatforms = {}
+      ANTIGRAVITY_PLATFORMS.forEach((spec, idx) => {
+        agyPlatforms[spec.platform] = {
+          platform: spec.platform,
+          url: `https://github.com/google-antigravity/antigravity-cli/releases/download/9.9.9/${spec.asset}`,
+          sha256: makeFakeDigest(String(idx)),
+        }
+      })
+      applyBumpToRepo({
+        agent: "antigravity",
+        repoRoot: fixture,
+        entry: {
+          agent: "antigravity",
+          updateAvailable: true,
+          latestVersion: "9.9.9",
+          platforms: agyPlatforms,
+        },
+      })
+
+      applyBumpToRepo({
+        agent: "codex",
+        repoRoot: fixture,
+        entry: {
+          agent: "codex",
+          updateAvailable: true,
+          latestVersion: "9.1.0",
+          nodeFloor: "22.0.0",
+          nestedVersion: "0.999.0",
+        },
+      })
+
+      applyBumpToRepo({
+        agent: "claude",
+        repoRoot: fixture,
+        entry: {
+          agent: "claude",
+          updateAvailable: true,
+          latestVersion: "9.2.0",
+          nodeFloor: "22.0.0",
+        },
+      })
+
+      const regBuf = fs.readFileSync(path.join(fixture, REGISTRY_REL))
+      assert.notDeepEqual([regBuf[0], regBuf[1], regBuf[2]], [0xef, 0xbb, 0xbf])
+      const regText = regBuf.toString("utf8")
+      if (eol === "\r\n") {
+        assert.ok(regText.includes("\r\n"))
+        assert.equal(regText.replace(/\r\n/g, "").includes("\n"), false)
+      } else {
+        assert.equal(regText.includes("\r\n"), false)
+      }
+      const reparsed = parsePinnedRegistry(regText)
+      assert.equal(reparsed.antigravity.version, "9.9.9")
+      assert.equal(reparsed.codex.version, "9.1.0")
+      assert.equal(reparsed.codex.nodeRequired, "22.0.0")
+      assert.equal(reparsed.codex.nestedVersionFallback, "0.999.0")
+      assert.equal(reparsed.claude.version, "9.2.0")
+
+      const latestText = fs.readFileSync(
+        path.join(fixture, LATEST_RELEASE_REL),
+        "utf8"
+      )
+      assert.match(latestText, /assert_eq!\(pin, "9\.9\.9"\);/)
+      assert.match(latestText, /releases\/download\/9\.9\.9\//)
+
+      const preflightText = fs.readFileSync(
+        path.join(fixture, PREFLIGHT_REL),
+        "utf8"
+      )
+      assert.match(preflightText, /"@agentclientprotocol\/codex-acp@9\.1\.0"/)
+      assert.match(
+        preflightText,
+        /"@agentclientprotocol\/claude-agent-acp@9\.2\.0"/
+      )
+
+      // Fail closed when digest is invalid.
+      assert.throws(() =>
+        applyBumpToRepo({
+          agent: "antigravity",
+          repoRoot: fixture,
+          entry: {
+            agent: "antigravity",
+            updateAvailable: true,
+            latestVersion: "10.0.0",
+            platforms: {},
+          },
+        })
+      )
+    } finally {
+      fs.rmSync(fixture, { recursive: true, force: true })
+    }
+  }
+})
+
+test("end-to-end isolated stdio ACP smoke verifies mock gateway, MCP, tools, reload, and regressions", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codeg-fake-acp-"))
+  const fakeAdapterPath = path.join(tmpDir, "fake-acp.mjs")
+  const fakeAdapterSrc = `
+import fs from "node:fs"
+import path from "node:path"
+import readline from "node:readline"
+import { spawn } from "node:child_process"
+
+const args = process.argv.slice(2)
+if (args.includes("--version")) {
+  console.log("fake-antigravity 1.6.1")
+  process.exit(0)
+}
+const gIdx = args.indexOf("--gemini-dir")
+const geminiDir = gIdx >= 0 ? args[gIdx + 1] : process.cwd()
+if (process.env.GEMINI_HOME) {
+  console.error("GEMINI_HOME must be unset")
+  process.exit(2)
+}
+const gwUrl = process.env.AGY_LLM_GATEWAY_URL
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n")
+let nextSrvId = 1
+const srvPending = new Map()
+const askClient = (method, params) => new Promise((resolve, reject) => {
+  const id = "srv-" + (nextSrvId++)
+  srvPending.set(id, { resolve, reject })
+  send({ jsonrpc: "2.0", id, method, params })
+})
+
+const callGateway = async (messages, tools) => {
+  const res = await fetch(gwUrl + "/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "gpt-5", stream: false, messages, tools }),
+  })
+  return res.json()
+}
+
+rl.on("line", async (line) => {
+  const msg = JSON.parse(line)
+  if (msg.id && !msg.method && srvPending.has(msg.id)) {
+    const p = srvPending.get(msg.id)
+    srvPending.delete(msg.id)
+    if (msg.error) p.reject(new Error(msg.error.message))
+    else p.resolve(msg.result)
+    return
+  }
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "Fake Antigravity", version: "1.6.1" },
+        agentCapabilities: { loadSession: true, promptCapabilities: { image: true } },
+      },
+    })
+  } else if (msg.method === "session/new") {
+    const mcp = msg.params.mcpServers?.[0]
+    if (mcp) {
+      const child = spawn(mcp.command, mcp.args, { stdio: ["pipe", "pipe", "pipe"] })
+      await new Promise((resolve, reject) => {
+        const mrl = readline.createInterface({ input: child.stdout })
+        mrl.once("line", (l) => {
+          const parsed = JSON.parse(l)
+          child.kill()
+          if (parsed.result?.serverInfo?.name === "codeg-smoke-mcp") resolve()
+          else reject(new Error("bad mcp"))
+        })
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\\n")
+      })
+    }
+    const sid = "sess-smoke-1"
+    fs.mkdirSync(path.join(geminiDir, "antigravity-cli", "brain", sid), { recursive: true })
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: sid,
+        modes: { availableModes: [{ id: "default" }] },
+        configOptions: [{ id: "model" }],
+      },
+    })
+  } else if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId
+    const text = msg.params.prompt?.[0]?.text ?? ""
+    if (text.includes("SMOKE_TOOL_TEST")) {
+      const first = await callGateway(
+        [{ role: "user", content: text }],
+        [{ type: "function", function: { name: "read_file" } }]
+      )
+      const tc = first.choices[0].message.tool_calls[0]
+      const tcArgs = JSON.parse(tc.function.arguments)
+      await askClient("session/request_permission", {
+        sessionId: sid,
+        options: [{ optionId: "allow", kind: "allow_once" }],
+      })
+      const fileRes = await askClient("fs/read_text_file", { path: tcArgs.Path })
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "tool_call", toolCallId: tc.id, title: "read_file" },
+        },
+      })
+      const second = await callGateway([
+        { role: "user", content: text },
+        first.choices[0].message,
+        { role: "tool", tool_call_id: tc.id, content: fileRes.content },
+      ])
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: second.choices[0].message.content },
+          },
+        },
+      })
+    } else {
+      const data = await callGateway([{ role: "user", content: text }])
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: data.choices[0].message.content },
+          },
+        },
+      })
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } })
+  } else if (msg.method === "session/load") {
+    const exists = fs.existsSync(path.join(geminiDir, "antigravity-cli", "brain", msg.params.sessionId))
+    if (!exists) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "missing" } })
+    } else {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} })
+    }
+  }
+})
+`
+  fs.writeFileSync(fakeAdapterPath, fakeAdapterSrc, "utf8")
+  try {
+    const result = await runSingleSmoke({
+      agent: "antigravity",
+      version: "1.6.1",
+      label: "candidate",
+      launchSpec: {
+        command: process.execPath,
+        argsPrefix: [fakeAdapterPath],
+        sha256Verified: true,
+      },
+      requestTimeoutMs: 15_000,
+    })
+    assert.equal(result.ok, true, JSON.stringify(result.steps))
+    const cmpOk = compareSmokeResults(result, result)
+    assert.equal(cmpOk.ok, true)
+
+    const regressed = {
+      ...result,
+      agentCapabilities: {
+        loadSession: true,
+        promptCapabilities: { image: false },
+      },
+    }
+    const cmpFail = compareSmokeResults(result, regressed)
+    assert.equal(cmpFail.ok, false)
+    assert.match(cmpFail.regressions[0], /promptCapabilities\.image/)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test("renderReport and renderPrBody produce structured template-aligned markdown", () => {
+  const platforms = {}
+  for (const spec of ANTIGRAVITY_PLATFORMS) {
+    platforms[spec.platform] = {
+      platform: spec.platform,
+      url: `https://example.test/${spec.asset}`,
+      sha256: makeFakeDigest("a"),
+    }
+  }
+  const checkReport = {
+    checkedAt: "2026-12-20T08:00:00Z",
+    agents: {
+      antigravity: {
+        agent: "antigravity",
+        displayName: "Google Antigravity",
+        pinnedVersion: "1.5.32",
+        latestVersion: "1.6.1",
+        releaseUrl:
+          "https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.1",
+        releaseNotes: "- Fixed cwd on session/load\n- Improved Windows proxy",
+        updateAvailable: true,
+        platforms,
+      },
+    },
+  }
+  const smokeReports = [
+    {
+      agent: "antigravity",
+      os: "linux",
+      arch: "x64",
+      baselineVersion: "1.5.32",
+      candidateVersion: "1.6.1",
+      ok: true,
+      regressions: [],
+      notes: ["Added configOption: foo"],
+    },
+  ]
+  const md = renderReport({ checkReport, smokeReports })
+  assert.match(md, /Google Antigravity/)
+  assert.match(md, /1\.6\.1/)
+  assert.match(md, /Added configOption: foo/)
+
+  const prBody = renderPrBody({
+    agent: "antigravity",
+    entry: checkReport.agents.antigravity,
+    smokeReports,
+  })
+  assert.match(prBody, /## 用户可见变更（中文摘要）/)
+  assert.match(prBody, /## 技术改动明细/)
+  assert.match(prBody, /## 验证与测试/)
+  assert.match(prBody, /## AI 协作信息/)
+  assert.match(prBody, /windows-x86_64/)
+})

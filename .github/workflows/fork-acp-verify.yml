@@ -1,0 +1,340 @@
+name: Fork ACP Upstream Verify
+
+on:
+  schedule:
+    - cron: "15 2 * * *"
+  workflow_dispatch:
+    inputs:
+      agent:
+        description: "Agent to check and verify"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - antigravity
+          - codex
+          - claude
+      force_smoke:
+        description: "Run isolated A/B smoke even when pinned version matches latest"
+        required: false
+        default: false
+        type: boolean
+      create_draft_pr:
+        description: "Create a Draft bump PR on fork/personal when Linux + Windows smoke both pass"
+        required: false
+        default: true
+        type: boolean
+      force_pr:
+        description: "Create Draft PR even if a closed PR already exists for the same branch"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: fork-acp-verify-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository != 'spacering-net/codeg'
+    name: Check upstream ACP releases
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      has_targets: ${{ steps.plan.outputs.has_targets }}
+      targets_json: ${{ steps.plan.outputs.targets_json }}
+      upgradable_json: ${{ steps.plan.outputs.upgradable_json }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - id: plan
+        name: Query official upstream releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_AGENT: ${{ inputs.agent || 'all' }}
+          FORCE_SMOKE: ${{ inputs.force_smoke && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          node scripts/acp-upstream-verify.mjs check --agent "${TARGET_AGENT}" --json --out check-report.json
+          node -e '
+            const fs = require("node:fs")
+            const report = JSON.parse(fs.readFileSync("check-report.json", "utf8"))
+            const forceSmoke = process.env.FORCE_SMOKE === "true"
+            const entries = Object.values(report.agents)
+            const upgradable = entries.filter((e) => e.updateAvailable).map((e) => e.agent)
+            const targets = forceSmoke ? entries.map((e) => e.agent) : upgradable
+            const out = process.env.GITHUB_OUTPUT
+            fs.appendFileSync(out, `has_targets=${targets.length > 0}\n`)
+            fs.appendFileSync(out, `targets_json=${JSON.stringify(targets)}\n`)
+            fs.appendFileSync(out, `upgradable_json=${JSON.stringify(upgradable)}\n`)
+          '
+          if [[ "$(grep '^has_targets=' "$GITHUB_OUTPUT" | cut -d= -f2)" != "true" ]]; then
+            node scripts/acp-upstream-verify.mjs render-report --check-file check-report.json --out acp-verify-summary.md
+            cat acp-verify-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload check report
+        uses: actions/upload-artifact@v4
+        with:
+          name: acp-check-report
+          path: check-report.json
+          retention-days: 7
+          if-no-files-found: error
+
+  smoke-matrix:
+    needs: check
+    if: github.repository != 'spacering-net/codeg' && needs.check.outputs.has_targets == 'true'
+    name: Smoke ${{ matrix.agent }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+        agent: ${{ fromJson(needs.check.outputs.targets_json) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download check report
+        uses: actions/download-artifact@v4
+        with:
+          name: acp-check-report
+
+      - name: Run isolated A/B stdio smoke
+        shell: bash
+        env:
+          AGENT_ID: ${{ matrix.agent }}
+          RUNNER_OS_LABEL: ${{ runner.os }}
+        run: |
+          set -euo pipefail
+          node scripts/acp-upstream-verify.mjs smoke \
+            --agent "${AGENT_ID}" \
+            --check-file check-report.json \
+            --json \
+            --report "smoke-${AGENT_ID}-${RUNNER_OS_LABEL}.json"
+
+      - name: Upload smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ matrix.agent }}-${{ runner.os }}
+          path: smoke-${{ matrix.agent }}-${{ runner.os }}.json
+          retention-days: 7
+          if-no-files-found: warn
+
+  publish-and-pr:
+    needs: [check, smoke-matrix]
+    if: always() && github.repository != 'spacering-net/codeg' && needs.check.outputs.has_targets == 'true'
+    name: Publish summary and open Draft bump PR
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fork/personal
+          fetch-depth: 0
+          token: ${{ secrets.FORK_ACP_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download check report
+        uses: actions/download-artifact@v4
+        with:
+          name: acp-check-report
+
+      - name: Download smoke reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: smoke-*
+          path: smoke-reports
+
+      - name: Render step summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/acp-upstream-verify.mjs render-report \
+            --check-file check-report.json \
+            --smoke-dir smoke-reports \
+            --out acp-verify-summary.md
+          cat acp-verify-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Apply verified bump and open Draft PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.FORK_ACP_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          USING_PAT: ${{ secrets.FORK_ACP_BOT_TOKEN != '' && 'true' || 'false' }}
+          UPGRADABLE_JSON: ${{ needs.check.outputs.upgradable_json }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CREATE_DRAFT_PR: ${{ inputs.create_draft_pr }}
+          FORCE_PR: ${{ inputs.force_pr && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          mkdir -p acp-bump-artifacts
+          CREATE_PR="false"
+          if [[ "${EVENT_NAME}" == "schedule" || "${INPUT_CREATE_DRAFT_PR}" == "true" ]]; then
+            CREATE_PR="true"
+          fi
+
+          if [[ "${CREATE_PR}" != "true" ]]; then
+            echo "Draft PR creation disabled for this run."
+            exit 0
+          fi
+
+          git fetch --no-tags origin fork/personal
+          if [[ "${USING_PAT}" == "true" ]]; then
+            IDENT_LINE=$(gh api user --jq '"\(.login)\t\(.id)+\(.login)@users.noreply.github.com"')
+            GIT_NAME="${IDENT_LINE%%$'\t'*}"
+            GIT_EMAIL="${IDENT_LINE#*$'\t'}"
+          else
+            GIT_NAME="github-actions[bot]"
+            GIT_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+          fi
+          git config user.name "${GIT_NAME}"
+          git config user.email "${GIT_EMAIL}"
+
+          AGENTS=$(node -e 'console.log(JSON.parse(process.env.UPGRADABLE_JSON || "[]").join(" "))')
+          for AGENT in ${AGENTS}; do
+            LINUX_OK=$(node -e '
+              const fs = require("node:fs")
+              const path = require("node:path")
+              const target = process.argv[1]
+              const osLabel = process.argv[2]
+              const expected = `smoke-${target}-${osLabel}.json`
+              let found = null
+              const walk = (d) => {
+                if (!fs.existsSync(d)) return
+                for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+                  const full = path.join(d, e.name)
+                  if (e.isDirectory()) walk(full)
+                  else if (e.name === expected) found = full
+                }
+              }
+              walk("smoke-reports")
+              if (!found) { console.log("false"); process.exit(0) }
+              const parsed = JSON.parse(fs.readFileSync(found, "utf8"))
+              console.log(parsed.ok === true ? "true" : "false")
+            ' "${AGENT}" "Linux")
+            WIN_OK=$(node -e '
+              const fs = require("node:fs")
+              const path = require("node:path")
+              const target = process.argv[1]
+              const osLabel = process.argv[2]
+              const expected = `smoke-${target}-${osLabel}.json`
+              let found = null
+              const walk = (d) => {
+                if (!fs.existsSync(d)) return
+                for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+                  const full = path.join(d, e.name)
+                  if (e.isDirectory()) walk(full)
+                  else if (e.name === expected) found = full
+                }
+              }
+              walk("smoke-reports")
+              if (!found) { console.log("false"); process.exit(0) }
+              const parsed = JSON.parse(fs.readFileSync(found, "utf8"))
+              console.log(parsed.ok === true ? "true" : "false")
+            ' "${AGENT}" "Windows")
+
+            if [[ "${LINUX_OK}" != "true" || "${WIN_OK}" != "true" ]]; then
+              echo "::warning::Skipping Draft PR for ${AGENT}: Linux ok=${LINUX_OK}, Windows ok=${WIN_OK}"
+              echo "- ⚠️ 跳过 \`${AGENT}\` 自动升级 PR（Linux ok=\`${LINUX_OK}\`，Windows ok=\`${WIN_OK}\`）" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+
+            LATEST_VER=$(node -e 'const r=JSON.parse(require("node:fs").readFileSync("check-report.json","utf8"));console.log(r.agents[process.argv[1]].latestVersion)' "${AGENT}")
+            DISPLAY_NAME=$(node -e 'const r=JSON.parse(require("node:fs").readFileSync("check-report.json","utf8"));console.log(r.agents[process.argv[1]].displayName)' "${AGENT}")
+            BRANCH="fork/feat-acp-bump-${AGENT}-${LATEST_VER,,}"
+
+            EXISTING_JSON=$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "${BRANCH}" --state all --json number,state)
+            OPEN_NUM=$(node -e 'const p=JSON.parse(process.argv[1]).find(x=>x.state==="OPEN");console.log(p?p.number:"")' "${EXISTING_JSON}")
+            CLOSED_NUM=$(node -e 'const p=JSON.parse(process.argv[1]).find(x=>x.state==="CLOSED"||x.state==="MERGED");console.log(p?p.number:"")' "${EXISTING_JSON}")
+            if [[ -n "${OPEN_NUM}" ]]; then
+              echo "Draft/open PR #${OPEN_NUM} already exists for ${BRANCH}; skipping."
+              echo "- ℹ️ \`${AGENT}\` \`${LATEST_VER}\` 已有进行中的 PR #${OPEN_NUM}，跳过重复创建。" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            if [[ -n "${CLOSED_NUM}" && "${FORCE_PR}" != "true" ]]; then
+              echo "Closed/merged PR #${CLOSED_NUM} already exists for ${BRANCH}; skipping."
+              echo "- ℹ️ \`${AGENT}\` \`${LATEST_VER}\` 已有历史 PR #${CLOSED_NUM}，跳过（如需重开请勾选 force_pr）。" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+
+            git checkout -B "${BRANCH}" origin/fork/personal
+            node scripts/acp-upstream-verify.mjs apply-bump --agent "${AGENT}" --check-file check-report.json
+            node scripts/verify-fork-metadata.mjs
+            node scripts/verify-disk-io-guardrails.mjs
+            node --test scripts/verify-disk-io-guardrails.test.mjs
+            git diff > "acp-bump-artifacts/bump-${AGENT}.patch"
+            node scripts/acp-upstream-verify.mjs render-report \
+              --check-file check-report.json \
+              --smoke-dir smoke-reports \
+              --pr-body-agent "${AGENT}" \
+              --pr-body-out "acp-bump-artifacts/pr-body-${AGENT}.md"
+
+            git add -- src-tauri/crates/codeg-core/src/acp/registry.rs src-tauri/crates/codeg-acp/src/acp/latest_release.rs src-tauri/crates/codeg-acp/src/acp/preflight.rs
+            git commit -m "chore(acp): bump ${DISPLAY_NAME} to ${LATEST_VER}"
+
+            if ! git push -u origin "${BRANCH}"; then
+              echo "::warning::Failed pushing branch ${BRANCH}; patch saved as artifact."
+              echo "- ⚠️ 推送分支 \`${BRANCH}\` 失败（已上传补丁制品 \`acp-bump-artifacts/bump-${AGENT}.patch\`）。" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+
+            if PR_OUTPUT=$(gh pr create \
+              --repo "${GITHUB_REPOSITORY}" \
+              --draft \
+              --base fork/personal \
+              --head "${BRANCH}" \
+              --title "chore(acp): bump ${DISPLAY_NAME} to ${LATEST_VER}" \
+              --body-file "acp-bump-artifacts/pr-body-${AGENT}.md" 2>&1); then
+              echo "Created Draft PR: ${PR_OUTPUT}"
+              PR_NUM=$(node -e 'const m=process.argv[1].match(/\/pull\/(\d+)/);console.log(m?m[1]:"")' "${PR_OUTPUT}")
+              if [[ -n "${PR_NUM}" ]]; then
+                gh pr comment "${PR_NUM}" --repo "${GITHUB_REPOSITORY}" --body "@codex review" || echo "::warning::Failed posting @codex review comment on PR #${PR_NUM}"
+              fi
+              echo "- ✅ 已创建 Draft 升级 PR：${PR_OUTPUT}" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::gh pr create failed for ${AGENT}: ${PR_OUTPUT}"
+              echo "::warning::Enable 'Allow GitHub Actions to create and approve pull requests' or configure FORK_ACP_BOT_TOKEN secret."
+              echo "- ⚠️ 分支 \`${BRANCH}\` 已推送，但创建 PR 失败（请在仓库 Settings → Actions → General 勾选允许 GitHub Actions 创建 PR，或配置 \`FORK_ACP_BOT_TOKEN\`；补丁已作为 artifact 上传）。" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Upload bump patches and PR bodies
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acp-bump-artifacts
+          path: acp-bump-artifacts/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Fail job if any smoke check failed
+        shell: bash
+        env:
+          SMOKE_RESULT: ${{ needs.smoke-matrix.result }}
+        run: |
+          if [[ "${SMOKE_RESULT}" != "success" ]]; then
+            echo "::error::One or more isolated ACP smoke checks failed (result=${SMOKE_RESULT})."
+            exit 1
+          fi

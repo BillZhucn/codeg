@@ -23,6 +23,8 @@ export const REQUIRED_CHECKS = [
 export const CODEX_BOT_LOGIN = "chatgpt-codex-connector[bot]"
 export const NOREPLY_EMAIL_RE =
   /^(?:\d+\+)?billzhucn@users\.noreply\.github\.com$/i
+export const GITHUB_ACTIONS_BOT_EMAIL_RE =
+  /^41898282\+github-actions\[bot\]@users\.noreply\.github\.com$/i
 
 export const FORK_ORIGIN_URL_RE =
   /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)BillZhucn\/codeg(?:\.git)?\/?$/i
@@ -969,7 +971,13 @@ function verifyCommitHistoryNoreply(dir, ctx) {
     .filter(Boolean)
   for (const line of lines) {
     const [sha, ae, ce] = line.split("\t")
-    if (!NOREPLY_EMAIL_RE.test(ae || "") || !NOREPLY_EMAIL_RE.test(ce || "")) {
+    const authorOk =
+      NOREPLY_EMAIL_RE.test(ae || "") ||
+      GITHUB_ACTIONS_BOT_EMAIL_RE.test(ae || "")
+    const committerOk =
+      NOREPLY_EMAIL_RE.test(ce || "") ||
+      GITHUB_ACTIONS_BOT_EMAIL_RE.test(ce || "")
+    if (!authorOk || !committerOk) {
       throw new CliError(
         `Refusing push: commit ${sha} has non-noreply author/committer email (${ae} / ${ce}). If syncing upstream commits, verify the 'upstream' remote points to spacering-net/codeg and run 'git fetch upstream'.`
       )
