@@ -6437,6 +6437,7 @@ impl ConnectionManager {
     /// Bind a connection to an existing conversation row so its selection is
     /// persisted there before the first prompt links it (see
     /// `acp::selection::SelectionPersister::bind`).
+    #[codeg_macros::boxed_async]
     pub async fn bind_selection_conversation(
         &self,
         conn_id: &str,
