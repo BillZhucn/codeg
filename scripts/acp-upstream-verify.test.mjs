@@ -19,6 +19,7 @@ import {
   renderPrBody,
   renderReport,
   resolveAntigravityAssetForVersion,
+  resolveTarCommand,
   runCheck,
   runSingleSmoke,
 } from "./acp-upstream-verify.mjs"
@@ -108,18 +109,91 @@ test("version, node floor, nested version, and branch helpers behave strictly", 
   }
 })
 
+test("resolveTarCommand selects Windows System32 bsdtar and falls back cleanly", () => {
+  assert.equal(
+    resolveTarCommand(
+      "win32",
+      { SystemRoot: "C:\\Windows" },
+      (p) => p === "C:\\Windows\\System32\\tar.exe"
+    ),
+    "C:\\Windows\\System32\\tar.exe"
+  )
+  assert.equal(
+    resolveTarCommand(
+      "win32",
+      { windir: "D:\\Win" },
+      (p) => p === "D:\\Win\\System32\\tar.exe"
+    ),
+    "D:\\Win\\System32\\tar.exe"
+  )
+  assert.equal(
+    resolveTarCommand(
+      "win32",
+      {},
+      (p) => p === "C:\\Windows\\System32\\tar.exe"
+    ),
+    "C:\\Windows\\System32\\tar.exe"
+  )
+  assert.equal(
+    resolveTarCommand("win32", { SystemRoot: "C:\\Windows" }, () => false),
+    "tar.exe"
+  )
+  assert.equal(
+    resolveTarCommand("linux", {}, () => true),
+    "tar"
+  )
+  assert.equal(
+    resolveTarCommand("darwin", {}, () => true),
+    "tar"
+  )
+})
+
 test("assertInsideSandbox rejects escapes, repo root, home dir, and prod config dirs", () => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "codeg-sbx-test-"))
   const home = path.join(sandbox, "fake-home")
   const root = path.join(sandbox, "isolated")
   const repo = path.join(sandbox, "repo")
+  const outsideDir = path.join(sandbox, "outside")
   fs.mkdirSync(root, { recursive: true })
+  fs.mkdirSync(outsideDir, { recursive: true })
   try {
     const inside = path.join(root, "state", "antigravity")
     assert.equal(
       assertInsideSandbox(inside, root, { repoRoot: repo, homeDir: home }),
       path.resolve(inside)
     )
+    const leadingDots = path.join(root, "..leading-dots.txt")
+    assert.equal(
+      assertInsideSandbox(leadingDots, root, { repoRoot: repo, homeDir: home }),
+      path.resolve(leadingDots)
+    )
+    if (process.platform === "win32") {
+      const extended = `\\\\?\\${path.resolve(inside)}`
+      assert.equal(
+        assertInsideSandbox(extended, root, { repoRoot: repo, homeDir: home }),
+        path.resolve(inside)
+      )
+    }
+    const escapeLink = path.join(root, "escape-link")
+    let symlinkCreated = false
+    try {
+      fs.symlinkSync(outsideDir, escapeLink, "dir")
+      symlinkCreated = true
+    } catch (err) {
+      if (err?.code !== "EPERM" && err?.code !== "EACCES") {
+        throw err
+      }
+    }
+    if (symlinkCreated) {
+      assert.throws(
+        () =>
+          assertInsideSandbox(path.join(escapeLink, "secret.txt"), root, {
+            repoRoot: repo,
+            homeDir: home,
+          }),
+        /Sandbox violation/
+      )
+    }
     assert.throws(
       () =>
         assertInsideSandbox(path.join(root, "..", "escape"), root, {
