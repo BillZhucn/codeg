@@ -40,6 +40,7 @@ jobs:
           node --test scripts/generate-fork-updater-manifest.test.mjs
           node --test scripts/with-fork-gh.test.mjs
           node --test scripts/fork-pr-workflow.test.mjs
+          node --test scripts/acp-upstream-verify.test.mjs
 
   check-frontend:
     if: github.repository != 'spacering-net/codeg' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
@@ -108,6 +109,7 @@ jobs:
           node --test scripts/generate-fork-updater-manifest.test.mjs
           node --test scripts/with-fork-gh.test.mjs
           node --test scripts/fork-pr-workflow.test.mjs
+          node --test scripts/acp-upstream-verify.test.mjs
 
       - name: Install frontend dependencies
         if: steps.scope.outputs.run_frontend == 'true'
