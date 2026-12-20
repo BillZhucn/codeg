@@ -177,14 +177,27 @@ impl DbSessionMessaging {
 
     async fn next_hop_for(
         &self,
+        caller_connection_id: &str,
         caller_conv_id: Option<i32>,
-        caller_latest_turn_is_human: bool,
     ) -> Result<u32, u32> {
+        // Resolve the caller's SessionState handle before taking `self.hops`
+        // (never hold `hops` across `ConnectionManager::connections`), then
+        // inspect `latest_turn_is_human` while holding `self.hops` so a
+        // concurrent `commit_hop` after `FeedbackSubmitted` / prompt publish
+        // cannot be wiped by a stale human-turn snapshot.
+        let caller_state = self.manager.get_state(caller_connection_id).await;
         let mut hops = self.hops.lock().await;
         let now = Instant::now();
         hops.prune_expired(now);
-        if caller_latest_turn_is_human {
-            if let Some(cid) = caller_conv_id {
+        if let Some(cid) = caller_conv_id {
+            let caller_latest_turn_is_human = match caller_state.as_ref() {
+                Some(state_arc) => {
+                    let s = state_arc.read().await;
+                    session_latest_turn_is_human(&s)
+                }
+                None => false,
+            };
+            if caller_latest_turn_is_human {
                 hops.apply_human_reset(cid);
             }
         }
@@ -369,11 +382,12 @@ impl DbSessionMessaging {
             }
             Err(e) => {
                 self.rollback_hop(reservation).await;
-                SendSessionMessageOutcome::refused(
-                    target_session_id,
-                    "send_failed",
-                    e.to_string(),
-                )
+                let code = if matches!(e, AcpError::TurnInProgress) {
+                    "target_busy"
+                } else {
+                    "send_failed"
+                };
+                SendSessionMessageOutcome::refused(target_session_id, code, e.to_string())
             }
         }
     }
@@ -542,13 +556,8 @@ impl SessionMessagingAccess for DbSessionMessaging {
             );
         }
 
-        let live_map = self.manager.live_conversation_states().await;
-        let caller_latest_turn_is_human = caller_conv_id
-            .and_then(|cid| live_map.get(&cid))
-            .is_some_and(|brief| brief.latest_turn_is_human);
-
         let next_hop = match self
-            .next_hop_for(caller_conv_id, caller_latest_turn_is_human)
+            .next_hop_for(caller_connection_id, caller_conv_id)
             .await
         {
             Ok(hop) => hop,
@@ -784,6 +793,22 @@ impl SessionMessagingAccess for DbSessionMessaging {
             }
         }
     }
+}
+
+fn session_latest_turn_is_human(s: &crate::acp::SessionState) -> bool {
+    let prompt_is_session_message = s.pending_user_message.as_ref().is_some_and(|m| {
+        m.blocks.iter().any(|b| match b {
+            crate::acp::types::UserMessageBlock::Text { text } => {
+                text.trim_start().starts_with(SESSION_MESSAGE_HEADER_PREFIX)
+            }
+            _ => false,
+        })
+    });
+    let feedback_is_session_message = s
+        .feedback
+        .iter()
+        .any(|item| item.text.trim_start().starts_with(SESSION_MESSAGE_HEADER_PREFIX));
+    s.pending_user_message.is_some() && !prompt_is_session_message && !feedback_is_session_message
 }
 
 fn should_disconnect_after_spawn_send_error(err: &AcpError, turn_in_flight: bool) -> bool {
