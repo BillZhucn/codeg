@@ -35,7 +35,7 @@ use crate::acp::types::{
 };
 use crate::acp::work_task_tools::{TaskReportAck, WorkTaskToolAccess};
 use crate::acp::InternalEventBus;
-use crate::commands::acp::{build_session_runtime_env, verify_agent_installed};
+use crate::commands::acp::{build_session_runtime_env, verify_agent_installed_with_target};
 use crate::commands::conversation_ops::{
     create_conversation_core, discard_refused_conversation, emit_conversation_upsert,
     get_folder_conversation_core,
@@ -1741,7 +1741,7 @@ impl TaskEngine {
             build_session_runtime_env(&self.db, agent_type, resume_session_id.as_deref(), &self.data_dir)
                 .await
                 .map_err(|e| e.to_string())?;
-        verify_agent_installed(agent_type)
+        let verified = verify_agent_installed_with_target(agent_type)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -1753,7 +1753,7 @@ impl TaskEngine {
         let mut resumed = resume_session_id.is_some();
         let conn_id = match self
             .manager
-            .spawn_agent(
+            .spawn_agent_with_target(
                 crate::acp::ext_launch::LaunchPurpose::Session,
                 agent_type,
                 Some(wt.path.clone()),
@@ -1763,6 +1763,7 @@ impl TaskEngine {
                 self.emitter.clone(),
                 spawn_mode_id.clone(),
                 spawn_config_values.clone(),
+                Some(verified.clone()),
             )
             .await
         {
@@ -1785,7 +1786,7 @@ impl TaskEngine {
                 // (its stored one, else the task's tuple — what
                 // `resume_selection` resolved).
                 self.manager
-                    .spawn_agent(
+                    .spawn_agent_with_target(
                         crate::acp::ext_launch::LaunchPurpose::Session,
                         agent_type,
                         Some(wt.path.clone()),
@@ -1795,6 +1796,7 @@ impl TaskEngine {
                         self.emitter.clone(),
                         spawn_mode_id.clone(),
                         spawn_config_values.clone(),
+                        Some(verified),
                     )
                     .await
                     .map_err(|e| e.to_string())?

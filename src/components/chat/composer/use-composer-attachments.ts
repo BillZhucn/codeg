@@ -12,6 +12,7 @@ import {
   type SetStateAction,
 } from "react"
 import { useTranslations } from "next-intl"
+import { Selection } from "@tiptap/pm/state"
 import { toast } from "sonner"
 
 import {
@@ -158,7 +159,7 @@ export interface ComposerAttachments {
        *  (see `buildEmbeddedReferenceUri`). */
       ref?: string
     }>,
-    opts?: { atCaret?: boolean }
+    opts?: { atCaret?: boolean; focus?: boolean }
   ) => void
   appendResourceAttachments: (
     paths: string[],
@@ -200,7 +201,7 @@ export interface ComposerAttachments {
     editor: Editor,
     blocks: PromptInputBlock[],
     known?: KnownInvocations,
-    opts?: { append?: boolean }
+    opts?: { append?: boolean; focus?: boolean }
   ) => void
   removeAttachment: (id: string) => void
   clearAttachments: () => void
@@ -322,15 +323,18 @@ export function useComposerAttachments({
         realBlock?: PromptInputBlock
         ref?: string
       }>,
-      opts: { atCaret?: boolean } = {}
+      opts: { atCaret?: boolean; focus?: boolean } = {}
     ) => {
       if (items.length === 0) return
       const editor = editorRef.current?.getEditor()
       if (!editor) return
       const seen = new Set<string>()
       let chain = opts.atCaret
-        ? editor.chain().focus()
-        : editor.chain().focus("end")
+        ? editor.chain()
+        : editor.chain().command(({ tr, dispatch }) => {
+            if (dispatch) tr.setSelection(Selection.atEnd(tr.doc))
+            return true
+          })
       let inserted = 0
       for (const item of items) {
         let refUri: string
@@ -355,7 +359,14 @@ export function useComposerAttachments({
           .insertContent(" ")
         inserted++
       }
-      if (inserted > 0) chain.run()
+      if (inserted > 0) {
+        chain.run()
+        if (opts.focus !== false) {
+          editorRef.current?.focusNowProgrammatic(
+            opts.atCaret ? "preserve" : "end"
+          )
+        }
+      }
     },
     [editorRef]
   )
@@ -1073,7 +1084,7 @@ export function useComposerAttachments({
   // (`onDropFiles`) and the container-chrome drop (`handleContainerDrop`).
   const insertTreeDropAtPoint = useCallback(
     (absPath: string, clientX: number, clientY: number) => {
-      editorRef.current?.focusAtCoords(clientX, clientY)
+      editorRef.current?.placeSelectionAtCoords(clientX, clientY)
       appendResourceAttachments([absPath], { atCaret: true })
     },
     [appendResourceAttachments, editorRef]
@@ -1082,14 +1093,28 @@ export function useComposerAttachments({
   // Routed from RichComposer's `onDropFiles` (ProseMirror's `handleDrop`).
   // Consumes a file-tree drag so PM does not insert the drag's `text/plain`
   // absolute-path fallback as literal text, and stops propagation so the
-  // container's own drop handler doesn't double-insert. Returns false for every
-  // other drop (OS files, editor text moves) so existing behavior is untouched.
+  // container's own drop handler doesn't double-insert. While disabled, also
+  // consumes recognized tree and file drops (including Files+text/plain and
+  // Files+text/uri-list) so ProseMirror never inserts fallback text or focuses
+  // a cold preview composer.
   const handleEditorDrop = useCallback(
     (event: DragEvent): boolean => {
-      if (disabled) return false
-      if (!hasFileTreeDragType(event.dataTransfer)) return false
-      const payload = readFileTreeDragPayload(event.dataTransfer)
-      if (!payload) return false
+      const hasTreeType = hasFileTreeDragType(event.dataTransfer)
+      const treePayload = hasTreeType
+        ? readFileTreeDragPayload(event.dataTransfer)
+        : null
+      const hasFiles = hasDragFiles(event.dataTransfer)
+      if (disabled) {
+        if (treePayload || hasFiles) {
+          event.preventDefault()
+          event.stopPropagation()
+          lastDomDropAtRef.current = Date.now()
+          setDragActiveIfChanged(false)
+          return true
+        }
+        return false
+      }
+      if (!treePayload) return false
       event.preventDefault()
       event.stopPropagation()
       // `stopPropagation` keeps the container's `onDrop` from double-inserting,
@@ -1097,7 +1122,7 @@ export function useComposerAttachments({
       // drop doesn't reliably emit `dragleave`. Clear it here so the overlay
       // can't get stuck covering the composer.
       setDragActiveIfChanged(false)
-      insertTreeDropAtPoint(payload.absPath, event.clientX, event.clientY)
+      insertTreeDropAtPoint(treePayload.absPath, event.clientX, event.clientY)
       return true
     },
     [disabled, insertTreeDropAtPoint, setDragActiveIfChanged]
@@ -1358,12 +1383,16 @@ export function useComposerAttachments({
       editor: Editor,
       blocks: PromptInputBlock[],
       known?: KnownInvocations,
-      { append = false }: { append?: boolean } = {}
+      {
+        append = false,
+        focus = true,
+      }: { append?: boolean; focus?: boolean } = {}
     ) => {
       // Appending keeps the payloads behind the badges already in the editor.
       if (!append) embeddedPayloadsRef.current.clear()
       const restored = restoreBlocksIntoEditor(editor, blocks, known, {
         append,
+        focus,
       })
       const images = restored.filter(
         (a): a is ImageInputAttachment => a.type === "image"
@@ -1373,7 +1402,12 @@ export function useComposerAttachments({
         (a): a is ResourceInputAttachment => a.type === "resource"
       )
       if (resources.length === 0) return
-      let chain = editor.chain().focus("end")
+      let chain = focus
+        ? editor.chain().focus("end")
+        : editor.chain().command(({ tr, dispatch }) => {
+            if (dispatch) tr.setSelection(Selection.atEnd(tr.doc))
+            return true
+          })
       for (const att of resources) {
         // A page the built-in browser handed over comes back as the badge it
         // was queued as: the composer's name for it, carrying the page's
@@ -1486,13 +1520,13 @@ export function useComposerAttachments({
       const needsBreak = editorRef.current?.isEmpty() === false
       editor
         .chain()
-        .focus()
         .insertContent(
           textToInlineContent(
             `${needsBreak ? "\n\n" : ""}${snapshot.name}\n${snapshot.text}`
           )
         )
         .run()
+      editorRef.current?.focusNowProgrammatic("preserve")
     },
     [editorRef, insertFileReferences, promptCapabilities.embedded_context]
   )

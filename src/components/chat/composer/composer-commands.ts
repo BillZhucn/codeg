@@ -1,4 +1,5 @@
 import type { Editor } from "@tiptap/core"
+import { Selection } from "@tiptap/pm/state"
 
 import {
   NO_KNOWN_INVOCATIONS,
@@ -76,7 +77,8 @@ export function isComposerChromeClick(target: EventTarget | null): boolean {
  */
 export function applyExpertReference(
   editor: Editor,
-  attrs: ReferenceAttrs
+  attrs: ReferenceAttrs,
+  { focus = true }: { focus?: boolean } = {}
 ): void {
   const badge = [
     { type: "reference", attrs },
@@ -95,7 +97,7 @@ export function applyExpertReference(
     firstChild.attrs.refType === "skill" &&
     firstChild.attrs.meta?.scope === "expert"
 
-  let chain = editor.chain().focus()
+  let chain = focus ? editor.chain().focus() : editor.chain()
   if (isExpertBadge) {
     const afterBadge = first?.maybeChild(1)
     const trailingSpace =
@@ -215,11 +217,16 @@ export function restoreBlocksIntoEditor(
   editor: Editor,
   blocks: PromptInputBlock[],
   known: KnownInvocations = NO_KNOWN_INVOCATIONS,
-  { append = false }: { append?: boolean } = {}
+  { append = false, focus = true }: { append?: boolean; focus?: boolean } = {}
 ): InputAttachment[] {
   const { segments, attachments } = blocksToRestoredDraft(blocks)
   let chain = append
-    ? editor.chain().focus("end")
+    ? focus
+      ? editor.chain().focus("end")
+      : editor.chain().command(({ tr, dispatch }) => {
+          if (dispatch) tr.setSelection(Selection.atEnd(tr.doc))
+          return true
+        })
     : editor.chain().clearContent()
   // The resources come back as badges too, placed at the end by the host.
   const addsInline =
@@ -234,6 +241,15 @@ export function restoreBlocksIntoEditor(
         ? chain.insertContent(textToSeededInlineContent(segment.text, known))
         : chain.insertReference(segment.attrs)
   }
-  chain.focus("end").run()
+  if (focus) {
+    chain.focus("end").run()
+  } else {
+    chain
+      .command(({ tr, dispatch }) => {
+        if (dispatch) tr.setSelection(Selection.atEnd(tr.doc))
+        return true
+      })
+      .run()
+  }
   return attachments
 }

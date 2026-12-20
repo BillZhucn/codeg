@@ -716,7 +716,7 @@ pub fn uses_cursor_acp_backend(agent_type: AgentType) -> bool {
     distribution_uses_cursor_acp(&get_agent_meta(agent_type).distribution)
 }
 
-fn distribution_uses_cursor_acp(distribution: &AgentDistribution) -> bool {
+pub fn distribution_uses_cursor_acp(distribution: &AgentDistribution) -> bool {
     match distribution {
         AgentDistribution::Npx { cmd, args, .. }
         | AgentDistribution::Binary { cmd, args, .. }
@@ -780,6 +780,30 @@ pub fn extension_agent_meta(registry_id: &str) -> Option<AcpAgentMeta> {
         .and_then(|resolve| resolve(registry_id))
 }
 
+/// Stable `'static` metadata reference for every built-in agent.
+///
+/// Backed by a `OnceLock` 20-entry map so repeated calls return pointer-equal
+/// `&'static AcpAgentMeta` references (`std::ptr::eq`) with zero per-call
+/// struct construction. Returns `None` for `AgentType::Custom(_)`.
+pub fn get_builtin_agent_meta_ref(agent_type: AgentType) -> Option<&'static AcpAgentMeta> {
+    if matches!(agent_type, AgentType::Custom(_)) {
+        return None;
+    }
+    static BUILTINS: std::sync::OnceLock<
+        std::collections::HashMap<AgentType, &'static AcpAgentMeta>,
+    > = std::sync::OnceLock::new();
+    let map = BUILTINS.get_or_init(|| {
+        let mut entries = std::collections::HashMap::with_capacity(20);
+        for builtin in builtin_acp_agents() {
+            let meta: &'static AcpAgentMeta =
+                Box::leak(Box::new(build_builtin_agent_meta(builtin)));
+            entries.insert(builtin, meta);
+        }
+        entries
+    });
+    map.get(&agent_type).copied()
+}
+
 pub fn get_agent_meta(agent_type: AgentType) -> AcpAgentMeta {
     if let AgentType::Custom(id) = agent_type {
         return crate::acp::custom_registry::get(id)
@@ -787,6 +811,12 @@ pub fn get_agent_meta(agent_type: AgentType) -> AcpAgentMeta {
             .or_else(|| extension_agent_meta(id))
             .unwrap_or_else(|| crate::acp::custom_registry::unregistered_meta(id));
     }
+    get_builtin_agent_meta_ref(agent_type)
+        .cloned()
+        .expect("every built-in agent has static metadata")
+}
+
+fn build_builtin_agent_meta(agent_type: AgentType) -> AcpAgentMeta {
     debug_assert_eq!(
         from_registry_id(registry_id_for(agent_type)),
         Some(agent_type)
@@ -13962,5 +13992,49 @@ mod tests {
                 "unexpected supports_mcp for {agent_type:?}"
             );
         }
+    }
+
+    #[test]
+    fn builtin_agent_meta_refs_are_stable_and_cover_all_twenty() {
+        let builtins = builtin_acp_agents();
+        assert_eq!(builtins.len(), 20);
+        for agent_type in builtins {
+            let first = get_builtin_agent_meta_ref(agent_type)
+                .expect("built-in agent should have static metadata");
+            let second = get_builtin_agent_meta_ref(agent_type)
+                .expect("built-in agent should have static metadata");
+            assert!(
+                std::ptr::eq(first, second),
+                "expected pointer-stable meta for {agent_type:?}"
+            );
+            assert_eq!(first.agent_type, agent_type);
+        }
+        assert!(get_builtin_agent_meta_ref(AgentType::Custom("test-custom")).is_none());
+    }
+
+    #[test]
+    fn distribution_uses_cursor_acp_checks_uvx_system_fallback() {
+        let uvx_cursor = AgentDistribution::Uvx {
+            version: "1.0.0",
+            package: "cursor-wrapper",
+            cmd: "wrapper-cli",
+            args: &["serve"],
+            env: &[],
+            uv_required: None,
+            python: None,
+            system_cmd: Some(("cursor-agent", &["acp"])),
+        };
+        assert!(distribution_uses_cursor_acp(&uvx_cursor));
+        let uvx_other = AgentDistribution::Uvx {
+            version: "1.0.0",
+            package: "other-wrapper",
+            cmd: "wrapper-cli",
+            args: &["serve"],
+            env: &[],
+            uv_required: None,
+            python: None,
+            system_cmd: Some(("other-cli", &["acp"])),
+        };
+        assert!(!distribution_uses_cursor_acp(&uvx_other));
     }
 }

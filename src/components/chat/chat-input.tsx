@@ -27,7 +27,8 @@ interface ChatInputProps {
   promptCapabilities: PromptCapabilitiesInfo
   defaultPath?: string
   agentName?: string
-  onFocus?: () => void
+  onFocus?: (source?: "user" | "programmatic") => void
+  onUserInteraction?: () => void
   onSend: (draft: PromptDraft, modeId?: string | null) => void
   onCancel: () => void
   /** Pass-through: see `MessageInput.isAdmitting`. */
@@ -119,6 +120,7 @@ export const ChatInput = memo(function ChatInput({
   defaultPath,
   agentName,
   onFocus,
+  onUserInteraction,
   onSend,
   onCancel,
   admitting = false,
@@ -225,6 +227,7 @@ export const ChatInput = memo(function ChatInput({
         onSend={onSend}
         promptCapabilities={promptCapabilities}
         onFocus={onFocus}
+        onUserInteraction={onUserInteraction}
         defaultPath={defaultPath}
         disabled={
           allowOfflineCompose

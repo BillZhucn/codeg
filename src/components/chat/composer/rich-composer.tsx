@@ -75,6 +75,21 @@ export interface RichComposerHandle {
   clear: () => void
   /** Focus the editor at the end of the document. */
   focus: () => void
+  /** Schedule a cancellable programmatic focus frame tagged as `"programmatic"`. */
+  focusProgrammatic: (position?: "end" | "preserve") => void
+  /** Cancel any queued `focusProgrammatic` animation frame. */
+  cancelProgrammaticFocus: () => void
+  /** Synchronously focus the editor inside the `"programmatic"` bracket. */
+  focusNowProgrammatic: (position?: "end" | "preserve") => void
+  /** Move the caret to the viewport coordinates without focusing the editor. */
+  placeSelectionAtCoords: (clientX: number, clientY: number) => void
+  /** Insert plain text without focusing via TipTap, then focus programmatically. */
+  insertTextProgrammatic: (
+    text: string,
+    opts?: { atEnd?: boolean; pos?: number }
+  ) => void
+  /** Paste plain text via ProseMirror without firing `onUserNativePaste`. */
+  pasteTextProgrammatic: (text: string) => void
   /**
    * Focus the editor and place the caret at the document position nearest the
    * given viewport coordinates (native-textarea behavior). Falls back to the
@@ -127,7 +142,7 @@ export interface RichComposerProps {
    * The host decides what "submit" means.
    */
   onSubmit?: () => void
-  onFocus?: () => void
+  onFocus?: (source?: "user" | "programmatic") => void
   onBlur?: () => void
   /**
    * Fired once the (async, `immediatelyRender:false`) editor has mounted and any
@@ -240,6 +255,13 @@ export interface RichComposerProps {
    */
   onPlainPaste?: () => boolean
   /**
+   * When true, `Mod+Shift+V` is prevented before `@`/`/` menus so a disabled
+   * cold preview tab never flushes or pastes via plain-paste shortcut.
+   */
+  plainPasteDisabled?: boolean
+  /** Fired on ordinary native paste events handled by the editor. */
+  onUserNativePaste?: () => void
+  /**
    * Text a bare Tab fills the document with while it is empty — the follow-up
    * prompt the agent predicted, which the host shows as the placeholder. The
    * filled text is an ordinary edit (onChange fires, nothing is sent), and the
@@ -285,6 +307,8 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
       onPasteFiles,
       onDropFiles,
       onPlainPaste,
+      plainPasteDisabled,
+      onUserNativePaste,
       promptSuggestion,
     },
     ref
@@ -312,6 +336,12 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
     const onPasteFilesRef = useRef(onPasteFiles)
     const onDropFilesRef = useRef(onDropFiles)
     const onPlainPasteRef = useRef(onPlainPaste)
+    const plainPasteDisabledRef = useRef(Boolean(plainPasteDisabled))
+    const onUserNativePasteRef = useRef(onUserNativePaste)
+    const executingProgrammaticFocusRef = useRef(false)
+    const executingProgrammaticPasteRef = useRef(false)
+    const programmaticFocusRafRef = useRef<number | null>(null)
+    const programmaticFocusGenRef = useRef(0)
     const promptSuggestionRef = useRef(promptSuggestion)
     // The live editor, captured for command access inside editorProps handlers
     // (which are created before `editor` is assigned in this closure).
@@ -334,8 +364,19 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
       onPasteFilesRef.current = onPasteFiles
       onDropFilesRef.current = onDropFiles
       onPlainPasteRef.current = onPlainPaste
+      plainPasteDisabledRef.current = Boolean(plainPasteDisabled)
+      onUserNativePasteRef.current = onUserNativePaste
       promptSuggestionRef.current = promptSuggestion
     })
+    useEffect(() => {
+      return () => {
+        programmaticFocusGenRef.current += 1
+        if (programmaticFocusRafRef.current !== null) {
+          cancelAnimationFrame(programmaticFocusRafRef.current)
+          programmaticFocusRafRef.current = null
+        }
+      }
+    }, [])
 
     // ── Unified `@` mention panel state bridge ──
     // The suggestion plugin lives in ProseMirror; its lifecycle is bridged to
@@ -428,6 +469,15 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
           // Enter that picks a CJK candidate must not select a slash command
           // (`decideComposerKey` repeats this for the submit/newline path).
           if (isImeCompositionKey(event) || view.composing) return false
+          // Block Mod+Shift+V while plain paste is disabled even when `@` or `/`
+          // menus are open so cold preview tabs never paste or flush debounce.
+          if (
+            plainPasteDisabledRef.current &&
+            matchShortcutEvent(event, "mod+shift+v")
+          ) {
+            event.preventDefault()
+            return true
+          }
           // The internal `@` panel's suggestion plugin owns its navigation keys;
           // never submit/break while it is open.
           if (mentionOpenRef.current) return false
@@ -544,6 +594,9 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
           return false
         },
         handlePaste: (_view, event) => {
+          if (!executingProgrammaticPasteRef.current) {
+            onUserNativePasteRef.current?.()
+          }
           // Images/files first: the host may consume them as attachments
           // out-of-band, in which case the editor must not also insert text.
           if (onPasteFilesRef.current?.(event) === true) return true
@@ -587,7 +640,10 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
       onUpdate: ({ editor }) => {
         onChangeRef.current?.(serializeDocToText(editor.state.doc))
       },
-      onFocus: () => onFocusRef.current?.(),
+      onFocus: () =>
+        onFocusRef.current?.(
+          executingProgrammaticFocusRef.current ? "programmatic" : "user"
+        ),
       onBlur: () => onBlurRef.current?.(),
     })
 
@@ -608,6 +664,92 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
       view.dispatch(view.state.tr)
     }, [editor, placeholder])
 
+    const cancelProgrammaticFocus = useCallback(() => {
+      programmaticFocusGenRef.current += 1
+      if (programmaticFocusRafRef.current !== null) {
+        cancelAnimationFrame(programmaticFocusRafRef.current)
+        programmaticFocusRafRef.current = null
+      }
+    }, [])
+
+    const focusNowProgrammatic = useCallback(
+      (position: "end" | "preserve" = "end") => {
+        if (!editor || editor.isDestroyed) return
+        if (position === "end") {
+          editor
+            .chain()
+            .command(({ tr, dispatch }) => {
+              if (dispatch) tr.setSelection(Selection.atEnd(tr.doc))
+              return true
+            })
+            .run()
+        }
+        executingProgrammaticFocusRef.current = true
+        try {
+          editor.view.focus()
+        } finally {
+          executingProgrammaticFocusRef.current = false
+        }
+      },
+      [editor]
+    )
+
+    const focusProgrammatic = useCallback(
+      (position: "end" | "preserve" = "end") => {
+        cancelProgrammaticFocus()
+        const gen = programmaticFocusGenRef.current
+        programmaticFocusRafRef.current = requestAnimationFrame(() => {
+          if (gen !== programmaticFocusGenRef.current) return
+          programmaticFocusRafRef.current = null
+          focusNowProgrammatic(position)
+        })
+      },
+      [cancelProgrammaticFocus, focusNowProgrammatic]
+    )
+
+    const pasteTextProgrammatic = useCallback(
+      (text: string) => {
+        if (!editor || editor.isDestroyed) return
+        focusNowProgrammatic("preserve")
+        executingProgrammaticPasteRef.current = true
+        try {
+          editor.view.pasteText(text)
+        } finally {
+          executingProgrammaticPasteRef.current = false
+        }
+      },
+      [editor, focusNowProgrammatic]
+    )
+
+    const placeSelectionAtCoords = useCallback(
+      (clientX: number, clientY: number) => {
+        if (!editor || editor.isDestroyed) return
+        const view = editor.view
+        let hit = view.posAtCoords({ left: clientX, top: clientY })
+        if (!hit) {
+          const rect = view.dom.getBoundingClientRect()
+          const left = Math.min(
+            Math.max(clientX, rect.left + 1),
+            rect.right - 1
+          )
+          const top = Math.min(Math.max(clientY, rect.top + 1), rect.bottom - 1)
+          hit = view.posAtCoords({ left, top })
+        }
+        if (hit) {
+          editor.chain().setTextSelection(hit.pos).run()
+        } else {
+          editor
+            .chain()
+            .command(({ tr, dispatch }) => {
+              if (dispatch) tr.setSelection(Selection.atEnd(tr.doc))
+              return true
+            })
+            .run()
+        }
+      },
+      [editor]
+    )
+
     useImperativeHandle(
       ref,
       (): RichComposerHandle => ({
@@ -617,6 +759,25 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
         setDoc: (doc) => editor?.commands.setContent(doc),
         clear: () => editor?.commands.clearContent(true),
         focus: () => editor?.commands.focus("end"),
+        focusProgrammatic,
+        cancelProgrammaticFocus,
+        focusNowProgrammatic,
+        pasteTextProgrammatic,
+        placeSelectionAtCoords,
+        insertTextProgrammatic: (text, opts) => {
+          if (!editor || editor.isDestroyed) return
+          let chain = editor.chain()
+          if (opts?.pos != null) {
+            chain = chain.setTextSelection(opts.pos)
+          } else if (opts?.atEnd) {
+            chain = chain.command(({ tr, dispatch }) => {
+              if (dispatch) tr.setSelection(Selection.atEnd(tr.doc))
+              return true
+            })
+          }
+          chain.insertContent(textToSeededInlineContent(text, known())).run()
+          focusNowProgrammatic("preserve")
+        },
         focusAtCoords: (clientX, clientY) => {
           if (!editor) return
           const view = editor.view
@@ -667,7 +828,15 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
         },
         getEditor: () => editor ?? null,
       }),
-      [editor, known]
+      [
+        editor,
+        known,
+        focusProgrammatic,
+        cancelProgrammaticFocus,
+        focusNowProgrammatic,
+        pasteTextProgrammatic,
+        placeSelectionAtCoords,
+      ]
     )
 
     const closeMention = useCallback(() => {

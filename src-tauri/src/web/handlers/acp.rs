@@ -100,12 +100,12 @@ pub async fn acp_connect(
     // Guard: the session page must never trigger a download or install.
     // If the agent isn't ready, return SdkNotInstalled here so the frontend
     // can prompt the user to install it from Agent Settings.
-    acp_commands::verify_agent_installed(params.agent_type)
+    let verified = acp_commands::verify_agent_installed_with_target(params.agent_type)
         .await
         .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
 
     let emitter = state.emitter.clone();
-    let connection_id = acp_commands::spawn_with_conversation_selection(
+    let connection_id = acp_commands::spawn_with_conversation_selection_with_target(
         manager,
         &db.conn,
         params.agent_type,
@@ -117,6 +117,7 @@ pub async fn acp_connect(
         params.conversation_id,
         params.preferred_mode_id,
         params.preferred_config_values.unwrap_or_default(),
+        Some(verified),
     )
     .await
     .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;

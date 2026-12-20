@@ -244,26 +244,55 @@ pub fn resolve_system_agent_binary(cmd: &str) -> Option<PathBuf> {
 /// app launched from Finder or the Dock. Ordered last, so a codeg-managed copy
 /// and anything genuinely on PATH still win.
 pub fn resolve_system_agent_binary_for(agent_type: AgentType, cmd: &str) -> Option<PathBuf> {
-    resolve_system_agent_binary_for_in(agent_type, cmd, &home_dir_or_default())
+    resolve_system_agent_binary_for_family(
+        agent_type,
+        crate::acp::agent_family::builtin_family(agent_type),
+        cmd,
+    )
+}
+
+/// Snapshot-bound variant of [`resolve_system_agent_binary_for`] that takes
+/// the already-resolved `family` and never re-reads `custom_registry`.
+pub fn resolve_system_agent_binary_for_family(
+    agent_type: AgentType,
+    family: AgentType,
+    cmd: &str,
+) -> Option<PathBuf> {
+    resolve_system_agent_binary_for_in_family(agent_type, family, cmd, &home_dir_or_default())
 }
 
 /// [`resolve_system_agent_binary_for`] with the home directory handed in, so the
 /// installer-directory half is testable without touching the process
 /// environment.
-fn resolve_system_agent_binary_for_in(
+fn resolve_system_agent_binary_for_in_family(
     agent_type: AgentType,
+    family: AgentType,
     cmd: &str,
     home: &Path,
 ) -> Option<PathBuf> {
     // Google's CLI installer uses agy. The desktop IDE also exposes an
     // antigravity command, so only the managed cache uses the archive name.
-    let cmd = if agent_type == AgentType::Antigravity {
+    let cmd = if family == AgentType::Antigravity || agent_type == AgentType::Antigravity {
         "agy"
     } else {
         cmd
     };
     resolve_system_agent_binary(cmd)
-        .or_else(|| resolve_system_agent_installer_binary(agent_type, cmd, home))
+        .or_else(|| resolve_system_agent_installer_binary(family, cmd, home))
+}
+
+#[cfg(all(test, windows))]
+fn resolve_system_agent_binary_for_in(
+    agent_type: AgentType,
+    cmd: &str,
+    home: &Path,
+) -> Option<PathBuf> {
+    resolve_system_agent_binary_for_in_family(
+        agent_type,
+        crate::acp::agent_family::builtin_family(agent_type),
+        cmd,
+        home,
+    )
 }
 
 /// The binary a `Binary` agent's launch would run right now, without
@@ -498,11 +527,26 @@ pub async fn resolve_npx_command(cmd: &str) -> Option<PathBuf> {
 /// Ordered last, so anything on PATH, an official-installer copy in
 /// `~/.local/bin` and the npm copy codeg manages all still win.
 pub async fn resolve_npx_command_for(agent_type: AgentType, cmd: &str) -> Option<PathBuf> {
-    let cmd = npx_command_name(agent_type, cmd);
+    resolve_npx_command_for_family(
+        agent_type,
+        crate::acp::agent_family::builtin_family(agent_type),
+        cmd,
+    )
+    .await
+}
+
+/// Snapshot-bound variant of [`resolve_npx_command_for`] that takes the
+/// already-resolved `family` and never re-reads `custom_registry`.
+pub async fn resolve_npx_command_for_family(
+    _agent_type: AgentType,
+    family: AgentType,
+    cmd: &str,
+) -> Option<PathBuf> {
+    let cmd = npx_command_name_for_family(family, cmd);
     if let Some(path) = resolve_npx_command(cmd).await {
         return Some(path);
     }
-    npx_native_install(agent_type, cmd)
+    npx_native_install_for_family(family, cmd)
 }
 
 /// The CLI Qoder's own `qoder` dispatchers run outside Windows.
@@ -520,16 +564,17 @@ pub const QODER_CLI_CMD: &str = "qodercli";
 /// `qodercli` directly launches the same CLI and never the IDE. Windows keeps
 /// `qoder`, which [`crate::acp::qoder`] resolves behind its launchers.
 pub fn npx_command_name(agent_type: AgentType, cmd: &str) -> &str {
+    npx_command_name_for_family(crate::acp::agent_family::builtin_family(agent_type), cmd)
+}
+
+pub fn npx_command_name_for_family(family: AgentType, cmd: &str) -> &str {
     // The Qoder rule is about the CLI, not about the enum arm: a custom agent
     // that launches the `qoder` package on Linux/macOS hits the very same
     // `qoder`-is-also-the-IDE collision (see `acp::agent_family`). Only the
     // bare `qoder` is rewritten: a custom recipe that names its command by
     // path (`/opt/company/qodercli`, `./bin/qoder`) chose that executable, and
     // the built-in's `cmd` is exactly `qoder`, so it is unaffected.
-    if !cfg!(windows)
-        && cmd == "qoder"
-        && crate::acp::agent_family::builtin_family(agent_type) == AgentType::Qoder
-    {
+    if !cfg!(windows) && cmd == "qoder" && family == AgentType::Qoder {
         QODER_CLI_CMD
     } else {
         cmd
@@ -544,17 +589,21 @@ pub fn npx_command_name(agent_type: AgentType, cmd: &str) -> &str {
 /// path chose that file, and a vendor install elsewhere is not a stand-in for
 /// it. Qoder's fallback is its CLI, so it answers only for `qodercli` (what
 /// [`npx_command_name`] resolves the built-in's `qoder` to).
-fn npx_native_install(agent_type: AgentType, cmd: &str) -> Option<PathBuf> {
+fn npx_native_install_for_family(family: AgentType, cmd: &str) -> Option<PathBuf> {
     if cmd.contains(['/', '\\']) {
         return None;
     }
-    match crate::acp::agent_family::builtin_family(agent_type) {
+    match family {
         AgentType::Grok => grok_native_install(&home_dir_or_default(), cmd),
         AgentType::Qoder if !cfg!(windows) && cmd == QODER_CLI_CMD => {
             qoder_native_install(&home_dir_or_default())
         }
         _ => None,
     }
+}
+
+fn npx_native_install(agent_type: AgentType, cmd: &str) -> Option<PathBuf> {
+    npx_native_install_for_family(crate::acp::agent_family::builtin_family(agent_type), cmd)
 }
 
 /// `qodercli` where Qoder's official installer may keep it off PATH: the last
@@ -845,15 +894,48 @@ fn system_agent_is_user_managed(name: &str, install_url: &str) -> AcpError {
 /// For Binary agents: checks platform support and that the binary is
 /// already cached locally.
 pub async fn verify_agent_installed(agent_type: AgentType) -> Result<(), AcpError> {
+    verify_agent_installed_with_target(agent_type)
+        .await
+        .map(|_| ())
+}
+
+/// Verify that `agent_type` is launchable and return the pointer- and
+/// distribution-stamped [`crate::acp::connection::VerifiedLaunchTarget`] so
+/// the caller can pass it straight into spawn without repeating the probe.
+#[codeg_macros::boxed_async]
+pub async fn verify_agent_installed_with_target(
+    agent_type: AgentType,
+) -> Result<crate::acp::connection::VerifiedLaunchTarget, AcpError> {
+    use crate::acp::connection::{
+        LaunchDistributionKey, LaunchSnapshot, ResolvedLaunchTarget, VerifiedLaunchTarget,
+    };
+
     // Extension seam (§3.3, D2): an extension's agent is ready when its
     // declaration can be prepared, not when a command is found.
     if agent_type.is_extension_agent() {
-        return crate::acp::ext_agent::verify_extension_agent(agent_type).await;
+        crate::acp::ext_agent::verify_extension_agent(agent_type).await?;
+        return Ok(VerifiedLaunchTarget {
+            agent_type,
+            meta_ptr: None,
+            expected_distribution_key: LaunchDistributionKey::Extension,
+            resolved: ResolvedLaunchTarget::Deferred,
+        });
     }
-    let meta = registry::get_agent_meta(agent_type);
-    match meta.distribution {
+    let snapshot = LaunchSnapshot::capture(agent_type);
+    let Some(meta) = snapshot.meta else {
+        // INVARIANT: the substring "is not installed" is matched verbatim by
+        // the frontend catch block in `src/contexts/acp-connections-context.tsx`.
+        return Err(AcpError::SdkNotInstalled(format!(
+            "{} is not installed. Please install it in Agent Settings.",
+            snapshot.display_name
+        )));
+    };
+    let expected_distribution_key = LaunchDistributionKey::from_distribution(&meta.distribution);
+    let resolved = match meta.distribution {
         registry::AgentDistribution::Npx { cmd, .. } => {
-            if !is_cmd_available(agent_type, cmd).await {
+            let Some(resolved_command) =
+                resolve_npx_command_for_family(agent_type, snapshot.family, cmd).await
+            else {
                 // INVARIANT: the substring "is not installed" is matched
                 // verbatim by the frontend catch block in
                 // `src/contexts/acp-connections-context.tsx` to surface a
@@ -862,10 +944,15 @@ pub async fn verify_agent_installed(agent_type: AgentType) -> Result<(), AcpErro
                     "{} is not installed. Please install it in Agent Settings.",
                     meta.name
                 )));
-            }
-            Ok(())
+            };
+            ResolvedLaunchTarget::Npx { resolved_command }
         }
-        registry::AgentDistribution::Binary { cmd, platforms, .. } => {
+        registry::AgentDistribution::Binary {
+            cmd,
+            platforms,
+            dir_entry,
+            ..
+        } => {
             let platform = registry::current_platform();
             if !platforms.iter().any(|p| p.platform == platform) {
                 return Err(AcpError::PlatformNotSupported(format!(
@@ -877,10 +964,17 @@ pub async fn verify_agent_installed(agent_type: AgentType) -> Result<(), AcpErro
             // surface "upgrade available" for stale caches via its own
             // version-badge flow. A user-installed CLI also counts, the same
             // fallback `build_agent` launches with.
-            let launchable = binary_cache::find_best_cached_binary_for_agent(agent_type, cmd)?
-                .is_some()
-                || resolve_system_agent_binary_for(agent_type, cmd).is_some();
-            if !launchable {
+            if let Some((path, version)) =
+                binary_cache::find_best_cached_binary_for_agent_with_dir_entry(
+                    agent_type, cmd, dir_entry,
+                )?
+            {
+                ResolvedLaunchTarget::BinaryCached { path, version }
+            } else if let Some(path) =
+                resolve_system_agent_binary_for_family(agent_type, snapshot.family, cmd)
+            {
+                ResolvedLaunchTarget::BinarySystem { path }
+            } else {
                 // INVARIANT: see note above — "is not installed" is a
                 // stable substring the frontend matches against.
                 return Err(AcpError::SdkNotInstalled(format!(
@@ -888,36 +982,47 @@ pub async fn verify_agent_installed(agent_type: AgentType) -> Result<(), AcpErro
                     meta.name
                 )));
             }
-            Ok(())
         }
         registry::AgentDistribution::Uvx { system_cmd, .. } => {
             // Launchable when uvx is resolvable (codeg auto-provisions it on
             // install, so this holds post-prepare) or the agent's own CLI is on
             // PATH. Kept consistent with the Settings status/list paths via the
             // shared helper, so connect and the UI never disagree on readiness.
-            if uvx_agent_launchable(system_cmd) {
-                Ok(())
+            if let Some(uvx_path) = resolve_uvx_command() {
+                ResolvedLaunchTarget::Uvx { uvx_path }
+            } else if let Some(path) =
+                system_cmd.and_then(|(c, _)| resolve_command_on_path(c))
+            {
+                ResolvedLaunchTarget::UvxSystemFallback { path }
             } else {
-                Err(AcpError::SdkNotInstalled(format!(
+                return Err(AcpError::SdkNotInstalled(format!(
                     "{} is not installed. Please install it in Agent Settings.",
                     meta.name
-                )))
+                )));
             }
         }
         registry::AgentDistribution::System { cmd, .. } => {
             // The same resolution `build_agent` launches with; there is no
             // cache to consult. INVARIANT: see note above — "is not installed"
             // is a stable substring the frontend matches against.
-            if resolve_system_agent_binary_for(agent_type, cmd).is_some() {
-                Ok(())
+            if let Some(path) =
+                resolve_system_agent_binary_for_family(agent_type, snapshot.family, cmd)
+            {
+                ResolvedLaunchTarget::System { path }
             } else {
-                Err(AcpError::SdkNotInstalled(format!(
+                return Err(AcpError::SdkNotInstalled(format!(
                     "{} is not installed. Please install it in Agent Settings.",
                     meta.name
-                )))
+                )));
             }
         }
-    }
+    };
+    Ok(VerifiedLaunchTarget {
+        agent_type,
+        meta_ptr: snapshot.meta_ptr(),
+        expected_distribution_key,
+        resolved,
+    })
 }
 
 /// Detect the actual installed version of an npm global package by running
@@ -13768,7 +13873,7 @@ pub async fn spawn_with_conversation_selection(
     client_mode_id: Option<String>,
     client_config_values: BTreeMap<String, String>,
 ) -> Result<String, AcpError> {
-    let spawned = spawn_and_bind_conversation_selection(
+    spawn_with_conversation_selection_with_target(
         manager,
         db,
         agent_type,
@@ -13780,6 +13885,40 @@ pub async fn spawn_with_conversation_selection(
         conversation_id,
         client_mode_id,
         client_config_values,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[codeg_macros::boxed_async]
+pub async fn spawn_with_conversation_selection_with_target(
+    manager: &ConnectionManager,
+    db: &sea_orm::DatabaseConnection,
+    agent_type: AgentType,
+    working_dir: Option<String>,
+    session_id: Option<String>,
+    runtime_env: BTreeMap<String, String>,
+    owner_window_label: String,
+    emitter: EventEmitter,
+    conversation_id: Option<i32>,
+    client_mode_id: Option<String>,
+    client_config_values: BTreeMap<String, String>,
+    verified_target: Option<crate::acp::connection::VerifiedLaunchTarget>,
+) -> Result<String, AcpError> {
+    let spawned = spawn_and_bind_conversation_selection_with_target(
+        manager,
+        db,
+        agent_type,
+        working_dir,
+        session_id,
+        runtime_env,
+        owner_window_label,
+        emitter,
+        conversation_id,
+        client_mode_id,
+        client_config_values,
+        verified_target,
     )
     .await?;
     spawned.bound?;
@@ -13816,6 +13955,39 @@ pub async fn spawn_and_bind_conversation_selection(
     client_mode_id: Option<String>,
     client_config_values: BTreeMap<String, String>,
 ) -> Result<SpawnedConversationConnection, AcpError> {
+    spawn_and_bind_conversation_selection_with_target(
+        manager,
+        db,
+        agent_type,
+        working_dir,
+        session_id,
+        runtime_env,
+        owner_window_label,
+        emitter,
+        conversation_id,
+        client_mode_id,
+        client_config_values,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[codeg_macros::boxed_async]
+pub async fn spawn_and_bind_conversation_selection_with_target(
+    manager: &ConnectionManager,
+    db: &sea_orm::DatabaseConnection,
+    agent_type: AgentType,
+    working_dir: Option<String>,
+    session_id: Option<String>,
+    runtime_env: BTreeMap<String, String>,
+    owner_window_label: String,
+    emitter: EventEmitter,
+    conversation_id: Option<i32>,
+    client_mode_id: Option<String>,
+    client_config_values: BTreeMap<String, String>,
+    verified_target: Option<crate::acp::connection::VerifiedLaunchTarget>,
+) -> Result<SpawnedConversationConnection, AcpError> {
     let selection = resolve_connect_selection(
         db,
         manager,
@@ -13843,7 +14015,7 @@ pub async fn spawn_and_bind_conversation_selection(
         .await;
     }
     let outcome = manager
-        .spawn_agent_for_conversation_outcome(
+        .spawn_agent_for_conversation_outcome_with_target(
             crate::acp::ext_launch::LaunchPurpose::Session,
             agent_type,
             working_dir,
@@ -13855,6 +14027,7 @@ pub async fn spawn_and_bind_conversation_selection(
             selection.config_values.clone(),
             selection.row_id,
             folder_id,
+            verified_target,
         )
         .await?;
     let connection_id = outcome.connection_id;
@@ -14086,10 +14259,10 @@ pub async fn acp_connect(
     // Guard: the session page must never trigger a download or install.
     // If the agent isn't ready, return SdkNotInstalled here so the frontend
     // can prompt the user to install it from Agent Settings.
-    verify_agent_installed(agent_type).await?;
+    let verified = verify_agent_installed_with_target(agent_type).await?;
 
     let emitter = EventEmitter::from_app(&app_handle);
-    let spawned = spawn_and_bind_conversation_selection(
+    let spawned = spawn_and_bind_conversation_selection_with_target(
         &manager,
         &db.conn,
         agent_type,
@@ -14101,6 +14274,7 @@ pub async fn acp_connect(
         conversation_id,
         preferred_mode_id,
         preferred_config_values.unwrap_or_default(),
+        Some(verified),
     )
     .await?;
     if let Err(e) = spawned.bound {

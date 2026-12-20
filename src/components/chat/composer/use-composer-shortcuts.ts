@@ -149,7 +149,7 @@ export function useComposerShortcuts({
   const insertQuickMessage = useCallback(
     (message: ComposerQuickMessage) => {
       if (!message.content) return
-      editorRef.current?.insertTextAtCursor(message.content)
+      editorRef.current?.insertTextProgrammatic(message.content)
     },
     [editorRef]
   )
@@ -172,9 +172,10 @@ export function useComposerShortcuts({
             )
           : ""
       const needsSpace = charBefore !== "" && !/\s/.test(charBefore)
-      let chain = editor.chain().focus()
+      let chain = editor.chain()
       if (needsSpace) chain = chain.insertContent(" ")
       chain.insertReference(commandToReference(cmd)).insertContent(" ").run()
+      editorRef.current?.focusNowProgrammatic("preserve")
     },
     [editorRef]
   )
@@ -225,19 +226,23 @@ export function useComposerShortcuts({
         if (template && isComposerEmpty(editor)) {
           handle.setText(template)
         }
-        applyExpertReference(editor, {
-          refType: "skill",
-          id: skill.id,
-          label: skill.label,
-          uri: null,
-          meta: {
-            invocationPrefix: skillPrefix,
-            scope: "expert",
-            ...(skill.expertId ? { expertId: skill.expertId } : {}),
+        applyExpertReference(
+          editor,
+          {
+            refType: "skill",
+            id: skill.id,
+            label: skill.label,
+            uri: null,
+            meta: {
+              invocationPrefix: skillPrefix,
+              scope: "expert",
+              ...(skill.expertId ? { expertId: skill.expertId } : {}),
+            },
           },
-        })
+          { focus: false }
+        )
         onAfterInsertRef.current?.()
-        handle.focus()
+        handle.focusNowProgrammatic("end")
       })
     },
     [editorRef, skillPrefix]

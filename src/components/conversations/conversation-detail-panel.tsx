@@ -920,6 +920,7 @@ const ConversationTabView = memo(function ConversationTabView({
   // effect, and the connection sticks with the wrong cwd.
   const workingDirForConnection = workingDir ?? folder?.path
 
+  const isPreviewTab = Boolean(ownTab && !ownTab.isPinned)
   const {
     conn,
     modeLoading,
@@ -927,6 +928,7 @@ const ConversationTabView = memo(function ConversationTabView({
     selectorsLoading,
     autoConnectError,
     handleFocus,
+    handleUserInteraction,
     handleSend: lifecycleSend,
     handleSetConfigOption,
     handleCancel,
@@ -938,6 +940,7 @@ const ConversationTabView = memo(function ConversationTabView({
     contextKey: tabId,
     agentType: selectedAgent,
     isActive: isActive && canAutoConnect,
+    isPreviewTab,
     workingDir: workingDirForConnection,
     sessionId:
       dbConversationId != null && selectedAgent !== "cline" && !firstSendFailed
@@ -3665,6 +3668,7 @@ const ConversationTabView = memo(function ConversationTabView({
       pendingAskQuestion={conn.pendingAskQuestion}
       pendingPlanApproval={conn.pendingPlanApproval}
       onFocus={handleFocus}
+      onUserInteraction={handleUserInteraction}
       onSend={handleSend}
       onCancel={handleCancel}
       admitting={admitting}
@@ -3814,6 +3818,7 @@ const ConversationTabView = memo(function ConversationTabView({
                 defaultPath={workingDirForConnection}
                 agentName={getAgentLabel(selectedAgent)}
                 onFocus={handleFocus}
+                onUserInteraction={handleUserInteraction}
                 onSend={handleSend}
                 onCancel={handleCancel}
                 admitting={admitting}

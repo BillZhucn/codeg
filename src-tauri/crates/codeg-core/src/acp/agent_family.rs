@@ -45,7 +45,19 @@ pub fn builtin_family(agent_type: AgentType) -> AgentType {
     let Some(meta) = crate::acp::custom_registry::get(id) else {
         return agent_type;
     };
-    family_of_distribution(&meta.distribution).unwrap_or(agent_type)
+    builtin_family_for_distribution(agent_type, &meta.distribution)
+}
+
+/// Derive the built-in CLI family from an already-snapshotted distribution
+/// without re-reading [`crate::acp::custom_registry`].
+pub fn builtin_family_for_distribution(
+    agent_type: AgentType,
+    distribution: &AgentDistribution,
+) -> AgentType {
+    match agent_type {
+        AgentType::Custom(_) => family_of_distribution(distribution).unwrap_or(agent_type),
+        builtin => builtin,
+    }
 }
 
 fn family_of_distribution(distribution: &AgentDistribution) -> Option<AgentType> {

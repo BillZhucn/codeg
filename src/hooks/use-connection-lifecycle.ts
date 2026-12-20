@@ -28,10 +28,15 @@ import {
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
 
+/** Delay before auto-connecting a cold, unpinned preview tab. */
+export const PREVIEW_TAB_CONNECT_DEBOUNCE_MS = 250
+
 interface UseConnectionLifecycleOptions {
   contextKey: string
   agentType: AgentType
   isActive: boolean
+  /** True while this tab is an unpinned preview tab (delays cold auto-connect). */
+  isPreviewTab?: boolean
   workingDir?: string
   sessionId?: string
   /**
@@ -74,7 +79,9 @@ export interface UseConnectionLifecycleReturn {
   configOptionsLoading: boolean
   selectorsLoading: boolean
   autoConnectError: string | null
-  handleFocus: () => void
+  handleFocus: (source?: "user" | "programmatic") => void
+  /** Flushes a pending cold preview-tab connect debounce once on real user intent. */
+  handleUserInteraction: () => void
   handleSend: (
     draft: PromptDraft,
     modeId?: string | null,
@@ -202,6 +209,7 @@ export function useConnectionLifecycle({
   contextKey,
   agentType,
   isActive,
+  isPreviewTab = false,
   workingDir,
   sessionId,
   conversationId,
@@ -313,6 +321,95 @@ export function useConnectionLifecycle({
   useEffect(() => {
     modeIdRef.current = modes?.current_mode_id ?? null
   }, [modes?.current_mode_id])
+  const isPreviewTabRef = useRef(isPreviewTab)
+  useEffect(() => {
+    isPreviewTabRef.current = isPreviewTab
+  }, [isPreviewTab])
+  const isActiveRef = useRef(isActive)
+  useEffect(() => {
+    isActiveRef.current = isActive
+  }, [isActive])
+  const workingDirRef = useRef(workingDir)
+  useEffect(() => {
+    workingDirRef.current = workingDir
+  }, [workingDir])
+  const agentTypeRef = useRef(agentType)
+  useEffect(() => {
+    agentTypeRef.current = agentType
+  }, [agentType])
+  const hasWarmConnectionRef = useRef(
+    status === "connecting" || status === "connected" || status === "prompting"
+  )
+  useEffect(() => {
+    hasWarmConnectionRef.current =
+      status === "connecting" ||
+      status === "connected" ||
+      status === "prompting"
+  }, [status])
+  const previewDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  )
+  const previewFlushInFlightRef = useRef(false)
+  const clearPreviewDebounceTimer = useCallback(() => {
+    if (previewDebounceTimerRef.current !== null) {
+      clearTimeout(previewDebounceTimerRef.current)
+      previewDebounceTimerRef.current = null
+    }
+  }, [])
+  const runAutoConnect = useCallback(
+    (
+      targetAgent: AgentType,
+      targetDir: string,
+      isCancelled?: () => boolean
+    ) => {
+      previewFlushInFlightRef.current = true
+      connConnectRef
+        .current(
+          targetAgent,
+          targetDir,
+          sessionIdRef.current,
+          conversationIdRef.current
+        )
+        .then(() => {
+          if (!isCancelled?.()) {
+            setLastAutoConnectError(null)
+          }
+        })
+        .catch((e: unknown) => {
+          if (!isCancelled?.()) {
+            setLastAutoConnectError({
+              contextKey: contextKeyRef.current,
+              agentType: targetAgent,
+              message: normalizeErrorMessage(e),
+            })
+          }
+          if (!isExpectedConnectError(e)) {
+            console.error("[ConnLifecycle] auto-connect:", e)
+          }
+        })
+        .finally(() => {
+          previewFlushInFlightRef.current = false
+        })
+    },
+    []
+  )
+  const flushPreviewConnectIfPending = useCallback(() => {
+    if (!isActiveRef.current || !workingDirRef.current) return false
+    if (previewDebounceTimerRef.current === null) return false
+    clearPreviewDebounceTimer()
+    if (
+      previewFlushInFlightRef.current ||
+      hasWarmConnectionRef.current ||
+      (statusRef.current !== null &&
+        statusRef.current !== "disconnected" &&
+        statusRef.current !== "error")
+    ) {
+      return false
+    }
+    setLastAutoConnectError(null)
+    runAutoConnect(agentTypeRef.current, workingDirRef.current)
+    return true
+  }, [clearPreviewDebounceTimer, runAutoConnect])
   // Sync activeKey when this view is the active tab
   useEffect(() => {
     if (isActive && contextKey) {
@@ -325,42 +422,43 @@ export function useConnectionLifecycle({
   // Depends on isActive + workingDir + agentType so that connections wait
   // for folder info to load (workingDir transitions from undefined →
   // folder.path), and so that changing folders or agents on an already-
-  // connected tab triggers a reconnect. The context's connect() dedups
-  // same-param calls and disconnects+reconnects when workingDir or
-  // agentType differs. Status changes must NOT re-trigger this to avoid
-  // infinite reconnect loops on transient errors.
+  // connected tab triggers a reconnect. Cold unpinned preview tabs wait
+  // PREVIEW_TAB_CONNECT_DEBOUNCE_MS so quick browsing skips spawning agents.
+  // Status changes must NOT re-trigger this to avoid infinite reconnect loops
+  // on transient errors.
   useEffect(() => {
+    clearPreviewDebounceTimer()
     if (!isActive) return
     if (!workingDir) return
     let cancelled = false
-    connConnectRef
-      .current(
-        agentType,
-        workingDir,
-        sessionIdRef.current,
-        conversationIdRef.current
-      )
-      .then(() => {
-        if (!cancelled) {
-          setLastAutoConnectError(null)
+    if (isPreviewTabRef.current && !hasWarmConnectionRef.current) {
+      previewDebounceTimerRef.current = setTimeout(() => {
+        previewDebounceTimerRef.current = null
+        if (cancelled || !isActiveRef.current || !workingDirRef.current) return
+        if (hasWarmConnectionRef.current || previewFlushInFlightRef.current) {
+          return
         }
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) {
-          setLastAutoConnectError({
-            contextKey: contextKeyRef.current,
-            agentType,
-            message: normalizeErrorMessage(e),
-          })
-        }
-        if (!isExpectedConnectError(e)) {
-          console.error("[ConnLifecycle] auto-connect:", e)
-        }
-      })
+        runAutoConnect(agentType, workingDir, () => cancelled)
+      }, PREVIEW_TAB_CONNECT_DEBOUNCE_MS)
+      return () => {
+        cancelled = true
+        clearPreviewDebounceTimer()
+      }
+    }
+    runAutoConnect(agentType, workingDir, () => cancelled)
     return () => {
       cancelled = true
+      clearPreviewDebounceTimer()
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isActive, workingDir, agentType])
+
+  // Flush a pending preview debounce once when the user explicitly pins the
+  // tab. Pinning while already connecting or connected is a 0-call no-op.
+  useEffect(() => {
+    if (isPreviewTab) return
+    flushPreviewConnectIfPending()
+  }, [isPreviewTab, flushPreviewConnectIfPending])
 
   // Status-bar task for the two legs that precede a usable session:
   //   "preparing"  — the caller is resolving what to connect to (see `preparing`)
@@ -529,33 +627,44 @@ export function useConnectionLifecycle({
     }
   }, [removeTask, clearSelectorTask])
 
-  const handleFocus = useCallback(() => {
-    // Respect the caller's readiness gate — e.g. historical conversations
-    // set isActive=false until the session's external_id resolves, to
-    // avoid connecting with sessionId=undefined and orphaning context.
-    if (!isActive) return
-    touchActivity(contextKey)
-    if (!status || status === "disconnected" || status === "error") {
-      setLastAutoConnectError(null)
-      connConnect(agentType, workingDir, sessionId, conversationId).catch(
-        (e: unknown) => {
+  const handleUserInteraction = useCallback(() => {
+    flushPreviewConnectIfPending()
+  }, [flushPreviewConnectIfPending])
+
+  const handleFocus = useCallback(
+    (source: "user" | "programmatic" = "user") => {
+      // Respect the caller's readiness gate — e.g. historical conversations
+      // set isActive=false until the session's external_id resolves, to
+      // avoid connecting with sessionId=undefined and orphaning context.
+      if (!isActiveRef.current) return
+      touchActivity(contextKey)
+      if (source === "programmatic") return
+      if (!workingDirRef.current) return
+      if (previewDebounceTimerRef.current !== null) {
+        flushPreviewConnectIfPending()
+        return
+      }
+      if (
+        !previewFlushInFlightRef.current &&
+        (!statusRef.current ||
+          statusRef.current === "disconnected" ||
+          statusRef.current === "error")
+      ) {
+        setLastAutoConnectError(null)
+        connConnect(
+          agentTypeRef.current,
+          workingDirRef.current,
+          sessionIdRef.current,
+          conversationIdRef.current
+        ).catch((e: unknown) => {
           if (!isExpectedConnectError(e)) {
             console.error("[ConnLifecycle] connect:", e)
           }
-        }
-      )
-    }
-  }, [
-    isActive,
-    agentType,
-    workingDir,
-    sessionId,
-    conversationId,
-    status,
-    connConnect,
-    contextKey,
-    touchActivity,
-  ])
+        })
+      }
+    },
+    [connConnect, contextKey, flushPreviewConnectIfPending, touchActivity]
+  )
 
   // Why connecting failed, for the composer's inline banner. The auto-connect's
   // own rejection says it first; a request parked behind another in-flight
@@ -761,6 +870,7 @@ export function useConnectionLifecycle({
     selectorsLoading,
     autoConnectError,
     handleFocus,
+    handleUserInteraction,
     handleSend,
     handleSetConfigOption,
     handleCancel,
