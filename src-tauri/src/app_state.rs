@@ -143,6 +143,7 @@ pub fn default_chat_channel_manager() -> ChatChannelManager {
 /// The listener task is _not_ spawned here — callers spawn it after they
 /// own an `Arc<AppState>` (or the relevant pieces) so the listener can
 /// borrow the long-lived state without circular Arc shenanigans.
+#[allow(clippy::type_complexity)]
 pub fn build_delegation_stack(
     connection_manager: &ConnectionManager,
     db_conn: sea_orm::DatabaseConnection,
