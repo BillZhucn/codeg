@@ -280,7 +280,11 @@ jobs:
             fi
 
             git checkout -B "${BRANCH}" origin/fork/personal
-            node scripts/acp-upstream-verify.mjs apply-bump --agent "${AGENT}" --check-file check-report.json
+            if ! BUMP_OUTPUT=$(node scripts/acp-upstream-verify.mjs apply-bump --agent "${AGENT}" --check-file check-report.json 2>&1); then
+              echo "::warning::Skipping Draft PR for ${AGENT}: ${BUMP_OUTPUT}"
+              echo "- ⚠️ 跳过 \`${AGENT}\` 自动升级 PR（基线版本已变化或应用失败，请重跑巡检）。" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
             node scripts/verify-fork-metadata.mjs
             node scripts/verify-disk-io-guardrails.mjs
             node --test scripts/verify-disk-io-guardrails.test.mjs

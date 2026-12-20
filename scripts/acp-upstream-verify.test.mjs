@@ -225,6 +225,7 @@ test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and 
         repoRoot: fixture,
         entry: {
           agent: "antigravity",
+          pinnedVersion: "1.5.32",
           updateAvailable: true,
           latestVersion: "9.9.9",
           platforms: agyPlatforms,
@@ -236,6 +237,7 @@ test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and 
         repoRoot: fixture,
         entry: {
           agent: "codex",
+          pinnedVersion: "2.16.1",
           updateAvailable: true,
           latestVersion: "9.1.0",
           nodeFloor: "22.0.0",
@@ -248,6 +250,7 @@ test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and 
         repoRoot: fixture,
         entry: {
           agent: "claude",
+          pinnedVersion: "0.118.1",
           updateAvailable: true,
           latestVersion: "9.2.0",
           nodeFloor: "22.0.0",
@@ -294,11 +297,55 @@ test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and 
           repoRoot: fixture,
           entry: {
             agent: "antigravity",
+            pinnedVersion: "9.9.9",
             updateAvailable: true,
             latestVersion: "10.0.0",
             platforms: {},
           },
         })
+      )
+
+      // Fail closed on missing pinnedVersion, stale pin, or non-upgrade.
+      assert.throws(
+        () =>
+          applyBumpToRepo({
+            agent: "codex",
+            repoRoot: fixture,
+            entry: {
+              agent: "codex",
+              updateAvailable: true,
+              latestVersion: "9.2.0",
+            },
+          }),
+        /Missing pinnedVersion/
+      )
+      assert.throws(
+        () =>
+          applyBumpToRepo({
+            agent: "codex",
+            repoRoot: fixture,
+            entry: {
+              agent: "codex",
+              pinnedVersion: "2.16.1",
+              updateAvailable: true,
+              latestVersion: "9.2.0",
+            },
+          }),
+        /Stale check report/
+      )
+      assert.throws(
+        () =>
+          applyBumpToRepo({
+            agent: "codex",
+            repoRoot: fixture,
+            entry: {
+              agent: "codex",
+              pinnedVersion: "9.1.0",
+              updateAvailable: true,
+              latestVersion: "9.0.0",
+            },
+          }),
+        /not newer than pinned/
       )
     } finally {
       fs.rmSync(fixture, { recursive: true, force: true })
@@ -482,6 +529,16 @@ rl.on("line", async (line) => {
     const cmpFail = compareSmokeResults(result, regressed)
     assert.equal(cmpFail.ok, false)
     assert.match(cmpFail.regressions[0], /promptCapabilities\.image/)
+
+    const failedBaseline = {
+      ...result,
+      ok: false,
+      agentCapabilities: null,
+      steps: [{ name: "initialize", ok: false, detail: "timeout" }],
+    }
+    const cmpBadBase = compareSmokeResults(failedBaseline, result)
+    assert.equal(cmpBadBase.ok, false)
+    assert.match(cmpBadBase.regressions[0], /Baseline failed/)
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }

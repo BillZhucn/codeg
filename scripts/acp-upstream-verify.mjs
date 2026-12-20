@@ -1716,6 +1716,14 @@ export function compareSmokeResults(baseline, candidate) {
     regressions.push(`Candidate failed steps: ${failed.join("; ")}`)
   }
   if (baseline) {
+    if (!baseline.ok) {
+      const failed = (baseline.steps ?? [])
+        .filter((s) => !s.ok)
+        .map((s) => `${s.name}: ${s.detail}`)
+      regressions.push(
+        `Baseline failed; A/B comparison inconclusive: ${failed.join("; ") || "unknown failure"}`
+      )
+    }
     const baseCaps = flattenTrueBooleanPaths(baseline.agentCapabilities)
     const candCaps = flattenTrueBooleanPaths(candidate.agentCapabilities)
     for (const cap of baseCaps) {
@@ -1893,6 +1901,24 @@ export function applyBumpToRepo({
   const registryAbs = path.join(repoRoot, REGISTRY_REL_PATH)
   let registryText = readUtf8NoBom(registryAbs)
   const pinned = parsePinnedRegistry(registryText)
+  const currentPinned = normalizeVersion(pinned[agent].version)
+  if (entry.pinnedVersion !== undefined && entry.pinnedVersion !== null) {
+    const expectedPinned = normalizeVersion(entry.pinnedVersion)
+    if (expectedPinned !== currentPinned) {
+      throw new Error(
+        `Stale check report for ${agent}: expected pinned ${expectedPinned}, found ${currentPinned}`
+      )
+    }
+  } else if (!allowSameVersion) {
+    throw new Error(
+      `Missing pinnedVersion in check report for ${agent}; refusing blind bump`
+    )
+  }
+  if (!allowSameVersion && compareSemver(latestVersion, currentPinned) <= 0) {
+    throw new Error(
+      `Refusing non-upgrade bump for ${agent}: candidate ${latestVersion} is not newer than pinned ${currentPinned}`
+    )
+  }
   const changedFiles = []
 
   if (agent === "antigravity") {
