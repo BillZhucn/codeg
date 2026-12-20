@@ -824,7 +824,7 @@ export function MessageInput({
   // initial mount hydration above. Keyed on the item id (not display text) so
   // switching between two items with identical text still reloads.
   useEffect(() => {
-    if (!effectiveComposerReady) return
+    if (lazyMountComposer) return
     if (
       isEditingQueueItem &&
       editingItemId != null &&
@@ -859,7 +859,7 @@ export function MessageInput({
       prevEditingItemIdRef.current = null
     }
   }, [
-    effectiveComposerReady,
+    lazyMountComposer,
     isEditingQueueItem,
     editingItemId,
     editingDraftText,
