@@ -94,7 +94,11 @@ import { FeedbackNotesDisplay } from "@/components/chat/feedback-notes-display"
 import { FeedbackDialog } from "@/components/chat/feedback-dialog"
 import { AgentDiagnosticsDialog } from "@/components/settings/agent-diagnostics-dialog"
 import { useFeedbackEnabled } from "@/hooks/use-feedback-enabled"
-import { useSessionFeedback } from "@/hooks/use-session-feedback"
+import {
+  clearRetainedSessionFeedback,
+  hasRetainedSessionFeedback,
+  useSessionFeedback,
+} from "@/hooks/use-session-feedback"
 import { AgentSelector } from "@/components/chat/agent-selector"
 import { ChatInput } from "@/components/chat/chat-input"
 import { WelcomeHero, WelcomeTip } from "@/components/chat/welcome-hero"
@@ -3588,6 +3592,7 @@ const ConversationTabView = memo(function ConversationTabView({
     [mqEnqueue, selectedModeId]
   )
   const feedback = useSessionFeedback({
+    retainKey: tabId,
     connectionId: conn.connectionId,
     connStatus,
     enabled: feedbackEnabled,
@@ -3598,6 +3603,25 @@ const ConversationTabView = memo(function ConversationTabView({
     extensionsEnabled,
     onResendExchange: handleResendExchange,
   })
+  const hasActiveTabWork =
+    editInFlight ||
+    queueSteerInFlight ||
+    resendsPending > 0 ||
+    switchingBranchId != null ||
+    composerInject != null ||
+    firstSendFailed ||
+    sendsPending > 0 ||
+    admitting
+  useLayoutEffect(() => {
+    if (hasActiveTabWork) {
+      tabsWithActiveTabViewWork.add(tabId)
+    } else {
+      tabsWithActiveTabViewWork.delete(tabId)
+    }
+    return () => {
+      tabsWithActiveTabViewWork.delete(tabId)
+    }
+  }, [tabId, hasActiveTabWork])
   // Composer mid-turn send, over whichever live-feedback channel this session
   // has (native push or the pull tool). Rethrows — MessageInput owns the
   // enqueue fallback and draft-preservation policy, so this wrapper must not
@@ -4096,6 +4120,20 @@ function SplitStripCornerReserve({ side }: { side: "left" | "right" }) {
 
 export const MAX_RESIDENT_TABS = 6
 
+const tabsWithActiveTabViewWork = new Set<string>()
+
+export function hasActiveTabViewWork(tabId: string): boolean {
+  return tabsWithActiveTabViewWork.has(tabId)
+}
+
+export function clearActiveTabViewWork(tabId?: string): void {
+  if (tabId === undefined) {
+    tabsWithActiveTabViewWork.clear()
+    return
+  }
+  tabsWithActiveTabViewWork.delete(tabId)
+}
+
 export function advanceLruOrder(
   prev: readonly string[],
   tabs: readonly { id: string }[],
@@ -4210,8 +4248,14 @@ export function selectResidentTabIds(
     if (
       session != null &&
       (sessionHoldsActiveTurns(session) ||
-        session.syncState === "awaiting_persist")
+        session.syncState === "awaiting_persist" ||
+        session.detailLoading)
     ) {
+      resident.add(tab.id)
+      continue
+    }
+
+    if (hasRetainedSessionFeedback(tab.id) || hasActiveTabViewWork(tab.id)) {
       resident.add(tab.id)
       continue
     }
@@ -4679,6 +4723,8 @@ export function ConversationDetailPanel() {
       for (const [prevId, prevRuntimeId] of prevTabs) {
         if (!currentOpenTabs.has(prevId)) {
           clearTabScrollCache(prevId)
+          clearRetainedSessionFeedback(prevId)
+          clearActiveTabViewWork(prevId)
           if (prevHibernatedIdsRef.current.has(prevId)) {
             disconnectIfIdle(prevId).catch(() => {})
             if (

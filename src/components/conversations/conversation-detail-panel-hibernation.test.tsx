@@ -201,25 +201,30 @@ vi.mock("@/hooks/use-feedback-enabled", () => ({
   useFeedbackEnabled: () => false,
 }))
 
-vi.mock("@/hooks/use-session-feedback", () => ({
-  useSessionFeedback: () => ({
-    featureEnabled: false,
-    steerAvailable: false,
-    channel: "pull",
-    showList: false,
-    notes: [],
-    notesExpired: false,
-    canSubmit: false,
-    dialogOpen: false,
-    submitting: false,
-    openDialog: vi.fn(),
-    closeDialog: vi.fn(),
-    submit: vi.fn(),
-    resendNote: vi.fn(),
-    dismissNote: vi.fn(),
-    steer: vi.fn(),
-  }),
-}))
+vi.mock("@/hooks/use-session-feedback", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/hooks/use-session-feedback")>()
+  return {
+    ...actual,
+    useSessionFeedback: () => ({
+      featureEnabled: false,
+      steerAvailable: false,
+      channel: "pull",
+      showList: false,
+      notes: [],
+      notesExpired: false,
+      canSubmit: false,
+      dialogOpen: false,
+      submitting: false,
+      openDialog: vi.fn(),
+      closeDialog: vi.fn(),
+      submit: vi.fn(),
+      resendNote: vi.fn(),
+      dismissNote: vi.fn(),
+      steer: vi.fn(),
+    }),
+  }
+})
 
 vi.mock("@/contexts/active-folder-context", () => ({
   useActiveFolder: () => ({
@@ -432,10 +437,15 @@ vi.mock("@/components/ai-elements/message-thread", () => ({
 
 import {
   advanceLruOrder,
+  clearActiveTabViewWork,
   ConversationDetailPanel,
   MAX_RESIDENT_TABS,
   selectResidentTabIds,
 } from "./conversation-detail-panel"
+import {
+  clearRetainedSessionFeedback,
+  setRetainedSessionFeedback,
+} from "@/hooks/use-session-feedback"
 import {
   clearTabScrollCache,
   VirtualizedMessageThread,
@@ -499,6 +509,8 @@ function resetAll() {
   cleanup()
   resetConversationRuntimeStore()
   clearTabScrollCache()
+  clearRetainedSessionFeedback()
+  clearActiveTabViewWork()
   testState.connections.clear()
   testState.disconnect.mockClear()
   testState.disconnectIfIdle.mockClear()
@@ -1283,5 +1295,38 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       }
     })
     expect(screen.getByTestId("shell-tab-6")).toBeInTheDocument()
+  })
+
+  it("exempts tabs with retained session feedback or loading details from eviction", () => {
+    const tabs = Array.from({ length: 8 }, (_, idx) =>
+      makeTab(`tab-${idx + 1}`, idx + 1)
+    )
+    const lruOrder = tabs.map((tab) => tab.id)
+    const lookup = {
+      visibleTabIds: new Set(tabs.map((tab) => tab.id)),
+      activeTabId: "tab-1",
+      groupSelection: { "g-main": "tab-1" },
+      inScopeGroupIds: new Set(["g-main"]),
+      groupOfTabId: () => "g-main",
+      isGroupTiled: () => false,
+      getConnection: () => undefined,
+      getRuntimeSession: (conversationId: number) =>
+        conversationId === 8
+          ? makeRuntimeSession(8, { detailLoading: true })
+          : undefined,
+    }
+
+    setRetainedSessionFeedback("tab-7", true)
+    const resident = selectResidentTabIds(tabs, lruOrder, lookup)
+    expect(resident.has("tab-7")).toBe(true)
+    expect(resident.has("tab-8")).toBe(true)
+
+    setRetainedSessionFeedback("tab-7", false)
+    const afterClear = selectResidentTabIds(tabs, lruOrder, {
+      ...lookup,
+      getRuntimeSession: () => undefined,
+    })
+    expect(afterClear.has("tab-7")).toBe(false)
+    expect(afterClear.has("tab-8")).toBe(false)
   })
 })
