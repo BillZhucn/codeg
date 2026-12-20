@@ -2196,12 +2196,18 @@ export function MessageListView({
   // timer: the transcript's last write races the wire by single-digit
   // milliseconds — the race that got the refetch-on-turn-complete patch
   // reverted, see `completeTurn` in conversation-runtime-store — and a click
-  // lands far outside that window. `preserveLive` so a turn the user started in
-  // the meantime keeps streaming underneath. The flag clears on the response,
-  // so the pill doubles as its own progress indicator via `detailLoading`.
+  // lands far outside that window. `preserveLive` keeps any turn the user
+  // started in the meantime streaming underneath, while `retireLocalTurns`
+  // clears pre-click completed `localTurns` now covered by the re-parsed
+  // transcript so client-ID and parser-ID copies do not duplicate or scramble
+  // order. The flag clears on the response, so the pill doubles as its own
+  // progress indicator via `detailLoading`.
   const pendingOutOfTurnContent = session?.pendingOutOfTurnContent ?? false
   const handleLoadOutOfTurnContent = useCallback(() => {
-    refetchDetail(conversationId, { preserveLive: true })
+    refetchDetail(conversationId, {
+      preserveLive: true,
+      retireLocalTurns: true,
+    })
   }, [refetchDetail, conversationId])
 
   const chatAnimations = useChatAnimationsEnabled()

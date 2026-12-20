@@ -1,3 +1,4 @@
+import { referenceToMarkdown } from "@/components/chat/composer/reference-text"
 import type {
   AdaptedContentPart,
   UserImageDisplay,
@@ -70,6 +71,177 @@ export function getPromptDraftDisplayText(
 ): string {
   const trimmed = draft.displayText.trim()
   return trimmed || attachedResourcesFallback
+}
+
+const CONTEXT_BLOCK_RE =
+  /(?:\r?\n)*<context ref="([^"\r\n]*)">\r?\n(?:(?:(?!<context ref=")[\s\S])*?\r?\n)?<\/context>/g
+
+const FENCE_RE = /^ {0,3}(?:```|~~~)/gm
+
+function insideFence(text: string, index: number): boolean {
+  let fences = 0
+  FENCE_RE.lastIndex = 0
+  for (const match of text.matchAll(FENCE_RE)) {
+    if ((match.index ?? 0) >= index) break
+    fences += 1
+  }
+  return fences % 2 === 1
+}
+
+function projectPromptDraftTextBlocks(draft: PromptDraft): string[] {
+  const out: string[] = []
+  for (const block of draft.blocks) {
+    if (block.type === "text") {
+      out.push(block.text)
+    } else if (block.type === "image" || isImageResourceBlock(block)) {
+      continue
+    } else if (block.type === "resource") {
+      if (
+        typeof block.text === "string" &&
+        block.text.length > 0 &&
+        block.uri.length > 0 &&
+        !/["\r\n]/.test(block.uri)
+      ) {
+        out.push(`${block.uri}\n<context ref="${block.uri}">\n\n</context>`)
+      } else {
+        out.push(
+          block.uri
+            ? referenceToMarkdown({
+                refType: "file",
+                id: block.uri,
+                label: block.uri,
+                uri: block.uri,
+                meta: { fileKind: "file" },
+              })
+            : "[]()"
+        )
+      }
+    } else if (block.type === "resource_link") {
+      out.push(
+        block.uri
+          ? referenceToMarkdown({
+              refType: "file",
+              id: block.name,
+              label: block.name,
+              uri: block.uri,
+              meta: { fileKind: "file" },
+            })
+          : `[${block.name}]()`
+      )
+    }
+  }
+  return out
+}
+
+const CLAUDE_MCP_PROMPT_RE = /^\/mcp:([^:\s]+):(\S+)(?:\s+([\s\S]*))?$/
+
+/**
+ * Mirror `claude_mcp_prompt_transcript_text` in `background_watch.rs`:
+ * claude-agent-acp rewrites `/mcp:<server>:<prompt> <args>` at the start of
+ * the first text block into `/mcp__<normalized_server>__<prompt> <args>`,
+ * replacing every UTF-16 code unit outside `[A-Za-z0-9_-]` in `<server>`
+ * with `_`. Leading whitespace is intentionally not matched so
+ * `" /mcp:..."` stays verbatim on both sides.
+ */
+function normalizeClaudeMcpPromptText(text: string): string {
+  const match = CLAUDE_MCP_PROMPT_RE.exec(text)
+  if (!match) return text
+  const server = match[1].replace(/[^A-Za-z0-9_-]/g, "_")
+  const prompt = match[2]
+  const args = match[3] ? match[3].trim() : ""
+  return args
+    ? `/mcp__${server}__${prompt} ${args}`
+    : `/mcp__${server}__${prompt}`
+}
+
+/**
+ * Normalize text blocks and embedded `<context ref="...">` blocks into a
+ * shared `{ text, resources }` prompt signature.
+ *
+ * Strips non-fenced `<context ref="...">...</context>` blocks (plus their
+ * stand-in URI, whether glued immediately before the block as codex-acp
+ * emits or placed in its own standalone text block) and normalizes Claude MCP
+ * `/mcp:<server>:<prompt>` aliases at the start of the first non-empty text
+ * block so ACP-native drafts and persisted parser projections compare equal.
+ */
+export function normalizePromptTextAndResources(
+  textBlocks: readonly string[]
+): { text: string; resources: string[] } {
+  const resources: string[] = []
+  const standInCounts = new Map<string, number>()
+
+  for (const rawText of textBlocks) {
+    let cursor = 0
+    CONTEXT_BLOCK_RE.lastIndex = 0
+    for (const match of rawText.matchAll(CONTEXT_BLOCK_RE)) {
+      const start = match.index ?? cursor
+      const ref = (match[1] ?? "").trim()
+      if (!ref || insideFence(rawText, start)) continue
+      resources.push(ref)
+      // A stand-in glued immediately before `<context>` inside the same text
+      // block is paired locally in pass 2, so only unglued blocks claim a
+      // separate standalone stand-in block.
+      if (!rawText.slice(cursor, start).trimEnd().endsWith(ref)) {
+        standInCounts.set(ref, (standInCounts.get(ref) ?? 0) + 1)
+      }
+      cursor = start + match[0].length
+    }
+  }
+
+  const remaining: string[] = []
+  for (const rawText of textBlocks) {
+    const trimmed = rawText.trim()
+    const standInCount = standInCounts.get(trimmed) ?? 0
+    if (standInCount > 0) {
+      standInCounts.set(trimmed, standInCount - 1)
+      continue
+    }
+
+    let out = ""
+    let cursor = 0
+    CONTEXT_BLOCK_RE.lastIndex = 0
+    for (const match of rawText.matchAll(CONTEXT_BLOCK_RE)) {
+      const start = match.index ?? cursor
+      const ref = (match[1] ?? "").trim()
+      if (!ref || insideFence(rawText, start)) continue
+      let before = rawText.slice(cursor, start)
+      const beforeTrimmed = before.trimEnd()
+      if (beforeTrimmed.endsWith(ref)) {
+        before = beforeTrimmed.slice(0, beforeTrimmed.length - ref.length)
+      }
+      out += before
+      cursor = start + match[0].length
+    }
+    out += rawText.slice(cursor)
+    remaining.push(out)
+  }
+
+  const firstNonEmptyIdx = remaining.findIndex(
+    (segment) => segment.trim().length > 0
+  )
+  if (firstNonEmptyIdx !== -1) {
+    remaining[firstNonEmptyIdx] = normalizeClaudeMcpPromptText(
+      remaining[firstNonEmptyIdx]
+    )
+  }
+
+  return {
+    text: remaining.join("\n").split(/\s+/).filter(Boolean).join(" "),
+    resources,
+  }
+}
+
+/**
+ * The projected `{ text, resources }` sent on the wire for `draft` (mirroring
+ * `project_user_prompt_block` in `codeg-history`), excluding display-only
+ * placeholders such as `"Attached 1 attachment"` on image-only sends or
+ * synthetic `codeg://embedded/...` display links.
+ */
+export function getPromptDraftWireProjection(draft: PromptDraft): {
+  text: string
+  resources: string[]
+} {
+  return normalizePromptTextAndResources(projectPromptDraftTextBlocks(draft))
 }
 
 /**

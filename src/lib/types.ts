@@ -367,6 +367,18 @@ export interface MessageTurn {
    * Absent on turns that came from the parser to begin with — those already ARE
    * `turn-N` — so read it as `turn.source_turn_id ?? turn.id`. */
   source_turn_id?: string | null
+  /** CLIENT-ONLY, never on the wire. The whitespace-normalized prose actually
+   *  sent in `draft.blocks` after projecting non-image resources the same way
+   *  the history parser does (`project_user_prompt_block`), when the optimistic
+   *  user turn's visible blocks include a display-only placeholder (e.g.
+   *  `"Attached 1 attachment"` on image-only sends or synthetic
+   *  `codeg://embedded/...` links) or embedded text resources. */
+  wire_prompt_text?: string | null
+  /** CLIENT-ONLY, never on the wire. Normalized `<context ref="...">` resource
+   *  URIs projected from non-image embedded text `resource` blocks in
+   *  `draft.blocks`, paired with `wire_prompt_text` for background-reload
+   *  prompt matching. */
+  wire_prompt_resources?: string[] | null
   /** The send id of a prompt an extension rewrote (plan §7.3 "display"),
    *  read back from its `send-ref` frame by the parser. Only on user turns,
    *  and only when the frame survived; the original is looked up by it
