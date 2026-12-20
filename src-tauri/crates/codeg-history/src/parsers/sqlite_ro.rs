@@ -60,6 +60,19 @@ pub(super) fn has_hot_journal(db_path: &Path) -> bool {
     }
 }
 
+/// Outcome of [`with_read_tx_tracked`], recording exact open attempts and
+/// whether a read transaction actually executed.
+#[derive(Debug)]
+pub(super) struct ReadTxOutcome<T> {
+    pub value: Option<T>,
+    #[allow(dead_code)]
+    pub physical_open_attempts: usize,
+    #[cfg_attr(unix, allow(dead_code))]
+    pub had_open_or_probe_failure: bool,
+    #[cfg_attr(unix, allow(dead_code))]
+    pub tx_completed: bool,
+}
+
 fn try_open_with_probe<P>(
     db_path: &Path,
     flags: OpenFlags,
@@ -69,7 +82,19 @@ fn try_open_with_probe<P>(
 where
     P: Fn(&Connection) -> bool,
 {
+    #[cfg(test)]
+    let after_hook = {
+        let (res, hook) = super::detail_cache::test_hooks::before_open(db_path, None);
+        if res.is_err() {
+            return None;
+        }
+        hook
+    };
     let conn = Connection::open_with_flags(db_path, flags).ok()?;
+    #[cfg(test)]
+    if let Some(hook) = after_hook {
+        hook();
+    }
     let _ = conn.busy_timeout(BUSY_TIMEOUT);
     if begin_read_tx && conn.execute_batch("BEGIN DEFERRED;").is_err() {
         return None;
@@ -84,28 +109,45 @@ where
     Some(conn)
 }
 
-fn open_with_fallback<P>(db_path: &Path, begin_read_tx: bool, probe: &P) -> Option<Connection>
+fn open_with_fallback_tracked<P>(
+    db_path: &Path,
+    begin_read_tx: bool,
+    probe: &P,
+) -> (Option<Connection>, usize, bool)
 where
     P: Fn(&Connection) -> bool,
 {
-    if std::fs::metadata(db_path).ok()?.len() == 0 {
-        return None;
+    let meta = match super::detail_cache::hook_path_metadata(db_path) {
+        Ok(meta) => meta,
+        Err(_) => return (None, 0, true),
+    };
+    if meta.len() == 0 {
+        return (None, 0, false);
     }
 
-    try_open_with_probe(
+    if let Some(conn) = try_open_with_probe(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         begin_read_tx,
         probe,
-    )
-    .or_else(|| {
-        try_open_with_probe(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            begin_read_tx,
-            probe,
-        )
-    })
+    ) {
+        return (Some(conn), 1, false);
+    }
+    let conn = try_open_with_probe(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        begin_read_tx,
+        probe,
+    );
+    let failed = conn.is_none();
+    (conn, 2, failed)
+}
+
+fn open_with_fallback<P>(db_path: &Path, begin_read_tx: bool, probe: &P) -> Option<Connection>
+where
+    P: Fn(&Connection) -> bool,
+{
+    open_with_fallback_tracked(db_path, begin_read_tx, probe).0
 }
 
 /// Open `db_path` for a read under standard SQLite locking without leaving an
@@ -129,6 +171,33 @@ where
     let out = f(&conn);
     let _ = conn.execute_batch("ROLLBACK;");
     Some(out)
+}
+
+/// Tracked variant of [`with_read_tx`] that reports physical open attempts,
+/// open/probe failures, and whether the closure ran inside a live read tx.
+pub(super) fn with_read_tx_tracked<P, F, T>(db_path: &Path, probe: P, f: F) -> ReadTxOutcome<T>
+where
+    P: Fn(&Connection) -> bool,
+    F: FnOnce(&Connection) -> T,
+{
+    let (conn, physical_open_attempts, had_open_or_probe_failure) =
+        open_with_fallback_tracked(db_path, true, &probe);
+    let Some(conn) = conn else {
+        return ReadTxOutcome {
+            value: None,
+            physical_open_attempts,
+            had_open_or_probe_failure,
+            tx_completed: false,
+        };
+    };
+    let out = f(&conn);
+    let _ = conn.execute_batch("ROLLBACK;");
+    ReadTxOutcome {
+        value: Some(out),
+        physical_open_attempts,
+        had_open_or_probe_failure,
+        tx_completed: true,
+    }
 }
 
 /// SQLite-aware fingerprint for a database and its `-wal` / `-shm` state.
@@ -283,6 +352,210 @@ pub(super) fn header_fingerprint(db_path: &Path) -> Option<SqliteHeaderFingerpri
         db_size,
         db_change_tokens,
         wal,
+    })
+}
+
+/// Strict three-state SQLite header fingerprint used by `detail_cache`.
+///
+/// - **Unix**: calls `symlink_metadata` ONLY (**0 file opens**), returning
+///   `Absent` on `NotFound` and `Unverifiable` otherwise.
+/// - **Windows**: returns `Absent` on `NotFound`; `Unverifiable` on stat error,
+///   hot `-journal`, nonempty `< 100B` DB, or `db_size == 0 && (wal_size > 0 || -wal stat err)`;
+///   `Verified(db_size = 0, wal = 0)` for a genuine empty placeholder
+///   (`db_size == 0` with absent or 0-byte `-wal`); and `Verified` for nonempty
+///   `>= 100B` DBs with a verified WAL/SHM fingerprint.
+///
+/// Boundary documented for Windows: an in-place rewrite whose `db_size`,
+/// `db_mtime`, `change_counter`, `version_valid_for`, and WAL/SHM fingerprints
+/// are all bit-for-bit identical is indistinguishable without reading all DB pages.
+#[cfg_attr(unix, allow(dead_code))]
+pub(super) fn strict_header_fingerprint(
+    db_path: &Path,
+) -> super::detail_cache::DependencyState<SqliteHeaderFingerprint> {
+    use super::detail_cache::DependencyState;
+
+    #[cfg(unix)]
+    {
+        match super::detail_cache::hook_symlink_metadata(db_path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => DependencyState::Absent,
+            _ => DependencyState::Unverifiable,
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        if has_hot_journal_fp(db_path) {
+            return DependencyState::Unverifiable;
+        }
+
+        let db_meta = match super::detail_cache::hook_path_metadata(db_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => return DependencyState::Absent,
+            Err(_) => return DependencyState::Unverifiable,
+        };
+        if !db_meta.file_type().is_file() {
+            return DependencyState::Unverifiable;
+        }
+
+        let db_size = db_meta.len();
+        if db_size == 0 {
+            let wal = wal_path(db_path);
+            return match super::detail_cache::hook_path_metadata(&wal) {
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    DependencyState::Verified(SqliteHeaderFingerprint {
+                        db_mtime: db_meta.modified().ok(),
+                        db_size: 0,
+                        db_change_tokens: None,
+                        wal: WalFingerprint::default(),
+                    })
+                }
+                Ok(wm) if wm.file_type().is_file() && wm.len() == 0 => {
+                    DependencyState::Verified(SqliteHeaderFingerprint {
+                        db_mtime: db_meta.modified().ok(),
+                        db_size: 0,
+                        db_change_tokens: None,
+                        wal: WalFingerprint {
+                            token: Some((wm.modified().ok(), 0)),
+                            ..Default::default()
+                        },
+                    })
+                }
+                _ => DependencyState::Unverifiable,
+            };
+        }
+
+        if db_size < DB_HEADER_BYTES as u64 {
+            return DependencyState::Unverifiable;
+        }
+
+        let Some(header) = read_bytes_at_fp::<DB_HEADER_BYTES>(db_path, 0) else {
+            return DependencyState::Unverifiable;
+        };
+        let (Ok(change_counter), Ok(version_valid_for)) = (
+            header[DB_CHANGE_COUNTER_OFFSET..DB_CHANGE_COUNTER_OFFSET + 4].try_into(),
+            header[DB_VERSION_VALID_FOR_OFFSET..DB_VERSION_VALID_FOR_OFFSET + 4].try_into(),
+        ) else {
+            return DependencyState::Unverifiable;
+        };
+        let Some(wal) = fingerprint_wal_fp(db_path) else {
+            return DependencyState::Unverifiable;
+        };
+        DependencyState::Verified(SqliteHeaderFingerprint {
+            db_mtime: db_meta.modified().ok(),
+            db_size,
+            db_change_tokens: Some((change_counter, version_valid_for)),
+            wal,
+        })
+    }
+}
+
+#[cfg(not(unix))]
+fn has_hot_journal_fp(db_path: &Path) -> bool {
+    let path = journal_path(db_path);
+    match super::detail_cache::hook_path_metadata(&path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(meta) if meta.len() == 0 => false,
+        Ok(meta) => !(meta.len() >= 8 && read_bytes_at_fp::<8>(&path, 0) == Some([0u8; 8])),
+    }
+}
+
+#[cfg(not(unix))]
+fn read_bytes_at_fp<const N: usize>(path: &Path, offset: u64) -> Option<[u8; N]> {
+    #[cfg(test)]
+    {
+        let (res, _hook) = super::detail_cache::test_hooks::before_open(
+            path,
+            Some(super::detail_cache::test_hooks::ReaderTag::WindowsFingerprint),
+        );
+        res.ok()?;
+    }
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = [0u8; N];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+#[cfg(not(unix))]
+fn fingerprint_wal_fp(db_path: &Path) -> Option<WalFingerprint> {
+    let wal = wal_path(db_path);
+    let wal_meta = match super::detail_cache::hook_path_metadata(&wal) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Some(WalFingerprint::default()),
+        Err(_) => return None,
+    };
+    let wal_size = wal_meta.len();
+    let token = Some((wal_meta.modified().ok(), wal_size));
+    if wal_size == 0 {
+        return Some(WalFingerprint {
+            token,
+            ..Default::default()
+        });
+    }
+    if wal_size < WAL_HEADER_BYTES as u64 {
+        return None;
+    }
+    #[cfg(test)]
+    {
+        let (res, _hook) = super::detail_cache::test_hooks::before_open(
+            &wal,
+            Some(super::detail_cache::test_hooks::ReaderTag::WindowsFingerprint),
+        );
+        res.ok()?;
+    }
+    let mut wal_file = File::open(&wal).ok()?;
+    let mut wal_header = [0u8; WAL_HEADER_BYTES];
+    wal_file.read_exact(&mut wal_header).ok()?;
+    let magic = &wal_header[0..4];
+    if magic != WAL_MAGIC_LE && magic != WAL_MAGIC_BE {
+        return None;
+    }
+    let page_size = u32::from_be_bytes(wal_header[8..12].try_into().ok()?);
+    if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+        return None;
+    }
+    let frame_stride = WAL_FRAME_HEADER_BYTES as u64 + u64::from(page_size);
+    let frames_bytes = wal_size - WAL_HEADER_BYTES as u64;
+    if !frames_bytes.is_multiple_of(frame_stride) {
+        return None;
+    }
+    let num_frames = frames_bytes / frame_stride;
+    if num_frames > MAX_WAL_FINGERPRINT_FRAMES {
+        return None;
+    }
+    let shm = shm_path(db_path);
+    let pair = read_bytes_at_fp::<SHM_INDEX_HDR_PAIR_BYTES>(&shm, 0)?;
+    let copy1 = &pair[..SHM_INDEX_HDR_BYTES];
+    let copy2 = &pair[SHM_INDEX_HDR_BYTES..];
+    if copy1 != copy2 || copy1[SHM_IS_INIT_OFFSET] != 1 {
+        return None;
+    }
+    if copy1[SHM_SALT_OFFSET..SHM_SALT_OFFSET + 8] != wal_header[16..24] {
+        return None;
+    }
+    let mx_frame = u32::from_ne_bytes(
+        copy1[SHM_MX_FRAME_OFFSET..SHM_MX_FRAME_OFFSET + 4]
+            .try_into()
+            .ok()?,
+    );
+    if u64::from(mx_frame) > num_frames {
+        return None;
+    }
+    let shm_index_hdr: [u8; SHM_INDEX_HDR_BYTES] = copy1.try_into().ok()?;
+    let mut hasher = Sha256::new();
+    let mut frame_hdr = [0u8; WAL_FRAME_HEADER_BYTES];
+    for i in 0..num_frames {
+        let offset = WAL_HEADER_BYTES as u64 + i * frame_stride;
+        wal_file.seek(SeekFrom::Start(offset)).ok()?;
+        wal_file.read_exact(&mut frame_hdr).ok()?;
+        hasher.update(frame_hdr);
+    }
+    Some(WalFingerprint {
+        token,
+        header: Some(wal_header),
+        frames_digest: Some(hasher.finalize().into()),
+        shm_index_hdr: Some(shm_index_hdr),
     })
 }
 

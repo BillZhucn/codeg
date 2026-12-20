@@ -160,21 +160,52 @@ impl Node<'_> {
     }
 }
 
+/// Outcome of reading `<session dir>/rewind.json` in a single open.
+pub(crate) enum PendingRewindOutcome {
+    Absent,
+    Present {
+        dropped_id: Option<String>,
+        read: super::detail_cache::MutableRead,
+    },
+}
+
+/// Read `<session dir>/rewind.json` once via [`super::detail_cache::read_mutable_bytes`],
+/// returning both the parsed `droppedPromptUuid` (if valid) and the verified
+/// exact-content token on Windows (1 unhashed open on Unix).
+pub(crate) fn pending_rewind_drop_with_hash(
+    path: &Path,
+) -> Result<PendingRewindOutcome, super::detail_cache::ReadFailure> {
+    const REWIND_JSON_MAX_BYTES: usize = 1024 * 1024;
+    let marker = path.with_extension("").join("rewind.json");
+    let read = match super::detail_cache::read_mutable_bytes(&marker, REWIND_JSON_MAX_BYTES) {
+        Ok(read) => read,
+        Err(err) if err.is_not_found() => return Ok(PendingRewindOutcome::Absent),
+        Err(err) => return Err(err),
+    };
+    let dropped_id = serde_json::from_slice::<serde_json::Value>(read.bytes())
+        .ok()
+        .and_then(|value| {
+            value
+                .get("droppedPromptUuid")?
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        });
+    Ok(PendingRewindOutcome::Present { dropped_id, read })
+}
+
 /// The prompt `rewind.json` says was dropped, for the transcript at `path`
 /// (`<project dir>/<session id>.jsonl`; the file lives in `<project dir>/<session
 /// id>/`, beside the session's `subagents/`). `None` when there is no file or
 /// it does not parse — which is also how claude-agent-acp treats a point it
 /// cannot use for reading, bar the load it then fails.
+#[allow(dead_code)]
 pub fn pending_rewind_drop(path: &Path) -> Option<String> {
-    let marker = path.with_extension("").join("rewind.json");
-    let raw = std::fs::read(marker).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-    value
-        .get("droppedPromptUuid")?
-        .as_str()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
+    match pending_rewind_drop_with_hash(path) {
+        Ok(PendingRewindOutcome::Present { dropped_id, .. }) => dropped_id,
+        _ => None,
+    }
 }
 
 /// Which of `lines` belong to a rewound branch. `None` when nothing does —
