@@ -1159,8 +1159,10 @@ export function FileTreeTab() {
   // same-named file under the wrong folder. Also gates the reveal effect below.
   // Clears the instant the deferred render catches up.
   const folderStale = activeFolder?.id !== folder?.id
-  const tabs = useTabStore((s) => s.tabs)
-  const activeTabId = useTabStore((s) => s.activeTabId)
+  const activeSessionTabId = useTabStore((s) => {
+    const activeTab = s.tabs.find((tab) => tab.id === s.activeTabId)
+    return activeTab && activeTab.kind === "conversation" ? activeTab.id : null
+  })
   const { createTerminalInDirectory } = useTerminalContext()
   const { activeFilePath } = useWorkspaceFileTabs()
   const { openBranchDiff, openFilePreview, openWorkingTreeDiff } =
@@ -1368,14 +1370,7 @@ export function FileTreeTab() {
     })
   }, [pendingRevealPath, consumePendingRevealPath, hasNodes, folderStale])
 
-  const activeSessionTabId = useMemo(() => {
-    const activeTab = tabs.find((tab) => tab.id === activeTabId)
-    if (!activeTab) return null
-    if (activeTab.kind !== "conversation") {
-      return null
-    }
-    return activeTab.id
-  }, [tabs, activeTabId])
+  // activeSessionTabId is selected directly via a primitive useTabStore selector above.
 
   const fetchTree = useCallback(
     async (options?: {

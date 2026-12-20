@@ -3,11 +3,12 @@
 import type { ComponentProps } from "react"
 
 import { Button } from "@/components/ui/button"
+import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
 import { useChatAnimationsEnabled } from "@/hooks/use-appearance"
 import { cn } from "@/lib/utils"
 import { ArrowDownIcon, DownloadIcon } from "lucide-react"
 import { useTranslations } from "next-intl"
-import { useCallback, useEffect } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react"
 import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom"
 
 /**
@@ -39,17 +40,76 @@ import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom"
  * Only a thread that was already at the bottom is re-pinned, so a user who
  * scrolled back into history is never yanked forward.
  */
-const StickThroughViewportResize = () => {
-  const { scrollRef, scrollToBottom, state } = useStickToBottomContext()
+function setStickResizeDifference(
+  stickState: { resizeDifference: number },
+  value: number
+) {
+  stickState.resizeDifference = value
+}
+
+const StickThroughViewportResize = ({
+  isVisible = true,
+}: {
+  isVisible?: boolean
+}) => {
+  const { scrollRef, scrollToBottom, stopScroll, isAtBottom, state } =
+    useStickToBottomContext()
+  const hostHidden = useOverlayHostHidden()
+  const isSurfaceHidden = !isVisible || hostHidden
+  const isSurfaceHiddenRef = useRef(isSurfaceHidden)
+  const wasHiddenRef = useRef(isSurfaceHidden)
+  const lastVisibleAtBottomRef = useRef(state.isAtBottom)
+
+  useLayoutEffect(() => {
+    const wasHidden = wasHiddenRef.current
+    wasHiddenRef.current = isSurfaceHidden
+    isSurfaceHiddenRef.current = isSurfaceHidden
+
+    if (!wasHidden && isSurfaceHidden) {
+      // Shield `useStickToBottom`'s deferred 1ms scroll timeout against any
+      // 0-clamped scroll event emitted as `content-visibility: hidden`
+      // collapses the viewport.
+      setStickResizeDifference(state, 1)
+      return
+    }
+
+    if (wasHidden && !isSurfaceHidden) {
+      if (state.resizeDifference === 1) {
+        setStickResizeDifference(state, 0)
+      }
+      if (!lastVisibleAtBottomRef.current) {
+        // `useStickToBottom`'s content ResizeObserver may have flipped
+        // `state.isAtBottom = true` when content height collapsed to 0;
+        // release the lock synchronously before reveal ResizeObservers fire.
+        stopScroll()
+      }
+      return
+    }
+
+    if (!isSurfaceHidden && (scrollRef.current?.clientHeight ?? 0) > 0) {
+      lastVisibleAtBottomRef.current = state.isAtBottom
+    }
+  }, [isSurfaceHidden, isAtBottom, scrollRef, state, stopScroll])
 
   useEffect(() => {
     const viewport = scrollRef.current
     if (!viewport) return
 
+    const parent = viewport.parentElement
+    const onScrollCapture = (event: Event) => {
+      if (event.target !== viewport) return
+      if (isSurfaceHiddenRef.current || viewport.clientHeight === 0) {
+        event.stopImmediatePropagation()
+      }
+    }
+    parent?.addEventListener("scroll", onScrollCapture, { capture: true })
+    viewport.addEventListener("scroll", onScrollCapture, { capture: true })
+
     let previousHeight: number | undefined
     const observer = new ResizeObserver(([entry]) => {
       if (!entry) return
       const { height } = entry.contentRect
+      if (height === 0 || isSurfaceHiddenRef.current) return
       // First delivery reports the current size, not a change — same guard the
       // library uses on its own content observer.
       const difference = height - (previousHeight ?? height)
@@ -78,6 +138,10 @@ const StickThroughViewportResize = () => {
 
     observer.observe(viewport)
     return () => {
+      parent?.removeEventListener("scroll", onScrollCapture, { capture: true })
+      viewport.removeEventListener("scroll", onScrollCapture, {
+        capture: true,
+      })
       observer.disconnect()
     }
   }, [scrollRef, scrollToBottom, state])
@@ -140,14 +204,26 @@ const isEditableTarget = (target: EventTarget | null): boolean =>
  * scrolls them back to the bottom. This reads the user's intent from the input
  * itself, which no resize can disguise, and escapes on it.
  */
-const EscapeLockOnUserScroll = () => {
+const EscapeLockOnUserScroll = ({
+  isVisible = true,
+}: {
+  isVisible?: boolean
+}) => {
   const { scrollRef, stopScroll, state } = useStickToBottomContext()
+  const hostHidden = useOverlayHostHidden()
+  const isSurfaceHidden = !isVisible || hostHidden
+  const isSurfaceHiddenRef = useRef(isSurfaceHidden)
+
+  useLayoutEffect(() => {
+    isSurfaceHiddenRef.current = isSurfaceHidden
+  }, [isSurfaceHidden])
 
   useEffect(() => {
     const viewport = scrollRef.current
     if (!viewport) return
 
     const escape = () => {
+      if (isSurfaceHiddenRef.current || viewport.clientHeight === 0) return
       if (state.escapedFromLock && !state.isAtBottom) return
       // A deliberate `ignoreEscapes` scroll keeps its lock, as in the library.
       if (state.animation?.ignoreEscapes) return
@@ -222,6 +298,7 @@ const EscapeLockOnUserScroll = () => {
       draggingScrollbar = false
     }
     const onScroll = () => {
+      if (isSurfaceHiddenRef.current || viewport.clientHeight === 0) return
       const { scrollTop } = viewport
       if (draggingScrollbar && scrollTop < lastScrollTop) escape()
       lastScrollTop = scrollTop
@@ -254,11 +331,14 @@ const EscapeLockOnUserScroll = () => {
   return null
 }
 
-export type MessageThreadProps = ComponentProps<typeof StickToBottom>
+export type MessageThreadProps = ComponentProps<typeof StickToBottom> & {
+  isVisible?: boolean
+}
 
 export const MessageThread = ({
   className,
   children,
+  isVisible = true,
   ...props
 }: MessageThreadProps) => (
   <StickToBottom
@@ -270,8 +350,8 @@ export const MessageThread = ({
   >
     {(context) => (
       <>
-        <StickThroughViewportResize />
-        <EscapeLockOnUserScroll />
+        <StickThroughViewportResize isVisible={isVisible} />
+        <EscapeLockOnUserScroll isVisible={isVisible} />
         {typeof children === "function" ? children(context) : children}
       </>
     )}

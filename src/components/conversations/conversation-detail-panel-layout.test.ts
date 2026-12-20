@@ -74,22 +74,24 @@ describe("ConversationDetailPanel new conversation layout", () => {
     expect(welcomeBranch).toContain("tall")
   })
 
-  it("snaps the hidden keep-alive tab so `transition-all` descendants don't ghost", () => {
-    // Inactive tabs stay mounted and hide with `visibility: hidden` (`invisible`).
-    // In Tailwind v4 `transition-all` transitions `visibility` too, so welcome
-    // controls (agent pills, quick-action tabs, composer buttons) would linger
-    // 150–300ms as ghosts over the newly-active conversation. The wrapper must
-    // carry `conversation-tab-hidden` next to `invisible`, and globals.css must
-    // drop transitions for that subtree so visibility snaps. Both halves are
-    // required — assert they stay coupled.
+  it("snaps the hidden keep-alive tab and skips subtree layout/paint without a universal `*` selector", () => {
+    // Inactive tabs stay mounted and hide with `conversation-tab-hidden` next
+    // to `invisible`. Using `content-visibility: hidden` + `contain: layout
+    // style paint` skips subtree layout/style/paint work immediately without
+    // a `.conversation-tab-hidden *` universal selector, and
+    // `transition-property: none !important` snaps the wrapper itself.
     expect(source).toContain(
       '"conversation-tab-hidden absolute inset-0 invisible pointer-events-none"'
     )
-    expect(globalsCssSource).toContain(".conversation-tab-hidden *")
+    expect(globalsCssSource).not.toContain(".conversation-tab-hidden *")
+    const ruleStart = globalsCssSource.indexOf(".conversation-tab-hidden {")
+    expect(ruleStart).toBeGreaterThan(-1)
     const rule = globalsCssSource.slice(
-      globalsCssSource.indexOf(".conversation-tab-hidden,"),
-      globalsCssSource.indexOf(".conversation-tab-hidden,") + 200
+      ruleStart,
+      globalsCssSource.indexOf("}", ruleStart) + 1
     )
+    expect(rule).toContain("content-visibility: hidden")
+    expect(rule).toContain("contain: layout style paint")
     expect(rule).toContain("transition-property: none !important")
   })
 

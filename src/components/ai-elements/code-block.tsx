@@ -23,6 +23,7 @@ import {
 import { CheckIcon, CopyIcon } from "lucide-react"
 import {
   createContext,
+  Fragment,
   memo,
   useCallback,
   useContext,
@@ -53,10 +54,87 @@ interface KeyedLine {
   key: string
 }
 
+const LONG_BLOCK_LINE_THRESHOLD = 200
+const CODE_BLOCK_CHUNK_SIZE = 50
+const ESTIMATED_LINE_HEIGHT_PX = 21
+
+function areHtmlStylesEqual(
+  a: ThemedToken["htmlStyle"],
+  b: ThemedToken["htmlStyle"]
+): boolean {
+  if (a === b) return true
+  const keysA = a ? Object.keys(a).filter((key) => a[key] !== undefined) : []
+  const keysB = b ? Object.keys(b).filter((key) => b[key] !== undefined) : []
+  if (keysA.length !== keysB.length) return false
+  for (const key of keysA) {
+    if (
+      !b ||
+      !Object.prototype.hasOwnProperty.call(b, key) ||
+      a![key] !== b[key]
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function haveSameTokenStyle(a: ThemedToken, b: ThemedToken): boolean {
+  return (
+    a.color === b.color &&
+    a.bgColor === b.bgColor &&
+    (a.fontStyle ?? 0) === (b.fontStyle ?? 0) &&
+    areHtmlStylesEqual(a.htmlStyle, b.htmlStyle)
+  )
+}
+
+export function mergeLineTokens(tokens: ThemedToken[]): ThemedToken[] {
+  if (tokens.length <= 1) return tokens
+
+  const merged: ThemedToken[] = []
+  let clonedLast = false
+
+  for (const token of tokens) {
+    const prev = merged[merged.length - 1]
+    if (prev && haveSameTokenStyle(prev, token)) {
+      if (!clonedLast) {
+        merged[merged.length - 1] = {
+          ...prev,
+          content: prev.content + token.content,
+        }
+        clonedLast = true
+      } else {
+        prev.content += token.content
+      }
+    } else {
+      merged.push(token)
+      clonedLast = false
+    }
+  }
+
+  return merged
+}
+
+function isUnstyledToken(token: ThemedToken): boolean {
+  if (token.bgColor) return false
+  if (token.fontStyle) return false
+  if (token.color !== undefined && token.color !== "inherit") return false
+  if (token.htmlStyle) {
+    for (const key in token.htmlStyle) {
+      if (
+        Object.prototype.hasOwnProperty.call(token.htmlStyle, key) &&
+        token.htmlStyle[key] !== undefined
+      ) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
 const addKeysToTokens = (lines: ThemedToken[][]): KeyedLine[] =>
   lines.map((line, lineIdx) => ({
     key: `line-${lineIdx}`,
-    tokens: line.map((token, tokenIdx) => ({
+    tokens: mergeLineTokens(line).map((token, tokenIdx) => ({
       key: `line-${lineIdx}-${tokenIdx}`,
       token,
     })),
@@ -92,9 +170,13 @@ const LineSpan = ({
   <span className={showLineNumbers ? LINE_NUMBER_CLASSES : "block"}>
     {keyedLine.tokens.length === 0
       ? "\n"
-      : keyedLine.tokens.map(({ token, key }) => (
-          <TokenSpan key={key} token={token} />
-        ))}
+      : keyedLine.tokens.map(({ token, key }) =>
+          isUnstyledToken(token) ? (
+            <Fragment key={key}>{token.content}</Fragment>
+          ) : (
+            <TokenSpan key={key} token={token} />
+          )
+        )}
   </span>
 )
 
@@ -179,6 +261,23 @@ const CodeBlockBody = memo(
       [tokenized.tokens]
     )
 
+    const lineChunks = useMemo(() => {
+      if (keyedLines.length <= LONG_BLOCK_LINE_THRESHOLD) return null
+      const chunks: {
+        key: string
+        startIdx: number
+        lines: KeyedLine[]
+      }[] = []
+      for (let i = 0; i < keyedLines.length; i += CODE_BLOCK_CHUNK_SIZE) {
+        chunks.push({
+          key: `chunk-${i}`,
+          startIdx: i,
+          lines: keyedLines.slice(i, i + CODE_BLOCK_CHUNK_SIZE),
+        })
+      }
+      return chunks
+    }, [keyedLines])
+
     return (
       <pre
         className={cn(
@@ -195,13 +294,35 @@ const CodeBlockBody = memo(
             showLineNumbers && "[counter-increment:line_0] [counter-reset:line]"
           )}
         >
-          {keyedLines.map((keyedLine) => (
-            <LineSpan
-              key={keyedLine.key}
-              keyedLine={keyedLine}
-              showLineNumbers={showLineNumbers}
-            />
-          ))}
+          {lineChunks
+            ? lineChunks.map((chunk) => (
+                <span
+                  key={chunk.key}
+                  className="block"
+                  style={{
+                    contentVisibility: "auto",
+                    containIntrinsicSize: `auto ${chunk.lines.length * ESTIMATED_LINE_HEIGHT_PX}px`,
+                    ...(showLineNumbers
+                      ? { counterReset: `line ${chunk.startIdx}` }
+                      : {}),
+                  }}
+                >
+                  {chunk.lines.map((keyedLine) => (
+                    <LineSpan
+                      key={keyedLine.key}
+                      keyedLine={keyedLine}
+                      showLineNumbers={showLineNumbers}
+                    />
+                  ))}
+                </span>
+              ))
+            : keyedLines.map((keyedLine) => (
+                <LineSpan
+                  key={keyedLine.key}
+                  keyedLine={keyedLine}
+                  showLineNumbers={showLineNumbers}
+                />
+              ))}
         </code>
       </pre>
     )

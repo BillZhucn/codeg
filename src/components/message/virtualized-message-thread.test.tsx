@@ -2,10 +2,17 @@ import type { ReactNode, Ref, RefObject } from "react"
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { MessageScrollContextValue } from "@/components/message/message-scroll-context"
+import { OverlayHostHiddenProvider } from "@/components/ui/overlay-host-hidden"
 
 const testState = vi.hoisted(() => ({
   scrollRef: { current: null as HTMLDivElement | null },
   stopScroll: vi.fn(),
+  scrollToBottom: vi.fn(),
+  stickState: {
+    isAtBottom: true,
+    escapedFromLock: false,
+    resizeDifference: 0,
+  },
   virtuaScrollToIndex: vi.fn(),
   // The virtua handle's geometry: where the view is, where each row starts.
   scrollOffset: 0,
@@ -13,8 +20,12 @@ const testState = vi.hoisted(() => ({
   scrollSize: 5_000,
   itemOffset: (index: number) => index * 100,
   findItemIndex: vi.fn((offset: number) => Math.floor(offset / 100)),
-  // The last `onScroll` virtua was handed.
+  // The last `onScroll` / `onScrollEnd` virtua was handed.
   onScroll: undefined as undefined | ((offset: number) => void),
+  onScrollEnd: undefined as undefined | (() => void),
+  // The virtua cache snapshot exposed by handle.cache and received via prop.
+  virtualizerCache: null as unknown,
+  receivedCache: undefined as unknown,
   // The rows virtua was last told to keep mounted.
   keepMounted: undefined as readonly number[] | undefined,
 }))
@@ -23,6 +34,9 @@ vi.mock("use-stick-to-bottom", () => ({
   useStickToBottomContext: () => ({
     scrollRef: testState.scrollRef,
     stopScroll: testState.stopScroll,
+    scrollToBottom: testState.scrollToBottom,
+    isAtBottom: testState.stickState.isAtBottom,
+    state: testState.stickState,
   }),
 }))
 
@@ -35,20 +49,29 @@ vi.mock("virtua", async () => {
       data,
       ref,
       onScroll,
+      onScrollEnd,
+      cache,
       keepMounted,
     }: {
       children: ReactNode | ((row: unknown, index: number) => ReactNode)
       data?: readonly unknown[]
       ref?: Ref<unknown>
       onScroll?: (offset: number) => void
+      onScrollEnd?: () => void
+      cache?: unknown
       keepMounted?: readonly number[]
     }) => {
       testState.onScroll = onScroll
+      testState.onScrollEnd = onScrollEnd
+      testState.receivedCache = cache
       testState.keepMounted = keepMounted
       useImperativeHandle(ref, () => ({
         scrollToIndex: testState.virtuaScrollToIndex,
         getItemOffset: (index: number) => testState.itemOffset(index),
         findItemIndex: (offset: number) => testState.findItemIndex(offset),
+        get cache() {
+          return testState.virtualizerCache
+        },
         get scrollOffset() {
           return testState.scrollOffset
         },
@@ -92,6 +115,7 @@ vi.mock("@/components/ai-elements/message-thread", () => ({
 }))
 
 import {
+  clearTabScrollCache,
   rowsKeptNearEnd,
   VirtualizedMessageThread,
 } from "@/components/message/virtualized-message-thread"
@@ -121,15 +145,26 @@ function keyDown(
 }
 
 beforeEach(() => {
+  clearTabScrollCache()
   testState.scrollRef.current = null
   testState.stopScroll.mockReset()
+  testState.scrollToBottom.mockReset()
+  testState.stickState.isAtBottom = true
+  testState.stickState.escapedFromLock = false
+  testState.stickState.resizeDifference = 0
   testState.virtuaScrollToIndex.mockReset()
   testState.scrollOffset = 0
   testState.viewportSize = 500
   testState.scrollSize = 5_000
   testState.itemOffset = (index: number) => index * 100
-  testState.findItemIndex.mockClear()
+  testState.findItemIndex.mockReset()
+  testState.findItemIndex.mockImplementation((offset: number) =>
+    Math.floor(offset / 100)
+  )
   testState.onScroll = undefined
+  testState.onScrollEnd = undefined
+  testState.virtualizerCache = null
+  testState.receivedCache = undefined
   testState.keepMounted = undefined
 })
 
@@ -616,5 +651,592 @@ describe("VirtualizedMessageThread focus origin", () => {
 
     expect(viewport).not.toHaveAttribute("data-focus-origin")
     expect(document.activeElement).not.toBe(viewport)
+  })
+})
+
+describe("VirtualizedMessageThread hidden collapse and scroll restoration", () => {
+  const items = Array.from({ length: 50 }, (_, i) => ({ id: `item-${i}` }))
+
+  function setViewportBox(
+    viewport: HTMLElement,
+    {
+      clientHeight,
+      scrollHeight,
+      scrollTop,
+    }: { clientHeight: number; scrollHeight: number; scrollTop?: number }
+  ) {
+    Object.defineProperty(viewport, "clientHeight", {
+      configurable: true,
+      value: clientHeight,
+    })
+    Object.defineProperty(viewport, "scrollHeight", {
+      configurable: true,
+      value: scrollHeight,
+    })
+    if (scrollTop !== undefined) {
+      viewport.scrollTop = scrollTop
+    }
+  }
+
+  it("preserves scrolled-up position across 0-height hidden collapse and restores on reveal", async () => {
+    const onViewportTopChange = vi.fn()
+    const onLoadOlder = vi.fn()
+    const view = render(
+      <OverlayHostHiddenProvider hidden={false}>
+        <VirtualizedMessageThread
+          items={items}
+          getItemKey={(item) => item.id}
+          renderItem={() => null}
+          hasOlder
+          onLoadOlder={onLoadOlder}
+          onViewportTopChange={onViewportTopChange}
+          scrollRestoreKey="tab-1"
+        />
+      </OverlayHostHiddenProvider>
+    )
+
+    const viewport = screen.getByTestId("viewport")
+    setViewportBox(viewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 1_200,
+    })
+    testState.stickState.isAtBottom = false
+    testState.scrollOffset = 1_200
+
+    // Scroll while visible so continuous tracking records `{ scrollTop: 1200, isAtBottom: false }`.
+    act(() => {
+      viewport.dispatchEvent(new Event("scroll"))
+      testState.onScroll?.(1_200)
+    })
+    await waitFor(() =>
+      expect(onViewportTopChange).toHaveBeenLastCalledWith({
+        index: 11,
+        atEnd: false,
+      })
+    )
+    onViewportTopChange.mockClear()
+    testState.stopScroll.mockClear()
+
+    // Collapse to hidden (content-visibility: hidden -> 0px viewport, scrollTop -> 0).
+    // Attach a bubble scroll spy on viewport to verify capture-phase guard suppresses 0-height scroll events.
+    const bubbleScrollSpy = vi.fn()
+    viewport.addEventListener("scroll", bubbleScrollSpy)
+
+    testState.viewportSize = 0
+    testState.scrollSize = 0
+    testState.scrollOffset = 0
+    setViewportBox(viewport, {
+      clientHeight: 0,
+      scrollHeight: 0,
+      scrollTop: 0,
+    })
+    // Simulate use-stick-to-bottom's content ResizeObserver flipping isAtBottom to true on 0-height collapse.
+    testState.stickState.isAtBottom = true
+
+    view.rerender(
+      <OverlayHostHiddenProvider hidden>
+        <VirtualizedMessageThread
+          items={items}
+          getItemKey={(item) => item.id}
+          renderItem={() => null}
+          hasOlder
+          onLoadOlder={onLoadOlder}
+          onViewportTopChange={onViewportTopChange}
+          scrollRestoreKey="tab-1"
+        />
+      </OverlayHostHiddenProvider>
+    )
+
+    act(() => {
+      viewport.dispatchEvent(new Event("scroll"))
+      testState.onScroll?.(0)
+    })
+    await new Promise((resolve) => requestAnimationFrame(resolve))
+
+    expect(bubbleScrollSpy).not.toHaveBeenCalled()
+    expect(onLoadOlder).not.toHaveBeenCalled()
+    expect(onViewportTopChange).not.toHaveBeenCalled()
+    viewport.removeEventListener("scroll", bubbleScrollSpy)
+
+    // Reveal before virtua expands scrollHeight (initially still 0), then lay out on next rAF.
+    testState.viewportSize = 500
+    setViewportBox(viewport, {
+      clientHeight: 500,
+      scrollHeight: 0,
+      scrollTop: 0,
+    })
+
+    view.rerender(
+      <OverlayHostHiddenProvider hidden={false}>
+        <VirtualizedMessageThread
+          items={items}
+          getItemKey={(item) => item.id}
+          renderItem={() => null}
+          hasOlder
+          onLoadOlder={onLoadOlder}
+          onViewportTopChange={onViewportTopChange}
+          scrollRestoreKey="tab-1"
+        />
+      </OverlayHostHiddenProvider>
+    )
+
+    // stopScroll was called synchronously on reveal because saved isAtBottom === false.
+    expect(testState.stopScroll).toHaveBeenCalled()
+
+    // Simulate virtua measuring rows and restoring scrollHeight before the next animation frame.
+    testState.scrollSize = 5_000
+    setViewportBox(viewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+    })
+
+    await waitFor(() => expect(viewport.scrollTop).toBe(1_200))
+    expect(testState.scrollToBottom).not.toHaveBeenCalled()
+  })
+
+  it("restores pinned-to-bottom state via instant scrollToBottom on reveal", async () => {
+    const view = render(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        isVisible
+        scrollRestoreKey="tab-bottom"
+      />
+    )
+
+    const viewport = screen.getByTestId("viewport")
+    setViewportBox(viewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 4_500,
+    })
+    testState.stickState.isAtBottom = true
+    act(() => {
+      viewport.dispatchEvent(new Event("scroll"))
+    })
+
+    // Hide via isVisible={false} and simulate stickState corruption while hidden.
+    testState.viewportSize = 0
+    setViewportBox(viewport, {
+      clientHeight: 0,
+      scrollHeight: 0,
+      scrollTop: 0,
+    })
+    testState.stickState.isAtBottom = false
+
+    view.rerender(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        isVisible={false}
+        scrollRestoreKey="tab-bottom"
+      />
+    )
+
+    testState.viewportSize = 500
+    testState.scrollSize = 5_400
+    setViewportBox(viewport, {
+      clientHeight: 500,
+      scrollHeight: 5_400,
+      scrollTop: 0,
+    })
+
+    view.rerender(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        isVisible
+        scrollRestoreKey="tab-bottom"
+      />
+    )
+
+    await waitFor(() =>
+      expect(testState.scrollToBottom).toHaveBeenCalledWith({
+        animation: "instant",
+      })
+    )
+    expect(testState.stopScroll).not.toHaveBeenCalled()
+  })
+
+  it("restores cached scroll position across unmount and remount when items finish loading", async () => {
+    const firstMount = render(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="hibernated-tab"
+      />
+    )
+    const firstViewport = screen.getByTestId("viewport")
+    setViewportBox(firstViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 1_850,
+    })
+    testState.stickState.isAtBottom = false
+    act(() => {
+      firstViewport.dispatchEvent(new Event("scroll"))
+    })
+
+    firstMount.unmount()
+    testState.stopScroll.mockClear()
+
+    // Remount initially empty (detail loading), then populate items.
+    const secondMount = render(
+      <VirtualizedMessageThread
+        items={[]}
+        getItemKey={(item: { id: string }) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="hibernated-tab"
+      />
+    )
+    const secondViewport = screen.getByTestId("viewport")
+    setViewportBox(secondViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 0,
+    })
+
+    secondMount.rerender(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="hibernated-tab"
+      />
+    )
+
+    await waitFor(() => expect(secondViewport.scrollTop).toBe(1_850))
+    expect(testState.stopScroll).toHaveBeenCalled()
+  })
+
+  it("refreshes and reuses virtua CacheSnapshot on remount with matching items", async () => {
+    const initialSnapshot = { snap: "initial" }
+    const refreshedSnapshot = { snap: "refreshed" }
+    testState.virtualizerCache = initialSnapshot
+
+    const firstMount = render(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="cache-reuse"
+      />
+    )
+    const firstViewport = screen.getByTestId("viewport")
+    setViewportBox(firstViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 1_240,
+    })
+    testState.stickState.isAtBottom = false
+    act(() => {
+      firstViewport.dispatchEvent(new Event("scroll"))
+    })
+
+    // Simulate virtua measuring more rows after the last scroll event.
+    testState.virtualizerCache = refreshedSnapshot
+    firstMount.unmount()
+
+    testState.virtuaScrollToIndex.mockClear()
+    const secondMount = render(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="cache-reuse"
+      />
+    )
+    const secondViewport = screen.getByTestId("viewport")
+    setViewportBox(secondViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 0,
+    })
+
+    expect(testState.receivedCache).toBe(refreshedSnapshot)
+    await waitFor(() =>
+      expect(testState.virtuaScrollToIndex).toHaveBeenCalledWith(12, {
+        align: "start",
+        offset: 40,
+      })
+    )
+    secondMount.unmount()
+  })
+
+  it("restores message anchor on variable-height remount when cached measurements do not match", async () => {
+    testState.virtualizerCache = { snap: "old-variable" }
+    testState.itemOffset = (index: number) =>
+      index === 10 ? 2_400 : index * 240
+    testState.findItemIndex.mockImplementation((offset: number) =>
+      offset >= 2_400 && offset < 2_800 ? 10 : Math.floor(offset / 240)
+    )
+
+    const firstMount = render(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="variable-height"
+      />
+    )
+    const firstViewport = screen.getByTestId("viewport")
+    setViewportBox(firstViewport, {
+      clientHeight: 500,
+      scrollHeight: 12_000,
+      scrollTop: 2_535,
+    })
+    testState.stickState.isAtBottom = false
+    act(() => {
+      firstViewport.dispatchEvent(new Event("scroll"))
+    })
+    firstMount.unmount()
+
+    // Remount with smaller fresh estimates and a changed item count so cache is skipped.
+    const extendedItems = [...items, { id: "item-50" }]
+    testState.itemOffset = (index: number) => index * 40
+    testState.findItemIndex.mockImplementation((offset: number) =>
+      Math.floor(offset / 40)
+    )
+    testState.stopScroll.mockClear()
+    testState.virtuaScrollToIndex.mockClear()
+
+    render(
+      <VirtualizedMessageThread
+        items={extendedItems}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="variable-height"
+      />
+    )
+    const secondViewport = screen.getByTestId("viewport")
+    setViewportBox(secondViewport, {
+      clientHeight: 500,
+      scrollHeight: 2_000,
+      scrollTop: 0,
+    })
+
+    expect(testState.receivedCache).toBeUndefined()
+    expect(testState.stopScroll).toHaveBeenCalled()
+    await waitFor(() =>
+      expect(testState.virtuaScrollToIndex).toHaveBeenCalledWith(10, {
+        align: "start",
+        offset: 135,
+      })
+    )
+    expect(secondViewport.scrollTop).toBe(535)
+  })
+
+  it("remaps anchor row index across prepended items and hasOlder changes", async () => {
+    testState.virtualizerCache = { snap: "before-prepend" }
+    const firstMount = render(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        hasOlder
+        scrollRestoreKey="prepend-shift"
+      />
+    )
+    const firstViewport = screen.getByTestId("viewport")
+    setViewportBox(firstViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_100,
+      scrollTop: 1_160,
+    })
+    testState.stickState.isAtBottom = false
+    act(() => {
+      firstViewport.dispatchEvent(new Event("scroll"))
+    })
+    firstMount.unmount()
+
+    // With hasOlder=true, virtua row 11 is item index 10 ("item-10"), offset 60.
+    // Remount with 5 prepended items and hasOlder=false -> "item-10" moves to virtua row 15.
+    const prepended = [
+      ...Array.from({ length: 5 }, (_, i) => ({ id: `older-${i}` })),
+      ...items,
+    ]
+    testState.virtuaScrollToIndex.mockClear()
+    render(
+      <VirtualizedMessageThread
+        items={prepended}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        hasOlder={false}
+        scrollRestoreKey="prepend-shift"
+      />
+    )
+    const secondViewport = screen.getByTestId("viewport")
+    setViewportBox(secondViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_500,
+      scrollTop: 0,
+    })
+
+    expect(testState.receivedCache).toBeUndefined()
+    await waitFor(() =>
+      expect(testState.virtuaScrollToIndex).toHaveBeenCalledWith(15, {
+        align: "start",
+        offset: 60,
+      })
+    )
+  })
+
+  it("protects saved anchor from intermediate scroll events until scrollEnd or user input", async () => {
+    const firstMount = render(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="settle-guard"
+      />
+    )
+    const firstViewport = screen.getByTestId("viewport")
+    setViewportBox(firstViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 1_045,
+    })
+    testState.stickState.isAtBottom = false
+    act(() => {
+      firstViewport.dispatchEvent(new Event("scroll"))
+    })
+    firstMount.unmount()
+
+    testState.virtuaScrollToIndex.mockClear()
+    const secondMount = render(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="settle-guard"
+      />
+    )
+    const secondViewport = screen.getByTestId("viewport")
+    setViewportBox(secondViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 0,
+    })
+    await waitFor(() =>
+      expect(testState.virtuaScrollToIndex).toHaveBeenCalledWith(10, {
+        align: "start",
+        offset: 45,
+      })
+    )
+
+    // Intermediate unmeasured scroll event while guard is active must not clobber saved anchor.
+    setViewportBox(secondViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 320,
+    })
+    act(() => {
+      secondViewport.dispatchEvent(new Event("scroll"))
+    })
+    secondMount.unmount()
+
+    testState.virtuaScrollToIndex.mockClear()
+    const thirdMount = render(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="settle-guard"
+      />
+    )
+    const thirdViewport = screen.getByTestId("viewport")
+    setViewportBox(thirdViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 0,
+    })
+    await waitFor(() =>
+      expect(testState.virtuaScrollToIndex).toHaveBeenCalledWith(10, {
+        align: "start",
+        offset: 45,
+      })
+    )
+
+    // Once onScrollEnd fires, subsequent scroll positions record normally.
+    setViewportBox(thirdViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 2_030,
+    })
+    act(() => {
+      testState.onScrollEnd?.()
+    })
+    thirdMount.unmount()
+
+    testState.virtuaScrollToIndex.mockClear()
+    render(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="settle-guard"
+      />
+    )
+    const fourthViewport = screen.getByTestId("viewport")
+    setViewportBox(fourthViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 0,
+    })
+    await waitFor(() =>
+      expect(testState.virtuaScrollToIndex).toHaveBeenCalledWith(20, {
+        align: "start",
+        offset: 30,
+      })
+    )
+  })
+
+  it("falls back to saved scrollTop without calling scrollToIndex when anchor key disappears", async () => {
+    const firstMount = render(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="missing-anchor"
+      />
+    )
+    const firstViewport = screen.getByTestId("viewport")
+    setViewportBox(firstViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 1_230,
+    })
+    testState.stickState.isAtBottom = false
+    act(() => {
+      firstViewport.dispatchEvent(new Event("scroll"))
+    })
+    firstMount.unmount()
+
+    const replacedItems = Array.from({ length: 50 }, (_, i) => ({
+      id: `other-${i}`,
+    }))
+    testState.virtuaScrollToIndex.mockClear()
+    render(
+      <VirtualizedMessageThread
+        items={replacedItems}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="missing-anchor"
+      />
+    )
+    const secondViewport = screen.getByTestId("viewport")
+    setViewportBox(secondViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 0,
+    })
+
+    await waitFor(() => expect(secondViewport.scrollTop).toBe(1_230))
+    expect(testState.virtuaScrollToIndex).not.toHaveBeenCalled()
   })
 })

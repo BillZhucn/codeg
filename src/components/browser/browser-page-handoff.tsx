@@ -59,10 +59,10 @@ import { FIELD_BTN, FIELD_PILL } from "./browser-toolbar-buttons"
  *  and silently picking a conversation they closed ten minutes ago would put
  *  their page somewhere they never see it. */
 function useTargetConversation(): string | null {
-  const tabs = useTabStore((s) => s.tabs)
-  const activeTabId = useTabStore((s) => s.activeTabId)
-  const active = tabs.find((tab) => tab.id === activeTabId)
-  return active && active.kind === "conversation" ? active.id : null
+  return useTabStore((s) => {
+    const active = s.tabs.find((tab) => tab.id === s.activeTabId)
+    return active && active.kind === "conversation" ? active.id : null
+  })
 }
 
 /** A `File` for the composer's ordinary image path, when the handoff came

@@ -5,6 +5,7 @@ import { useTranslations } from "next-intl"
 import { X } from "lucide-react"
 
 import { useAgentOptions } from "@/components/automations/use-agent-options"
+import { useTabHibernationHold } from "@/contexts/tab-hibernation-hold-context"
 import { AgentSelector } from "@/components/chat/agent-selector"
 import {
   MessageInput,
@@ -180,6 +181,7 @@ export function SelectionAskComposer({
   onSubmit,
   onClose,
 }: SelectionAskComposerProps) {
+  useTabHibernationHold(true)
   const t = useTranslations("Folder.chat.messageList")
   const [inject, setInject] = useState<ComposerInjectContent | null>(() => ({
     text: buildAskComposerText(selection, mention),

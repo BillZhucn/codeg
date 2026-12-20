@@ -5,7 +5,15 @@ import {
   useFolderTabsStore,
 } from "@/stores/folder-tabs-store"
 import { useSessionViewModeStore } from "@/stores/session-view-mode-store"
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import {
   AlertCircle,
   Check,
@@ -30,6 +38,8 @@ import {
   getCachedSelectors,
   useAcpActions,
   useAcpEvent,
+  useConnectionStore,
+  type ConnectionState,
 } from "@/contexts/acp-connections-context"
 import { ActivityLiveProvider } from "@/components/message/activity/activity-live-context"
 import {
@@ -59,13 +69,19 @@ import { useTaskContext } from "@/contexts/task-context"
 import { cn, copyTextToClipboard, randomUUID } from "@/lib/utils"
 import { buildQuotedMarkdown } from "@/lib/message-quote"
 import { useConnectionLifecycle } from "@/hooks/use-connection-lifecycle"
-import { useMessageQueue, type QueuedMessage } from "@/hooks/use-message-queue"
+import {
+  hasRetainedMessageQueue,
+  isEditingRetainedMessageQueue,
+  useMessageQueue,
+  type QueuedMessage,
+} from "@/hooks/use-message-queue"
 import { useTouchSelectionMenuGuard } from "@/hooks/use-touch-selection-menu-guard"
 import {
   MessageListView,
   type LiveRunsSource,
   type ResolvedMessageGroup,
 } from "@/components/message/message-list-view"
+import { clearTabScrollCache } from "@/components/message/virtualized-message-thread"
 import {
   GoalControlProvider,
   type GoalControlValue,
@@ -78,7 +94,11 @@ import { FeedbackNotesDisplay } from "@/components/chat/feedback-notes-display"
 import { FeedbackDialog } from "@/components/chat/feedback-dialog"
 import { AgentDiagnosticsDialog } from "@/components/settings/agent-diagnostics-dialog"
 import { useFeedbackEnabled } from "@/hooks/use-feedback-enabled"
-import { useSessionFeedback } from "@/hooks/use-session-feedback"
+import {
+  clearRetainedSessionFeedback,
+  hasRetainedSessionFeedback,
+  useSessionFeedback,
+} from "@/hooks/use-session-feedback"
 import { AgentSelector } from "@/components/chat/agent-selector"
 import { ChatInput } from "@/components/chat/chat-input"
 import { WelcomeHero, WelcomeTip } from "@/components/chat/welcome-hero"
@@ -88,6 +108,11 @@ import { TileScrollContainer } from "@/components/conversations/tile-scroll-cont
 import { stableTabViewOrder } from "@/lib/tab-view-order"
 import { GroupSplitHandle } from "@/components/conversations/group-split-handle"
 import { OverlayHostHiddenProvider } from "@/components/ui/overlay-host-hidden"
+import {
+  clearTabHibernationHolds,
+  hasTabHibernationHold,
+  TabHibernationHoldProvider,
+} from "@/contexts/tab-hibernation-hold-context"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import {
   Popover,
@@ -126,6 +151,10 @@ import {
 } from "@/lib/api"
 import { isWindowedDetail } from "@/lib/turn-window"
 import {
+  isOutOfTurnContentEvent,
+  isUnrenderedAgentTurnContent,
+} from "@/lib/background-agent"
+import {
   flushRetryDelayMs,
   isConnectionReady,
   shouldQueueDirectSend,
@@ -145,6 +174,7 @@ import { useExtensionText } from "@/lib/extensions/text"
 import type { InstanceId } from "@/lib/extensions/types.gen"
 import { useExtensionsStore } from "@/stores/extensions-store"
 import { toErrorMessage } from "@/lib/app-error"
+import { isConnectionBusy } from "@/lib/connection-teardown"
 import { blockingPrompts } from "@/lib/blocking-prompts"
 import { notify } from "@/lib/notify"
 import {
@@ -154,9 +184,11 @@ import {
   getTimelineTurns,
   promptExtensionMarkOf,
   releaseRuntimeSession,
+  sessionHoldsActiveTurns,
   useConversationRuntimeActions,
   useConversationRuntimeStore,
   userTurnExtensionFieldsOf,
+  type ConversationRuntimeSession,
 } from "@/stores/conversation-runtime-store"
 import { useShallow } from "zustand/react/shallow"
 import { useConversationDetail } from "@/hooks/use-conversation-detail"
@@ -199,6 +231,7 @@ import {
   buildConversationDraftStorageKey,
   buildNewConversationDraftStorageKey,
   clearMessageInputDraft,
+  hasLiveComposerContent,
   saveMessageInputDraft,
 } from "@/lib/message-input-draft"
 import {
@@ -253,6 +286,10 @@ interface ConversationTabViewProps {
    *  (one per split group, or every member of a tiled one) instead of all N.
    *  Only that first load waits: see the fetch gate in the view. */
   isVisible: boolean
+  /** Read at unmount-cleanup time: true when this tab was evicted by the LRU
+   *  hibernation cap rather than closed by the user, so warm ACP connections
+   *  stay alive across dormancy. */
+  isHibernatedUnmount?: (tabId: string) => boolean
 }
 
 function buildOptimisticUserTurnFromDraft(
@@ -456,7 +493,18 @@ const ConversationTabView = memo(function ConversationTabView({
   reloadSignal,
   groupId,
   isVisible,
+  isHibernatedUnmount,
 }: ConversationTabViewProps) {
+  const [hasBeenVisible, setHasBeenVisible] = useState(
+    () => isVisible || isActive
+  )
+  if ((isVisible || isActive) && !hasBeenVisible) {
+    setHasBeenVisible(true)
+  }
+  const isHibernatedUnmountRef = useRef(isHibernatedUnmount)
+  useLayoutEffect(() => {
+    isHibernatedUnmountRef.current = isHibernatedUnmount
+  }, [isHibernatedUnmount])
   const t = useTranslations("Folder.conversation")
   // Composer-namespace copy for the queue row's click-to-insert outcomes
   // (same keys the composer's own mid-turn send reports).
@@ -541,12 +589,21 @@ const ConversationTabView = memo(function ConversationTabView({
   // remounted by a reparent carries on with its predecessor's key, which for a
   // tab that started as a draft is still the virtual one (see
   // `reparentedViewRuntimeConversationId`).
-  const [effectiveConversationId] = useState(
-    () =>
-      reparentedViewRuntimeConversationId(useTabStore.getState(), tabId) ??
-      conversationId ??
-      buildVirtualConversationId(`draft-${tabId}`)
-  )
+  const [effectiveConversationId] = useState(() => {
+    const state = useTabStore.getState()
+    const reparented = reparentedViewRuntimeConversationId(state, tabId)
+    if (reparented != null) return reparented
+    const tabRuntimeId = state.tabs.find(
+      (tab) => tab.id === tabId
+    )?.runtimeConversationId
+    if (
+      tabRuntimeId != null &&
+      useConversationRuntimeStore.getState().byConversationId.has(tabRuntimeId)
+    ) {
+      return tabRuntimeId
+    }
+    return conversationId ?? buildVirtualConversationId(`draft-${tabId}`)
+  })
   useEffect(
     () => trackConversationView(tabId, groupId, effectiveConversationId),
     [tabId, groupId, effectiveConversationId]
@@ -954,11 +1011,14 @@ const ConversationTabView = memo(function ConversationTabView({
     // of an empty, connection-less composer. Scoped to the active tab — the
     // status bar is global.
     preparing: isActive && awaitingHistoricalSessionId,
-    // A cross-group move / unsplit reparents this view (React remounts it)
-    // while the tab stays open — that unmount must not tear the connection
-    // down. See `isReparentUnmount` for why "still open" alone is too broad.
+    // A cross-group move / unsplit reparents this view (React remounts it) or
+    // an LRU hibernation evicts an idle tab while it stays open — those
+    // unmounts must not tear the warm ACP connection down. See
+    // `isReparentUnmount` for why "still open" alone is too broad.
     isTransientUnmount: useCallback(
-      () => isReparentUnmount(useTabStore.getState(), tabId, groupId),
+      () =>
+        isReparentUnmount(useTabStore.getState(), tabId, groupId) ||
+        isHibernatedUnmountRef.current?.(tabId) === true,
       [tabId, groupId]
     ),
   })
@@ -1535,18 +1595,20 @@ const ConversationTabView = memo(function ConversationTabView({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      if (isReparentUnmount(useTabStore.getState(), tabId, groupId)) {
+      if (
+        isReparentUnmount(useTabStore.getState(), tabId, groupId) ||
+        isHibernatedUnmountRef.current?.(tabId) === true
+      ) {
         // Dragging the tab into another group reparents this view: React
-        // remounts it under that group's shell while the tab stays open. The
-        // connection is already held across that unmount (see
-        // `isTransientUnmount` above) and the runtime session has to be held
-        // with it — it holds the transcript. Dropping it emptied the message
-        // list and nothing brought it back: the remounted view re-registers
-        // its live-message sink on the connection it just kept, which recreates
-        // the session with a `liveMessage` and no `detail`, and `fetchDetail`
-        // skips a session that already has live data. Header, title and
-        // composer all read the tab row, so they looked untouched while the
-        // transcript stayed blank until the tab was closed and reopened.
+        // remounts it under that group's shell while the tab stays open. LRU
+        // hibernation likewise unmounts only the DOM while keeping the tab
+        // open. In both cases the runtime session has to be held (including
+        // any paged-in older history window, localTurns, sessionStats, and
+        // externalId) — dropping it on reparent blanked the transcript, and
+        // dropping it on hibernation forced wake to refetch TAIL_TURNS_DEFAULT
+        // while tabScrollCache restored a pixel offset from the larger prior
+        // window. If a hibernated tab is later closed, ConversationDetailPanel
+        // releases its runtime session in the tab-close pruning effect.
         //
         // The post-turn metadata sync is left running for the same reason: it
         // patches the session, not this view, and short of reopening the
@@ -3041,77 +3103,91 @@ const ConversationTabView = memo(function ConversationTabView({
   // instead the failure lands here, as a banner docked where the composer
   // sits, carrying the same Reload / New session recovery actions. Persisted
   // conversations only: drafts never session/load.
-  const acpLoadErrorBanner =
-    hasPersistedConversation && acpLoadError ? (
-      // `flex-wrap` + a message floor, because the actions are all `shrink-0`
-      // and the row has no other give: without them a third action pushes the
-      // message to zero width and shoves "New conversation" outside the
-      // banner (measured: 34-172px past the edge at 320-384px, worse in
-      // French/German). Wrapping costs a second row only when the panel is
-      // actually too narrow — at >=700px this lays out exactly as before.
-      <div
-        role="alert"
-        className="flex w-full flex-wrap items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
-      >
-        <AlertCircle aria-hidden="true" className="h-4 w-4 shrink-0" />
-        <span
-          className="min-w-40 flex-1 overflow-hidden text-ellipsis whitespace-nowrap"
-          title={acpLoadError}
+  const acpLoadErrorBanner = useMemo(
+    () =>
+      hasPersistedConversation && acpLoadError ? (
+        // `flex-wrap` + a message floor, because the actions are all `shrink-0`
+        // and the row has no other give: without them a third action pushes the
+        // message to zero width and shoves "New conversation" outside the
+        // banner (measured: 34-172px past the edge at 320-384px, worse in
+        // French/German). Wrapping costs a second row only when the panel is
+        // actually too narrow — at >=700px this lays out exactly as before.
+        <div
+          role="alert"
+          className="flex w-full flex-wrap items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
         >
-          {acpLoadError}
-        </span>
-        {/* Deliberately outside `canShowDetailErrorActions`: that gate exists
-            because Reload refetches the DB detail and New session opens a tab
-            in the folder, so both need a conversation id and a folder. Copying
-            a string needs neither — withholding the one recovery the user can
-            still act on would be the wrong call. */}
-        {recoveryCommand && (
-          <button
-            type="button"
-            onClick={handleCopyRecoveryCommand}
-            title={recoveryCommand}
-            className="flex shrink-0 items-center gap-1 rounded border border-destructive/40 px-2 py-0.5 font-medium transition-colors hover:bg-destructive/10"
+          <AlertCircle aria-hidden="true" className="h-4 w-4 shrink-0" />
+          <span
+            className="min-w-40 flex-1 overflow-hidden text-ellipsis whitespace-nowrap"
+            title={acpLoadError}
           >
-            {commandCopied ? (
-              <Check aria-hidden="true" className="h-3 w-3" />
-            ) : (
-              <Copy aria-hidden="true" className="h-3 w-3" />
-            )}
-            {commandCopied
-              ? tMessageList("errorActionCommandCopied")
-              : tMessageList("errorActionCopyCommand")}
-          </button>
-        )}
-        {canShowDetailErrorActions && (
-          <>
+            {acpLoadError}
+          </span>
+          {/* Deliberately outside `canShowDetailErrorActions`: that gate exists
+              because Reload refetches the DB detail and New session opens a tab
+              in the folder, so both need a conversation id and a folder. Copying
+              a string needs neither — withholding the one recovery the user can
+              still act on would be the wrong call. */}
+          {recoveryCommand && (
             <button
               type="button"
-              onClick={handleReloadDetail}
-              disabled={detailLoading}
-              aria-busy={detailLoading}
-              className="flex shrink-0 items-center gap-1 rounded border border-destructive/40 px-2 py-0.5 font-medium transition-colors hover:bg-destructive/10 disabled:pointer-events-none disabled:opacity-50"
-            >
-              {detailLoading ? (
-                <span aria-hidden="true" className="inline-flex animate-spin">
-                  <Loader2 className="h-3 w-3" />
-                </span>
-              ) : (
-                <RefreshCw aria-hidden="true" className="h-3 w-3" />
-              )}
-              {tMessageList("errorActionReload")}
-            </button>
-            <button
-              type="button"
-              onClick={handleOpenNewSession}
+              onClick={handleCopyRecoveryCommand}
+              title={recoveryCommand}
               className="flex shrink-0 items-center gap-1 rounded border border-destructive/40 px-2 py-0.5 font-medium transition-colors hover:bg-destructive/10"
             >
-              <Plus aria-hidden="true" className="h-3 w-3" />
-              {tMessageList("errorActionNewSession")}
+              {commandCopied ? (
+                <Check aria-hidden="true" className="h-3 w-3" />
+              ) : (
+                <Copy aria-hidden="true" className="h-3 w-3" />
+              )}
+              {commandCopied
+                ? tMessageList("errorActionCommandCopied")
+                : tMessageList("errorActionCopyCommand")}
             </button>
-          </>
-        )}
-      </div>
-    ) : null
+          )}
+          {canShowDetailErrorActions && (
+            <>
+              <button
+                type="button"
+                onClick={handleReloadDetail}
+                disabled={detailLoading}
+                aria-busy={detailLoading}
+                className="flex shrink-0 items-center gap-1 rounded border border-destructive/40 px-2 py-0.5 font-medium transition-colors hover:bg-destructive/10 disabled:pointer-events-none disabled:opacity-50"
+              >
+                {detailLoading ? (
+                  <span aria-hidden="true" className="inline-flex animate-spin">
+                    <Loader2 className="h-3 w-3" />
+                  </span>
+                ) : (
+                  <RefreshCw aria-hidden="true" className="h-3 w-3" />
+                )}
+                {tMessageList("errorActionReload")}
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenNewSession}
+                className="flex shrink-0 items-center gap-1 rounded border border-destructive/40 px-2 py-0.5 font-medium transition-colors hover:bg-destructive/10"
+              >
+                <Plus aria-hidden="true" className="h-3 w-3" />
+                {tMessageList("errorActionNewSession")}
+              </button>
+            </>
+          )}
+        </div>
+      ) : null,
+    [
+      hasPersistedConversation,
+      acpLoadError,
+      recoveryCommand,
+      handleCopyRecoveryCommand,
+      commandCopied,
+      tMessageList,
+      canShowDetailErrorActions,
+      handleReloadDetail,
+      detailLoading,
+      handleOpenNewSession,
+    ]
+  )
 
   // Goal pause/clear is a live, owner-only action, so decide availability once
   // here (where the connection is owned) rather than in the deep goal card.
@@ -3361,91 +3437,134 @@ const ConversationTabView = memo(function ConversationTabView({
     return renderFooter
   }, [promptTraces.promptRewrites, hasAppendedText, effectiveConversationId])
 
-  const messageListNode = (
-    <GoalControlProvider value={goalControlValue}>
-      <ActivityLiveProvider value={activityLive}>
-        <MessageListView
-          conversationId={effectiveConversationId}
-          userTurnHeader={promptExtensionHeader}
-          userTurnFooter={renderUserTurnFooter}
-          imageRoot={workingDirForConnection ?? null}
-          agentType={selectedAgent}
-          availableCommands={connectionCommands}
-          connStatus={connStatus}
-          isActive={isActive}
-          isVisible={isVisible}
-          sendSignal={sendSignal}
-          detailLoading={detailLoading}
-          detailError={detailError}
-          acpLoadError={acpLoadError}
-          hideEmptyState={!hasPersistedConversation || hasSentMessage}
-          // The conversation page's navigator, plan and sub-agents show in the
-          // Session Details side panel rather than over the messages.
-          insightsInSidebar
-          liveRuns={liveRuns}
-          onReload={canShowDetailErrorActions ? handleReloadDetail : undefined}
-          onNewSession={
-            canShowDetailErrorActions ? handleOpenNewSession : undefined
-          }
-          onQuoteSelection={
-            composerAvailable ? handleQuoteSelection : undefined
-          }
-          // Asking opens its own conversation, so it needs a folder to open it in
-          // rather than a usable composer here — a transcript whose composer is
-          // blocked (session/load failure) can still spawn the question elsewhere.
-          renderAskComposer={canAskSelection ? renderAskComposer : undefined}
-          // The ask drawer is mounted beside this transcript (below): a
-          // check's conversation opens in it.
-          checksOpenInDrawer
-          // Fork carries no draft, so — unlike a send — a non-empty queue is
-          // not at risk of being jumped and needs no guard here. A turn in
-          // flight is still rejected, by the backend, which is the only place
-          // that can see it without racing.
-          //
-          // "prompting" belongs on this side of the gate (same shape as the
-          // goal-control gate above): this answers "can this surface fork at
-          // all", and a turn in flight is a passing "not right now" that the
-          // view greys the button out for. Dropping the handler instead made
-          // every reply's fork icon disappear for the length of each reply.
-          // `handleForkFromTurn` re-checks liveness at click time.
-          onForkFromTurn={
-            (connStatus === "connected" || connStatus === "prompting") &&
-            hasPersistedConversation &&
-            conn.supportsFork
-              ? handleForkFromTurn
-              : undefined
-          }
-          // Same gate as fork: a turn in flight greys the button out.
-          onEditUserTurn={
-            (connStatus === "connected" || connStatus === "prompting") &&
-            hasPersistedConversation &&
-            (conn.supportsBranchEdit || conn.supportsRewind) &&
-            !conn.isViewer
-              ? handleEditUserTurn
-              : undefined
-          }
-          editMode={
-            conn.supportsBranchEdit
-              ? "branch"
-              : conn.supportsRewind
-                ? "rewind"
-                : null
-          }
-          branchSwitchers={branchState?.switchers}
-          onSwitchBranch={
-            hasPersistedConversation && !conn.isViewer
-              ? handleSwitchBranch
-              : undefined
-          }
-          branchSwitchDisabled={
-            connStatus === "prompting" ||
-            editInFlight ||
-            switchingBranchId !== null
-          }
-          switchingBranchId={switchingBranchId}
-        />
-      </ActivityLiveProvider>
-    </GoalControlProvider>
+  const messageListNode = useMemo(
+    () => (
+      <GoalControlProvider value={goalControlValue}>
+        <ActivityLiveProvider value={activityLive}>
+          <MessageListView
+            conversationId={effectiveConversationId}
+            scrollRestoreKey={tabId}
+            userTurnHeader={promptExtensionHeader}
+            userTurnFooter={renderUserTurnFooter}
+            imageRoot={workingDirForConnection ?? null}
+            agentType={selectedAgent}
+            availableCommands={connectionCommands}
+            connStatus={connStatus}
+            isActive={isActive}
+            isVisible={isVisible}
+            sendSignal={sendSignal}
+            detailLoading={detailLoading}
+            detailError={detailError}
+            acpLoadError={acpLoadError}
+            hideEmptyState={!hasPersistedConversation || hasSentMessage}
+            // The conversation page's navigator, plan and sub-agents show in the
+            // Session Details side panel rather than over the messages.
+            insightsInSidebar
+            liveRuns={liveRuns}
+            onReload={
+              canShowDetailErrorActions ? handleReloadDetail : undefined
+            }
+            onNewSession={
+              canShowDetailErrorActions ? handleOpenNewSession : undefined
+            }
+            onQuoteSelection={
+              composerAvailable ? handleQuoteSelection : undefined
+            }
+            // Asking opens its own conversation, so it needs a folder to open it in
+            // rather than a usable composer here — a transcript whose composer is
+            // blocked (session/load failure) can still spawn the question elsewhere.
+            renderAskComposer={canAskSelection ? renderAskComposer : undefined}
+            // The ask drawer is mounted beside this transcript (below): a
+            // check's conversation opens in it.
+            checksOpenInDrawer
+            // Fork carries no draft, so — unlike a send — a non-empty queue is
+            // not at risk of being jumped and needs no guard here. A turn in
+            // flight is still rejected, by the backend, which is the only place
+            // that can see it without racing.
+            //
+            // "prompting" belongs on this side of the gate (same shape as the
+            // goal-control gate above): this answers "can this surface fork at
+            // all", and a turn in flight is a passing "not right now" that the
+            // view greys the button out for. Dropping the handler instead made
+            // every reply's fork icon disappear for the length of each reply.
+            // `handleForkFromTurn` re-checks liveness at click time.
+            onForkFromTurn={
+              (connStatus === "connected" || connStatus === "prompting") &&
+              hasPersistedConversation &&
+              conn.supportsFork
+                ? handleForkFromTurn
+                : undefined
+            }
+            // Same gate as fork: a turn in flight greys the button out.
+            onEditUserTurn={
+              (connStatus === "connected" || connStatus === "prompting") &&
+              hasPersistedConversation &&
+              (conn.supportsBranchEdit || conn.supportsRewind) &&
+              !conn.isViewer
+                ? handleEditUserTurn
+                : undefined
+            }
+            editMode={
+              conn.supportsBranchEdit
+                ? "branch"
+                : conn.supportsRewind
+                  ? "rewind"
+                  : null
+            }
+            branchSwitchers={branchState?.switchers}
+            onSwitchBranch={
+              hasPersistedConversation && !conn.isViewer
+                ? handleSwitchBranch
+                : undefined
+            }
+            branchSwitchDisabled={
+              connStatus === "prompting" ||
+              editInFlight ||
+              switchingBranchId !== null
+            }
+            switchingBranchId={switchingBranchId}
+          />
+        </ActivityLiveProvider>
+      </GoalControlProvider>
+    ),
+    [
+      goalControlValue,
+      activityLive,
+      effectiveConversationId,
+      tabId,
+      promptExtensionHeader,
+      renderUserTurnFooter,
+      workingDirForConnection,
+      selectedAgent,
+      connectionCommands,
+      connStatus,
+      isActive,
+      isVisible,
+      sendSignal,
+      detailLoading,
+      detailError,
+      acpLoadError,
+      hasPersistedConversation,
+      hasSentMessage,
+      liveRuns,
+      canShowDetailErrorActions,
+      handleReloadDetail,
+      handleOpenNewSession,
+      composerAvailable,
+      handleQuoteSelection,
+      canAskSelection,
+      renderAskComposer,
+      conn.supportsFork,
+      handleForkFromTurn,
+      conn.supportsBranchEdit,
+      conn.supportsRewind,
+      conn.isViewer,
+      handleEditUserTurn,
+      branchState?.switchers,
+      handleSwitchBranch,
+      editInFlight,
+      switchingBranchId,
+    ]
   )
 
   // Live-feedback bar gating + the "agent never read your note" resend fallback.
@@ -3478,6 +3597,7 @@ const ConversationTabView = memo(function ConversationTabView({
     [mqEnqueue, selectedModeId]
   )
   const feedback = useSessionFeedback({
+    retainKey: tabId,
     connectionId: conn.connectionId,
     connStatus,
     enabled: feedbackEnabled,
@@ -3488,6 +3608,26 @@ const ConversationTabView = memo(function ConversationTabView({
     extensionsEnabled,
     onResendExchange: handleResendExchange,
   })
+  const hasActiveTabWork =
+    editInFlight ||
+    queueSteerInFlight ||
+    resendsPending > 0 ||
+    switchingBranchId != null ||
+    composerInject != null ||
+    firstSendFailed ||
+    sendsPending > 0 ||
+    admitting ||
+    composerDiagnosticsOpen
+  useLayoutEffect(() => {
+    if (hasActiveTabWork) {
+      tabsWithActiveTabViewWork.add(tabId)
+    } else {
+      tabsWithActiveTabViewWork.delete(tabId)
+    }
+    return () => {
+      tabsWithActiveTabViewWork.delete(tabId)
+    }
+  }, [tabId, hasActiveTabWork])
   // Composer mid-turn send, over whichever live-feedback channel this session
   // has (native push or the pull tool). Rethrows — MessageInput owns the
   // enqueue fallback and draft-preservation policy, so this wrapper must not
@@ -3635,20 +3775,48 @@ const ConversationTabView = memo(function ConversationTabView({
     ]
   )
 
+  const topBanner = useMemo(
+    () => (
+      <>
+        <SessionConfigStaleBanner contextKey={tabId} />
+        <PiProjectTrustBanner
+          contextKey={tabId}
+          agentType={selectedAgent}
+          workingDir={workingDirForConnection}
+        />
+      </>
+    ),
+    [tabId, selectedAgent, workingDirForConnection]
+  )
+
+  const feedbackList = useMemo(
+    () =>
+      feedback.showList ? (
+        <FeedbackNotesDisplay
+          notes={feedback.notes}
+          // Past the turn the list is the only place an unread note still
+          // exists on screen, so it carries its own recovery actions rather
+          // than disappearing with the turn that never read it.
+          expired={feedback.notesExpired}
+          onResend={feedback.resendNote}
+          onDismiss={feedback.dismissNote}
+        />
+      ) : null,
+    [
+      feedback.showList,
+      feedback.notes,
+      feedback.notesExpired,
+      feedback.resendNote,
+      feedback.dismissNote,
+    ]
+  )
+
   return (
     <ConversationShell
       resizableWidth
+      lazyMountComposer={!hasBeenVisible}
       getSentHistory={getSentHistory}
-      topBanner={
-        <>
-          <SessionConfigStaleBanner contextKey={tabId} />
-          <PiProjectTrustBanner
-            contextKey={tabId}
-            agentType={selectedAgent}
-            workingDir={workingDirForConnection}
-          />
-        </>
-      }
+      topBanner={topBanner}
       status={composerConnStatus}
       promptCapabilities={conn.promptCapabilities}
       defaultPath={workingDirForConnection}
@@ -3697,19 +3865,7 @@ const ConversationTabView = memo(function ConversationTabView({
       onInjectConsumed={handleComposerInjectConsumed}
       conversationId={dbConversationId}
       composerBanner={acpLoadErrorBanner}
-      feedbackList={
-        feedback.showList ? (
-          <FeedbackNotesDisplay
-            notes={feedback.notes}
-            // Past the turn the list is the only place an unread note still
-            // exists on screen, so it carries its own recovery actions rather
-            // than disappearing with the turn that never read it.
-            expired={feedback.notesExpired}
-            onResend={feedback.resendNote}
-            onDismiss={feedback.dismissNote}
-          />
-        ) : null
-      }
+      feedbackList={feedbackList}
       onAddFeedback={feedback.featureEnabled ? feedback.openDialog : undefined}
       feedbackAddDisabled={!feedback.canSubmit}
       isActive={isActive}
@@ -3845,6 +4001,7 @@ const ConversationTabView = memo(function ConversationTabView({
                 conversationId={dbConversationId}
                 flush
                 tall
+                lazyMountComposer={!hasBeenVisible}
               />
             </div>
             <div className="flex-1" />
@@ -3967,6 +4124,181 @@ function SplitStripCornerReserve({ side }: { side: "left" | "right" }) {
   return <ChromeReserve width={width} />
 }
 
+export const MAX_RESIDENT_TABS = 6
+
+const tabsWithActiveTabViewWork = new Set<string>()
+
+export function hasActiveTabViewWork(tabId: string): boolean {
+  return tabsWithActiveTabViewWork.has(tabId)
+}
+
+export function clearActiveTabViewWork(tabId?: string): void {
+  if (tabId === undefined) {
+    tabsWithActiveTabViewWork.clear()
+    return
+  }
+  tabsWithActiveTabViewWork.delete(tabId)
+}
+
+export function advanceLruOrder(
+  prev: readonly string[],
+  tabs: readonly { id: string }[],
+  activeTabId: string | null,
+  groupSelection: Record<string, string>
+): string[] {
+  const openIds = new Set(tabs.map((tab) => tab.id))
+  const promoted: string[] = []
+  if (activeTabId && openIds.has(activeTabId)) {
+    promoted.push(activeTabId)
+  }
+  for (const selectedId of Object.values(groupSelection)) {
+    if (
+      selectedId &&
+      openIds.has(selectedId) &&
+      !promoted.includes(selectedId)
+    ) {
+      promoted.push(selectedId)
+    }
+  }
+  const next = [...promoted]
+  for (const id of prev) {
+    if (openIds.has(id) && !next.includes(id)) {
+      next.push(id)
+    }
+  }
+  for (const tab of tabs) {
+    if (!next.includes(tab.id)) {
+      next.push(tab.id)
+    }
+  }
+  if (
+    next.length === prev.length &&
+    next.every((id, index) => id === prev[index])
+  ) {
+    return prev as string[]
+  }
+  return next
+}
+
+export interface ResidentTabLookup {
+  visibleTabIds: ReadonlySet<string>
+  activeTabId: string | null
+  groupSelection: Record<string, string>
+  inScopeGroupIds: ReadonlySet<string>
+  groupOfTabId: (tabId: string) => string
+  isGroupTiled: (groupId: string) => boolean
+  getConnection: (tabId: string) => ConnectionState | undefined
+  getRuntimeSession: (
+    conversationId: number
+  ) => ConversationRuntimeSession | undefined
+}
+
+function isConnectionHibernationExempt(
+  conn: ConnectionState | undefined
+): boolean {
+  return (
+    conn != null &&
+    (isConnectionBusy(conn) ||
+      conn.status === "connecting" ||
+      conn.isViewer ||
+      conn.pendingPermission != null ||
+      conn.pendingQuestion != null ||
+      conn.pendingAskQuestion != null ||
+      conn.pendingPlanApproval != null)
+  )
+}
+
+export function selectResidentTabIds(
+  tabs: readonly {
+    id: string
+    conversationId: number | null
+    runtimeConversationId?: number
+  }[],
+  lruOrder: readonly string[],
+  lookup: ResidentTabLookup,
+  maxResidentTabs: number = MAX_RESIDENT_TABS
+): Set<string> {
+  const resident = new Set<string>()
+  const tabById = new Map(tabs.map((tab) => [tab.id, tab]))
+
+  for (const tab of tabs) {
+    const inScope = lookup.visibleTabIds.has(tab.id)
+    const groupId = lookup.groupOfTabId(tab.id)
+    const isGroupSelected =
+      lookup.inScopeGroupIds.has(groupId) &&
+      lookup.groupSelection[groupId] === tab.id
+    const isVisible =
+      inScope && (lookup.isGroupTiled(groupId) || isGroupSelected)
+    if (
+      isVisible ||
+      (inScope && tab.id === lookup.activeTabId) ||
+      isGroupSelected
+    ) {
+      resident.add(tab.id)
+      continue
+    }
+
+    if (tab.conversationId == null) {
+      resident.add(tab.id)
+      continue
+    }
+
+    const conn = lookup.getConnection(tab.id)
+    if (isConnectionHibernationExempt(conn)) {
+      resident.add(tab.id)
+      continue
+    }
+
+    const runtimeKey = tab.runtimeConversationId ?? tab.conversationId
+    const session = lookup.getRuntimeSession(runtimeKey)
+    if (
+      session != null &&
+      (sessionHoldsActiveTurns(session) ||
+        session.syncState === "awaiting_persist" ||
+        session.detailLoading)
+    ) {
+      resident.add(tab.id)
+      continue
+    }
+
+    if (
+      hasRetainedSessionFeedback(tab.id) ||
+      hasActiveTabViewWork(tab.id) ||
+      hasTabHibernationHold(tab.id)
+    ) {
+      resident.add(tab.id)
+      continue
+    }
+
+    if (
+      hasRetainedMessageQueue(tab.id) ||
+      isEditingRetainedMessageQueue(tab.id)
+    ) {
+      resident.add(tab.id)
+      continue
+    }
+
+    const draftStorageKey = buildConversationDraftStorageKey(tab.conversationId)
+    if (hasLiveComposerContent(draftStorageKey)) {
+      resident.add(tab.id)
+      continue
+    }
+  }
+
+  for (const id of lruOrder) {
+    if (resident.size >= maxResidentTabs) break
+    if (tabById.has(id)) {
+      resident.add(id)
+    }
+  }
+  for (const tab of tabs) {
+    if (resident.size >= maxResidentTabs) break
+    resident.add(tab.id)
+  }
+
+  return resident
+}
+
 export function ConversationDetailPanel() {
   const t = useTranslations("Folder.conversation")
   const tDetails = useTranslations("Folder.sessionDetails")
@@ -3975,8 +4307,12 @@ export function ConversationDetailPanel() {
   const toggleSessionViewMode = useSessionViewModeStore((s) => s.toggleMode)
   const {
     completeTurn: runtimeCompleteTurn,
+    markOutOfTurnContent: runtimeMarkOutOfTurnContent,
     removeConversation: runtimeRemoveConversation,
+    setPendingCleanup: runtimeSetPendingCleanup,
   } = useConversationRuntimeActions()
+  const [, setHibernationWakeTick] = useState(0)
+  const connectionStore = useConnectionStore()
   const { activeFolder: folder } = useActiveFolder()
   const conversations = useAppWorkspaceStore((s) => s.conversations)
   const allFolders = useAppWorkspaceStore((s) => s.allFolders)
@@ -4291,6 +4627,145 @@ export function ConversationDetailPanel() {
     [tabsByGroup]
   )
 
+  const [lruOrder, setLruOrder] = useState<string[]>(() =>
+    advanceLruOrder([], tabs, activeTabId, groupSelection)
+  )
+  const nextLruOrder = advanceLruOrder(
+    lruOrder,
+    tabs,
+    activeTabId,
+    groupSelection
+  )
+  if (nextLruOrder !== lruOrder) {
+    setLruOrder(nextLruOrder)
+  }
+
+  const runtimeByConversationId =
+    useConversationRuntimeStore.getState().byConversationId
+  const tabGroupState = { rawTabs: tabs, groupOf, groupLayout, groupViews }
+  const residentTabIds = selectResidentTabIds(tabs, nextLruOrder, {
+    visibleTabIds,
+    activeTabId,
+    groupSelection,
+    inScopeGroupIds: new Set(groupRects.keys()),
+    groupOfTabId: (tabId) =>
+      visibleTabIds.has(tabId)
+        ? groupOfTab(groupOf, groupLayout, tabId)
+        : shellGroupOfTab(tabGroupState, tabId),
+    isGroupTiled: (groupId) => {
+      if (!tileByGroup[groupId]) return false
+      const groupTabs = tabsByGroup.get(groupId) ?? []
+      return groupTabs.filter((tab) => visibleTabIds.has(tab.id)).length > 1
+    },
+    getConnection: (tabId) => connectionStore.getConnection(tabId),
+    getRuntimeSession: (conversationId) =>
+      runtimeByConversationId.get(conversationId),
+  })
+  const hibernatedTabIds = useMemo(() => {
+    const next = new Set<string>()
+    for (const tab of tabs) {
+      if (!residentTabIds.has(tab.id)) {
+        next.add(tab.id)
+      }
+    }
+    return next
+  }, [tabs, residentTabIds])
+  const hibernatedTabIdsRef = useRef<Set<string>>(new Set())
+  useLayoutEffect(() => {
+    hibernatedTabIdsRef.current = hibernatedTabIds
+  }, [hibernatedTabIds])
+  const isHibernatedUnmount = useCallback(
+    (tabId: string) => hibernatedTabIdsRef.current.has(tabId),
+    []
+  )
+
+  // Keep out-of-turn content detection and busy/interactive wake-ups alive
+  // for hibernated tabs whose warm ACP connections stay open while
+  // ConversationTabView (and its useOutOfTurnContentNotice hook) is unmounted.
+  useAcpEvent(
+    useCallback(
+      (envelope: EventEnvelope) => {
+        const hibernated = hibernatedTabIdsRef.current
+        if (hibernated.size === 0) return
+        for (const tab of tabs) {
+          if (!hibernated.has(tab.id)) continue
+          const conn = connectionStore.getConnection(tab.id)
+          if (!conn || conn.connectionId !== envelope.connection_id) {
+            continue
+          }
+          if (isConnectionHibernationExempt(conn)) {
+            setHibernationWakeTick((n) => n + 1)
+            return
+          }
+          if (
+            isOutOfTurnContentEvent(envelope) &&
+            isUnrenderedAgentTurnContent(conn)
+          ) {
+            const runtimeId = tab.runtimeConversationId ?? tab.conversationId
+            if (runtimeId != null) {
+              runtimeMarkOutOfTurnContent(runtimeId)
+            }
+          }
+          return
+        }
+      },
+      [tabs, connectionStore, runtimeMarkOutOfTurnContent]
+    )
+  )
+
+  // Prune scroll cache entries, preserved runtime sessions, and any idle warm
+  // connection left over from a hibernated tab when tabs are closed.
+  const prevOpenTabsRef = useRef<Map<string, number | null> | null>(null)
+  const prevHibernatedIdsRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    const currentOpenTabs = new Map<string, number | null>(
+      tabs.map((tab) => [
+        tab.id,
+        tab.runtimeConversationId ?? tab.conversationId ?? null,
+      ])
+    )
+    const remainingRuntimeIds = new Set<number>()
+    for (const runtimeId of currentOpenTabs.values()) {
+      if (runtimeId != null) remainingRuntimeIds.add(runtimeId)
+    }
+    const prevTabs = prevOpenTabsRef.current
+    if (prevTabs) {
+      for (const [prevId, prevRuntimeId] of prevTabs) {
+        if (!currentOpenTabs.has(prevId)) {
+          clearTabScrollCache(prevId)
+          clearRetainedSessionFeedback(prevId)
+          clearActiveTabViewWork(prevId)
+          clearTabHibernationHolds(prevId)
+          if (prevHibernatedIdsRef.current.has(prevId)) {
+            disconnectIfIdle(prevId).catch(() => {})
+            if (
+              prevRuntimeId != null &&
+              !remainingRuntimeIds.has(prevRuntimeId) &&
+              useConversationRuntimeStore
+                .getState()
+                .byConversationId.has(prevRuntimeId)
+            ) {
+              const conn = connectionStore.getConnection(prevId)
+              if (conn?.status === "prompting" && !conn.isViewer) {
+                runtimeSetPendingCleanup(prevRuntimeId, true)
+              } else {
+                releaseRuntimeSession(prevRuntimeId)
+              }
+            }
+          }
+        }
+      }
+    }
+    prevOpenTabsRef.current = currentOpenTabs
+    prevHibernatedIdsRef.current = hibernatedTabIds
+  }, [
+    tabs,
+    hibernatedTabIds,
+    disconnectIfIdle,
+    connectionStore,
+    runtimeSetPendingCleanup,
+  ])
+
   const tileTabRefs = useRef<Map<string, HTMLDivElement | null>>(new Map())
   const groupContainerRef = useRef<HTMLDivElement | null>(null)
   // The panel's context menu wraps the transcript, so a touch long-press that
@@ -4379,8 +4854,9 @@ export function ConversationDetailPanel() {
     const active = inScope && tab.id === activeTabId
     // Visible = tiled (all group members shown) or the group's selected tab.
     const visible = inScope && (canTileG || tab.id === groupSelection[groupId])
+    const isResident = residentTabIds.has(tab.id)
     const folderPath = allFolders.find((f) => f.id === tab.folderId)?.path
-    const view = (
+    const view = isResident ? (
       <ConversationTabView
         tabId={tab.id}
         conversationId={tab.conversationId}
@@ -4391,8 +4867,9 @@ export function ConversationDetailPanel() {
         reloadSignal={reloadByTabId[tab.id] ?? 0}
         groupId={groupId}
         isVisible={visible}
+        isHibernatedUnmount={isHibernatedUnmount}
       />
-    )
+    ) : null
     return (
       <div
         key={tab.id}
@@ -4436,7 +4913,9 @@ export function ConversationDetailPanel() {
             user switched to. The flag is additive, so a visible tab inside a
             covered workspace stays hidden. */}
         <OverlayHostHiddenProvider hidden={!visible}>
-          {view}
+          <TabHibernationHoldProvider tabId={tab.id}>
+            {view}
+          </TabHibernationHoldProvider>
         </OverlayHostHiddenProvider>
       </div>
     )

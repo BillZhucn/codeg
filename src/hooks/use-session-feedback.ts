@@ -105,7 +105,35 @@ function mergeNotes(
   return [...byId.values()]
 }
 
+const tabsWithRetainedFeedback = new Set<string>()
+
+export function hasRetainedSessionFeedback(tabId: string): boolean {
+  return tabsWithRetainedFeedback.has(tabId)
+}
+
+export function setRetainedSessionFeedback(
+  tabId: string,
+  retained: boolean
+): void {
+  if (retained) {
+    tabsWithRetainedFeedback.add(tabId)
+  } else {
+    tabsWithRetainedFeedback.delete(tabId)
+  }
+}
+
+export function clearRetainedSessionFeedback(tabId?: string): void {
+  if (tabId === undefined) {
+    tabsWithRetainedFeedback.clear()
+    return
+  }
+  tabsWithRetainedFeedback.delete(tabId)
+}
+
 export interface UseSessionFeedbackArgs {
+  /** Tab/surface key used to mark unsettled or failed feedback notes that
+   *  must exempt this tab from LRU hibernation while recoverable in memory. */
+  retainKey?: string
   connectionId: string | null
   connStatus: ConnectionStatus | null
   /** Whether the live-feedback feature is enabled (global setting). */
@@ -196,6 +224,7 @@ export interface UseSessionFeedback {
 }
 
 export function useSessionFeedback({
+  retainKey,
   connectionId,
   connStatus,
   enabled,
@@ -727,6 +756,16 @@ export function useSessionFeedback({
   const showList = visibleNotes.length > 0 && (isPrompting || turnEnded)
   const notesExpired =
     turnEnded && visibleNotes.some((n) => n.status === "pending")
+  const hasRecoverableFeedback =
+    submitting || dialogOpen || notes.some((n) => n.status !== "delivered")
+
+  useLayoutEffect(() => {
+    if (!retainKey) return
+    setRetainedSessionFeedback(retainKey, hasRecoverableFeedback)
+    return () => {
+      tabsWithRetainedFeedback.delete(retainKey)
+    }
+  }, [retainKey, hasRecoverableFeedback])
 
   return useMemo(
     () => ({

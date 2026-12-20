@@ -48,11 +48,8 @@ export function SessionDetailsTab() {
   const { isOpen, activeTab } = useAuxPanelContext()
   const active = isOpen && activeTab === "session_details"
 
-  const tabs = useTabStore((s) => s.tabs)
-  const activeTabId = useTabStore((s) => s.activeTabId)
-  const focusedTab = useMemo(
-    () => tabs.find((tab) => tab.id === activeTabId) ?? null,
-    [tabs, activeTabId]
+  const focusedTab = useTabStore(
+    (s) => s.tabs.find((tab) => tab.id === s.activeTabId) ?? null
   )
   const activeConversationTab =
     focusedTab?.conversationId != null ? focusedTab : null

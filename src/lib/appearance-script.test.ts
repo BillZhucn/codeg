@@ -9,6 +9,9 @@ import {
   STORAGE_KEY_CUSTOM_THEME,
   STORAGE_KEY_CUSTOM_THEME_ENABLED,
   STORAGE_KEY_THEME_COLOR,
+  STORAGE_KEY_WORKSPACE_BG_ENABLED,
+  STORAGE_KEY_WORKSPACE_BG_PANEL_BLUR,
+  STORAGE_KEY_WORKSPACE_BG_PANEL_OPACITY,
   STORAGE_KEY_ZOOM_LEVEL,
 } from "./appearance-script"
 import { CUSTOM_CSS_ELEMENT_ID } from "./custom-style"
@@ -34,6 +37,7 @@ function resetDocument() {
   root.removeAttribute("style")
   root.removeAttribute("data-theme")
   root.removeAttribute("data-workspace-bg")
+  root.removeAttribute("data-workspace-bg-blur")
   root.removeAttribute("data-chat-animations")
   root.classList.remove("dark")
   document.getElementById(CUSTOM_CSS_ELEMENT_ID)?.remove()
@@ -334,4 +338,38 @@ describe("APPEARANCE_INIT_SCRIPT — chat area", () => {
       expect(chatWidth()).toBe("")
     }
   )
+})
+
+describe("APPEARANCE_INIT_SCRIPT — workspace background", () => {
+  const root = () => document.documentElement
+
+  it("sets data-workspace-bg and data-workspace-bg-blur=on by default when enabled", () => {
+    localStorage.setItem(STORAGE_KEY_WORKSPACE_BG_ENABLED, "1")
+    localStorage.setItem(STORAGE_KEY_WORKSPACE_BG_PANEL_OPACITY, "0.45")
+
+    runInitScript()
+
+    expect(root().getAttribute("data-workspace-bg")).toBe("on")
+    expect(root().getAttribute("data-workspace-bg-blur")).toBe("on")
+    expect(root().style.getPropertyValue("--ws-surface-alpha")).toBe("0.45")
+  })
+
+  it("sets data-workspace-bg-blur=off when enabled and panel blur is disabled", () => {
+    localStorage.setItem(STORAGE_KEY_WORKSPACE_BG_ENABLED, "1")
+    localStorage.setItem(STORAGE_KEY_WORKSPACE_BG_PANEL_BLUR, "0")
+
+    runInitScript()
+
+    expect(root().getAttribute("data-workspace-bg")).toBe("on")
+    expect(root().getAttribute("data-workspace-bg-blur")).toBe("off")
+  })
+
+  it("does not set workspace background attributes when disabled", () => {
+    localStorage.setItem(STORAGE_KEY_WORKSPACE_BG_PANEL_BLUR, "0")
+
+    runInitScript()
+
+    expect(root().hasAttribute("data-workspace-bg")).toBe(false)
+    expect(root().hasAttribute("data-workspace-bg-blur")).toBe(false)
+  })
 })

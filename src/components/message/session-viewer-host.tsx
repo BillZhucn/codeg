@@ -45,6 +45,7 @@ import { SwarmBoardDrawer } from "@/components/message/swarm-board-drawer"
 import { TeamworkBoardDrawer } from "@/components/message/teamwork-board-drawer"
 import { useAntigravitySwarmBoard } from "@/hooks/use-antigravity-swarm-board"
 import { useAntigravityTeamworkBoard } from "@/hooks/use-antigravity-teamwork-board"
+import { useTabHibernationHold } from "@/contexts/tab-hibernation-hold-context"
 import {
   useDelegationCardModel,
   type DelegationCardSource,
@@ -84,6 +85,7 @@ export function SessionViewerHost({
     null
   )
   const [open, setOpen] = React.useState(false)
+  useTabHibernationHold(open)
   const onOpenRef = React.useRef(onOpen)
   React.useEffect(() => {
     onOpenRef.current = onOpen

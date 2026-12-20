@@ -1,3 +1,4 @@
+import { Profiler } from "react"
 import { act, fireEvent, render, screen } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { toast } from "sonner"
@@ -192,10 +193,39 @@ vi.mock("@/hooks/use-git-quick-actions", () => ({
   }),
 }))
 
-vi.mock("@/contexts/tab-context", () => ({
-  useTabStore: (selector: (s: { tabs: []; activeTabId: null }) => unknown) =>
-    selector({ tabs: [], activeTabId: null }),
+type MockTabItem = {
+  id: string
+  kind: string
+  agentType?: string | null
+  title?: string
+}
+
+type MockTabStoreState = {
+  tabs: MockTabItem[]
+  activeTabId: string | null
+}
+
+const tabStoreRef = vi.hoisted(() => ({
+  setState: null as
+    | ((
+        partial:
+          | Partial<MockTabStoreState>
+          | ((s: MockTabStoreState) => Partial<MockTabStoreState>)
+      ) => void)
+    | null,
 }))
+
+vi.mock("@/contexts/tab-context", async () => {
+  const { create } = await import("zustand")
+  const store = create<MockTabStoreState>(() => ({
+    tabs: [],
+    activeTabId: null,
+  }))
+  tabStoreRef.setState = store.setState
+  return {
+    useTabStore: store,
+  }
+})
 
 vi.mock("@/contexts/workspace-context", () => ({
   useWorkspaceActions: () => ({
@@ -843,5 +873,71 @@ describe("GitChangesTab untracked files and the ✨", () => {
     })
     expect(gitCommitMock).not.toHaveBeenCalled()
     expect(box.value).toBe("feat: add a")
+  })
+})
+
+describe("GitChangesTab selector narrowing", () => {
+  it("does not re-render when unrelated tabs mutate or activeTabId switches with unchanged activeSessionTabId & activeAgentType", () => {
+    store.git = flatGit(1)
+    tabStoreRef.setState?.({
+      tabs: [
+        { id: "conv-1", kind: "conversation", agentType: "codex", title: "A" },
+        {
+          id: "conv-2",
+          kind: "conversation",
+          agentType: "claude_code",
+          title: "B",
+        },
+        { id: "file-1", kind: "file" },
+        { id: "file-2", kind: "file" },
+      ],
+      activeTabId: "conv-1",
+    })
+
+    const onRender = vi.fn()
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <Profiler id="git-changes-tab" onRender={onRender}>
+          <GitChangesTab />
+        </Profiler>
+      </NextIntlClientProvider>
+    )
+    const baseRenderCount = onRender.mock.calls.length
+    expect(baseRenderCount).toBeGreaterThanOrEqual(1)
+
+    // Mutate an unrelated tab and the active tab's title (neither
+    // activeSessionTabId nor activeAgentType changes).
+    act(() => {
+      tabStoreRef.setState?.((s) => ({
+        tabs: s.tabs.map((t) =>
+          t.id === "conv-2" || t.id === "conv-1"
+            ? { ...t, title: `${t.title}-updated` }
+            : t
+        ),
+      }))
+    })
+    expect(onRender).toHaveBeenCalledTimes(baseRenderCount)
+
+    // Switch to another conversation tab (activeSessionTabId & activeAgentType change).
+    act(() => {
+      tabStoreRef.setState?.({ activeTabId: "conv-2" })
+    })
+    const afterConvSwitchCount = onRender.mock.calls.length
+    expect(afterConvSwitchCount).toBeGreaterThan(baseRenderCount)
+
+    // Switch to a non-conversation tab (activeSessionTabId & activeAgentType become null).
+    act(() => {
+      tabStoreRef.setState?.({ activeTabId: "file-1" })
+    })
+    const afterFileSwitchCount = onRender.mock.calls.length
+    expect(afterFileSwitchCount).toBeGreaterThan(afterConvSwitchCount)
+
+    // Switch between non-conversation tabs: both derived primitives stay null.
+    act(() => {
+      tabStoreRef.setState?.({ activeTabId: "file-2" })
+    })
+    expect(onRender).toHaveBeenCalledTimes(afterFileSwitchCount)
+
+    tabStoreRef.setState?.({ tabs: [], activeTabId: null })
   })
 })
