@@ -1020,6 +1020,7 @@ export class AcpStdioClient {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     })
+    this.child.stdin.on("error", () => {})
 
     this.child.stderr.on("data", (chunk) => {
       this.stderr += chunk.toString("utf8")
@@ -1304,10 +1305,13 @@ async function acquireAntigravityBinary({
   const tarArgs = platformSpec.asset.endsWith(".tar.gz")
     ? ["-xzf", archivePath, "-C", extractDir]
     : ["-xf", archivePath, "-C", extractDir]
-  const tarRes = spawnSync(tarCmd, tarArgs, { encoding: "utf8" })
+  const tarRes = spawnSync(tarCmd, tarArgs, {
+    encoding: "utf8",
+    windowsHide: true,
+  })
   if (tarRes.status !== 0) {
     throw new Error(
-      `Failed extracting ${platformSpec.asset}: ${tarRes.stderr || tarRes.stdout}`
+      `Failed extracting ${platformSpec.asset}: ${tarRes.error?.message || tarRes.stderr || tarRes.stdout}`
     )
   }
   const binPath = findFileRecursive(extractDir, platformSpec.exeName)
@@ -1342,6 +1346,7 @@ function acquireNpmAdapter({ packageName, version, binName, destDir }) {
     : spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", installArgs, {
         encoding: "utf8",
         windowsHide: true,
+        shell: process.platform === "win32",
       })
   if (installRes.status !== 0) {
     throw new Error(
@@ -2116,8 +2121,8 @@ export function applyBumpToRepo({
         `${meta.registryArm} node_required`
       )
     }
-    const testNodeMatcher = newNode
-      ? `Some\\("${escapeRegExp(oldNode ?? "")}"\\)`
+    const testNodeMatcher = oldNode
+      ? `Some\\("${escapeRegExp(oldNode)}"\\)`
       : `None`
     registryText = replaceExactOnce(
       registryText,
