@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { getCurrentlyAttendedConversationIds } from "./conversation-unchecked-attendance"
+import {
+  getCurrentlyAttendedConversationIds,
+  observeCanvasSurfaceViewport,
+  observeTiledGroupsViewport,
+} from "./conversation-unchecked-attendance"
 import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
 import {
   resetConversationUncheckedStore,
@@ -134,8 +138,8 @@ describe("getCurrentlyAttendedConversationIds", () => {
     expect(getCurrentlyAttendedConversationIds()).toEqual([])
   })
 
-  it("includes visible tiled members when tileByGroup is enabled while respecting scope and pane visibility", () => {
-    const tabs = [makeTab(10, 1), makeTab(20, 1), makeTab(30, 2)]
+  it("excludes unobserved excess tiles and updates attended tiles from viewport intersection on scroll", () => {
+    const tabs = [makeTab(10, 1), makeTab(20, 1), makeTab(30, 1)]
     useTabStore.setState({
       rawTabs: tabs,
       tabs,
@@ -150,12 +154,113 @@ describe("getCurrentlyAttendedConversationIds", () => {
       tileByGroup: { "g-main": true },
     })
 
-    expect(getCurrentlyAttendedConversationIds()).toEqual([10, 20, 30])
+    // Without viewport intersection data, fall back to the selected tab only.
+    expect(getCurrentlyAttendedConversationIds()).toEqual([10])
 
-    useFolderTabsStore.setState({ enabled: true, scope: 1 })
+    const container = document.createElement("div")
+    const shell = document.createElement("div")
+    shell.dataset.convGroupShell = "g-main"
+    container.appendChild(shell)
+    const tile10 = document.createElement("div")
+    const tile20 = document.createElement("div")
+    const tile30 = document.createElement("div")
+    shell.append(tile10, tile20, tile30)
+
+    const rect = (left: number, right: number) =>
+      ({
+        left,
+        right,
+        top: 0,
+        bottom: 600,
+        width: right - left,
+        height: 600,
+        x: left,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect
+
+    let scrollOffset = 0
+    shell.getBoundingClientRect = () => rect(0, 800)
+    tile10.getBoundingClientRect = () =>
+      rect(0 - scrollOffset, 400 - scrollOffset)
+    tile20.getBoundingClientRect = () =>
+      rect(400 - scrollOffset, 800 - scrollOffset)
+    tile30.getBoundingClientRect = () =>
+      rect(800 - scrollOffset, 1200 - scrollOffset)
+
+    const dispose = observeTiledGroupsViewport({
+      containerEl: container,
+      tileElements: new Map([
+        ["conv-10", tile10],
+        ["conv-20", tile20],
+        ["conv-30", tile30],
+      ]),
+      tiledViewportKey: "g-main:conv-10,conv-20,conv-30",
+    })
+
     expect(getCurrentlyAttendedConversationIds()).toEqual([10, 20])
+
+    scrollOffset = 400
+    shell.dispatchEvent(new Event("scroll"))
+    expect(getCurrentlyAttendedConversationIds()).toEqual([20, 30])
 
     useConversationUncheckedStore.getState().setConversationPaneVisible(false)
     expect(getCurrentlyAttendedConversationIds()).toEqual([])
+
+    dispose()
+  })
+
+  it("includes visible canvas drawer and on-screen canvas detail nodes while excluding offscreen nodes", () => {
+    const canvasRoot = document.createElement("div")
+    canvasRoot.className = "react-flow"
+    const visibleNode = document.createElement("div")
+    const offscreenNode = document.createElement("div")
+    canvasRoot.append(visibleNode, offscreenNode)
+
+    const rect = (left: number, right: number, top = 0, bottom = 500) =>
+      ({
+        left,
+        right,
+        top,
+        bottom,
+        width: right - left,
+        height: bottom - top,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect
+
+    canvasRoot.getBoundingClientRect = () => rect(0, 1000, 0, 800)
+    visibleNode.getBoundingClientRect = () => rect(100, 500, 100, 500)
+    offscreenNode.getBoundingClientRect = () => rect(1200, 1600, 100, 500)
+
+    useWorkbenchRouteStore.setState({ route: "canvas" })
+    useConversationUncheckedStore
+      .getState()
+      .setCanvasSurfaceConversation("canvas-drawer", 55)
+    const disposeVisible = observeCanvasSurfaceViewport({
+      surfaceKey: "canvas-detail-node:1",
+      conversationId: 66,
+      element: visibleNode,
+    })
+    const disposeOffscreen = observeCanvasSurfaceViewport({
+      surfaceKey: "canvas-detail-node:2",
+      conversationId: 77,
+      element: offscreenNode,
+    })
+
+    expect(getCurrentlyAttendedConversationIds()).toEqual([55, 66])
+
+    useWorkbenchRouteStore.setState({ route: "tasks" })
+    expect(getCurrentlyAttendedConversationIds()).toEqual([])
+
+    useWorkbenchRouteStore.setState({ route: "canvas" })
+    disposeVisible()
+    expect(getCurrentlyAttendedConversationIds()).toEqual([55])
+
+    vi.spyOn(document, "hasFocus").mockReturnValue(false)
+    expect(getCurrentlyAttendedConversationIds()).toEqual([])
+
+    disposeOffscreen()
   })
 })

@@ -1,9 +1,11 @@
 "use client"
 
+import { useEffect } from "react"
 import { ExternalLink } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { AgentIcon } from "@/components/agent-icon"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
+import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 import {
   Drawer,
   DrawerContent,
@@ -53,7 +55,18 @@ export function CanvasConversationDrawer({
 }: CanvasConversationDrawerProps) {
   const t = useTranslations("Canvas")
   const open = conversation != null && contextKey != null
+  const openConversationId = open && conversation ? conversation.id : null
   const status = conversation?.status as ConversationStatus | undefined
+
+  useEffect(() => {
+    const store = useConversationUncheckedStore.getState()
+    store.setCanvasSurfaceConversation("canvas-drawer", openConversationId)
+    return () => {
+      useConversationUncheckedStore
+        .getState()
+        .setCanvasSurfaceConversation("canvas-drawer", null)
+    }
+  }, [openConversationId])
 
   return (
     <Drawer open={open} onOpenChange={onOpenChange} swipeDirection="right">

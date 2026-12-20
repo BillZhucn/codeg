@@ -9,7 +9,24 @@ import type {
 } from "@/lib/types"
 
 export const EMPTY_UNCHECKED_IDS: ReadonlySet<number> = new Set()
+export const EMPTY_CANVAS_SURFACES: ReadonlyMap<string, number> = new Map()
+export const EMPTY_TILED_VISIBLE_TABS: ReadonlyMap<
+  string,
+  ReadonlySet<string>
+> = new Map()
 export const ATTENDED_CLEAR_DELAY_MS = 800
+
+function sameStringSet(
+  a: ReadonlySet<string>,
+  b: ReadonlySet<string>
+): boolean {
+  if (a === b) return true
+  if (a.size !== b.size) return false
+  for (const value of a) {
+    if (!b.has(value)) return false
+  }
+  return true
+}
 
 const MAX_UNCHECKED_IDS = 512
 const MAX_KNOWN_KINDS = 4096
@@ -213,6 +230,8 @@ export interface ConversationUncheckedState {
   uncheckedIds: ReadonlySet<number>
   dockedAskConversationId: number | null
   conversationPaneVisible: boolean
+  canvasVisibleBySurface: ReadonlyMap<string, number>
+  tiledGroupVisibleTabIds: ReadonlyMap<string, ReadonlySet<string>>
   hydrate: () => void
   observeSnapshot: (
     summaries: readonly Pick<
@@ -248,6 +267,15 @@ export interface ConversationUncheckedState {
   observeConversationRemoved: (id: number) => void
   setDockedAskConversationId: (id: number | null) => void
   setConversationPaneVisible: (visible: boolean) => void
+  setCanvasSurfaceConversation: (
+    surfaceKey: string,
+    conversationId: number | null
+  ) => void
+  setTiledGroupVisibleTabIds: (
+    groupId: string,
+    tabIds: ReadonlySet<string>
+  ) => void
+  clearTiledGroupVisibleTabIds: (groupId?: string) => void
 }
 
 function commitUnchecked(
@@ -266,6 +294,8 @@ export const useConversationUncheckedStore =
     uncheckedIds: EMPTY_UNCHECKED_IDS,
     dockedAskConversationId: null,
     conversationPaneVisible: true,
+    canvasVisibleBySurface: EMPTY_CANVAS_SURFACES,
+    tiledGroupVisibleTabIds: EMPTY_TILED_VISIBLE_TABS,
 
     hydrate: () => {
       if (typeof window === "undefined") return
@@ -528,6 +558,53 @@ export const useConversationUncheckedStore =
         set({ conversationPaneVisible: visible })
       }
     },
+
+    setCanvasSurfaceConversation: (surfaceKey, conversationId) => {
+      if (!surfaceKey) return
+      const prev = get().canvasVisibleBySurface
+      if (conversationId == null || conversationId <= 0) {
+        if (!prev.has(surfaceKey)) return
+        if (prev.size === 1) {
+          set({ canvasVisibleBySurface: EMPTY_CANVAS_SURFACES })
+          return
+        }
+        const next = new Map(prev)
+        next.delete(surfaceKey)
+        set({ canvasVisibleBySurface: next })
+        return
+      }
+      if (prev.get(surfaceKey) === conversationId) return
+      const next = new Map(prev)
+      next.set(surfaceKey, conversationId)
+      set({ canvasVisibleBySurface: next })
+    },
+
+    setTiledGroupVisibleTabIds: (groupId, tabIds) => {
+      if (!groupId) return
+      const prev = get().tiledGroupVisibleTabIds
+      const existing = prev.get(groupId)
+      if (existing && sameStringSet(existing, tabIds)) return
+      const next = new Map(prev)
+      next.set(groupId, new Set(tabIds))
+      set({ tiledGroupVisibleTabIds: next })
+    },
+
+    clearTiledGroupVisibleTabIds: (groupId) => {
+      const prev = get().tiledGroupVisibleTabIds
+      if (groupId === undefined) {
+        if (prev.size === 0) return
+        set({ tiledGroupVisibleTabIds: EMPTY_TILED_VISIBLE_TABS })
+        return
+      }
+      if (!prev.has(groupId)) return
+      if (prev.size === 1) {
+        set({ tiledGroupVisibleTabIds: EMPTY_TILED_VISIBLE_TABS })
+        return
+      }
+      const next = new Map(prev)
+      next.delete(groupId)
+      set({ tiledGroupVisibleTabIds: next })
+    },
   }))
 
 export function followStoredUncheckedResults(event: StorageEvent): void {
@@ -578,6 +655,8 @@ export function resetConversationUncheckedStore(opts?: {
     uncheckedIds: EMPTY_UNCHECKED_IDS,
     dockedAskConversationId: null,
     conversationPaneVisible: true,
+    canvasVisibleBySurface: EMPTY_CANVAS_SURFACES,
+    tiledGroupVisibleTabIds: EMPTY_TILED_VISIBLE_TABS,
   })
 }
 
@@ -592,6 +671,8 @@ registerBackendScopedStoreReset(() => {
     uncheckedIds: EMPTY_UNCHECKED_IDS,
     dockedAskConversationId: null,
     conversationPaneVisible: true,
+    canvasVisibleBySurface: EMPTY_CANVAS_SURFACES,
+    tiledGroupVisibleTabIds: EMPTY_TILED_VISIBLE_TABS,
   })
   useConversationUncheckedStore.getState().hydrate()
 })
