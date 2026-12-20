@@ -657,6 +657,22 @@ test("resolveAntigravityAssetForVersion rejects mismatched version overrides", (
   )
 })
 
+test("runSingleSmoke completes cleanly without hanging when executable fails to spawn", async () => {
+  const result = await runSingleSmoke({
+    agent: "antigravity",
+    version: "1.6.1",
+    label: "candidate",
+    launchSpec: {
+      command: path.join(os.tmpdir(), "nonexistent-codeg-acp-binary-xyz"),
+      argsPrefix: [],
+      sha256Verified: true,
+    },
+    requestTimeoutMs: 5_000,
+  })
+  assert.equal(result.ok, false)
+  assert.ok(result.steps.some((s) => s.name === "fatal" && !s.ok))
+})
+
 test("renderReport and renderPrBody produce structured template-aligned markdown", () => {
   const platforms = {}
   for (const spec of ANTIGRAVITY_PLATFORMS) {

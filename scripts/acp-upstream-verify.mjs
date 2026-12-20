@@ -1013,6 +1013,7 @@ export class AcpStdioClient {
     this.elicitations = []
     this.stderr = ""
     this.closed = false
+    this.spawnError = null
     this.child = spawn(command, args, {
       cwd,
       env,
@@ -1044,7 +1045,12 @@ export class AcpStdioClient {
       }
       this.pending.clear()
     })
+    this.child.on("close", () => {
+      this.closed = true
+    })
     this.child.on("error", (err) => {
+      this.closed = true
+      this.spawnError = err
       for (const entry of this.pending.values()) {
         clearTimeout(entry.timer)
         entry.reject(err)
@@ -1146,6 +1152,12 @@ export class AcpStdioClient {
   }
 
   request(method, params) {
+    if (this.closed) {
+      return Promise.reject(
+        this.spawnError ??
+          new Error(`ACP process already closed before ${method}`)
+      )
+    }
     const id = this.nextId
     this.nextId += 1
     return new Promise((resolve, reject) => {
@@ -1167,18 +1179,35 @@ export class AcpStdioClient {
     if (this.child.stdin.writable) {
       this.child.stdin.end()
     }
-    if (this.closed) return
+    if (this.closed || !this.child.pid) return
     await new Promise((resolve) => {
-      const timer = setTimeout(() => {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(killTimer)
+        clearTimeout(giveUpTimer)
+        this.closed = true
+        resolve()
+      }
+      const killTimer = setTimeout(() => {
         if (!this.closed) {
-          this.child.kill("SIGKILL")
+          try {
+            this.child.kill("SIGKILL")
+          } catch {
+            finish()
+          }
         }
       }, 2000)
-      this.child.once("exit", () => {
-        clearTimeout(timer)
-        resolve()
-      })
-      this.child.kill("SIGTERM")
+      const giveUpTimer = setTimeout(finish, 4000)
+      this.child.once("exit", finish)
+      this.child.once("close", finish)
+      this.child.once("error", finish)
+      try {
+        this.child.kill("SIGTERM")
+      } catch {
+        finish()
+      }
     })
   }
 }
