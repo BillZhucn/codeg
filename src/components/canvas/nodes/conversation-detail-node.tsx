@@ -1,12 +1,13 @@
 "use client"
 
-import { memo, useCallback } from "react"
+import { memo, useCallback, useEffect, useRef } from "react"
 import { type Node, type NodeProps } from "@xyflow/react"
 import { Minimize2, X } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { AgentIcon } from "@/components/agent-icon"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
 import { formatConversationTitle } from "@/lib/conversation-title"
+import { observeCanvasSurfaceViewport } from "@/lib/conversation-unchecked-attendance"
 import type { AgentType, ConversationStatus } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import {
@@ -63,6 +64,20 @@ export const ConversationDetailNode = memo(function ConversationDetailNode({
   } = useCanvasView()
   const conversation = data.conversation
   const pinDbId = data.pinDbId
+  const cardRef = useRef<HTMLDivElement | null>(null)
+  const conversationId =
+    conversation && pinDbId != null ? conversation.id : null
+  const surfaceKey = pinDbId != null ? `canvas-detail-node:${pinDbId}` : ""
+
+  useEffect(() => {
+    if (!surfaceKey || conversationId == null) return
+    return observeCanvasSurfaceViewport({
+      surfaceKey,
+      conversationId,
+      element: cardRef.current,
+    })
+  }, [surfaceKey, conversationId])
+
   // Bound to this card before the early return so the identity only changes
   // when the card does — `MessageListView` keeps it across renders.
   const saveAsNote = useCallback(
@@ -79,6 +94,7 @@ export const ConversationDetailNode = memo(function ConversationDetailNode({
   const status = conversation.status as ConversationStatus
   return (
     <CardFrame
+      containerRef={cardRef}
       selected={selected}
       color={data.color}
       onActivate={live ? undefined : () => activateSurface(contextKey)}

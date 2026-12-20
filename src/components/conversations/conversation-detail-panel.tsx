@@ -38,6 +38,8 @@ import {
 } from "@/components/message/selection-ask-composer"
 import { formatConversationTitle } from "@/lib/conversation-title"
 import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
+import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
+import { observeTiledGroupsViewport } from "@/lib/conversation-unchecked-attendance"
 import { useAcpAgents } from "@/hooks/use-acp-agents"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
@@ -4318,6 +4320,35 @@ export function ConversationDetailPanel() {
       })
     }
   }, [tiledSelectionKey])
+
+  const tiledViewportKey = useMemo(
+    () =>
+      orderedGroupIds
+        .filter((groupId) => groupRects.has(groupId) && tileByGroup[groupId])
+        .map((groupId) => {
+          const ids = (tabsByGroup.get(groupId) ?? [])
+            .filter((tab) => visibleTabIds.has(tab.id))
+            .map((tab) => tab.id)
+          return ids.length > 1 ? `${groupId}:${ids.join(",")}` : ""
+        })
+        .filter(Boolean)
+        .join("|"),
+    [orderedGroupIds, groupRects, tileByGroup, tabsByGroup, visibleTabIds]
+  )
+  useEffect(
+    () =>
+      observeTiledGroupsViewport({
+        containerEl: groupContainerRef.current,
+        tileElements: tileTabRefs.current,
+        tiledViewportKey,
+      }),
+    [tiledViewportKey]
+  )
+  useEffect(
+    () => () =>
+      useConversationUncheckedStore.getState().clearTiledGroupVisibleTabIds(),
+    []
+  )
 
   // Safety valve: if the dragged tab vanishes mid-drag (a remote snapshot
   // closing it), the drag-end callback on its unmounted item never fires —
