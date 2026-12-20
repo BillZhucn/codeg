@@ -38,6 +38,7 @@ use crate::db::service::{
 };
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
+use crate::models::conversation::DbConversationSummary;
 use crate::web::event_bridge::{emit_event, EventEmitter, SESSION_MESSAGING_SETTINGS_CHANGED_EVENT};
 
 /// How long a recorded hop count stays active on a session without a confirmed
@@ -175,7 +176,7 @@ impl DbSessionMessaging {
     async fn deliver_to_live(
         &self,
         conn_id: &str,
-        target: &conversation_service::DbConversationSummary,
+        target: &DbConversationSummary,
         envelope: String,
         next_hop: u32,
     ) -> SendSessionMessageOutcome {
@@ -703,16 +704,40 @@ impl SessionMessagingAccess for DbSessionMessaging {
             ),
             Err(e) => {
                 self.rollback_hop(reservation).await;
-                // Only disconnect a connection we freshly spawned — never a reused one.
-                let _ = self.manager.disconnect(&outcome.connection_id).await;
+                // Only disconnect a freshly spawned connection when no other
+                // caller has adopted it and started a turn. The spawn
+                // deduplication lock is released before bind/send, so another
+                // message or a user attaching during wake-up can reuse it.
+                let is_busy = matches!(e, AcpError::TurnInProgress);
+                if !is_busy {
+                    let should_disconnect =
+                        match self.manager.get_state(&outcome.connection_id).await {
+                            Some(state_arc) => {
+                                let turn_in_flight = state_arc.read().await.turn_in_flight;
+                                should_disconnect_after_spawn_send_error(&e, turn_in_flight)
+                            }
+                            None => false,
+                        };
+                    if should_disconnect {
+                        let _ = self.manager.disconnect(&outcome.connection_id).await;
+                    }
+                }
                 SendSessionMessageOutcome::refused(
                     target_session_id,
-                    "send_failed",
+                    if is_busy {
+                        "target_busy"
+                    } else {
+                        "send_failed"
+                    },
                     e.to_string(),
                 )
             }
         }
     }
+}
+
+fn should_disconnect_after_spawn_send_error(err: &AcpError, turn_in_flight: bool) -> bool {
+    !matches!(err, AcpError::TurnInProgress) && !turn_in_flight
 }
 
 fn compute_next_hop(
@@ -965,6 +990,26 @@ mod tests {
         let _r5 = table.reserve(10, 5, now);
         table.rollback(r4, now);
         assert_eq!(table.records.get(&10).map(|r| r.hop), Some(5));
+    }
+
+    #[test]
+    fn spawn_send_error_preserves_busy_or_adopted_connections() {
+        assert!(!should_disconnect_after_spawn_send_error(
+            &AcpError::TurnInProgress,
+            false
+        ));
+        assert!(!should_disconnect_after_spawn_send_error(
+            &AcpError::TurnInProgress,
+            true
+        ));
+        assert!(!should_disconnect_after_spawn_send_error(
+            &AcpError::Protocol("boom".into()),
+            true
+        ));
+        assert!(should_disconnect_after_spawn_send_error(
+            &AcpError::Protocol("boom".into()),
+            false
+        ));
     }
 
     #[test]
