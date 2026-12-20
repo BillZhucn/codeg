@@ -542,6 +542,46 @@ rl.on("line", async (line) => {
     const cmpBadBase = compareSmokeResults(failedBaseline, result)
     assert.equal(cmpBadBase.ok, false)
     assert.match(cmpBadBase.regressions[0], /Baseline failed/)
+
+    const withSessionCaps = {
+      ...result,
+      agentCapabilities: {
+        loadSession: true,
+        sessionCapabilities: { resume: {}, fork: {}, close: {} },
+      },
+    }
+    const droppedSessionCaps = {
+      ...result,
+      agentCapabilities: {
+        loadSession: true,
+        sessionCapabilities: { close: {} },
+      },
+    }
+    const cmpObjCap = compareSmokeResults(withSessionCaps, droppedSessionCaps)
+    assert.equal(cmpObjCap.ok, false)
+    assert.ok(
+      cmpObjCap.regressions.includes(
+        "Dropped agentCapabilities.sessionCapabilities.resume"
+      )
+    )
+    assert.ok(
+      cmpObjCap.regressions.includes(
+        "Dropped agentCapabilities.sessionCapabilities.fork"
+      )
+    )
+
+    // Expanding an empty object capability to a populated object is not a drop.
+    const expandedSessionCaps = {
+      ...result,
+      agentCapabilities: {
+        loadSession: true,
+        sessionCapabilities: { resume: { v: 1 }, fork: {}, close: {} },
+      },
+    }
+    assert.equal(
+      compareSmokeResults(withSessionCaps, expandedSessionCaps).ok,
+      true
+    )
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }

@@ -1693,14 +1693,15 @@ export async function runSingleSmoke({
   }
 }
 
-function flattenTrueBooleanPaths(obj, prefix = "", out = new Set()) {
+function flattenEnabledCapabilities(obj, prefix = "", out = new Set()) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out
   for (const [k, v] of Object.entries(obj)) {
     const key = prefix ? `${prefix}.${k}` : k
     if (v === true) {
       out.add(key)
     } else if (v && typeof v === "object" && !Array.isArray(v)) {
-      flattenTrueBooleanPaths(v, key, out)
+      out.add(key)
+      flattenEnabledCapabilities(v, key, out)
     }
   }
   return out
@@ -1724,8 +1725,8 @@ export function compareSmokeResults(baseline, candidate) {
         `Baseline failed; A/B comparison inconclusive: ${failed.join("; ") || "unknown failure"}`
       )
     }
-    const baseCaps = flattenTrueBooleanPaths(baseline.agentCapabilities)
-    const candCaps = flattenTrueBooleanPaths(candidate.agentCapabilities)
+    const baseCaps = flattenEnabledCapabilities(baseline.agentCapabilities)
+    const candCaps = flattenEnabledCapabilities(candidate.agentCapabilities)
     for (const cap of baseCaps) {
       if (!candCaps.has(cap)) {
         regressions.push(`Dropped agentCapabilities.${cap}`)
