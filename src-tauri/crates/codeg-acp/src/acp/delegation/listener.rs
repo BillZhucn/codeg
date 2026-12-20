@@ -37,7 +37,8 @@ use crate::acp::delegation::transport::{
     BrokerComputerVerifyRequest, BrokerComputerWindowsRequest, BrokerCommitFeedbackRequest,
     BrokerFeedbackRequest, BrokerListAssistantsRequest, BrokerMessage, BrokerRequest,
     BrokerCreateAutomationRequest, BrokerCreateWorkTaskRequest, BrokerResponse,
-    BrokerResultSchemaRequest, BrokerResumeTaskRequest, BrokerSessionRequest,
+    BrokerResultSchemaRequest, BrokerResumeTaskRequest, BrokerListSessionsRequest,
+    BrokerSendSessionMessageRequest, BrokerSessionRequest,
     BrokerStatusRequest, BrokerSteerTaskRequest, BrokerSubmitResultRequest,
     BrokerTaskCompleteRequest, BrokerTaskProgressRequest,
 };
@@ -54,6 +55,10 @@ use crate::acp::scratch_dir::{is_inside_sweep_scope, SUN_PATH_CAP};
 use crate::acp::chat_authoring::{AuthoringContext, AuthoringOutcome, ChatAuthoringAccess};
 use crate::acp::result_tool::ResultToolAccess;
 use crate::acp::session_info::{SessionInfo, SessionInfoAccess};
+use crate::acp::session_messaging::{
+    ListSessionsQuery, NoSessionMessaging, SendSessionMessageOutcome, SessionListOutcome,
+    SessionMessagingAccess, DEFAULT_LIST_SESSIONS_LIMIT, MAX_LIST_SESSIONS_LIMIT,
+};
 use crate::acp::work_task_tools::{TaskReportAck, WorkTaskToolAccess};
 use serde_json::Value;
 
@@ -163,6 +168,9 @@ pub struct DelegationListener {
     /// other arms this is NOT parent-scoped — it looks any non-deleted session up
     /// by its codeg conversation id (still token-gated against an invalid caller).
     pub session_info: Arc<dyn SessionInfoAccess>,
+    /// Lists and sends asynchronous cross-session messages (`list_sessions` /
+    /// `send_session_message`). Re-checks its feature flag at call time.
+    pub session_messaging: Arc<dyn SessionMessagingAccess>,
     /// Records work-task reports (`task_progress` / `task_complete`) against the
     /// task the parent connection is executing. Same token → parent-connection
     /// scoping as the delegation arms.
@@ -211,11 +219,34 @@ impl DelegationListener {
             feedback,
             questions,
             session_info,
+            session_messaging: Arc::new(NoSessionMessaging),
             tasks,
             authoring,
             browser,
             computer,
             results,
+        })
+    }
+
+    /// Attach the production [`SessionMessagingAccess`] backend without
+    /// changing [`Self::new`]'s signature across existing test call sites.
+    pub fn with_session_messaging(
+        self: Arc<Self>,
+        session_messaging: Arc<dyn SessionMessagingAccess>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            broker: Arc::clone(&self.broker),
+            tokens: Arc::clone(&self.tokens),
+            parent_lookup: Arc::clone(&self.parent_lookup),
+            feedback: Arc::clone(&self.feedback),
+            questions: Arc::clone(&self.questions),
+            session_info: Arc::clone(&self.session_info),
+            session_messaging,
+            tasks: Arc::clone(&self.tasks),
+            authoring: Arc::clone(&self.authoring),
+            browser: Arc::clone(&self.browser),
+            computer: Arc::clone(&self.computer),
+            results: Arc::clone(&self.results),
         })
     }
 
@@ -617,6 +648,12 @@ impl DelegationListener {
                 // a long-poll or a human — the bounded parse always completes —
                 // and there is nothing to tear down on cancel.
                 session_response(self.process_session_info(req).await)?
+            }
+            BrokerMessage::ListSessions(req) => {
+                session_list_response(self.process_list_sessions(req).await)?
+            }
+            BrokerMessage::SendSessionMessage(req) => {
+                send_session_message_response(self.process_send_session_message(req).await)?
             }
             BrokerMessage::TaskProgress(req) => {
                 task_ack_response(self.process_task_progress(req).await)?
@@ -1142,6 +1179,41 @@ impl DelegationListener {
             .await
     }
 
+    async fn process_list_sessions(&self, req: BrokerListSessionsRequest) -> SessionListOutcome {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
+            return SessionListOutcome::refused("Invalid or expired session token.");
+        };
+        let limit = req
+            .limit
+            .unwrap_or(DEFAULT_LIST_SESSIONS_LIMIT)
+            .clamp(1, MAX_LIST_SESSIONS_LIMIT);
+        let query = ListSessionsQuery {
+            folder_path: req.folder_path.filter(|s| !s.trim().is_empty()),
+            agent_type: req.agent_type.filter(|s| !s.trim().is_empty()),
+            active_only: req.active_only,
+            limit,
+        };
+        self.session_messaging
+            .list_sessions(&entry.parent_connection_id, query)
+            .await
+    }
+
+    async fn process_send_session_message(
+        &self,
+        req: BrokerSendSessionMessageRequest,
+    ) -> SendSessionMessageOutcome {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
+            return SendSessionMessageOutcome::refused(
+                req.session_id,
+                "unauthorized",
+                "Invalid or expired session token.",
+            );
+        };
+        self.session_messaging
+            .send_message(&entry.parent_connection_id, req.session_id, req.message)
+            .await
+    }
+
     /// Validate the token and list the browser tabs an agent may know about.
     ///
     /// An invalid token gets the same answer a runtime with no browser gets:
@@ -1654,6 +1726,24 @@ fn ask_response(outcome: &QuestionOutcome) -> std::io::Result<BrokerResponse> {
 fn session_response(info: SessionInfo) -> std::io::Result<BrokerResponse> {
     Ok(BrokerResponse {
         outcome: serde_json::to_value(&info).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("encode: {e}"))
+        })?,
+    })
+}
+
+fn session_list_response(outcome: SessionListOutcome) -> std::io::Result<BrokerResponse> {
+    Ok(BrokerResponse {
+        outcome: serde_json::to_value(&outcome).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("encode: {e}"))
+        })?,
+    })
+}
+
+fn send_session_message_response(
+    outcome: SendSessionMessageOutcome,
+) -> std::io::Result<BrokerResponse> {
+    Ok(BrokerResponse {
+        outcome: serde_json::to_value(&outcome).map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, format!("encode: {e}"))
         })?,
     })
@@ -5138,5 +5228,132 @@ mod tests {
             .unwrap()
             .iter()
             .all(|(conn, _)| conn == "parent-conn"));
+    }
+
+    struct StubSessionMessaging {
+        seen_list: tokio::sync::Mutex<Vec<(String, ListSessionsQuery)>>,
+        seen_send: tokio::sync::Mutex<Vec<(String, i32, String)>>,
+    }
+
+    #[async_trait]
+    impl SessionMessagingAccess for StubSessionMessaging {
+        async fn list_sessions(
+            &self,
+            caller_connection_id: &str,
+            query: ListSessionsQuery,
+        ) -> SessionListOutcome {
+            self.seen_list
+                .lock()
+                .await
+                .push((caller_connection_id.to_string(), query));
+            SessionListOutcome::ok(Some(1), Vec::new(), None)
+        }
+
+        async fn send_message(
+            &self,
+            caller_connection_id: &str,
+            target_session_id: i32,
+            message: String,
+        ) -> SendSessionMessageOutcome {
+            self.seen_send
+                .lock()
+                .await
+                .push((caller_connection_id.to_string(), target_session_id, message));
+            SendSessionMessageOutcome::delivered(
+                target_session_id,
+                crate::acp::session_messaging::SessionMessageDelivery::StartedTurn,
+                Some("codex".into()),
+                Some("Target".into()),
+                1,
+                crate::acp::session_messaging::MAX_SESSION_MESSAGE_HOPS,
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn session_messaging_checks_token_and_clamps_limit() {
+        let messaging = Arc::new(StubSessionMessaging {
+            seen_list: tokio::sync::Mutex::new(Vec::new()),
+            seen_send: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let tokens = Arc::new(TokenRegistry::default());
+        tokens
+            .register(
+                "tok".into(),
+                TokenEntry {
+                    agent_hosts_tools: false,
+                    parent_connection_id: "caller-conn".into(),
+                    working_dir: PathBuf::from("/tmp"),
+                },
+            )
+            .await;
+        let broker = test_broker().await;
+        let listener = make_listener(broker, tokens, Some(1))
+            .with_session_messaging(messaging.clone());
+
+        let serve = |msg: BrokerMessage| {
+            let l = listener.clone();
+            async move {
+                let (mut client, mut server) = duplex(8 * 1024);
+                let task = tokio::spawn(async move {
+                    l.serve_one(&mut server).await.unwrap();
+                });
+                write_frame(&mut client, &msg).await.unwrap();
+                let resp: BrokerResponse = read_frame(&mut client).await.unwrap();
+                task.await.unwrap();
+                resp.outcome
+            }
+        };
+
+        let unauth_list = serve(BrokerMessage::ListSessions(BrokerListSessionsRequest {
+            token: "bad".into(),
+            folder_path: None,
+            agent_type: None,
+            active_only: false,
+            limit: None,
+        }))
+        .await;
+        assert_eq!(unauth_list["ok"], false);
+
+        let list_ok = serve(BrokerMessage::ListSessions(BrokerListSessionsRequest {
+            token: "tok".into(),
+            folder_path: Some("  ".into()),
+            agent_type: Some("codex".into()),
+            active_only: true,
+            limit: Some(999),
+        }))
+        .await;
+        assert_eq!(list_ok["ok"], true);
+        let calls = messaging.seen_list.lock().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "caller-conn");
+        assert_eq!(calls[0].1.folder_path, None);
+        assert_eq!(calls[0].1.agent_type.as_deref(), Some("codex"));
+        assert!(calls[0].1.active_only);
+        assert_eq!(calls[0].1.limit, MAX_LIST_SESSIONS_LIMIT);
+        drop(calls);
+
+        let unauth_send = serve(BrokerMessage::SendSessionMessage(
+            BrokerSendSessionMessageRequest {
+                token: "bad".into(),
+                session_id: 9,
+                message: "hi".into(),
+            },
+        ))
+        .await;
+        assert_eq!(unauth_send["ok"], false);
+        assert_eq!(unauth_send["error_code"], "unauthorized");
+
+        let send_ok = serve(BrokerMessage::SendSessionMessage(
+            BrokerSendSessionMessageRequest {
+                token: "tok".into(),
+                session_id: 9,
+                message: "hi".into(),
+            },
+        ))
+        .await;
+        assert_eq!(send_ok["ok"], true);
+        assert_eq!(send_ok["delivery"], "started_turn");
+        assert_eq!(messaging.seen_send.lock().await.len(), 1);
     }
 }

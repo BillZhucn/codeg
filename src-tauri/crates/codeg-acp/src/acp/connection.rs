@@ -10713,6 +10713,10 @@ pub struct DelegationInjection {
     /// is on, and the companion's `--features` lists `sessions` to expose the
     /// `get_session_info` tool. No teardown handle (the lookup is stateless).
     pub sessions: crate::acp::session_info::SessionInfoRuntimeConfig,
+    /// Hot-swappable "is cross-session messaging enabled?" flag. Read at
+    /// injection time alongside the others (withheld when `host_tools` is
+    /// `agent` or for the personal agent) and re-checked on every call.
+    pub session_messaging: crate::acp::session_messaging::SessionMessagingRuntimeConfig,
     /// Hot-swappable chat-authoring flags (`create_automation` /
     /// `create_work_task`). Read at injection time like the others so the
     /// companion's `--features` lists `automations` / `taskboard`. Unlike the
@@ -10833,6 +10837,7 @@ struct CompanionFeatureFlags {
     feedback: bool,
     ask: bool,
     sessions: bool,
+    session_messaging: bool,
     /// Per-spawn (task-engine launches only), not a settings toggle — on its own
     /// it still injects the companion so a task session always has its reporting
     /// tools.
@@ -10883,6 +10888,9 @@ fn companion_features_arg(flags: CompanionFeatureFlags) -> Option<String> {
     }
     if flags.sessions {
         features.push("sessions");
+    }
+    if flags.session_messaging {
+        features.push("session_messaging");
     }
     if flags.tasks {
         features.push("tasks");
@@ -11056,6 +11064,9 @@ where
     // directly: its work goes out through `dispatch`, owned by the runtime, so
     // a switch of its session cannot cancel what it handed out.
     let delegation_enabled = delegation_enabled && !groups.personal_agent;
+    let session_messaging_enabled = injection.session_messaging.is_enabled().await
+        && host_tools.hosts_channels()
+        && !groups.personal_agent;
     let disabled = if delegation_enabled {
         injection.agent_availability.disabled_agent_wire_slugs().await
     } else {
@@ -11069,6 +11080,7 @@ where
         feedback: feedback_enabled && !groups.personal_agent,
         ask: injection.ask.is_enabled().await,
         sessions: injection.sessions.is_enabled().await,
+        session_messaging: session_messaging_enabled,
         tasks: groups.tasks,
         result: groups.result,
         automations: authoring.automations_enabled && !groups.personal_agent,
@@ -13590,6 +13602,7 @@ fn codeg_submit_auto_allow_option(req: &RequestPermissionRequest, given: bool) -
 /// own).
 const CODEG_READ_ONLY_TOOLS: &[&str] = &[
     "get_session_info",
+    "list_sessions",
     "project_list",
     "item_list",
     "item_read",
@@ -57965,6 +57978,8 @@ mod tests {
             feedback: crate::acp::feedback::FeedbackRuntimeConfig::new(),
             ask: crate::acp::question::QuestionRuntimeConfig::new(),
             sessions: crate::acp::session_info::SessionInfoRuntimeConfig::new(),
+            session_messaging:
+                crate::acp::session_messaging::SessionMessagingRuntimeConfig::new(),
             authoring: crate::acp::chat_authoring::ChatAuthoringRuntimeConfig::new(),
             browser: crate::acp::browser_tools::BrowserToolsRuntimeConfig::new(),
             computer: crate::acp::computer_tools::ComputerToolsRuntimeConfig::new(),
@@ -58252,6 +58267,11 @@ mod tests {
         assert_eq!(only(|f| f.ask = true), Some("ask".to_string()));
         // Sessions only — likewise injects the companion on its own.
         assert_eq!(only(|f| f.sessions = true), Some("sessions".to_string()));
+        // Session messaging only — likewise injects the companion on its own.
+        assert_eq!(
+            only(|f| f.session_messaging = true),
+            Some("session_messaging".to_string())
+        );
         // Per-spawn tasks group: injects alone.
         assert_eq!(only(|f| f.tasks = true), Some("tasks".to_string()));
         // So does the per-spawn result group of a `codeg-cli` run's root.
@@ -58273,6 +58293,7 @@ mod tests {
                 feedback: true,
                 ask: true,
                 sessions: true,
+                session_messaging: true,
                 tasks: true,
                 result: true,
                 automations: true,
@@ -58285,7 +58306,7 @@ mod tests {
                 computer_clipboard: true,
             }),
             Some(
-                "delegation,feedback,ask,sessions,tasks,result,automations,taskboard,\
+                "delegation,feedback,ask,sessions,session_messaging,tasks,result,automations,taskboard,\
                  personal_agent,browser,browser_eval,computer,computer_launch,computer_clipboard"
                     .to_string()
             )

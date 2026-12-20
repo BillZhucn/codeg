@@ -47,6 +47,7 @@ import { subscribe } from "@/lib/platform"
 import {
   BROWSER_TOOLS_SETTINGS_CHANGED_EVENT,
   CHAT_AUTHORING_SETTINGS_CHANGED_EVENT,
+  SESSION_MESSAGING_SETTINGS_CHANGED_EVENT,
 } from "@/lib/types"
 import {
   getComputerToolsSettings,
@@ -62,13 +63,16 @@ import {
   getFeedbackSettings,
   getQuestionSettings,
   getSessionInfoSettings,
+  getSessionMessagingSettings,
   setBrowserToolsSettings,
   setChatAuthoringSettings,
   setFeedbackSettings,
   setQuestionSettings,
   setSessionInfoSettings,
+  setSessionMessagingSettings,
   type BrowserToolsSettings,
   type ChatAuthoringSettings,
+  type SessionMessagingSettings,
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { primeFeedbackEnabled } from "@/hooks/use-feedback-enabled"
@@ -78,6 +82,7 @@ interface AgentToolValues {
   feedback: boolean
   question: boolean
   sessionInfo: boolean
+  sessionMessaging: boolean
   browserTools: boolean
   browserEval: boolean
   computer: boolean
@@ -95,6 +100,7 @@ const DEFAULTS: AgentToolValues = {
   feedback: true,
   question: true,
   sessionInfo: true,
+  sessionMessaging: true,
   browserTools: false,
   browserEval: false,
   computer: false,
@@ -115,6 +121,11 @@ const TOOL_ROWS = [
   { key: "feedback", slug: "feedback", id: "agent-tools-feedback" },
   { key: "question", slug: "ask", id: "agent-tools-question" },
   { key: "sessionInfo", slug: "sessions", id: "agent-tools-session-info" },
+  {
+    key: "sessionMessaging",
+    slug: "session_messaging",
+    id: "agent-tools-session-messaging",
+  },
   { key: "browserTools", slug: "browser", id: "agent-tools-browser" },
   { key: "browserEval", slug: "browser_eval", id: "agent-tools-browser-eval" },
   { key: "computer", slug: "computer", id: "agent-tools-computer" },
@@ -155,21 +166,34 @@ export function AgentToolsSettingsSection() {
    * while they were in flight, yields that record's fields to the broadcast —
    * that read is older than it. A broadcast about one record says nothing
    * about another's read. */
-  const remoteGenRef = useRef({ chat: 0, browser: 0, computer: 0 })
+  const remoteGenRef = useRef({
+    chat: 0,
+    browser: 0,
+    computer: 0,
+    sessionMessaging: 0,
+  })
 
   useEffect(() => {
     let cancelled = false
     void (async () => {
       const gen = { ...remoteGenRef.current }
-      const [feedback, question, sessionInfo, browserTools, computer, chat] =
-        await Promise.allSettled([
-          getFeedbackSettings(),
-          getQuestionSettings(),
-          getSessionInfoSettings(),
-          getBrowserToolsSettings(),
-          getComputerToolsSettings(),
-          getChatAuthoringSettings(),
-        ])
+      const [
+        feedback,
+        question,
+        sessionInfo,
+        sessionMessaging,
+        browserTools,
+        computer,
+        chat,
+      ] = await Promise.allSettled([
+        getFeedbackSettings(),
+        getQuestionSettings(),
+        getSessionInfoSettings(),
+        getSessionMessagingSettings(),
+        getBrowserToolsSettings(),
+        getComputerToolsSettings(),
+        getChatAuthoringSettings(),
+      ])
       if (cancelled) return
 
       // One endpoint being down shouldn't blank the other four switches, so
@@ -185,6 +209,9 @@ export function AgentToolsSettingsSection() {
       if (sessionInfo.status === "fulfilled")
         next.sessionInfo = sessionInfo.value.enabled
       else failures.push(toErrorMessage(sessionInfo.reason))
+      if (sessionMessaging.status === "fulfilled")
+        next.sessionMessaging = sessionMessaging.value.enabled
+      else failures.push(toErrorMessage(sessionMessaging.reason))
       if (browserTools.status === "fulfilled") {
         next.browserTools = browserTools.value.enabled
         next.browserEval = browserTools.value.eval
@@ -211,6 +238,9 @@ export function AgentToolsSettingsSection() {
           ? { browserTools: prev.browserTools, browserEval: prev.browserEval }
           : {}),
         ...(moved.computer !== gen.computer ? { computer: prev.computer } : {}),
+        ...(moved.sessionMessaging !== gen.sessionMessaging
+          ? { sessionMessaging: prev.sessionMessaging }
+          : {}),
       })
       setValues(keepBroadcast)
       setBaseline(keepBroadcast)
@@ -348,10 +378,39 @@ export function AgentToolsSettingsSection() {
     }
   }, [])
 
+  useEffect(() => {
+    let disposed = false
+    let unsubscribe: (() => void) | undefined
+    void subscribe<SessionMessagingSettings>(
+      SESSION_MESSAGING_SETTINGS_CHANGED_EVENT,
+      (remote) => {
+        remoteGenRef.current.sessionMessaging += 1
+        const current = valuesRef.current
+        const base = baselineRef.current
+        setValues((prev) =>
+          current.sessionMessaging === base.sessionMessaging
+            ? { ...prev, sessionMessaging: remote.enabled }
+            : prev
+        )
+        setBaseline((prev) => ({ ...prev, sessionMessaging: remote.enabled }))
+      }
+    )
+      .then((fn) => {
+        if (disposed) fn()
+        else unsubscribe = fn
+      })
+      .catch(() => {})
+    return () => {
+      disposed = true
+      unsubscribe?.()
+    }
+  }, [])
+
   const dirty =
     values.feedback !== baseline.feedback ||
     values.question !== baseline.question ||
     values.sessionInfo !== baseline.sessionInfo ||
+    values.sessionMessaging !== baseline.sessionMessaging ||
     values.browserTools !== baseline.browserTools ||
     values.browserEval !== baseline.browserEval ||
     values.computer !== baseline.computer ||
@@ -385,6 +444,13 @@ export function AgentToolsSettingsSection() {
           setSessionInfoSettings({ enabled: values.sessionInfo }).then(
             (applied) => ({ sessionInfo: applied.enabled })
           )
+        )
+      }
+      if (values.sessionMessaging !== baseline.sessionMessaging) {
+        writes.push(
+          setSessionMessagingSettings({
+            enabled: values.sessionMessaging,
+          }).then((applied) => ({ sessionMessaging: applied.enabled }))
         )
       }
       if (

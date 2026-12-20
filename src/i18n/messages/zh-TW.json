@@ -4766,6 +4766,11 @@
       "codegMcpTool": {
         "getSessionInfo": "讀取會話 {session}",
         "getSessionInfoNoId": "讀取會話",
+        "listSessions": "正在檢視會話清單",
+        "listSessionsWithFilter": "正在檢視會話清單（{filter}）",
+        "sendSessionMessage": "傳訊息給會話 {session}",
+        "sendSessionMessageWithText": "傳訊息給會話 {session}：{message}",
+        "sendSessionMessageNoTarget": "傳訊息給其他會話",
         "taskProgress": "進度：{message}",
         "taskProgressNoMessage": "回報任務進度",
         "taskComplete": "任務結束 · {verdict}",
@@ -6602,6 +6607,11 @@
       "label": "取得工作階段資訊",
       "short": "查詢歷史工作階段及其結果。",
       "hint": "允許智慧代理查詢你在訊息中提及的工作階段（工作階段徽章），讀取其標題、代理、狀態、工作區、Token 用量與最近訊息。"
+    },
+    "sessionMessaging": {
+      "label": "跨會話發訊息",
+      "short": "檢視其他會話並以非同步方式傳送訊息。",
+      "hint": "允許智慧體列出近期或活躍的 Codeg 會話，並跨智慧體、跨工作區向任意其他會話傳送非同步訊息。目標執行中會注入即時引導或排隊回饋；閒置或離線則喚醒原會話並開啟新一輪對話。內建連續跳數上限防止無限迴圈，關閉後會立即對已執行會話生效。"
     },
     "browser": {
       "label": "讀取和操作內建瀏覽器",

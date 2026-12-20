@@ -8069,6 +8069,72 @@ impl ConnectionManager {
             .await
     }
 
+    /// Snapshot live conversation-bound connections without holding the
+    /// `connections` map lock across per-session `SessionState` reads.
+    /// Used by `DbSessionMessaging` to report live/busy status in
+    /// `list_sessions` and inspect whether a caller's current turn was started
+    /// by a human prompt (hop-counter reset).
+    #[codeg_macros::boxed_async]
+    pub async fn live_conversation_states(
+        &self,
+    ) -> std::collections::HashMap<i32, crate::acp::session_messaging::LiveConversationBrief> {
+        let entries: Vec<(String, Arc<RwLock<SessionState>>)> = {
+            let connections = self.connections.lock().await;
+            connections
+                .iter()
+                .map(|(id, conn)| (id.clone(), Arc::clone(&conn.state)))
+                .collect()
+        };
+        let mut out = std::collections::HashMap::new();
+        for (connection_id, state_arc) in entries {
+            let s = state_arc.read().await;
+            let Some(cid) = s.conversation_id else {
+                continue;
+            };
+            let prefix = crate::acp::session_messaging::SESSION_MESSAGE_HEADER_PREFIX;
+            let blocked_on_user = s.pending_permission.is_some()
+                || s.pending_question.is_some()
+                || s.pending_plan_approval.is_some();
+            let prompt_is_session_message = s.pending_user_message.as_ref().is_some_and(|m| {
+                m.blocks.iter().any(|b| match b {
+                    crate::acp::types::UserMessageBlock::Text { text } => {
+                        text.trim_start().starts_with(prefix)
+                    }
+                    _ => false,
+                })
+            });
+            let feedback_is_session_message = s
+                .feedback
+                .iter()
+                .any(|item| item.text.trim_start().starts_with(prefix));
+            let latest_turn_is_human = s.pending_user_message.is_some()
+                && !prompt_is_session_message
+                && !feedback_is_session_message;
+            out.insert(
+                cid,
+                crate::acp::session_messaging::LiveConversationBrief {
+                    connection_id,
+                    turn_in_flight: s.turn_in_flight,
+                    blocked_on_user,
+                    latest_turn_is_human,
+                },
+            );
+        }
+        out
+    }
+
+    /// Return `(emitter, owner_window_label)` inherited from a live caller
+    /// connection when waking an offline target session via `spawn_agent_with_outcome`.
+    #[codeg_macros::boxed_async]
+    pub async fn parent_spawn_context(
+        &self,
+        connection_id: &str,
+    ) -> Option<(crate::web::event_bridge::EventEmitter, String)> {
+        let connections = self.connections.lock().await;
+        let conn = connections.get(connection_id)?;
+        Some((conn.emitter.clone(), conn.owner_window_label.clone()))
+    }
+
     /// The in-flight user prompt for `conversation_id` and the instant its turn
     /// started, if a turn is currently running on its live connection. `Some`
     /// exactly between `UserMessage` and `TurnComplete` (see

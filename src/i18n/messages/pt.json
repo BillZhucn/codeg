@@ -4766,6 +4766,11 @@
       "codegMcpTool": {
         "getSessionInfo": "Lendo a sessão {session}",
         "getSessionInfoNoId": "Lendo uma sessão",
+        "listSessions": "Listando sessões",
+        "listSessionsWithFilter": "Listando sessões ({filter})",
+        "sendSessionMessage": "Enviando mensagem para a sessão {session}",
+        "sendSessionMessageWithText": "Enviando mensagem para a sessão {session}: {message}",
+        "sendSessionMessageNoTarget": "Enviando mensagem para outra sessão",
         "taskProgress": "Progresso: {message}",
         "taskProgressNoMessage": "Relatando o progresso da tarefa",
         "taskComplete": "Tarefa concluída · {verdict}",
@@ -6602,6 +6607,11 @@
       "label": "Obter informações da sessão",
       "short": "Consulta sessões anteriores e seus resultados.",
       "hint": "Permite que os agentes consultem uma sessão mencionada na sua mensagem (um selo de sessão) para ler o título, agente, status, espaço de trabalho, uso de tokens e mensagens recentes."
+    },
+    "sessionMessaging": {
+      "label": "Mensagens entre sessões",
+      "short": "Liste outras sessões e envie mensagens assíncronas.",
+      "hint": "Permite que os agentes listem sessões recentes ou ativas do Codeg e enviem mensagens assíncronas para qualquer outra sessão entre agentes e espaços de trabalho. Sessões em execução recebem direcionamento ou feedback na fila; sessões ociosas ou offline iniciam um novo turno. Um limite de saltos consecutivos evita loops infinitos. Desativar entra em vigor imediatamente, inclusive para sessões em execução."
     },
     "browser": {
       "label": "Ler e conduzir o navegador integrado",

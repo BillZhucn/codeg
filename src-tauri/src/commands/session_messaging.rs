@@ -1,0 +1,892 @@
+//! Cross-session asynchronous messaging backing logic (`list_sessions` and
+//! `send_session_message`) + settings persistence (`session_messaging.enabled`).
+//!
+//! Mirrors `crate::commands::session_info`:
+//!   * [`DbSessionMessaging`] — production [`SessionMessagingAccess`] impl
+//!     using `ConnectionManager` + SQLite (`conversation` / `folder` /
+//!     `agent_setting`).
+//!   * `session_messaging.enabled` settings knob (**default true**), hot-swapped
+//!     via [`SessionMessagingRuntimeConfig`] and re-checked on every call so
+//!     flipping it off stops active sessions immediately.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+use crate::acp::error::AcpError;
+use crate::acp::ext_launch::LaunchPurpose;
+use crate::acp::feedback::{FeedbackStatus, FeedbackSubmitOutcome, MAX_FEEDBACK_CHARS};
+use crate::acp::manager::ConnectionManager;
+use crate::acp::prompt_admission::{self, PromptSource};
+use crate::acp::session_messaging::{
+    ListSessionsQuery, SendSessionMessageOutcome, SessionListItem, SessionListOutcome,
+    SessionMessageDelivery, SessionMessagingAccess, SessionMessagingConfig,
+    SessionMessagingRuntimeConfig, MAX_SESSION_MESSAGE_CHARS, MAX_SESSION_MESSAGE_HOPS,
+    SESSION_MESSAGE_HEADER_PREFIX,
+};
+use crate::acp::types::{PromptInputBlock, PromptSendOutcome};
+use crate::app_error::AppCommandError;
+use crate::db::entities::conversation::{self, ConversationKind};
+use crate::db::service::{
+    agent_setting_service, app_metadata_service, conversation_service, folder_service,
+};
+use crate::db::AppDatabase;
+use crate::models::agent::AgentType;
+use crate::web::event_bridge::{emit_event, EventEmitter, SESSION_MESSAGING_SETTINGS_CHANGED_EVENT};
+
+/// How long a recorded hop count stays active on a session without a confirmed
+/// human-initiated turn resetting it.
+const HOP_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Maximum characters of the caller's title embedded in the message header.
+const HEADER_TITLE_MAX_CHARS: usize = 80;
+
+#[derive(Debug, Clone, Copy)]
+struct HopRecord {
+    hop: u32,
+    expires_at: Instant,
+}
+
+/// Production [`SessionMessagingAccess`] implementation.
+pub struct DbSessionMessaging {
+    pub db: Arc<AppDatabase>,
+    pub manager: Arc<ConnectionManager>,
+    pub data_dir: PathBuf,
+    pub config: SessionMessagingRuntimeConfig,
+    hops: Arc<Mutex<HashMap<i32, HopRecord>>>,
+}
+
+impl DbSessionMessaging {
+    pub fn new(
+        db: Arc<AppDatabase>,
+        manager: Arc<ConnectionManager>,
+        data_dir: PathBuf,
+        config: SessionMessagingRuntimeConfig,
+    ) -> Self {
+        Self {
+            db,
+            manager,
+            data_dir,
+            config,
+            hops: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    async fn caller_conversation_id(&self, caller_connection_id: &str) -> Option<i32> {
+        let state = self.manager.get_state(caller_connection_id).await?;
+        let s = state.read().await;
+        s.conversation_id
+    }
+
+    async fn next_hop_for(
+        &self,
+        caller_conv_id: Option<i32>,
+        caller_latest_turn_is_human: bool,
+    ) -> Result<u32, u32> {
+        let mut hops = self.hops.lock().await;
+        let now = Instant::now();
+        hops.retain(|_, rec| rec.expires_at > now);
+        if caller_latest_turn_is_human {
+            if let Some(cid) = caller_conv_id {
+                hops.remove(&cid);
+            }
+        }
+        compute_next_hop(&hops, caller_conv_id, caller_latest_turn_is_human, now)
+    }
+
+    async fn record_hop(&self, target_session_id: i32, hop: u32) {
+        let mut hops = self.hops.lock().await;
+        let now = Instant::now();
+        hops.retain(|_, rec| rec.expires_at > now);
+        hops.insert(
+            target_session_id,
+            HopRecord {
+                hop,
+                expires_at: now + HOP_TTL,
+            },
+        );
+    }
+
+    async fn is_agent_disabled(&self, agent_type: AgentType) -> bool {
+        let Ok(rows) = agent_setting_service::list(&self.db.conn).await else {
+            return false;
+        };
+        rows.into_iter().any(|row| {
+            !row.enabled
+                && serde_json::from_str::<AgentType>(&row.agent_type).ok() == Some(agent_type)
+        })
+    }
+
+    async fn deliver_to_live(
+        &self,
+        conn_id: &str,
+        target: &conversation_service::DbConversationSummary,
+        envelope: String,
+        next_hop: u32,
+    ) -> SendSessionMessageOutcome {
+        let target_session_id = target.id;
+        let folder_id = target.folder_id;
+        let target_agent = Some(agent_type_str(target.agent_type));
+        let target_title = target.title.clone().filter(|t| !t.trim().is_empty());
+        let Some(state_arc) = self.manager.get_state(conn_id).await else {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "target_unavailable",
+                "Target connection disappeared before delivery.",
+            );
+        };
+        let (turn_in_flight, blocked_on_user) = {
+            let s = state_arc.read().await;
+            let blocked = s.pending_permission.is_some()
+                || s.pending_question.is_some()
+                || s.pending_plan_approval.is_some();
+            (s.turn_in_flight, blocked)
+        };
+        if blocked_on_user {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "target_blocked_on_user",
+                "Target session is waiting on a user permission, question, or plan approval.",
+            );
+        }
+
+        if turn_in_flight {
+            if envelope.chars().count() > MAX_FEEDBACK_CHARS {
+                return SendSessionMessageOutcome::refused(
+                    target_session_id,
+                    "message_too_long_for_steer",
+                    format!(
+                        "Target session is mid-turn; steered messages including sender header are limited to {MAX_FEEDBACK_CHARS} characters. Shorten the message or retry after its current turn finishes."
+                    ),
+                );
+            }
+            match self
+                .manager
+                .submit_feedback_for_turn(
+                    conn_id,
+                    envelope.clone(),
+                    None,
+                    None,
+                    PromptSource::delegation(),
+                )
+                .await
+            {
+                Ok(FeedbackSubmitOutcome::Submitted { item }) => {
+                    let delivery = match item.status {
+                        FeedbackStatus::Delivered | FeedbackStatus::Sent => {
+                            SessionMessageDelivery::Steered
+                        }
+                        FeedbackStatus::Pending => SessionMessageDelivery::QueuedFeedback,
+                        FeedbackStatus::Failed => {
+                            return SendSessionMessageOutcome::refused(
+                                target_session_id,
+                                "send_failed",
+                                item.delivery_error
+                                    .unwrap_or_else(|| "Mid-turn steering failed.".into()),
+                            );
+                        }
+                    };
+                    self.record_hop(target_session_id, next_hop).await;
+                    return SendSessionMessageOutcome::delivered(
+                        target_session_id,
+                        delivery,
+                        target_agent,
+                        target_title,
+                        next_hop,
+                        MAX_SESSION_MESSAGE_HOPS,
+                    );
+                }
+                Ok(FeedbackSubmitOutcome::Rerouted(reroute)) => {
+                    if let Some(handle) = reroute.handle {
+                        prompt_admission::release_prompt_handles(&[handle]);
+                    }
+                    // Turn ended mid-race: fall through to starting a new turn.
+                }
+                Ok(FeedbackSubmitOutcome::Denied(denial)) => {
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "denied",
+                        denial.reason,
+                    );
+                }
+                Err(AcpError::NoActiveTurn) => {
+                    // Turn ended mid-race: fall through to starting a new turn.
+                }
+                Err(AcpError::FeedbackDisabled) => {
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "target_busy",
+                        "Target session is busy and live steering/feedback is disabled.",
+                    );
+                }
+                Err(e) => {
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "send_failed",
+                        e.to_string(),
+                    );
+                }
+            }
+        }
+
+        // Idle send (or fall-through after a mid-race turn end).
+        let send_res = self
+            .manager
+            .send_prompt_linked_with_suffix(
+                &self.db,
+                conn_id,
+                vec![PromptInputBlock::Text { text: envelope }],
+                Some(folder_id),
+                Some(target_session_id),
+                None,
+                Vec::new(),
+                PromptSource::delegation(),
+            )
+            .await
+            .and_then(PromptSendOutcome::into_result);
+
+        match send_res {
+            Ok(_) => {
+                self.record_hop(target_session_id, next_hop).await;
+                SendSessionMessageOutcome::delivered(
+                    target_session_id,
+                    SessionMessageDelivery::StartedTurn,
+                    target_agent,
+                    target_title,
+                    next_hop,
+                    MAX_SESSION_MESSAGE_HOPS,
+                )
+            }
+            Err(e) => SendSessionMessageOutcome::refused(
+                target_session_id,
+                "send_failed",
+                e.to_string(),
+            ),
+        }
+    }
+}
+
+#[async_trait]
+impl SessionMessagingAccess for DbSessionMessaging {
+    async fn list_sessions(
+        &self,
+        caller_connection_id: &str,
+        query: ListSessionsQuery,
+    ) -> SessionListOutcome {
+        if !self.config.is_enabled().await {
+            return SessionListOutcome::refused("Session messaging is disabled in settings.");
+        }
+
+        let caller_conv_id = self.caller_conversation_id(caller_connection_id).await;
+        let live_map = self.manager.live_conversation_states().await;
+
+        let folders = match folder_service::list_all_folder_details(&self.db.conn).await {
+            Ok(list) => list,
+            Err(e) => {
+                return SessionListOutcome::refused(format!("Failed to list workspace folders: {e}"))
+            }
+        };
+        let folder_map: HashMap<i32, _> = folders.into_iter().map(|f| (f.id, f)).collect();
+
+        let folder_ids_filter = query.folder_path.as_deref().map(|raw| {
+            let needle = normalize_path_for_compare(raw);
+            folder_map
+                .values()
+                .filter(|f| normalize_path_for_compare(&f.path) == needle)
+                .map(|f| f.id)
+                .collect::<Vec<i32>>()
+        });
+        if let Some(ids) = &folder_ids_filter {
+            if ids.is_empty() {
+                return SessionListOutcome::ok(
+                    caller_conv_id,
+                    Vec::new(),
+                    Some("No workspace folder matches that path.".to_string()),
+                );
+            }
+        }
+
+        let live_ids: Vec<i32> = live_map.keys().copied().collect();
+        if query.active_only && live_ids.is_empty() {
+            return SessionListOutcome::ok(caller_conv_id, Vec::new(), None);
+        }
+
+        let mut stmt = conversation::Entity::find()
+            .filter(conversation::Column::DeletedAt.is_null())
+            .filter(conversation::Column::Kind.ne(ConversationKind::Personal))
+            .filter(conversation::Column::Kind.ne(ConversationKind::Loop));
+
+        if let Some(ids) = folder_ids_filter {
+            stmt = stmt.filter(conversation::Column::FolderId.is_in(ids));
+        }
+        if let Some(agent_type) = query.agent_type.as_deref() {
+            stmt = stmt.filter(conversation::Column::AgentType.eq(agent_type));
+        }
+        if query.active_only {
+            stmt = stmt.filter(conversation::Column::Id.is_in(live_ids));
+        }
+
+        let rows = match stmt
+            .order_by_desc(conversation::Column::UpdatedAt)
+            .order_by_desc(conversation::Column::Id)
+            .limit(u64::from(query.limit.max(1)))
+            .all(&self.db.conn)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                return SessionListOutcome::refused(format!("Failed to list sessions: {e}"))
+            }
+        };
+
+        let sessions = rows
+            .into_iter()
+            .map(|row| {
+                let folder = folder_map.get(&row.folder_id);
+                let live = live_map.get(&row.id);
+                let status = serde_json::to_value(&row.status)
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default();
+                SessionListItem {
+                    session_id: row.id,
+                    agent_type: row.agent_type,
+                    title: row.title.filter(|t| !t.trim().is_empty()),
+                    status,
+                    workspace_path: folder.map(|f| f.path.clone()),
+                    workspace_name: folder.map(|f| f.name.clone()),
+                    git_branch: row.git_branch,
+                    is_live: live.is_some(),
+                    turn_in_flight: live.is_some_and(|l| l.turn_in_flight),
+                    is_current: caller_conv_id == Some(row.id),
+                    parent_id: row.parent_id,
+                    updated_at: row.updated_at.to_rfc3339(),
+                }
+            })
+            .collect();
+
+        SessionListOutcome::ok(caller_conv_id, sessions, None)
+    }
+
+    async fn send_message(
+        &self,
+        caller_connection_id: &str,
+        target_session_id: i32,
+        message: String,
+    ) -> SendSessionMessageOutcome {
+        if !self.config.is_enabled().await {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "disabled",
+                "Session messaging is disabled in settings.",
+            );
+        }
+
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "invalid_message",
+                "Message cannot be empty.",
+            );
+        }
+        if trimmed.chars().count() > MAX_SESSION_MESSAGE_CHARS {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "message_too_long",
+                format!("Message exceeds {MAX_SESSION_MESSAGE_CHARS} characters."),
+            );
+        }
+
+        let caller_conv_id = self.caller_conversation_id(caller_connection_id).await;
+        if caller_conv_id == Some(target_session_id) {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "self_target",
+                "Cannot send a cross-session message to the current session.",
+            );
+        }
+
+        let target = match conversation_service::get_by_id(&self.db.conn, target_session_id).await {
+            Ok(row) => row,
+            Err(_) => {
+                return SendSessionMessageOutcome::refused(
+                    target_session_id,
+                    "not_found",
+                    format!("No session matches id {target_session_id}."),
+                );
+            }
+        };
+
+        if matches!(
+            target.kind,
+            ConversationKind::Personal | ConversationKind::Loop
+        ) {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "unsupported_session",
+                "Cannot send cross-session messages directly to this session kind.",
+            );
+        }
+
+        let live_map = self.manager.live_conversation_states().await;
+        let caller_latest_turn_is_human = caller_conv_id
+            .and_then(|cid| live_map.get(&cid))
+            .is_some_and(|brief| brief.latest_turn_is_human);
+
+        let next_hop = match self
+            .next_hop_for(caller_conv_id, caller_latest_turn_is_human)
+            .await
+        {
+            Ok(hop) => hop,
+            Err(current) => {
+                return SendSessionMessageOutcome::refused(
+                    target_session_id,
+                    "hop_limit_exceeded",
+                    format!(
+                        "Cross-session hop limit reached ({current}/{MAX_SESSION_MESSAGE_HOPS}). A human turn on the calling session resets the counter."
+                    ),
+                );
+            }
+        };
+
+        let (caller_agent, caller_title) = match caller_conv_id {
+            Some(cid) => match conversation_service::get_by_id(&self.db.conn, cid).await {
+                Ok(row) => (Some(agent_type_str(row.agent_type)), row.title),
+                Err(_) => (None, None),
+            },
+            None => (None, None),
+        };
+
+        let envelope = format_message_envelope(
+            caller_conv_id,
+            caller_agent.as_deref(),
+            caller_title.as_deref(),
+            trimmed,
+        );
+
+        let target_agent = Some(agent_type_str(target.agent_type));
+        let target_title = target.title.clone().filter(|t| !t.trim().is_empty());
+
+        if let Some(conn_id) = self
+            .manager
+            .find_connection_by_conversation_id(target_session_id)
+            .await
+        {
+            return self
+                .deliver_to_live(&conn_id, &target, envelope, next_hop)
+                .await;
+        }
+
+        // Target is offline — wake it from its stored `external_id`.
+        let Some(external_id) = target.external_id.clone().filter(|id| !id.trim().is_empty()) else {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "not_resumable",
+                "Target session is offline and has no stored agent session id to resume.",
+            );
+        };
+
+        if self.is_agent_disabled(target.agent_type).await {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "agent_disabled",
+                format!(
+                    "Target agent '{}' is disabled in settings.",
+                    agent_type_str(target.agent_type)
+                ),
+            );
+        }
+
+        let Some(folder) = folder_service::get_folder_by_id(&self.db.conn, target.folder_id)
+            .await
+            .ok()
+            .flatten()
+        else {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "folder_not_found",
+                "Target session's workspace folder no longer exists.",
+            );
+        };
+
+        let Some((emitter, owner_window)) = self
+            .manager
+            .parent_spawn_context(caller_connection_id)
+            .await
+        else {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "caller_not_found",
+                "Calling connection is no longer active.",
+            );
+        };
+
+        let runtime_env = match crate::commands::acp::build_session_runtime_env(
+            &self.db,
+            target.agent_type,
+            Some(&external_id),
+            self.data_dir.as_path(),
+        )
+        .await
+        {
+            Ok(env) => env,
+            Err(e) => {
+                return SendSessionMessageOutcome::refused(
+                    target_session_id,
+                    "spawn_failed",
+                    e.to_string(),
+                );
+            }
+        };
+
+        let outcome = match self
+            .manager
+            .spawn_agent_with_outcome(
+                LaunchPurpose::Session,
+                target.agent_type,
+                Some(folder.path),
+                Some(external_id),
+                runtime_env,
+                owner_window,
+                emitter,
+                None,
+                BTreeMap::new(),
+            )
+            .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                return SendSessionMessageOutcome::refused(
+                    target_session_id,
+                    "spawn_failed",
+                    e.to_string(),
+                );
+            }
+        };
+
+        if outcome.reused {
+            return self
+                .deliver_to_live(&outcome.connection_id, &target, envelope, next_hop)
+                .await;
+        }
+
+        let send_res = self
+            .manager
+            .send_prompt_linked_with_suffix(
+                &self.db,
+                &outcome.connection_id,
+                vec![PromptInputBlock::Text { text: envelope }],
+                Some(target.folder_id),
+                Some(target_session_id),
+                None,
+                Vec::new(),
+                PromptSource::delegation(),
+            )
+            .await
+            .and_then(PromptSendOutcome::into_result);
+
+        match send_res {
+            Ok(_) => {
+                self.record_hop(target_session_id, next_hop).await;
+                SendSessionMessageOutcome::delivered(
+                    target_session_id,
+                    SessionMessageDelivery::ResumedAndStarted,
+                    target_agent,
+                    target_title,
+                    next_hop,
+                    MAX_SESSION_MESSAGE_HOPS,
+                )
+            }
+            Err(e) => {
+                // Only disconnect a connection we freshly spawned — never a reused one.
+                let _ = self.manager.disconnect(&outcome.connection_id).await;
+                SendSessionMessageOutcome::refused(
+                    target_session_id,
+                    "send_failed",
+                    e.to_string(),
+                )
+            }
+        }
+    }
+}
+
+fn compute_next_hop(
+    hops: &HashMap<i32, HopRecord>,
+    caller_conv_id: Option<i32>,
+    caller_latest_turn_is_human: bool,
+    now: Instant,
+) -> Result<u32, u32> {
+    let caller_hop = if caller_latest_turn_is_human {
+        0
+    } else {
+        caller_conv_id
+            .and_then(|cid| hops.get(&cid))
+            .filter(|rec| rec.expires_at > now)
+            .map(|rec| rec.hop)
+            .unwrap_or(0)
+    };
+    let next = caller_hop + 1;
+    if next > MAX_SESSION_MESSAGE_HOPS {
+        Err(caller_hop)
+    } else {
+        Ok(next)
+    }
+}
+
+fn format_message_envelope(
+    caller_conv_id: Option<i32>,
+    caller_agent: Option<&str>,
+    caller_title: Option<&str>,
+    body: &str,
+) -> String {
+    match caller_conv_id {
+        Some(cid) => {
+            let title = caller_title
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| truncate_chars(t, HEADER_TITLE_MAX_CHARS));
+            let meta = match (caller_agent.filter(|a| !a.is_empty()), title) {
+                (Some(a), Some(t)) => format!(" ({a} · {t})"),
+                (Some(a), None) => format!(" ({a})"),
+                (None, Some(t)) => format!(" ({t})"),
+                (None, None) => String::new(),
+            };
+            format!(
+                "{SESSION_MESSAGE_HEADER_PREFIX}{cid}{meta}]\n{body}\n\n(Reply to session #{cid} via send_session_message if a response is needed.)"
+            )
+        }
+        None => format!("{SESSION_MESSAGE_HEADER_PREFIX}unknown]\n{body}"),
+    }
+}
+
+fn normalize_path_for_compare(raw: &str) -> String {
+    let normalized = raw.trim().replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    let base = if trimmed.is_empty() { "/" } else { trimmed };
+    if cfg!(windows) {
+        base.to_ascii_lowercase()
+    } else {
+        base.to_string()
+    }
+}
+
+fn agent_type_str(at: AgentType) -> String {
+    serde_json::to_value(at)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default()
+}
+
+fn truncate_chars(s: &str, cap: usize) -> String {
+    if s.chars().count() <= cap {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(cap).collect();
+    out.push('…');
+    out
+}
+
+// ===========================================================================
+// Settings persistence — `session_messaging.enabled` (default ON). Mirrors
+// `crate::commands::session_info`.
+// ===========================================================================
+
+pub const KEY_SESSION_MESSAGING_ENABLED: &str = "session_messaging.enabled";
+
+/// On by default (`enabled: true`). Users can turn cross-session messaging off
+/// in Collaboration settings or the status-bar popover; the flag is re-checked
+/// dynamically on every tool call.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionMessagingSettings {
+    pub enabled: bool,
+}
+
+impl Default for SessionMessagingSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl SessionMessagingSettings {
+    fn into_runtime_config(self) -> SessionMessagingConfig {
+        SessionMessagingConfig {
+            enabled: self.enabled,
+        }
+    }
+}
+
+pub async fn load_session_messaging_settings(conn: &DatabaseConnection) -> SessionMessagingSettings {
+    let mut settings = SessionMessagingSettings::default();
+    if let Ok(Some(raw)) =
+        app_metadata_service::get_value(conn, KEY_SESSION_MESSAGING_ENABLED).await
+    {
+        if let Ok(v) = raw.parse::<bool>() {
+            settings.enabled = v;
+        }
+    }
+    settings
+}
+
+pub async fn apply_persisted_session_messaging_config(
+    conn: &DatabaseConnection,
+    config: &SessionMessagingRuntimeConfig,
+) {
+    let settings = load_session_messaging_settings(conn).await;
+    config.set(settings.into_runtime_config()).await;
+}
+
+pub async fn set_session_messaging_settings_core(
+    conn: &DatabaseConnection,
+    config: &SessionMessagingRuntimeConfig,
+    emitter: &EventEmitter,
+    desired: SessionMessagingSettings,
+) -> Result<SessionMessagingSettings, AppCommandError> {
+    app_metadata_service::upsert_value(
+        conn,
+        KEY_SESSION_MESSAGING_ENABLED,
+        &desired.enabled.to_string(),
+    )
+    .await
+    .map_err(AppCommandError::from)?;
+    config.set(desired.clone().into_runtime_config()).await;
+    emit_event(emitter, SESSION_MESSAGING_SETTINGS_CHANGED_EVENT, &desired);
+    Ok(desired)
+}
+
+// -------- Tauri commands -----------------------------------------------------
+
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn get_session_messaging_settings(
+    #[cfg(feature = "tauri-runtime")] db: tauri::State<'_, crate::db::AppDatabase>,
+) -> Result<SessionMessagingSettings, AppCommandError> {
+    #[cfg(feature = "tauri-runtime")]
+    {
+        Ok(load_session_messaging_settings(&db.conn).await)
+    }
+    #[cfg(not(feature = "tauri-runtime"))]
+    {
+        Err(AppCommandError::configuration_invalid("tauri-only command"))
+    }
+}
+
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn set_session_messaging_settings(
+    #[cfg(feature = "tauri-runtime")] app: tauri::AppHandle,
+    #[cfg(feature = "tauri-runtime")] db: tauri::State<'_, crate::db::AppDatabase>,
+    #[cfg(feature = "tauri-runtime")] config: tauri::State<'_, SessionMessagingRuntimeConfig>,
+    settings: SessionMessagingSettings,
+) -> Result<SessionMessagingSettings, AppCommandError> {
+    #[cfg(feature = "tauri-runtime")]
+    {
+        let emitter = EventEmitter::from_app(&app);
+        set_session_messaging_settings_core(&db.conn, &config, &emitter, settings).await
+    }
+    #[cfg(not(feature = "tauri-runtime"))]
+    {
+        let _ = settings;
+        Err(AppCommandError::configuration_invalid("tauri-only command"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn settings_default_on_and_round_trip() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        assert!(load_session_messaging_settings(&db.conn).await.enabled);
+
+        let config = SessionMessagingRuntimeConfig::new();
+        set_session_messaging_settings_core(
+            &db.conn,
+            &config,
+            &EventEmitter::Noop,
+            SessionMessagingSettings { enabled: false },
+        )
+        .await
+        .unwrap();
+        assert!(!load_session_messaging_settings(&db.conn).await.enabled);
+        assert!(!config.is_enabled().await);
+    }
+
+    #[test]
+    fn hop_counter_enforces_limit_and_resets_on_human_turn_or_expiry() {
+        let now = Instant::now();
+        let mut hops = HashMap::new();
+        assert_eq!(compute_next_hop(&hops, Some(1), false, now), Ok(1));
+
+        hops.insert(
+            1,
+            HopRecord {
+                hop: MAX_SESSION_MESSAGE_HOPS,
+                expires_at: now + Duration::from_secs(60),
+            },
+        );
+        assert_eq!(
+            compute_next_hop(&hops, Some(1), false, now),
+            Err(MAX_SESSION_MESSAGE_HOPS)
+        );
+        // Human turn resets hop counter.
+        assert_eq!(compute_next_hop(&hops, Some(1), true, now), Ok(1));
+        // Expired TTL resets hop counter.
+        assert_eq!(
+            compute_next_hop(&hops, Some(1), false, now + Duration::from_secs(120)),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn message_envelope_includes_prefix_and_reply_hint() {
+        let env = format_message_envelope(Some(12), Some("antigravity"), Some("Main chat"), "hi");
+        assert!(env.starts_with(SESSION_MESSAGE_HEADER_PREFIX));
+        assert!(env.contains("12 (antigravity · Main chat)"));
+        assert!(env.contains("hi"));
+        assert!(env.contains("Reply to session #12 via send_session_message"));
+
+        let anon = format_message_envelope(None, None, None, "hi");
+        assert!(anon.starts_with(SESSION_MESSAGE_HEADER_PREFIX));
+        assert!(anon.contains("unknown]"));
+    }
+
+    #[tokio::test]
+    async fn disabled_and_not_found_and_empty_messages_are_refused() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let manager = Arc::new(ConnectionManager::new());
+        let config = SessionMessagingRuntimeConfig::new();
+        let messaging = DbSessionMessaging::new(
+            Arc::new(AppDatabase {
+                conn: db.conn.clone(),
+            }),
+            manager,
+            PathBuf::from("/tmp"),
+            config.clone(),
+        );
+
+        let list_off = messaging
+            .list_sessions("missing", ListSessionsQuery::default())
+            .await;
+        assert!(!list_off.ok);
+
+        let send_off = messaging.send_message("missing", 1, "hi".into()).await;
+        assert!(!send_off.ok);
+        assert_eq!(send_off.error_code.as_deref(), Some("disabled"));
+
+        config.set(SessionMessagingConfig { enabled: true }).await;
+
+        let empty = messaging.send_message("missing", 1, "   ".into()).await;
+        assert!(!empty.ok);
+        assert_eq!(empty.error_code.as_deref(), Some("invalid_message"));
+
+        let missing = messaging.send_message("missing", 999_999, "hi".into()).await;
+        assert!(!missing.ok);
+        assert_eq!(missing.error_code.as_deref(), Some("not_found"));
+    }
+}

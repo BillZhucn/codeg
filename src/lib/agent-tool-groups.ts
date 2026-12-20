@@ -7,6 +7,7 @@ import {
   ListTodo,
   MessageSquare,
   MessageSquarePlus,
+  MessagesSquare,
   Monitor,
   type LucideIcon,
 } from "lucide-react"
@@ -40,6 +41,7 @@ type AgentToolCopy =
   | "feedback"
   | "ask"
   | "sessions"
+  | "sessionMessaging"
   | "browser"
   | "browserEval"
   | "computer"
@@ -95,6 +97,12 @@ export const AGENT_TOOL_GROUPS: Record<
     short: "sessions.short",
     hint: "sessions.hint",
     icon: MessageSquare,
+  },
+  session_messaging: {
+    label: "sessionMessaging.label",
+    short: "sessionMessaging.short",
+    hint: "sessionMessaging.hint",
+    icon: MessagesSquare,
   },
   browser: {
     label: "browser.label",

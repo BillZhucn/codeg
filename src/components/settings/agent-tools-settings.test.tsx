@@ -9,6 +9,8 @@ vi.mock("@/lib/api", () => ({
   setQuestionSettings: vi.fn(),
   getSessionInfoSettings: vi.fn(),
   setSessionInfoSettings: vi.fn(),
+  getSessionMessagingSettings: vi.fn(),
+  setSessionMessagingSettings: vi.fn(),
   getBrowserToolsSettings: vi.fn(),
   setBrowserToolsSettings: vi.fn(),
   getChatAuthoringSettings: vi.fn(),
@@ -54,11 +56,13 @@ import {
   getFeedbackSettings,
   getQuestionSettings,
   getSessionInfoSettings,
+  getSessionMessagingSettings,
   setBrowserToolsSettings,
   setChatAuthoringSettings,
   setFeedbackSettings,
   setQuestionSettings,
   setSessionInfoSettings,
+  setSessionMessagingSettings,
 } from "@/lib/api"
 import { primeFeedbackEnabled } from "@/hooks/use-feedback-enabled"
 import {
@@ -72,6 +76,8 @@ const mockGetQuestion = vi.mocked(getQuestionSettings)
 const mockSetQuestion = vi.mocked(setQuestionSettings)
 const mockGetSessionInfo = vi.mocked(getSessionInfoSettings)
 const mockSetSessionInfo = vi.mocked(setSessionInfoSettings)
+const mockGetSessionMessaging = vi.mocked(getSessionMessagingSettings)
+const mockSetSessionMessaging = vi.mocked(setSessionMessagingSettings)
 const mockGetBrowser = vi.mocked(getBrowserToolsSettings)
 const mockSetBrowser = vi.mocked(setBrowserToolsSettings)
 const mockGetChat = vi.mocked(getChatAuthoringSettings)
@@ -84,6 +90,7 @@ const LABELS = {
   feedback: "Live Feedback (Steering)",
   question: "Ask user question",
   sessionInfo: "Get session info",
+  sessionMessaging: "Cross-session messaging",
   browserTools: "Read and drive the built-in browser",
   browserEval: "Run code in the built-in browser",
   computer: "See and use your desktop's windows",
@@ -119,6 +126,7 @@ function primeBackend(
     feedback?: boolean
     question?: boolean
     sessionInfo?: boolean
+    sessionMessaging?: boolean
     browserTools?: boolean
     browserEval?: boolean
     computer?: boolean
@@ -130,6 +138,7 @@ function primeBackend(
     feedback = true,
     question = true,
     sessionInfo = true,
+    sessionMessaging = true,
     browserTools = false,
     browserEval = false,
     computer = false,
@@ -139,6 +148,7 @@ function primeBackend(
   mockGetFeedback.mockResolvedValue({ enabled: feedback })
   mockGetQuestion.mockResolvedValue({ enabled: question })
   mockGetSessionInfo.mockResolvedValue({ enabled: sessionInfo })
+  mockGetSessionMessaging.mockResolvedValue({ enabled: sessionMessaging })
   mockGetBrowser.mockResolvedValue({
     enabled: browserTools,
     eval: browserEval,
@@ -150,6 +160,7 @@ function primeBackend(
   mockSetFeedback.mockImplementation(async (next) => next)
   mockSetQuestion.mockImplementation(async (next) => next)
   mockSetSessionInfo.mockImplementation(async (next) => next)
+  mockSetSessionMessaging.mockImplementation(async (next) => next)
   mockSetBrowser.mockImplementation(async (next) => next)
   mockSetChat.mockImplementation(async (next) => next)
   // The computer record carries two more settings this panel never edits;
