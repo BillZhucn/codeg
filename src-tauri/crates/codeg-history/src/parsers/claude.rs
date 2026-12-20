@@ -1489,6 +1489,7 @@ fn clear_rollover_head_cache(
 
 struct ClearRolloverHeadScan {
     found: Option<DateTime<Utc>>,
+    #[cfg_attr(unix, allow(dead_code))]
     verified_key: Option<(u64, Option<std::time::SystemTime>)>,
 }
 
@@ -3109,13 +3110,13 @@ fn validate_claude_cache_meta(primary_path: &Path, meta: &ClaudeCacheMeta) -> bo
 impl ClaudeParser {
     fn parse_conversation_detail(
         &self,
-        path: &PathBuf,
+        path: &Path,
         conversation_id: &str,
     ) -> Result<ConversationDetail, ParseError> {
         #[cfg(not(unix))]
         let cache_key = detail_cache::DetailCacheKey {
             agent_type: AgentType::ClaudeCode,
-            primary_path: path.clone(),
+            primary_path: path.to_path_buf(),
             conversation_id: conversation_id.to_string(),
             variant: 0,
             scope_key: self.base_dir.clone(),
@@ -3202,7 +3203,7 @@ impl ClaudeParser {
         #[cfg(unix)]
         let _ = rewind_state;
         let rewound = super::claude_rewind::rewound_lines(&lines, pending_drop.as_deref());
-        let mut acc = ClaudeRecordAccumulator::new(path.clone());
+        let mut acc = ClaudeRecordAccumulator::new(path.to_path_buf());
         for (idx, line) in lines.iter().enumerate() {
             if rewound.as_ref().is_some_and(|mask| mask[idx]) {
                 continue;
@@ -4367,6 +4368,7 @@ pub(crate) fn parse_subagent_transcript_checked(
     }
 }
 
+#[allow(clippy::ptr_arg)]
 pub fn parse_subagent_tool_calls(path: &PathBuf) -> SubagentTranscript {
     match parse_subagent_transcript_checked(path) {
         Ok((transcript, _)) => transcript,
@@ -4408,7 +4410,7 @@ fn parse_subagent_lines<R: BufRead>(mut reader: R) -> Result<SubagentTranscript,
         if line.trim().is_empty() {
             continue;
         }
-        let value: serde_json::Value = match serde_json::from_str(&line) {
+        let value: serde_json::Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => continue,
         };

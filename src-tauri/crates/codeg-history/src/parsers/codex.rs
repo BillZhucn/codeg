@@ -753,7 +753,7 @@ fn read_compact_attribution_file(
 
     let mut reader = BufReader::new(file);
     let mut line_buf = Vec::new();
-    let mut feed_trimmed = |line: &str,
+    let feed_trimmed = |line: &str,
                             r_idx: usize,
                             spec: (usize, u64),
                             window: &[String],
@@ -1042,14 +1042,9 @@ enum PhaseAEdgeOutcome {
     Parsed {
         parent: String,
         child: String,
-        path: PathBuf,
         rollout: std::sync::Arc<CodexChildRollout>,
     },
-    FailedMandatory {
-        parent: String,
-        child: String,
-        path: PathBuf,
-    },
+    FailedMandatory,
 }
 
 #[cfg(unix)]
@@ -1504,7 +1499,7 @@ impl CodexParser {
     }
 
     /// Fold what this thread's sub-agents spent into its turns.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[allow(dead_code)]
     fn attribute_subagent_usage(
         &self,
         turns: &mut [MessageTurn],
@@ -1807,7 +1802,6 @@ impl CodexParser {
                     outcomes.push(PhaseAEdgeOutcome::Parsed {
                         parent: parent.clone(),
                         child: child.clone(),
-                        path: path.clone(),
                         rollout: rollout.clone(),
                     });
                     if rollout.parent.as_deref() == Some(parent.as_str()) {
@@ -1821,11 +1815,7 @@ impl CodexParser {
                     }
                 }
                 Err(_) => {
-                    outcomes.push(PhaseAEdgeOutcome::FailedMandatory {
-                        parent,
-                        child,
-                        path: path.clone(),
-                    });
+                    outcomes.push(PhaseAEdgeOutcome::FailedMandatory);
                 }
             }
         }
@@ -1906,12 +1896,11 @@ impl CodexParser {
 
         for outcome in phase_b.outcomes {
             match outcome {
-                PhaseAEdgeOutcome::FailedMandatory { .. } => {}
+                PhaseAEdgeOutcome::FailedMandatory => {}
                 PhaseAEdgeOutcome::Parsed {
                     parent,
                     child,
                     rollout,
-                    ..
                 } => {
                     if attr_seen.contains(&child) {
                         continue;
@@ -5961,6 +5950,7 @@ impl CodexParser {
         })
     }
 
+    #[allow(dead_code)]
     fn parse_conversation_detail(
         &self,
         path: &Path,
@@ -12182,6 +12172,22 @@ mod tests {
     }
 
     use std::collections::HashMap;
+    #[cfg(unix)]
+    use std::collections::BTreeSet;
+
+    use super::{
+        CompactEventKind, evaluate_compact_chain, read_compact_attribution_file,
+        scan_rollout_snapshot,
+    };
+    #[cfg(not(unix))]
+    use super::parse_codex_subagent_stats_tracked_win;
+    #[cfg(unix)]
+    use super::{
+        CodexChildRollout, UNIX_REPAIR_OVERFLOW_MAX_ENTRIES, UnixCachedChildSnapshot,
+        UnixChildCacheEntry, read_unix_stat_retry_once, unix_child_cache,
+        unix_repair_overflow_cache,
+    };
+    use crate::parsers::detail_cache;
 
     use super::extract_codex_title_candidate;
     use super::extract_context_window_used_tokens_from_token_count_info;
@@ -23117,8 +23123,6 @@ mod tests {
 
         let snap = scan_rollout_snapshot(dir.path());
         assert!(snap.complete);
-        let mut ordered = vec![p1.clone(), p2.clone()];
-        ordered.sort();
         // Verify all 3 tie-breakers:
         // - by_rollout_id: FIRST-MATCH
         // - current_last_max: LAST-MAX

@@ -2158,13 +2158,11 @@ fn resolve_patch_text_tracked_win(
     while i < lines.len() {
         let line = lines[i];
 
-        if line.starts_with("*** Update File: ") || line.starts_with("*** Add File: ") {
-            let marker_end = if line.starts_with("*** Update File: ") {
-                17
-            } else {
-                14
-            };
-            let path = line[marker_end..].trim();
+        if let Some(rest) = line
+            .strip_prefix("*** Update File: ")
+            .or_else(|| line.strip_prefix("*** Add File: "))
+        {
+            let path = rest.trim();
             current_file_path = Some(path.to_string());
             file_lines = load_file_lines_tracked_win(path, cwd, lru, deps);
             output.push_str(line);
@@ -3088,6 +3086,10 @@ mod tests {
         path_eq_for_matching, subagent_transcript_paths, title_from_user_text,
     };
     use crate::models::{MessageTurn, SessionStats, TurnRole, TurnUsage};
+    #[cfg(not(unix))]
+    use super::{detail_cache, resolve_patch_line_numbers_tracking};
+    #[cfg(not(unix))]
+    use crate::models::ContentBlock;
 
     #[test]
     fn folded_spend_rides_the_turn_speaking_then_matched_by_time_not_order() {
@@ -3693,7 +3695,7 @@ mod tests {
             "*** Update File: {}\n@@\n line-0300-abcdefgh\n-line-0301-abcdefgh\n+line-0301-replaced\n",
             target.display()
         );
-        let mut turns = vec![MessageTurn {
+        let mut turns = [MessageTurn {
             id: "t1".to_string(),
             role: TurnRole::Assistant,
             blocks: vec![ContentBlock::ToolUse {

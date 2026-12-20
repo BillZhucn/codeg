@@ -610,6 +610,9 @@ pub(crate) mod test_hooks {
         }
     }
 
+    pub(crate) type AfterOpenHook = Box<dyn FnOnce()>;
+    pub(crate) type BeforeOpenOutcome = (io::Result<()>, Option<AfterOpenHook>);
+
     #[derive(Default)]
     struct HookState {
         counters: IoCounters,
@@ -618,7 +621,7 @@ pub(crate) mod test_hooks {
         fault_steps: HashMap<(PathBuf, FaultOpKey), HashMap<usize, io::ErrorKind>>,
         attempt_counts: HashMap<(PathBuf, FaultOpKey), usize>,
         /// Optional callback invoked right after a file open (e.g. atomic rename tests).
-        after_open_hooks: HashMap<(PathBuf, usize), Box<dyn FnOnce()>>,
+        after_open_hooks: HashMap<(PathBuf, usize), AfterOpenHook>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -777,7 +780,7 @@ pub(crate) mod test_hooks {
         })
     }
 
-    pub(crate) fn before_open(path: &Path, explicit_tag: Option<ReaderTag>) -> (io::Result<()>, Option<Box<dyn FnOnce()>>) {
+    pub(crate) fn before_open(path: &Path, explicit_tag: Option<ReaderTag>) -> BeforeOpenOutcome {
         STATE.with(|s| {
             let mut borrow = s.borrow_mut();
             let Some(st) = borrow.as_mut() else {
@@ -1206,7 +1209,7 @@ mod tests {
     fn exact_content_token_catches_interior_rewrite_above_8kib_with_same_size_and_mtime() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("patch-target.txt");
-        let mut content = vec![b'a'; 16 * 1024];
+        let mut content = [b'a'; 16 * 1024];
         let sentinel_time =
             SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         std::fs::write(&path, &content).unwrap();
@@ -1302,6 +1305,7 @@ mod tests {
                         tool_use_id: Some("tu1".to_string()),
                         output_preview: None,
                         is_error: false,
+                        exit_code: None,
                         agent_stats,
                         images: Vec::new(),
                     }],
@@ -1346,7 +1350,7 @@ mod tests {
     fn read_mutable_bytes_enforces_max_bytes_before_reading() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("oversized.bin");
-        std::fs::write(&path, vec![b'x'; 2048]).unwrap();
+        std::fs::write(&path, [b'x'; 2048]).unwrap();
         let read = read_mutable_bytes(&path, 1024).expect("returns Oversized cleanly");
         assert!(matches!(read, MutableRead::Oversized(ref bytes) if bytes.is_empty()));
     }

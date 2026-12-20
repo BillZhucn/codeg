@@ -200,6 +200,7 @@ pub(crate) fn pending_rewind_drop_with_hash(
 /// id>/`, beside the session's `subagents/`). `None` when there is no file or
 /// it does not parse — which is also how claude-agent-acp treats a point it
 /// cannot use for reading, bar the load it then fails.
+#[allow(dead_code)]
 pub fn pending_rewind_drop(path: &Path) -> Option<String> {
     match pending_rewind_drop_with_hash(path) {
         Ok(PendingRewindOutcome::Present { dropped_id, .. }) => dropped_id,

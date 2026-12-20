@@ -67,7 +67,9 @@ pub(super) struct ReadTxOutcome<T> {
     pub value: Option<T>,
     #[allow(dead_code)]
     pub physical_open_attempts: usize,
+    #[cfg_attr(unix, allow(dead_code))]
     pub had_open_or_probe_failure: bool,
+    #[cfg_attr(unix, allow(dead_code))]
     pub tx_completed: bool,
 }
 
@@ -366,6 +368,7 @@ pub(super) fn header_fingerprint(db_path: &Path) -> Option<SqliteHeaderFingerpri
 /// Boundary documented for Windows: an in-place rewrite whose `db_size`,
 /// `db_mtime`, `change_counter`, `version_valid_for`, and WAL/SHM fingerprints
 /// are all bit-for-bit identical is indistinguishable without reading all DB pages.
+#[cfg_attr(unix, allow(dead_code))]
 pub(super) fn strict_header_fingerprint(
     db_path: &Path,
 ) -> super::detail_cache::DependencyState<SqliteHeaderFingerprint> {

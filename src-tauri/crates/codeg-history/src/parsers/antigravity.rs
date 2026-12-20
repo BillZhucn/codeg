@@ -11341,9 +11341,11 @@ mod tests {
         .unwrap();
         let workspace_dir = dir.path().join("workspace");
         std::fs::create_dir_all(&workspace_dir).unwrap();
-        let workspace_uri = url::Url::from_file_path(&workspace_dir).unwrap().to_string();
-        let workspace_uris_json = serde_json::to_string(&vec![workspace_uri]).unwrap();
-        let expected_cwd = workspace_dir.to_string_lossy().into_owned();
+        let workspace_uri = url::Url::from_directory_path(&workspace_dir)
+            .unwrap()
+            .to_string();
+        let expected_cwd = file_uri_to_path(&workspace_uri).unwrap();
+        let workspace_uris_json = serde_json::to_string(&[&workspace_uri]).unwrap();
         conn.execute(
             "INSERT INTO conversation_summaries VALUES ('c1', ?1, 'Live Title')",
             [&workspace_uris_json],
