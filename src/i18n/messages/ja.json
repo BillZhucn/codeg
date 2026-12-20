@@ -218,6 +218,8 @@
       "imageBlur": "画像のぼかし",
       "panelOpacity": "パネルの不透明度",
       "panelOpacityHint": "サイドバー・パネル・タブバーの不透明度です。低いほど画像が透けて見えます。",
+      "panelBlur": "パネルのすりガラスぼかし",
+      "panelBlurHint": "半透明パネルに背景ぼかしを適用します。オフにすると色味を保ったまま GPU 負荷を抑えられます。",
       "errorTooLarge": "画像が大きすぎます（最大 64 MB）。",
       "errorUnsupportedFormat": "対応していない画像形式です。PNG・JPEG・WebP・GIF から選んでください。",
       "errorUploadFailed": "背景画像の設定に失敗しました。",

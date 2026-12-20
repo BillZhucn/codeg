@@ -34,6 +34,7 @@ import {
 import { FolderAliasLabel } from "@/components/conversations/folder-alias-label"
 import { FolderOptionItem } from "@/components/shared/folder-select"
 import { BranchDropdown } from "@/components/layout/branch-dropdown"
+import type { FolderDetail } from "@/lib/types"
 
 interface ConversationContextBarProps {
   extraContent?: React.ReactNode
@@ -108,6 +109,8 @@ ConversationContextBar.displayName = "ConversationContextBar"
 // beside it here — on desktop it lives in the bottom status bar.
 // ============================================================================
 
+const EMPTY_FOLDERS: FolderDetail[] = []
+
 interface ConversationHeaderFolderPickerProps {
   tabId?: string | null
 }
@@ -117,31 +120,20 @@ export const ConversationHeaderFolderPicker = memo(
     tabId,
   }: ConversationHeaderFolderPickerProps) {
     const t = useTranslations("Folder.conversationContextBar")
-    const tabs = useTabStore((s) => s.tabs)
-    const activeTabId = useTabStore((s) => s.activeTabId)
+    const ownTab = useTabStore((s) => {
+      const lookupId = tabId ?? s.activeTabId
+      return s.tabs.find((x) => x.id === lookupId) ?? null
+    })
     const { openNewConversationTab, openChatModeTab } = useTabActions()
-    const folders = useAppWorkspaceStore((s) => s.folders)
-    const allFolders = useAppWorkspaceStore((s) => s.allFolders)
-
-    const ownTab = useMemo(() => {
-      const lookupId = tabId ?? activeTabId
-      return tabs.find((x) => x.id === lookupId) ?? null
-    }, [tabs, tabId, activeTabId])
-
-    const ownFolder = useMemo(
-      () =>
-        ownTab
-          ? (allFolders.find((f) => f.id === ownTab.folderId) ?? null)
-          : null,
-      [ownTab, allFolders]
+    const ownFolder = useAppWorkspaceStore((s) =>
+      ownTab
+        ? (s.allFolders.find((f) => f.id === ownTab.folderId) ?? null)
+        : null
     )
-
-    // Only top-level repos are switchable here; worktree folders are reached
-    // via the branch picker, and hidden chat folders are a per-conversation
-    // implementation detail, so both are excluded from the list.
-    const topLevelFolders = useMemo(
-      () => excludeChatFolders(filterTopLevelFolders(folders)),
-      [folders]
+    const parentFolder = useAppWorkspaceStore((s) =>
+      ownFolder?.parent_id != null
+        ? (s.allFolders.find((f) => f.id === ownFolder.parent_id) ?? null)
+        : null
     )
 
     if (!ownTab) return null
@@ -158,12 +150,10 @@ export const ConversationHeaderFolderPicker = memo(
     const pickerSelectedId =
       isChatMode || !ownFolder ? -1 : resolvePickerSelectedFolderId(ownFolder)
     const displayFolder =
-      isChatMode || !ownFolder
-        ? null
-        : (allFolders.find((f) => f.id === pickerSelectedId) ?? ownFolder)
+      isChatMode || !ownFolder ? null : (parentFolder ?? ownFolder)
     const displayFolderName = isChatMode
       ? t("chatModeLabel")
-      : resolveFolderDisplayName(ownFolder!, allFolders)
+      : resolveFolderDisplayName(ownFolder!, parentFolder ? [parentFolder] : [])
     const displayFolderAlias = displayFolder?.alias ?? null
     // The full `alias [ name ]` also goes in the tooltip for the truncated case.
     const titleFolderName = displayFolder
@@ -173,18 +163,21 @@ export const ConversationHeaderFolderPicker = memo(
     // The header folder is a static, un-themed breadcrumb: folder (and chat-mode)
     // switching now lives in the below-composer picker row, so even a new
     // conversation draft shows a plain label here — never a popover trigger,
-    // never the theme color.
+    // never the theme color. Because editable is always false, we skip
+    // subscribing to `s.folders` and pass `EMPTY_FOLDERS`.
     return (
       <FolderPicker
         variant="header"
-        folders={topLevelFolders}
+        folders={EMPTY_FOLDERS}
         currentFolderId={pickerSelectedId}
         currentFolderName={displayFolderName}
         alias={displayFolderAlias}
         title={`${t("folderTitle")}: ${titleFolderName}`}
         editable={false}
         onSelect={async (folderId) => {
-          const target = folders.find((f) => f.id === folderId)
+          const target = useAppWorkspaceStore
+            .getState()
+            .folders.find((f) => f.id === folderId)
           if (!target) return
           try {
             // Route through openNewConversationTab so the target folder's saved
@@ -272,28 +265,29 @@ export const ConversationFolderBranchPicker = memo(
     override,
   }: ConversationFolderBranchPickerProps) {
     const t = useTranslations("Folder.conversationContextBar")
-    const tabs = useTabStore((s) => s.tabs)
-    const activeTabId = useTabStore((s) => s.activeTabId)
-    const { openNewConversationTab, openChatModeTab } = useTabActions()
-    const folders = useAppWorkspaceStore((s) => s.folders)
-    const allFolders = useAppWorkspaceStore((s) => s.allFolders)
-
-    const ownTab = useMemo(() => {
+    const ownTab = useTabStore((s) => {
       if (override) return null
-      const lookupId = tabId ?? activeTabId
-      return tabs.find((x) => x.id === lookupId) ?? null
-    }, [override, tabs, tabId, activeTabId])
-
-    const ownFolder = useMemo(() => {
-      if (override) {
-        return override.folderId != null
-          ? (allFolders.find((f) => f.id === override.folderId) ?? null)
-          : null
-      }
-      return ownTab
-        ? (allFolders.find((f) => f.id === ownTab.folderId) ?? null)
+      const lookupId = tabId ?? s.activeTabId
+      return s.tabs.find((x) => x.id === lookupId) ?? null
+    })
+    const { openNewConversationTab, openChatModeTab } = useTabActions()
+    const targetFolderId = override ? override.folderId : ownTab?.folderId
+    const ownFolder = useAppWorkspaceStore((s) =>
+      targetFolderId != null
+        ? (s.allFolders.find((f) => f.id === targetFolderId) ?? null)
         : null
-    }, [override, ownTab, allFolders])
+    )
+    const parentFolder = useAppWorkspaceStore((s) =>
+      ownFolder?.parent_id != null
+        ? (s.allFolders.find((f) => f.id === ownFolder.parent_id) ?? null)
+        : null
+    )
+    const isNewConversation = override
+      ? override.editable
+      : ownTab?.conversationId == null
+    const folders = useAppWorkspaceStore((s) =>
+      isNewConversation ? s.folders : EMPTY_FOLDERS
+    )
 
     // The folder picker lists only top-level repos — worktree folders
     // (`parent_id != null`) are reached through the branch picker, not here, so
@@ -301,8 +295,11 @@ export const ConversationFolderBranchPicker = memo(
     // folders are excluded too (they're a per-conversation implementation
     // detail, not a switchable repo).
     const topLevelFolders = useMemo(
-      () => excludeChatFolders(filterTopLevelFolders(folders)),
-      [folders]
+      () =>
+        isNewConversation
+          ? excludeChatFolders(filterTopLevelFolders(folders))
+          : EMPTY_FOLDERS,
+      [folders, isNewConversation]
     )
 
     if (!override && !ownTab) return null
@@ -315,15 +312,12 @@ export const ConversationFolderBranchPicker = memo(
       : ownTab!.isChat === true || ownFolder?.kind === "chat"
     if (!ownFolder && !isChatMode) return null
 
-    const isNewConversation = override
-      ? override.editable
-      : ownTab!.conversationId == null
     // Worktree folders surface their parent (root repo) name here; the picker's
     // own list below keeps real folder names/paths for selection, and every
     // git/path operation still uses `ownFolder` (the worktree) unchanged.
     const displayFolderName = isChatMode
       ? t("chatModeLabel")
-      : resolveFolderDisplayName(ownFolder!, allFolders)
+      : resolveFolderDisplayName(ownFolder!, parentFolder ? [parentFolder] : [])
     // When the conversation lives in a worktree, the picker highlights its
     // parent repo (the worktree itself isn't listed). Display-only — the tab's
     // real folder/working dir is untouched. Chat mode has no real folder, so
@@ -340,7 +334,9 @@ export const ConversationFolderBranchPicker = memo(
           title={`${t("folderTitle")}: ${displayFolderName}`}
           editable={isNewConversation}
           onSelect={async (folderId) => {
-            const target = folders.find((f) => f.id === folderId)
+            const target = useAppWorkspaceStore
+              .getState()
+              .folders.find((f) => f.id === folderId)
             if (!target) return
             if (override) {
               // The surface owns what "switch folder" means for it — a canvas
@@ -427,26 +423,29 @@ export function useConversationFolderBranchPickerVisible(
   tabId?: string | null,
   override?: ConversationFolderPickerOverride
 ): boolean {
-  const tabs = useTabStore((s) => s.tabs)
-  const activeTabId = useTabStore((s) => s.activeTabId)
-  const allFolders = useAppWorkspaceStore((s) => s.allFolders)
+  const tabState = useTabStore((s) => {
+    if (override) return undefined
+    const lookupId = tabId ?? s.activeTabId
+    const tab = s.tabs.find((x) => x.id === lookupId)
+    if (!tab) return null
+    return tab.isChat ? ("chat" as const) : tab.folderId
+  })
+  const hasFolder = useAppWorkspaceStore((s) => {
+    const fid = override
+      ? override.folderId
+      : typeof tabState === "number"
+        ? tabState
+        : null
+    if (fid == null) return Boolean(override)
+    return s.allFolders.some((f) => f.id === fid)
+  })
   // An overriding surface is always its own answer: it has an identity whether
   // or not any tab exists, and a chat-mode card has no folder to find.
-  if (override) {
-    return (
-      override.folderId == null ||
-      allFolders.some((f) => f.id === override.folderId)
-    )
-  }
-  const lookupId = tabId ?? activeTabId
-  const ownTab = tabs.find((x) => x.id === lookupId) ?? null
-  const ownFolder = ownTab
-    ? (allFolders.find((f) => f.id === ownTab.folderId) ?? null)
-    : null
+  if (override) return hasFolder
   // The row shows below the composer on every platform. Chat-mode drafts have
   // no resolvable folder yet, but the row must still show so the folder chip
   // (and the chat-mode item) stay reachable.
-  return Boolean(ownTab && (ownFolder || ownTab.isChat))
+  return tabState === "chat" || (typeof tabState === "number" && hasFolder)
 }
 
 // ============================================================================

@@ -218,6 +218,8 @@
       "imageBlur": "图片模糊",
       "panelOpacity": "面板不透明度",
       "panelOpacityHint": "侧栏、面板与标签栏的不透明程度。越低，透出的图片越多。",
+      "panelBlur": "面板磨砂模糊",
+      "panelBlurHint": "为半透明面板启用背景磨砂模糊。关闭后保留半透明染色并可降低 GPU 开销。",
       "errorTooLarge": "图片太大（最大 64 MB）。",
       "errorUnsupportedFormat": "不支持的图片格式，请选择 PNG、JPEG、WebP 或 GIF。",
       "errorUploadFailed": "设置背景图片失败。",

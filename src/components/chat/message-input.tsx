@@ -333,6 +333,11 @@ interface MessageInputProps {
    * component knows the action row that separates them.
    */
   tall?: boolean
+  /**
+   * Defer mounting the Tiptap `RichComposer` until this composer's tab has
+   * been shown at least once, rendering a lightweight placeholder box instead.
+   */
+  lazyMountComposer?: boolean
 }
 
 // Non-image files attach as inline file badges in the editor (like `@`-file
@@ -419,6 +424,7 @@ export function MessageInput({
   conversationId,
   getSentHistory,
   tall = false,
+  lazyMountComposer = false,
 }: MessageInputProps) {
   const t = useTranslations("Folder.chat.messageInput")
   const tExt = useTranslations("extensions.X3")
@@ -653,7 +659,7 @@ export function MessageInput({
   // this composer is the active one (`enabled`). Referentially stable.
   const referenceSearch = useReferenceSearch({
     defaultPath: defaultPath ?? null,
-    enabled: isActive,
+    enabled: isActive && !lazyMountComposer,
     labels: referenceGroupLabels,
 
     primaryAssistantName,
@@ -701,19 +707,30 @@ export function MessageInput({
     writeDraftNow()
   }, [writeDraftNow])
 
-  useEffect(() => {
+  const flushDraftSaveRef = useRef(flushDraftSave)
+  useLayoutEffect(() => {
+    flushDraftSaveRef.current = flushDraftSave
+  }, [flushDraftSave])
+
+  // Flush any pending debounced draft before React detaches child `editorRef`
+  // during unmount (layout cleanups on parent run prior to child ref detach).
+  useLayoutEffect(() => {
     return () => {
+      flushDraftSaveRef.current()
       if (draftSaveTimerRef.current != null && typeof window !== "undefined") {
         window.clearTimeout(draftSaveTimerRef.current)
+        draftSaveTimerRef.current = null
       }
     }
   }, [])
+
+  const effectiveComposerReady = composerReady && !lazyMountComposer
 
   // One-time hydration once the editor is ready: a queue-edit payload, else a v2
   // draft document (or a legacy v1 Markdown draft migrated forward). Guarded so
   // it never re-runs and clobbers later user edits.
   useEffect(() => {
-    if (!composerReady || hydratedRef.current) return
+    if (!effectiveComposerReady || hydratedRef.current) return
     hydratedRef.current = true
     if (!editorRef.current) return
     // Bookkeeping stays synchronous so the sibling re-hydrate effect below sees
@@ -760,7 +777,7 @@ export function MessageInput({
     })
     return () => cancelAnimationFrame(raf)
   }, [
-    composerReady,
+    effectiveComposerReady,
     isEditingQueueItem,
     editingItemId,
     editingDraftText,
@@ -792,7 +809,7 @@ export function MessageInput({
   // dependency here it would also focus an idle composer when the pointer turns
   // fine (a 2-in-1 docking to its mouse).
   useEffect(() => {
-    if (!isActive || !composerReady || isPrompting) return
+    if (!isActive || !effectiveComposerReady || isPrompting) return
     if (isPrimaryPointerCoarse()) return
     const handle = editorRef.current
     handle?.focusProgrammatic("end")
@@ -801,12 +818,13 @@ export function MessageInput({
     return () => {
       handle?.cancelProgrammaticFocus()
     }
-  }, [isActive, composerReady, isPrompting])
+  }, [isActive, effectiveComposerReady, isPrompting])
 
   // Re-hydrate when the user (re)edits a *different* queue item after the
   // initial mount hydration above. Keyed on the item id (not display text) so
   // switching between two items with identical text still reloads.
   useEffect(() => {
+    if (!effectiveComposerReady) return
     if (
       isEditingQueueItem &&
       editingItemId != null &&
@@ -841,6 +859,7 @@ export function MessageInput({
       prevEditingItemIdRef.current = null
     }
   }, [
+    effectiveComposerReady,
     isEditingQueueItem,
     editingItemId,
     editingDraftText,
@@ -849,7 +868,7 @@ export function MessageInput({
   ])
 
   useEffect(() => {
-    if (!injectContent || !composerReady) return
+    if (!injectContent || !effectiveComposerReady) return
     const payload = injectContent
     // Defer the editor mutation to the next frame. Inserting the skill badge
     // creates a React NodeView, which @tiptap/react renders with a synchronous
@@ -926,7 +945,7 @@ export function MessageInput({
     }
   }, [
     injectContent,
-    composerReady,
+    effectiveComposerReady,
     skillPrefix,
     onInjectConsumed,
     hydrateFromBlocks,
@@ -937,7 +956,7 @@ export function MessageInput({
   // holding the user's own words keeps them and gets the text after a blank
   // line, so a request never throws away what the user wrote.
   useEffect(() => {
-    if (conversationId === undefined) return
+    if (conversationId === undefined || lazyMountComposer) return
     return subscribeComposerDraft((request) => {
       const target = request.target
       const mine =
@@ -962,7 +981,7 @@ export function MessageInput({
       setComposerEmpty(isComposerEmpty(editor))
       return true
     })
-  }, [conversationId, isActive])
+  }, [conversationId, isActive, lazyMountComposer])
 
   // A skill / expert badge freezes its invocation prefix (`$` for Codex, `/`
   // elsewhere) at insert time. On the welcome page users routinely click a
@@ -978,7 +997,7 @@ export function MessageInput({
   // whole gives it as `superpowers:<id>` to one agent, as `<id>` to another.
   const expertInvocation = menuShortcuts.expertInvocation
   useEffect(() => {
-    if (!composerReady) return
+    if (!effectiveComposerReady) return
     const raf = requestAnimationFrame(() => {
       const editor = editorRef.current?.getEditor()
       if (editor) {
@@ -987,7 +1006,7 @@ export function MessageInput({
       }
     })
     return () => cancelAnimationFrame(raf)
-  }, [skillPrefix, expertInvocation, composerReady])
+  }, [skillPrefix, expertInvocation, effectiveComposerReady])
 
   const handleComposerChange = useCallback(() => {
     // The history's own writes are not edits. They must not end navigation, and
@@ -1694,7 +1713,7 @@ export function MessageInput({
   }, [disabled, clipboardReadSupported, handleContextPaste])
 
   useEffect(() => {
-    if (!attachmentTabId) return
+    if (!attachmentTabId || lazyMountComposer) return
 
     const handleAttachFile = (event: Event) => {
       const customEvent = event as CustomEvent<AttachFileToSessionDetail>
@@ -1714,7 +1733,7 @@ export function MessageInput({
     return () => {
       window.removeEventListener(ATTACH_FILE_TO_SESSION_EVENT, handleAttachFile)
     }
-  }, [attach, attachmentTabId])
+  }, [attach, attachmentTabId, lazyMountComposer])
 
   // Sidebar "add to session": drop a session mention badge — the very same
   // reference the `@` panel's Sessions group inserts — at the caret. Deduped by
@@ -1722,7 +1741,7 @@ export function MessageInput({
   // `codeg://session/<id>` twice; the focus still lands in the composer either
   // way so the user sees where the badge went.
   useEffect(() => {
-    if (!attachmentTabId) return
+    if (!attachmentTabId || lazyMountComposer) return
 
     const handleAttachSession = (event: Event) => {
       const customEvent = event as CustomEvent<AttachSessionToSessionDetail>
@@ -1752,7 +1771,7 @@ export function MessageInput({
         handleAttachSession
       )
     }
-  }, [attachmentTabId])
+  }, [attachmentTabId, lazyMountComposer])
 
   // Built-in browser "send to chat": an element the person picked, a
   // screenshot, the console. The block is page content — the backend already
@@ -1765,7 +1784,7 @@ export function MessageInput({
   // getting nothing; the picture goes through the ordinary image path, which
   // is capability-driven on its own.
   useEffect(() => {
-    if (!attachmentTabId) return
+    if (!attachmentTabId || lazyMountComposer) return
 
     const handleAttachPage = (event: Event) => {
       const customEvent = event as CustomEvent<AttachPageToSessionDetail>
@@ -1820,10 +1839,15 @@ export function MessageInput({
     return () => {
       window.removeEventListener(ATTACH_PAGE_TO_SESSION_EVENT, handleAttachPage)
     }
-  }, [attach, attachmentTabId, promptCapabilities.embedded_context])
+  }, [
+    attach,
+    attachmentTabId,
+    lazyMountComposer,
+    promptCapabilities.embedded_context,
+  ])
 
   useEffect(() => {
-    if (!attachmentTabId) return
+    if (!attachmentTabId || lazyMountComposer) return
 
     const handleAppendText = (event: Event) => {
       const customEvent = event as CustomEvent<AppendTextToSessionDetail>
@@ -1851,7 +1875,7 @@ export function MessageInput({
     return () => {
       window.removeEventListener(APPEND_TEXT_TO_SESSION_EVENT, handleAppendText)
     }
-  }, [attachmentTabId])
+  }, [attachmentTabId, lazyMountComposer])
 
   const buildDraft = useCallback((): PromptDraft | null => {
     const editor = editorRef.current?.getEditor()
@@ -2573,42 +2597,51 @@ export function MessageInput({
                   />
                 }
               />
-              <RichComposer
-                ref={editorRef}
-                placeholder={shownPlaceholder}
-                ariaLabel={resolvedPlaceholder}
-                promptSuggestion={offeredSuggestion}
-                autoFocus={autoFocus}
-                referenceSearch={referenceSearch}
-                mentionUiLabels={mentionUiLabels}
-                tabLabels={referenceGroupLabels}
-                // The `@` panel spans the whole composer and opens above it —
-                // the same box the `/` menu hangs off (this container), so the
-                // two read as one affordance.
-                mentionAnchorRef={containerRef}
-                knownInvocations={knownInvocations}
-                onChange={handleComposerChange}
-                onReady={handleComposerReady}
-                onSubmit={handleSend}
-                onFocus={onFocus}
-                onPasteFiles={attach.handlePasteFiles}
-                onDropFiles={attach.handleEditorDrop}
-                onPlainPaste={handlePlainPasteShortcut}
-                plainPasteDisabled={disabled}
-                onUserNativePaste={triggerUserInteraction}
-                submitShortcut={shortcuts.send_message}
-                newlineShortcut={shortcuts.newline_in_message}
-                isExternalMenuOpen={slashMenuVisible}
-                onExternalMenuKeyDown={handleExternalMenuKeyDown}
-                onHistoryKeyDown={handleHistoryKeyDown}
-                // `grow`, not `flex-1`: a content flex basis, so the editable
-                // area is always at least as tall as the text it holds even
-                // where no free space is handed out. A zero basis (`flex-1`)
-                // collapses it to 0px there and strands the action row at the
-                // top of the box (#746). `editableMinHeight` states its floor
-                // (see above); RichComposer explains the basis.
-                className={cn("grow", editableMinHeight)}
-              />
+              {lazyMountComposer ? (
+                <div
+                  className={cn(
+                    "grow px-3 py-2 text-sm text-muted-foreground",
+                    editableMinHeight
+                  )}
+                />
+              ) : (
+                <RichComposer
+                  ref={editorRef}
+                  placeholder={shownPlaceholder}
+                  ariaLabel={resolvedPlaceholder}
+                  promptSuggestion={offeredSuggestion}
+                  autoFocus={autoFocus}
+                  referenceSearch={referenceSearch}
+                  mentionUiLabels={mentionUiLabels}
+                  tabLabels={referenceGroupLabels}
+                  // The `@` panel spans the whole composer and opens above it —
+                  // the same box the `/` menu hangs off (this container), so the
+                  // two read as one affordance.
+                  mentionAnchorRef={containerRef}
+                  knownInvocations={knownInvocations}
+                  onChange={handleComposerChange}
+                  onReady={handleComposerReady}
+                  onSubmit={handleSend}
+                  onFocus={onFocus}
+                  onPasteFiles={attach.handlePasteFiles}
+                  onDropFiles={attach.handleEditorDrop}
+                  onPlainPaste={handlePlainPasteShortcut}
+                  plainPasteDisabled={disabled}
+                  onUserNativePaste={triggerUserInteraction}
+                  submitShortcut={shortcuts.send_message}
+                  newlineShortcut={shortcuts.newline_in_message}
+                  isExternalMenuOpen={slashMenuVisible}
+                  onExternalMenuKeyDown={handleExternalMenuKeyDown}
+                  onHistoryKeyDown={handleHistoryKeyDown}
+                  // `grow`, not `flex-1`: a content flex basis, so the editable
+                  // area is always at least as tall as the text it holds even
+                  // where no free space is handed out. A zero basis (`flex-1`)
+                  // collapses it to 0px there and strands the action row at the
+                  // top of the box (#746). `editableMinHeight` states its floor
+                  // (see above); RichComposer explains the basis.
+                  className={cn("grow", editableMinHeight)}
+                />
+              )}
               <div className="flex shrink-0 items-end justify-between gap-1 px-2 pb-2">
                 <div className="flex min-w-0 items-end gap-1">
                   <ComposerAddMenu

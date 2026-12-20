@@ -218,6 +218,8 @@
       "imageBlur": "Flou de l'image",
       "panelOpacity": "Opacité des panneaux",
       "panelOpacityHint": "Opacité de la barre latérale, des panneaux et des barres d'onglets. Plus c'est bas, plus l'image transparaît.",
+      "panelBlur": "Flou dépoli des panneaux",
+      "panelBlurHint": "Applique un flou d'arrière-plan aux panneaux translucides. Désactivez-le pour réduire la charge GPU tout en conservant la teinte.",
       "errorTooLarge": "L'image est trop volumineuse (64 Mo maximum).",
       "errorUnsupportedFormat": "Format d'image non pris en charge. Choisissez un PNG, JPEG, WebP ou GIF.",
       "errorUploadFailed": "Échec de la définition de l'image d'arrière-plan.",

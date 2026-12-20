@@ -123,6 +123,7 @@ export const DEFAULT_WORKSPACE_BG_ENABLED = false
 export const DEFAULT_WORKSPACE_BG_MASK_OPACITY = 0.82
 export const DEFAULT_WORKSPACE_BG_IMAGE_BLUR = 0
 export const DEFAULT_WORKSPACE_BG_PANEL_OPACITY = 0.3
+export const DEFAULT_WORKSPACE_BG_PANEL_BLUR = true
 export const DEFAULT_WORKSPACE_BG_FILL_MODE: WorkspaceBgFillMode = "cover"
 
 export const WORKSPACE_BG_MASK_OPACITY_RANGE = { min: 0, max: 0.99, step: 0.01 }

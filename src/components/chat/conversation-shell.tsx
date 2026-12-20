@@ -1,5 +1,5 @@
 import type { ConversationFolderPickerOverride } from "@/components/chat/conversation-context-bar"
-import type { ReactNode } from "react"
+import { memo, type ReactNode } from "react"
 import type {
   AgentType,
   ConnectionStatus,
@@ -177,9 +177,11 @@ interface ConversationShellProps {
    *  handles' layout maths would be off by the zoom factor, and a card has no
    *  window edge to keep clear. */
   resizableWidth?: boolean
+  /** Pass-through: see `MessageInput.lazyMountComposer`. */
+  lazyMountComposer?: boolean
 }
 
-export function ConversationShell({
+export const ConversationShell = memo(function ConversationShell({
   status,
   promptCapabilities,
   defaultPath,
@@ -246,6 +248,7 @@ export function ConversationShell({
   conversationId,
   connectionId,
   resizableWidth = false,
+  lazyMountComposer = false,
 }: ConversationShellProps) {
   return (
     // The gutter keeps the chat column (transcript and composer alike) off
@@ -388,6 +391,7 @@ export function ConversationShell({
               injectContent={injectContent}
               onInjectConsumed={onInjectConsumed}
               conversationId={conversationId}
+              lazyMountComposer={lazyMountComposer}
             />
           </div>
         )}
@@ -401,4 +405,6 @@ export function ConversationShell({
       />
     </div>
   )
-}
+})
+
+ConversationShell.displayName = "ConversationShell"

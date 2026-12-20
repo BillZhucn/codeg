@@ -218,6 +218,8 @@
       "imageBlur": "Bildunschärfe",
       "panelOpacity": "Panel-Deckkraft",
       "panelOpacityHint": "Wie deckend Seitenleiste, Panels und Tab-Leisten sind. Niedriger lässt mehr vom Bild durchscheinen.",
+      "panelBlur": "Panel-Milchglasunschärfe",
+      "panelBlurHint": "Hintergrundunschärfe auf durchscheinende Panels anwenden. Ausschalten reduziert die GPU-Last bei gleicher Tönung.",
       "errorTooLarge": "Bild ist zu groß (max. 64 MB).",
       "errorUnsupportedFormat": "Nicht unterstütztes Bildformat. Wähle ein PNG, JPEG, WebP oder GIF.",
       "errorUploadFailed": "Hintergrundbild konnte nicht festgelegt werden.",

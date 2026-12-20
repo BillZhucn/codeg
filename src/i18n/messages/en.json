@@ -218,6 +218,8 @@
       "imageBlur": "Image blur",
       "panelOpacity": "Panel opacity",
       "panelOpacityHint": "How opaque the sidebar, panels and tab bars are. Lower lets more of the image show through.",
+      "panelBlur": "Panel frosted blur",
+      "panelBlurHint": "Apply backdrop blur to translucent panels. Turn off to reduce GPU overhead while keeping the tint.",
       "errorTooLarge": "Image is too large (max 64 MB).",
       "errorUnsupportedFormat": "Unsupported image format. Choose a PNG, JPEG, WebP or GIF.",
       "errorUploadFailed": "Failed to set the background image.",
