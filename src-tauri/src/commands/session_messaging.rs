@@ -546,9 +546,20 @@ impl SessionMessagingAccess for DbSessionMessaging {
             }
         };
 
+        let selection = crate::commands::acp::resolve_connect_selection(
+            &self.db.conn,
+            &self.manager,
+            target.agent_type,
+            Some(target_session_id),
+            Some(&external_id),
+            None,
+            BTreeMap::new(),
+        )
+        .await;
+
         let outcome = match self
             .manager
-            .spawn_agent_with_outcome(
+            .spawn_agent_for_conversation_outcome(
                 LaunchPurpose::Session,
                 target.agent_type,
                 Some(folder.path),
@@ -556,8 +567,10 @@ impl SessionMessagingAccess for DbSessionMessaging {
                 runtime_env,
                 owner_window,
                 emitter,
-                None,
-                BTreeMap::new(),
+                selection.mode_id.clone(),
+                selection.config_values.clone(),
+                selection.row_id.or(Some(target_session_id)),
+                selection.folder_id.or(Some(target.folder_id)),
             )
             .await
         {
@@ -571,10 +584,37 @@ impl SessionMessagingAccess for DbSessionMessaging {
             }
         };
 
+        if let Some(err) = outcome.aborted_error {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "spawn_failed",
+                err.to_string(),
+            );
+        }
+
         if outcome.reused {
             return self
                 .deliver_to_live(&outcome.connection_id, &target, envelope, next_hop)
                 .await;
+        }
+
+        if let Some(row_id) = selection.row_id {
+            if let Err(err) = self
+                .manager
+                .bind_selection_conversation(
+                    &outcome.connection_id,
+                    row_id,
+                    selection.composer_mode_id,
+                )
+                .await
+            {
+                let _ = self.manager.disconnect(&outcome.connection_id).await;
+                return SendSessionMessageOutcome::refused(
+                    target_session_id,
+                    "spawn_failed",
+                    err.to_string(),
+                );
+            }
         }
 
         let send_res = self
