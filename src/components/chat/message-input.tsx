@@ -816,8 +816,9 @@ export function MessageInput({
       // Same flushSync deferral as the hydration effect above: hydrateFromBlocks
       // can insert reference-badge NodeViews (synchronous @tiptap/react
       // flushSync). Mutation + focus run next frame, off the commit phase.
-      const handle = editorRef.current
+      const cancelFocus = editorRef.current?.cancelProgrammaticFocus
       const raf = requestAnimationFrame(() => {
+        const handle = editorRef.current
         const editor = handle?.getEditor()
         if (editingDraftBlocks && editingDraftBlocks.length > 0 && editor) {
           hydrateFromBlocks(
@@ -834,7 +835,7 @@ export function MessageInput({
       })
       return () => {
         cancelAnimationFrame(raf)
-        handle?.cancelProgrammaticFocus()
+        cancelFocus?.()
       }
     } else if (!isEditingQueueItem) {
       prevEditingItemIdRef.current = null
@@ -858,9 +859,9 @@ export function MessageInput({
     // same rAF pattern the hydration effects above use. onInjectConsumed fires
     // inside the frame so the synchronous body never flips injectContent → null
     // and lets the cleanup cancel our own rAF before it runs.
-    const editorHandle = editorRef.current
+    const cancelFocus = editorRef.current?.cancelProgrammaticFocus
     const raf = requestAnimationFrame(() => {
-      const handle = editorHandle
+      const handle = editorRef.current
       if ("handBack" in payload) {
         // Added after whatever the composer holds, never in its place. The
         // restore's edits reach `handleComposerChange` like typing does, so
@@ -921,7 +922,7 @@ export function MessageInput({
     })
     return () => {
       cancelAnimationFrame(raf)
-      editorHandle?.cancelProgrammaticFocus()
+      cancelFocus?.()
     }
   }, [
     injectContent,

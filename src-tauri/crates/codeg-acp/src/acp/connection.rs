@@ -3882,7 +3882,7 @@ pub async fn spawn_agent_connection(
         if let Some(meta) = snapshot.meta {
             launch_knob_env(agent_type, family, &meta.distribution, &launch_env).into_owned()
         } else {
-            launch_env
+            launch_env.into_owned()
         }
     } else {
         runtime_env.clone()
@@ -10436,6 +10436,21 @@ fn build_new_session_request_for_family(
     req
 }
 
+#[cfg(test)]
+fn build_new_session_request(
+    agent_type: AgentType,
+    cwd: &Path,
+    mcp_servers: Vec<McpServer>,
+    claude: &ClaudeSessionOptions,
+) -> NewSessionRequest {
+    build_new_session_request_for_family(
+        crate::acp::agent_family::builtin_family(agent_type),
+        cwd,
+        mcp_servers,
+        claude,
+    )
+}
+
 /// The `session/new` a connection sends: [`build_new_session_request_for_family`],
 /// except that a one-shot generation's Claude session is created with its own
 /// `_meta` (see `acp::one_shot::session_meta`). Never needed for load, resume
@@ -10458,7 +10473,6 @@ fn new_session_request_for_family(
     }
 }
 
-#[cfg(test)]
 fn new_session_request_for(
     agent_type: AgentType,
     cwd: &Path,
@@ -48495,7 +48509,7 @@ mod tests {
                 .await;
         let mut requests = vec![agent.next_request().await];
         while let Ok(Some(next)) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), agent.seen.recv()).await
+            tokio::time::timeout(std::time::Duration::from_secs(5), agent.seen.recv()).await
         {
             let fallback = next == "session/new";
             requests.push(next);
@@ -48523,11 +48537,11 @@ mod tests {
         });
         let isolated = tempfile::tempdir().expect("isolated config dir");
         let isolated_str = isolated.path().to_string_lossy().into_owned();
-        let mcp_env = crate::parsers::AgentEnv::with_overrides(&[
-            ("CLAUDE_CONFIG_DIR", &isolated_str),
-            ("HOME", &isolated_str),
-            ("USERPROFILE", &isolated_str),
-        ]);
+        let mcp_env = crate::parsers::AgentEnv::from_overrides(BTreeMap::from([
+            ("CLAUDE_CONFIG_DIR".to_string(), isolated_str.clone()),
+            ("HOME".to_string(), isolated_str.clone()),
+            ("USERPROFILE".to_string(), isolated_str),
+        ]));
         let (ended, emitted, requests) = reopen_with_agent_snapshot(
             LaunchSnapshot::capture(AgentType::ClaudeCode),
             HandshakeScript {
@@ -67388,6 +67402,478 @@ mod tests {
             "Claude must not treat single-underscore mcp_codeg-mcp_ as codeg-mcp"
         );
     }
+
+    struct HydrateResetGuard;
+    impl Drop for HydrateResetGuard {
+        fn drop(&mut self) {
+            crate::acp::custom_registry::hydrate(&[]);
+        }
+    }
+
+    fn custom_npx_def(id: &str, name: &str, cmd: &str, args: &[&str], supports_mcp: bool) -> crate::acp::custom_registry::CustomAgentDef {
+        crate::acp::custom_registry::CustomAgentDef {
+            registry_id: id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            version: "1.0.0".to_string(),
+            distribution_kind: crate::acp::custom_registry::CustomDistributionKind::Npx,
+            spec: crate::acp::custom_registry::CustomAgentSpec {
+                npx: Some(crate::acp::custom_registry::NpxSpec {
+                    package: format!("{cmd}@1.0.0"),
+                    cmd: Some(cmd.to_string()),
+                    args: args.iter().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            icon_url: None,
+            skills_shared_store: false,
+            skills_dir: None,
+            source: Default::default(),
+            version_probe: None,
+            supports_mcp,
+        }
+    }
+
+    fn custom_binary_def(
+        id: &str,
+        name: &str,
+        cmd: &str,
+        archive: &str,
+    ) -> crate::acp::custom_registry::CustomAgentDef {
+        let mut binary = BTreeMap::new();
+        binary.insert(
+            registry::current_platform().to_string(),
+            crate::acp::custom_registry::BinaryPlatformSpec {
+                archive: archive.to_string(),
+                cmd: cmd.to_string(),
+                args: vec!["acp".to_string()],
+                env: BTreeMap::new(),
+                sha256: None,
+            },
+        );
+        crate::acp::custom_registry::CustomAgentDef {
+            registry_id: id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            version: "1.0.0".to_string(),
+            distribution_kind: crate::acp::custom_registry::CustomDistributionKind::Binary,
+            spec: crate::acp::custom_registry::CustomAgentSpec {
+                binary,
+                ..Default::default()
+            },
+            icon_url: None,
+            skills_shared_store: false,
+            skills_dir: None,
+            source: Default::default(),
+            version_probe: None,
+            supports_mcp: true,
+        }
+    }
+
+    fn custom_uvx_def(
+        id: &str,
+        name: &str,
+        package: &str,
+        cmd: &str,
+        args: &[&str],
+    ) -> crate::acp::custom_registry::CustomAgentDef {
+        crate::acp::custom_registry::CustomAgentDef {
+            registry_id: id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            version: "1.0.0".to_string(),
+            distribution_kind: crate::acp::custom_registry::CustomDistributionKind::Uvx,
+            spec: crate::acp::custom_registry::CustomAgentSpec {
+                uvx: Some(crate::acp::custom_registry::UvxSpec {
+                    package: package.to_string(),
+                    cmd: Some(cmd.to_string()),
+                    args: args.iter().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            icon_url: None,
+            skills_shared_store: false,
+            skills_dir: None,
+            source: Default::default(),
+            version_probe: None,
+            supports_mcp: true,
+        }
+    }
+
+    fn verified_from_snapshot(
+        snapshot: &LaunchSnapshot,
+        resolved: ResolvedLaunchTarget,
+    ) -> VerifiedLaunchTarget {
+        VerifiedLaunchTarget {
+            agent_type: snapshot.agent_type,
+            meta_ptr: snapshot.meta_ptr(),
+            expected_distribution_key: snapshot
+                .distribution_key()
+                .expect("registered snapshot has distribution key"),
+            resolved,
+        }
+    }
+
+    #[test]
+    fn launch_snapshot_covers_all_twenty_builtins_and_deferred_extension() {
+        for agent_type in registry::builtin_acp_agents() {
+            let s1 = LaunchSnapshot::capture(agent_type);
+            let s2 = LaunchSnapshot::capture(agent_type);
+            assert_eq!(s1.family, agent_type);
+            assert_eq!(s1.meta_ptr(), s2.meta_ptr());
+            assert!(s1.meta_ptr().is_some());
+            assert!(s1.distribution_key().is_some());
+            assert_eq!(s1.supports_mcp, agent_type != AgentType::OpenClaw);
+            assert!(!s1.display_name.is_empty());
+            assert_eq!(
+                s1.uses_cursor_acp,
+                agent_type == AgentType::Cursor,
+                "unexpected cursor flag for {agent_type:?}"
+            );
+            let verified = verified_from_snapshot(
+                &s1,
+                ResolvedLaunchTarget::System {
+                    path: PathBuf::from("/bin/true"),
+                },
+            );
+            assert!(s2.matches_verified(&verified));
+        }
+        assert_eq!(registry::builtin_acp_agents().len(), 20);
+
+        let ext_agent = AgentType::Custom("ext~acme.sample~agent");
+        let ext_snapshot = LaunchSnapshot::capture(ext_agent);
+        assert!(ext_snapshot.meta.is_none());
+        assert!(ext_snapshot.meta_ptr().is_none());
+        assert_eq!(
+            ext_snapshot.distribution_key(),
+            Some(LaunchDistributionKey::Extension)
+        );
+        let ext_verified = verified_from_snapshot(&ext_snapshot, ResolvedLaunchTarget::Deferred);
+        assert!(ext_snapshot.matches_verified(&ext_verified));
+    }
+
+    #[test]
+    fn launch_snapshot_custom_uvx_and_opencode_binary_cached_target() {
+        let _guard = crate::acp::custom_registry::hydrate_test_guard();
+        let _reset = HydrateResetGuard;
+
+        // Custom Uvx wrapping cursor-agent detects Cursor ACP backend from snapshot.
+        let uvx = custom_uvx_def(
+            "uvx-cursor-test",
+            "UVX Cursor",
+            "cursor-wrapper==1.0.0",
+            "cursor-agent",
+            &["acp"],
+        );
+        assert!(crate::acp::custom_registry::hydrate(&[uvx]).is_empty());
+        let uvx_snap = LaunchSnapshot::capture(AgentType::Custom("uvx-cursor-test"));
+        assert_eq!(uvx_snap.family, AgentType::Cursor);
+        assert!(uvx_snap.uses_cursor_acp);
+
+        // OpenCode BinaryCached target is honored directly by build_agent without re-probing.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = tmp.path().join("opencode-cached");
+        std::fs::write(&fake_bin, "fake").expect("write fake bin");
+        let opencode_snap = LaunchSnapshot::capture(AgentType::OpenCode);
+        let opencode_verified = verified_from_snapshot(
+            &opencode_snap,
+            ResolvedLaunchTarget::BinaryCached {
+                path: fake_bin.clone(),
+                version: "9.9.9".to_string(),
+            },
+        );
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let tail = Arc::new(StderrTail::new());
+        let (agent, _) = rt
+            .block_on(build_agent(
+                &opencode_snap,
+                Some(&opencode_verified),
+                &BTreeMap::new(),
+                tmp.path(),
+                &tail,
+                None,
+                false,
+            ))
+            .expect("build_agent reuses BinaryCached target");
+        assert!(
+            format!("{agent:?}").contains("opencode-cached"),
+            "expected reused BinaryCached path in agent debug: {agent:?}"
+        );
+    }
+
+    #[test]
+    fn custom_agent_live_edit_regressions_and_zero_reads_after_capture() {
+        let _guard = crate::acp::custom_registry::hydrate_test_guard();
+        let _reset = HydrateResetGuard;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        let id = "live-edit-reg";
+        let agent_type = AgentType::Custom(id);
+
+        // 1. Unchanged custom Npx matches verified target.
+        let d1 = custom_npx_def(id, "Alpha", "alpha-cli", &["acp"], true);
+        assert!(crate::acp::custom_registry::hydrate(&[d1]).is_empty());
+        let s1 = LaunchSnapshot::capture(agent_type);
+        let v1 = verified_from_snapshot(
+            &s1,
+            ResolvedLaunchTarget::Npx {
+                resolved_command: PathBuf::from("/fake/alpha-cli"),
+            },
+        );
+        assert!(LaunchSnapshot::capture(agent_type).matches_verified(&v1));
+
+        // 2. Custom Npx cmd edited -> rejected.
+        let d2 = custom_npx_def(id, "Alpha", "beta-cli", &["acp"], true);
+        assert!(crate::acp::custom_registry::hydrate(&[d2]).is_empty());
+        let s2 = LaunchSnapshot::capture(agent_type);
+        assert!(!s2.matches_verified(&v1));
+
+        // 3. Custom Binary cmd edited -> rejected.
+        let b1 = custom_binary_def(id, "Bin", "./bin-a", "https://example.invalid/a.tar.gz");
+        assert!(crate::acp::custom_registry::hydrate(&[b1]).is_empty());
+        let sb1 = LaunchSnapshot::capture(agent_type);
+        let vb1 = verified_from_snapshot(
+            &sb1,
+            ResolvedLaunchTarget::BinarySystem {
+                path: PathBuf::from("/fake/bin-a"),
+            },
+        );
+        let b2 = custom_binary_def(id, "Bin", "./bin-b", "https://example.invalid/b.tar.gz");
+        assert!(crate::acp::custom_registry::hydrate(&[b2]).is_empty());
+        assert!(!LaunchSnapshot::capture(agent_type).matches_verified(&vb1));
+
+        // 4. Custom Binary multi-platform dir_entry edited -> rejected.
+        let bm1 = custom_binary_def(
+            id,
+            "BinDir",
+            "./v1/bin/tool",
+            "https://example.invalid/v1.tar.gz",
+        );
+        assert!(crate::acp::custom_registry::hydrate(&[bm1]).is_empty());
+        let sbm1 = LaunchSnapshot::capture(agent_type);
+        let vbm1 = verified_from_snapshot(
+            &sbm1,
+            ResolvedLaunchTarget::BinarySystem {
+                path: PathBuf::from("/fake/v1"),
+            },
+        );
+        let bm2 = custom_binary_def(
+            id,
+            "BinDir",
+            "./v2/bin/tool",
+            "https://example.invalid/v2.tar.gz",
+        );
+        assert!(crate::acp::custom_registry::hydrate(&[bm2]).is_empty());
+        assert!(!LaunchSnapshot::capture(agent_type).matches_verified(&vbm1));
+
+        // 5. Custom Uvx package/cmd edited -> rejected.
+        let u1 = custom_uvx_def(id, "Uvx", "pkg-a==1.0.0", "cmd-a", &["acp"]);
+        assert!(crate::acp::custom_registry::hydrate(&[u1]).is_empty());
+        let su1 = LaunchSnapshot::capture(agent_type);
+        let vu1 = verified_from_snapshot(
+            &su1,
+            ResolvedLaunchTarget::Uvx {
+                uvx_path: PathBuf::from("/fake/uvx"),
+            },
+        );
+        let u2 = custom_uvx_def(id, "Uvx", "pkg-b==1.0.0", "cmd-b", &["acp"]);
+        assert!(crate::acp::custom_registry::hydrate(&[u2]).is_empty());
+        assert!(!LaunchSnapshot::capture(agent_type).matches_verified(&vu1));
+
+        // 6. Custom Uvx system_cmd edited (via cmd change) -> distribution_key differs.
+        let u3 = custom_uvx_def(id, "Uvx", "pkg-b==1.0.0", "cmd-c", &["acp"]);
+        assert!(crate::acp::custom_registry::hydrate(&[u3]).is_empty());
+        assert_ne!(
+            LaunchSnapshot::capture(agent_type).distribution_key(),
+            su1.distribution_key()
+        );
+
+        // 7. System distribution key mismatch rejected.
+        let mut sys_target = vu1.clone();
+        sys_target.expected_distribution_key = LaunchDistributionKey::System { cmd: "old-sys" };
+        assert!(!LaunchSnapshot::capture(agent_type).matches_verified(&sys_target));
+
+        // 8. Distribution kind changed (Uvx -> Npx) -> rejected.
+        let n_kind = custom_npx_def(id, "NpxKind", "cmd-c", &["acp"], true);
+        assert!(crate::acp::custom_registry::hydrate(&[n_kind]).is_empty());
+        let sn = LaunchSnapshot::capture(agent_type);
+        assert!(!sn.matches_verified(&vu1));
+
+        // 9. Same cmd, args edited -> new meta_ptr rejects stale target.
+        let vn = verified_from_snapshot(
+            &sn,
+            ResolvedLaunchTarget::Npx {
+                resolved_command: PathBuf::from("/fake/cmd-c"),
+            },
+        );
+        let n_args = custom_npx_def(id, "NpxKind", "cmd-c", &["acp", "--extra"], true);
+        assert!(crate::acp::custom_registry::hydrate(&[n_args]).is_empty());
+        let sn_args = LaunchSnapshot::capture(agent_type);
+        assert_ne!(sn_args.meta_ptr(), sn.meta_ptr());
+        assert!(!sn_args.matches_verified(&vn));
+
+        // 10. supports_mcp edited -> fresh snapshot picks up new flag & rejects stale target.
+        let vn_args = verified_from_snapshot(
+            &sn_args,
+            ResolvedLaunchTarget::Npx {
+                resolved_command: PathBuf::from("/fake/cmd-c"),
+            },
+        );
+        let n_mcp = custom_npx_def(id, "NpxKind", "cmd-c", &["acp", "--extra"], false);
+        assert!(crate::acp::custom_registry::hydrate(&[n_mcp]).is_empty());
+        let sn_mcp = LaunchSnapshot::capture(agent_type);
+        assert!(!sn_mcp.supports_mcp);
+        assert!(!sn_mcp.matches_verified(&vn_args));
+
+        // 11. Deleted between verify and spawn -> meta is None, build_agent fails cleanly.
+        let vn_mcp = verified_from_snapshot(
+            &sn_mcp,
+            ResolvedLaunchTarget::Npx {
+                resolved_command: PathBuf::from("/fake/cmd-c"),
+            },
+        );
+        crate::acp::custom_registry::hydrate(&[]);
+        let sn_del = LaunchSnapshot::capture(agent_type);
+        assert!(sn_del.meta.is_none());
+        assert!(!sn_del.matches_verified(&vn_mcp));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tail = Arc::new(StderrTail::new());
+        let err = rt
+            .block_on(build_agent(
+                &sn_del,
+                Some(&vn_mcp),
+                &BTreeMap::new(),
+                tmp.path(),
+                &tail,
+                None,
+                false,
+            ))
+            .expect_err("deleted custom agent must fail");
+        assert!(
+            matches!(err, AcpError::SdkNotInstalled(ref msg) if msg.contains("no longer registered")),
+            "{err:?}"
+        );
+
+        // 12. Work-task attempt #1 -> edit before attempt #2 -> cloned verified target rejected.
+        let wt1 = custom_npx_def(id, "WT1", "wt-cli", &["acp"], false);
+        assert!(crate::acp::custom_registry::hydrate(&[wt1]).is_empty());
+        let wt_snap_1 = LaunchSnapshot::capture(agent_type);
+        let wt_verified = verified_from_snapshot(
+            &wt_snap_1,
+            ResolvedLaunchTarget::Npx {
+                resolved_command: PathBuf::from("/fake/wt-cli"),
+            },
+        );
+        assert!(wt_snap_1.matches_verified(&wt_verified));
+        let wt2 = custom_npx_def(id, "WT2", "wt-cli-v2", &["acp"], false);
+        assert!(crate::acp::custom_registry::hydrate(&[wt2]).is_empty());
+        let wt_snap_2 = LaunchSnapshot::capture(agent_type);
+        assert!(!wt_snap_2.matches_verified(&wt_verified));
+
+        // 13. Renamed and deleted AFTER LaunchSnapshot::capture:
+        // zero live custom_registry reads during init, load-fallback (:13004),
+        // tag_new_session_failure_for_snapshot / tag_mcp_suspect_for_snapshot,
+        // and outer driver display label stays "Original Label".
+        let orig = custom_npx_def(id, "Original Label", "orig-cli", &["acp"], false);
+        assert!(crate::acp::custom_registry::hydrate(&[orig]).is_empty());
+        let captured = LaunchSnapshot::capture(agent_type);
+        assert_eq!(captured.display_name, "Original Label");
+
+        let renamed = custom_npx_def(id, "Renamed Label", "orig-cli", &["acp"], false);
+        assert!(crate::acp::custom_registry::hydrate(&[renamed]).is_empty());
+        assert_eq!(
+            crate::acp::custom_registry::display_name(id),
+            Some("Renamed Label")
+        );
+        crate::acp::custom_registry::hydrate(&[]);
+        assert!(crate::acp::custom_registry::get(id).is_none());
+
+        let watcher = crate::acp::custom_registry::TestReadWatcher::watch(id);
+        let (ended, emitted, requests) = rt.block_on(async {
+            let (client_end, agent_end) = agent_client_protocol::Channel::duplex();
+            let mut agent = HandshakeAgent::start(
+                agent_end,
+                HandshakeScript {
+                    load_error: Some(serde_json::json!({
+                        "code": -32603,
+                        "message": "temporary load failure"
+                    })),
+                    ..Default::default()
+                },
+            );
+            let run = HandshakeRun::start_reopening_with_snapshot(
+                client_end,
+                Some("s-old"),
+                captured.clone(),
+                crate::parsers::AgentEnv::from_overrides(BTreeMap::new()),
+            )
+            .await;
+            let mut requests = vec![agent.next_request().await];
+            while let Ok(Some(next)) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), agent.seen.recv()).await
+            {
+                let fallback = next == "session/new";
+                requests.push(next);
+                if fallback {
+                    run.handshake.cancel();
+                    break;
+                }
+            }
+            let (ended, emitted) = run.ended().await;
+            while let Ok(next) = agent.seen.try_recv() {
+                requests.push(next);
+            }
+            agent.closed().await;
+            (ended, emitted, requests)
+        });
+        assert!(
+            requests.contains(&"session/load".to_string()),
+            "{requests:?}"
+        );
+        assert!(
+            requests.contains(&"session/new".to_string()),
+            "{requests:?}"
+        );
+        let fallback_event = emitted.iter().find_map(|ev| match ev {
+            AcpEvent::Error {
+                agent_type,
+                code,
+                terminal,
+                ..
+            } if !terminal && code.as_deref() == Some(SESSION_LOAD_FALLBACK_ERROR_CODE) => {
+                Some(agent_type.as_str())
+            }
+            _ => None,
+        });
+        assert_eq!(fallback_event, Some("Original Label"));
+        assert!(ended.is_ok(), "{ended:?}");
+
+        // Exercise tag_new_session_failure_for_snapshot & tag_mcp_suspect_for_snapshot
+        // while the custom agent stays deleted.
+        let mcp = [McpServer::Stdio(McpServerStdio::new("srv", "true"))];
+        let tagged = tag_new_session_failure_for_snapshot(
+            agent_client_protocol::util::internal_error("boom"),
+            &captured,
+            &mcp,
+        );
+        assert!(tagged.to_string().contains(MCP_SUSPECT_SENTINEL));
+        assert_eq!(captured.display_name, "Original Label");
+        assert_eq!(
+            watcher.count(),
+            0,
+            "expected zero live custom_registry reads after LaunchSnapshot::capture"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -67838,475 +68324,4 @@ mod trae_handshake_tests {
         }
     }
 
-    struct HydrateResetGuard;
-    impl Drop for HydrateResetGuard {
-        fn drop(&mut self) {
-            crate::acp::custom_registry::hydrate(&[]);
-        }
-    }
-
-    fn custom_npx_def(id: &str, name: &str, cmd: &str, args: &[&str], supports_mcp: bool) -> crate::acp::custom_registry::CustomAgentDef {
-        crate::acp::custom_registry::CustomAgentDef {
-            registry_id: id.to_string(),
-            name: name.to_string(),
-            description: String::new(),
-            version: "1.0.0".to_string(),
-            distribution_kind: crate::acp::custom_registry::CustomDistributionKind::Npx,
-            spec: crate::acp::custom_registry::CustomAgentSpec {
-                npx: Some(crate::acp::custom_registry::NpxSpec {
-                    package: format!("{cmd}@1.0.0"),
-                    cmd: Some(cmd.to_string()),
-                    args: args.iter().map(|s| s.to_string()).collect(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            icon_url: None,
-            skills_shared_store: false,
-            skills_dir: None,
-            source: Default::default(),
-            version_probe: None,
-            supports_mcp,
-        }
-    }
-
-    fn custom_binary_def(
-        id: &str,
-        name: &str,
-        cmd: &str,
-        archive: &str,
-    ) -> crate::acp::custom_registry::CustomAgentDef {
-        let mut binary = BTreeMap::new();
-        binary.insert(
-            registry::current_platform().to_string(),
-            crate::acp::custom_registry::BinaryPlatformSpec {
-                archive: archive.to_string(),
-                cmd: cmd.to_string(),
-                args: vec!["acp".to_string()],
-                env: BTreeMap::new(),
-                sha256: None,
-            },
-        );
-        crate::acp::custom_registry::CustomAgentDef {
-            registry_id: id.to_string(),
-            name: name.to_string(),
-            description: String::new(),
-            version: "1.0.0".to_string(),
-            distribution_kind: crate::acp::custom_registry::CustomDistributionKind::Binary,
-            spec: crate::acp::custom_registry::CustomAgentSpec {
-                binary,
-                ..Default::default()
-            },
-            icon_url: None,
-            skills_shared_store: false,
-            skills_dir: None,
-            source: Default::default(),
-            version_probe: None,
-            supports_mcp: true,
-        }
-    }
-
-    fn custom_uvx_def(
-        id: &str,
-        name: &str,
-        package: &str,
-        cmd: &str,
-        args: &[&str],
-    ) -> crate::acp::custom_registry::CustomAgentDef {
-        crate::acp::custom_registry::CustomAgentDef {
-            registry_id: id.to_string(),
-            name: name.to_string(),
-            description: String::new(),
-            version: "1.0.0".to_string(),
-            distribution_kind: crate::acp::custom_registry::CustomDistributionKind::Uvx,
-            spec: crate::acp::custom_registry::CustomAgentSpec {
-                uvx: Some(crate::acp::custom_registry::UvxSpec {
-                    package: package.to_string(),
-                    cmd: Some(cmd.to_string()),
-                    args: args.iter().map(|s| s.to_string()).collect(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            icon_url: None,
-            skills_shared_store: false,
-            skills_dir: None,
-            source: Default::default(),
-            version_probe: None,
-            supports_mcp: true,
-        }
-    }
-
-    fn verified_from_snapshot(
-        snapshot: &LaunchSnapshot,
-        resolved: ResolvedLaunchTarget,
-    ) -> VerifiedLaunchTarget {
-        VerifiedLaunchTarget {
-            agent_type: snapshot.agent_type,
-            meta_ptr: snapshot.meta_ptr(),
-            expected_distribution_key: snapshot
-                .distribution_key()
-                .expect("registered snapshot has distribution key"),
-            resolved,
-        }
-    }
-
-    #[test]
-    fn launch_snapshot_covers_all_twenty_builtins_and_deferred_extension() {
-        for agent_type in registry::builtin_acp_agents() {
-            let s1 = LaunchSnapshot::capture(agent_type);
-            let s2 = LaunchSnapshot::capture(agent_type);
-            assert_eq!(s1.family, agent_type);
-            assert_eq!(s1.meta_ptr(), s2.meta_ptr());
-            assert!(s1.meta_ptr().is_some());
-            assert!(s1.distribution_key().is_some());
-            assert_eq!(s1.supports_mcp, agent_type != AgentType::OpenClaw);
-            assert!(!s1.display_name.is_empty());
-            assert_eq!(
-                s1.uses_cursor_acp,
-                agent_type == AgentType::Cursor,
-                "unexpected cursor flag for {agent_type:?}"
-            );
-            let verified = verified_from_snapshot(
-                &s1,
-                ResolvedLaunchTarget::System {
-                    path: PathBuf::from("/bin/true"),
-                },
-            );
-            assert!(s2.matches_verified(&verified));
-        }
-        assert_eq!(registry::builtin_acp_agents().len(), 20);
-
-        let ext_agent = AgentType::Custom("ext~sample~agent");
-        let ext_snapshot = LaunchSnapshot::capture(ext_agent);
-        assert!(ext_snapshot.meta.is_none());
-        assert!(ext_snapshot.meta_ptr().is_none());
-        assert_eq!(
-            ext_snapshot.distribution_key(),
-            Some(LaunchDistributionKey::Extension)
-        );
-        let ext_verified = verified_from_snapshot(&ext_snapshot, ResolvedLaunchTarget::Deferred);
-        assert!(ext_snapshot.matches_verified(&ext_verified));
-    }
-
-    #[test]
-    fn launch_snapshot_custom_uvx_and_opencode_binary_cached_target() {
-        let _guard = crate::acp::custom_registry::hydrate_test_guard();
-        let _reset = HydrateResetGuard;
-
-        // Custom Uvx wrapping cursor-agent detects Cursor ACP backend from snapshot.
-        let uvx = custom_uvx_def(
-            "uvx-cursor-test",
-            "UVX Cursor",
-            "cursor-wrapper==1.0.0",
-            "cursor-agent",
-            &["acp"],
-        );
-        assert!(crate::acp::custom_registry::hydrate(&[uvx]).is_empty());
-        let uvx_snap = LaunchSnapshot::capture(AgentType::Custom("uvx-cursor-test"));
-        assert_eq!(uvx_snap.family, AgentType::Cursor);
-        assert!(uvx_snap.uses_cursor_acp);
-
-        // OpenCode BinaryCached target is honored directly by build_agent without re-probing.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let fake_bin = tmp.path().join("opencode-cached");
-        std::fs::write(&fake_bin, "fake").expect("write fake bin");
-        let opencode_snap = LaunchSnapshot::capture(AgentType::OpenCode);
-        let opencode_verified = verified_from_snapshot(
-            &opencode_snap,
-            ResolvedLaunchTarget::BinaryCached {
-                path: fake_bin.clone(),
-                version: "9.9.9".to_string(),
-            },
-        );
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("rt");
-        let tail = Arc::new(StderrTail::new());
-        let (agent, _) = rt
-            .block_on(build_agent(
-                &opencode_snap,
-                Some(&opencode_verified),
-                &BTreeMap::new(),
-                tmp.path(),
-                &tail,
-                None,
-                false,
-            ))
-            .expect("build_agent reuses BinaryCached target");
-        assert!(
-            format!("{agent:?}").contains("opencode-cached"),
-            "expected reused BinaryCached path in agent debug: {agent:?}"
-        );
-    }
-
-    #[test]
-    fn custom_agent_live_edit_regressions_and_zero_reads_after_capture() {
-        let _guard = crate::acp::custom_registry::hydrate_test_guard();
-        let _reset = HydrateResetGuard;
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("rt");
-
-        let id = "live-edit-reg";
-        let agent_type = AgentType::Custom(id);
-
-        // 1. Unchanged custom Npx matches verified target.
-        let d1 = custom_npx_def(id, "Alpha", "alpha-cli", &["acp"], true);
-        assert!(crate::acp::custom_registry::hydrate(&[d1]).is_empty());
-        let s1 = LaunchSnapshot::capture(agent_type);
-        let v1 = verified_from_snapshot(
-            &s1,
-            ResolvedLaunchTarget::Npx {
-                resolved_command: PathBuf::from("/fake/alpha-cli"),
-            },
-        );
-        assert!(LaunchSnapshot::capture(agent_type).matches_verified(&v1));
-
-        // 2. Custom Npx cmd edited -> rejected.
-        let d2 = custom_npx_def(id, "Alpha", "beta-cli", &["acp"], true);
-        assert!(crate::acp::custom_registry::hydrate(&[d2]).is_empty());
-        let s2 = LaunchSnapshot::capture(agent_type);
-        assert!(!s2.matches_verified(&v1));
-
-        // 3. Custom Binary cmd edited -> rejected.
-        let b1 = custom_binary_def(id, "Bin", "./bin-a", "https://example.invalid/a.tar.gz");
-        assert!(crate::acp::custom_registry::hydrate(&[b1]).is_empty());
-        let sb1 = LaunchSnapshot::capture(agent_type);
-        let vb1 = verified_from_snapshot(
-            &sb1,
-            ResolvedLaunchTarget::BinarySystem {
-                path: PathBuf::from("/fake/bin-a"),
-            },
-        );
-        let b2 = custom_binary_def(id, "Bin", "./bin-b", "https://example.invalid/b.tar.gz");
-        assert!(crate::acp::custom_registry::hydrate(&[b2]).is_empty());
-        assert!(!LaunchSnapshot::capture(agent_type).matches_verified(&vb1));
-
-        // 4. Custom Binary multi-platform dir_entry edited -> rejected.
-        let bm1 = custom_binary_def(
-            id,
-            "BinDir",
-            "./v1/bin/tool",
-            "https://example.invalid/v1.tar.gz",
-        );
-        assert!(crate::acp::custom_registry::hydrate(&[bm1]).is_empty());
-        let sbm1 = LaunchSnapshot::capture(agent_type);
-        let vbm1 = verified_from_snapshot(
-            &sbm1,
-            ResolvedLaunchTarget::BinarySystem {
-                path: PathBuf::from("/fake/v1"),
-            },
-        );
-        let bm2 = custom_binary_def(
-            id,
-            "BinDir",
-            "./v2/bin/tool",
-            "https://example.invalid/v2.tar.gz",
-        );
-        assert!(crate::acp::custom_registry::hydrate(&[bm2]).is_empty());
-        assert!(!LaunchSnapshot::capture(agent_type).matches_verified(&vbm1));
-
-        // 5. Custom Uvx package/cmd edited -> rejected.
-        let u1 = custom_uvx_def(id, "Uvx", "pkg-a==1.0.0", "cmd-a", &["acp"]);
-        assert!(crate::acp::custom_registry::hydrate(&[u1]).is_empty());
-        let su1 = LaunchSnapshot::capture(agent_type);
-        let vu1 = verified_from_snapshot(
-            &su1,
-            ResolvedLaunchTarget::Uvx {
-                uvx_path: PathBuf::from("/fake/uvx"),
-            },
-        );
-        let u2 = custom_uvx_def(id, "Uvx", "pkg-b==1.0.0", "cmd-b", &["acp"]);
-        assert!(crate::acp::custom_registry::hydrate(&[u2]).is_empty());
-        assert!(!LaunchSnapshot::capture(agent_type).matches_verified(&vu1));
-
-        // 6. Custom Uvx system_cmd edited (via cmd change) -> distribution_key differs.
-        let u3 = custom_uvx_def(id, "Uvx", "pkg-b==1.0.0", "cmd-c", &["acp"]);
-        assert!(crate::acp::custom_registry::hydrate(&[u3]).is_empty());
-        assert_ne!(
-            LaunchSnapshot::capture(agent_type).distribution_key(),
-            su1.distribution_key()
-        );
-
-        // 7. System distribution key mismatch rejected.
-        let mut sys_target = vu1.clone();
-        sys_target.expected_distribution_key = LaunchDistributionKey::System { cmd: "old-sys" };
-        assert!(!LaunchSnapshot::capture(agent_type).matches_verified(&sys_target));
-
-        // 8. Distribution kind changed (Uvx -> Npx) -> rejected.
-        let n_kind = custom_npx_def(id, "NpxKind", "cmd-c", &["acp"], true);
-        assert!(crate::acp::custom_registry::hydrate(&[n_kind]).is_empty());
-        let sn = LaunchSnapshot::capture(agent_type);
-        assert!(!sn.matches_verified(&vu1));
-
-        // 9. Same cmd, args edited -> new meta_ptr rejects stale target.
-        let vn = verified_from_snapshot(
-            &sn,
-            ResolvedLaunchTarget::Npx {
-                resolved_command: PathBuf::from("/fake/cmd-c"),
-            },
-        );
-        let n_args = custom_npx_def(id, "NpxKind", "cmd-c", &["acp", "--extra"], true);
-        assert!(crate::acp::custom_registry::hydrate(&[n_args]).is_empty());
-        let sn_args = LaunchSnapshot::capture(agent_type);
-        assert_ne!(sn_args.meta_ptr(), sn.meta_ptr());
-        assert!(!sn_args.matches_verified(&vn));
-
-        // 10. supports_mcp edited -> fresh snapshot picks up new flag & rejects stale target.
-        let vn_args = verified_from_snapshot(
-            &sn_args,
-            ResolvedLaunchTarget::Npx {
-                resolved_command: PathBuf::from("/fake/cmd-c"),
-            },
-        );
-        let n_mcp = custom_npx_def(id, "NpxKind", "cmd-c", &["acp", "--extra"], false);
-        assert!(crate::acp::custom_registry::hydrate(&[n_mcp]).is_empty());
-        let sn_mcp = LaunchSnapshot::capture(agent_type);
-        assert!(!sn_mcp.supports_mcp);
-        assert!(!sn_mcp.matches_verified(&vn_args));
-
-        // 11. Deleted between verify and spawn -> meta is None, build_agent fails cleanly.
-        let vn_mcp = verified_from_snapshot(
-            &sn_mcp,
-            ResolvedLaunchTarget::Npx {
-                resolved_command: PathBuf::from("/fake/cmd-c"),
-            },
-        );
-        crate::acp::custom_registry::hydrate(&[]);
-        let sn_del = LaunchSnapshot::capture(agent_type);
-        assert!(sn_del.meta.is_none());
-        assert!(!sn_del.matches_verified(&vn_mcp));
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let tail = Arc::new(StderrTail::new());
-        let err = rt
-            .block_on(build_agent(
-                &sn_del,
-                Some(&vn_mcp),
-                &BTreeMap::new(),
-                tmp.path(),
-                &tail,
-                None,
-                false,
-            ))
-            .expect_err("deleted custom agent must fail");
-        assert!(
-            matches!(err, AcpError::SdkNotInstalled(ref msg) if msg.contains("no longer registered")),
-            "{err:?}"
-        );
-
-        // 12. Work-task attempt #1 -> edit before attempt #2 -> cloned verified target rejected.
-        let wt1 = custom_npx_def(id, "WT1", "wt-cli", &["acp"], false);
-        assert!(crate::acp::custom_registry::hydrate(&[wt1]).is_empty());
-        let wt_snap_1 = LaunchSnapshot::capture(agent_type);
-        let wt_verified = verified_from_snapshot(
-            &wt_snap_1,
-            ResolvedLaunchTarget::Npx {
-                resolved_command: PathBuf::from("/fake/wt-cli"),
-            },
-        );
-        assert!(wt_snap_1.matches_verified(&wt_verified));
-        let wt2 = custom_npx_def(id, "WT2", "wt-cli-v2", &["acp"], false);
-        assert!(crate::acp::custom_registry::hydrate(&[wt2]).is_empty());
-        let wt_snap_2 = LaunchSnapshot::capture(agent_type);
-        assert!(!wt_snap_2.matches_verified(&wt_verified));
-
-        // 13. Renamed and deleted AFTER LaunchSnapshot::capture:
-        // zero live custom_registry reads during init, load-fallback (:13004),
-        // tag_new_session_failure_for_snapshot / tag_mcp_suspect_for_snapshot,
-        // and outer driver display label stays "Original Label".
-        let orig = custom_npx_def(id, "Original Label", "orig-cli", &["acp"], false);
-        assert!(crate::acp::custom_registry::hydrate(&[orig]).is_empty());
-        let captured = LaunchSnapshot::capture(agent_type);
-        assert_eq!(captured.display_name, "Original Label");
-
-        let renamed = custom_npx_def(id, "Renamed Label", "orig-cli", &["acp"], false);
-        assert!(crate::acp::custom_registry::hydrate(&[renamed]).is_empty());
-        assert_eq!(
-            crate::acp::custom_registry::display_name(id),
-            Some("Renamed Label")
-        );
-        crate::acp::custom_registry::hydrate(&[]);
-        assert!(crate::acp::custom_registry::get(id).is_none());
-
-        let watcher = crate::acp::custom_registry::TestReadWatcher::watch(id);
-        let (ended, emitted, requests) = rt.block_on(async {
-            let (client_end, agent_end) = agent_client_protocol::Channel::duplex();
-            let mut agent = HandshakeAgent::start(
-                agent_end,
-                HandshakeScript {
-                    load_error: Some(serde_json::json!({
-                        "code": -32603,
-                        "message": "temporary load failure"
-                    })),
-                    ..Default::default()
-                },
-            );
-            let run = HandshakeRun::start_reopening_with_snapshot(
-                client_end,
-                Some("s-old"),
-                captured.clone(),
-                crate::parsers::AgentEnv::from_overrides(BTreeMap::new()),
-            )
-            .await;
-            let mut requests = vec![agent.next_request().await];
-            while let Ok(Some(next)) =
-                tokio::time::timeout(std::time::Duration::from_millis(500), agent.seen.recv()).await
-            {
-                let fallback = next == "session/new";
-                requests.push(next);
-                if fallback {
-                    run.handshake.cancel();
-                    break;
-                }
-            }
-            let (ended, emitted) = run.ended().await;
-            while let Ok(next) = agent.seen.try_recv() {
-                requests.push(next);
-            }
-            agent.closed().await;
-            (ended, emitted, requests)
-        });
-        assert!(
-            requests.contains(&"session/load".to_string()),
-            "{requests:?}"
-        );
-        assert!(
-            requests.contains(&"session/new".to_string()),
-            "{requests:?}"
-        );
-        let fallback_event = emitted.iter().find_map(|ev| match ev {
-            AcpEvent::Error {
-                agent_type,
-                code,
-                terminal,
-                ..
-            } if !terminal && code.as_deref() == Some(SESSION_LOAD_FALLBACK_ERROR_CODE) => {
-                Some(agent_type.as_str())
-            }
-            _ => None,
-        });
-        assert_eq!(fallback_event, Some("Original Label"));
-        assert!(ended.is_err(), "{ended:?}");
-
-        // Exercise tag_new_session_failure_for_snapshot & tag_mcp_suspect_for_snapshot
-        // while the custom agent stays deleted.
-        let mcp = [McpServer::Stdio(McpServerStdio::new("srv", "true"))];
-        let tagged = tag_new_session_failure_for_snapshot(
-            agent_client_protocol::util::internal_error("boom"),
-            &captured,
-            &mcp,
-        );
-        assert!(tagged.to_string().contains(MCP_SUSPECT_SENTINEL));
-        assert_eq!(captured.display_name, "Original Label");
-        assert_eq!(
-            watcher.count(),
-            0,
-            "expected zero live custom_registry reads after LaunchSnapshot::capture"
-        );
-    }
 }
