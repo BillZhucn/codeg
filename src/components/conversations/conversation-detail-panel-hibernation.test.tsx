@@ -22,7 +22,12 @@ import {
   setLiveComposerContent,
 } from "@/lib/message-input-draft"
 import { singleGroupLayout, splitGroup } from "@/lib/tab-group-layout"
-import type { AgentType, DbConversationDetail, PromptDraft } from "@/lib/types"
+import type {
+  AgentType,
+  DbConversationDetail,
+  EventEnvelope,
+  PromptDraft,
+} from "@/lib/types"
 import {
   resetConversationRuntimeStore,
   useConversationRuntimeStore,
@@ -48,6 +53,7 @@ const testState = vi.hoisted(() => ({
   },
   tabViewMounts: new Set<string>(),
   tabViewLazyProps: new Map<string, boolean>(),
+  acpEventHandlers: new Set<(envelope: EventEnvelope) => void>(),
 }))
 
 function createMockConnection(
@@ -87,6 +93,7 @@ function createMockConnection(
     asyncTasks: [],
     delegatedChildren: [],
     isViewer: false,
+    hasPrompted: false,
     loadError: null,
     loadErrorCommand: null,
     ...over,
@@ -130,11 +137,19 @@ const stableAcpActions = vi.hoisted(() => ({
 vi.mock("@/contexts/acp-connections-context", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/contexts/acp-connections-context")>()
+  const { useEffect } = await vi.importActual<typeof import("react")>("react")
   return {
     ...actual,
     useConnectionStore: () => mockConnectionStore,
     useAcpActions: () => stableAcpActions,
-    useAcpEvent: () => {},
+    useAcpEvent: (handler: (envelope: EventEnvelope) => void) => {
+      useEffect(() => {
+        testState.acpEventHandlers.add(handler)
+        return () => {
+          testState.acpEventHandlers.delete(handler)
+        }
+      }, [handler])
+    },
     getCachedSelectors: () => null,
   }
 })
@@ -497,6 +512,7 @@ function resetAll() {
   testState.stickState.resizeDifference = 0
   testState.tabViewMounts.clear()
   testState.tabViewLazyProps.clear()
+  testState.acpEventHandlers.clear()
   for (let i = 1; i <= 12; i++) {
     discardRetainedMessageQueue(`tab-${i}`)
     setLiveComposerContent(
@@ -1101,5 +1117,171 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
     expect(
       useConversationRuntimeStore.getState().byConversationId.has(99)
     ).toBe(false)
+  })
+
+  it("detects unrendered out-of-turn content on hibernated warm connections", () => {
+    const tabs = Array.from({ length: 8 }, (_, idx) =>
+      idx === 5
+        ? makeTab("tab-6", 6, "codex")
+        : makeTab(`tab-${idx + 1}`, idx + 1, "claude_code")
+    )
+    for (const tab of tabs) {
+      testState.connections.set(
+        tab.id,
+        createMockConnection(tab.id, {
+          agentType: tab.agentType,
+          status: "connected",
+          hasPrompted: true,
+        })
+      )
+    }
+
+    useConversationRuntimeStore.setState({
+      byConversationId: new Map([
+        [6, makeRuntimeSession(6, { pendingOutOfTurnContent: false })],
+        [8, makeRuntimeSession(8, { pendingOutOfTurnContent: false })],
+      ]),
+    })
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      conversations: [],
+    })
+    useTabStore.setState({
+      rawTabs: tabs,
+      tabs,
+      activeTabId: "tab-1",
+      groupLayout: singleGroupLayout("g-main"),
+      groupOf: {},
+      groupSelection: { "g-main": "tab-1" },
+      tileByGroup: {},
+      groupViews: {},
+    })
+
+    render(<ConversationDetailPanel />)
+
+    // Hibernate tab-6 (codex) by switching to tab-7.
+    act(() => {
+      useTabStore.setState({
+        activeTabId: "tab-7",
+        groupSelection: { "g-main": "tab-7" },
+      })
+    })
+    expect(screen.queryByTestId("shell-tab-6")).toBeNull()
+    expect(screen.queryByTestId("shell-tab-8")).toBeNull()
+
+    const emit = (envelope: EventEnvelope) => {
+      act(() => {
+        for (const handler of testState.acpEventHandlers) {
+          handler(envelope)
+        }
+      })
+    }
+
+    // Whitespace-only delta must not raise the notice.
+    emit({
+      seq: 1,
+      connection_id: "conn-tab-6",
+      type: "content_delta",
+      text: "   \n  ",
+    } as EventEnvelope)
+    expect(
+      useConversationRuntimeStore.getState().byConversationId.get(6)
+        ?.pendingOutOfTurnContent
+    ).toBe(false)
+
+    // Non-empty autonomous delta on codex marks pendingOutOfTurnContent while staying hibernated.
+    emit({
+      seq: 2,
+      connection_id: "conn-tab-6",
+      type: "content_delta",
+      text: "Autonomous goal update",
+    } as EventEnvelope)
+    expect(
+      useConversationRuntimeStore.getState().byConversationId.get(6)
+        ?.pendingOutOfTurnContent
+    ).toBe(true)
+    expect(screen.queryByTestId("shell-tab-6")).toBeNull()
+
+    // Agents with a transcript overlay (claude_code) must not raise the notice.
+    emit({
+      seq: 3,
+      connection_id: "conn-tab-8",
+      type: "content_delta",
+      text: "Background watcher owns this",
+    } as EventEnvelope)
+    expect(
+      useConversationRuntimeStore.getState().byConversationId.get(8)
+        ?.pendingOutOfTurnContent
+    ).toBe(false)
+
+    // Waking tab-6 preserves the pendingOutOfTurnContent flag on its session.
+    act(() => {
+      useTabStore.setState({
+        activeTabId: "tab-6",
+        groupSelection: { "g-main": "tab-6" },
+      })
+    })
+    expect(screen.getByTestId("shell-tab-6")).toBeInTheDocument()
+    expect(
+      useConversationRuntimeStore.getState().byConversationId.get(6)
+        ?.pendingOutOfTurnContent
+    ).toBe(true)
+  })
+
+  it("wakes a hibernated tab when its retained connection becomes busy", () => {
+    const tabs = Array.from({ length: 8 }, (_, idx) =>
+      makeTab(`tab-${idx + 1}`, idx + 1)
+    )
+    for (const tab of tabs) {
+      testState.connections.set(
+        tab.id,
+        createMockConnection(tab.id, { status: "connected" })
+      )
+    }
+
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      conversations: [],
+    })
+    useTabStore.setState({
+      rawTabs: tabs,
+      tabs,
+      activeTabId: "tab-1",
+      groupLayout: singleGroupLayout("g-main"),
+      groupOf: {},
+      groupSelection: { "g-main": "tab-1" },
+      tileByGroup: {},
+      groupViews: {},
+    })
+
+    render(<ConversationDetailPanel />)
+
+    // Hibernate tab-6 by switching to tab-7.
+    act(() => {
+      useTabStore.setState({
+        activeTabId: "tab-7",
+        groupSelection: { "g-main": "tab-7" },
+      })
+    })
+    expect(screen.queryByTestId("shell-tab-6")).toBeNull()
+
+    // Connection flips to prompting and emits an event -> tab-6 wakes up immediately.
+    testState.connections.set(
+      "tab-6",
+      createMockConnection("tab-6", { status: "prompting" })
+    )
+    act(() => {
+      for (const handler of testState.acpEventHandlers) {
+        handler({
+          seq: 1,
+          connection_id: "conn-tab-6",
+          type: "status_changed",
+          status: "prompting",
+        } as EventEnvelope)
+      }
+    })
+    expect(screen.getByTestId("shell-tab-6")).toBeInTheDocument()
   })
 })

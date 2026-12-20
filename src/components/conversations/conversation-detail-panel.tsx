@@ -142,6 +142,10 @@ import {
 } from "@/lib/api"
 import { isWindowedDetail } from "@/lib/turn-window"
 import {
+  isOutOfTurnContentEvent,
+  isUnrenderedAgentTurnContent,
+} from "@/lib/background-agent"
+import {
   flushRetryDelayMs,
   isConnectionReady,
   shouldQueueDirectSend,
@@ -4145,6 +4149,21 @@ export interface ResidentTabLookup {
   ) => ConversationRuntimeSession | undefined
 }
 
+function isConnectionHibernationExempt(
+  conn: ConnectionState | undefined
+): boolean {
+  return (
+    conn != null &&
+    (isConnectionBusy(conn) ||
+      conn.status === "connecting" ||
+      conn.isViewer ||
+      conn.pendingPermission != null ||
+      conn.pendingQuestion != null ||
+      conn.pendingAskQuestion != null ||
+      conn.pendingPlanApproval != null)
+  )
+}
+
 export function selectResidentTabIds(
   tabs: readonly {
     id: string
@@ -4181,16 +4200,7 @@ export function selectResidentTabIds(
     }
 
     const conn = lookup.getConnection(tab.id)
-    if (
-      conn != null &&
-      (isConnectionBusy(conn) ||
-        conn.status === "connecting" ||
-        conn.isViewer ||
-        conn.pendingPermission != null ||
-        conn.pendingQuestion != null ||
-        conn.pendingAskQuestion != null ||
-        conn.pendingPlanApproval != null)
-    ) {
+    if (isConnectionHibernationExempt(conn)) {
       resident.add(tab.id)
       continue
     }
@@ -4243,9 +4253,11 @@ export function ConversationDetailPanel() {
   const toggleSessionViewMode = useSessionViewModeStore((s) => s.toggleMode)
   const {
     completeTurn: runtimeCompleteTurn,
+    markOutOfTurnContent: runtimeMarkOutOfTurnContent,
     removeConversation: runtimeRemoveConversation,
     setPendingCleanup: runtimeSetPendingCleanup,
   } = useConversationRuntimeActions()
+  const [, setHibernationWakeTick] = useState(0)
   const connectionStore = useConnectionStore()
   const { activeFolder: folder } = useActiveFolder()
   const conversations = useAppWorkspaceStore((s) => s.conversations)
@@ -4611,6 +4623,40 @@ export function ConversationDetailPanel() {
   const isHibernatedUnmount = useCallback(
     (tabId: string) => hibernatedTabIdsRef.current.has(tabId),
     []
+  )
+
+  // Keep out-of-turn content detection and busy/interactive wake-ups alive
+  // for hibernated tabs whose warm ACP connections stay open while
+  // ConversationTabView (and its useOutOfTurnContentNotice hook) is unmounted.
+  useAcpEvent(
+    useCallback(
+      (envelope: EventEnvelope) => {
+        const hibernated = hibernatedTabIdsRef.current
+        if (hibernated.size === 0) return
+        for (const tab of tabs) {
+          if (!hibernated.has(tab.id)) continue
+          const conn = connectionStore.getConnection(tab.id)
+          if (!conn || conn.connectionId !== envelope.connection_id) {
+            continue
+          }
+          if (isConnectionHibernationExempt(conn)) {
+            setHibernationWakeTick((n) => n + 1)
+            return
+          }
+          if (
+            isOutOfTurnContentEvent(envelope) &&
+            isUnrenderedAgentTurnContent(conn)
+          ) {
+            const runtimeId = tab.runtimeConversationId ?? tab.conversationId
+            if (runtimeId != null) {
+              runtimeMarkOutOfTurnContent(runtimeId)
+            }
+          }
+          return
+        }
+      },
+      [tabs, connectionStore, runtimeMarkOutOfTurnContent]
+    )
   )
 
   // Prune scroll cache entries, preserved runtime sessions, and any idle warm
