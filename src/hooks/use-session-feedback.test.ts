@@ -39,6 +39,8 @@ vi.mock("sonner", () => ({
 }))
 
 import {
+  clearRetainedSessionFeedback,
+  hasRetainedSessionFeedback,
   useSessionFeedback,
   type UseSessionFeedbackArgs,
 } from "./use-session-feedback"
@@ -81,6 +83,7 @@ const baseProps = {
 
 beforeEach(() => {
   capturedHandler = null
+  clearRetainedSessionFeedback()
   vi.clearAllMocks()
   mockSnapshot.mockResolvedValue(snapshot())
   mockIsNoTurn.mockReturnValue(false)
@@ -1038,5 +1041,82 @@ describe("useSessionFeedback steered-note strips", () => {
     await waitFor(() => expect(result.current.notes).toHaveLength(2))
     rerender({ ...baseProps, steeredMessageIds: ["n1"] })
     expect(result.current.notes.map((n) => n.id)).toEqual(["n2"])
+  })
+
+  it("marks retainKey while recoverable failed feedback survives a new turn and clears on dismiss or unmount", async () => {
+    const onResendAsPrompt = vi.fn()
+    const blocks = [
+      { type: "image" as const, data: "aGVsbG8=", mime_type: "image/png" },
+    ]
+    const item: FeedbackItem = {
+      ...note("fail-1", "Retry this draft"),
+      status: "sent",
+    }
+    mockSubmit.mockResolvedValue(item)
+    mockSnapshot.mockResolvedValue(
+      snapshot({ native_steering_available: true })
+    )
+    const { result, rerender, unmount } = renderHook(
+      (args: UseSessionFeedbackArgs) => useSessionFeedback(args),
+      {
+        initialProps: {
+          ...baseProps,
+          retainKey: "tab-feedback",
+          onResendAsPrompt,
+        },
+      }
+    )
+    await waitFor(() => expect(result.current.channel).toBe("native"))
+    expect(hasRetainedSessionFeedback("tab-feedback")).toBe(false)
+
+    await act(async () => {
+      await result.current.steer(item.text, blocks)
+    })
+    act(() =>
+      capturedHandler?.({
+        type: "feedback_failed",
+        connection_id: "c1",
+        id: "fail-1",
+        message: "rejected",
+      } as EventEnvelope)
+    )
+    expect(hasRetainedSessionFeedback("tab-feedback")).toBe(true)
+
+    // Subsequent turn starts while connection is idle: failed note stays retained.
+    rerender({
+      ...baseProps,
+      retainKey: "tab-feedback",
+      connStatus: "connected",
+      onResendAsPrompt,
+    })
+    act(() =>
+      capturedHandler?.({
+        seq: 1,
+        connection_id: "c1",
+        type: "user_message",
+        message_id: "m-next",
+        blocks: [{ type: "text", text: "next prompt" }],
+      } as EventEnvelope)
+    )
+    expect(result.current.notes).toHaveLength(1)
+    expect(hasRetainedSessionFeedback("tab-feedback")).toBe(true)
+
+    // Dismissing clears the retention marker.
+    act(() => {
+      result.current.dismissNote("fail-1")
+    })
+    expect(hasRetainedSessionFeedback("tab-feedback")).toBe(false)
+
+    // Re-add an unsettled note and verify unmount also clears the marker.
+    act(() =>
+      capturedHandler?.({
+        type: "feedback_submitted",
+        connection_id: "c1",
+        item: note("pending-1", "Still pending"),
+      } as unknown as EventEnvelope)
+    )
+    expect(hasRetainedSessionFeedback("tab-feedback")).toBe(true)
+    unmount()
+    expect(hasRetainedSessionFeedback("tab-feedback")).toBe(false)
   })
 })

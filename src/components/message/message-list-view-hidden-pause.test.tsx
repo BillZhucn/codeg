@@ -455,6 +455,64 @@ describe("hidden transcript pause", () => {
     expect(lastResize()).not.toBe("instant")
   })
 
+  it("does not trigger snapOnReveal or 2-rAF follow-up renders when revealing an unchanged idle tab", () => {
+    vi.useFakeTimers()
+    useConversationRuntimeStore.setState({
+      byConversationId: new Map([[1, makeSession(1)]]),
+    })
+    const view = (visible: boolean) => (
+      <MessageListView
+        conversationId={1}
+        agentType="claude_code"
+        availableCommands={[]}
+        connStatus="connected"
+        isActive={visible}
+        isVisible={visible}
+      />
+    )
+
+    const { rerender } = render(view(true))
+    stats.threadResizes.length = 0
+    stats.rendersByCid.clear()
+
+    rerender(view(false))
+    rerender(view(true))
+
+    const rendersRightAfterReveal = stats.rendersByCid.get(1) ?? 0
+    expect(stats.threadResizes).not.toContain("instant")
+
+    act(() => {
+      vi.advanceTimersByTime(100)
+    })
+    expect(stats.rendersByCid.get(1) ?? 0).toBe(rendersRightAfterReveal)
+    expect(stats.threadResizes).not.toContain("instant")
+  })
+
+  it("bails out via React.memo when parent re-renders with identical props", () => {
+    useConversationRuntimeStore.setState({
+      byConversationId: new Map([[1, makeSession(1)]]),
+    })
+    const stableCommands: never[] = []
+    const Parent = ({ tick }: { tick: number }) => (
+      <div data-tick={tick}>
+        <MessageListView
+          conversationId={1}
+          agentType="claude_code"
+          availableCommands={stableCommands}
+          connStatus="connected"
+          isActive
+          isVisible
+        />
+      </div>
+    )
+
+    const { rerender } = render(<Parent tick={1} />)
+    expect(stats.rendersByCid.get(1)).toBe(1)
+
+    rerender(<Parent tick={2} />)
+    expect(stats.rendersByCid.get(1)).toBe(1)
+  })
+
   it("pauses infinite animations and stops spinners in hidden tabs without pausing one-shot animationend rules", () => {
     const css = readFileSync(
       resolve(process.cwd(), "src/app/globals.css"),

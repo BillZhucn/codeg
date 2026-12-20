@@ -14,9 +14,8 @@ import { useTabStore } from "@/contexts/tab-context"
  */
 export function useIsActiveChatMode(): boolean {
   const { activeFolder } = useActiveFolder()
-  const tabs = useTabStore((s) => s.tabs)
-  const activeTabId = useTabStore((s) => s.activeTabId)
-  if (activeFolder?.kind === "chat") return true
-  const activeTab = tabs.find((t) => t.id === activeTabId)
-  return activeTab?.isChat === true
+  const isActiveTabChat = useTabStore(
+    (s) => s.tabs.find((t) => t.id === s.activeTabId)?.isChat === true
+  )
+  return activeFolder?.kind === "chat" || isActiveTabChat
 }

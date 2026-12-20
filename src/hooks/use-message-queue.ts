@@ -14,6 +14,7 @@ import { randomUUID } from "@/lib/utils"
  * remounted view picks the queue back up. Only non-empty queues are kept.
  */
 const retainedQueues = new Map<string, QueuedMessage[]>()
+const retainedEditingItemIds = new Map<string, string>()
 
 function retainQueue(key: string | undefined, next: QueuedMessage[]): void {
   if (!key) return
@@ -21,9 +22,29 @@ function retainQueue(key: string | undefined, next: QueuedMessage[]): void {
   else retainedQueues.set(key, next)
 }
 
+function retainEditingItem(
+  key: string | undefined,
+  editingId: string | null
+): void {
+  if (!key) return
+  if (editingId == null) retainedEditingItemIds.delete(key)
+  else retainedEditingItemIds.set(key, editingId)
+}
+
+/** Whether a non-empty queue is retained under `key`. */
+export function hasRetainedMessageQueue(key: string): boolean {
+  return (retainedQueues.get(key)?.length ?? 0) > 0
+}
+
+/** Whether a retained queue under `key` currently has an item being edited. */
+export function isEditingRetainedMessageQueue(key: string): boolean {
+  return retainedEditingItemIds.has(key)
+}
+
 /** Forget the queue kept under `key` (its surface is gone for good). */
 export function discardRetainedMessageQueue(key: string): void {
   retainedQueues.delete(key)
+  retainedEditingItemIds.delete(key)
 }
 
 /** Test-only view of the retained queues. @internal */
@@ -150,7 +171,13 @@ export function useMessageQueue(
   const [queue, setQueue] = useState<QueuedMessage[]>(() =>
     retainKey ? (retainedQueues.get(retainKey) ?? []) : []
   )
-  const [editingItemId, setEditingItemId] = useState<string | null>(null)
+  const [editingItemId, setEditingItemId] = useState<string | null>(() => {
+    if (!retainKey) return null
+    const retainedId = retainedEditingItemIds.get(retainKey) ?? null
+    if (!retainedId) return null
+    const retained = retainedQueues.get(retainKey) ?? []
+    return retained.some((item) => item.id === retainedId) ? retainedId : null
+  })
   // Authoritative copy of the queue, updated SYNCHRONOUSLY by every mutation
   // (before the React state commit). Reads that must observe the same-tick
   // result of a mutation — the direct-send queue routing — go through this
@@ -159,6 +186,7 @@ export function useMessageQueue(
   // render). Without this, a bounce that re-queues a draft leaves a window
   // where a caller still sees an empty queue.
   const queueRef = useRef<QueuedMessage[]>(queue)
+  const editingItemIdRef = useRef<string | null>(editingItemId)
   const retainKeyRef = useRef(retainKey)
   const retainOnUnmountRef = useRef(options.retainOnUnmount)
   useEffect(() => {
@@ -170,8 +198,10 @@ export function useMessageQueue(
       if (!key) return
       if (retainOnUnmountRef.current?.() === true) {
         retainQueue(key, queueRef.current)
+        retainEditingItem(key, editingItemIdRef.current)
       } else {
         retainedQueues.delete(key)
+        retainedEditingItemIds.delete(key)
       }
     }
   }, [])
@@ -229,12 +259,14 @@ export function useMessageQueue(
 
   const remove = useCallback(
     (id: string) => {
-      if (editingItemId === id) {
+      if (editingItemIdRef.current === id) {
+        editingItemIdRef.current = null
+        retainEditingItem(retainKeyRef.current, null)
         setEditingItemId(null)
       }
       commit(queueRef.current.filter((item) => item.id !== id))
     },
-    [commit, editingItemId]
+    [commit]
   )
 
   const reorder = useCallback(
@@ -270,6 +302,8 @@ export function useMessageQueue(
           item.id === id ? withoutPromptHandle({ ...item, draft }) : item
         )
       )
+      editingItemIdRef.current = null
+      retainEditingItem(retainKeyRef.current, null)
       setEditingItemId(null)
     },
     [commit]
@@ -307,10 +341,14 @@ export function useMessageQueue(
   const getQueueLength = useCallback(() => queueRef.current.length, [])
 
   const startEditing = useCallback((id: string) => {
+    editingItemIdRef.current = id
+    retainEditingItem(retainKeyRef.current, id)
     setEditingItemId(id)
   }, [])
 
   const cancelEditing = useCallback(() => {
+    editingItemIdRef.current = null
+    retainEditingItem(retainKeyRef.current, null)
     setEditingItemId(null)
   }, [])
 

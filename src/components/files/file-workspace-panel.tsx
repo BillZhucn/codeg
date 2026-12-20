@@ -1,6 +1,13 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react"
 import dynamic from "next/dynamic"
 import { ChevronDown, ChevronRight, FileCode2, FileIcon } from "lucide-react"
 import type {
@@ -8,7 +15,12 @@ import type {
   IDisposable,
   IPosition,
 } from "monaco-editor"
-import type { Monaco, OnChange, OnMount } from "@monaco-editor/react"
+import {
+  loader,
+  type Monaco,
+  type OnChange,
+  type OnMount,
+} from "@monaco-editor/react"
 import { toast } from "sonner"
 import { useTranslations } from "next-intl"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
@@ -57,6 +69,7 @@ import {
 import { useZoomLevel, useEditorFont } from "@/hooks/use-appearance"
 import { useImeSafeEditorValue } from "@/hooks/use-ime-safe-editor-value"
 import { ScrollArea } from "@/components/ui/scroll-area"
+import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
 import {
   getAddToChatPillPlacement,
   type AddToChatPillPlacement,
@@ -774,16 +787,21 @@ function DiffFileList({
  * switching tabs never restarts one.
  */
 export function FileWorkspacePanel() {
+  const containerRef = useRef<HTMLDivElement | null>(null)
   return (
-    <div className="relative h-full min-h-0">
-      <FileWorkspacePanelBody />
+    <div ref={containerRef} className="relative h-full min-h-0">
+      <FileWorkspacePanelBody containerRef={containerRef} />
       <KeptOfficePreviews />
       <KeptAskTabs />
     </div>
   )
 }
 
-function FileWorkspacePanelBody() {
+function FileWorkspacePanelBody({
+  containerRef,
+}: {
+  containerRef: RefObject<HTMLDivElement | null>
+}) {
   const t = useTranslations("Folder.fileWorkspacePanel")
   const { activeFileTab, pendingFileReveal, previewFileTabIds } =
     useWorkspaceFileTabs()
@@ -797,8 +815,13 @@ function FileWorkspacePanelBody() {
     setFileTabComposing,
     updateFileTabContent,
   } = useWorkspaceActions()
-  const tabs = useTabStore((s) => s.tabs)
-  const activeTabId = useTabStore((s) => s.activeTabId)
+  // The conversation a selection attaches to: the active top-bar tab when it is
+  // a conversation (mirrors aux-panel-file-tree-tab's "Attach to Current
+  // Session"). Null when no conversation is focused.
+  const activeSessionTabId = useTabStore((s) => {
+    const activeTab = s.tabs.find((tab) => tab.id === s.activeTabId)
+    return activeTab && activeTab.kind === "conversation" ? activeTab.id : null
+  })
   const allFolders = useAppWorkspaceStore((s) => s.allFolders)
   // The ACTIVE TAB's file location. File tabs are identified by their
   // absolute path; the owning registered folder (when the file sits inside
@@ -922,13 +945,6 @@ function FileWorkspacePanelBody() {
     },
     [activeScope, editorModelPath, isFileTab, updateFileTabContent]
   )
-  // The conversation a selection attaches to: the active top-bar tab when it is
-  // a conversation (mirrors aux-panel-file-tree-tab's "Attach to Current
-  // Session"). Null when no conversation is focused.
-  const activeSessionTabId = useMemo(() => {
-    const activeTab = tabs.find((tab) => tab.id === activeTabId)
-    return activeTab && activeTab.kind === "conversation" ? activeTab.id : null
-  }, [tabs, activeTabId])
   // Gate every trigger (menu item, ⌘L, pill) on a real file tab with a
   // resolvable absolute path AND a conversation to receive it. The same Monaco
   // instance also renders some diff tabs, so this guard is required.
@@ -1092,6 +1108,39 @@ function FileWorkspacePanelBody() {
     },
     [setEditorWordWrap]
   )
+
+  // When an OverlayHostHiddenProvider transitions from hidden to visible,
+  // re-measure Monaco editors and diffs on the next animation frame so any
+  // container resize while hidden (e.g. under content-visibility: hidden) lays
+  // out cleanly.
+  const hostHidden = useOverlayHostHidden()
+  const wasHostHiddenRef = useRef(hostHidden)
+  useEffect(() => {
+    const wasHidden = wasHostHiddenRef.current
+    wasHostHiddenRef.current = hostHidden
+    if (!wasHidden || hostHidden) return
+
+    const frame = requestAnimationFrame(() => {
+      editorRef.current?.layout()
+      const monaco = monacoRef.current ?? loader.__getMonacoInstance?.()
+      if (!monaco) return
+      const container = containerRef.current
+      for (const editor of monaco.editor.getEditors?.() ?? []) {
+        if (editor === editorRef.current) continue
+        const dom = editor.getContainerDomNode?.()
+        if (!container || !dom || container.contains(dom)) {
+          editor.layout()
+        }
+      }
+      for (const diffEditor of monaco.editor.getDiffEditors?.() ?? []) {
+        const dom = diffEditor.getContainerDomNode?.()
+        if (!container || !dom || container.contains(dom)) {
+          diffEditor.layout()
+        }
+      }
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [containerRef, hostHidden])
 
   // Keep the activation refs + Monaco context key in sync with React state, and
   // hide the pill the moment the tab stops being attachable.

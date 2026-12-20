@@ -524,8 +524,16 @@ export function GitChangesTab() {
   // resolveTargetFolder) and open/diff a same-named file under the wrong folder.
   // Clears the instant the deferred render catches up.
   const folderStale = activeFolder?.id !== folder?.id
-  const tabs = useTabStore((s) => s.tabs)
-  const activeTabId = useTabStore((s) => s.activeTabId)
+  const activeSessionTabId = useTabStore((s) => {
+    const activeTab = s.tabs.find((tab) => tab.id === s.activeTabId)
+    return activeTab && activeTab.kind === "conversation" ? activeTab.id : null
+  })
+  // Who writes a generated commit message when its settings name no agent:
+  // the agent of the session in front of the user.
+  const activeAgentType = useTabStore((s) => {
+    const activeTab = s.tabs.find((tab) => tab.id === s.activeTabId)
+    return activeTab?.kind === "conversation" ? activeTab.agentType : null
+  })
   const { openFilePreview, openWorkingTreeDiff } = useWorkspaceActions()
   const workspaceState = useWorkspaceStateStore(folder?.path ?? null)
 
@@ -573,18 +581,7 @@ export function GitChangesTab() {
     const parts = path.split(/[\\/]/).filter(Boolean)
     return (parts[parts.length - 1] ?? path) || t("workspace")
   }, [folder?.path, t])
-  const activeSessionTabId = useMemo(() => {
-    const activeTab = tabs.find((tab) => tab.id === activeTabId)
-    if (!activeTab || activeTab.kind !== "conversation") return null
-    return activeTab.id
-  }, [activeTabId, tabs])
   const canAttachToSession = Boolean(activeSessionTabId && folder?.path)
-  // Who writes a generated commit message when its settings name no agent:
-  // the agent of the session in front of the user.
-  const activeAgentType = useMemo(() => {
-    const activeTab = tabs.find((tab) => tab.id === activeTabId)
-    return activeTab?.kind === "conversation" ? activeTab.agentType : null
-  }, [activeTabId, tabs])
 
   const changes = useMemo<WorkingTreeChange[]>(() => {
     return [...workspaceState.git]

@@ -54,6 +54,7 @@ export const SYNCED_APPEARANCE_KEYS = [
   "codeg-workspace-bg-blur",
   "codeg-workspace-bg-fill",
   "codeg-workspace-bg-panel-opacity",
+  "codeg-workspace-bg-panel-blur",
   "codeg-custom-theme",
   "codeg-custom-theme-enabled",
   "codeg-custom-css",

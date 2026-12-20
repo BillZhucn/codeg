@@ -39,6 +39,8 @@ export function WorkspaceBackgroundSection() {
     setWorkspaceBgImageBlur,
     workspaceBgPanelOpacity,
     setWorkspaceBgPanelOpacity,
+    workspaceBgPanelBlur,
+    setWorkspaceBgPanelBlur,
     workspaceBgFillMode,
     setWorkspaceBgFillMode,
     workspaceBgImageUrl,
@@ -283,6 +285,23 @@ export function WorkspaceBackgroundSection() {
         />
         <p className="text-2xs text-muted-foreground leading-4">
           {t("workspaceBackground.panelOpacityHint")}
+        </p>
+      </div>
+
+      {/* ===== 面板磨砂模糊 ===== */}
+      <div className="space-y-2">
+        <label className="flex items-center gap-2">
+          <Switch
+            checked={workspaceBgPanelBlur}
+            onCheckedChange={setWorkspaceBgPanelBlur}
+            disabled={disabled}
+          />
+          <span className={fieldLabel}>
+            {t("workspaceBackground.panelBlur")}
+          </span>
+        </label>
+        <p className="text-2xs text-muted-foreground leading-4">
+          {t("workspaceBackground.panelBlurHint")}
         </p>
       </div>
 

@@ -477,7 +477,19 @@ describe("a reparented view inherits its predecessor's runtime key", () => {
     expect(initEnd).toBeGreaterThan(initStart)
     const init = source.slice(initStart, initEnd)
     expect(init).toMatch(
-      /reparentedViewRuntimeConversationId\(\s*useTabStore\.getState\(\),\s*tabId\s*\)\s*\?\?\s*conversationId\s*\?\?/
+      /const state = useTabStore\.getState\(\)[\s\S]*reparentedViewRuntimeConversationId\(\s*state,\s*tabId\s*\)/
+    )
+    expect(init).toMatch(
+      /useConversationRuntimeStore\s*\.getState\(\)\s*\.byConversationId\.has\(tabRuntimeId\)/
+    )
+    expect(init).toMatch(
+      /return\s+conversationId\s*\?\?\s*buildVirtualConversationId\(/
+    )
+    expect(init.indexOf("reparentedViewRuntimeConversationId")).toBeLessThan(
+      init.indexOf("tabRuntimeId")
+    )
+    expect(init.indexOf("tabRuntimeId")).toBeLessThan(
+      init.indexOf("return conversationId ??")
     )
     expect(init).toMatch(
       /trackConversationView\(\s*tabId,\s*groupId,\s*effectiveConversationId\s*\)/

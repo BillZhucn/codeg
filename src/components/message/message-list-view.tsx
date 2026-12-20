@@ -18,6 +18,7 @@ import {
   useConversationRuntimeStore,
 } from "@/stores/conversation-runtime-store"
 import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
+import { useTabHibernationHold } from "@/contexts/tab-hibernation-hold-context"
 import { useOptionalAuxPanelContext } from "@/contexts/aux-panel-context"
 import { useOptionalWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useVisibleRuntimeSession } from "@/hooks/use-visible-runtime-session"
@@ -312,6 +313,8 @@ interface MessageListViewProps {
    * referentially stable while its contents are unchanged.
    */
   liveRuns?: LiveRunsSource | null
+  /** Stable key (e.g. `tabId`) for scroll persistence across hide/hibernation. */
+  scrollRestoreKey?: string | number
 }
 
 /** What `MessageListView` lists under its "N running" chip. */
@@ -1644,7 +1647,7 @@ const UserMessageEditButton = memo(function UserMessageEditButton({
  * send stays pending until the rewind answered, and the editor stays open when
  * it did not go through, so nothing the user typed is lost.
  */
-function UserMessageEditor({
+export function UserMessageEditor({
   initialText,
   disabled,
   editMode,
@@ -1657,6 +1660,7 @@ function UserMessageEditor({
   onCancel: () => void
   onSubmit: (text: string) => Promise<void>
 }) {
+  useTabHibernationHold(true)
   const t = useTranslations("Folder.chat.messageList")
   const [text, setText] = useState(initialText)
   const [pending, setPending] = useState(false)
@@ -2065,7 +2069,7 @@ const AutoScrollOnSend = memo(function AutoScrollOnSend({
   return null
 })
 
-export function MessageListView({
+export const MessageListView = memo(function MessageListView({
   conversationId,
   imageRoot,
   agentType,
@@ -2095,6 +2099,7 @@ export function MessageListView({
   branchSwitchDisabled = false,
   switchingBranchId = null,
   liveRuns = null,
+  scrollRestoreKey,
 }: MessageListViewProps) {
   const t = useTranslations("Folder.chat.messageList")
   const sharedT = useTranslations("Folder.chat.shared")
@@ -2143,25 +2148,57 @@ export function MessageListView({
     conversationId,
     runtimeLive
   )
+  const liveMessage = session?.liveMessage ?? null
   // A held transcript takes everything that streamed meanwhile in the render
   // that reveals it. Snap the thread down to that growth instead of springing
   // through it on screen (it used to land, and the spring run, out of sight).
   // Released two frames on, after the reveal's own layout and the row
-  // measurements that follow it.
-  const [snapOnReveal, setSnapOnReveal] = useState(false)
-  if (!runtimeLive && !snapOnReveal) setSnapOnReveal(true)
+  // measurements that follow it. Idle tabs with no incoming changes skip the
+  // snap and the 2-rAF follow-up render completely.
+  const [snapState, setSnapState] = useState<{
+    wasLive: boolean
+    baselineTurns: typeof timelineTurns
+    baselineLive: typeof liveMessage
+    snap: boolean
+  }>(() => ({
+    wasLive: runtimeLive,
+    baselineTurns: timelineTurns,
+    baselineLive: liveMessage,
+    snap: false,
+  }))
+  if (snapState.wasLive && !runtimeLive) {
+    setSnapState({
+      wasLive: false,
+      baselineTurns: timelineTurns,
+      baselineLive: liveMessage,
+      snap: false,
+    })
+  } else if (!snapState.wasLive && runtimeLive) {
+    const changed =
+      timelineTurns !== snapState.baselineTurns ||
+      liveMessage !== snapState.baselineLive ||
+      connStatus === "prompting"
+    setSnapState({
+      wasLive: true,
+      baselineTurns: timelineTurns,
+      baselineLive: liveMessage,
+      snap: changed,
+    })
+  }
+  const snapOnReveal = snapState.snap
   useEffect(() => {
     if (!runtimeLive || !snapOnReveal) return
     let inner = 0
     const outer = requestAnimationFrame(() => {
-      inner = requestAnimationFrame(() => setSnapOnReveal(false))
+      inner = requestAnimationFrame(() =>
+        setSnapState((prev) => (prev.snap ? { ...prev, snap: false } : prev))
+      )
     })
     return () => {
       cancelAnimationFrame(outer)
       cancelAnimationFrame(inner)
     }
   }, [runtimeLive, snapOnReveal])
-  const liveMessage = session?.liveMessage ?? null
 
   // Reverse infinite scroll: older history exists above the loaded window
   // (windowed detail with a non-zero offset). Legacy full responses never
@@ -3257,6 +3294,7 @@ export function MessageListView({
       >
         <MessageThread
           className="flex-1 min-h-0"
+          isVisible={isVisible}
           resize={
             !chatAnimations || snapOnReveal
               ? "instant"
@@ -3281,6 +3319,8 @@ export function MessageListView({
             prependScopeKey={conversationId}
             onViewportTopChange={navDemanded ? setViewportTop : undefined}
             keepLastMounted={extensionTimelineRendered}
+            isVisible={isVisible}
+            scrollRestoreKey={scrollRestoreKey}
           />
           {/* Stacked, not overlapping: both pin to the thread's bottom centre,
           so the scroll button steps up while the pill is showing. */}
@@ -3369,7 +3409,9 @@ export function MessageListView({
       </ModelLabelProvider>
     </MarkdownImageProvider>
   )
-}
+})
+
+MessageListView.displayName = "MessageListView"
 
 /** The selection bubble, with "Check" for a sentence of a reply where the
  *  conversation's checks are offered (10.3). */

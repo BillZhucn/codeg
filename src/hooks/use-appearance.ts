@@ -181,7 +181,7 @@ export function useCustomStyle() {
   }
 }
 
-/** Workspace 背景图片：启用开关、遮罩/模糊/填充/面板不透明度配置、以及已解析的
+/** Workspace 背景图片：启用开关、遮罩/模糊/填充/面板不透明度/面板磨砂配置、以及已解析的
  * 图片 blob URL（异步从磁盘加载）。供外观设置面板与 workspace 布局共同消费。 */
 export function useWorkspaceBackground() {
   const {
@@ -193,6 +193,8 @@ export function useWorkspaceBackground() {
     setWorkspaceBgImageBlur,
     workspaceBgPanelOpacity,
     setWorkspaceBgPanelOpacity,
+    workspaceBgPanelBlur,
+    setWorkspaceBgPanelBlur,
     workspaceBgFillMode,
     setWorkspaceBgFillMode,
     workspaceBgImageUrl,
@@ -210,6 +212,8 @@ export function useWorkspaceBackground() {
     setWorkspaceBgImageBlur,
     workspaceBgPanelOpacity,
     setWorkspaceBgPanelOpacity,
+    workspaceBgPanelBlur,
+    setWorkspaceBgPanelBlur,
     workspaceBgFillMode,
     setWorkspaceBgFillMode,
     workspaceBgImageUrl,

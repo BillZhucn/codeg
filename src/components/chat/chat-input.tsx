@@ -112,6 +112,8 @@ interface ChatInputProps {
    *  (new-conversation) composer, which sits in a roomy empty state; active and
    *  historical conversations keep the compact default. */
   tall?: boolean
+  /** Pass-through: see `MessageInput.lazyMountComposer`. */
+  lazyMountComposer?: boolean
 }
 
 export const ChatInput = memo(function ChatInput({
@@ -163,6 +165,7 @@ export const ChatInput = memo(function ChatInput({
   conversationId,
   flush = false,
   tall = false,
+  lazyMountComposer = false,
 }: ChatInputProps) {
   const t = useTranslations("Folder.chat.chatInput")
   const isConnected = status === "connected"
@@ -279,6 +282,7 @@ export const ChatInput = memo(function ChatInput({
         // and its editable area carry two halves of the same number, and only
         // MessageInput knows the action row that divides them.
         tall={tall}
+        lazyMountComposer={lazyMountComposer}
         className="max-h-60"
       />
     </div>

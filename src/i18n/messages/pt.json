@@ -218,6 +218,8 @@
       "imageBlur": "Desfoque da imagem",
       "panelOpacity": "Opacidade dos painéis",
       "panelOpacityHint": "O quão opacos são a barra lateral, os painéis e as barras de abas. Mais baixo deixa a imagem transparecer mais.",
+      "panelBlur": "Desfoque fosco dos painéis",
+      "panelBlurHint": "Aplica desfoque de fundo aos painéis translúcidos. Desative para reduzir a carga da GPU mantendo a tonalidade.",
       "errorTooLarge": "A imagem é muito grande (máx. 64 MB).",
       "errorUnsupportedFormat": "Formato de imagem não suportado. Escolha um PNG, JPEG, WebP ou GIF.",
       "errorUploadFailed": "Falha ao definir a imagem de fundo.",

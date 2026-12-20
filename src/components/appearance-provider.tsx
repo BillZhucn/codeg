@@ -56,6 +56,7 @@ import {
   STORAGE_KEY_WORKSPACE_BG_BLUR,
   STORAGE_KEY_WORKSPACE_BG_FILL,
   STORAGE_KEY_WORKSPACE_BG_PANEL_OPACITY,
+  STORAGE_KEY_WORKSPACE_BG_PANEL_BLUR,
   STORAGE_KEY_WORKSPACE_BG_IMAGE_VERSION,
   STORAGE_KEY_WORKSPACE_BG_SOURCE_URL,
   STORAGE_KEY_CUSTOM_THEME,
@@ -90,6 +91,7 @@ import {
   DEFAULT_WORKSPACE_BG_MASK_OPACITY,
   DEFAULT_WORKSPACE_BG_IMAGE_BLUR,
   DEFAULT_WORKSPACE_BG_PANEL_OPACITY,
+  DEFAULT_WORKSPACE_BG_PANEL_BLUR,
   DEFAULT_WORKSPACE_BG_FILL_MODE,
   clampMaskOpacity,
   clampImageBlur,
@@ -183,6 +185,9 @@ type AppearanceContextValue = {
   /** 结构性面板（侧栏/面板/标签条）不透明度，驱动 --ws-surface-alpha，0.3–1。 */
   workspaceBgPanelOpacity: number
   setWorkspaceBgPanelOpacity: (v: number) => void
+  /** 结构性面板是否开启磨砂模糊（backdrop-filter），默认开启。 */
+  workspaceBgPanelBlur: boolean
+  setWorkspaceBgPanelBlur: (on: boolean) => void
   /** 背景图片填充模式（cover/contain/center/tile）。 */
   workspaceBgFillMode: WorkspaceBgFillMode
   setWorkspaceBgFillMode: (mode: WorkspaceBgFillMode) => void
@@ -529,6 +534,13 @@ export function AppearanceProvider({
         clampPanelOpacity
       )
     )
+  const [workspaceBgPanelBlur, setWorkspaceBgPanelBlurState] =
+    useState<boolean>(() =>
+      readBool(
+        STORAGE_KEY_WORKSPACE_BG_PANEL_BLUR,
+        DEFAULT_WORKSPACE_BG_PANEL_BLUR
+      )
+    )
   const [workspaceBgFillMode, setWorkspaceBgFillModeState] =
     useState<WorkspaceBgFillMode>(() => readWorkspaceBgFillMode())
   const [workspaceBgImageUrl, setWorkspaceBgImageUrlState] = useState<
@@ -698,6 +710,11 @@ export function AppearanceProvider({
     persist(STORAGE_KEY_WORKSPACE_BG_PANEL_OPACITY, String(clamped))
   }, [])
 
+  const setWorkspaceBgPanelBlur = useCallback((on: boolean) => {
+    setWorkspaceBgPanelBlurState(on)
+    persist(STORAGE_KEY_WORKSPACE_BG_PANEL_BLUR, on ? "1" : "0")
+  }, [])
+
   const setWorkspaceBgFillMode = useCallback((mode: WorkspaceBgFillMode) => {
     setWorkspaceBgFillModeState(mode)
     persist(STORAGE_KEY_WORKSPACE_BG_FILL, mode)
@@ -861,13 +878,18 @@ export function AppearanceProvider({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // enabled + panelOpacity 的 DOM 单一同步点：属性驱动 globals.css 的半透明规则，
-  // CSS 变量驱动面板不透明度。覆盖 mount / 重启后 re-enable / setter / 跨标签，确保
-  // DOM 始终与 state 一致（inline 脚本只在首帧 enabled 时预置，之后由此接管）。
+  // enabled + panelOpacity + panelBlur 的 DOM 单一同步点：属性驱动 globals.css 的
+  // 半透明与磨砂规则，CSS 变量驱动面板不透明度。覆盖 mount / 重启后 re-enable /
+  // setter / 跨标签，确保 DOM 始终与 state 一致（inline 脚本只在首帧 enabled 时预置，
+  // 之后由此接管）。
   useEffect(() => {
     document.documentElement.setAttribute(
       "data-workspace-bg",
       workspaceBgEnabled ? "on" : "off"
+    )
+    document.documentElement.setAttribute(
+      "data-workspace-bg-blur",
+      workspaceBgPanelBlur ? "on" : "off"
     )
     if (workspaceBgEnabled) {
       document.documentElement.style.setProperty(
@@ -875,7 +897,7 @@ export function AppearanceProvider({
         String(workspaceBgPanelOpacity)
       )
     }
-  }, [workspaceBgEnabled, workspaceBgPanelOpacity])
+  }, [workspaceBgEnabled, workspaceBgPanelOpacity, workspaceBgPanelBlur])
 
   // 背景图片异步从磁盘加载：仅在启用时拉取，未启用零开销。图片较大，晚到几十~
   // 几百 ms 只是装饰层淡入（底色是 --background），可接受。写/换/删与跨窗口同步复用
@@ -1138,6 +1160,14 @@ export function AppearanceProvider({
           )
         )
       }
+      if (e.key === STORAGE_KEY_WORKSPACE_BG_PANEL_BLUR) {
+        setWorkspaceBgPanelBlurState(
+          readBool(
+            STORAGE_KEY_WORKSPACE_BG_PANEL_BLUR,
+            DEFAULT_WORKSPACE_BG_PANEL_BLUR
+          )
+        )
+      }
       if (e.key === STORAGE_KEY_WORKSPACE_BG_MASK) {
         setWorkspaceBgMaskOpacityState(
           readNumber(
@@ -1248,6 +1278,8 @@ export function AppearanceProvider({
         setWorkspaceBgImageBlur,
         workspaceBgPanelOpacity,
         setWorkspaceBgPanelOpacity,
+        workspaceBgPanelBlur,
+        setWorkspaceBgPanelBlur,
         workspaceBgFillMode,
         setWorkspaceBgFillMode,
         workspaceBgImageUrl,

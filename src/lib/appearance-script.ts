@@ -55,6 +55,8 @@ export const STORAGE_KEY_WORKSPACE_BG_BLUR = "codeg-workspace-bg-blur"
 export const STORAGE_KEY_WORKSPACE_BG_FILL = "codeg-workspace-bg-fill"
 export const STORAGE_KEY_WORKSPACE_BG_PANEL_OPACITY =
   "codeg-workspace-bg-panel-opacity"
+export const STORAGE_KEY_WORKSPACE_BG_PANEL_BLUR =
+  "codeg-workspace-bg-panel-blur"
 // 图片存磁盘、写盘无跨窗口信号（外观设置是独立窗口）。用这个版本戳广播失效：
 // 写/换/删图后 bump，让 workspace 窗口经 storage 事件重新读盘。不需预水合。
 export const STORAGE_KEY_WORKSPACE_BG_IMAGE_VERSION =
@@ -173,11 +175,15 @@ const SCRIPT = `
     }
 
     // Workspace 背景：预水合仅处理首帧就存在的结构性表面。启用时给 <html> 打
-    // data-workspace-bg 属性并预置 --ws-surface-alpha，避免面板 opaque→translucent
-    // 跳变。图片本身异步从磁盘读，不在此处理。
+    // data-workspace-bg 属性并预置 --ws-surface-alpha 与 data-workspace-bg-blur，
+    // 避免面板 opaque→translucent 或磨砂→无磨砂跳变。图片本身异步从磁盘读，不在此处理。
     var wsbgEnabled = localStorage.getItem("${STORAGE_KEY_WORKSPACE_BG_ENABLED}");
     if (wsbgEnabled === "1") {
       document.documentElement.setAttribute("data-workspace-bg", "on");
+      document.documentElement.setAttribute(
+        "data-workspace-bg-blur",
+        localStorage.getItem("${STORAGE_KEY_WORKSPACE_BG_PANEL_BLUR}") === "0" ? "off" : "on"
+      );
       var wsbgAlpha = parseFloat(localStorage.getItem("${STORAGE_KEY_WORKSPACE_BG_PANEL_OPACITY}") || "");
       if (!isNaN(wsbgAlpha) && wsbgAlpha >= 0.3 && wsbgAlpha <= 1) {
         document.documentElement.style.setProperty("--ws-surface-alpha", String(wsbgAlpha));
