@@ -12,6 +12,7 @@ import {
 } from "@/lib/api"
 import type { InstanceId } from "@/lib/extensions/types.gen"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
+import { normalizePromptTextAndResources } from "@/lib/prompt-draft"
 import type {
   AgentExecutionStats,
   AgentTranscriptEntry,
@@ -388,21 +389,40 @@ type Action =
        */
       preserveLive?: boolean
       /**
-       * Live turns this response supersedes, by id. Set only by a fork: it
-       * re-points the row at a session whose history stops at the chosen turn,
-       * so the turns THIS session streamed on the old session are stale — but
-       * only the ones that existed when the fork was requested. Anything the
-       * user started in the meantime (a queued auto-flush, a send racing the
-       * fork RPC, another client's turn) is not in the list and survives.
+       * Live turns this response supersedes, by id. Used by a fork (which
+       * re-points the row at a session whose history stops at the chosen turn)
+       * and by out-of-turn background reloads (`retireLocalTurns`), so turns
+       * that existed when the reload was requested are retired while anything
+       * the user started in the meantime (a queued auto-flush, a send racing
+       * the RPC, another client's turn) is not in the list and survives.
        *
        * Riding on the detail dispatch rather than clearing separately is what
        * makes the three failure modes impossible instead of merely unlikely:
        * one dispatch means no frame renders the new history beside the old
        * turns, a failed fetch dispatches `FETCH_DETAIL_ERROR` and so drops
        * nothing, and a response that lands late still only removes what the
-       * fork actually invalidated.
+       * caller actually invalidated.
        */
       dropLiveTurnIds?: string[]
+      /**
+       * When an out-of-turn reload (`retireLocalTurns`) accepts a non-empty
+       * refreshed detail while leaving surviving turns in `localTurns` (an
+       * unpersisted cancelled prompt, or a turn promoted while the fetch was in
+       * flight), advance the batch anchor to the tail of the loaded transcript
+       * (or the surviving prompt's position) instead of clearing it to `null`,
+       * so subsequent rounds keep verifiable coverage and windowed metadata sync.
+       */
+      reanchorRemainingLocalTurns?: boolean
+      /**
+       * Relative index in `detail.turns` immediately after the last persisted
+       * round retired by this dispatch, bounding the scan for any surviving
+       * local prompt already on disk under a parser id.
+       */
+      retiredThroughRel?: number | null
+    }
+  | {
+      type: "CLEAR_DETAIL_LOADING"
+      conversationId: number
     }
   | {
       type: "MARK_OUT_OF_TURN_CONTENT"
@@ -848,6 +868,75 @@ function recaptureBatchStart(
       ? turns.findIndex((t) => t.role === "user" && t.id === prompt.id)
       : -1
   return captureAt(detail, stamped !== -1 ? stamped : turns.length)
+}
+
+function recaptureTailBatchStart(
+  session: ConversationRuntimeSession,
+  prevBoundaryIndex: number | null,
+  retiredThroughRel: number | null
+): BatchStartCapture {
+  const detail = session.detail
+  if (!detail) {
+    return { baseline: null, boundaryIndex: null, boundaryHash: null }
+  }
+  const turns = detail.turns
+  let anchorRel = turns.length
+
+  // 1. Authoritative backend stamp for an in-flight prompt, whether it is
+  // still in `optimisticTurns` or was promoted into `localTurns` while this
+  // fetch was in flight.
+  const inFlightId = detail.in_flight_user_turn_id ?? null
+  const inFlightSurvives =
+    inFlightId !== null &&
+    (session.optimisticTurns[0]?.id === inFlightId ||
+      session.localTurns.some((t) => t.role === "user" && t.id === inFlightId))
+  if (inFlightSurvives) {
+    const stamped = turns.findIndex(
+      (t) => t.role === "user" && t.id === inFlightId
+    )
+    if (stamped !== -1) anchorRel = Math.min(anchorRel, stamped)
+  }
+
+  // 2. When the previous batch boundary is known in this window, also check
+  // for any surviving local or optimistic prompt already persisted after the
+  // last retired round under a parser id (e.g. a mid-fetch completed turn
+  // whose prompt reached disk without its reply yet, or an unstamped
+  // optimistic prompt). Never scan before a known boundary (or when unknown),
+  // so an older historical prompt with identical text cannot pull the anchor
+  // backward.
+  const prevStart =
+    prevBoundaryIndex === null ? -1 : prevBoundaryIndex - turnsOffsetOf(detail)
+  if (prevStart >= 0) {
+    const scanFrom = Math.max(prevStart, retiredThroughRel ?? prevStart)
+    if (
+      session.localTurns.length > 0 &&
+      session.localTurns[0].role !== "user"
+    ) {
+      // Preserve the leading-reply boundary when an unmatched prompt-less
+      // reply survives so its persisted counterpart stays inside the window
+      // for future reloads.
+      anchorRel = Math.min(anchorRel, scanFrom)
+    } else {
+      const survivingPromptKeys = new Set(
+        [...session.localTurns, ...session.optimisticTurns]
+          .filter((t) => t.role === "user")
+          .map((t) => canonicalPromptMatchKey(t))
+      )
+      if (survivingPromptKeys.size > 0) {
+        for (let i = scanFrom; i < anchorRel; i++) {
+          if (
+            turns[i].role === "user" &&
+            survivingPromptKeys.has(canonicalPromptMatchKey(turns[i]))
+          ) {
+            anchorRel = i
+            break
+          }
+        }
+      }
+    }
+  }
+
+  return captureAt(detail, anchorRel)
 }
 
 interface BuiltStreamingTurns {
@@ -2607,6 +2696,52 @@ function userTurnContentKey(turn: MessageTurn): string {
   )
 }
 
+/**
+ * Canonical prompt signature for matching local user rounds against persisted
+ * rounds during background-reload retirement and tail re-anchoring.
+ *
+ * Unlike `userTurnContentKey` (which preserves exact block order for verbatim
+ * viewer-echo dedup), this normalizes block ordering and trivial whitespace
+ * because `buildOptimisticUserTurnFromDraft` emits `[image..., text]` while
+ * parsers (Antigravity, CodeBuddy, Codex, OpenCode) emit `[text, image...]`,
+ * and parsers may drop empty text blocks. When `wire_prompt_text` is present
+ * it takes precedence (paired with `wire_prompt_resources`) over visible `text`
+ * blocks so synthetic display placeholders (e.g. `"Attached 1 attachment"` on
+ * image-only sends or synthetic `codeg://embedded/...` links) and embedded
+ * text resources match the parser's `<context ref="...">` projection.
+ */
+function canonicalPromptMatchKey(turn: MessageTurn): string {
+  const projected =
+    turn.wire_prompt_text != null
+      ? {
+          text: turn.wire_prompt_text,
+          resources: turn.wire_prompt_resources ?? [],
+        }
+      : normalizePromptTextAndResources(
+          turn.blocks.flatMap((b) => (b.type === "text" ? [b.text] : []))
+        )
+  const images: Array<{ i: string; d: string }> = []
+  const other: ContentBlock[] = []
+  for (const b of turn.blocks) {
+    switch (b.type) {
+      case "text":
+        break
+      case "image":
+        images.push({ i: b.mime_type.toLowerCase(), d: b.data })
+        break
+      default:
+        other.push(b)
+        break
+    }
+  }
+  return JSON.stringify({
+    t: projected.text,
+    r: projected.resources,
+    i: images,
+    o: other,
+  })
+}
+
 function sameInstanceIds(
   a: readonly InstanceId[],
   b: readonly InstanceId[]
@@ -2657,8 +2792,10 @@ function withPromptMarks(
 /**
  * Show `blocks` (a rewritten prompt's approved display copy) in place of the
  * live copy of user turn `id` (plan deltas D46). Only the turns this client
- * holds in memory: a persisted turn already is what the agent got. The very
- * same object when nothing differs.
+ * holds in memory: a persisted turn already is what the agent got. Clears
+ * stale client-only `wire_prompt_text` / `wire_prompt_resources` because
+ * `blocks` already carry the backend's projected copy
+ * (`user_blocks_from_prompt`). The very same object when nothing differs.
  */
 function withRewrittenUserTurn(
   session: ConversationRuntimeSession,
@@ -2670,9 +2807,15 @@ function withRewrittenUserTurn(
     let changed = false
     const next = turns.map((turn) => {
       if (turn.id !== id || turn.role !== "user") return turn
-      if (userTurnContentKey(turn) === key) return turn
+      const hasWirePromptMeta =
+        turn.wire_prompt_text != null || turn.wire_prompt_resources != null
+      if (userTurnContentKey(turn) === key && !hasWirePromptMeta) return turn
       changed = true
-      return { ...turn, blocks }
+      if (!hasWirePromptMeta) return { ...turn, blocks }
+      const nextTurn: MessageTurn = { ...turn, blocks }
+      delete nextTurn.wire_prompt_text
+      delete nextTurn.wire_prompt_resources
+      return nextTurn
     })
     return changed ? next : turns
   }
@@ -3074,13 +3217,30 @@ function reducer(
       // next reply some other round's stats, so the batch is re-anchored on
       // the transcript just loaded (`recaptureBatchStart`). A batch left with
       // nothing at all is captured afresh by its next send anyway.
+      const hasSurvivingBatchTurns =
+        nextSession.localTurns.length > 0 ||
+        nextSession.optimisticTurns.length > 0
       if (
         nextSession.localTurns.length < current.localTurns.length ||
-        current.rebaseBatchOnNextLoad
+        current.rebaseBatchOnNextLoad ||
+        (action.reanchorRemainingLocalTurns === true &&
+          hasSurvivingBatchTurns &&
+          nextSession.detail !== null)
       ) {
+        const reanchorTail =
+          action.reanchorRemainingLocalTurns === true &&
+          !current.rebaseBatchOnNextLoad &&
+          hasSurvivingBatchTurns &&
+          nextSession.detail !== null
         nextSession.rebaseBatchOnNextLoad = false
         nextSession.pendingDropLiveTurnIds = undefined
-        const capture = recaptureBatchStart(nextSession)
+        const capture = reanchorTail
+          ? recaptureTailBatchStart(
+              nextSession,
+              current.batchBoundaryIndex,
+              action.retiredThroughRel ?? null
+            )
+          : recaptureBatchStart(nextSession)
         nextSession.historyAssistantBaseline = capture.baseline
         nextSession.batchBoundaryIndex = capture.boundaryIndex
         nextSession.batchBoundaryPrefixHash = capture.boundaryHash
@@ -3107,6 +3267,15 @@ function reducer(
         detailLoading: false,
         detailError: action.error,
       }))
+
+    case "CLEAR_DETAIL_LOADING": {
+      const current = state.byConversationId.get(action.conversationId)
+      if (!current || !current.detailLoading) return state
+      return updateSessionInState(state, action.conversationId, (s) => ({
+        ...s,
+        detailLoading: false,
+      }))
+    }
 
     // Session-existence guarded for the same reason as the LOAD_OLDER cases
     // below: an event for a conversation whose tab already closed must not
@@ -4192,7 +4361,11 @@ export interface RuntimeActions {
    *  place, such as the send after an edited message's rewind. */
   refetchDetail: (
     conversationId: number,
-    options?: { preserveLive?: boolean; dropLiveTurnIds?: string[] }
+    options?: {
+      preserveLive?: boolean
+      dropLiveTurnIds?: string[]
+      retireLocalTurns?: boolean
+    }
   ) => Promise<void>
   /**
    * Load one page of older history above the current window and prepend it
@@ -4515,6 +4688,12 @@ function cancelUnseenTurnResync(conversationId: number): void {
   unseenTurnResyncCancels.get(conversationId)?.()
 }
 
+const retireRetryCancels = new Map<number, () => void>()
+
+function cancelRetireRetry(conversationId: number): void {
+  retireRetryCancels.get(conversationId)?.()
+}
+
 /**
  * Whether a fresh read of the transcript holds everything `promoted` (what the
  * promotion left in `localTurns`, all of which the read replaces) stood for,
@@ -4563,6 +4742,479 @@ function holdsUnseenTurnReply(
     return userTurnContentKey(turns[i]) === userTurnContentKey(endedPrompt)
   }
   return false
+}
+
+function normalizeReplyText(text: string): string {
+  return text.replace(/\s+/g, " ").trim()
+}
+
+function containsOrderedSubstrings(
+  haystack: string,
+  needles: readonly string[]
+): boolean {
+  let cursor = 0
+  for (const needle of needles) {
+    const idx = haystack.indexOf(needle, cursor)
+    if (idx === -1) return false
+    cursor = idx + needle.length
+  }
+  return true
+}
+
+function isUnsettledToolResultStatus(
+  status: string | null | undefined
+): boolean {
+  return (
+    status === "running" || status === "pending" || status === "in_progress"
+  )
+}
+
+function isPopulatedToolResult(
+  block: Extract<ContentBlock, { type: "tool_result" }>
+): boolean {
+  if (block.is_error) return true
+  if (
+    block.output_preview &&
+    normalizeReplyText(block.output_preview).length > 0
+  ) {
+    return true
+  }
+  if ((block.images?.length ?? 0) > 0) return true
+  if (block.exit_code != null) return true
+  if ((block.agent_transcript?.length ?? 0) > 0) return true
+  const stats = block.agent_stats
+  if (stats) {
+    if (
+      stats.status === "completed" ||
+      stats.status === "error" ||
+      stats.status === "failed"
+    ) {
+      return true
+    }
+    if (stats.total_duration_ms != null) return true
+    if ((stats.total_tool_use_count ?? 0) > 0) return true
+    if ((stats.tool_calls?.length ?? 0) > 0) return true
+    if ((stats.timeline?.length ?? 0) > 0) return true
+    if (
+      stats.recovered_result &&
+      normalizeReplyText(stats.recovered_result).length > 0
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function summarizeReplyContent(turns: readonly MessageTurn[]) {
+  const texts: string[] = []
+  const errors: string[] = []
+  const thinkingTexts: string[] = []
+  const unsettledToolUseIds = new Set<string>()
+  const toolResultsById = new Map<
+    string,
+    {
+      settled: boolean
+      populated: boolean
+      outputText: string
+      hasExitCode: boolean
+      isError: boolean
+    }
+  >()
+  let totalToolUses = 0
+  let totalToolResults = 0
+  let populatedToolResults = 0
+  let trailingToolUses = 0
+  let trailingToolResults = 0
+  let imageCount = 0
+
+  for (const turn of turns) {
+    for (const block of turn.blocks) {
+      switch (block.type) {
+        case "text": {
+          const normalized = normalizeReplyText(block.text)
+          if (normalized) {
+            texts.push(normalized)
+            trailingToolUses = 0
+            trailingToolResults = 0
+          }
+          break
+        }
+        case "tool_use":
+          if (isUnsettledToolResultStatus(block.status)) {
+            if (block.tool_use_id) unsettledToolUseIds.add(block.tool_use_id)
+          } else {
+            totalToolUses += 1
+            trailingToolUses += 1
+          }
+          break
+        case "tool_result": {
+          const settled =
+            (!block.tool_use_id ||
+              !unsettledToolUseIds.has(block.tool_use_id)) &&
+            !isUnsettledToolResultStatus(block.agent_stats?.status)
+          const outputText = block.output_preview
+            ? normalizeReplyText(block.output_preview)
+            : ""
+          const populated = settled && isPopulatedToolResult(block)
+          if (settled) {
+            totalToolResults += 1
+            trailingToolResults += 1
+            if (populated) populatedToolResults += 1
+          }
+          if (block.tool_use_id) {
+            const prev = toolResultsById.get(block.tool_use_id)
+            if (prev) {
+              toolResultsById.set(block.tool_use_id, {
+                settled: prev.settled || settled,
+                populated: prev.populated || populated,
+                outputText:
+                  outputText.length > prev.outputText.length
+                    ? outputText
+                    : prev.outputText,
+                hasExitCode: prev.hasExitCode || block.exit_code != null,
+                isError: prev.isError || block.is_error,
+              })
+            } else {
+              toolResultsById.set(block.tool_use_id, {
+                settled,
+                populated,
+                outputText,
+                hasExitCode: block.exit_code != null,
+                isError: block.is_error,
+              })
+            }
+          }
+          if (block.images?.length) imageCount += block.images.length
+          break
+        }
+        case "turn_error":
+          errors.push(normalizeReplyText(block.message))
+          trailingToolUses = 0
+          trailingToolResults = 0
+          break
+        case "image":
+          imageCount += 1
+          break
+        case "image_generation":
+          if (block.image != null) imageCount += 1
+          break
+        case "thinking": {
+          const normalized = normalizeReplyText(block.text)
+          if (normalized) thinkingTexts.push(normalized)
+          break
+        }
+      }
+    }
+  }
+
+  return {
+    texts,
+    errors,
+    totalToolUses,
+    totalToolResults,
+    populatedToolResults,
+    toolResultsById,
+    trailingToolUses,
+    trailingToolResults,
+    imageCount,
+    thinkingTexts,
+  }
+}
+
+/**
+ * Whether persisted turns for a round completely cover the local reply before
+ * retiring it. A round closed on disk by a later prompt belonging to this
+ * session (or a stamped in-flight prompt) is already whole; an open/trailing
+ * round must carry all normalized text/error/image/trailing-tool content so an
+ * incrementally persisted partial sub-turn (e.g. OpenCode/Gemini parsed before
+ * the in-flight stamp was checked) cannot drop the user's final answer.
+ */
+function persistedCoversLocalReply(
+  localReplyTurns: readonly MessageTurn[],
+  persistedReplyTurns: readonly MessageTurn[],
+  closedByFollowingUserPrompt: boolean
+): boolean {
+  if (persistedReplyTurns.length === 0) return false
+  if (closedByFollowingUserPrompt) return true
+
+  const local = summarizeReplyContent(localReplyTurns)
+  const persisted = summarizeReplyContent(persistedReplyTurns)
+
+  if (local.texts.length > 0) {
+    if (!containsOrderedSubstrings(persisted.texts.join(" "), local.texts)) {
+      return false
+    }
+  }
+  if (local.errors.length > 0) {
+    if (persisted.errors.length < local.errors.length) return false
+    const nonEmptyErrors = local.errors.filter(Boolean)
+    if (
+      nonEmptyErrors.length > 0 &&
+      !containsOrderedSubstrings(persisted.errors.join("\n"), nonEmptyErrors)
+    ) {
+      return false
+    }
+  }
+  if (persisted.imageCount < local.imageCount) return false
+  if (
+    local.trailingToolUses > 0 ||
+    local.trailingToolResults > 0 ||
+    (local.texts.length === 0 &&
+      local.errors.length === 0 &&
+      local.imageCount === 0 &&
+      (local.totalToolUses > 0 || local.totalToolResults > 0))
+  ) {
+    if (
+      persisted.totalToolUses < local.totalToolUses ||
+      persisted.totalToolResults < local.totalToolResults ||
+      persisted.populatedToolResults < local.populatedToolResults
+    ) {
+      return false
+    }
+    for (const [toolUseId, localResult] of local.toolResultsById) {
+      if (!localResult.settled) continue
+      const persistedResult = persisted.toolResultsById.get(toolUseId)
+      if (!persistedResult) continue
+      if (!persistedResult.settled) return false
+      if (localResult.populated && !persistedResult.populated) return false
+      if (
+        localResult.outputText.length > 0 &&
+        persistedResult.outputText.length > 0 &&
+        persistedResult.outputText.length < localResult.outputText.length &&
+        localResult.outputText.startsWith(persistedResult.outputText) &&
+        !persistedResult.hasExitCode &&
+        !persistedResult.isError
+      ) {
+        return false
+      }
+    }
+  }
+  if (
+    local.texts.length === 0 &&
+    local.errors.length === 0 &&
+    local.imageCount === 0 &&
+    local.totalToolUses === 0 &&
+    local.totalToolResults === 0 &&
+    local.thinkingTexts.length > 0
+  ) {
+    if (
+      !containsOrderedSubstrings(
+        persisted.thinkingTexts.join(" "),
+        local.thinkingTexts
+      )
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * Shared content-aware round matcher comparing `localTurns` in order against
+ * `turns[rangeStart..end)`. Uses prompt content keys and reply completeness so
+ * an unrelated persisted prompt (e.g. a cron/background prompt), an ambiguous
+ * duplicate prompt (e.g. `"continue"`), or an incrementally persisted partial
+ * reply cannot falsely cover a local round.
+ */
+function matchCoveredLocalRounds(
+  turns: MessageTurn[],
+  rangeStart: number,
+  end: number,
+  localTurns: MessageTurn[],
+  extraAmbiguousPrompts: readonly MessageTurn[] = [],
+  hasStampedInFlightAfter = false
+): {
+  retired: string[]
+  afterLastMatchedPos: number
+  blockedByIncompleteReply: boolean
+} {
+  const persistedUserIndices: number[] = []
+  for (let i = rangeStart; i < end; i++) {
+    if (turns[i].role === "user") persistedUserIndices.push(i)
+  }
+  const persistedRounds = persistedUserIndices.map((pos, idx) => {
+    const nextPos =
+      idx + 1 < persistedUserIndices.length
+        ? persistedUserIndices[idx + 1]
+        : end
+    return {
+      pos,
+      nextPos,
+      key: canonicalPromptMatchKey(turns[pos]),
+      hasReply: nextPos > pos + 1,
+      replyTurns: turns.slice(pos + 1, nextPos),
+    }
+  })
+
+  const localUserIndices: number[] = []
+  for (let i = 0; i < localTurns.length; i++) {
+    if (localTurns[i].role === "user") localUserIndices.push(i)
+  }
+  const localRounds = localUserIndices.map((pos, idx) => {
+    const nextPos =
+      idx + 1 < localUserIndices.length
+        ? localUserIndices[idx + 1]
+        : localTurns.length
+    return {
+      pos,
+      key: canonicalPromptMatchKey(localTurns[pos]),
+      hasReply: nextPos > pos + 1,
+      ids: localTurns.slice(pos, nextPos).map((t) => t.id),
+      replyTurns: localTurns.slice(pos + 1, nextPos),
+    }
+  })
+
+  const typedKey = (key: string, hasReply: boolean) =>
+    `${hasReply ? 1 : 0}:${key}`
+  const localKeyCounts = new Map<string, number>()
+  const localTypedCounts = new Map<string, number>()
+  for (const round of localRounds) {
+    localKeyCounts.set(round.key, (localKeyCounts.get(round.key) ?? 0) + 1)
+    const tk = typedKey(round.key, round.hasReply)
+    localTypedCounts.set(tk, (localTypedCounts.get(tk) ?? 0) + 1)
+  }
+  const extraPromptKeys = new Set<string>()
+  for (const prompt of extraAmbiguousPrompts) {
+    const key = canonicalPromptMatchKey(prompt)
+    extraPromptKeys.add(key)
+    localKeyCounts.set(key, (localKeyCounts.get(key) ?? 0) + 1)
+    const tk0 = typedKey(key, false)
+    const tk1 = typedKey(key, true)
+    localTypedCounts.set(tk0, (localTypedCounts.get(tk0) ?? 0) + 1)
+    localTypedCounts.set(tk1, (localTypedCounts.get(tk1) ?? 0) + 1)
+  }
+  const persistedKeyCounts = new Map<string, number>()
+  const persistedTypedCounts = new Map<string, number>()
+  for (const round of persistedRounds) {
+    persistedKeyCounts.set(
+      round.key,
+      (persistedKeyCounts.get(round.key) ?? 0) + 1
+    )
+    const tk = typedKey(round.key, round.hasReply)
+    persistedTypedCounts.set(tk, (persistedTypedCounts.get(tk) ?? 0) + 1)
+  }
+
+  const isClosedByFollowingUserPrompt = (
+    persistedIdx: number,
+    localIdx: number
+  ): boolean => {
+    if (hasStampedInFlightAfter) return true
+    if (persistedIdx + 1 >= persistedRounds.length) return false
+    const laterUserKeys = new Set(extraPromptKeys)
+    for (let k = localIdx + 1; k < localRounds.length; k++) {
+      laterUserKeys.add(localRounds[k].key)
+    }
+    if (laterUserKeys.size === 0) return false
+    for (let k = persistedIdx + 1; k < persistedRounds.length; k++) {
+      if (laterUserKeys.has(persistedRounds[k].key)) return true
+    }
+    return false
+  }
+
+  const retired: string[] = []
+  let afterLastMatchedPos = rangeStart
+  let blockedByIncompleteReply = false
+  const leadingEnd = localUserIndices[0] ?? localTurns.length
+  if (leadingEnd > 0) {
+    const persistedLeadingEnd = persistedUserIndices[0] ?? end
+    const persistedLeadingTurns =
+      persistedLeadingEnd > rangeStart
+        ? turns
+            .slice(rangeStart, persistedLeadingEnd)
+            .filter((t) => t.role !== "user")
+        : []
+    if (persistedLeadingTurns.length > 0) {
+      const leadingClosed =
+        hasStampedInFlightAfter ||
+        persistedRounds.some((r) => localKeyCounts.has(r.key))
+      if (
+        persistedCoversLocalReply(
+          localTurns.slice(0, leadingEnd),
+          persistedLeadingTurns,
+          leadingClosed
+        )
+      ) {
+        for (let i = 0; i < leadingEnd; i++) {
+          retired.push(localTurns[i].id)
+        }
+        afterLastMatchedPos = persistedLeadingEnd
+      } else {
+        blockedByIncompleteReply = true
+        return {
+          retired,
+          afterLastMatchedPos,
+          blockedByIncompleteReply,
+        }
+      }
+    }
+  }
+
+  let pCursor = 0
+  for (let localIdx = 0; localIdx < localRounds.length; localIdx++) {
+    const local = localRounds[localIdx]
+    const persistedKeyCount = persistedKeyCounts.get(local.key) ?? 0
+    if (persistedKeyCount === 0) continue
+    const ambiguous = (localKeyCounts.get(local.key) ?? 0) > persistedKeyCount
+    if (ambiguous) {
+      const tk = typedKey(local.key, local.hasReply)
+      const persistedTypedCount = persistedTypedCounts.get(tk) ?? 0
+      if (!local.hasReply) {
+        // When every persisted round for this prompt already has a reply, an
+        // unpersisted reply-less cancelled prompt can be skipped so a later
+        // replied round with the same text can still retire. If a reply-less
+        // persisted prompt exists, it could belong to another local round
+        // whose reply has not flushed yet — stop to preserve the anchor.
+        if (persistedTypedCount === 0) continue
+        break
+      }
+      if ((localTypedCounts.get(tk) ?? 0) > persistedTypedCount) {
+        // Stop before advancing `afterLastMatchedPos` past an unretired
+        // persisted candidate for this ambiguous surviving round.
+        break
+      }
+    }
+    let matchedIdx = -1
+    let blockedByPersistedPrompt = false
+    for (let j = pCursor; j < persistedRounds.length; j++) {
+      const persisted = persistedRounds[j]
+      if (persisted.key !== local.key) continue
+      if (local.hasReply) {
+        if (!persisted.hasReply) {
+          blockedByPersistedPrompt = true
+          break
+        }
+        if (
+          !persistedCoversLocalReply(
+            local.replyTurns,
+            persisted.replyTurns,
+            isClosedByFollowingUserPrompt(j, localIdx)
+          )
+        ) {
+          blockedByPersistedPrompt = true
+          blockedByIncompleteReply = true
+          break
+        }
+      } else if (ambiguous && persisted.hasReply) {
+        continue
+      }
+      matchedIdx = j
+      break
+    }
+    if (matchedIdx !== -1) {
+      retired.push(...local.ids)
+      afterLastMatchedPos = persistedRounds[matchedIdx].nextPos
+      pCursor = matchedIdx + 1
+    } else if (blockedByPersistedPrompt) {
+      // Preserve the boundary before a persisted prompt whose reply has not
+      // reached disk yet so later distinct rounds cannot jump past it.
+      break
+    }
+  }
+  return {
+    retired,
+    afterLastMatchedPos,
+    blockedByIncompleteReply,
+  }
 }
 
 function holdsExactlyTurns(
@@ -5578,6 +6230,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     // Skip fetch if session has active data (ongoing conversation)
     if (session && sessionHoldsActiveTurns(session)) return
 
+    cancelRetireRetry(conversationId)
     const generation = bumpFetchGeneration(conversationId)
     dispatch({ type: "FETCH_DETAIL_START", conversationId })
     getFolderConversation(conversationId, { tailTurns: TAIL_TURNS_DEFAULT })
@@ -5597,7 +6250,11 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
 
   const refetchDetail = (
     conversationId: number,
-    options?: { preserveLive?: boolean; dropLiveTurnIds?: string[] }
+    options?: {
+      preserveLive?: boolean
+      dropLiveTurnIds?: string[]
+      retireLocalTurns?: boolean
+    }
   ): Promise<void> => {
     // The session key is not always a fetchable DB id: a conversation started
     // as a new-chat draft keeps its virtual (negative) key for the tab's whole
@@ -5607,29 +6264,170 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     // backend for a nonexistent conversation, errors silently, and the stale
     // live buffers — e.g. an async sub-agent card frozen on its launch ack —
     // never flip to their persisted terminal state.
+    cancelRetireRetry(conversationId)
     const session = get().byConversationId.get(conversationId)
     const fetchId = session?.dbConversationId ?? conversationId
     const generation = bumpFetchGeneration(conversationId)
     dispatch({ type: "FETCH_DETAIL_START", conversationId })
-    return fetchDetailWindowed(fetchId, session?.detail ?? null)
-      .then((detail) => {
-        if (!isLatestGeneration(conversationId, generation)) return
-        dispatch({
-          type: "FETCH_DETAIL_SUCCESS",
-          conversationId,
-          detail,
-          preserveLive: options?.preserveLive ?? false,
-          dropLiveTurnIds: options?.dropLiveTurnIds,
+
+    if (!options?.retireLocalTurns) {
+      return fetchDetailWindowed(fetchId, session?.detail ?? null)
+        .then((detail) => {
+          if (!isLatestGeneration(conversationId, generation)) return
+          dispatch({
+            type: "FETCH_DETAIL_SUCCESS",
+            conversationId,
+            detail,
+            preserveLive: options?.preserveLive ?? false,
+            dropLiveTurnIds: options?.dropLiveTurnIds,
+          })
         })
-      })
-      .catch((error: unknown) => {
-        if (!isLatestGeneration(conversationId, generation)) return
-        dispatch({
-          type: "FETCH_DETAIL_ERROR",
-          conversationId,
-          error: toErrorMessage(error),
+        .catch((error: unknown) => {
+          if (!isLatestGeneration(conversationId, generation)) return
+          dispatch({
+            type: "FETCH_DETAIL_ERROR",
+            conversationId,
+            error: toErrorMessage(error),
+          })
         })
-      })
+    }
+
+    return new Promise<void>((resolve) => {
+      let cancelled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const cancel = (): void => {
+        if (cancelled) return
+        cancelled = true
+        if (timer) clearTimeout(timer)
+        if (retireRetryCancels.get(conversationId) === cancel) {
+          retireRetryCancels.delete(conversationId)
+        }
+        resolve()
+      }
+      retireRetryCancels.set(conversationId, cancel)
+
+      const attempt = (n: number): void => {
+        if (cancelled || !isLatestGeneration(conversationId, generation)) {
+          cancel()
+          return
+        }
+        const cur = get().byConversationId.get(conversationId)
+        if (!cur) {
+          cancel()
+          return
+        }
+        // Snapshot at each attempt so a turn promoted during the retry wait is
+        // checked for coverage and retired with the later read, while a turn
+        // promoted while this read is in flight stays outside the list and
+        // survives.
+        const attemptSnapshot = cur.localTurns
+        const batchBoundaryIndex = cur.batchBoundaryIndex
+        const attemptFetchId = cur.dbConversationId ?? conversationId
+        fetchDetailWindowed(attemptFetchId, cur.detail)
+          .then((detail) => {
+            const latest = get().byConversationId.get(conversationId)
+            if (
+              cancelled ||
+              !isLatestGeneration(conversationId, generation) ||
+              !latest
+            ) {
+              cancel()
+              return
+            }
+            const latestLocal = latest.localTurns
+            const effectiveBoundary =
+              batchBoundaryIndex ?? latest.batchBoundaryIndex
+            const start =
+              effectiveBoundary === null
+                ? -1
+                : effectiveBoundary - turnsOffsetOf(detail)
+            const inFlightId = detail.in_flight_user_turn_id ?? null
+            const end =
+              inFlightId === null
+                ? detail.turns.length
+                : detail.turns.findIndex(
+                    (t) => t.role === "user" && t.id === inFlightId
+                  )
+            const unstampedOptimistic = latest.optimisticTurns.filter(
+              (t) =>
+                t.role === "user" &&
+                (inFlightId === null || t.id !== inFlightId || end === -1)
+            )
+            const matched =
+              effectiveBoundary !== null && start >= 0 && end > start
+                ? matchCoveredLocalRounds(
+                    detail.turns,
+                    start,
+                    end,
+                    latestLocal,
+                    unstampedOptimistic,
+                    inFlightId !== null && end > start
+                  )
+                : null
+            const retiredIds = matched?.retired ?? []
+            const retiredSet = new Set(retiredIds)
+            const covered =
+              !matched?.blockedByIncompleteReply &&
+              (attemptSnapshot.length === 0 ||
+                attemptSnapshot.every((t) => retiredSet.has(t.id)))
+            const dispatchLoaded = (): void => {
+              const dropLiveTurnIds =
+                retiredIds.length > 0
+                  ? options.dropLiveTurnIds?.length
+                    ? [...options.dropLiveTurnIds, ...retiredIds]
+                    : retiredIds
+                  : options.dropLiveTurnIds
+              dispatch({
+                type: "FETCH_DETAIL_SUCCESS",
+                conversationId,
+                detail,
+                preserveLive: options.preserveLive ?? false,
+                dropLiveTurnIds,
+                reanchorRemainingLocalTurns: true,
+                retiredThroughRel: matched?.afterLastMatchedPos ?? null,
+              })
+              cancel()
+            }
+            if (covered) {
+              dispatchLoaded()
+              return
+            }
+            const canRetryForCoverage =
+              detail.turns.length === 0 ||
+              (effectiveBoundary !== null && start >= 0)
+            if (
+              canRetryForCoverage &&
+              n + 1 < UNSEEN_TURN_RESYNC_DELAYS_MS.length
+            ) {
+              timer = setTimeout(
+                () => attempt(n + 1),
+                UNSEEN_TURN_RESYNC_DELAYS_MS[n + 1]
+              )
+              return
+            }
+            if (detail.turns.length > 0) {
+              dispatchLoaded()
+              return
+            }
+            dispatch({ type: "CLEAR_DETAIL_LOADING", conversationId })
+            cancel()
+          })
+          .catch((error: unknown) => {
+            if (cancelled || !isLatestGeneration(conversationId, generation)) {
+              cancel()
+              return
+            }
+            dispatch({
+              type: "FETCH_DETAIL_ERROR",
+              conversationId,
+              error: toErrorMessage(error),
+            })
+            cancel()
+          })
+      }
+
+      attempt(0)
+    })
   }
 
   /**
@@ -6446,11 +7244,13 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
       cancelViewerDetailSync(conversationId)
       unseenTurnEnds.delete(conversationId)
       cancelUnseenTurnResync(conversationId)
+      cancelRetireRetry(conversationId)
       dispatch({ type: "REMOVE_CONVERSATION", conversationId })
     },
     reset: () => {
       unseenTurnEnds.clear()
       for (const cancel of [...unseenTurnResyncCancels.values()]) cancel()
+      for (const cancel of [...retireRetryCancels.values()]) cancel()
       dispatch({ type: "RESET" })
     },
   }
@@ -6572,6 +7372,8 @@ export function resetConversationRuntimeStore(): void {
   unseenTurnEnds.clear()
   for (const cancel of [...unseenTurnResyncCancels.values()]) cancel()
   unseenTurnResyncCancels.clear()
+  for (const cancel of [...retireRetryCancels.values()]) cancel()
+  retireRetryCancels.clear()
   for (const pending of pendingSessionReleases.values()) clearTimeout(pending)
   pendingSessionReleases.clear()
   timelineCache = new WeakMap()
