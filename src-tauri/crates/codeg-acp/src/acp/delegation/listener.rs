@@ -5287,7 +5287,7 @@ mod tests {
                 },
             )
             .await;
-        let broker = test_broker().await;
+        let broker = make_broker(Arc::new(MockSpawner::new())).await;
         let listener = make_listener(broker, tokens, Some(1))
             .with_session_messaging(messaging.clone());
 

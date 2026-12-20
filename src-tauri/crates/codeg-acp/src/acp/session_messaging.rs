@@ -103,14 +103,17 @@ impl SessionMessagingRuntimeConfig {
         Self::default()
     }
 
+    #[codeg_macros::boxed_async]
     pub async fn snapshot(&self) -> SessionMessagingConfig {
         self.inner.read().await.clone()
     }
 
+    #[codeg_macros::boxed_async]
     pub async fn set(&self, cfg: SessionMessagingConfig) {
         *self.inner.write().await = cfg;
     }
 
+    #[codeg_macros::boxed_async]
     pub async fn is_enabled(&self) -> bool {
         self.inner.read().await.enabled
     }

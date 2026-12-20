@@ -8080,7 +8080,10 @@ impl ConnectionManager {
     pub async fn live_conversation_states(
         &self,
     ) -> std::collections::HashMap<i32, crate::acp::session_messaging::LiveConversationBrief> {
-        let entries: Vec<(String, Arc<RwLock<SessionState>>)> = {
+        let entries: Vec<(
+            String,
+            Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
+        )> = {
             let connections = self.connections.lock().await;
             connections
                 .iter()
