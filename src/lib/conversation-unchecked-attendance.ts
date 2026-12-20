@@ -55,6 +55,7 @@ export function getCurrentlyAttendedConversationIds(): number[] {
       const firstLeaf = leaves[0]
       const groupOf = tabState.groupOf ?? {}
       const groupSelection = tabState.groupSelection ?? {}
+      const tileByGroup = tabState.tileByGroup ?? {}
       const tabsByGroup = new Map<string, TabItemInternal[]>()
       for (const tab of inScopeTabs) {
         const assigned = groupOf[tab.id]
@@ -67,6 +68,12 @@ export function getCurrentlyAttendedConversationIds(): number[] {
       for (const groupId of leaves) {
         const groupTabs = tabsByGroup.get(groupId)
         if (!groupTabs || groupTabs.length === 0) continue
+        if (tileByGroup[groupId] && groupTabs.length > 1) {
+          for (const tab of groupTabs) {
+            pushConversationId(ids, resolveTabConversationId(tab))
+          }
+          continue
+        }
         const selectedId = groupSelection[groupId]
         const visibleTab =
           (selectedId != null

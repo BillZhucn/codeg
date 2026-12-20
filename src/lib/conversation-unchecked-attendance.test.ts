@@ -40,6 +40,7 @@ describe("getCurrentlyAttendedConversationIds", () => {
       groupLayout: { type: "group", id: "g-main" },
       groupOf: {},
       groupSelection: {},
+      tileByGroup: {},
     })
   })
 
@@ -129,6 +130,31 @@ describe("getCurrentlyAttendedConversationIds", () => {
 
     // When the conversation pane is hidden, split-group selections are excluded too.
     useFolderTabsStore.setState({ enabled: false, scope: "global" })
+    useConversationUncheckedStore.getState().setConversationPaneVisible(false)
+    expect(getCurrentlyAttendedConversationIds()).toEqual([])
+  })
+
+  it("includes visible tiled members when tileByGroup is enabled while respecting scope and pane visibility", () => {
+    const tabs = [makeTab(10, 1), makeTab(20, 1), makeTab(30, 2)]
+    useTabStore.setState({
+      rawTabs: tabs,
+      tabs,
+      activeTabId: "conv-10",
+      groupLayout: { type: "group", id: "g-main" },
+      groupOf: {
+        "conv-10": "g-main",
+        "conv-20": "g-main",
+        "conv-30": "g-main",
+      },
+      groupSelection: { "g-main": "conv-10" },
+      tileByGroup: { "g-main": true },
+    })
+
+    expect(getCurrentlyAttendedConversationIds()).toEqual([10, 20, 30])
+
+    useFolderTabsStore.setState({ enabled: true, scope: 1 })
+    expect(getCurrentlyAttendedConversationIds()).toEqual([10, 20])
+
     useConversationUncheckedStore.getState().setConversationPaneVisible(false)
     expect(getCurrentlyAttendedConversationIds()).toEqual([])
   })
