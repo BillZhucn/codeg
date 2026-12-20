@@ -10,6 +10,7 @@ import {
   CODEX_BOT_LOGIN,
   FORK_BASE_BRANCH,
   FORK_FULL_REPO,
+  GITHUB_ACTIONS_BOT_EMAIL_RE,
   GIT_SAFE_CONFIG_ARGS,
   evaluatePrGates,
   extractLatestCodexState,
@@ -19,6 +20,7 @@ import {
   parsePrNumber,
   resolveAllowedRepoDir,
   resolveDefaultRepoRoot,
+  resolveWorkflowToken,
   runForkPrWorkflow,
   summarizeCheckRuns,
   validateStagedRelativePaths,
@@ -1460,6 +1462,120 @@ test("findExistingCodexReviewTrigger and review prevent duplicate triggers per h
       commentId: 7006,
       createdAt: "2026-12-18T12:10:00Z",
     }
+  )
+})
+
+test("resolveWorkflowToken uses GH_TOKEN only in GitHub Actions for BillZhucn/codeg", () => {
+  const invoke = (env) => {
+    let called = false
+    const token = resolveWorkflowToken("BillZhucn", {
+      env,
+      execFile() {
+        called = true
+        return "local-gh-auth-token\n"
+      },
+    })
+    return { token, called }
+  }
+
+  assert.deepEqual(
+    invoke({
+      GITHUB_REPOSITORY: FORK_FULL_REPO,
+      GH_TOKEN: "ci-token",
+    }),
+    { token: "local-gh-auth-token", called: true }
+  )
+  assert.deepEqual(
+    invoke({
+      GITHUB_ACTIONS: "true",
+      GITHUB_REPOSITORY: "other-owner/codeg",
+      GH_TOKEN: "ci-token",
+    }),
+    { token: "local-gh-auth-token", called: true }
+  )
+  assert.deepEqual(
+    invoke({
+      GITHUB_ACTIONS: "true",
+      GH_TOKEN: "ci-token",
+    }),
+    { token: "local-gh-auth-token", called: true }
+  )
+  assert.deepEqual(
+    invoke({
+      GITHUB_ACTIONS: "true",
+      GITHUB_REPOSITORY: "billzhucn/codeg",
+      GH_TOKEN: "  ci-token-123  ",
+    }),
+    { token: "ci-token-123", called: false }
+  )
+  assert.deepEqual(
+    invoke({
+      GITHUB_ACTIONS: "true",
+      GITHUB_REPOSITORY: FORK_FULL_REPO,
+      GH_TOKEN: "   ",
+    }),
+    { token: "local-gh-auth-token", called: true }
+  )
+})
+
+test("push allows GitHub Actions bot commits in history while local identity stays strict", () => {
+  const botEmail = "41898282+github-actions[bot]@users.noreply.github.com"
+  assert.ok(GITHUB_ACTIONS_BOT_EMAIL_RE.test(botEmail))
+  assert.equal(
+    parseGitIdent(`github-actions[bot] <${botEmail}> 1797613521 +0000`)
+      .noreplyOk,
+    false
+  )
+
+  const runPushWithLog = (logOutput) =>
+    runForkPrWorkflow(["push", "fork/feat-acp-bump-antigravity-1.6.1"], {
+      repoRoot: "/repo",
+      fs: makeFakeFs(),
+      resolveToken: () => "tok-fork",
+      execFile(bin, args) {
+        if (bin !== "git") throw new Error(`Unexpected bin: ${bin}`)
+        if (args.includes("remote") && args.includes("get-url")) {
+          if (args.includes("origin")) {
+            return "https://github.com/BillZhucn/codeg.git\n"
+          }
+          return ""
+        }
+        if (args.includes("--abbrev-ref")) {
+          return "fork/feat-acp-bump-antigravity-1.6.1\n"
+        }
+        if (
+          args.includes("GIT_AUTHOR_IDENT") ||
+          args.includes("GIT_COMMITTER_IDENT")
+        ) {
+          return "Bill <53694134+BillZhucn@users.noreply.github.com> 1797613521 +0000\n"
+        }
+        if (args.includes("show-ref")) return ""
+        if (args.includes("for-each-ref")) return ""
+        if (args.includes("log")) return logOutput
+        return ""
+      },
+      spawn() {
+        return { status: 0, signal: null, error: null }
+      },
+      stdout: makeCaptureStream().stream,
+    })
+
+  assert.equal(
+    runPushWithLog(
+      [
+        `1111111111111111111111111111111111111111\t53694134+BillZhucn@users.noreply.github.com\t53694134+BillZhucn@users.noreply.github.com`,
+        `2222222222222222222222222222222222222222\t${botEmail}\t${botEmail}`,
+      ].join("\n")
+    ),
+    0
+  )
+
+  assert.throws(
+    () =>
+      runPushWithLog(
+        `3333333333333333333333333333333333333333\tprivate@example.com\t${botEmail}\n`
+      ),
+    /non-noreply/
   )
 })
 

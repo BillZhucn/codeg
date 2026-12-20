@@ -118,6 +118,7 @@
     - `node --test scripts/generate-fork-updater-manifest.test.mjs`
     - `node --test scripts/with-fork-gh.test.mjs`
     - `node --test scripts/fork-pr-workflow.test.mjs`
+    - `node --test scripts/acp-upstream-verify.test.mjs`
   - **前端轻量检查（按改动范围执行）**：
     - `pnpm lint .`、`pnpm browser:agent:check`、`pnpm browser:agent:types`
     - 针对改动文件的定向 `vitest` 单测（如 `pnpm exec vitest run <test-file>`），无需在本地反复执行完整 `pnpm build`。
@@ -135,3 +136,4 @@
 - **会话详情「子智能体」统一分区与 Antigravity `run_workflow` 适配**：`src/lib/session-subagents.ts`、`src/components/layout/session-details-insights.tsx`、`src-tauri/crates/codeg-history/src/parsers/antigravity.rs`
 - **文件工作区按会话分组快关 & 左侧文件夹最近 5 条折叠预览**：`src/components/files/file-workspace-tab-bar.tsx`、`src/components/files/file-workspace-panel.tsx`、`src/components/conversations/sidebar-conversation-list.tsx`、`src/components/conversations/sidebar-conversation-grouping.ts`
 - **双源 GitHub 更新提醒、发版校验、PR 工作流封装与磁盘 I/O 守卫脚本**：`src-tauri/src/update/`、`scripts/verify-fork-metadata.mjs`、`scripts/verify-disk-io-guardrails.mjs`、`scripts/extract-fork-release-notes.mjs`、`scripts/with-fork-gh.mjs`、`scripts/fork-pr-workflow.mjs`、`scripts/fork-pr-workflow.test.mjs`、`FORK_CHANGELOG.md`
+- **ACP 上游版本巡检、隔离 A/B 冒烟验证与自动 Draft 升级工作流**：`scripts/acp-upstream-verify.mjs`、`scripts/acp-upstream-verify.test.mjs`、`.github/workflows/fork-acp-verify.yml`（每日 02:15 UTC + 手动触发；仅在 Linux + Windows 隔离临时目录 + 本地 loopback Mock 网关双双通过后创建 Draft 升级 PR 并触发一次 `@codex review`；如需 Draft PR 自动触发 `fork-test.yml` 与 Codex 审查，可在仓库 Secrets 配置可选的 `FORK_ACP_BOT_TOKEN` PAT，否则退回 `GITHUB_TOKEN` 并保留补丁 artifact）
