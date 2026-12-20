@@ -53,6 +53,7 @@ struct HopRecord {
     hop: u32,
     expires_at: Instant,
     token: u64,
+    committed: bool,
 }
 
 #[derive(Default)]
@@ -93,10 +94,26 @@ impl HopTable {
                 hop,
                 expires_at: now + HOP_TTL,
                 token,
+                committed: false,
             });
         HopReservation {
             target_session_id,
             token,
+        }
+    }
+
+    fn apply_human_reset(&mut self, conv_id: i32) {
+        // Clear previously committed records on a human-started turn, but keep
+        // uncommitted incoming reservations alive so a fast reply to an
+        // in-flight steer cannot wipe its hop count before delivery publishes.
+        let remove_key = if let Some(stack) = self.records.get_mut(&conv_id) {
+            stack.retain(|rec| !rec.committed);
+            stack.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            self.records.remove(&conv_id);
         }
     }
 
@@ -106,6 +123,7 @@ impl HopTable {
             return;
         };
         if let Some(idx) = stack.iter().position(|rec| rec.token == reservation.token) {
+            stack[idx].committed = true;
             // Entries strictly older than the newest committed reservation can
             // never become visible again when remaining reservations roll back.
             stack.drain(..idx);
@@ -167,10 +185,10 @@ impl DbSessionMessaging {
         hops.prune_expired(now);
         if caller_latest_turn_is_human {
             if let Some(cid) = caller_conv_id {
-                hops.records.remove(&cid);
+                hops.apply_human_reset(cid);
             }
         }
-        compute_next_hop(&hops.records, caller_conv_id, caller_latest_turn_is_human, now)
+        compute_next_hop(&hops.records, caller_conv_id, now)
     }
 
     async fn reserve_hop(&self, target_session_id: i32, hop: u32) -> HopReservation {
@@ -775,16 +793,11 @@ fn should_disconnect_after_spawn_send_error(err: &AcpError, turn_in_flight: bool
 fn compute_next_hop(
     hops: &HashMap<i32, Vec<HopRecord>>,
     caller_conv_id: Option<i32>,
-    caller_latest_turn_is_human: bool,
     now: Instant,
 ) -> Result<u32, u32> {
-    let caller_hop = if caller_latest_turn_is_human {
-        0
-    } else {
-        caller_conv_id
-            .and_then(|cid| HopTable::current_hop(hops, cid, now))
-            .unwrap_or(0)
-    };
+    let caller_hop = caller_conv_id
+        .and_then(|cid| HopTable::current_hop(hops, cid, now))
+        .unwrap_or(0);
     let next = caller_hop + 1;
     if next > MAX_SESSION_MESSAGE_HOPS {
         Err(caller_hop)
@@ -973,28 +986,38 @@ mod tests {
     #[test]
     fn hop_counter_enforces_limit_and_resets_on_human_turn_or_expiry() {
         let now = Instant::now();
-        let mut hops = HashMap::new();
-        assert_eq!(compute_next_hop(&hops, Some(1), false, now), Ok(1));
+        let mut table = HopTable::default();
+        assert_eq!(compute_next_hop(&table.records, Some(1), now), Ok(1));
 
-        hops.insert(
-            1,
-            vec![HopRecord {
-                hop: MAX_SESSION_MESSAGE_HOPS,
-                expires_at: now + Duration::from_secs(60),
-                token: 1,
-            }],
-        );
+        let r = table.reserve(1, MAX_SESSION_MESSAGE_HOPS, now);
+        table.commit(r, now);
         assert_eq!(
-            compute_next_hop(&hops, Some(1), false, now),
+            compute_next_hop(&table.records, Some(1), now),
             Err(MAX_SESSION_MESSAGE_HOPS)
         );
-        // Human turn resets hop counter.
-        assert_eq!(compute_next_hop(&hops, Some(1), true, now), Ok(1));
         // Expired TTL resets hop counter.
         assert_eq!(
-            compute_next_hop(&hops, Some(1), false, now + Duration::from_secs(120)),
+            compute_next_hop(&table.records, Some(1), now + HOP_TTL + Duration::from_secs(1)),
             Ok(1)
         );
+        // Human turn resets committed hop records when no steer is in flight.
+        table.apply_human_reset(1);
+        assert_eq!(compute_next_hop(&table.records, Some(1), now), Ok(1));
+
+        // Human turn must NOT wipe an uncommitted incoming reservation (e.g.
+        // fast reply to an in-flight native steer before feedback publishes).
+        let old = table.reserve(1, 3, now);
+        table.commit(old, now);
+        let incoming = table.reserve(1, MAX_SESSION_MESSAGE_HOPS, now);
+        table.apply_human_reset(1);
+        assert_eq!(
+            compute_next_hop(&table.records, Some(1), now),
+            Err(MAX_SESSION_MESSAGE_HOPS)
+        );
+        // Once the in-flight steer commits, a later human turn resets it.
+        table.commit(incoming, now);
+        table.apply_human_reset(1);
+        assert_eq!(compute_next_hop(&table.records, Some(1), now), Ok(1));
     }
 
     #[test]
