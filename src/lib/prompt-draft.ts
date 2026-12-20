@@ -111,6 +111,7 @@ function projectPromptDraftTextBlocks(draft: PromptDraft): string[] {
                 id: block.uri,
                 label: block.uri,
                 uri: block.uri,
+                meta: { fileKind: "file" },
               })
             : "[]()"
         )
@@ -123,6 +124,7 @@ function projectPromptDraftTextBlocks(draft: PromptDraft): string[] {
               id: block.name,
               label: block.name,
               uri: block.uri,
+              meta: { fileKind: "file" },
             })
           : `[${block.name}]()`
       )

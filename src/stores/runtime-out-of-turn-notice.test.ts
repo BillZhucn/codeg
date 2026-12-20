@@ -1878,6 +1878,7 @@ describe("retireLocalTurns on out-of-turn reload", () => {
             raw_output_total_bytes: 2,
             locations: null,
             meta: null,
+            images: [],
           },
         },
         { type: "text", text: "final answer" },
