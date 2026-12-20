@@ -9,6 +9,7 @@ import type { DbConversationSummary } from "@/lib/types"
 import {
   buildActivityRows,
   classifyActivityConversation,
+  collectActiveSubtreeParentIds,
   conversationRowTimestamp,
   isConversationActive,
   selectActivityConversationsWithReuse,
@@ -394,6 +395,116 @@ describe("buildActivityRows", () => {
       "conv:22@2",
       "group:today:1",
       "conv:40@0",
+    ])
+  })
+
+  it("ranks unchecked finished runs in tier 2 inside Priorities and auto-expands unchecked subtrees", () => {
+    const awaitingRoot = conv(1, 10, {
+      status: "in_progress",
+      updated_at: dayIso(0, 8),
+    })
+    const runningRoot = conv(2, 10, {
+      status: "in_progress",
+      updated_at: dayIso(0, 9),
+    })
+    const uncheckedRoot = conv(3, 10, {
+      status: "pending_review",
+      updated_at: dayIso(5, 10),
+    })
+    const parentWithUncheckedAsk = conv(4, 10, {
+      status: "completed",
+      child_count: 1,
+      updated_at: dayIso(12, 10),
+    })
+    const uncheckedAsk = conv(41, 10, {
+      parent_id: 4,
+      kind: "ask",
+      status: "pending_review",
+    })
+    const checkedToday = conv(5, 10, {
+      status: "pending_review",
+      updated_at: dayIso(0, 14),
+    })
+
+    const attention: AttentionIndex = new Map([[1, "permission"]])
+    const uncheckedIds = new Set([3, 41])
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [4, [uncheckedAsk]],
+    ])
+
+    const selected = selectActivityConversationsWithReuse(
+      [
+        checkedToday,
+        uncheckedRoot,
+        parentWithUncheckedAsk,
+        runningRoot,
+        awaitingRoot,
+      ],
+      false,
+      new Set([10]),
+      attention,
+      [],
+      childrenByParent,
+      new Set(),
+      new Map(),
+      uncheckedIds
+    )
+
+    // Tier 0 (awaiting): 1
+    // Tier 1 (running): 2
+    // Tier 2 (unchecked): 3 (day-5) before 4 (day-12)
+    // Tier 3 (settled): 5
+    expect(selected.map((c) => c.id)).toEqual([1, 2, 3, 4, 5])
+
+    expect(
+      collectActiveSubtreeParentIds({
+        conversations: selected,
+        attention,
+        childrenByParent,
+        uncheckedIds,
+      })
+    ).toEqual(new Set([4]))
+
+    const rows = buildActivityRows({
+      conversations: selected,
+      attention,
+      uncheckedIds,
+      conversationExpanded: new Set([4]),
+      childrenByParent,
+      currentTime: NOW,
+    })
+
+    expect(
+      rows.map((r) =>
+        r.kind === "activity-group"
+          ? `group:${r.groupId}:${r.count}`
+          : r.kind === "conversation"
+            ? `conv:${r.conversation.id}@${r.depth}`
+            : r.kind
+      )
+    ).toEqual([
+      "group:priorities:4",
+      "conv:1@0",
+      "conv:2@0",
+      "conv:3@0",
+      "conv:4@0",
+      "conv:41@1",
+      "group:today:1",
+      "conv:5@0",
+    ])
+
+    // Once cleared, unchecked runs fall back to their dated buckets.
+    const clearedRows = buildActivityRows({
+      conversations: [uncheckedRoot, checkedToday],
+      uncheckedIds: new Set(),
+      currentTime: NOW,
+    })
+    const groups = clearedRows.filter(
+      (r): r is ActivityGroupRow => r.kind === "activity-group"
+    )
+    expect(groups.map((g) => g.groupId)).toEqual([
+      "today",
+      `weekday:${new Date(2026, 11, 13, 0, 0, 0, 0).getTime()}`,
     ])
   })
 })

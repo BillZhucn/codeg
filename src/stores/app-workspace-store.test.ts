@@ -11,6 +11,10 @@ import {
   resetAppWorkspaceStore,
   useAppWorkspaceStore,
 } from "./app-workspace-store"
+import {
+  uncheckedStorageKey,
+  useConversationUncheckedStore,
+} from "./conversation-unchecked-store"
 import type { DbConversationSummary, FolderDetail } from "@/lib/types"
 
 vi.mock("@/lib/api", () => ({
@@ -1045,5 +1049,310 @@ describe("ensureGitHead — HEAD for a folder the poll doesn't cover", () => {
     expect(useAppWorkspaceStore.getState().gitHeads.get(9)?.branch).toBe(
       "task/new"
     )
+  })
+})
+
+describe("unknown child metadata resolution for unchecked status events", () => {
+  it("coalesces lookup for unexpanded children, records parent links, and marks only checkable kinds", async () => {
+    const store = useAppWorkspaceStore.getState()
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 10,
+        status: "completed",
+        child_count: 2,
+        updated_at: "2026-01-01T00:00:00.000Z",
+      })
+    )
+    mockListAllConversations.mockClear()
+    mockListAllConversations.mockResolvedValueOnce([
+      makeSummary({ id: 10, status: "completed", child_count: 2 }),
+      makeSummary({
+        id: 99,
+        kind: "ask",
+        parent_id: 10,
+        status: "pending_review",
+        updated_at: "2026-01-01T00:05:00.000Z",
+      }),
+      makeSummary({
+        id: 100,
+        kind: "delegate",
+        parent_id: 10,
+        status: "pending_review",
+        updated_at: "2026-01-01T00:04:00.000Z",
+      }),
+    ])
+
+    store.updateConversationLocal(99, { status: "in_progress" })
+    store.updateConversationLocal(100, { status: "in_progress" })
+    store.updateConversationLocal(99, { status: "pending_review" })
+    store.updateConversationLocal(100, { status: "pending_review" })
+
+    await vi.waitFor(() => {
+      expect(mockListAllConversations).toHaveBeenCalledTimes(1)
+      expect(
+        useConversationUncheckedStore.getState().uncheckedIds.has(99)
+      ).toBe(true)
+    })
+
+    expect(mockListAllConversations).toHaveBeenCalledWith({
+      include_children: true,
+    })
+    expect(useConversationUncheckedStore.getState().uncheckedIds.has(100)).toBe(
+      false
+    )
+    const after = useAppWorkspaceStore.getState()
+    expect(after.parentByConversationId.get(99)).toBe(10)
+    expect(after.parentByConversationId.get(100)).toBe(10)
+    expect(after.conversations[0]?.tree_updated_at).toBe(
+      "2026-01-01T00:05:00.000Z"
+    )
+  })
+
+  it("resolves parent links for hydrated unchecked child ids after reload without refetching absent ids", async () => {
+    localStorage.setItem(uncheckedStorageKey(), JSON.stringify([99, 999]))
+    useConversationUncheckedStore.getState().hydrate()
+    mockListAllConversations.mockClear()
+    mockListAllConversations
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+      ])
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+        makeSummary({
+          id: 99,
+          kind: "ask",
+          parent_id: 10,
+          status: "pending_review",
+          updated_at: "2026-01-01T00:06:00.000Z",
+        }),
+      ])
+
+    await useAppWorkspaceStore.getState().refreshConversations()
+
+    await vi.waitFor(() => {
+      expect(mockListAllConversations).toHaveBeenCalledTimes(2)
+      expect(
+        useAppWorkspaceStore.getState().parentByConversationId.get(99)
+      ).toBe(10)
+    })
+    expect(mockListAllConversations).toHaveBeenNthCalledWith(2, {
+      include_children: true,
+    })
+    expect(useConversationUncheckedStore.getState().uncheckedIds.has(99)).toBe(
+      true
+    )
+    expect(useConversationUncheckedStore.getState().uncheckedIds.has(999)).toBe(
+      false
+    )
+    expect(
+      useAppWorkspaceStore.getState().conversations[0]?.tree_updated_at
+    ).toBe("2026-01-01T00:06:00.000Z")
+
+    // Subsequent refresh reconciles the already-linked unchecked child (99) so
+    // a remote completion while disconnected clears its obsolete marker.
+    mockListAllConversations
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+      ])
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+        makeSummary({
+          id: 99,
+          kind: "ask",
+          parent_id: 10,
+          status: "completed",
+          updated_at: "2026-01-01T00:07:00.000Z",
+        }),
+      ])
+    await useAppWorkspaceStore.getState().refreshConversations()
+    await vi.waitFor(() => {
+      expect(mockListAllConversations).toHaveBeenCalledTimes(4)
+      expect(
+        useConversationUncheckedStore.getState().uncheckedIds.has(99)
+      ).toBe(false)
+    })
+
+    // Once 99 is completed and 999 was pruned, another refresh fetches roots only.
+    mockListAllConversations.mockResolvedValueOnce([
+      makeSummary({
+        id: 10,
+        status: "completed",
+        child_count: 1,
+        updated_at: "2026-01-01T00:00:00.000Z",
+      }),
+    ])
+    await useAppWorkspaceStore.getState().refreshConversations()
+    await Promise.resolve()
+    expect(mockListAllConversations).toHaveBeenCalledTimes(5)
+    localStorage.clear()
+  })
+
+  it("reconciles running non-root children on refresh after reconnect even when already linked", async () => {
+    const store = useAppWorkspaceStore.getState()
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 10,
+        status: "completed",
+        child_count: 2,
+        updated_at: "2026-01-01T00:00:00.000Z",
+      })
+    )
+    // Simulate previously expanded running Ask child (99) and another running
+    // Ask child (101) that was deleted while disconnected.
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 99,
+        kind: "ask",
+        parent_id: 10,
+        status: "in_progress",
+      })
+    )
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 101,
+        kind: "ask",
+        parent_id: 10,
+        status: "in_progress",
+      })
+    )
+    mockListAllConversations.mockClear()
+    mockListAllConversations
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+      ])
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+        makeSummary({
+          id: 99,
+          kind: "ask",
+          parent_id: 10,
+          status: "pending_review",
+          updated_at: "2026-01-01T00:08:00.000Z",
+        }),
+      ])
+
+    await useAppWorkspaceStore.getState().refreshConversations()
+
+    await vi.waitFor(() => {
+      expect(mockListAllConversations).toHaveBeenCalledTimes(2)
+      expect(
+        useConversationUncheckedStore.getState().uncheckedIds.has(99)
+      ).toBe(true)
+    })
+    expect(mockListAllConversations).toHaveBeenNthCalledWith(2, {
+      include_children: true,
+    })
+
+    // Mark 99 checked; next refresh should not re-fetch metadata since 101 was
+    // cleared from inProgressIds when absent.
+    useConversationUncheckedStore.getState().markChecked(99)
+    mockListAllConversations.mockResolvedValueOnce([
+      makeSummary({
+        id: 10,
+        status: "completed",
+        child_count: 1,
+        updated_at: "2026-01-01T00:00:00.000Z",
+      }),
+    ])
+    await useAppWorkspaceStore.getState().refreshConversations()
+    await Promise.resolve()
+    expect(mockListAllConversations).toHaveBeenCalledTimes(3)
+    localStorage.clear()
+  })
+
+  it("retries failed metadata lookups for pending unknown-kind finished children on reconnect refresh", async () => {
+    const store = useAppWorkspaceStore.getState()
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 10,
+        status: "completed",
+        child_count: 1,
+        updated_at: "2026-01-01T00:00:00.000Z",
+      })
+    )
+    mockListAllConversations.mockClear()
+    // First metadata lookup fails while the child finishes during disconnect.
+    mockListAllConversations.mockRejectedValueOnce(new Error("offline"))
+
+    store.updateConversationLocal(123, { status: "in_progress" })
+    store.updateConversationLocal(123, { status: "pending_review" })
+    await vi.waitFor(() => {
+      expect(mockListAllConversations).toHaveBeenCalledTimes(1)
+    })
+    expect(useConversationUncheckedStore.getState().uncheckedIds.has(123)).toBe(
+      false
+    )
+
+    // Reconnect refresh fetches roots only, then retries the pending child id.
+    mockListAllConversations
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+      ])
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+        makeSummary({
+          id: 123,
+          kind: "ask",
+          parent_id: 10,
+          status: "pending_review",
+          updated_at: "2026-01-01T00:09:00.000Z",
+        }),
+      ])
+
+    await useAppWorkspaceStore.getState().refreshConversations()
+
+    await vi.waitFor(() => {
+      expect(mockListAllConversations).toHaveBeenCalledTimes(3)
+      expect(
+        useConversationUncheckedStore.getState().uncheckedIds.has(123)
+      ).toBe(true)
+    })
+    expect(mockListAllConversations).toHaveBeenNthCalledWith(3, {
+      include_children: true,
+    })
+    expect(
+      useAppWorkspaceStore.getState().parentByConversationId.get(123)
+    ).toBe(10)
+    localStorage.clear()
   })
 })

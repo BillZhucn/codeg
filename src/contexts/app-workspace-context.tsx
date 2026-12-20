@@ -4,9 +4,21 @@ import { useEffect, type ReactNode } from "react"
 import { getGitHead } from "@/lib/api"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
 import { useAcpEvent } from "@/contexts/acp-connections-context"
+import {
+  getCurrentlyAttendedConversationIds,
+  installUncheckedAttendancePredicate,
+} from "@/lib/conversation-unchecked-attendance"
+import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useConversationRuntimeStore } from "@/stores/conversation-runtime-store"
+import {
+  ATTENDED_CLEAR_DELAY_MS,
+  followStoredUncheckedResults,
+  useConversationUncheckedStore,
+} from "@/stores/conversation-unchecked-store"
+import { useFolderTabsStore } from "@/stores/folder-tabs-store"
 import { useTabStore } from "@/stores/tab-store"
+import { useWorkbenchRouteStore } from "@/stores/workbench-route-store"
 import {
   CONVERSATIONS_BULK_CHANGED_EVENT,
   CONVERSATION_CHANGED_EVENT,
@@ -45,10 +57,16 @@ function syncOpenViewerDetail(conversationId: number): void {
  */
 export function AppWorkspaceProvider({ children }: AppWorkspaceProviderProps) {
   useEffect(() => {
+    installUncheckedAttendancePredicate()
+    useConversationUncheckedStore.getState().hydrate()
     const { fetchFolders, refreshConversations } =
       useAppWorkspaceStore.getState()
     void fetchFolders()
     void refreshConversations()
+    window.addEventListener("storage", followStoredUncheckedResults)
+    return () => {
+      window.removeEventListener("storage", followStoredUncheckedResults)
+    }
   }, [])
 
   // Subscribe to the global `conversation://changed` side-channel so any
@@ -253,7 +271,72 @@ export function AppWorkspaceProvider({ children }: AppWorkspaceProviderProps) {
     }
   }, [activeFolderId, activeFolderPath])
 
-  return <>{children}</>
+  return (
+    <>
+      <UncheckedConversationAttendanceBridge />
+      {children}
+    </>
+  )
+}
+
+function UncheckedConversationAttendanceBridge() {
+  const hasUnchecked = useConversationUncheckedStore(
+    (s) => s.uncheckedIds.size > 0
+  )
+
+  useEffect(() => {
+    if (!hasUnchecked) return
+
+    const pendingTimers = new Map<number, ReturnType<typeof setTimeout>>()
+
+    const evaluate = () => {
+      const attended = new Set(getCurrentlyAttendedConversationIds())
+      const unchecked = useConversationUncheckedStore.getState().uncheckedIds
+
+      for (const [id, timer] of pendingTimers) {
+        if (!attended.has(id) || !unchecked.has(id)) {
+          clearTimeout(timer)
+          pendingTimers.delete(id)
+        }
+      }
+
+      for (const id of attended) {
+        if (!unchecked.has(id) || pendingTimers.has(id)) continue
+        const timer = setTimeout(() => {
+          pendingTimers.delete(id)
+          if (getCurrentlyAttendedConversationIds().includes(id)) {
+            useConversationUncheckedStore.getState().markChecked(id)
+          }
+        }, ATTENDED_CLEAR_DELAY_MS)
+        pendingTimers.set(id, timer)
+      }
+    }
+
+    evaluate()
+
+    window.addEventListener("focus", evaluate)
+    window.addEventListener("blur", evaluate)
+    document.addEventListener("visibilitychange", evaluate)
+    const unsubs: Array<() => void> = []
+    if (typeof useTabStore.subscribe === "function") {
+      unsubs.push(useTabStore.subscribe(evaluate))
+    }
+    unsubs.push(useFolderTabsStore.subscribe(evaluate))
+    unsubs.push(useWorkbenchRouteStore.subscribe(evaluate))
+    unsubs.push(useAskConversationDrawerStore.subscribe(evaluate))
+    unsubs.push(useConversationUncheckedStore.subscribe(evaluate))
+
+    return () => {
+      window.removeEventListener("focus", evaluate)
+      window.removeEventListener("blur", evaluate)
+      document.removeEventListener("visibilitychange", evaluate)
+      for (const unsub of unsubs) unsub()
+      for (const timer of pendingTimers.values()) clearTimeout(timer)
+      pendingTimers.clear()
+    }
+  }, [hasUnchecked])
+
+  return null
 }
 
 /**

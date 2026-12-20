@@ -2465,7 +2465,7 @@
       "sectionFolders": "文件夹",
       "sectionChats": "聊天",
       "sectionRecent": "最近",
-      "timeGroupPriorities": "进行中",
+      "timeGroupPriorities": "优先事项",
       "timeGroupToday": "今天",
       "timeGroupYesterday": "昨天",
       "timeGroupPrevious7Days": "前 7 天",
@@ -2513,7 +2513,7 @@
       "personalAgentUnreadBots": "{count} 个助手有未读消息",
       "personalAgentBadge": "由个人助手派出",
       "sectionAssistants": "助手",
-      "timeGroupPrioritiesTooltip": "包含当前正在执行的任务",
+      "timeGroupPrioritiesTooltip": "包含正在执行的会话，以及运行结束但尚未查看结果的会话",
       "recentGroupingModeTime": "切换为时间分组",
       "recentGroupingModeFlat": "切换为平铺列表",
       "listModeGrouped": "分组",
@@ -2524,7 +2524,14 @@
       "focusSessionMode": "专注单页会话",
       "focusSessionModeHint": "隐藏顶部会话标签条，在单会话或分屏下均将标题栏融入单行顶栏；随时可切回多标签页视图。",
       "filesFollowSession": "文件栏跟随会话",
-      "filesFollowSessionHint": "右侧仅显示当前会话打开的文件、预览和停靠提问标签，切回会话时自动恢复。"
+      "filesFollowSessionHint": "右侧仅显示当前会话打开的文件、预览和停靠提问标签，切回会话时自动恢复。",
+      "statusUncheckedShort": "待查看",
+      "statusUncheckedBadge": "运行完成，待查看结果",
+      "statusUncheckedTooltip": "运行已完成，尚未查看结果",
+      "statusUncheckedFailedBadge": "运行中断，待查看结果",
+      "statusUncheckedFailedTooltip": "后台运行已结束或异常中断，尚未查看结果",
+      "uncheckedCountBadge": "{count, plural, other {# 个会话待查看结果}}",
+      "markAllChecked": "全部标为已查看"
     },
     "conversation": {
       "reloadFailed": "会话重新加载失败：{message}",
@@ -2668,7 +2675,8 @@
       "expandSubsessions": "展开子会话",
       "collapseSubsessions": "折叠子会话",
       "switchToTabsMode": "切换到多标签页",
-      "switchToFocusMode": "切换到专注单页"
+      "switchToFocusMode": "切换到专注单页",
+      "markChecked": "标为已查看"
     },
     "moveConversation": {
       "menuLabel": "移动到",

@@ -93,4 +93,33 @@ describe("ConversationStatusDot", () => {
     expect(dotOf(container).className).toContain("h-1 w-1")
     expect(dotOf(container).className).toContain("ring-0")
   })
+
+  it("marks unchecked finished dots emerald/red and lets attention outrank them", () => {
+    const ready = render(
+      <ConversationStatusDot status="pending_review" unchecked />
+    )
+    const readyDot = dotOf(ready.container)
+    expect(readyDot.className).toContain("bg-emerald-500")
+    expect(readyDot.getAttribute("data-unchecked")).toBe("true")
+    ready.unmount()
+
+    const failed = render(
+      <ConversationStatusDot status="cancelled" unchecked />
+    )
+    const failedDot = dotOf(failed.container)
+    expect(failedDot.className).toContain("bg-red-500")
+    expect(failedDot.getAttribute("data-unchecked")).toBe("failed")
+    failed.unmount()
+
+    const awaiting = render(
+      <ConversationStatusDot
+        status="pending_review"
+        attention="permission"
+        unchecked
+      />
+    )
+    const awaitingDot = dotOf(awaiting.container)
+    expect(awaitingDot.className).toContain("bg-violet-500")
+    expect(awaitingDot.getAttribute("data-unchecked")).toBeNull()
+  })
 })

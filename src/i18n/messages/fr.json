@@ -2465,7 +2465,7 @@
       "sectionFolders": "Dossiers",
       "sectionChats": "Discussion",
       "sectionRecent": "Récents",
-      "timeGroupPriorities": "En cours",
+      "timeGroupPriorities": "Priorités",
       "timeGroupToday": "Aujourd'hui",
       "timeGroupYesterday": "Hier",
       "timeGroupPrevious7Days": "7 derniers jours",
@@ -2513,7 +2513,7 @@
       "personalAgentUnreadBots": "{count, plural, one {# assistant a des messages non lus} other {# assistants ont des messages non lus}}",
       "personalAgentBadge": "Confiée par l'agent personnel",
       "sectionAssistants": "Assistants",
-      "timeGroupPrioritiesTooltip": "Comprend les sessions actuellement en cours d'exécution",
+      "timeGroupPrioritiesTooltip": "Inclut les sessions actives et les exécutions terminées dont le résultat n'a pas encore été vérifié",
       "recentGroupingModeTime": "Passer au regroupement par date",
       "recentGroupingModeFlat": "Passer à la liste plate",
       "listModeGrouped": "Groupé",
@@ -2524,7 +2524,14 @@
       "focusSessionMode": "Vue session concentrée",
       "focusSessionModeHint": "Garde chaque panneau de conversation (simple ou scindé) dans une barre supérieure unique épurée. Revenez à la barre d’onglets à tout moment.",
       "filesFollowSession": "Les fichiers suivent la session",
-      "filesFollowSessionHint": "Affiche uniquement les fichiers, aperçus et questions ancrées de la session active, et les restaure lorsque vous y revenez."
+      "filesFollowSessionHint": "Affiche uniquement les fichiers, aperçus et questions ancrées de la session active, et les restaure lorsque vous y revenez.",
+      "statusUncheckedShort": "Prêt",
+      "statusUncheckedBadge": "Exécution terminée — prête à vérifier",
+      "statusUncheckedTooltip": "L'exécution est terminée et le résultat n'a pas encore été vérifié",
+      "statusUncheckedFailedBadge": "Exécution arrêtée — à vérifier",
+      "statusUncheckedFailedTooltip": "L'exécution en arrière-plan s'est arrêtée ou a échoué et n'a pas encore été vérifiée",
+      "uncheckedCountBadge": "{count, plural, one {# session prête à vérifier} other {# sessions prêtes à vérifier}}",
+      "markAllChecked": "Tout marquer comme vérifié"
     },
     "conversation": {
       "reloadFailed": "Échec du rechargement de la conversation : {message}",
@@ -2668,7 +2675,8 @@
       "expandSubsessions": "Développer les sous-conversations",
       "collapseSubsessions": "Réduire les sous-conversations",
       "switchToTabsMode": "Afficher la barre d’onglets",
-      "switchToFocusMode": "Vue session concentrée"
+      "switchToFocusMode": "Vue session concentrée",
+      "markChecked": "Marquer comme vérifié"
     },
     "moveConversation": {
       "menuLabel": "Déplacer vers",

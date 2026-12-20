@@ -39,6 +39,7 @@ import { useTasksView } from "@/contexts/tasks-view-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useFolderTabsStore } from "@/stores/folder-tabs-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 import { useSessionFileTabsStore } from "@/stores/session-file-tabs-store"
 import { useSessionViewModeStore } from "@/stores/session-view-mode-store"
 import { useConversationAttentionIndex } from "@/hooks/use-conversation-attention"
@@ -49,6 +50,7 @@ import {
 import {
   isConversationTreeAwaiting,
   isConversationTreeRunning,
+  isConversationTreeUnchecked,
 } from "@/components/conversations/sidebar-conversation-grouping"
 import { HarnessUpdatesBadge } from "@/components/harness/harness-updates-badge"
 import { ExtensionIcon } from "@/components/extensions/extension-icon"
@@ -284,6 +286,7 @@ export function Sidebar() {
   const parentByConversationId = useAppWorkspaceStore(
     (s) => s.parentByConversationId
   )
+  const uncheckedIds = useConversationUncheckedStore((s) => s.uncheckedIds)
   const folders = useAppWorkspaceStore((s) => s.folders)
   const attention = useConversationAttentionIndex()
   // Controlled only so the tag filter's "Manage tags…" can close the menu on
@@ -319,9 +322,10 @@ export function Sidebar() {
     () => new Set(folders.map((folder) => folder.id)),
     [folders]
   )
-  const { awaitingCount, runningCount } = useMemo(() => {
+  const { awaitingCount, runningCount, uncheckedCount } = useMemo(() => {
     let awaiting = 0
     let running = 0
+    let unchecked = 0
     const tagActive = isTagFilterActive(tagFilter)
     for (const conv of conversations) {
       if (conv.kind !== "chat" && !openFolderIds.has(conv.folder_id)) continue
@@ -338,9 +342,22 @@ export function Sidebar() {
         awaiting += 1
       } else if (isConversationTreeRunning(conv)) {
         running += 1
+      } else if (
+        isConversationTreeUnchecked(
+          conv,
+          uncheckedIds,
+          undefined,
+          parentByConversationId
+        )
+      ) {
+        unchecked += 1
       }
     }
-    return { awaitingCount: awaiting, runningCount: running }
+    return {
+      awaitingCount: awaiting,
+      runningCount: running,
+      uncheckedCount: unchecked,
+    }
   }, [
     conversations,
     openFolderIds,
@@ -348,6 +365,7 @@ export function Sidebar() {
     tagFilter,
     attention,
     parentByConversationId,
+    uncheckedIds,
   ])
 
   useEffect(() => {
@@ -980,6 +998,19 @@ export function Sidebar() {
                       <span aria-hidden>{runningCount}</span>
                       <span className="sr-only">
                         {t("runningCountBadge", { count: runningCount })}
+                      </span>
+                    </span>
+                  ) : uncheckedCount > 0 ? (
+                    <span
+                      data-activity-badge="unchecked"
+                      title={t("uncheckedCountBadge", {
+                        count: uncheckedCount,
+                      })}
+                      className="inline-flex h-[0.9375rem] min-w-[1rem] shrink-0 items-center justify-center rounded-[0.3125rem] bg-emerald-500/12 px-[0.25rem] text-[0.625rem] font-semibold leading-none tabular-nums text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"
+                    >
+                      <span aria-hidden>{uncheckedCount}</span>
+                      <span className="sr-only">
+                        {t("uncheckedCountBadge", { count: uncheckedCount })}
                       </span>
                     </span>
                   ) : null}

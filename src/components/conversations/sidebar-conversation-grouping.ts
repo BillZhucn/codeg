@@ -409,7 +409,8 @@ export function selectChatConversationsWithReuse(
     readonly DbConversationSummary[]
   > = EMPTY_CHILDREN,
   childrenLoading?: ReadonlySet<number>,
-  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID,
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED
 ): DbConversationSummary[] {
   const next: DbConversationSummary[] = []
   for (const conv of conversations) {
@@ -418,12 +419,13 @@ export function selectChatConversationsWithReuse(
     if (
       !showCompleted &&
       conv.status === "completed" &&
-      !isConversationActive(
+      !isConversationPriority(
         conv,
         attention,
         childrenByParent,
         childrenLoading,
-        parentByConversationId
+        parentByConversationId,
+        uncheckedIds
       )
     ) {
       continue
@@ -462,15 +464,17 @@ export function classifyRecentConversation(
     childrenByParent?: ReadonlyMap<number, readonly DbConversationSummary[]>
     childrenLoading?: ReadonlySet<number>
     parentByConversationId?: ReadonlyMap<number, number>
+    uncheckedIds?: ReadonlySet<number>
   }
 ): RecentTimeGroupId {
   if (
-    isConversationActive(
+    isConversationPriority(
       conv,
       options?.attention,
       options?.childrenByParent,
       options?.childrenLoading,
-      options?.parentByConversationId
+      options?.parentByConversationId,
+      options?.uncheckedIds
     )
   ) {
     return "priorities"
@@ -555,7 +559,8 @@ export function selectRecentConversationsWithReuse(
     readonly DbConversationSummary[]
   > = EMPTY_CHILDREN,
   childrenLoading?: ReadonlySet<number>,
-  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID,
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED
 ): DbConversationSummary[] {
   const next: DbConversationSummary[] = []
   for (const conv of conversations) {
@@ -563,12 +568,13 @@ export function selectRecentConversationsWithReuse(
     if (
       !showCompleted &&
       conv.status === "completed" &&
-      !isConversationActive(
+      !isConversationPriority(
         conv,
         attention,
         childrenByParent,
         childrenLoading,
-        parentByConversationId
+        parentByConversationId,
+        uncheckedIds
       )
     ) {
       continue
@@ -1602,10 +1608,107 @@ function hasAwaitingDescendantByParentLinks(
   return false
 }
 
+function hasUncheckedDescendantInner(
+  conv: DbConversationSummary,
+  uncheckedIds: ReadonlySet<number>,
+  childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>,
+  visited: Set<number>
+): boolean {
+  if (visited.has(conv.id)) return false
+  visited.add(conv.id)
+  const kids = childrenByParent.get(conv.id)
+  if (!kids) return false
+  for (const kid of kids) {
+    if (
+      uncheckedIds.has(kid.id) ||
+      hasUncheckedDescendantInner(kid, uncheckedIds, childrenByParent, visited)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function hasUncheckedDescendantByParentLinks(
+  ancestorId: number,
+  uncheckedIds: ReadonlySet<number>,
+  parentByConversationId: ReadonlyMap<number, number>
+): boolean {
+  if (parentByConversationId.size === 0 || uncheckedIds.size === 0) return false
+  for (const uncheckedId of uncheckedIds) {
+    if (uncheckedId === ancestorId) continue
+    const visited = new Set<number>([uncheckedId])
+    let cur = parentByConversationId.get(uncheckedId)
+    for (
+      let depth = 0;
+      depth < MAX_RENDER_DEPTH && cur !== undefined;
+      depth++
+    ) {
+      if (cur === ancestorId) return true
+      if (visited.has(cur)) break
+      visited.add(cur)
+      cur = parentByConversationId.get(cur)
+    }
+  }
+  return false
+}
+
+export function isConversationTreeUnchecked(
+  conv: DbConversationSummary,
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
+): boolean {
+  if (uncheckedIds.size === 0) return false
+  if (uncheckedIds.has(conv.id)) return true
+  if (
+    hasUncheckedDescendantInner(conv, uncheckedIds, childrenByParent, new Set())
+  ) {
+    return true
+  }
+  return hasUncheckedDescendantByParentLinks(
+    conv.id,
+    uncheckedIds,
+    parentByConversationId
+  )
+}
+
+export function isConversationPriority(
+  conv: DbConversationSummary,
+  attention?: AttentionIndex | null,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED,
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID,
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED
+): boolean {
+  return (
+    isConversationActive(
+      conv,
+      attention,
+      childrenByParent,
+      childrenLoading,
+      parentByConversationId
+    ) ||
+    isConversationTreeUnchecked(
+      conv,
+      uncheckedIds,
+      childrenByParent,
+      parentByConversationId
+    )
+  )
+}
+
 /**
  * True when at least one descendant strictly below `conv` is currently running
- * (`in_progress`) or awaiting user input (`attention`). Drives automatic
- * expansion of active sub-session trees so running children surface in full.
+ * (`in_progress`), awaiting user input (`attention`), or finished and not yet
+ * checked (`uncheckedIds`). Drives automatic expansion of active/unchecked
+ * sub-session trees so those children surface in full.
  */
 export function hasConversationActiveDescendant(
   conv: DbConversationSummary,
@@ -1615,7 +1718,8 @@ export function hasConversationActiveDescendant(
     readonly DbConversationSummary[]
   > = EMPTY_CHILDREN,
   childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED,
-  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID,
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED
 ): boolean {
   if (
     attention &&
@@ -1624,6 +1728,22 @@ export function hasConversationActiveDescendant(
       hasAwaitingDescendantByParentLinks(
         conv.id,
         attention,
+        parentByConversationId
+      ))
+  ) {
+    return true
+  }
+  if (
+    uncheckedIds.size > 0 &&
+    (hasUncheckedDescendantInner(
+      conv,
+      uncheckedIds,
+      childrenByParent,
+      new Set()
+    ) ||
+      hasUncheckedDescendantByParentLinks(
+        conv.id,
+        uncheckedIds,
         parentByConversationId
       ))
   ) {
@@ -1708,6 +1828,7 @@ export function collectActiveSubtreeParentIds(args: {
   childrenByParent?: ReadonlyMap<number, readonly DbConversationSummary[]>
   childrenLoading?: ReadonlySet<number>
   parentByConversationId?: ReadonlyMap<number, number>
+  uncheckedIds?: ReadonlySet<number>
 }): Set<number> {
   const {
     conversations,
@@ -1715,6 +1836,7 @@ export function collectActiveSubtreeParentIds(args: {
     childrenByParent = EMPTY_CHILDREN,
     childrenLoading = EMPTY_EXPANDED,
     parentByConversationId = EMPTY_PARENT_BY_ID,
+    uncheckedIds = EMPTY_EXPANDED,
   } = args
   const out = new Set<number>()
   for (const conv of conversations) {
@@ -1725,7 +1847,8 @@ export function collectActiveSubtreeParentIds(args: {
         attention,
         childrenByParent,
         childrenLoading,
-        parentByConversationId
+        parentByConversationId,
+        uncheckedIds
       )
     ) {
       out.add(conv.id)
@@ -1740,7 +1863,8 @@ export function collectActiveSubtreeParentIds(args: {
           attention,
           childrenByParent,
           childrenLoading,
-          parentByConversationId
+          parentByConversationId,
+          uncheckedIds
         )
       ) {
         out.add(kid.id)
@@ -1758,7 +1882,8 @@ function activityTier(
     readonly DbConversationSummary[]
   > = EMPTY_CHILDREN,
   childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED,
-  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID,
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED
 ): number {
   if (
     isConversationTreeAwaiting(
@@ -1773,14 +1898,25 @@ function activityTier(
   if (isConversationTreeRunning(conv, childrenByParent, childrenLoading)) {
     return 1
   }
-  return 2
+  if (
+    isConversationTreeUnchecked(
+      conv,
+      uncheckedIds,
+      childrenByParent,
+      parentByConversationId
+    )
+  ) {
+    return 2
+  }
+  return 3
 }
 
 /**
  * Select and sort every reachable conversation for the flat Codex-style
- * "Activity" timeline: awaiting (tier 0) > running (tier 1) > remaining
- * (tier 2), each ordered by `updated_at` desc. Pinned sessions stay inline so
- * no active work is hidden, while closed folders remain excluded.
+ * "Activity" timeline: awaiting (tier 0) > running (tier 1) > unchecked
+ * finished (tier 2) > remaining (tier 3), each ordered by `updated_at` desc.
+ * Pinned sessions stay inline so no active or unchecked work is hidden, while
+ * closed folders remain excluded.
  */
 export function selectActivityConversationsWithReuse(
   conversations: readonly DbConversationSummary[],
@@ -1793,20 +1929,22 @@ export function selectActivityConversationsWithReuse(
     readonly DbConversationSummary[]
   > = EMPTY_CHILDREN,
   childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED,
-  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID,
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED
 ): DbConversationSummary[] {
   const next: DbConversationSummary[] = []
   for (const conv of conversations) {
     const isChat = conv.kind === "chat"
     if (!isChat && !openFolderIds.has(conv.folder_id)) continue
-    const active = isConversationActive(
+    const priority = isConversationPriority(
       conv,
       attention,
       childrenByParent,
       childrenLoading,
-      parentByConversationId
+      parentByConversationId,
+      uncheckedIds
     )
-    if (!showCompleted && conv.status === "completed" && !active) continue
+    if (!showCompleted && conv.status === "completed" && !priority) continue
     next.push(conv)
   }
   next.sort((left, right) => {
@@ -1816,14 +1954,16 @@ export function selectActivityConversationsWithReuse(
         attention,
         childrenByParent,
         childrenLoading,
-        parentByConversationId
+        parentByConversationId,
+        uncheckedIds
       ) -
       activityTier(
         right,
         attention,
         childrenByParent,
         childrenLoading,
-        parentByConversationId
+        parentByConversationId,
+        uncheckedIds
       )
     if (tierDiff !== 0) return tierDiff
     return compareByUpdatedAtDesc(left, right, childrenByParent)
@@ -1833,9 +1973,9 @@ export function selectActivityConversationsWithReuse(
 
 /**
  * Classify an Activity-mode root conversation into Codex-style chronological
- * sections: Priorities (awaiting/in-progress, including active sub-session
- * trees) → Today → Yesterday → individual calendar weekdays (2–6 days ago) →
- * Previous 30 Days → Older.
+ * sections: Priorities (awaiting/in-progress/unchecked finished, including
+ * active or unchecked sub-session trees) → Today → Yesterday → individual
+ * calendar weekdays (2–6 days ago) → Previous 30 Days → Older.
  */
 export function classifyActivityConversation(
   conv: DbConversationSummary,
@@ -1846,15 +1986,17 @@ export function classifyActivityConversation(
     readonly DbConversationSummary[]
   > = EMPTY_CHILDREN,
   childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED,
-  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID,
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED
 ): { groupId: ActivityGroupId; dayStartMs?: number } {
   if (
-    isConversationActive(
+    isConversationPriority(
       conv,
       attention,
       childrenByParent,
       childrenLoading,
-      parentByConversationId
+      parentByConversationId,
+      uncheckedIds
     )
   ) {
     return { groupId: "priorities" }
@@ -1889,6 +2031,7 @@ export function classifyActivityConversation(
 export function buildActivityRows(args: {
   conversations: readonly DbConversationSummary[]
   attention?: AttentionIndex | null
+  uncheckedIds?: ReadonlySet<number>
   conversationExpanded?: ReadonlySet<number>
   childrenByParent?: ReadonlyMap<number, readonly DbConversationSummary[]>
   childrenLoading?: ReadonlySet<number>
@@ -1898,6 +2041,7 @@ export function buildActivityRows(args: {
   const {
     conversations,
     attention = null,
+    uncheckedIds = EMPTY_EXPANDED,
     conversationExpanded = EMPTY_EXPANDED,
     childrenByParent = EMPTY_CHILDREN,
     childrenLoading = EMPTY_EXPANDED,
@@ -1936,7 +2080,8 @@ export function buildActivityRows(args: {
       currentTime,
       childrenByParent,
       childrenLoading,
-      parentByConversationId
+      parentByConversationId,
+      uncheckedIds
     )
     const bucket = buckets.get(groupId)
     if (bucket) {
@@ -2073,6 +2218,8 @@ export function buildRows(args: {
    *  sub-sessions) land in Recent's "In Progress" bucket and stay un-hidden in
    *  capped folders. Optional. */
   attention?: AttentionIndex | null
+  /** Conversation ids whose finished run has not yet been checked by the user. */
+  uncheckedIds?: ReadonlySet<number>
   /** Vertical order of the Folders / Chat / Recent sections. The Pinned section
    *  (when present) always stays on top regardless. Normalized defensively, so
    *  a partial or repeated list still renders each section exactly once.
@@ -2159,6 +2306,7 @@ export function buildRows(args: {
     folderShowAll = EMPTY_EXPANDED,
     activeConversation = null,
     attention = null,
+    uncheckedIds = EMPTY_EXPANDED,
     sectionOrder = DEFAULT_SECTION_ORDER,
     conversationExpanded = EMPTY_EXPANDED,
     childrenByParent = EMPTY_CHILDREN,
@@ -2245,12 +2393,13 @@ export function buildRows(args: {
                   childrenByParent,
                   new Set()
                 ))) ||
-            isConversationActive(
+            isConversationPriority(
               conv,
               attention,
               childrenByParent,
               childrenLoading,
-              parentByConversationId
+              parentByConversationId,
+              uncheckedIds
             )
         )
       shown = rescued.length > 0 ? [...head, ...rescued] : head
@@ -2447,6 +2596,7 @@ export function buildRows(args: {
         childrenByParent,
         childrenLoading,
         parentByConversationId,
+        uncheckedIds,
       }
       if (recentLimit == null) {
         shown = recentConversations

@@ -13,6 +13,7 @@ import {
 import type { ConversationStatus } from "@/lib/types"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
 import { useAwaitingAnswer } from "@/hooks/use-conversation-attention"
+import { useIsConversationUnchecked } from "@/stores/conversation-unchecked-store"
 import {
   ContextMenu,
   ContextMenuContent,
@@ -129,6 +130,9 @@ export const TabItem = memo(function TabItem({
   // primitive: a prompt raised elsewhere re-renders only the tab it concerns.
   // A draft has no conversation row yet, so there is nothing to mark.
   const awaiting = useAwaitingAnswer(tab.conversationId)
+  const unchecked = useIsConversationUnchecked(tab.conversationId)
+  const isUnchecked =
+    unchecked && awaiting == null && tab.status !== "in_progress"
 
   const resolvedFolderName = folderName ?? String(tab.folderId)
   const tooltip = folderBranch
@@ -337,10 +341,19 @@ export const TabItem = memo(function TabItem({
             <ConversationStatusDot
               status={tab.status as ConversationStatus | undefined}
               attention={awaiting}
+              unchecked={isUnchecked}
               // 悬停可读到"在等什么"：静态紫色点本身说明不了原因，标签标题上
               // 的 folder / branch / title 组合也不会替它解释。
               title={
-                awaiting ? tSidebar(`statusAwaiting.${awaiting}`) : undefined
+                awaiting
+                  ? tSidebar(`statusAwaiting.${awaiting}`)
+                  : isUnchecked
+                    ? tSidebar(
+                        tab.status === "cancelled"
+                          ? "statusUncheckedFailedBadge"
+                          : "statusUncheckedBadge"
+                      )
+                    : undefined
               }
             />
             <span
@@ -352,6 +365,7 @@ export const TabItem = memo(function TabItem({
                 embedded
                   ? "min-w-0 flex-1 overflow-hidden whitespace-nowrap browser-tab-label"
                   : "truncate max-w-[8.75rem]",
+                !isActive && isUnchecked && "font-medium text-foreground/90",
                 !tab.isPinned && "[font-style:oblique]"
               )}
               title={tooltip}

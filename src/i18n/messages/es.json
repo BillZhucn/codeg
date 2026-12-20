@@ -2465,7 +2465,7 @@
       "sectionFolders": "Carpetas",
       "sectionChats": "Chat",
       "sectionRecent": "Recientes",
-      "timeGroupPriorities": "En curso",
+      "timeGroupPriorities": "Prioridades",
       "timeGroupToday": "Hoy",
       "timeGroupYesterday": "Ayer",
       "timeGroupPrevious7Days": "Últimos 7 días",
@@ -2513,7 +2513,7 @@
       "personalAgentUnreadBots": "{count, plural, one {# asistente tiene mensajes sin leer} other {# asistentes tienen mensajes sin leer}}",
       "personalAgentBadge": "Asignada por el agente personal",
       "sectionAssistants": "Asistentes",
-      "timeGroupPrioritiesTooltip": "Incluye sesiones actualmente en ejecución",
+      "timeGroupPrioritiesTooltip": "Incluye sesiones activas y ejecuciones finalizadas cuyo resultado aún no se ha revisado",
       "recentGroupingModeTime": "Cambiar a agrupación por fecha",
       "recentGroupingModeFlat": "Cambiar a lista plana",
       "listModeGrouped": "Agrupado",
@@ -2524,7 +2524,14 @@
       "focusSessionMode": "Vista enfocada",
       "focusSessionModeHint": "Mantiene cada panel de conversación (individual o dividido) en una única barra superior limpia. Puedes volver a la barra de pestañas en cualquier momento.",
       "filesFollowSession": "Archivos siguen la sesión",
-      "filesFollowSessionHint": "Muestra solo los archivos, vistas previas y consultas acopladas de la sesión activa, restaurándolos al volver."
+      "filesFollowSessionHint": "Muestra solo los archivos, vistas previas y consultas acopladas de la sesión activa, restaurándolos al volver.",
+      "statusUncheckedShort": "Listo",
+      "statusUncheckedBadge": "Ejecución finalizada — lista para revisar",
+      "statusUncheckedTooltip": "La ejecución finalizó y aún no se ha revisado el resultado",
+      "statusUncheckedFailedBadge": "Ejecución detenida — requiere revisión",
+      "statusUncheckedFailedTooltip": "La ejecución en segundo plano se detuvo o falló y aún no se ha revisado",
+      "uncheckedCountBadge": "{count, plural, one {# sesión lista para revisar} other {# sesiones listas para revisar}}",
+      "markAllChecked": "Marcar todo como revisado"
     },
     "conversation": {
       "reloadFailed": "No se pudo recargar la conversación: {message}",
@@ -2668,7 +2675,8 @@
       "expandSubsessions": "Expandir subconversaciones",
       "collapseSubsessions": "Contraer subconversaciones",
       "switchToTabsMode": "Mostrar barra de pestañas",
-      "switchToFocusMode": "Vista enfocada"
+      "switchToFocusMode": "Vista enfocada",
+      "markChecked": "Marcar como revisado"
     },
     "moveConversation": {
       "menuLabel": "Mover a",

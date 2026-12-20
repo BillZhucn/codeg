@@ -24,6 +24,11 @@ interface ConversationStatusDotProps {
    * 会话同时等待时的视觉干扰，并保留调用方指定的尺寸和定位。
    */
   attention?: BlockingPromptKind | null
+  /**
+   * 后台运行已结束但用户尚未查看结果：仅在没有 `attention` 且不是 `in_progress`
+   * 时生效。正常结束为翠绿色，取消/中断为红色，静态不闪。
+   */
+  unchecked?: boolean
 }
 
 const SIZE_CLASS: Record<ConversationStatusDotSize, string> = {
@@ -36,6 +41,8 @@ const FALLBACK_COLOR = "bg-gray-400 dark:bg-gray-500"
 
 /** 等待你处理的会话统一用紫色，与侧栏等待图标、文件夹等待计数同一个色系。 */
 const ATTENTION_COLOR = "bg-violet-500 dark:bg-violet-400"
+const UNCHECKED_READY_COLOR = "bg-emerald-500 dark:bg-emerald-400"
+const UNCHECKED_FAILED_COLOR = "bg-red-500 dark:bg-red-400"
 
 export function ConversationStatusDot({
   status,
@@ -44,14 +51,27 @@ export function ConversationStatusDot({
   title,
   children,
   attention,
+  unchecked = false,
 }: ConversationStatusDotProps) {
+  const showUnchecked =
+    Boolean(unchecked) && !attention && status !== "in_progress"
+  const uncheckedState = showUnchecked
+    ? status === "cancelled"
+      ? "failed"
+      : "true"
+    : undefined
   const colorClass = attention
     ? ATTENTION_COLOR
-    : (status && STATUS_COLORS[status]) || FALLBACK_COLOR
+    : showUnchecked
+      ? status === "cancelled"
+        ? UNCHECKED_FAILED_COLOR
+        : UNCHECKED_READY_COLOR
+      : (status && STATUS_COLORS[status]) || FALLBACK_COLOR
   return (
     <span
       // 种类落在 DOM 上，测试（以及将来可能的 CSS）无需读颜色就能区分三种等待。
       data-attention={attention ?? undefined}
+      data-unchecked={uncheckedState}
       className={cn(
         "inline-flex shrink-0 items-center justify-center rounded-full",
         SIZE_CLASS[size],

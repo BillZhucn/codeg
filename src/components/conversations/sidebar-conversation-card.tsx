@@ -9,6 +9,7 @@ import {
 } from "react"
 import {
   AtSign,
+  Check,
   Pencil,
   Trash2,
   Circle,
@@ -304,6 +305,10 @@ interface SidebarConversationCardProps {
    * would put a store listener on every visible row.
    */
   awaiting?: BlockingPromptKind | null
+  /** Run finished (or stopped) while unattended and the user has not checked the result yet. */
+  unchecked?: boolean
+  /** Mark an unchecked finished conversation as checked from the context menu. */
+  onMarkChecked?: (id: number) => void
   /** Flat Codex-style Activity presentation: hides root guide rail and
    *  right-aligns project/time columns. */
   activityMode?: boolean
@@ -332,6 +337,8 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
   expanded = false,
   onToggleExpand,
   awaiting = null,
+  unchecked = false,
+  onMarkChecked,
   activityMode = false,
   projectLabel = null,
 }: SidebarConversationCardProps) {
@@ -503,6 +510,7 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
   // thing the user has to act on. Everything else keeps its old precedence.
   const isAwaiting = awaiting != null
   const isRunning = status === "in_progress" && !isAwaiting
+  const isUnchecked = Boolean(unchecked) && !isAwaiting && !isRunning
   const isCancelled = status === "cancelled" && !isAwaiting
   const isPinned = conversation.pinned_at != null
   const isCompleted = status === "completed"
@@ -541,13 +549,20 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                 }
               >
                 <div
+                  data-unchecked={
+                    isUnchecked ? (isCancelled ? "failed" : "ready") : undefined
+                  }
                   className={cn(
                     "group relative flex h-[1.9375rem] w-full items-center",
                     "rounded-full text-sidebar-foreground",
                     "transition-colors duration-[120ms]",
                     isSelected
                       ? "bg-sidebar-primary/8"
-                      : "hover:bg-[color-mix(in_oklab,var(--sidebar-accent),var(--sidebar-foreground)_2%)]"
+                      : isUnchecked
+                        ? isCancelled
+                          ? "bg-destructive/[0.045] hover:bg-[color-mix(in_oklab,var(--sidebar-accent),var(--sidebar-foreground)_2%)]"
+                          : "bg-emerald-500/[0.045] dark:bg-emerald-400/[0.06] hover:bg-[color-mix(in_oklab,var(--sidebar-accent),var(--sidebar-foreground)_2%)]"
+                        : "hover:bg-[color-mix(in_oklab,var(--sidebar-accent),var(--sidebar-foreground)_2%)]"
                   )}
                 >
                   <button
@@ -619,12 +634,19 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                       <ConversationStatusDot
                         status={status}
                         attention={awaiting}
+                        unchecked={isUnchecked}
                         size="sm"
                         className="absolute -right-0.5 -bottom-0.5 ring-2 ring-sidebar"
                         title={
                           awaiting
                             ? tSidebar(`statusAwaiting.${awaiting}`)
-                            : undefined
+                            : isUnchecked
+                              ? tSidebar(
+                                  isCancelled
+                                    ? "statusUncheckedFailedBadge"
+                                    : "statusUncheckedBadge"
+                                )
+                              : undefined
                         }
                       />
                     </div>
@@ -636,8 +658,10 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                     before it takes the rest. */}
                     <span
                       className={cn(
-                        "relative min-w-0 max-w-max flex-1 truncate text-[0.875rem] font-normal",
-                        isOpenInTab && "text-primary"
+                        "relative min-w-0 max-w-max flex-1 truncate text-[0.875rem]",
+                        isUnchecked
+                          ? "font-medium text-sidebar-foreground"
+                          : cn("font-normal", isOpenInTab && "text-primary")
                       )}
                     >
                       {formatConversationTitle(conversation.title) ||
@@ -830,6 +854,29 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                             {tSidebar("statusRunningBadge")}
                           </span>
                         </span>
+                      ) : isUnchecked ? (
+                        isCancelled ? (
+                          <span
+                            data-unchecked-badge="failed"
+                            className="inline-flex h-[1.125rem] shrink-0 items-center gap-0.5 rounded-full bg-destructive/12 px-1.5 text-[0.6875rem] font-medium leading-none text-destructive"
+                            title={tSidebar("statusUncheckedFailedTooltip")}
+                          >
+                            <XCircle className="h-3 w-3 shrink-0" aria-hidden />
+                            <span>{tSidebar("statusUncheckedShort")}</span>
+                          </span>
+                        ) : (
+                          <span
+                            data-unchecked-badge="ready"
+                            className="inline-flex h-[1.125rem] shrink-0 items-center gap-0.5 rounded-full bg-emerald-500/12 px-1.5 text-[0.6875rem] font-medium leading-none text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"
+                            title={tSidebar("statusUncheckedTooltip")}
+                          >
+                            <CheckCircle2
+                              className="h-3 w-3 shrink-0"
+                              aria-hidden
+                            />
+                            <span>{tSidebar("statusUncheckedShort")}</span>
+                          </span>
+                        )
                       ) : isCancelled ? (
                         <span
                           className="relative inline-flex shrink-0 items-center justify-center"
@@ -932,6 +979,12 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
               <Pencil className="h-4 w-4" />
               {t("rename")}
             </ContextMenuItem>
+            {isUnchecked && onMarkChecked && (
+              <ContextMenuItem onSelect={() => onMarkChecked(conversation.id)}>
+                <Check className="h-4 w-4" />
+                {t("markChecked")}
+              </ContextMenuItem>
+            )}
             {onTogglePin && (
               <ContextMenuItem
                 onSelect={() => onTogglePin(conversation.id, !isPinned)}

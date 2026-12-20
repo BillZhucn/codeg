@@ -7,6 +7,8 @@ import {
 import { create } from "zustand"
 import { useShallow } from "zustand/react/shallow"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useConversationRuntimeStore } from "@/stores/conversation-runtime-store"
+import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 import { useSessionFileTabsStore } from "@/stores/session-file-tabs-store"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import {
@@ -1738,6 +1740,7 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
       conversationId,
       agentType
     )
+    useConversationUncheckedStore.getState().markChecked(conversationId)
     useFolderTabsStore.getState().activateScope(folderScope(folderId))
     const prevState = get()
     const existingIndex = findTabIndexForConversation(
@@ -2044,8 +2047,19 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
   },
 
   switchTab: (tabId) => {
-    if (!get().rawTabs.some((t) => t.id === tabId)) return
-    const tab = get().rawTabs.find((t) => t.id === tabId)!
+    const tab = get().rawTabs.find((t) => t.id === tabId)
+    if (!tab) return
+    const convId =
+      tab.conversationId ??
+      (tab.runtimeConversationId != null
+        ? (useConversationRuntimeStore
+            .getState()
+            .byConversationId.get(tab.runtimeConversationId)
+            ?.dbConversationId ?? null)
+        : null)
+    if (convId != null && convId > 0) {
+      useConversationUncheckedStore.getState().markChecked(convId)
+    }
     useFolderTabsStore.getState().activateScope(folderScope(tab.folderId))
     focusTab(tabId)
     runtime.activateConversationPane()

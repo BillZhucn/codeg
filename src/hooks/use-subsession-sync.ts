@@ -9,6 +9,7 @@ import {
 import { subscribeAskReattached } from "@/lib/ask-reattach-events"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 import {
   CONVERSATION_CHANGED_EVENT,
   type ConversationChange,
@@ -143,10 +144,18 @@ export function useSubsessionSync(params: {
         for (const [parentId, kids] of prev) {
           const idx = kids.findIndex((c) => c.id === id)
           if (idx < 0) continue
-          if (kids[idx].status === status) return prev
+          const prevChild = kids[idx]
+          if (prevChild.status === status) return prev
+          useConversationUncheckedStore
+            .getState()
+            .observeStatusTransition(id, status, {
+              kindHint: prevChild.kind,
+              previousStatus: prevChild.status,
+              isKnownRoot: false,
+            })
           const nextArr = kids.slice()
           nextArr[idx] = {
-            ...kids[idx],
+            ...prevChild,
             status,
             updated_at: new Date().toISOString(),
           }

@@ -154,4 +154,39 @@ describe("SidebarConversationCard Activity presentation & Ask docking", () => {
       title: "Side question",
     })
   })
+
+  it("highlights unchecked finished runs with a Ready badge, medium title weight, and Mark as checked menu action", () => {
+    const onMarkChecked = vi.fn()
+    const { container } = render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationCard
+          conversation={makeConv({ id: 55, title: "Finished background run" })}
+          isSelected={false}
+          timeLabel="2m"
+          onSelect={vi.fn()}
+          onRename={vi.fn(async () => {})}
+          onDelete={vi.fn(async () => {})}
+          onStatusChange={vi.fn(async () => {})}
+          unchecked
+          onMarkChecked={onMarkChecked}
+        />
+      </NextIntlClientProvider>
+    )
+
+    const row = container.querySelector('[data-unchecked="ready"]')
+    expect(row).not.toBeNull()
+    const badge = container.querySelector('[data-unchecked-badge="ready"]')
+    expect(badge?.textContent).toContain(
+      enMessages.Folder.sidebar.statusUncheckedShort
+    )
+    expect(screen.getByText("Finished background run").className).toContain(
+      "font-medium"
+    )
+
+    fireEvent.contextMenu(screen.getByText("Finished background run"))
+    fireEvent.click(
+      screen.getByText(enMessages.Folder.conversationCard.markChecked)
+    )
+    expect(onMarkChecked).toHaveBeenCalledWith(55)
+  })
 })

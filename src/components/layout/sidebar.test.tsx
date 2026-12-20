@@ -36,6 +36,10 @@ import {
   resetAppWorkspaceStore,
   useAppWorkspaceStore,
 } from "@/stores/app-workspace-store"
+import {
+  resetConversationUncheckedStore,
+  useConversationUncheckedStore,
+} from "@/stores/conversation-unchecked-store"
 import type { DbConversationSummary, FolderDetail } from "@/lib/types"
 import { usePersonalAgentUi } from "@/stores/personal-agent-ui-store"
 
@@ -1044,6 +1048,38 @@ describe("Sidebar — Activity mode switcher & Focus session toggle", () => {
     )
     expect(awaitingBadge).not.toBeNull()
     expect(awaitingBadge?.querySelector("[aria-hidden]")?.textContent).toBe("1")
+  })
+
+  it("shows unchecked badge on the Activity tab when no session is awaiting or running", () => {
+    resetConversationUncheckedStore({ clearPredicate: true })
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 7 } as FolderDetail],
+      conversations: [
+        {
+          id: 40,
+          folder_id: 7,
+          status: "pending_review",
+          kind: "regular",
+          source: "ui",
+          tag_ids: [],
+        } as unknown as DbConversationSummary,
+      ],
+    })
+    useConversationUncheckedStore.setState({
+      uncheckedIds: new Set([40]),
+    })
+    renderSidebar()
+    const activityTab = screen.getByRole("tab", { name: /Activity/ })
+    const uncheckedBadge = activityTab.querySelector(
+      '[data-activity-badge="unchecked"]'
+    )
+    expect(uncheckedBadge).not.toBeNull()
+    expect(uncheckedBadge?.querySelector("[aria-hidden]")?.textContent).toBe(
+      "1"
+    )
+    act(() => {
+      resetConversationUncheckedStore({ clearPredicate: true })
+    })
   })
 
   it("toggles Focus session view from View options", async () => {

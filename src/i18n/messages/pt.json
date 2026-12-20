@@ -2465,7 +2465,7 @@
       "sectionFolders": "Pastas",
       "sectionChats": "Chat",
       "sectionRecent": "Recentes",
-      "timeGroupPriorities": "Em andamento",
+      "timeGroupPriorities": "Prioridades",
       "timeGroupToday": "Hoje",
       "timeGroupYesterday": "Ontem",
       "timeGroupPrevious7Days": "Últimos 7 dias",
@@ -2513,7 +2513,7 @@
       "personalAgentUnreadBots": "{count, plural, one {# assistente tem mensagens não lidas} other {# assistentes têm mensagens não lidas}}",
       "personalAgentBadge": "Atribuída pelo agente pessoal",
       "sectionAssistants": "Assistentes",
-      "timeGroupPrioritiesTooltip": "Inclui sessões atualmente em execução",
+      "timeGroupPrioritiesTooltip": "Inclui sessões ativas e execuções concluídas cujos resultados ainda não foram verificados",
       "recentGroupingModeTime": "Mudar para agrupamento por data",
       "recentGroupingModeFlat": "Mudar para lista simples",
       "listModeGrouped": "Agrupado",
@@ -2524,7 +2524,14 @@
       "focusSessionMode": "Modo de sessão em foco",
       "focusSessionModeHint": "Mantém cada painel de conversa (simples ou dividido) em uma barra superior única e limpa. Volte para a barra de abas a qualquer momento.",
       "filesFollowSession": "Arquivos acompanham a sessão",
-      "filesFollowSessionHint": "Exibe apenas os arquivos, visualizações e perguntas fixadas da sessão ativa, restaurando-os ao retornar."
+      "filesFollowSessionHint": "Exibe apenas os arquivos, visualizações e perguntas fixadas da sessão ativa, restaurando-os ao retornar.",
+      "statusUncheckedShort": "Pronto",
+      "statusUncheckedBadge": "Execução concluída — pronta para revisão",
+      "statusUncheckedTooltip": "A execução terminou e o resultado ainda não foi verificado",
+      "statusUncheckedFailedBadge": "Execução interrompida — precisa de revisão",
+      "statusUncheckedFailedTooltip": "A execução em segundo plano parou ou falhou e ainda não foi verificada",
+      "uncheckedCountBadge": "{count, plural, one {# sessão pronta para revisão} other {# sessões prontas para revisão}}",
+      "markAllChecked": "Marcar tudo como verificado"
     },
     "conversation": {
       "reloadFailed": "Falha ao recarregar conversa: {message}",
@@ -2668,7 +2675,8 @@
       "expandSubsessions": "Expandir subconversas",
       "collapseSubsessions": "Recolher subconversas",
       "switchToTabsMode": "Mostrar barra de abas",
-      "switchToFocusMode": "Modo de sessão em foco"
+      "switchToFocusMode": "Modo de sessão em foco",
+      "markChecked": "Marcar como verificado"
     },
     "moveConversation": {
       "menuLabel": "Mover para",

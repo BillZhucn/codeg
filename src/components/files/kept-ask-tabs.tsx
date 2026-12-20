@@ -27,6 +27,7 @@ import type { ConversationStatus } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
+import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 
 const LIVE_SURFACE_SOURCE = "file-ask-tabs"
 
@@ -96,6 +97,19 @@ export function KeptAskTabs() {
         return tab ? `file-ask-${tab.ask.conversationId}` : null
       })()
     : null
+
+  const activeAskConversationId = activeId
+    ? (askTabs.get(activeId)?.ask.conversationId ?? null)
+    : null
+
+  useEffect(() => {
+    useConversationUncheckedStore
+      .getState()
+      .setDockedAskConversationId(activeAskConversationId)
+    return () => {
+      useConversationUncheckedStore.getState().setDockedAskConversationId(null)
+    }
+  }, [activeAskConversationId])
 
   useEffect(() => {
     const keys = new Set(liveKeysSig ? liveKeysSig.split("\u0000") : [])

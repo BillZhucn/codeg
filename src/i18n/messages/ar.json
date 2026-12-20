@@ -2465,7 +2465,7 @@
       "sectionFolders": "المجلدات",
       "sectionChats": "محادثة",
       "sectionRecent": "الأحدث",
-      "timeGroupPriorities": "قيد التنفيذ",
+      "timeGroupPriorities": "الأولويات",
       "timeGroupToday": "اليوم",
       "timeGroupYesterday": "أمس",
       "timeGroupPrevious7Days": "آخر 7 أيام",
@@ -2513,7 +2513,7 @@
       "personalAgentUnreadBots": "{count, plural, zero {لا مساعدين لديهم رسائل غير مقروءة} one {مساعد واحد لديه رسائل غير مقروءة} two {مساعدان لديهما رسائل غير مقروءة} few {# مساعدين لديهم رسائل غير مقروءة} many {# مساعدًا لديهم رسائل غير مقروءة} other {# مساعد لديهم رسائل غير مقروءة}}",
       "personalAgentBadge": "أسندها الوكيل الشخصي",
       "sectionAssistants": "المساعدون",
-      "timeGroupPrioritiesTooltip": "يتضمن الجلسات قيد التشغيل حاليًا",
+      "timeGroupPrioritiesTooltip": "يتضمن الجلسات النشطة والمنتهية التي لم تتم مراجعة نتائجها بعد",
       "recentGroupingModeTime": "التبديل إلى التجميع حسب الوقت",
       "recentGroupingModeFlat": "التبديل إلى قائمة بسيطة",
       "listModeGrouped": "مُجمّع",
@@ -2524,7 +2524,14 @@
       "focusSessionMode": "وضع الجلسة المركزة",
       "focusSessionModeHint": "يبقي كل لوحة محادثة في شريط علوي موحد ونظيف سواء كانت مفردة أو مقسمة. يمكنك العودة إلى شريط الألسنة في أي وقت.",
       "filesFollowSession": "الملفات تتبع الجلسة",
-      "filesFollowSessionHint": "اعرض ملفات الجلسة النشطة ومعايناتها وجلسات الاستفسار المثبتة فقط، واستعدها تلقائيًا عند العودة إلى الجلسة."
+      "filesFollowSessionHint": "اعرض ملفات الجلسة النشطة ومعايناتها وجلسات الاستفسار المثبتة فقط، واستعدها تلقائيًا عند العودة إلى الجلسة.",
+      "statusUncheckedShort": "جاهز",
+      "statusUncheckedBadge": "اكتمل التشغيل — جاهز للمراجعة",
+      "statusUncheckedTooltip": "اكتمل التشغيل ولم تتم مراجعة النتيجة بعد",
+      "statusUncheckedFailedBadge": "توقف التشغيل — بحاجة للمراجعة",
+      "statusUncheckedFailedTooltip": "انتهى التشغيل في الخلفية أو توقف ولم تتم مراجعة النتيجة بعد",
+      "uncheckedCountBadge": "{count, plural, one {جلسة واحدة جاهزة للمراجعة} two {جلستان جاهزتان للمراجعة} few {# جلسات جاهزة للمراجعة} many {# جلسة جاهزة للمراجعة} other {# جلسة جاهزة للمراجعة}}",
+      "markAllChecked": "تحديد الكل كمراجَع"
     },
     "conversation": {
       "reloadFailed": "فشل إعادة تحميل المحادثة: {message}",
@@ -2668,7 +2675,8 @@
       "expandSubsessions": "توسيع المحادثات الفرعية",
       "collapseSubsessions": "طي المحادثات الفرعية",
       "switchToTabsMode": "إظهار شريط الألسنة",
-      "switchToFocusMode": "وضع الجلسة المركزة"
+      "switchToFocusMode": "وضع الجلسة المركزة",
+      "markChecked": "تحديد كمراجَع"
     },
     "moveConversation": {
       "menuLabel": "نقل إلى",

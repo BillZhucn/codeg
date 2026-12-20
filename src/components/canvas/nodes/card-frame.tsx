@@ -31,6 +31,7 @@ export function CardFrame({
   minHeight = 320,
   onResizeEnd,
   onActivate,
+  containerRef,
   children,
 }: {
   selected?: boolean
@@ -51,10 +52,12 @@ export function CardFrame({
     height: number
   }) => void
   onActivate?: () => void
+  containerRef?: React.Ref<HTMLDivElement>
   children: React.ReactNode
 }) {
   return (
     <div
+      ref={containerRef}
       className={cn(
         // Everything inside here renders in board units too (see
         // `canvas-board-units` in globals.css): a card on this board is drawn at

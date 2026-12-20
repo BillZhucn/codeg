@@ -2465,7 +2465,7 @@
       "sectionFolders": "Folders",
       "sectionChats": "Chat",
       "sectionRecent": "Recent",
-      "timeGroupPriorities": "In Progress",
+      "timeGroupPriorities": "Priorities",
       "timeGroupToday": "Today",
       "timeGroupYesterday": "Yesterday",
       "timeGroupPrevious7Days": "Previous 7 Days",
@@ -2513,7 +2513,7 @@
       "personalAgentUnreadBots": "{count, plural, one {# assistant has unread messages} other {# assistants have unread messages}}",
       "personalAgentBadge": "Dispatched by the personal agent",
       "sectionAssistants": "Assistants",
-      "timeGroupPrioritiesTooltip": "Includes active sessions currently running",
+      "timeGroupPrioritiesTooltip": "Includes active sessions and finished runs whose results haven't been checked yet",
       "recentGroupingModeTime": "Switch to time grouping",
       "recentGroupingModeFlat": "Switch to flat list",
       "listModeGrouped": "Grouped",
@@ -2524,7 +2524,14 @@
       "focusSessionMode": "Focus session view",
       "focusSessionModeHint": "Keep each conversation pane in a clean single-bar view without the top tab strip. Switch back to the tab bar anytime.",
       "filesFollowSession": "Files follow session",
-      "filesFollowSessionHint": "Show only the active session's open files, previews, and docked ask tabs, restoring them when you switch back."
+      "filesFollowSessionHint": "Show only the active session's open files, previews, and docked ask tabs, restoring them when you switch back.",
+      "statusUncheckedShort": "Ready",
+      "statusUncheckedBadge": "Run finished — ready to review",
+      "statusUncheckedTooltip": "Run finished and hasn't been checked yet",
+      "statusUncheckedFailedBadge": "Run stopped — needs review",
+      "statusUncheckedFailedTooltip": "Background run stopped or failed and hasn't been checked yet",
+      "uncheckedCountBadge": "{count, plural, one {# session ready to review} other {# sessions ready to review}}",
+      "markAllChecked": "Mark all as checked"
     },
     "conversation": {
       "reloadFailed": "Failed to reload conversation: {message}",
@@ -2668,7 +2675,8 @@
       "expandSubsessions": "Expand sub-conversations",
       "collapseSubsessions": "Collapse sub-conversations",
       "switchToTabsMode": "Show tab bar",
-      "switchToFocusMode": "Focus session view"
+      "switchToFocusMode": "Focus session view",
+      "markChecked": "Mark as checked"
     },
     "moveConversation": {
       "menuLabel": "Move to",

@@ -1,6 +1,15 @@
 import { create } from "zustand"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import {
+  getCheckableInProgressConversationIds,
+  getPendingUnknownKindConversationIds,
+  getUncheckedStatusMutationSeq,
+  hasKnownConversationKind,
+  resetConversationUncheckedStore,
+  setUnknownConversationResolver,
+  useConversationUncheckedStore,
+} from "@/stores/conversation-unchecked-store"
+import {
   applySidebarLayout as apiApplySidebarLayout,
   createFolderGroup as apiCreateFolderGroup,
   deleteFolderGroup as apiDeleteFolderGroup,
@@ -258,6 +267,191 @@ const DELETED_TOMBSTONE_CAP = 512
 // reused, so the tombstone is permanent; the set is FIFO-bounded.
 const deletedIds = new Set<number>()
 
+const queuedUnknownConversationIds = new Set<number>()
+const queuedReconcileStatusIds = new Set<number>()
+const resolvedNonChildIds = new Set<number>()
+let unknownMetadataEpoch = 0
+let unknownMetadataFlushScheduled = false
+let unknownMetadataFetchInFlight = false
+
+function needsConversationMetadata(
+  id: number,
+  state: AppWorkspaceStoreState
+): boolean {
+  if (id <= 0 || deletedIds.has(id)) return false
+  const rootIds = new Set(state.conversations.map((c) => c.id))
+  if (rootIds.has(id)) return false
+  if (!hasKnownConversationKind(id)) return true
+  if (resolvedNonChildIds.has(id)) return false
+  return (
+    resolveAncestorRootId(id, state.parentByConversationId, rootIds) === null
+  )
+}
+
+function flushUnknownConversationMetadata(): void {
+  unknownMetadataFlushScheduled = false
+  if (
+    unknownMetadataFetchInFlight ||
+    (queuedUnknownConversationIds.size === 0 &&
+      queuedReconcileStatusIds.size === 0)
+  ) {
+    return
+  }
+  const state = useAppWorkspaceStore.getState()
+  const rootIds = new Set(state.conversations.map((c) => c.id))
+  for (const id of Array.from(queuedUnknownConversationIds)) {
+    if (!needsConversationMetadata(id, state)) {
+      queuedUnknownConversationIds.delete(id)
+    }
+  }
+  const stillRunning = new Set(getCheckableInProgressConversationIds())
+  const currentUncheckedIds =
+    useConversationUncheckedStore.getState().uncheckedIds
+  for (const id of Array.from(queuedReconcileStatusIds)) {
+    if (
+      id <= 0 ||
+      deletedIds.has(id) ||
+      rootIds.has(id) ||
+      (!stillRunning.has(id) && !currentUncheckedIds.has(id))
+    ) {
+      queuedReconcileStatusIds.delete(id)
+    }
+  }
+  if (
+    queuedUnknownConversationIds.size === 0 &&
+    queuedReconcileStatusIds.size === 0
+  ) {
+    return
+  }
+
+  const batchIds = new Set<number>()
+  for (const id of queuedUnknownConversationIds) batchIds.add(id)
+  for (const id of queuedReconcileStatusIds) batchIds.add(id)
+  queuedUnknownConversationIds.clear()
+  queuedReconcileStatusIds.clear()
+  const epoch = unknownMetadataEpoch
+  const parentSeqAtRequest = parentMutationSeq
+  const uncheckedSeqAtRequest = getUncheckedStatusMutationSeq()
+  unknownMetadataFetchInFlight = true
+
+  void listAllConversations({ include_children: true })
+    .then((rawList) => {
+      if (epoch !== unknownMetadataEpoch) return
+      const seenIds = new Set<number>()
+      const liveRows: DbConversationSummary[] = []
+      for (const row of rawList) {
+        seenIds.add(row.id)
+        if (deletedIds.has(row.id)) continue
+        liveRows.push(row)
+        if (row.parent_id == null || row.kind === "delegate") {
+          resolvedNonChildIds.add(row.id)
+        } else {
+          resolvedNonChildIds.delete(row.id)
+        }
+      }
+
+      const currentState = useAppWorkspaceStore.getState()
+      const prevParents = currentState.parentByConversationId
+      let nextParents: Map<number, number> | null = null
+      for (const row of liveRows) {
+        if (row.parent_id == null) continue
+        if ((parentLinkSeq.get(row.id) ?? 0) > parentSeqAtRequest) continue
+        const target = nextParents ?? prevParents
+        if (target.get(row.id) !== row.parent_id) {
+          nextParents = nextParents ?? new Map(prevParents)
+          nextParents.set(row.id, row.parent_id)
+        }
+        if (!parentLinkSeq.has(row.id)) {
+          parentLinkSeq.set(row.id, parentSeqAtRequest)
+        }
+      }
+
+      const activeParents = nextParents ?? prevParents
+      const prevConvs = currentState.conversations
+      let nextConvs: DbConversationSummary[] | null = null
+      const liveRootIds = new Set(prevConvs.map((c) => c.id))
+      for (const row of liveRows) {
+        if (!batchIds.has(row.id) || row.parent_id == null) continue
+        const rootId = resolveAncestorRootId(row.id, activeParents, liveRootIds)
+        if (rootId === null) continue
+        const list = nextConvs ?? prevConvs
+        const rootIdx = list.findIndex((c) => c.id === rootId)
+        if (rootIdx < 0) continue
+        const childStamp = row.tree_updated_at ?? row.updated_at
+        const childTs = Date.parse(childStamp)
+        if (Number.isNaN(childTs)) continue
+        const root = list[rootIdx]
+        const rootTs = Date.parse(root.tree_updated_at ?? root.updated_at)
+        if (Number.isNaN(rootTs) || childTs > rootTs) {
+          nextConvs = nextConvs ?? prevConvs.slice()
+          nextConvs[rootIdx] = { ...root, tree_updated_at: childStamp }
+        }
+      }
+
+      if (nextParents || nextConvs) {
+        useAppWorkspaceStore.setState({
+          ...(nextParents ? { parentByConversationId: nextParents } : {}),
+          ...(nextConvs
+            ? { conversations: nextConvs, stats: currentState.stats }
+            : {}),
+        })
+      }
+
+      const absentIds: number[] = []
+      for (const id of batchIds) {
+        if (!seenIds.has(id) && !deletedIds.has(id)) {
+          absentIds.push(id)
+          resolvedNonChildIds.add(id)
+        }
+      }
+      const uncheckedStore = useConversationUncheckedStore.getState()
+      uncheckedStore.observeSnapshot(liveRows, {
+        snapshotSeq: uncheckedSeqAtRequest,
+      })
+      uncheckedStore.observeConversationKinds(liveRows, absentIds)
+    })
+    .catch(() => {
+      // Keep pending unknown-kind transitions intact so a later subtree load or
+      // live upsert can still recover them.
+    })
+    .finally(() => {
+      if (epoch !== unknownMetadataEpoch) return
+      unknownMetadataFetchInFlight = false
+      if (
+        (queuedUnknownConversationIds.size > 0 ||
+          queuedReconcileStatusIds.size > 0) &&
+        !unknownMetadataFlushScheduled
+      ) {
+        unknownMetadataFlushScheduled = true
+        queueMicrotask(flushUnknownConversationMetadata)
+      }
+    })
+}
+
+function scheduleUnknownConversationMetadataFetch(
+  id: number,
+  opts?: { reconcileStatus?: boolean }
+): void {
+  const state = useAppWorkspaceStore.getState()
+  if (opts?.reconcileStatus) {
+    if (
+      id <= 0 ||
+      deletedIds.has(id) ||
+      state.conversations.some((c) => c.id === id)
+    ) {
+      return
+    }
+    queuedReconcileStatusIds.add(id)
+  } else {
+    if (!needsConversationMetadata(id, state)) return
+    queuedUnknownConversationIds.add(id)
+  }
+  if (!unknownMetadataFlushScheduled && !unknownMetadataFetchInFlight) {
+    unknownMetadataFlushScheduled = true
+    queueMicrotask(flushUnknownConversationMetadata)
+  }
+}
+
 /**
  * Has this client seen `id` deleted? `reopen_last_closed_tab` asks before it
  * restores a conversation: `applyConversationRemove` purges what is on the
@@ -461,6 +655,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     refreshConversations: async () => {
       set({ conversationsLoading: true })
       const seqAtRequest = parentMutationSeq
+      const uncheckedSeqAtRequest = getUncheckedStatusMutationSeq()
       try {
         const rawList = await listAllConversations()
         const prevParents = get().parentByConversationId
@@ -511,6 +706,9 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
         const list = rawList.filter(
           (c) => !deletedIds.has(c.id) && !nextParents.has(c.id)
         )
+        useConversationUncheckedStore
+          .getState()
+          .observeSnapshot(list, { snapshotSeq: uncheckedSeqAtRequest })
         set({
           ...(nextParents !== prevParents
             ? { parentByConversationId: nextParents }
@@ -518,6 +716,32 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
           ...withConversations(list),
           conversationsError: null,
         })
+        const uncheckedIds =
+          useConversationUncheckedStore.getState().uncheckedIds
+        if (uncheckedIds.size > 0) {
+          for (const uncheckedId of uncheckedIds) {
+            if (deletedIds.has(uncheckedId) || liveRootIds.has(uncheckedId)) {
+              continue
+            }
+            scheduleUnknownConversationMetadataFetch(uncheckedId, {
+              reconcileStatus: true,
+            })
+          }
+        }
+        for (const pendingId of getPendingUnknownKindConversationIds()) {
+          if (deletedIds.has(pendingId) || liveRootIds.has(pendingId)) {
+            continue
+          }
+          scheduleUnknownConversationMetadataFetch(pendingId)
+        }
+        for (const runningId of getCheckableInProgressConversationIds()) {
+          if (deletedIds.has(runningId) || liveRootIds.has(runningId)) {
+            continue
+          }
+          scheduleUnknownConversationMetadataFetch(runningId, {
+            reconcileStatus: true,
+          })
+        }
       } catch (err) {
         set({ conversationsError: toErrorMessage(err) })
       } finally {
@@ -530,6 +754,16 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     updateConversationLocal: (id, patch) => {
       const prev = get().conversations
       const idx = prev.findIndex((c) => c.id === id)
+      const prevConv = idx >= 0 ? prev[idx] : undefined
+      if (patch.status !== undefined) {
+        useConversationUncheckedStore
+          .getState()
+          .observeStatusTransition(id, patch.status, {
+            kindHint: prevConv?.kind,
+            previousStatus: prevConv?.status,
+            isKnownRoot: idx >= 0,
+          })
+      }
       const bumpUpdatedAt = !("pinned_at" in patch) && !("tag_ids" in patch)
       if (idx < 0) {
         // When a known sub-session gets an optimistic status/title bump, advance
@@ -615,7 +849,12 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     // keep their position.
     applyConversationUpsert: (summary) => {
       if (deletedIds.has(summary.id)) return
+      const prevRoot = get().conversations.find((c) => c.id === summary.id)
+      useConversationUncheckedStore
+        .getState()
+        .observeConversationUpsert(summary, prevRoot?.status)
       if (summary.parent_id != null) {
+        resolvedNonChildIds.delete(summary.id)
         const prevParents = get().parentByConversationId
         let nextParents = prevParents
         if (prevParents.get(summary.id) !== summary.parent_id) {
@@ -632,6 +871,9 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
           nextParents,
           new Set(nextConvs.map((c) => c.id))
         )
+        if (rootId === null && summary.kind !== "delegate") {
+          scheduleUnknownConversationMetadataFetch(summary.id)
+        }
         const childStamp = summary.tree_updated_at ?? summary.updated_at
         const childTs = Date.parse(childStamp)
         let bumpedRootOnly = false
@@ -690,6 +932,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
     // Remove a conversation by id. Idempotent: an unknown id leaves state
     // untouched (no re-render; keeps `stats` stable).
     applyConversationRemove: (id) => {
+      useConversationUncheckedStore.getState().observeConversationRemoved(id)
       // The single funnel for "this conversation is gone": the backend
       // broadcasts Deleted to every client including the one that asked, so
       // this covers a local delete, another window's, and a partially-failed
@@ -1219,6 +1462,12 @@ export function resetAppWorkspaceStore() {
   // today (the backend-identity guard never fires); a real in-place backend switch
   // would need per-store fetch epochs. See `RemoteConnectionGate`.
   deletedIds.clear()
+  queuedUnknownConversationIds.clear()
+  queuedReconcileStatusIds.clear()
+  resolvedNonChildIds.clear()
+  unknownMetadataEpoch += 1
+  unknownMetadataFlushScheduled = false
+  unknownMetadataFetchInFlight = false
   parentLinkSeq.clear()
   removedFolderSeq.clear()
   deletedGroupSeq.clear()
@@ -1227,8 +1476,11 @@ export function resetAppWorkspaceStore() {
   folderMutationSeq = 0
   folderFetchSeq = 0
   lastAppliedFolderFetch = 0
+  resetConversationUncheckedStore()
   useAppWorkspaceStore.setState(useAppWorkspaceStore.getInitialState(), true)
 }
+
+setUnknownConversationResolver(scheduleUnknownConversationMetadataFetch)
 
 // Reset this backend-scoped store on any (currently-unreachable) in-realm
 // backend switch. See `backend-scoped-store-reset.ts`.
