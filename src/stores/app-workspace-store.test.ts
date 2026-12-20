@@ -1158,8 +1158,41 @@ describe("unknown child metadata resolution for unchecked status events", () => 
       useAppWorkspaceStore.getState().conversations[0]?.tree_updated_at
     ).toBe("2026-01-01T00:06:00.000Z")
 
-    // Subsequent refresh must not re-fetch metadata for the already-resolved
-    // absent id (999) or the already-linked child (99).
+    // Subsequent refresh reconciles the already-linked unchecked child (99) so
+    // a remote completion while disconnected clears its obsolete marker.
+    mockListAllConversations
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+      ])
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+        makeSummary({
+          id: 99,
+          kind: "ask",
+          parent_id: 10,
+          status: "completed",
+          updated_at: "2026-01-01T00:07:00.000Z",
+        }),
+      ])
+    await useAppWorkspaceStore.getState().refreshConversations()
+    await vi.waitFor(() => {
+      expect(mockListAllConversations).toHaveBeenCalledTimes(4)
+      expect(
+        useConversationUncheckedStore.getState().uncheckedIds.has(99)
+      ).toBe(false)
+    })
+
+    // Once 99 is completed and 999 was pruned, another refresh fetches roots only.
     mockListAllConversations.mockResolvedValueOnce([
       makeSummary({
         id: 10,
@@ -1170,7 +1203,7 @@ describe("unknown child metadata resolution for unchecked status events", () => 
     ])
     await useAppWorkspaceStore.getState().refreshConversations()
     await Promise.resolve()
-    expect(mockListAllConversations).toHaveBeenCalledTimes(3)
+    expect(mockListAllConversations).toHaveBeenCalledTimes(5)
     localStorage.clear()
   })
 
@@ -1240,8 +1273,9 @@ describe("unknown child metadata resolution for unchecked status events", () => 
       include_children: true,
     })
 
-    // Next refresh should not re-fetch metadata since 99 is settled and 101 was
+    // Mark 99 checked; next refresh should not re-fetch metadata since 101 was
     // cleared from inProgressIds when absent.
+    useConversationUncheckedStore.getState().markChecked(99)
     mockListAllConversations.mockResolvedValueOnce([
       makeSummary({
         id: 10,

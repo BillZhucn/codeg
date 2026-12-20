@@ -305,12 +305,14 @@ function flushUnknownConversationMetadata(): void {
     }
   }
   const stillRunning = new Set(getCheckableInProgressConversationIds())
+  const currentUncheckedIds =
+    useConversationUncheckedStore.getState().uncheckedIds
   for (const id of Array.from(queuedReconcileStatusIds)) {
     if (
       id <= 0 ||
       deletedIds.has(id) ||
       rootIds.has(id) ||
-      !stillRunning.has(id)
+      (!stillRunning.has(id) && !currentUncheckedIds.has(id))
     ) {
       queuedReconcileStatusIds.delete(id)
     }
@@ -721,15 +723,9 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
             if (deletedIds.has(uncheckedId) || liveRootIds.has(uncheckedId)) {
               continue
             }
-            if (
-              resolveAncestorRootId(
-                uncheckedId,
-                nextParents,
-                liveRootsWithChildren
-              ) === null
-            ) {
-              scheduleUnknownConversationMetadataFetch(uncheckedId)
-            }
+            scheduleUnknownConversationMetadataFetch(uncheckedId, {
+              reconcileStatus: true,
+            })
           }
         }
         for (const pendingId of getPendingUnknownKindConversationIds()) {
