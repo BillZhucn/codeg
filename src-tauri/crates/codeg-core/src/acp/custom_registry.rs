@@ -624,20 +624,27 @@ fn build_binary_distribution(
     // path when it has one so a Windows `.cmd` shim is honoured, and reuse the
     // other when only one side declares a nested layout.
     let dir_entry = if nested {
-        let unix = spec
-            .binary
-            .iter()
-            .find(|(p, _)| !p.starts_with("windows"))
-            .map(|(_, b)| split_archive_entry(&b.cmd).0)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| entry_path.clone());
-        let windows = spec
-            .binary
-            .iter()
-            .find(|(p, _)| p.starts_with("windows"))
-            .map(|(_, b)| split_archive_entry(&b.cmd).0)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| entry_path.clone());
+        let on_windows = current.starts_with("windows");
+        let unix = if !on_windows {
+            entry_path.clone()
+        } else {
+            spec.binary
+                .iter()
+                .find(|(p, _)| !p.starts_with("windows"))
+                .map(|(_, b)| split_archive_entry(&b.cmd).0)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| entry_path.clone())
+        };
+        let windows = if on_windows {
+            entry_path.clone()
+        } else {
+            spec.binary
+                .iter()
+                .find(|(p, _)| p.starts_with("windows"))
+                .map(|(_, b)| split_archive_entry(&b.cmd).0)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| entry_path.clone())
+        };
         Some(BinaryDirEntry {
             unix: intern(&unix),
             windows: intern(&windows),
@@ -810,11 +817,86 @@ pub fn hydrate(defs: &[CustomAgentDef]) -> Vec<(String, CustomAgentError)> {
 /// registered (never registered, or deleted while conversations still point at
 /// it).
 pub fn get(registry_id: &str) -> Option<&'static AcpAgentMeta> {
+    #[cfg(any(test, feature = "test-utils"))]
+    record_test_read(registry_id);
     registry()
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(registry_id)
         .map(|e| e.meta)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+static TEST_READ_WATCH_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "test-utils"))]
+fn test_read_watch_state() -> &'static std::sync::Mutex<Option<(String, usize)>> {
+    static STATE: OnceLock<std::sync::Mutex<Option<(String, usize)>>> = OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn record_test_read(registry_id: &str) {
+    if !TEST_READ_WATCH_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let mut guard = test_read_watch_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((watched, count)) = guard.as_mut() {
+        if watched == registry_id {
+            *count += 1;
+        }
+    }
+}
+
+/// Counts live [`get`] reads (which also covers [`display_name`] and
+/// [`is_registered`]) for a single custom agent id across all threads.
+#[cfg(any(test, feature = "test-utils"))]
+pub struct TestReadWatcher {
+    _private: (),
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl TestReadWatcher {
+    pub fn watch(registry_id: &str) -> Self {
+        let mut guard = test_read_watch_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some((registry_id.to_string(), 0));
+        TEST_READ_WATCH_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+        Self { _private: () }
+    }
+
+    pub fn count(&self) -> usize {
+        test_read_watch_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, c)| *c)
+            .unwrap_or(0)
+    }
+
+    pub fn reset(&self) {
+        let mut guard = test_read_watch_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, count)) = guard.as_mut() {
+            *count = 0;
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Drop for TestReadWatcher {
+    fn drop(&mut self) {
+        TEST_READ_WATCH_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        let mut guard = test_read_watch_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
 }
 
 /// Display name for a registered custom agent.
@@ -1540,5 +1622,128 @@ mod tests {
         assert!(is_registered("hydrate-good-agent"));
         assert!(!is_registered("hydrate-bad-agent"));
         hydrate(&[]);
+    }
+
+    #[test]
+    fn binary_dir_entry_prefers_current_platform_cmd_within_same_os_family() {
+        let current = crate::acp::registry::current_platform();
+        let mut binary = BTreeMap::new();
+        if current.starts_with("windows") {
+            let other = if current == "windows-aarch64" {
+                "windows-x86_64"
+            } else {
+                "windows-aarch64"
+            };
+            binary.insert(
+                "windows-aarch64".into(),
+                BinaryPlatformSpec {
+                    archive: "https://example.invalid/arm.zip".into(),
+                    cmd: "./arm/bin/agent.cmd".into(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    sha256: None,
+                },
+            );
+            binary.insert(
+                "windows-x86_64".into(),
+                BinaryPlatformSpec {
+                    archive: "https://example.invalid/x64.zip".into(),
+                    cmd: "./x64/bin/agent.cmd".into(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    sha256: None,
+                },
+            );
+            assert!(binary.contains_key(other));
+            binary.insert(
+                "linux-x86_64".into(),
+                BinaryPlatformSpec {
+                    archive: "https://example.invalid/linux.tar.gz".into(),
+                    cmd: "./linux/bin/agent".into(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    sha256: None,
+                },
+            );
+        } else {
+            // Ensure current platform is NOT alphabetically first in BTreeMap
+            // (e.g. "darwin-aarch64" sorts before "linux-x86_64").
+            binary.insert(
+                "darwin-aarch64".into(),
+                BinaryPlatformSpec {
+                    archive: "https://example.invalid/mac-arm.tar.gz".into(),
+                    cmd: "./mac-arm/bin/agent".into(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    sha256: None,
+                },
+            );
+            binary.insert(
+                "linux-aarch64".into(),
+                BinaryPlatformSpec {
+                    archive: "https://example.invalid/linux-arm.tar.gz".into(),
+                    cmd: "./linux-arm/bin/agent".into(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    sha256: None,
+                },
+            );
+            binary.insert(
+                "linux-x86_64".into(),
+                BinaryPlatformSpec {
+                    archive: "https://example.invalid/linux-x64.tar.gz".into(),
+                    cmd: "./linux-x64/bin/agent".into(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    sha256: None,
+                },
+            );
+            binary.insert(
+                "darwin-x86_64".into(),
+                BinaryPlatformSpec {
+                    archive: "https://example.invalid/mac-x64.tar.gz".into(),
+                    cmd: "./mac-x64/bin/agent".into(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    sha256: None,
+                },
+            );
+            binary.insert(
+                "windows-x86_64".into(),
+                BinaryPlatformSpec {
+                    archive: "https://example.invalid/win.zip".into(),
+                    cmd: "./win/bin/agent.cmd".into(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    sha256: None,
+                },
+            );
+        }
+        let expected_here = split_archive_entry(&binary[current].cmd).0;
+        let def = CustomAgentDef {
+            registry_id: "multi-platform-dir-entry".into(),
+            name: "Multi".into(),
+            description: "".into(),
+            version: "1.0.0".into(),
+            distribution_kind: CustomDistributionKind::Binary,
+            spec: CustomAgentSpec {
+                binary,
+                ..Default::default()
+            },
+            icon_url: None,
+            skills_shared_store: false,
+            skills_dir: None,
+            source: Default::default(),
+            version_probe: None,
+            supports_mcp: true,
+        };
+        let meta = build_meta(&def).expect("builds");
+        match meta.distribution {
+            AgentDistribution::Binary { dir_entry, .. } => {
+                let entry = dir_entry.expect("nested entry");
+                assert_eq!(entry.for_current_platform(), expected_here);
+            }
+            _ => panic!("expected binary distribution"),
+        }
     }
 }

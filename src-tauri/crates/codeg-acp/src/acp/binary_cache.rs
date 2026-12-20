@@ -612,11 +612,22 @@ pub fn executable_file_name(cmd: &str) -> String {
 /// successful [`migrate_legacy_root`]. It exists so a migration that cannot
 /// complete (a cross-filesystem copy that runs out of space, say) degrades to
 /// "still works, from the old place" instead of "every agent vanished".
-fn installed_binary_path(agent_id: &str, version: &str, cmd_name: &str) -> Option<PathBuf> {
-    if let Some(path) = installed_binary_path_in(&cache_dir().ok()?, agent_id, version, cmd_name) {
+fn installed_binary_path_with_dir_entry(
+    agent_id: &str,
+    version: &str,
+    cmd_name: &str,
+    dir_entry: Option<registry::BinaryDirEntry>,
+) -> Option<PathBuf> {
+    if let Some(path) =
+        installed_binary_path_in_with_dir_entry(&cache_dir().ok()?, agent_id, version, cmd_name, dir_entry)
+    {
         return Some(path);
     }
-    installed_binary_path_in(&legacy_cache_dir()?, agent_id, version, cmd_name)
+    installed_binary_path_in_with_dir_entry(&legacy_cache_dir()?, agent_id, version, cmd_name, dir_entry)
+}
+
+fn installed_binary_path(agent_id: &str, version: &str, cmd_name: &str) -> Option<PathBuf> {
+    installed_binary_path_with_dir_entry(agent_id, version, cmd_name, dir_entry_for_agent_id(agent_id))
 }
 
 fn installed_binary_path_in(
@@ -624,6 +635,22 @@ fn installed_binary_path_in(
     agent_id: &str,
     version: &str,
     cmd_name: &str,
+) -> Option<PathBuf> {
+    installed_binary_path_in_with_dir_entry(
+        root,
+        agent_id,
+        version,
+        cmd_name,
+        dir_entry_for_agent_id(agent_id),
+    )
+}
+
+fn installed_binary_path_in_with_dir_entry(
+    root: &Path,
+    agent_id: &str,
+    version: &str,
+    cmd_name: &str,
+    dir_entry: Option<registry::BinaryDirEntry>,
 ) -> Option<PathBuf> {
     let normalized = normalize_version_label(version);
     if normalized.is_empty() {
@@ -635,7 +662,7 @@ fn installed_binary_path_in(
         .join(normalized)
         .join(registry::current_platform());
 
-    if let Some(entry) = dir_entry_for_agent_id(agent_id) {
+    if let Some(entry) = dir_entry {
         return complete_dir_tree_install(&platform_dir, entry);
     }
 
@@ -651,22 +678,38 @@ fn installed_binary_path_in(
     None
 }
 
-fn installed_version_labels(agent_id: &str, cmd_name: &str) -> Result<Vec<String>, AcpError> {
+fn installed_version_labels_with_dir_entry(
+    agent_id: &str,
+    cmd_name: &str,
+    dir_entry: Option<registry::BinaryDirEntry>,
+) -> Result<Vec<String>, AcpError> {
     let mut versions = Vec::new();
     let mut seen = HashSet::new();
     // Same two-root read-through as `installed_binary_path`, and `seen`
     // already de-duplicates a version present in both.
     let roots = [Some(cache_dir()?), legacy_cache_dir()];
     for base in roots.into_iter().flatten() {
-        collect_version_labels(&base.join(agent_id), agent_id, cmd_name, &mut versions, &mut seen)?;
+        collect_version_labels_with_dir_entry(
+            &base.join(agent_id),
+            agent_id,
+            cmd_name,
+            dir_entry,
+            &mut versions,
+            &mut seen,
+        )?;
     }
     Ok(versions)
 }
 
-fn collect_version_labels(
+fn installed_version_labels(agent_id: &str, cmd_name: &str) -> Result<Vec<String>, AcpError> {
+    installed_version_labels_with_dir_entry(agent_id, cmd_name, dir_entry_for_agent_id(agent_id))
+}
+
+fn collect_version_labels_with_dir_entry(
     root: &Path,
     agent_id: &str,
     cmd_name: &str,
+    dir_entry: Option<registry::BinaryDirEntry>,
     versions: &mut Vec<String>,
     seen: &mut HashSet<String>,
 ) -> Result<(), AcpError> {
@@ -688,7 +731,8 @@ fn collect_version_labels(
             continue;
         }
 
-        if installed_binary_path(agent_id, &normalized, cmd_name).is_some()
+        if installed_binary_path_with_dir_entry(agent_id, &normalized, cmd_name, dir_entry)
+            .is_some()
             && seen.insert(normalized.clone())
         {
             versions.push(normalized);
@@ -733,13 +777,30 @@ pub fn find_best_cached_binary_for_agent(
     cmd_name: &str,
 ) -> Result<Option<(PathBuf, String)>, AcpError> {
     let agent_id = agent_cache_key(agent_type);
-    let mut versions = installed_version_labels(&agent_id, cmd_name)?;
+    find_best_cached_binary_for_agent_with_dir_entry(
+        agent_type,
+        cmd_name,
+        dir_entry_for_agent_id(&agent_id),
+    )
+}
+
+/// Snapshot-bound variant of [`find_best_cached_binary_for_agent`] that takes
+/// the already-resolved `dir_entry` and never re-reads `registry::get_agent_meta`.
+pub fn find_best_cached_binary_for_agent_with_dir_entry(
+    agent_type: AgentType,
+    cmd_name: &str,
+    dir_entry: Option<registry::BinaryDirEntry>,
+) -> Result<Option<(PathBuf, String)>, AcpError> {
+    let agent_id = agent_cache_key(agent_type);
+    let mut versions = installed_version_labels_with_dir_entry(&agent_id, cmd_name, dir_entry)?;
     if versions.is_empty() {
         return Ok(None);
     }
     versions.sort_by(|a, b| version_cmp(a, b));
     while let Some(version) = versions.pop() {
-        if let Some(path) = installed_binary_path(&agent_id, &version, cmd_name) {
+        if let Some(path) =
+            installed_binary_path_with_dir_entry(&agent_id, &version, cmd_name, dir_entry)
+        {
             apply_cursor_acp_retry_compat(&agent_id, &version);
             return Ok(Some((path, version)));
         }

@@ -946,15 +946,15 @@ fn codex_config_with_thread_unload_delay(current: Option<&str>) -> Option<String
 /// inherits unless the runtime env sets its own — both passed in rather than
 /// read here so this stays pure (and so its tests don't depend on whatever
 /// `~/.codex/config.toml` or environment the developer happens to have).
-fn apply_codex_env_policy(
-    agent_type: AgentType,
+fn apply_codex_env_policy_for_family(
+    family: AgentType,
     merged: &mut Vec<(String, String)>,
     initial_agent_mode: Option<&str>,
     inherited_codex_config: Option<&str>,
 ) {
     // A custom agent wrapping codex-acp is the same CLI and reads the same
     // variables (see `acp::agent_family`).
-    if crate::acp::agent_family::builtin_family(agent_type) != AgentType::Codex {
+    if family != AgentType::Codex {
         return;
     }
     let key = "DISABLE_MCP_CONFIG_FILTERING";
@@ -1017,12 +1017,32 @@ const DEEPSEEK_PROMPT_SUGGESTIONS_ENV: &str = "DEEPSEEK_ACP_PROMPT_SUGGESTIONS";
 
 /// The process-wide variable an adapter reads to stop predicting the next
 /// prompt, for the adapters that have one and no per-session switch.
-fn prompt_suggestions_env_key(agent_type: AgentType) -> Option<&'static str> {
-    match crate::acp::agent_family::builtin_family(agent_type) {
+#[cfg(test)]
+fn apply_codex_env_policy(
+    agent_type: AgentType,
+    merged: &mut Vec<(String, String)>,
+    initial_agent_mode: Option<&str>,
+    inherited_codex_config: Option<&str>,
+) {
+    apply_codex_env_policy_for_family(
+        crate::acp::agent_family::builtin_family(agent_type),
+        merged,
+        initial_agent_mode,
+        inherited_codex_config,
+    );
+}
+
+fn prompt_suggestions_env_key_for_family(family: AgentType) -> Option<&'static str> {
+    match family {
         AgentType::Codex => Some(CODEX_PROMPT_SUGGESTIONS_ENV),
         AgentType::DeepSeek => Some(DEEPSEEK_PROMPT_SUGGESTIONS_ENV),
         _ => None,
     }
+}
+
+#[cfg(test)]
+fn prompt_suggestions_env_key(agent_type: AgentType) -> Option<&'static str> {
+    prompt_suggestions_env_key_for_family(crate::acp::agent_family::builtin_family(agent_type))
 }
 
 /// Turn an adapter's predicted follow-up prompt off for a connection nobody
@@ -1045,12 +1065,12 @@ fn prompt_suggestions_env_key(agent_type: AgentType) -> Option<&'static str> {
 /// whose answer nothing shows. A connection that composes leaves the variable
 /// as the user set it, and a user's `false` keeps the prediction off
 /// everywhere.
-fn apply_prompt_suggestion_env_policy(
-    agent_type: AgentType,
+fn apply_prompt_suggestion_env_policy_for_family(
+    family: AgentType,
     merged: &mut Vec<(String, String)>,
     prompt_suggestions: bool,
 ) {
-    let Some(key) = prompt_suggestions_env_key(agent_type) else {
+    let Some(key) = prompt_suggestions_env_key_for_family(family) else {
         return;
     };
     if prompt_suggestions {
@@ -1058,6 +1078,19 @@ fn apply_prompt_suggestion_env_policy(
     }
     merged.retain(|(k, _)| k != key);
     merged.push((key.to_string(), "false".to_string()));
+}
+
+#[cfg(test)]
+fn apply_prompt_suggestion_env_policy(
+    agent_type: AgentType,
+    merged: &mut Vec<(String, String)>,
+    prompt_suggestions: bool,
+) {
+    apply_prompt_suggestion_env_policy_for_family(
+        crate::acp::agent_family::builtin_family(agent_type),
+        merged,
+        prompt_suggestions,
+    );
 }
 
 /// Prepend `dir` to the PATH entry of `env`, seeding from `fallback_path` when
@@ -1117,11 +1150,14 @@ fn prepend_dir_to_path_env(
 /// it is the one PATH contributor that depends on WHICH agent is launching,
 /// and `merge_agent_env` is deliberately agent-agnostic (it is also called from
 /// the settings panel, with no agent process in hand).
-fn prepend_agent_install_dirs_path(env: &mut Vec<(String, String)>, agent_type: AgentType) {
+fn prepend_agent_install_dirs_path_for_family(
+    env: &mut Vec<(String, String)>,
+    family: AgentType,
+) {
     // The dirs are the vendor's own install locations, so a custom agent that
     // launches that vendor's CLI needs them for the same reason the built-in
     // does: to find itself when it re-execs.
-    let dirs = registry::binary_system_dirs(crate::acp::agent_family::builtin_family(agent_type));
+    let dirs = registry::binary_system_dirs(family);
     if dirs.is_empty() {
         return;
     }
@@ -1146,6 +1182,13 @@ fn prepend_agent_install_dirs_path(env: &mut Vec<(String, String)>, agent_type: 
         );
     }
     *env = map.into_iter().collect();
+}
+
+fn prepend_agent_install_dirs_path(env: &mut Vec<(String, String)>, agent_type: AgentType) {
+    prepend_agent_install_dirs_path_for_family(
+        env,
+        crate::acp::agent_family::builtin_family(agent_type),
+    );
 }
 
 /// Prepend codeg's known OfficeCLI install dir to `env`'s PATH when officecli is
@@ -1721,17 +1764,30 @@ const PI_RUNTIME_OUTDATED_SENTINEL: &str = "__codeg_pi_runtime_outdated__";
 
 /// [`pi_runtime_is_outdated`]'s verdict, carried out of the typed inner future
 /// on [`PI_RUNTIME_OUTDATED_SENTINEL`].
+fn tag_pi_runtime_outdated_for_snapshot(
+    err: &agent_client_protocol::Error,
+    snapshot: &LaunchSnapshot,
+) -> Option<agent_client_protocol::Error> {
+    if !pi_runtime_is_outdated_for_family(err, snapshot.family) {
+        return None;
+    }
+    tracing::warn!(
+        target: "codeg_lib::acp::connection",
+        "[ACP][{}] pi is too old for pi-acp: {err}",
+        snapshot.display_name
+    );
+    Some(agent_client_protocol::util::internal_error(format!(
+        "{err}{PI_RUNTIME_OUTDATED_SENTINEL}"
+    )))
+}
+
+#[cfg(test)]
 fn tag_pi_runtime_outdated(
     err: &agent_client_protocol::Error,
     agent_type: AgentType,
 ) -> Option<agent_client_protocol::Error> {
-    if !pi_runtime_is_outdated(err, agent_type) {
-        return None;
-    }
-    tracing::warn!(target: "codeg_lib::acp::connection", "[ACP][{agent_type}] pi is too old for pi-acp: {err}");
-    Some(agent_client_protocol::util::internal_error(format!(
-        "{err}{PI_RUNTIME_OUTDATED_SENTINEL}"
-    )))
+    let snapshot = LaunchSnapshot::capture(agent_type);
+    tag_pi_runtime_outdated_for_snapshot(err, &snapshot)
 }
 
 /// Prefix of the `data` string a `session/new` or `session/load` failure is
@@ -1747,18 +1803,31 @@ const CURSOR_UNTRUSTED_SENTINEL: &str = "__codeg_cursor_workspace_untrusted__";
 /// of the typed inner future on [`CURSOR_UNTRUSTED_SENTINEL`]. Neither the
 /// session-load banner (the session is fine) nor a `session/new` fallback (it
 /// is refused the same way) is the answer: the folder has to be trusted.
+fn tag_cursor_workspace_untrusted_for_snapshot(
+    err: &agent_client_protocol::Error,
+    snapshot: &LaunchSnapshot,
+) -> Option<agent_client_protocol::Error> {
+    if snapshot.family != AgentType::Cursor {
+        return None;
+    }
+    let path = crate::acp::cursor_workspace_trust::untrusted_workspace(err)?;
+    tracing::warn!(
+        target: "codeg_lib::acp::connection",
+        "[ACP][{}] Cursor does not trust {path}; not opening a session there: {err}",
+        snapshot.display_name
+    );
+    Some(agent_client_protocol::util::internal_error(format!(
+        "{CURSOR_UNTRUSTED_SENTINEL}{path}"
+    )))
+}
+
+#[cfg(test)]
 fn tag_cursor_workspace_untrusted(
     err: &agent_client_protocol::Error,
     agent_type: AgentType,
 ) -> Option<agent_client_protocol::Error> {
-    if crate::acp::agent_family::builtin_family(agent_type) != AgentType::Cursor {
-        return None;
-    }
-    let path = crate::acp::cursor_workspace_trust::untrusted_workspace(err)?;
-    tracing::warn!(target: "codeg_lib::acp::connection", "[ACP][{agent_type}] Cursor does not trust {path}; not opening a session there: {err}");
-    Some(agent_client_protocol::util::internal_error(format!(
-        "{CURSOR_UNTRUSTED_SENTINEL}{path}"
-    )))
+    let snapshot = LaunchSnapshot::capture(agent_type);
+    tag_cursor_workspace_untrusted_for_snapshot(err, &snapshot)
 }
 
 /// The folder a [`tag_cursor_workspace_untrusted`] error carries.
@@ -1775,22 +1844,36 @@ fn cursor_untrusted_path(err: &agent_client_protocol::Error) -> Option<&str> {
 /// first and return on their own: each is a diagnosis, where the MCP tag below
 /// is only a hint, and running both would leave a message carrying two markers
 /// and the weaker reading.
+fn tag_new_session_failure_for_snapshot(
+    err: agent_client_protocol::Error,
+    snapshot: &LaunchSnapshot,
+    mcp_servers: &[McpServer],
+) -> agent_client_protocol::Error {
+    if let Some(tagged) = tag_pi_runtime_outdated_for_snapshot(&err, snapshot) {
+        return tagged;
+    }
+    if let Some(tagged) = tag_cursor_workspace_untrusted_for_snapshot(&err, snapshot) {
+        return tagged;
+    }
+    if matches!(err.code, agent_client_protocol::schema::v1::ErrorCode::AuthRequired) {
+        tracing::warn!(
+            target: "codeg_lib::acp::connection",
+            "[ACP][{}] session/new refused with authRequired: {err}",
+            snapshot.display_name
+        );
+        return agent_client_protocol::util::internal_error(format!("{err}{AUTH_REQUIRED_SENTINEL}"));
+    }
+    tag_mcp_suspect_for_snapshot(err, snapshot, mcp_servers)
+}
+
+#[cfg(test)]
 fn tag_new_session_failure(
     err: agent_client_protocol::Error,
     agent_type: AgentType,
     mcp_servers: &[McpServer],
 ) -> agent_client_protocol::Error {
-    if let Some(tagged) = tag_pi_runtime_outdated(&err, agent_type) {
-        return tagged;
-    }
-    if let Some(tagged) = tag_cursor_workspace_untrusted(&err, agent_type) {
-        return tagged;
-    }
-    if matches!(err.code, agent_client_protocol::schema::v1::ErrorCode::AuthRequired) {
-        tracing::warn!(target: "codeg_lib::acp::connection", "[ACP][{agent_type}] session/new refused with authRequired: {err}");
-        return agent_client_protocol::util::internal_error(format!("{err}{AUTH_REQUIRED_SENTINEL}"));
-    }
-    tag_mcp_suspect(err, agent_type, mcp_servers)
+    let snapshot = LaunchSnapshot::capture(agent_type);
+    tag_new_session_failure_for_snapshot(err, &snapshot, mcp_servers)
 }
 
 /// Mark a `session/new` failure as possibly caused by the MCP servers codeg put
@@ -1802,12 +1885,12 @@ fn tag_new_session_failure(
 /// cannot flip). A custom agent's is a user declaration about a binary codeg
 /// knows nothing about — the case this hint is for. An empty list rules MCP out
 /// entirely, since then nothing was forwarded to reject.
-fn tag_mcp_suspect(
+fn tag_mcp_suspect_for_snapshot(
     err: agent_client_protocol::Error,
-    agent_type: AgentType,
+    snapshot: &LaunchSnapshot,
     mcp_servers: &[McpServer],
 ) -> agent_client_protocol::Error {
-    if mcp_servers.is_empty() || !matches!(agent_type, AgentType::Custom(_)) {
+    if mcp_servers.is_empty() || !matches!(snapshot.agent_type, AgentType::Custom(_)) {
         return err;
     }
     // Also log it. The coded error reaches the desktop webview through the
@@ -1821,11 +1904,21 @@ fn tag_mcp_suspect(
     tracing::warn!(target: "codeg_lib::acp::connection", 
         "[ACP][{}] session/new failed with {} MCP server(s) attached; if this agent \
          does not accept MCP, turn off \"MCP support\" for it in settings: {}",
-        agent_type,
+        snapshot.display_name,
         mcp_servers.len(),
         err
     );
     agent_client_protocol::util::internal_error(format!("{err}{MCP_SUSPECT_SENTINEL}"))
+}
+
+#[cfg(test)]
+fn tag_mcp_suspect(
+    err: agent_client_protocol::Error,
+    agent_type: AgentType,
+    mcp_servers: &[McpServer],
+) -> agent_client_protocol::Error {
+    let snapshot = LaunchSnapshot::capture(agent_type);
+    tag_mcp_suspect_for_snapshot(err, &snapshot, mcp_servers)
 }
 
 /// RAII guard that removes the `AgentConnection` entry from the manager
@@ -2001,11 +2094,19 @@ fn pi_launch_preflight(launch_env: &BTreeMap<String, String>, cwd: &Path) -> Opt
 /// Matching the answer rather than predicting it from `pi --version` is what
 /// keeps this exact: it is the one failure that proves the capability is
 /// missing, whatever version a custom build reports.
-fn pi_runtime_is_outdated(err: &agent_client_protocol::Error, agent_type: AgentType) -> bool {
-    crate::acp::agent_family::builtin_family(agent_type) == AgentType::Pi
+fn pi_runtime_is_outdated_for_family(
+    err: &agent_client_protocol::Error,
+    family: AgentType,
+) -> bool {
+    family == AgentType::Pi
         && err
             .to_string()
             .contains("Unknown command: get_available_thinking_levels")
+}
+
+#[cfg(test)]
+fn pi_runtime_is_outdated(err: &agent_client_protocol::Error, agent_type: AgentType) -> bool {
+    pi_runtime_is_outdated_for_family(err, crate::acp::agent_family::builtin_family(agent_type))
 }
 
 /// The explanation [`AcpError::AgentRuntimeOutdated`] carries for pi.
@@ -2427,11 +2528,16 @@ pub const QODER_LAUNCH_SETTINGS: &str = r#"{"mcp":{"lazyLoad":false}}"#;
 /// spawns that directly, which delivers the JSON as one untouched argv entry.
 ///
 /// [`crate::acp::qoder`] is the Windows-only resolver the launch below uses.
-fn npx_launch_extra_args(agent_type: AgentType) -> &'static [&'static str] {
-    match crate::acp::agent_family::builtin_family(agent_type) {
+fn npx_launch_extra_args_for_family(family: AgentType) -> &'static [&'static str] {
+    match family {
         AgentType::Qoder => &["--settings", QODER_LAUNCH_SETTINGS],
         _ => &[],
     }
+}
+
+#[cfg(test)]
+fn npx_launch_extra_args(agent_type: AgentType) -> &'static [&'static str] {
+    npx_launch_extra_args_for_family(crate::acp::agent_family::builtin_family(agent_type))
 }
 
 /// Whether `args` already pass `flag`, in either spelling a CLI accepts:
@@ -2644,24 +2750,26 @@ fn apply_custom_adapter_env_policy(
         return;
     }
     if family == AgentType::Codex {
-        apply_codex_env_policy(
+        apply_codex_env_policy_for_family(
             family,
             merged,
             crate::commands::acp::codex_launch_initial_agent_mode_for_env(knob_env).as_deref(),
             std::env::var(CODEX_CONFIG_ENV).ok().as_deref(),
         );
     }
-    apply_prompt_suggestion_env_policy(family, merged, prompt_suggestions);
+    apply_prompt_suggestion_env_policy_for_family(family, merged, prompt_suggestions);
 }
 
 async fn build_agent(
-    agent_type: AgentType,
+    snapshot: &LaunchSnapshot,
+    verified_target: Option<&VerifiedLaunchTarget>,
     runtime_env: &BTreeMap<String, String>,
     cwd: &Path,
     stderr_tail: &Arc<StderrTail>,
     scratch: Option<&Path>,
     prompt_suggestions: bool,
 ) -> Result<(AcpAgent, crate::acp::reported_usage::PromptUsageMode), AcpError> {
+    let agent_type = snapshot.agent_type;
     // Extension seam (§3.3): an extension's agent starts from the command its
     // declaration was prepared into (`ext_agent`), never through the registry
     // lookups and the PATH / cache fallbacks below.
@@ -2677,19 +2785,18 @@ async fn build_agent(
         .await;
     }
     // A conversation can outlive the custom-agent definition it was started
-    // with (the user deleted it in settings). `get_agent_meta` cannot report
-    // that — it is infallible — so it hands back a placeholder with an empty
-    // command. Catch it here, before we try to spawn nothing and surface an
-    // opaque ENOENT.
-    if let Some(id) = agent_type.custom_id() {
-        if !crate::acp::custom_registry::is_registered(id) {
-            return Err(AcpError::SdkNotInstalled(format!(
-                "The custom agent \"{id}\" is no longer registered. Re-add it in Settings → Agents to use this conversation."
-            )));
-        }
-    }
-    let meta = registry::get_agent_meta(agent_type);
+    // with (the user deleted it in settings). Checked directly against the
+    // snapshotted metadata — zero live `custom_registry` read.
+    let Some(meta) = snapshot.meta else {
+        let id = agent_type.custom_id().unwrap_or_default();
+        return Err(AcpError::SdkNotInstalled(format!(
+            "The custom agent \"{id}\" is no longer registered. Re-add it in Settings → Agents to use this conversation."
+        )));
+    };
     debug_assert_eq!(meta.agent_type, agent_type);
+    let verified = verified_target
+        .filter(|target| snapshot.matches_verified(target))
+        .map(|target| &target.resolved);
     let prompt_usage_mode = crate::acp::reported_usage::PromptUsageMode::for_distribution(
         agent_type,
         &meta.distribution,
@@ -2700,7 +2807,7 @@ async fn build_agent(
     // its env_json (a panel flag, a policy, an extra argument) take effect.
     // Everything that identifies the AGENT — cache and scratch directories,
     // transcripts, settings rows, metadata — keeps using `agent_type`.
-    let family = crate::acp::agent_family::builtin_family(agent_type);
+    let family = snapshot.family;
     // Where this launch's knobs are read from: `runtime_env` itself for a
     // built-in, the recipe's env plus the row for a custom agent (see
     // `launch_knob_env`).
@@ -2778,15 +2885,15 @@ async fn build_agent(
             } else {
                 (None, None)
             };
-            apply_codex_env_policy(
+            apply_codex_env_policy_for_family(
                 family,
                 &mut merged_env,
                 codex_initial_mode.as_deref(),
                 inherited_codex_config.as_deref(),
             );
-            apply_prompt_suggestion_env_policy(family, &mut merged_env, prompt_suggestions);
+            apply_prompt_suggestion_env_policy_for_family(family, &mut merged_env, prompt_suggestions);
             apply_launch_env_policy_for_custom(agent_type, family, &mut merged_env, knob_env);
-            prepend_agent_install_dirs_path(&mut merged_env, agent_type);
+            prepend_agent_install_dirs_path_for_family(&mut merged_env, family);
             // codex-acp 1.0.0 honors APP_SERVER_LOGS as a directory for its
             // adapter-side logs. Surface it only under CODEG_ACP_DEBUG so
             // default runs are unchanged; a directory-creation failure silently
@@ -2800,8 +2907,13 @@ async fn build_agent(
                     merged_env.push(("APP_SERVER_LOGS".to_string(), dir));
                 }
             }
-            let resolved_command =
-                crate::commands::acp::resolve_npx_command_for(agent_type, cmd).await;
+            let resolved_command = match verified {
+                Some(ResolvedLaunchTarget::Npx { resolved_command }) => {
+                    Some(resolved_command.clone())
+                }
+                _ => crate::commands::acp::resolve_npx_command_for_family(agent_type, family, cmd)
+                    .await,
+            };
             let qoder_direct = if family == AgentType::Qoder && cfg!(windows) {
                 // Windows reaches Qoder through cmd wrappers that would strip
                 // the inline `--settings` JSON's quotes (see
@@ -2826,7 +2938,7 @@ async fn build_agent(
                 .unwrap_or_else(|| {
                     // Never the bare `qoder` outside Windows: on PATH it can
                     // be Qoder IDE (see `npx_command_name`).
-                    let cmd = crate::commands::acp::npx_command_name(agent_type, cmd);
+                    let cmd = crate::commands::acp::npx_command_name_for_family(family, cmd);
                     crate::process::normalized_program(cmd)
                         .to_string_lossy()
                         .to_string()
@@ -2854,6 +2966,22 @@ async fn build_agent(
                             .map(|arg| arg.to_string_lossy().into_owned())
                             .collect(),
                     )
+                } else if cfg!(windows)
+                    && matches!(family, AgentType::Codex | AgentType::ClaudeCode)
+                {
+                    let launch_env: BTreeMap<String, String> =
+                        merged_env.iter().cloned().collect();
+                    if let Some(direct) = crate::acp::npm_shim::resolve_windows_npm_shim_direct(
+                        Path::new(&bridge_command),
+                        &launch_env,
+                    ) {
+                        (
+                            direct.node_exe.to_string_lossy().into_owned(),
+                            vec![direct.script_path.to_string_lossy().into_owned()],
+                        )
+                    } else {
+                        (bridge_command, Vec::new())
+                    }
                 } else {
                     (bridge_command, Vec::new())
                 };
@@ -2904,7 +3032,7 @@ async fn build_agent(
             // wrote (see `push_missing_launch_args`).
             push_missing_launch_args(
                 &mut recipe_args,
-                &npx_launch_extra_args(family)
+                &npx_launch_extra_args_for_family(family)
                     .iter()
                     .map(|a| (*a).to_string())
                     .collect::<Vec<_>>(),
@@ -2986,7 +3114,7 @@ async fn build_agent(
             args,
             env,
             platforms,
-            ..
+            dir_entry,
         } => {
             let platform = registry::current_platform();
             let _ = platforms
@@ -3015,38 +3143,70 @@ async fn build_agent(
             // verbatim by the frontend catch block in
             // `src/contexts/acp-connections-context.tsx` to surface a
             // localized install prompt. Do not change the wording.
-            let cached =
-                crate::acp::binary_cache::find_best_cached_binary_for_agent(agent_type, cmd)?;
-            let (binary_path, cached_version) = match cached {
-                Some((path, cached_version)) => {
-                    if cached_version == registry_version {
-                        tracing::info!(target: "codeg_lib::acp::connection", 
-                            "[ACP][{}] Using cached binary {cached_version}",
+            let (binary_path, cached_version) = match verified {
+                Some(ResolvedLaunchTarget::BinaryCached { path, version }) => {
+                    if version == registry_version {
+                        tracing::info!(target: "codeg_lib::acp::connection",
+                            "[ACP][{}] Using cached binary {version}",
                             meta.name
                         );
                     } else {
-                        tracing::info!(target: "codeg_lib::acp::connection", 
-                            "[ACP][{}] Using cached binary {cached_version} (registry recommends {registry_version})",
+                        tracing::info!(target: "codeg_lib::acp::connection",
+                            "[ACP][{}] Using cached binary {version} (registry recommends {registry_version})",
                             meta.name
                         );
                     }
-                    (path, Some(cached_version))
+                    (path.clone(), Some(version.clone()))
                 }
-                None => {
-                    let system =
-                        crate::commands::acp::resolve_system_agent_binary_for(agent_type, cmd)
-                        .ok_or_else(|| {
-                            AcpError::SdkNotInstalled(format!(
-                                "{} is not installed. Please install it in Agent Settings.",
-                                meta.name
-                            ))
-                        })?;
-                    tracing::info!(target: "codeg_lib::acp::connection", 
+                Some(ResolvedLaunchTarget::BinarySystem { path }) => {
+                    tracing::info!(target: "codeg_lib::acp::connection",
                         "[ACP][{}] No cached binary; using system {} from PATH",
                         meta.name,
-                        system.display()
+                        path.display()
                     );
-                    (system, None)
+                    (path.clone(), None)
+                }
+                _ => {
+                    let cached = crate::acp::binary_cache::find_best_cached_binary_for_agent_with_dir_entry(
+                        agent_type,
+                        cmd,
+                        dir_entry,
+                    )?;
+                    match cached {
+                        Some((path, cached_version)) => {
+                            if cached_version == registry_version {
+                                tracing::info!(target: "codeg_lib::acp::connection",
+                                    "[ACP][{}] Using cached binary {cached_version}",
+                                    meta.name
+                                );
+                            } else {
+                                tracing::info!(target: "codeg_lib::acp::connection",
+                                    "[ACP][{}] Using cached binary {cached_version} (registry recommends {registry_version})",
+                                    meta.name
+                                );
+                            }
+                            (path, Some(cached_version))
+                        }
+                        None => {
+                            let system = crate::commands::acp::resolve_system_agent_binary_for_family(
+                                agent_type,
+                                family,
+                                cmd,
+                            )
+                            .ok_or_else(|| {
+                                AcpError::SdkNotInstalled(format!(
+                                    "{} is not installed. Please install it in Agent Settings.",
+                                    meta.name
+                                ))
+                            })?;
+                            tracing::info!(target: "codeg_lib::acp::connection",
+                                "[ACP][{}] No cached binary; using system {} from PATH",
+                                meta.name,
+                                system.display()
+                            );
+                            (system, None)
+                        }
+                    }
                 }
             };
 
@@ -3159,7 +3319,7 @@ async fn build_agent(
             // re-execs its own CLI for a subtask looks it up on PATH, and a
             // desktop launch never inherits the shell rc line the vendor's
             // installer appended.
-            prepend_agent_install_dirs_path(&mut merged_env, agent_type);
+            prepend_agent_install_dirs_path_for_family(&mut merged_env, family);
             apply_custom_adapter_env_policy(
                 agent_type,
                 family,
@@ -3248,10 +3408,10 @@ async fn build_agent(
                 knob_env,
                 prompt_suggestions,
             );
-            prepend_agent_install_dirs_path(&mut merged_env, agent_type);
+            prepend_agent_install_dirs_path_for_family(&mut merged_env, family);
             // The end-of-recipe flags the knob asks for (Antigravity's `acp`
             // flags, Kiro's `--trust-all-tools`), and Qoder's `--settings`.
-            let mut extra_args: Vec<String> = npx_launch_extra_args(family)
+            let mut extra_args: Vec<String> = npx_launch_extra_args_for_family(family)
                 .iter()
                 .map(|a| (*a).to_string())
                 .collect();
@@ -3260,7 +3420,25 @@ async fn build_agent(
             for (k, v) in &merged_env {
                 parts.push(format!("{k}={v}"));
             }
-            if let Some(uvx_path) = crate::commands::acp::resolve_uvx_command() {
+            let (uvx_resolved, sys_resolved) = match verified {
+                Some(ResolvedLaunchTarget::Uvx { uvx_path }) => {
+                    (Some(uvx_path.clone()), None)
+                }
+                Some(ResolvedLaunchTarget::UvxSystemFallback { path }) => {
+                    let sys_args = system_cmd.map(|(_, a)| a).unwrap_or(&[]);
+                    (None, Some((path.clone(), sys_args)))
+                }
+                _ => match crate::commands::acp::resolve_uvx_command() {
+                    Some(uvx_path) => (Some(uvx_path), None),
+                    None => (
+                        None,
+                        system_cmd.and_then(|(c, a)| {
+                            crate::commands::acp::resolve_command_on_path(c).map(|path| (path, a))
+                        }),
+                    ),
+                },
+            };
+            if let Some(uvx_path) = uvx_resolved {
                 // Primary: `uvx [--python <ver>] --from <pinned package> <entry
                 // script>`. uvx fetches + caches the pinned package on first use;
                 // the `--python` pin keeps it on an interpreter the agent
@@ -3276,9 +3454,7 @@ async fn build_agent(
                 for a in recipe_args {
                     parts.push(a);
                 }
-            } else if let Some((sys_path, sys_args)) = system_cmd.and_then(|(c, a)| {
-                crate::commands::acp::resolve_command_on_path(c).map(|path| (path, a))
-            }) {
+            } else if let Some((sys_path, sys_args)) = sys_resolved {
                 // Fallback: the agent's own CLI is already on PATH, installed
                 // via pipx / `uv tool install` / an official installer rather
                 // than provisioned through uvx.
@@ -3328,14 +3504,18 @@ async fn build_agent(
             // by the frontend catch block in
             // `src/contexts/acp-connections-context.tsx` to surface a
             // localized install prompt. Do not change the wording.
-            let binary_path =
-                crate::commands::acp::resolve_system_agent_binary_for(agent_type, cmd)
-                    .ok_or_else(|| {
-                        AcpError::SdkNotInstalled(format!(
-                            "{} is not installed. Please install it in Agent Settings.",
-                            meta.name
-                        ))
-                    })?;
+            let binary_path = match verified {
+                Some(ResolvedLaunchTarget::System { path }) => path.clone(),
+                _ => crate::commands::acp::resolve_system_agent_binary_for_family(
+                    agent_type, family, cmd,
+                )
+                .ok_or_else(|| {
+                    AcpError::SdkNotInstalled(format!(
+                        "{} is not installed. Please install it in Agent Settings.",
+                        meta.name
+                    ))
+                })?,
+            };
             let binary_str = binary_path.to_string_lossy().to_string();
             let mut cmd_args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
             // Kiro's permission mode: `acp --trust-all-tools` auto-approves
@@ -3352,7 +3532,7 @@ async fn build_agent(
                 cmd_args.push("--trust-all-tools".to_string());
             }
             let mut merged_env = merge_agent_env(env, runtime_env, scratch);
-            prepend_agent_install_dirs_path(&mut merged_env, agent_type);
+            prepend_agent_install_dirs_path_for_family(&mut merged_env, family);
             apply_custom_adapter_env_policy(
                 agent_type,
                 family,
@@ -3453,6 +3633,163 @@ async fn build_agent(
 /// into boxed sub-futures rather than raising it further.
 const ACP_CONNECTION_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+/// Distribution identity key checked alongside `meta_ptr` and `agent_type`
+/// before reusing a [`VerifiedLaunchTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchDistributionKey {
+    Npx {
+        cmd: &'static str,
+    },
+    Binary {
+        cmd: &'static str,
+        dir_entry: Option<(&'static str, &'static str)>,
+    },
+    Uvx {
+        cmd: &'static str,
+        system_cmd: Option<&'static str>,
+    },
+    System {
+        cmd: &'static str,
+    },
+    Extension,
+}
+
+impl LaunchDistributionKey {
+    pub fn from_distribution(distribution: &AgentDistribution) -> Self {
+        match distribution {
+            AgentDistribution::Npx { cmd, .. } => Self::Npx { cmd },
+            AgentDistribution::Binary { cmd, dir_entry, .. } => Self::Binary {
+                cmd,
+                dir_entry: dir_entry.map(|entry| (entry.unix, entry.windows)),
+            },
+            AgentDistribution::Uvx {
+                cmd, system_cmd, ..
+            } => Self::Uvx {
+                cmd,
+                system_cmd: system_cmd.map(|(c, _)| c),
+            },
+            AgentDistribution::System { cmd, .. } => Self::System { cmd },
+        }
+    }
+}
+
+/// Immutable per-launch snapshot captured once from the registry so spawn,
+/// `build_agent`, handshake, error tagging, and the outer driver never re-lock
+/// `custom_registry` or observe a concurrent rename/edit/delete via
+/// `AgentType::Display`.
+#[derive(Debug, Clone)]
+pub struct LaunchSnapshot {
+    pub agent_type: AgentType,
+    /// `Some(&'static AcpAgentMeta)` for all 20 built-ins and all registered
+    /// non-extension custom agents; `None` ONLY for extension agents (and
+    /// unregistered non-extension custom agents, rejected in `build_agent`).
+    pub meta: Option<&'static registry::AcpAgentMeta>,
+    pub family: AgentType,
+    pub display_name: std::borrow::Cow<'static, str>,
+    pub supports_mcp: bool,
+    pub uses_cursor_acp: bool,
+}
+
+impl LaunchSnapshot {
+    pub fn capture(agent_type: AgentType) -> Self {
+        if agent_type.is_extension_agent() {
+            let id = agent_type.custom_id().unwrap_or_default();
+            let ext_meta = registry::extension_agent_meta(id);
+            let display_name = ext_meta
+                .as_ref()
+                .map(|m| std::borrow::Cow::Borrowed(m.name))
+                .unwrap_or_else(|| std::borrow::Cow::Borrowed(id));
+            let supports_mcp = ext_meta.as_ref().map(|m| m.supports_mcp).unwrap_or(false);
+            return Self {
+                agent_type,
+                meta: None,
+                family: agent_type,
+                display_name,
+                supports_mcp,
+                uses_cursor_acp: false,
+            };
+        }
+        if let Some(id) = agent_type.custom_id() {
+            return match crate::acp::custom_registry::get(id) {
+                Some(meta) => Self {
+                    agent_type,
+                    meta: Some(meta),
+                    family: crate::acp::agent_family::builtin_family_for_distribution(
+                        agent_type,
+                        &meta.distribution,
+                    ),
+                    display_name: std::borrow::Cow::Borrowed(meta.name),
+                    supports_mcp: meta.supports_mcp,
+                    uses_cursor_acp: registry::distribution_uses_cursor_acp(&meta.distribution),
+                },
+                None => Self {
+                    agent_type,
+                    meta: None,
+                    family: agent_type,
+                    display_name: std::borrow::Cow::Borrowed(id),
+                    supports_mcp: false,
+                    uses_cursor_acp: false,
+                },
+            };
+        }
+        let meta = registry::get_builtin_agent_meta_ref(agent_type)
+            .expect("every built-in agent has static metadata");
+        Self {
+            agent_type,
+            meta: Some(meta),
+            family: agent_type,
+            display_name: std::borrow::Cow::Borrowed(meta.name),
+            supports_mcp: meta.supports_mcp,
+            uses_cursor_acp: registry::distribution_uses_cursor_acp(&meta.distribution),
+        }
+    }
+
+    pub fn meta_ptr(&self) -> Option<usize> {
+        self.meta
+            .map(|m| m as *const registry::AcpAgentMeta as usize)
+    }
+
+    pub fn distribution_key(&self) -> Option<LaunchDistributionKey> {
+        if self.agent_type.is_extension_agent() {
+            Some(LaunchDistributionKey::Extension)
+        } else {
+            self.meta
+                .map(|m| LaunchDistributionKey::from_distribution(&m.distribution))
+        }
+    }
+
+    pub fn matches_verified(&self, target: &VerifiedLaunchTarget) -> bool {
+        target.agent_type == self.agent_type
+            && target.meta_ptr == self.meta_ptr()
+            && Some(target.expected_distribution_key) == self.distribution_key()
+    }
+}
+
+/// Concrete launch resolution carried from `verify_agent_installed_with_target`
+/// into `build_agent` so probe work is not repeated at spawn.
+#[derive(Debug, Clone)]
+pub enum ResolvedLaunchTarget {
+    Npx { resolved_command: PathBuf },
+    BinaryCached { path: PathBuf, version: String },
+    BinarySystem { path: PathBuf },
+    Uvx { uvx_path: PathBuf },
+    UvxSystemFallback { path: PathBuf },
+    System { path: PathBuf },
+    Deferred,
+}
+
+/// Pointer- and distribution-stamped output of
+/// `verify_agent_installed_with_target`. Accepted in `build_agent` only when
+/// `agent_type`, `meta_ptr`, and `expected_distribution_key` all match the
+/// fresh [`LaunchSnapshot`]; any mismatch re-resolves cleanly.
+#[derive(Debug, Clone)]
+pub struct VerifiedLaunchTarget {
+    pub agent_type: AgentType,
+    pub meta_ptr: Option<usize>,
+    pub expected_distribution_key: LaunchDistributionKey,
+    pub resolved: ResolvedLaunchTarget,
+}
+
 /// What a connection is marked with from the moment it exists — before its
 /// agent starts, so the codeg-mcp companion it is given already knows.
 #[derive(Default)]
@@ -3471,6 +3808,9 @@ pub struct SpawnSeed {
     pub conversation_id: Option<i32>,
     /// See `conversation_id`.
     pub folder_id: Option<i32>,
+    /// Optional target returned by `verify_agent_installed_with_target`,
+    /// validated against this spawn's fresh [`LaunchSnapshot`].
+    pub verified_target: Option<VerifiedLaunchTarget>,
 }
 
 /// Spawn an ACP agent process and run the connection loop in a background task.
@@ -3527,7 +3867,8 @@ pub async fn spawn_agent_connection(
     // `acp::agent_family`). The knob decisions below read it; everything that
     // identifies the AGENT (`agent_type`, the scratch dir, the settings row)
     // keeps the custom identity.
-    let family = crate::acp::agent_family::builtin_family(agent_type);
+    let snapshot = LaunchSnapshot::capture(agent_type);
+    let family = snapshot.family;
     // The same knob view `build_agent` launches with (the recipe's env plus the
     // row for a custom agent, `runtime_env` itself for a built-in), so what
     // the handshake assumes matches what the child was started with.
@@ -3537,9 +3878,12 @@ pub async fn spawn_agent_connection(
     // so the auth method the handshake asks for is the one the child was
     // started with.
     let knob_env = if agent_type.is_custom() {
-        let meta = registry::get_agent_meta(agent_type);
         let launch_env = crate::acp::ext_launch::agent_env(&runtime_env, &seed.launch);
-        launch_knob_env(agent_type, family, &meta.distribution, &launch_env).into_owned()
+        if let Some(meta) = snapshot.meta {
+            launch_knob_env(agent_type, family, &meta.distribution, &launch_env).into_owned()
+        } else {
+            launch_env
+        }
     } else {
         runtime_env.clone()
     };
@@ -3547,7 +3891,7 @@ pub async fn spawn_agent_connection(
     // the emit path and the preference replay both read it, and both run after
     // this point.
     initial_state.env_pinned_config_option_ids =
-        env_pinned_config_option_ids(agent_type, &knob_env);
+        env_pinned_config_option_ids_for_family(family, &knob_env);
     initial_state.trae_pat_sign_in =
         family == AgentType::Trae && crate::acp::trae::pat_sign_in_requested(&knob_env);
     initial_state.antigravity_auth_method = if family == AgentType::Antigravity {
@@ -3672,9 +4016,13 @@ pub async fn spawn_agent_connection(
     // `None` (isolation off, not applied to this agent on this platform, or the
     // directory could not be created) means the child inherits the ambient
     // temp dir exactly as it did before.
-    let scratch = crate::acp::scratch_dir::create(agent_type);
+    let scratch = crate::acp::scratch_dir::create_for_snapshot(
+        snapshot.agent_type,
+        snapshot.meta.map(|m| &m.distribution),
+    );
     let (agent, prompt_usage_mode) = match build_agent(
-        agent_type,
+        &snapshot,
+        seed.verified_target.as_ref(),
         // Extension seam (§7.2, D7): the launch's extension env reaches the
         // process here; the config fingerprint below stays on `runtime_env`.
         &crate::acp::ext_launch::agent_env(&runtime_env, &seed.launch),
@@ -3887,6 +4235,7 @@ pub async fn spawn_agent_connection(
             connection_rt.block_on(async move {
         let delegation_for_cleanup = delegation_injection.clone();
         let antigravity_permissions_cleanup = antigravity_permissions.clone();
+        let driver_display_name = snapshot.display_name.to_string();
         let result = run_connection(
             agent,
             conn_id.clone(),
@@ -3911,6 +4260,7 @@ pub async fn spawn_agent_connection(
             mcp_env,
             stderr_tail,
             launch,
+            snapshot,
         )
         .await;
 
@@ -3966,7 +4316,7 @@ pub async fn spawn_agent_connection(
                 &emitter_clone,
                 AcpEvent::Error {
                     message: msg,
-                    agent_type: agent_type.to_string(),
+                    agent_type: driver_display_name,
                     code,
                     details: None,
                     // The only genuinely terminal emit site: `run_connection`
@@ -6076,11 +6426,11 @@ fn map_session_config_options(
 /// `CLINE_PROVIDER` is exported, which codeg does for every bring-your-own
 /// provider. The check is on the variable codeg actually ships, not on the
 /// configured provider id, because the pin is what the agent tests.
-fn env_pinned_config_option_ids(
-    agent_type: AgentType,
+fn env_pinned_config_option_ids_for_family(
+    family: AgentType,
     runtime_env: &BTreeMap<String, String>,
 ) -> Vec<String> {
-    if crate::acp::agent_family::builtin_family(agent_type) != AgentType::Cline {
+    if family != AgentType::Cline {
         return Vec::new();
     }
     // Emptiness is judged the way the agent judges it. cline's guard is a bare
@@ -6096,6 +6446,17 @@ fn env_pinned_config_option_ids(
     } else {
         Vec::new()
     }
+}
+
+#[cfg(test)]
+fn env_pinned_config_option_ids(
+    agent_type: AgentType,
+    runtime_env: &BTreeMap<String, String>,
+) -> Vec<String> {
+    env_pinned_config_option_ids_for_family(
+        crate::acp::agent_family::builtin_family(agent_type),
+        runtime_env,
+    )
 }
 
 /// Cline's provider selector id — the one `CLINE_PROVIDER` freezes.
@@ -9418,15 +9779,27 @@ impl ClaudeSessionOptions {
 /// for a connection, and every request of it must name the same object: the
 /// adapter restarts a session whose resume names other settings than it was
 /// started with (see `crate::acp::fork::build_fork_request`).
+/// Returns the `claudeCode` `_meta` block attached to session requests for
+/// Claude Code and custom agents wrapping `claude-agent-acp`.
 pub fn claude_raw_sdk_session_meta(
     agent_type: AgentType,
+    claude: &ClaudeSessionOptions,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    claude_raw_sdk_session_meta_for_family(
+        crate::acp::agent_family::builtin_family(agent_type),
+        claude,
+    )
+}
+
+pub fn claude_raw_sdk_session_meta_for_family(
+    family: AgentType,
     claude: &ClaudeSessionOptions,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     // The meta block speaks the adapter's own protocol, not codeg's: a custom
     // agent that launches claude-agent-acp reads it exactly as the built-in
     // entry does, and the `settings` it carries are how the launch's Claude
     // model picker knob (see `acp::claude_model_picker`) reaches the CLI.
-    if crate::acp::agent_family::builtin_family(agent_type) != AgentType::ClaudeCode {
+    if family != AgentType::ClaudeCode {
         return None;
     }
 
@@ -9497,17 +9870,26 @@ fn air_capabilities_for(agent_type: AgentType) -> Option<&'static [&'static str]
 /// `@agentclientprotocol/codex-acp/<codex> (…) (@agentclientprotocol/codex-acp; <acp>)`
 /// into `codeg/<codex> (…) (codeg; <codeg>)`, a UA with no trace of Codex or
 /// its adapter. Left out, codex-acp falls back to its own package identity.
-fn build_initialize_request(
-    agent_type: AgentType,
+fn build_initialize_request_for_snapshot(
+    snapshot: &LaunchSnapshot,
     host_tools: HostToolsPolicy,
 ) -> InitializeRequest {
     let request = InitializeRequest::new(ProtocolVersion::V1)
-        .client_capabilities(build_client_capabilities(agent_type, host_tools));
-    match agent_type {
+        .client_capabilities(build_client_capabilities_for_snapshot(snapshot, host_tools));
+    match snapshot.agent_type {
         AgentType::Codex => request,
         _ => request
             .client_info(Implementation::new("codeg", env!("CARGO_PKG_VERSION")).title("Codeg")),
     }
+}
+
+#[cfg(test)]
+fn build_initialize_request(
+    agent_type: AgentType,
+    host_tools: HostToolsPolicy,
+) -> InitializeRequest {
+    let snapshot = LaunchSnapshot::capture(agent_type);
+    build_initialize_request_for_snapshot(&snapshot, host_tools)
 }
 
 /// The client capabilities codeg advertises on Initialize, with per-agent
@@ -9558,10 +9940,20 @@ fn build_initialize_request(
 ///   way Composer's Fast switch is reachable. A build that predates the key
 ///   ignores it and stays on variants, so this is inert where it isn't
 ///   understood.
+#[cfg(test)]
 fn build_client_capabilities(
     agent_type: AgentType,
     host_tools: HostToolsPolicy,
 ) -> ClientCapabilities {
+    let snapshot = LaunchSnapshot::capture(agent_type);
+    build_client_capabilities_for_snapshot(&snapshot, host_tools)
+}
+
+fn build_client_capabilities_for_snapshot(
+    snapshot: &LaunchSnapshot,
+    host_tools: HostToolsPolicy,
+) -> ClientCapabilities {
+    let agent_type = snapshot.agent_type;
     let mut client_capabilities = ClientCapabilities::new();
     if host_tools.hosts_channels() {
         client_capabilities = client_capabilities.terminal(true).fs(
@@ -9920,7 +10312,7 @@ fn build_client_capabilities(
     // capability. Without it the agent advertises only the default variant
     // (Fast); with it the model picker splits into separate `model` and
     // `fast` config options that `session/set_config_option` can set.
-    if registry::uses_cursor_acp_backend(agent_type) {
+    if snapshot.uses_cursor_acp {
         meta.insert(
             "parameterizedModelPicker".to_string(),
             serde_json::Value::Bool(true),
@@ -10028,14 +10420,14 @@ fn build_client_capabilities(
     client_capabilities
 }
 
-fn build_new_session_request(
-    agent_type: AgentType,
+fn build_new_session_request_for_family(
+    family: AgentType,
     cwd: &Path,
     mcp_servers: Vec<McpServer>,
     claude: &ClaudeSessionOptions,
 ) -> NewSessionRequest {
     let mut req = NewSessionRequest::new(cwd.to_path_buf());
-    if let Some(meta) = claude_raw_sdk_session_meta(agent_type, claude) {
+    if let Some(meta) = claude_raw_sdk_session_meta_for_family(family, claude) {
         req = req.meta(meta);
     }
     if !mcp_servers.is_empty() {
@@ -10044,18 +10436,19 @@ fn build_new_session_request(
     req
 }
 
-/// The `session/new` a connection sends: [`build_new_session_request`], except
-/// that a one-shot generation's Claude session is created with its own `_meta`
-/// (see `acp::one_shot::session_meta`). Never needed for load, resume or fork:
-/// a one-shot connection only ever opens a fresh session.
-fn new_session_request_for(
+/// The `session/new` a connection sends: [`build_new_session_request_for_family`],
+/// except that a one-shot generation's Claude session is created with its own
+/// `_meta` (see `acp::one_shot::session_meta`). Never needed for load, resume
+/// or fork: a one-shot connection only ever opens a fresh session.
+fn new_session_request_for_family(
     agent_type: AgentType,
+    family: AgentType,
     cwd: &Path,
     mcp_servers: Vec<McpServer>,
     claude: &ClaudeSessionOptions,
     one_shot: bool,
 ) -> NewSessionRequest {
-    let req = build_new_session_request(agent_type, cwd, mcp_servers, claude);
+    let req = build_new_session_request_for_family(family, cwd, mcp_servers, claude);
     match one_shot
         .then(|| crate::acp::one_shot::session_meta(agent_type))
         .flatten()
@@ -10065,15 +10458,33 @@ fn new_session_request_for(
     }
 }
 
-fn build_load_session_request(
+#[cfg(test)]
+fn new_session_request_for(
     agent_type: AgentType,
+    cwd: &Path,
+    mcp_servers: Vec<McpServer>,
+    claude: &ClaudeSessionOptions,
+    one_shot: bool,
+) -> NewSessionRequest {
+    new_session_request_for_family(
+        agent_type,
+        crate::acp::agent_family::builtin_family(agent_type),
+        cwd,
+        mcp_servers,
+        claude,
+        one_shot,
+    )
+}
+
+fn build_load_session_request_for_family(
+    family: AgentType,
     session_id: SessionId,
     cwd: &Path,
     mcp_servers: Vec<McpServer>,
     claude: &ClaudeSessionOptions,
 ) -> LoadSessionRequest {
     let mut req = LoadSessionRequest::new(session_id, cwd.to_path_buf());
-    if let Some(meta) = claude_raw_sdk_session_meta(agent_type, claude) {
+    if let Some(meta) = claude_raw_sdk_session_meta_for_family(family, claude) {
         req = req.meta(meta);
     }
     if !mcp_servers.is_empty() {
@@ -10082,11 +10493,45 @@ fn build_load_session_request(
     req
 }
 
-/// Build a `session/resume` request. Mirrors `build_load_session_request`
+#[cfg(test)]
+fn build_load_session_request(
+    agent_type: AgentType,
+    session_id: SessionId,
+    cwd: &Path,
+    mcp_servers: Vec<McpServer>,
+    claude: &ClaudeSessionOptions,
+) -> LoadSessionRequest {
+    build_load_session_request_for_family(
+        crate::acp::agent_family::builtin_family(agent_type),
+        session_id,
+        cwd,
+        mcp_servers,
+        claude,
+    )
+}
+
+/// Build a `session/resume` request. Mirrors `build_load_session_request_for_family`
 /// (same fields + ClaudeCode raw-SDK meta + non-empty mcp_servers); the only
 /// wire difference is that `ResumeSessionRequest.mcp_servers` is
 /// `skip_serializing_if = Vec::is_empty`, so an empty list is omitted from the
 /// payload rather than emitted as `[]`.
+pub fn build_resume_session_request_for_family(
+    family: AgentType,
+    session_id: SessionId,
+    cwd: &Path,
+    mcp_servers: Vec<McpServer>,
+    claude: &ClaudeSessionOptions,
+) -> ResumeSessionRequest {
+    let mut req = ResumeSessionRequest::new(session_id, cwd.to_path_buf());
+    if let Some(meta) = claude_raw_sdk_session_meta_for_family(family, claude) {
+        req = req.meta(meta);
+    }
+    if !mcp_servers.is_empty() {
+        req = req.mcp_servers(mcp_servers);
+    }
+    req
+}
+
 pub fn build_resume_session_request(
     agent_type: AgentType,
     session_id: SessionId,
@@ -10094,14 +10539,13 @@ pub fn build_resume_session_request(
     mcp_servers: Vec<McpServer>,
     claude: &ClaudeSessionOptions,
 ) -> ResumeSessionRequest {
-    let mut req = ResumeSessionRequest::new(session_id, cwd.to_path_buf());
-    if let Some(meta) = claude_raw_sdk_session_meta(agent_type, claude) {
-        req = req.meta(meta);
-    }
-    if !mcp_servers.is_empty() {
-        req = req.mcp_servers(mcp_servers);
-    }
-    req
+    build_resume_session_request_for_family(
+        crate::acp::agent_family::builtin_family(agent_type),
+        session_id,
+        cwd,
+        mcp_servers,
+        claude,
+    )
 }
 
 /// Extension seam (§7.2, D69): `session/new` naming the launch's extension
@@ -10310,18 +10754,31 @@ const TRAE_PAT_SIGN_IN_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// 0.209.1, where it attempts the token exchange). So codeg sends it when the
 /// launch carries a PAT and the server advertises the method; a server that
 /// stops advertising it gets nothing it would reject.
-fn trae_pat_sign_in_method(
-    agent_type: AgentType,
+fn trae_pat_sign_in_method_for_family(
+    family: AgentType,
     pat_configured: bool,
     auth_methods: &[AuthMethod],
 ) -> Option<&'static str> {
     let method = crate::acp::trae::TRAE_PAT_AUTH_METHOD;
-    (crate::acp::agent_family::builtin_family(agent_type) == AgentType::Trae
+    (family == AgentType::Trae
         && pat_configured
         && auth_methods
             .iter()
             .any(|advertised| advertised.id().0.as_ref() == method))
     .then_some(method)
+}
+
+#[cfg(test)]
+fn trae_pat_sign_in_method(
+    agent_type: AgentType,
+    pat_configured: bool,
+    auth_methods: &[AuthMethod],
+) -> Option<&'static str> {
+    trae_pat_sign_in_method_for_family(
+        crate::acp::agent_family::builtin_family(agent_type),
+        pat_configured,
+        auth_methods,
+    )
 }
 
 /// Sign TRAE CLI in with its PAT auth method ([`trae_pat_sign_in_method`]).
@@ -10378,12 +10835,12 @@ const ANTIGRAVITY_OAUTH_NOTICE_DELAY: std::time::Duration =
     std::time::Duration::from_secs(2);
 
 /// 判断是否在握手阶段为 Antigravity 发起非交互式 `authenticate`。
-fn antigravity_handshake_auth_method(
-    agent_type: AgentType,
+fn antigravity_handshake_auth_method_for_family(
+    family: AgentType,
     requested: Option<&'static str>,
     auth_methods: &[AuthMethod],
 ) -> Option<&'static str> {
-    if crate::acp::agent_family::builtin_family(agent_type) != AgentType::Antigravity {
+    if family != AgentType::Antigravity {
         return None;
     }
     let method = requested?;
@@ -10546,8 +11003,9 @@ fn load_mcp_servers_for_agent(agent_type: AgentType) -> Vec<McpServer> {
 /// servers are read from, the same way it moves the file the MCP page shows
 /// and edits. An entry the agent's own flag turns off (Codex's
 /// `enabled = false`) is not sent.
-fn load_mcp_servers_for_agent_with_env(
+fn load_mcp_servers_for_agent_with_env_and_label(
     agent_type: AgentType,
+    display_name: &str,
     env: &crate::parsers::AgentEnv,
 ) -> Vec<McpServer> {
     // Hermes, Kimi Code, Grok, and Cursor each read their own native MCP
@@ -10619,7 +11077,7 @@ fn load_mcp_servers_for_agent_with_env(
         Err(err) => {
             tracing::error!(target: "codeg_lib::acp::connection", 
                 "[ACP][{}] failed to read MCP servers from local config: {err}",
-                agent_type
+                display_name
             );
             return Vec::new();
         }
@@ -10632,12 +11090,21 @@ fn load_mcp_servers_for_agent_with_env(
             Err(err) => {
                 tracing::warn!(target: "codeg_lib::acp::connection", 
                     "[ACP][{}] skip MCP server '{name}' (cannot map to ACP schema): {err}",
-                    agent_type
+                    display_name
                 );
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+fn load_mcp_servers_for_agent_with_env(
+    agent_type: AgentType,
+    env: &crate::parsers::AgentEnv,
+) -> Vec<McpServer> {
+    let snapshot = LaunchSnapshot::capture(agent_type);
+    load_mcp_servers_for_agent_with_env_and_label(agent_type, snapshot.display_name.as_ref(), env)
 }
 
 /// Context the connection layer needs to inject the built-in `codeg-mcp`
@@ -11342,7 +11809,10 @@ async fn run_connection(
     // The extensions' part of this launch (`ext_launch`); neutral when they
     // had none.
     launch: crate::acp::ext_launch::LaunchExtensions,
+    // Immutable per-launch snapshot captured once before spawning.
+    snapshot: LaunchSnapshot,
 ) -> Result<(), AcpError> {
+    debug_assert_eq!(snapshot.agent_type, agent_type);
     let pending_perms: PendingPermissions =
         Arc::new(tokio::sync::Mutex::new(PermissionQueue::default()));
     // `terminal_base_env` already filtered to just the credential helper
@@ -11975,9 +12445,9 @@ async fn run_connection(
         )
         .connect_with(agent, async move |cx| -> Result<(), agent_client_protocol::Error> {
             let state = state_outer;
-            let agent_name_for_log = registry::get_agent_meta(agent_type).name;
+            let agent_name_for_log = snapshot.display_name.as_ref();
 
-            let init_request = build_initialize_request(agent_type, host_tools);
+            let init_request = build_initialize_request_for_snapshot(&snapshot, host_tools);
             // Bound the Initialize handshake so an outdated / incompatible
             // cached binary that never responds can't leave the frontend
             // stuck on "Connecting...". A healthy agent answers in <1s; we
@@ -12043,9 +12513,11 @@ async fn run_connection(
             // TRAE CLI ignores a PAT in its environment until its PAT auth
             // method runs, so sign in with it before any session is opened.
             let trae_pat_requested = state.read().await.trae_pat_sign_in;
-            if let Some(method_id) =
-                trae_pat_sign_in_method(agent_type, trae_pat_requested, &init_resp.auth_methods)
-            {
+            if let Some(method_id) = trae_pat_sign_in_method_for_family(
+                snapshot.family,
+                trae_pat_requested,
+                &init_resp.auth_methods,
+            ) {
                 sign_in_trae_with_pat(&cx, &handshake, method_id).await?;
             }
 
@@ -12053,8 +12525,8 @@ async fn run_connection(
             // 非 OAuth 认证方式，需要在 `session/new` 之前发送一次 `authenticate`；
             // 缓存方式与面板所选 Google 方式不一致时同理。
             let antigravity_auth_requested = state.read().await.antigravity_auth_method;
-            if let Some(method_id) = antigravity_handshake_auth_method(
-                agent_type,
+            if let Some(method_id) = antigravity_handshake_auth_method_for_family(
+                snapshot.family,
                 antigravity_auth_requested,
                 &init_resp.auth_methods,
             ) {
@@ -12129,19 +12601,28 @@ async fn run_connection(
             // which generation of codex's `request_user_input` form this
             // connection will receive.
             let codex_user_input_shape =
-                codex_user_input_shape(agent_type, init_resp.agent_info.as_ref());
+                codex_user_input_shape_for_family(snapshot.family, init_resp.agent_info.as_ref());
             let steering_policy =
                 steering_policy_agent(agent_type, init_resp.agent_info.as_ref());
-            let antigravity_interactions =
-                speaks_antigravity_interactions(agent_type, init_resp.agent_info.as_ref());
+            let antigravity_interactions = speaks_antigravity_interactions_for_family(
+                agent_type,
+                snapshot.family,
+                init_resp.agent_info.as_ref(),
+            );
             let antigravity_skip_cancels_turn = antigravity_interactions
                 && antigravity_skip_cancels_turn(init_resp.agent_info.as_ref());
+            let steering_policy_label: std::borrow::Cow<'_, str> =
+                if steering_policy == agent_type {
+                    std::borrow::Cow::Borrowed(snapshot.display_name.as_ref())
+                } else {
+                    std::borrow::Cow::Owned(steering_policy.to_string())
+                };
             tracing::info!(target: "codeg_lib::acp::connection", 
                 "[ACP][{}] steering: agent={:?}, agent_version={:?}, policy={}{}, native={:?}",
-                agent_type,
+                snapshot.display_name,
                 init_resp.agent_info.as_ref().map(|i| i.name.as_str()),
                 init_resp.agent_info.as_ref().map(|i| i.version.as_str()),
-                steering_policy,
+                steering_policy_label,
                 if steering_policy == agent_type { "" } else { " (by agent name)" },
                 native_steering
             );
@@ -12155,7 +12636,7 @@ async fn run_connection(
             // `session_info_goal_value`).
             let neutral_goal_channel = init_advertises_goal(init_resp.meta.as_ref());
             if neutral_goal_channel {
-                tracing::info!(target: "codeg_lib::acp::connection", "[ACP][{}] goal channel: provider-neutral (_meta.goal)", agent_type);
+                tracing::info!(target: "codeg_lib::acp::connection", "[ACP][{}] goal channel: provider-neutral (_meta.goal)", snapshot.display_name);
             }
             // Advertised goal-control surface (method + action vocabulary);
             // None keeps the legacy codex method and resolves the vocabulary to
@@ -12176,7 +12657,7 @@ async fn run_connection(
             // single chokepoint feeding session/new, session/load, and the
             // load→new fallback, so gating here keeps server entries off the
             // wire on every path. See `AcpAgentMeta::supports_mcp`.
-            let agent_supports_mcp = registry::get_agent_meta(agent_type).supports_mcp;
+            let agent_supports_mcp = snapshot.supports_mcp;
             // A one-shot generation (`acp::one_shot`) is offered no MCP server
             // at all, neither the user's nor codeg-mcp: it is meant to answer
             // without tools, and every server is one more process to start
@@ -12198,7 +12679,11 @@ async fn run_connection(
                     mcp_caps.http,
                     mcp_caps.sse,
                 );
-                let mut servers = load_mcp_servers_for_agent_with_env(agent_type, &mcp_env);
+                let mut servers = load_mcp_servers_for_agent_with_env_and_label(
+                    agent_type,
+                    snapshot.display_name.as_ref(),
+                    &mcp_env,
+                );
                 // Extension seam (§7.2): the launch's extension MCP servers join
                 // the user's BEFORE the transport filter below, inside the same
                 // gates codeg-mcp's injection passes (one-shot and
@@ -12216,7 +12701,7 @@ async fn run_connection(
                             } else {
                                 tracing::warn!(target: "codeg_lib::acp::connection", 
                                     "[ACP][{}] skip HTTP MCP server '{}': agent does not advertise mcpCapabilities.http",
-                                    agent_type, server.name
+                                    snapshot.display_name, server.name
                                 );
                                 false
                             }
@@ -12227,7 +12712,7 @@ async fn run_connection(
                             } else {
                                 tracing::warn!(target: "codeg_lib::acp::connection", 
                                     "[ACP][{}] skip SSE MCP server '{}': agent does not advertise mcpCapabilities.sse",
-                                    agent_type, server.name
+                                    snapshot.display_name, server.name
                                 );
                                 false
                             }
@@ -12239,7 +12724,7 @@ async fn run_connection(
                 if !one_shot {
                     tracing::info!(target: "codeg_lib::acp::connection", 
                         "[ACP][{}] supports_mcp=false: skipping all MCP wire forwarding (user servers + codeg-mcp companion)",
-                        agent_type
+                        snapshot.display_name
                     );
                 }
                 Vec::new()
@@ -12409,8 +12894,8 @@ async fn run_connection(
                 // effective chain is resume → load → new.
                 if supports_resume {
                     let resume_req = resume_request_with_system_prompt(
-                        build_resume_session_request(
-                            agent_type,
+                        build_resume_session_request_for_family(
+                            snapshot.family,
                             SessionId::new(sid.clone()),
                             &cwd,
                             mcp_servers.clone(),
@@ -12532,6 +13017,17 @@ async fn run_connection(
                             if e.to_string().contains(SESSION_SETUP_TIMEOUT_SENTINEL) {
                                 return Err(e);
                             }
+                            if snapshot.family == AgentType::ClaudeCode
+                                && claude_refused_to_start(&e)
+                            {
+                                tracing::warn!(
+                                    target: "codeg_lib::acp::connection",
+                                    "[ACP][{}] session/resume refused at startup ({}); not falling back to session/load",
+                                    snapshot.display_name,
+                                    agent_error_text(&e)
+                                );
+                                return Err(e);
+                            }
                             // resume is unstable and NOT guaranteed equivalent to
                             // session/load, so a resume-specific failure must
                             // never deny a load that might still succeed. EVERY
@@ -12577,8 +13073,8 @@ async fn run_connection(
                 let mut load_models_raw: Option<serde_json::Value> = None;
                 let load_result = if attempted_load {
                     let load_req = load_request_with_system_prompt(
-                        build_load_session_request(
-                            agent_type,
+                        build_load_session_request_for_family(
+                            snapshot.family,
                             SessionId::new(sid.clone()),
                             &cwd,
                             mcp_servers.clone(),
@@ -12891,13 +13387,15 @@ async fn run_connection(
                         // so neither the banner (the session is fine) nor the
                         // session/new fallback (it would fail identically, after
                         // announcing a fresh start) is the right answer.
-                        if let Some(tagged) = tag_pi_runtime_outdated(&e, agent_type) {
+                        if let Some(tagged) = tag_pi_runtime_outdated_for_snapshot(&e, &snapshot) {
                             return Err(tagged);
                         }
                         // So does Cursor refusing a folder it does not trust
                         // (from 2026.12.14-b001b4d): the session is fine, and
                         // `session/new` in the same folder is refused too.
-                        if let Some(tagged) = tag_cursor_workspace_untrusted(&e, agent_type) {
+                        if let Some(tagged) =
+                            tag_cursor_workspace_untrusted_for_snapshot(&e, &snapshot)
+                        {
                             return Err(tagged);
                         }
                         // The same holds for a Claude Code that refused to
@@ -12906,8 +13404,9 @@ async fn run_connection(
                         // to fix, which is what the user needs to see.
                         if claude_refused_to_start(&e) {
                             tracing::warn!(target: "codeg_lib::acp::connection", 
-                                "[ACP][{agent_type}] session/load refused at startup ({}); \
+                                "[ACP][{}] session/load refused at startup ({}); \
                                  not falling back to session/new",
+                                snapshot.display_name,
                                 agent_error_text(&e)
                             );
                             return Err(e);
@@ -12923,8 +13422,9 @@ async fn run_connection(
                         // case: it is classified `session_busy` below.)
                         if agent_still_starting(&e) {
                             tracing::warn!(target: "codeg_lib::acp::connection", 
-                                "[ACP][{agent_type}] session/load: agent still starting after \
+                                "[ACP][{}] session/load: agent still starting after \
                                  the startup budget ({}); not falling back to session/new",
+                                snapshot.display_name,
                                 agent_error_text(&e)
                             );
                             return Err(e);
@@ -13001,7 +13501,7 @@ async fn run_connection(
                                 &emitter_clone,
                                 AcpEvent::Error {
                                     message: format!("Failed to load session, starting new: {err_str}"),
-                                    agent_type: agent_type.to_string(),
+                                    agent_type: snapshot.display_name.to_string(),
                                     code: Some(SESSION_LOAD_FALLBACK_ERROR_CODE.to_string()),
                                     details: None,
                                     // Recoverable: we fall through to `session/new`
@@ -13018,8 +13518,9 @@ async fn run_connection(
                                 send_new_session_capturing_models(
                                     &cx,
                                     new_request_with_system_prompt(
-                                        new_session_request_for(
+                                        new_session_request_for_family(
                                             agent_type,
+                                            snapshot.family,
                                             &cwd,
                                             mcp_servers.clone(),
                                             &claude,
@@ -13031,7 +13532,7 @@ async fn run_connection(
                             },
                         )
                         .await?
-                        .map_err(|e| tag_new_session_failure(e, agent_type, &mcp_servers))?;
+                        .map_err(|e| tag_new_session_failure_for_snapshot(e, &snapshot, &mcp_servers))?;
                         let fallback_sid = new_resp.session_id.0.to_string();
                         let initial_config_options = new_resp.config_options.clone();
                         let grok_meta = if agent_type == AgentType::Grok {
@@ -13159,8 +13660,9 @@ async fn run_connection(
                         send_new_session_capturing_models(
                             &cx,
                             new_request_with_system_prompt(
-                                new_session_request_for(
+                                new_session_request_for_family(
                                     agent_type,
+                                    snapshot.family,
                                     &cwd,
                                     mcp_servers.clone(),
                                     &claude,
@@ -13172,7 +13674,7 @@ async fn run_connection(
                     },
                 )
                 .await?
-                .map_err(|e| tag_new_session_failure(e, agent_type, &mcp_servers))?;
+                .map_err(|e| tag_new_session_failure_for_snapshot(e, &snapshot, &mcp_servers))?;
                 let sid = new_resp.session_id.0.to_string();
                 let initial_config_options = new_resp.config_options.clone();
                 let grok_meta = if agent_type == AgentType::Grok {
@@ -25992,14 +26494,15 @@ const ANTIGRAVITY_CLI_ACP_AGENT_NAME: &str = "Antigravity ACP Server";
 /// Live only, like the custom-agent steering policy: a custom agent's history
 /// is still codeg's transcript, which records the raw frames and not the
 /// answered card.
-fn speaks_antigravity_interactions(
+fn speaks_antigravity_interactions_for_family(
     agent_type: AgentType,
+    family: AgentType,
     agent_info: Option<&agent_client_protocol::schema::v1::Implementation>,
 ) -> bool {
     // A custom agent that launches the AGY CLI is running the very adapter
     // whose `interaction_<hex>` questions this bridges, whether or not the
     // registry id says so.
-    if crate::acp::agent_family::builtin_family(agent_type) == AgentType::Antigravity {
+    if family == AgentType::Antigravity {
         return true;
     }
     match agent_type {
@@ -26011,6 +26514,18 @@ fn speaks_antigravity_interactions(
         }),
         _ => false,
     }
+}
+
+#[cfg(test)]
+fn speaks_antigravity_interactions(
+    agent_type: AgentType,
+    agent_info: Option<&agent_client_protocol::schema::v1::Implementation>,
+) -> bool {
+    speaks_antigravity_interactions_for_family(
+        agent_type,
+        crate::acp::agent_family::builtin_family(agent_type),
+        agent_info,
+    )
 }
 
 /// Whether the running antigravity-acp takes a declined question as the end of
@@ -26037,12 +26552,12 @@ fn antigravity_skip_cancels_turn(
 /// a codex adapter that reports no parseable version — the elicitation parser
 /// then falls back to the form's own markers (see
 /// [`crate::acp::question::CodexUserInputShape`]).
-fn codex_user_input_shape(
-    agent_type: AgentType,
+fn codex_user_input_shape_for_family(
+    family: AgentType,
     agent_info: Option<&agent_client_protocol::schema::v1::Implementation>,
 ) -> Option<crate::acp::question::CodexUserInputShape> {
     use crate::acp::question::CodexUserInputShape;
-    if crate::acp::agent_family::builtin_family(agent_type) != AgentType::Codex {
+    if family != AgentType::Codex {
         return None;
     }
     let version = agent_info.map(|info| info.version.trim())?;
@@ -26057,6 +26572,18 @@ fn codex_user_input_shape(
     } else {
         CodexUserInputShape::QuestionInDescription
     })
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn codex_user_input_shape(
+    agent_type: AgentType,
+    agent_info: Option<&agent_client_protocol::schema::v1::Implementation>,
+) -> Option<crate::acp::question::CodexUserInputShape> {
+    codex_user_input_shape_for_family(
+        crate::acp::agent_family::builtin_family(agent_type),
+        agent_info,
+    )
 }
 
 /// Extract a retryable-turn-error indicator from a Codex `session_info_update`'s
@@ -47426,12 +47953,26 @@ mod tests {
             client_end: agent_client_protocol::Channel,
             session_id: Option<&str>,
         ) -> Self {
+            let agent_type = AgentType::OpenClaw;
+            Self::start_reopening_with_snapshot(
+                client_end,
+                session_id,
+                LaunchSnapshot::capture(agent_type),
+                crate::parsers::AgentEnv::inherited(),
+            )
+            .await
+        }
+
+        async fn start_reopening_with_snapshot(
+            client_end: agent_client_protocol::Channel,
+            session_id: Option<&str>,
+            snapshot: LaunchSnapshot,
+            mcp_env: crate::parsers::AgentEnv,
+        ) -> Self {
             let session_id = session_id.map(str::to_string);
             let dir = tempfile::tempdir().expect("tempdir");
             let cwd = dir.path().to_path_buf();
-            // An agent codeg forwards no MCP servers to, so the handshake reads
-            // no MCP config from the machine running the test.
-            let agent_type = AgentType::OpenClaw;
+            let agent_type = snapshot.agent_type;
             let state = Arc::new(RwLock::new(SessionState::new(
                 "conn-handshake".to_string(),
                 agent_type,
@@ -47471,9 +48012,10 @@ mod tests {
                         HostToolsPolicy::from_env(&BTreeMap::new()),
                         // Watched only for a Claude launch.
                         cwd.join("claude-projects"),
-                        crate::parsers::AgentEnv::inherited(),
+                        mcp_env,
                         Arc::new(StderrTail::new()),
                         crate::acp::ext_launch::LaunchExtensions::default(),
+                        snapshot,
                     ));
                     let _ = ended_tx.send(ended);
                 })
@@ -47939,6 +48481,96 @@ mod tests {
             ..Default::default()
         })
         .await
+    }
+
+    async fn reopen_with_agent_snapshot(
+        snapshot: LaunchSnapshot,
+        script: HandshakeScript,
+        mcp_env: crate::parsers::AgentEnv,
+    ) -> (Result<(), AcpError>, Vec<AcpEvent>, Vec<String>) {
+        let (client_end, agent_end) = agent_client_protocol::Channel::duplex();
+        let mut agent = HandshakeAgent::start(agent_end, script);
+        let run =
+            HandshakeRun::start_reopening_with_snapshot(client_end, Some("s-old"), snapshot, mcp_env)
+                .await;
+        let mut requests = vec![agent.next_request().await];
+        while let Ok(Some(next)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), agent.seen.recv()).await
+        {
+            let fallback = next == "session/new";
+            requests.push(next);
+            if fallback {
+                run.handshake.cancel();
+                break;
+            }
+        }
+        let (ended, emitted) = run.ended().await;
+        while let Ok(next) = agent.seen.try_recv() {
+            requests.push(next);
+        }
+        agent.closed().await;
+        (ended, emitted, requests)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_code_refusing_to_start_on_session_resume_skips_session_load() {
+        let message = "Internal error: Invalid proxy URL in HTTPS_PROXY: \"proxy.local:3128\" \
+            cannot be parsed as a URL.\nFix or unset HTTPS_PROXY and restart Claude Code.";
+        let error = serde_json::json!({
+            "code": -32603,
+            "message": message,
+            "data": { "startupFailureReason": "proxy_invalid" }
+        });
+        let isolated = tempfile::tempdir().expect("isolated config dir");
+        let isolated_str = isolated.path().to_string_lossy().into_owned();
+        let mcp_env = crate::parsers::AgentEnv::with_overrides(&[
+            ("CLAUDE_CONFIG_DIR", &isolated_str),
+            ("HOME", &isolated_str),
+            ("USERPROFILE", &isolated_str),
+        ]);
+        let (ended, emitted, requests) = reopen_with_agent_snapshot(
+            LaunchSnapshot::capture(AgentType::ClaudeCode),
+            HandshakeScript {
+                load_error: Some(error.clone()),
+                resume_error: Some(error.clone()),
+                ..Default::default()
+            },
+            mcp_env.clone(),
+        )
+        .await;
+        assert_eq!(requests, ["initialize", "session/resume"]);
+        assert!(
+            matches!(&ended, Err(AcpError::Protocol(text)) if text == message),
+            "{ended:?}"
+        );
+        assert!(
+            !emitted.iter().any(|e| matches!(
+                e,
+                AcpEvent::SessionStarted { .. }
+                    | AcpEvent::SessionLoadFailed { .. }
+                    | AcpEvent::Error { .. }
+            )),
+            "no fresh start is announced: {emitted:#?}"
+        );
+
+        // Also check timeout sentinel wins ahead of refusal short-circuit.
+        let timeout_err = serde_json::json!({
+            "code": -32603,
+            "message": format!("{SESSION_SETUP_TIMEOUT_SENTINEL}session/resume:120"),
+            "data": { "startupFailureReason": "proxy_invalid" }
+        });
+        let (ended_timeout, _, timeout_requests) = reopen_with_agent_snapshot(
+            LaunchSnapshot::capture(AgentType::ClaudeCode),
+            HandshakeScript {
+                load_error: Some(error),
+                resume_error: Some(timeout_err),
+                ..Default::default()
+            },
+            mcp_env,
+        )
+        .await;
+        assert_eq!(timeout_requests, ["initialize", "session/resume"]);
+        assert!(ended_timeout.is_err(), "{ended_timeout:?}");
     }
 
     /// claude-agent-acp 0.100.0 (#1508) on a Claude Code that refused to start
@@ -57111,8 +57743,10 @@ mod tests {
     #[tokio::test]
     async fn qoder_launch_carries_the_lazy_loading_settings() {
         let tail = Arc::new(StderrTail::new());
+        let snapshot = LaunchSnapshot::capture(AgentType::Qoder);
         let (agent, _) = build_agent(
-            AgentType::Qoder,
+            &snapshot,
+            None,
             &BTreeMap::new(),
             Path::new("."),
             &tail,
@@ -57166,8 +57800,9 @@ mod tests {
             ]);
             temp_env::async_with_vars([("PATH", Some(path.as_os_str()))], async {
                 let tail = Arc::new(StderrTail::new());
+                let snapshot = LaunchSnapshot::capture(AgentType::Qoder);
                 let (agent, _) =
-                    build_agent(AgentType::Qoder, &env, &workspace, &tail, None, false)
+                    build_agent(&snapshot, None, &env, &workspace, &tail, None, false)
                         .await
                         .unwrap();
                 let (stdin, mut stdout, mut stderr, mut child) = agent.spawn_process().unwrap();
@@ -67201,5 +67836,477 @@ mod trae_handshake_tests {
                 "{agent_type}"
             );
         }
+    }
+
+    struct HydrateResetGuard;
+    impl Drop for HydrateResetGuard {
+        fn drop(&mut self) {
+            crate::acp::custom_registry::hydrate(&[]);
+        }
+    }
+
+    fn custom_npx_def(id: &str, name: &str, cmd: &str, args: &[&str], supports_mcp: bool) -> crate::acp::custom_registry::CustomAgentDef {
+        crate::acp::custom_registry::CustomAgentDef {
+            registry_id: id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            version: "1.0.0".to_string(),
+            distribution_kind: crate::acp::custom_registry::CustomDistributionKind::Npx,
+            spec: crate::acp::custom_registry::CustomAgentSpec {
+                npx: Some(crate::acp::custom_registry::NpxSpec {
+                    package: format!("{cmd}@1.0.0"),
+                    cmd: Some(cmd.to_string()),
+                    args: args.iter().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            icon_url: None,
+            skills_shared_store: false,
+            skills_dir: None,
+            source: Default::default(),
+            version_probe: None,
+            supports_mcp,
+        }
+    }
+
+    fn custom_binary_def(
+        id: &str,
+        name: &str,
+        cmd: &str,
+        archive: &str,
+    ) -> crate::acp::custom_registry::CustomAgentDef {
+        let mut binary = BTreeMap::new();
+        binary.insert(
+            registry::current_platform().to_string(),
+            crate::acp::custom_registry::BinaryPlatformSpec {
+                archive: archive.to_string(),
+                cmd: cmd.to_string(),
+                args: vec!["acp".to_string()],
+                env: BTreeMap::new(),
+                sha256: None,
+            },
+        );
+        crate::acp::custom_registry::CustomAgentDef {
+            registry_id: id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            version: "1.0.0".to_string(),
+            distribution_kind: crate::acp::custom_registry::CustomDistributionKind::Binary,
+            spec: crate::acp::custom_registry::CustomAgentSpec {
+                binary,
+                ..Default::default()
+            },
+            icon_url: None,
+            skills_shared_store: false,
+            skills_dir: None,
+            source: Default::default(),
+            version_probe: None,
+            supports_mcp: true,
+        }
+    }
+
+    fn custom_uvx_def(
+        id: &str,
+        name: &str,
+        package: &str,
+        cmd: &str,
+        args: &[&str],
+    ) -> crate::acp::custom_registry::CustomAgentDef {
+        crate::acp::custom_registry::CustomAgentDef {
+            registry_id: id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            version: "1.0.0".to_string(),
+            distribution_kind: crate::acp::custom_registry::CustomDistributionKind::Uvx,
+            spec: crate::acp::custom_registry::CustomAgentSpec {
+                uvx: Some(crate::acp::custom_registry::UvxSpec {
+                    package: package.to_string(),
+                    cmd: Some(cmd.to_string()),
+                    args: args.iter().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            icon_url: None,
+            skills_shared_store: false,
+            skills_dir: None,
+            source: Default::default(),
+            version_probe: None,
+            supports_mcp: true,
+        }
+    }
+
+    fn verified_from_snapshot(
+        snapshot: &LaunchSnapshot,
+        resolved: ResolvedLaunchTarget,
+    ) -> VerifiedLaunchTarget {
+        VerifiedLaunchTarget {
+            agent_type: snapshot.agent_type,
+            meta_ptr: snapshot.meta_ptr(),
+            expected_distribution_key: snapshot
+                .distribution_key()
+                .expect("registered snapshot has distribution key"),
+            resolved,
+        }
+    }
+
+    #[test]
+    fn launch_snapshot_covers_all_twenty_builtins_and_deferred_extension() {
+        for agent_type in registry::builtin_acp_agents() {
+            let s1 = LaunchSnapshot::capture(agent_type);
+            let s2 = LaunchSnapshot::capture(agent_type);
+            assert_eq!(s1.family, agent_type);
+            assert_eq!(s1.meta_ptr(), s2.meta_ptr());
+            assert!(s1.meta_ptr().is_some());
+            assert!(s1.distribution_key().is_some());
+            assert_eq!(s1.supports_mcp, agent_type != AgentType::OpenClaw);
+            assert!(!s1.display_name.is_empty());
+            assert_eq!(
+                s1.uses_cursor_acp,
+                agent_type == AgentType::Cursor,
+                "unexpected cursor flag for {agent_type:?}"
+            );
+            let verified = verified_from_snapshot(
+                &s1,
+                ResolvedLaunchTarget::System {
+                    path: PathBuf::from("/bin/true"),
+                },
+            );
+            assert!(s2.matches_verified(&verified));
+        }
+        assert_eq!(registry::builtin_acp_agents().len(), 20);
+
+        let ext_agent = AgentType::Custom("ext~sample~agent");
+        let ext_snapshot = LaunchSnapshot::capture(ext_agent);
+        assert!(ext_snapshot.meta.is_none());
+        assert!(ext_snapshot.meta_ptr().is_none());
+        assert_eq!(
+            ext_snapshot.distribution_key(),
+            Some(LaunchDistributionKey::Extension)
+        );
+        let ext_verified = verified_from_snapshot(&ext_snapshot, ResolvedLaunchTarget::Deferred);
+        assert!(ext_snapshot.matches_verified(&ext_verified));
+    }
+
+    #[test]
+    fn launch_snapshot_custom_uvx_and_opencode_binary_cached_target() {
+        let _guard = crate::acp::custom_registry::hydrate_test_guard();
+        let _reset = HydrateResetGuard;
+
+        // Custom Uvx wrapping cursor-agent detects Cursor ACP backend from snapshot.
+        let uvx = custom_uvx_def(
+            "uvx-cursor-test",
+            "UVX Cursor",
+            "cursor-wrapper==1.0.0",
+            "cursor-agent",
+            &["acp"],
+        );
+        assert!(crate::acp::custom_registry::hydrate(&[uvx]).is_empty());
+        let uvx_snap = LaunchSnapshot::capture(AgentType::Custom("uvx-cursor-test"));
+        assert_eq!(uvx_snap.family, AgentType::Cursor);
+        assert!(uvx_snap.uses_cursor_acp);
+
+        // OpenCode BinaryCached target is honored directly by build_agent without re-probing.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = tmp.path().join("opencode-cached");
+        std::fs::write(&fake_bin, "fake").expect("write fake bin");
+        let opencode_snap = LaunchSnapshot::capture(AgentType::OpenCode);
+        let opencode_verified = verified_from_snapshot(
+            &opencode_snap,
+            ResolvedLaunchTarget::BinaryCached {
+                path: fake_bin.clone(),
+                version: "9.9.9".to_string(),
+            },
+        );
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let tail = Arc::new(StderrTail::new());
+        let (agent, _) = rt
+            .block_on(build_agent(
+                &opencode_snap,
+                Some(&opencode_verified),
+                &BTreeMap::new(),
+                tmp.path(),
+                &tail,
+                None,
+                false,
+            ))
+            .expect("build_agent reuses BinaryCached target");
+        assert!(
+            format!("{agent:?}").contains("opencode-cached"),
+            "expected reused BinaryCached path in agent debug: {agent:?}"
+        );
+    }
+
+    #[test]
+    fn custom_agent_live_edit_regressions_and_zero_reads_after_capture() {
+        let _guard = crate::acp::custom_registry::hydrate_test_guard();
+        let _reset = HydrateResetGuard;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        let id = "live-edit-reg";
+        let agent_type = AgentType::Custom(id);
+
+        // 1. Unchanged custom Npx matches verified target.
+        let d1 = custom_npx_def(id, "Alpha", "alpha-cli", &["acp"], true);
+        assert!(crate::acp::custom_registry::hydrate(&[d1]).is_empty());
+        let s1 = LaunchSnapshot::capture(agent_type);
+        let v1 = verified_from_snapshot(
+            &s1,
+            ResolvedLaunchTarget::Npx {
+                resolved_command: PathBuf::from("/fake/alpha-cli"),
+            },
+        );
+        assert!(LaunchSnapshot::capture(agent_type).matches_verified(&v1));
+
+        // 2. Custom Npx cmd edited -> rejected.
+        let d2 = custom_npx_def(id, "Alpha", "beta-cli", &["acp"], true);
+        assert!(crate::acp::custom_registry::hydrate(&[d2]).is_empty());
+        let s2 = LaunchSnapshot::capture(agent_type);
+        assert!(!s2.matches_verified(&v1));
+
+        // 3. Custom Binary cmd edited -> rejected.
+        let b1 = custom_binary_def(id, "Bin", "./bin-a", "https://example.invalid/a.tar.gz");
+        assert!(crate::acp::custom_registry::hydrate(&[b1]).is_empty());
+        let sb1 = LaunchSnapshot::capture(agent_type);
+        let vb1 = verified_from_snapshot(
+            &sb1,
+            ResolvedLaunchTarget::BinarySystem {
+                path: PathBuf::from("/fake/bin-a"),
+            },
+        );
+        let b2 = custom_binary_def(id, "Bin", "./bin-b", "https://example.invalid/b.tar.gz");
+        assert!(crate::acp::custom_registry::hydrate(&[b2]).is_empty());
+        assert!(!LaunchSnapshot::capture(agent_type).matches_verified(&vb1));
+
+        // 4. Custom Binary multi-platform dir_entry edited -> rejected.
+        let bm1 = custom_binary_def(
+            id,
+            "BinDir",
+            "./v1/bin/tool",
+            "https://example.invalid/v1.tar.gz",
+        );
+        assert!(crate::acp::custom_registry::hydrate(&[bm1]).is_empty());
+        let sbm1 = LaunchSnapshot::capture(agent_type);
+        let vbm1 = verified_from_snapshot(
+            &sbm1,
+            ResolvedLaunchTarget::BinarySystem {
+                path: PathBuf::from("/fake/v1"),
+            },
+        );
+        let bm2 = custom_binary_def(
+            id,
+            "BinDir",
+            "./v2/bin/tool",
+            "https://example.invalid/v2.tar.gz",
+        );
+        assert!(crate::acp::custom_registry::hydrate(&[bm2]).is_empty());
+        assert!(!LaunchSnapshot::capture(agent_type).matches_verified(&vbm1));
+
+        // 5. Custom Uvx package/cmd edited -> rejected.
+        let u1 = custom_uvx_def(id, "Uvx", "pkg-a==1.0.0", "cmd-a", &["acp"]);
+        assert!(crate::acp::custom_registry::hydrate(&[u1]).is_empty());
+        let su1 = LaunchSnapshot::capture(agent_type);
+        let vu1 = verified_from_snapshot(
+            &su1,
+            ResolvedLaunchTarget::Uvx {
+                uvx_path: PathBuf::from("/fake/uvx"),
+            },
+        );
+        let u2 = custom_uvx_def(id, "Uvx", "pkg-b==1.0.0", "cmd-b", &["acp"]);
+        assert!(crate::acp::custom_registry::hydrate(&[u2]).is_empty());
+        assert!(!LaunchSnapshot::capture(agent_type).matches_verified(&vu1));
+
+        // 6. Custom Uvx system_cmd edited (via cmd change) -> distribution_key differs.
+        let u3 = custom_uvx_def(id, "Uvx", "pkg-b==1.0.0", "cmd-c", &["acp"]);
+        assert!(crate::acp::custom_registry::hydrate(&[u3]).is_empty());
+        assert_ne!(
+            LaunchSnapshot::capture(agent_type).distribution_key(),
+            su1.distribution_key()
+        );
+
+        // 7. System distribution key mismatch rejected.
+        let mut sys_target = vu1.clone();
+        sys_target.expected_distribution_key = LaunchDistributionKey::System { cmd: "old-sys" };
+        assert!(!LaunchSnapshot::capture(agent_type).matches_verified(&sys_target));
+
+        // 8. Distribution kind changed (Uvx -> Npx) -> rejected.
+        let n_kind = custom_npx_def(id, "NpxKind", "cmd-c", &["acp"], true);
+        assert!(crate::acp::custom_registry::hydrate(&[n_kind]).is_empty());
+        let sn = LaunchSnapshot::capture(agent_type);
+        assert!(!sn.matches_verified(&vu1));
+
+        // 9. Same cmd, args edited -> new meta_ptr rejects stale target.
+        let vn = verified_from_snapshot(
+            &sn,
+            ResolvedLaunchTarget::Npx {
+                resolved_command: PathBuf::from("/fake/cmd-c"),
+            },
+        );
+        let n_args = custom_npx_def(id, "NpxKind", "cmd-c", &["acp", "--extra"], true);
+        assert!(crate::acp::custom_registry::hydrate(&[n_args]).is_empty());
+        let sn_args = LaunchSnapshot::capture(agent_type);
+        assert_ne!(sn_args.meta_ptr(), sn.meta_ptr());
+        assert!(!sn_args.matches_verified(&vn));
+
+        // 10. supports_mcp edited -> fresh snapshot picks up new flag & rejects stale target.
+        let vn_args = verified_from_snapshot(
+            &sn_args,
+            ResolvedLaunchTarget::Npx {
+                resolved_command: PathBuf::from("/fake/cmd-c"),
+            },
+        );
+        let n_mcp = custom_npx_def(id, "NpxKind", "cmd-c", &["acp", "--extra"], false);
+        assert!(crate::acp::custom_registry::hydrate(&[n_mcp]).is_empty());
+        let sn_mcp = LaunchSnapshot::capture(agent_type);
+        assert!(!sn_mcp.supports_mcp);
+        assert!(!sn_mcp.matches_verified(&vn_args));
+
+        // 11. Deleted between verify and spawn -> meta is None, build_agent fails cleanly.
+        let vn_mcp = verified_from_snapshot(
+            &sn_mcp,
+            ResolvedLaunchTarget::Npx {
+                resolved_command: PathBuf::from("/fake/cmd-c"),
+            },
+        );
+        crate::acp::custom_registry::hydrate(&[]);
+        let sn_del = LaunchSnapshot::capture(agent_type);
+        assert!(sn_del.meta.is_none());
+        assert!(!sn_del.matches_verified(&vn_mcp));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tail = Arc::new(StderrTail::new());
+        let err = rt
+            .block_on(build_agent(
+                &sn_del,
+                Some(&vn_mcp),
+                &BTreeMap::new(),
+                tmp.path(),
+                &tail,
+                None,
+                false,
+            ))
+            .expect_err("deleted custom agent must fail");
+        assert!(
+            matches!(err, AcpError::SdkNotInstalled(ref msg) if msg.contains("no longer registered")),
+            "{err:?}"
+        );
+
+        // 12. Work-task attempt #1 -> edit before attempt #2 -> cloned verified target rejected.
+        let wt1 = custom_npx_def(id, "WT1", "wt-cli", &["acp"], false);
+        assert!(crate::acp::custom_registry::hydrate(&[wt1]).is_empty());
+        let wt_snap_1 = LaunchSnapshot::capture(agent_type);
+        let wt_verified = verified_from_snapshot(
+            &wt_snap_1,
+            ResolvedLaunchTarget::Npx {
+                resolved_command: PathBuf::from("/fake/wt-cli"),
+            },
+        );
+        assert!(wt_snap_1.matches_verified(&wt_verified));
+        let wt2 = custom_npx_def(id, "WT2", "wt-cli-v2", &["acp"], false);
+        assert!(crate::acp::custom_registry::hydrate(&[wt2]).is_empty());
+        let wt_snap_2 = LaunchSnapshot::capture(agent_type);
+        assert!(!wt_snap_2.matches_verified(&wt_verified));
+
+        // 13. Renamed and deleted AFTER LaunchSnapshot::capture:
+        // zero live custom_registry reads during init, load-fallback (:13004),
+        // tag_new_session_failure_for_snapshot / tag_mcp_suspect_for_snapshot,
+        // and outer driver display label stays "Original Label".
+        let orig = custom_npx_def(id, "Original Label", "orig-cli", &["acp"], false);
+        assert!(crate::acp::custom_registry::hydrate(&[orig]).is_empty());
+        let captured = LaunchSnapshot::capture(agent_type);
+        assert_eq!(captured.display_name, "Original Label");
+
+        let renamed = custom_npx_def(id, "Renamed Label", "orig-cli", &["acp"], false);
+        assert!(crate::acp::custom_registry::hydrate(&[renamed]).is_empty());
+        assert_eq!(
+            crate::acp::custom_registry::display_name(id),
+            Some("Renamed Label")
+        );
+        crate::acp::custom_registry::hydrate(&[]);
+        assert!(crate::acp::custom_registry::get(id).is_none());
+
+        let watcher = crate::acp::custom_registry::TestReadWatcher::watch(id);
+        let (ended, emitted, requests) = rt.block_on(async {
+            let (client_end, agent_end) = agent_client_protocol::Channel::duplex();
+            let mut agent = HandshakeAgent::start(
+                agent_end,
+                HandshakeScript {
+                    load_error: Some(serde_json::json!({
+                        "code": -32603,
+                        "message": "temporary load failure"
+                    })),
+                    ..Default::default()
+                },
+            );
+            let run = HandshakeRun::start_reopening_with_snapshot(
+                client_end,
+                Some("s-old"),
+                captured.clone(),
+                crate::parsers::AgentEnv::from_overrides(BTreeMap::new()),
+            )
+            .await;
+            let mut requests = vec![agent.next_request().await];
+            while let Ok(Some(next)) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), agent.seen.recv()).await
+            {
+                let fallback = next == "session/new";
+                requests.push(next);
+                if fallback {
+                    run.handshake.cancel();
+                    break;
+                }
+            }
+            let (ended, emitted) = run.ended().await;
+            while let Ok(next) = agent.seen.try_recv() {
+                requests.push(next);
+            }
+            agent.closed().await;
+            (ended, emitted, requests)
+        });
+        assert!(
+            requests.contains(&"session/load".to_string()),
+            "{requests:?}"
+        );
+        assert!(
+            requests.contains(&"session/new".to_string()),
+            "{requests:?}"
+        );
+        let fallback_event = emitted.iter().find_map(|ev| match ev {
+            AcpEvent::Error {
+                agent_type,
+                code,
+                terminal,
+                ..
+            } if !terminal && code.as_deref() == Some(SESSION_LOAD_FALLBACK_ERROR_CODE) => {
+                Some(agent_type.as_str())
+            }
+            _ => None,
+        });
+        assert_eq!(fallback_event, Some("Original Label"));
+        assert!(ended.is_err(), "{ended:?}");
+
+        // Exercise tag_new_session_failure_for_snapshot & tag_mcp_suspect_for_snapshot
+        // while the custom agent stays deleted.
+        let mcp = [McpServer::Stdio(McpServerStdio::new("srv", "true"))];
+        let tagged = tag_new_session_failure_for_snapshot(
+            agent_client_protocol::util::internal_error("boom"),
+            &captured,
+            &mcp,
+        );
+        assert!(tagged.to_string().contains(MCP_SUSPECT_SENTINEL));
+        assert_eq!(captured.display_name, "Original Label");
+        assert_eq!(
+            watcher.count(),
+            0,
+            "expected zero live custom_registry reads after LaunchSnapshot::capture"
+        );
     }
 }

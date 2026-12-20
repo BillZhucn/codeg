@@ -1061,7 +1061,7 @@ impl ConnectionManager {
         preferred_mode_id: Option<String>,
         preferred_config_values: BTreeMap<String, String>,
     ) -> Result<String, AcpError> {
-        self.spawn_agent_with_outcome(
+        self.spawn_agent_with_target(
             purpose,
             agent_type,
             working_dir,
@@ -1071,6 +1071,39 @@ impl ConnectionManager {
             emitter,
             preferred_mode_id,
             preferred_config_values,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::spawn_agent`] carrying an optional pre-probed
+    /// [`crate::acp::connection::VerifiedLaunchTarget`] validated against the
+    /// spawn's fresh `LaunchSnapshot`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_agent_with_target(
+        &self,
+        purpose: crate::acp::ext_launch::LaunchPurpose,
+        agent_type: AgentType,
+        working_dir: Option<String>,
+        session_id: Option<String>,
+        runtime_env: BTreeMap<String, String>,
+        owner_window_label: String,
+        emitter: EventEmitter,
+        preferred_mode_id: Option<String>,
+        preferred_config_values: BTreeMap<String, String>,
+        verified_target: Option<crate::acp::connection::VerifiedLaunchTarget>,
+    ) -> Result<String, AcpError> {
+        self.spawn_agent_with_outcome_with_target(
+            purpose,
+            agent_type,
+            working_dir,
+            session_id,
+            runtime_env,
+            owner_window_label,
+            emitter,
+            preferred_mode_id,
+            preferred_config_values,
+            verified_target,
         )
         .await
         .map(|outcome| outcome.connection_id)
@@ -1095,6 +1128,35 @@ impl ConnectionManager {
         preferred_mode_id: Option<String>,
         preferred_config_values: BTreeMap<String, String>,
     ) -> Result<SpawnOutcome, AcpError> {
+        self.spawn_agent_with_outcome_with_target(
+            purpose,
+            agent_type,
+            working_dir,
+            session_id,
+            runtime_env,
+            owner_window_label,
+            emitter,
+            preferred_mode_id,
+            preferred_config_values,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_agent_with_outcome_with_target(
+        &self,
+        purpose: crate::acp::ext_launch::LaunchPurpose,
+        agent_type: AgentType,
+        working_dir: Option<String>,
+        session_id: Option<String>,
+        runtime_env: BTreeMap<String, String>,
+        owner_window_label: String,
+        emitter: EventEmitter,
+        preferred_mode_id: Option<String>,
+        preferred_config_values: BTreeMap<String, String>,
+        verified_target: Option<crate::acp::connection::VerifiedLaunchTarget>,
+    ) -> Result<SpawnOutcome, AcpError> {
         let outcome = self
             .spawn_agent_seeded(
                 purpose,
@@ -1106,7 +1168,10 @@ impl ConnectionManager {
                 emitter,
                 preferred_mode_id,
                 preferred_config_values,
-                crate::acp::connection::SpawnSeed::default(),
+                crate::acp::connection::SpawnSeed {
+                    verified_target,
+                    ..Default::default()
+                },
             )
             .await?;
         if let Some(err) = outcome.aborted_error {
@@ -1176,6 +1241,39 @@ impl ConnectionManager {
         conversation_id: Option<i32>,
         folder_id: Option<i32>,
     ) -> Result<ConversationSpawnOutcome, AcpError> {
+        self.spawn_agent_for_conversation_outcome_with_target(
+            purpose,
+            agent_type,
+            working_dir,
+            session_id,
+            runtime_env,
+            owner_window_label,
+            emitter,
+            preferred_mode_id,
+            preferred_config_values,
+            conversation_id,
+            folder_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_agent_for_conversation_outcome_with_target(
+        &self,
+        purpose: crate::acp::ext_launch::LaunchPurpose,
+        agent_type: AgentType,
+        working_dir: Option<String>,
+        session_id: Option<String>,
+        runtime_env: BTreeMap<String, String>,
+        owner_window_label: String,
+        emitter: EventEmitter,
+        preferred_mode_id: Option<String>,
+        preferred_config_values: BTreeMap<String, String>,
+        conversation_id: Option<i32>,
+        folder_id: Option<i32>,
+        verified_target: Option<crate::acp::connection::VerifiedLaunchTarget>,
+    ) -> Result<ConversationSpawnOutcome, AcpError> {
         self.spawn_agent_seeded(
             purpose,
             agent_type,
@@ -1189,6 +1287,7 @@ impl ConnectionManager {
             crate::acp::connection::SpawnSeed {
                 conversation_id,
                 folder_id,
+                verified_target,
                 ..Default::default()
             },
         )

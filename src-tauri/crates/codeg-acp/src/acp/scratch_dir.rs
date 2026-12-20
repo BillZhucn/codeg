@@ -175,6 +175,43 @@ fn isolates(agent: AgentType) -> bool {
     isolation_enabled() && isolates_on(cfg!(windows), agent)
 }
 
+fn isolates_for_distribution(
+    windows: bool,
+    agent: AgentType,
+    distribution: Option<&crate::acp::registry::AgentDistribution>,
+) -> bool {
+    !windows || unpacks_into_temp_on_windows_for_distribution(agent, distribution)
+}
+
+fn unpacks_into_temp_on_windows_for_distribution(
+    agent: AgentType,
+    distribution: Option<&crate::acp::registry::AgentDistribution>,
+) -> bool {
+    if !matches!(agent, AgentType::Custom(_)) {
+        return false;
+    }
+    let Some(distribution) = distribution else {
+        return false;
+    };
+    match distribution {
+        crate::acp::registry::AgentDistribution::Binary {
+            platforms,
+            dir_entry,
+            cmd,
+            ..
+        } => {
+            let has_windows_platform =
+                platforms.iter().any(|p| p.platform.starts_with("windows-"));
+            if !has_windows_platform {
+                return false;
+            }
+            let win_cmd = dir_entry.map(|e| e.windows).unwrap_or(*cmd);
+            is_antigravity_server_cmd(win_cmd)
+        }
+        _ => false,
+    }
+}
+
 /// [`isolates`] with the platform handed in and the escape hatch left out, so
 /// both platforms' answers are testable on either.
 fn isolates_on(windows: bool, agent: AgentType) -> bool {
@@ -222,23 +259,7 @@ fn unpacks_into_temp_on_windows(agent: AgentType) -> bool {
             let Some(meta) = crate::acp::custom_registry::get(id) else {
                 return false;
             };
-            match &meta.distribution {
-                crate::acp::registry::AgentDistribution::Binary {
-                    platforms,
-                    dir_entry,
-                    cmd,
-                    ..
-                } => {
-                    let has_windows_platform =
-                        platforms.iter().any(|p| p.platform.starts_with("windows-"));
-                    if !has_windows_platform {
-                        return false;
-                    }
-                    let win_cmd = dir_entry.map(|e| e.windows).unwrap_or(*cmd);
-                    is_antigravity_server_cmd(win_cmd)
-                }
-                _ => false,
-            }
+            unpacks_into_temp_on_windows_for_distribution(agent, Some(&meta.distribution))
         }
         _ => false,
     }
@@ -563,6 +584,22 @@ pub fn create(agent: AgentType) -> Option<LaunchScratch> {
     if !isolates(agent) {
         return None;
     }
+    create_inner()
+}
+
+/// Snapshot-bound variant of [`create`] that inspects the caller's already
+/// snapshotted distribution instead of re-reading `custom_registry`.
+pub fn create_for_snapshot(
+    agent: AgentType,
+    distribution: Option<&crate::acp::registry::AgentDistribution>,
+) -> Option<LaunchScratch> {
+    if !(isolation_enabled() && isolates_for_distribution(cfg!(windows), agent, distribution)) {
+        return None;
+    }
+    create_inner()
+}
+
+fn create_inner() -> Option<LaunchScratch> {
     let root = scratch_root();
     if let Err(e) = create_root(&root) {
         tracing::warn!(target: "codeg_lib::acp::scratch_dir", 

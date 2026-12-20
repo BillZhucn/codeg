@@ -147,7 +147,7 @@ pub async fn run(
         crate::commands::acp::build_session_runtime_env(db, agent_type, None, data_dir)
             .await
             .map_err(|e| OneShotError::Unavailable(e.to_string()))?;
-    crate::commands::acp::verify_agent_installed(agent_type)
+    let verified = crate::commands::acp::verify_agent_installed_with_target(agent_type)
         .await
         .map_err(|e| OneShotError::Unavailable(e.to_string()))?;
     let cwd = crate::paths::codeg_text_generation_root();
@@ -159,7 +159,7 @@ pub async fn run(
     }
 
     let connection_id = manager
-        .spawn_agent(
+        .spawn_agent_with_target(
             crate::acp::ext_launch::LaunchPurpose::OneShot,
             agent_type,
             Some(cwd.to_string_lossy().into_owned()),
@@ -169,6 +169,7 @@ pub async fn run(
             EventEmitter::Noop,
             mode_id,
             config_values,
+            Some(verified),
         )
         .await
         .map_err(|e| OneShotError::Unavailable(e.to_string()))?;
