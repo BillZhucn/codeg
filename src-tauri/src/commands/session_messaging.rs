@@ -51,6 +51,58 @@ const HEADER_TITLE_MAX_CHARS: usize = 80;
 struct HopRecord {
     hop: u32,
     expires_at: Instant,
+    token: u64,
+}
+
+#[derive(Default)]
+struct HopTable {
+    next_token: u64,
+    records: HashMap<i32, HopRecord>,
+}
+
+struct HopReservation {
+    target_session_id: i32,
+    token: u64,
+    previous: Option<HopRecord>,
+}
+
+impl HopTable {
+    fn reserve(&mut self, target_session_id: i32, hop: u32, now: Instant) -> HopReservation {
+        self.records.retain(|_, rec| rec.expires_at > now);
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1);
+        let previous = self.records.insert(
+            target_session_id,
+            HopRecord {
+                hop,
+                expires_at: now + HOP_TTL,
+                token,
+            },
+        );
+        HopReservation {
+            target_session_id,
+            token,
+            previous,
+        }
+    }
+
+    fn rollback(&mut self, reservation: HopReservation, now: Instant) {
+        self.records.retain(|_, rec| rec.expires_at > now);
+        if self
+            .records
+            .get(&reservation.target_session_id)
+            .is_some_and(|cur| cur.token == reservation.token)
+        {
+            match reservation.previous {
+                Some(prev) if prev.expires_at > now => {
+                    self.records.insert(reservation.target_session_id, prev);
+                }
+                _ => {
+                    self.records.remove(&reservation.target_session_id);
+                }
+            }
+        }
+    }
 }
 
 /// Production [`SessionMessagingAccess`] implementation.
@@ -59,7 +111,7 @@ pub struct DbSessionMessaging {
     pub manager: Arc<ConnectionManager>,
     pub data_dir: PathBuf,
     pub config: SessionMessagingRuntimeConfig,
-    hops: Arc<Mutex<HashMap<i32, HopRecord>>>,
+    hops: Arc<Mutex<HopTable>>,
 }
 
 impl DbSessionMessaging {
@@ -74,7 +126,7 @@ impl DbSessionMessaging {
             manager,
             data_dir,
             config,
-            hops: Arc::new(Mutex::new(HashMap::new())),
+            hops: Arc::new(Mutex::new(HopTable::default())),
         }
     }
 
@@ -91,26 +143,23 @@ impl DbSessionMessaging {
     ) -> Result<u32, u32> {
         let mut hops = self.hops.lock().await;
         let now = Instant::now();
-        hops.retain(|_, rec| rec.expires_at > now);
+        hops.records.retain(|_, rec| rec.expires_at > now);
         if caller_latest_turn_is_human {
             if let Some(cid) = caller_conv_id {
-                hops.remove(&cid);
+                hops.records.remove(&cid);
             }
         }
-        compute_next_hop(&hops, caller_conv_id, caller_latest_turn_is_human, now)
+        compute_next_hop(&hops.records, caller_conv_id, caller_latest_turn_is_human, now)
     }
 
-    async fn record_hop(&self, target_session_id: i32, hop: u32) {
+    async fn reserve_hop(&self, target_session_id: i32, hop: u32) -> HopReservation {
         let mut hops = self.hops.lock().await;
-        let now = Instant::now();
-        hops.retain(|_, rec| rec.expires_at > now);
-        hops.insert(
-            target_session_id,
-            HopRecord {
-                hop,
-                expires_at: now + HOP_TTL,
-            },
-        );
+        hops.reserve(target_session_id, hop, Instant::now())
+    }
+
+    async fn rollback_hop(&self, reservation: HopReservation) {
+        let mut hops = self.hops.lock().await;
+        hops.rollback(reservation, Instant::now());
     }
 
     async fn is_agent_disabled(&self, agent_type: AgentType) -> bool {
@@ -156,16 +205,21 @@ impl DbSessionMessaging {
             );
         }
 
+        // Reserve the target's hop before any delivery path can expose the
+        // message to the receiver, rolling back cleanly on failure/refusal
+        // without clobbering a newer delivery.
+        if turn_in_flight && envelope.chars().count() > MAX_FEEDBACK_CHARS {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "message_too_long_for_steer",
+                format!(
+                    "Target session is mid-turn; steered messages including sender header are limited to {MAX_FEEDBACK_CHARS} characters. Shorten the message or retry after its current turn finishes."
+                ),
+            );
+        }
+        let reservation = self.reserve_hop(target_session_id, next_hop).await;
+
         if turn_in_flight {
-            if envelope.chars().count() > MAX_FEEDBACK_CHARS {
-                return SendSessionMessageOutcome::refused(
-                    target_session_id,
-                    "message_too_long_for_steer",
-                    format!(
-                        "Target session is mid-turn; steered messages including sender header are limited to {MAX_FEEDBACK_CHARS} characters. Shorten the message or retry after its current turn finishes."
-                    ),
-                );
-            }
             match self
                 .manager
                 .submit_feedback_for_turn(
@@ -184,6 +238,7 @@ impl DbSessionMessaging {
                         }
                         FeedbackStatus::Pending => SessionMessageDelivery::QueuedFeedback,
                         FeedbackStatus::Failed => {
+                            self.rollback_hop(reservation).await;
                             return SendSessionMessageOutcome::refused(
                                 target_session_id,
                                 "send_failed",
@@ -192,7 +247,6 @@ impl DbSessionMessaging {
                             );
                         }
                     };
-                    self.record_hop(target_session_id, next_hop).await;
                     return SendSessionMessageOutcome::delivered(
                         target_session_id,
                         delivery,
@@ -206,9 +260,11 @@ impl DbSessionMessaging {
                     if let Some(handle) = reroute.handle {
                         prompt_admission::release_prompt_handles(&[handle]);
                     }
-                    // Turn ended mid-race: fall through to starting a new turn.
+                    // Turn ended mid-race: fall through to starting a new turn,
+                    // keeping the reservation active so a fast reply sees next_hop.
                 }
                 Ok(FeedbackSubmitOutcome::Denied(denial)) => {
+                    self.rollback_hop(reservation).await;
                     return SendSessionMessageOutcome::refused(
                         target_session_id,
                         "denied",
@@ -216,9 +272,11 @@ impl DbSessionMessaging {
                     );
                 }
                 Err(AcpError::NoActiveTurn) => {
-                    // Turn ended mid-race: fall through to starting a new turn.
+                    // Turn ended mid-race: fall through to starting a new turn,
+                    // keeping the reservation active.
                 }
                 Err(AcpError::FeedbackDisabled) => {
+                    self.rollback_hop(reservation).await;
                     return SendSessionMessageOutcome::refused(
                         target_session_id,
                         "target_busy",
@@ -226,6 +284,7 @@ impl DbSessionMessaging {
                     );
                 }
                 Err(e) => {
+                    self.rollback_hop(reservation).await;
                     return SendSessionMessageOutcome::refused(
                         target_session_id,
                         "send_failed",
@@ -252,22 +311,22 @@ impl DbSessionMessaging {
             .and_then(PromptSendOutcome::into_result);
 
         match send_res {
-            Ok(_) => {
-                self.record_hop(target_session_id, next_hop).await;
-                SendSessionMessageOutcome::delivered(
+            Ok(_) => SendSessionMessageOutcome::delivered(
+                target_session_id,
+                SessionMessageDelivery::StartedTurn,
+                target_agent,
+                target_title,
+                next_hop,
+                MAX_SESSION_MESSAGE_HOPS,
+            ),
+            Err(e) => {
+                self.rollback_hop(reservation).await;
+                SendSessionMessageOutcome::refused(
                     target_session_id,
-                    SessionMessageDelivery::StartedTurn,
-                    target_agent,
-                    target_title,
-                    next_hop,
-                    MAX_SESSION_MESSAGE_HOPS,
+                    "send_failed",
+                    e.to_string(),
                 )
             }
-            Err(e) => SendSessionMessageOutcome::refused(
-                target_session_id,
-                "send_failed",
-                e.to_string(),
-            ),
         }
     }
 }
@@ -617,6 +676,7 @@ impl SessionMessagingAccess for DbSessionMessaging {
             }
         }
 
+        let reservation = self.reserve_hop(target_session_id, next_hop).await;
         let send_res = self
             .manager
             .send_prompt_linked_with_suffix(
@@ -633,18 +693,16 @@ impl SessionMessagingAccess for DbSessionMessaging {
             .and_then(PromptSendOutcome::into_result);
 
         match send_res {
-            Ok(_) => {
-                self.record_hop(target_session_id, next_hop).await;
-                SendSessionMessageOutcome::delivered(
-                    target_session_id,
-                    SessionMessageDelivery::ResumedAndStarted,
-                    target_agent,
-                    target_title,
-                    next_hop,
-                    MAX_SESSION_MESSAGE_HOPS,
-                )
-            }
+            Ok(_) => SendSessionMessageOutcome::delivered(
+                target_session_id,
+                SessionMessageDelivery::ResumedAndStarted,
+                target_agent,
+                target_title,
+                next_hop,
+                MAX_SESSION_MESSAGE_HOPS,
+            ),
             Err(e) => {
+                self.rollback_hop(reservation).await;
                 // Only disconnect a connection we freshly spawned — never a reused one.
                 let _ = self.manager.disconnect(&outcome.connection_id).await;
                 SendSessionMessageOutcome::refused(
@@ -868,6 +926,7 @@ mod tests {
             HopRecord {
                 hop: MAX_SESSION_MESSAGE_HOPS,
                 expires_at: now + Duration::from_secs(60),
+                token: 1,
             },
         );
         assert_eq!(
@@ -881,6 +940,31 @@ mod tests {
             compute_next_hop(&hops, Some(1), false, now + Duration::from_secs(120)),
             Ok(1)
         );
+    }
+
+    #[test]
+    fn hop_reservation_rolls_back_without_clobbering_newer_delivery() {
+        let now = Instant::now();
+        let mut table = HopTable::default();
+
+        // Reserve hop 1 on empty slot, then roll back -> removed.
+        let r1 = table.reserve(10, 1, now);
+        assert_eq!(table.records.get(&10).map(|r| r.hop), Some(1));
+        table.rollback(r1, now);
+        assert!(!table.records.contains_key(&10));
+
+        // Seed hop 2, reserve hop 3, roll back -> restored to hop 2.
+        let _r2 = table.reserve(10, 2, now);
+        let r3 = table.reserve(10, 3, now);
+        assert_eq!(table.records.get(&10).map(|r| r.hop), Some(3));
+        table.rollback(r3, now);
+        assert_eq!(table.records.get(&10).map(|r| r.hop), Some(2));
+
+        // Newer delivery supersedes r4 -> rolling back r4 is a no-op.
+        let r4 = table.reserve(10, 4, now);
+        let _r5 = table.reserve(10, 5, now);
+        table.rollback(r4, now);
+        assert_eq!(table.records.get(&10).map(|r| r.hop), Some(5));
     }
 
     #[test]
