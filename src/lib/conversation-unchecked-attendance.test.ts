@@ -37,6 +37,9 @@ describe("getCurrentlyAttendedConversationIds", () => {
       rawTabs: [makeTab(10)],
       tabs: [makeTab(10)],
       activeTabId: "conv-10",
+      groupLayout: { type: "group", id: "g-main" },
+      groupOf: {},
+      groupSelection: {},
     })
   })
 
@@ -75,6 +78,58 @@ describe("getCurrentlyAttendedConversationIds", () => {
 
     useWorkbenchRouteStore.setState({ route: "conversations" })
     vi.spyOn(document, "hasFocus").mockReturnValue(false)
+    expect(getCurrentlyAttendedConversationIds()).toEqual([])
+  })
+
+  it("includes visible selected tabs across split groups while respecting folder scope and pane visibility", () => {
+    const tabs = [
+      makeTab(10, 1),
+      makeTab(20, 1),
+      makeTab(30, 1),
+      makeTab(40, 2),
+    ]
+    useTabStore.setState({
+      rawTabs: tabs,
+      tabs,
+      activeTabId: "conv-10",
+      groupLayout: {
+        type: "split",
+        id: "s-1",
+        orientation: "horizontal",
+        ratios: [0.5, 0.5],
+        children: [
+          { type: "group", id: "g-1" },
+          { type: "group", id: "g-2" },
+        ],
+      },
+      groupOf: {
+        "conv-10": "g-1",
+        "conv-20": "g-2",
+        "conv-30": "g-2",
+        "conv-40": "g-2",
+      },
+      groupSelection: {
+        "g-1": "conv-10",
+        "g-2": "conv-20",
+      },
+    })
+
+    // Both split-group selections (10 and 20) are visible; unselected tab 30 is not.
+    expect(getCurrentlyAttendedConversationIds()).toEqual([10, 20])
+
+    // Out-of-scope selected tab 40 is excluded when folder tabs are scoped to folder 1.
+    useFolderTabsStore.setState({ enabled: true, scope: 1 })
+    useTabStore.setState({
+      groupSelection: {
+        "g-1": "conv-10",
+        "g-2": "conv-40",
+      },
+    })
+    expect(getCurrentlyAttendedConversationIds()).toEqual([10])
+
+    // When the conversation pane is hidden, split-group selections are excluded too.
+    useFolderTabsStore.setState({ enabled: false, scope: "global" })
+    useConversationUncheckedStore.getState().setConversationPaneVisible(false)
     expect(getCurrentlyAttendedConversationIds()).toEqual([])
   })
 })
