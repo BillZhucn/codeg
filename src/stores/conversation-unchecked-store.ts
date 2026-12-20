@@ -44,6 +44,17 @@ export function hasKnownConversationKind(id: number): boolean {
   return id > 0 && knownKinds.has(id)
 }
 
+export function getCheckableInProgressConversationIds(): number[] {
+  const out: number[] = []
+  for (const id of inProgressIds) {
+    const kind = knownKinds.get(id)
+    if (kind == null || !NON_CHECKABLE_KINDS.has(kind)) {
+      out.push(id)
+    }
+  }
+  return out
+}
+
 const inProgressIds = new Set<number>()
 const pendingUnknownKindIds = new Set<number>()
 const manualSettledSuppressUntil = new Map<number, number>()
@@ -344,6 +355,7 @@ export const useConversationUncheckedStore =
       if (absentIds) {
         for (const id of absentIds) {
           if (id <= 0) continue
+          inProgressIds.delete(id)
           pendingUnknownKindIds.delete(id)
           draft = removeUncheckedId(current, draft, id)
           if (!knownKinds.has(id)) {

@@ -1173,4 +1173,86 @@ describe("unknown child metadata resolution for unchecked status events", () => 
     expect(mockListAllConversations).toHaveBeenCalledTimes(3)
     localStorage.clear()
   })
+
+  it("reconciles running non-root children on refresh after reconnect even when already linked", async () => {
+    const store = useAppWorkspaceStore.getState()
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 10,
+        status: "completed",
+        child_count: 2,
+        updated_at: "2026-01-01T00:00:00.000Z",
+      })
+    )
+    // Simulate previously expanded running Ask child (99) and another running
+    // Ask child (101) that was deleted while disconnected.
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 99,
+        kind: "ask",
+        parent_id: 10,
+        status: "in_progress",
+      })
+    )
+    store.applyConversationUpsert(
+      makeSummary({
+        id: 101,
+        kind: "ask",
+        parent_id: 10,
+        status: "in_progress",
+      })
+    )
+    mockListAllConversations.mockClear()
+    mockListAllConversations
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+      ])
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+        makeSummary({
+          id: 99,
+          kind: "ask",
+          parent_id: 10,
+          status: "pending_review",
+          updated_at: "2026-01-01T00:08:00.000Z",
+        }),
+      ])
+
+    await useAppWorkspaceStore.getState().refreshConversations()
+
+    await vi.waitFor(() => {
+      expect(mockListAllConversations).toHaveBeenCalledTimes(2)
+      expect(
+        useConversationUncheckedStore.getState().uncheckedIds.has(99)
+      ).toBe(true)
+    })
+    expect(mockListAllConversations).toHaveBeenNthCalledWith(2, {
+      include_children: true,
+    })
+
+    // Next refresh should not re-fetch metadata since 99 is settled and 101 was
+    // cleared from inProgressIds when absent.
+    mockListAllConversations.mockResolvedValueOnce([
+      makeSummary({
+        id: 10,
+        status: "completed",
+        child_count: 1,
+        updated_at: "2026-01-01T00:00:00.000Z",
+      }),
+    ])
+    await useAppWorkspaceStore.getState().refreshConversations()
+    await Promise.resolve()
+    expect(mockListAllConversations).toHaveBeenCalledTimes(3)
+    localStorage.clear()
+  })
 })

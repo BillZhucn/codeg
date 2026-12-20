@@ -1,6 +1,7 @@
 import { create } from "zustand"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import {
+  getCheckableInProgressConversationIds,
   getUncheckedStatusMutationSeq,
   hasKnownConversationKind,
   resetConversationUncheckedStore,
@@ -266,6 +267,7 @@ const DELETED_TOMBSTONE_CAP = 512
 const deletedIds = new Set<number>()
 
 const queuedUnknownConversationIds = new Set<number>()
+const queuedReconcileStatusIds = new Set<number>()
 const resolvedNonChildIds = new Set<number>()
 let unknownMetadataEpoch = 0
 let unknownMetadataFlushScheduled = false
@@ -287,19 +289,43 @@ function needsConversationMetadata(
 
 function flushUnknownConversationMetadata(): void {
   unknownMetadataFlushScheduled = false
-  if (unknownMetadataFetchInFlight || queuedUnknownConversationIds.size === 0) {
+  if (
+    unknownMetadataFetchInFlight ||
+    (queuedUnknownConversationIds.size === 0 &&
+      queuedReconcileStatusIds.size === 0)
+  ) {
     return
   }
   const state = useAppWorkspaceStore.getState()
+  const rootIds = new Set(state.conversations.map((c) => c.id))
   for (const id of Array.from(queuedUnknownConversationIds)) {
     if (!needsConversationMetadata(id, state)) {
       queuedUnknownConversationIds.delete(id)
     }
   }
-  if (queuedUnknownConversationIds.size === 0) return
+  const stillRunning = new Set(getCheckableInProgressConversationIds())
+  for (const id of Array.from(queuedReconcileStatusIds)) {
+    if (
+      id <= 0 ||
+      deletedIds.has(id) ||
+      rootIds.has(id) ||
+      !stillRunning.has(id)
+    ) {
+      queuedReconcileStatusIds.delete(id)
+    }
+  }
+  if (
+    queuedUnknownConversationIds.size === 0 &&
+    queuedReconcileStatusIds.size === 0
+  ) {
+    return
+  }
 
-  const batchIds = new Set(queuedUnknownConversationIds)
+  const batchIds = new Set<number>()
+  for (const id of queuedUnknownConversationIds) batchIds.add(id)
+  for (const id of queuedReconcileStatusIds) batchIds.add(id)
   queuedUnknownConversationIds.clear()
+  queuedReconcileStatusIds.clear()
   const epoch = unknownMetadataEpoch
   const parentSeqAtRequest = parentMutationSeq
   const uncheckedSeqAtRequest = getUncheckedStatusMutationSeq()
@@ -389,7 +415,8 @@ function flushUnknownConversationMetadata(): void {
       if (epoch !== unknownMetadataEpoch) return
       unknownMetadataFetchInFlight = false
       if (
-        queuedUnknownConversationIds.size > 0 &&
+        (queuedUnknownConversationIds.size > 0 ||
+          queuedReconcileStatusIds.size > 0) &&
         !unknownMetadataFlushScheduled
       ) {
         unknownMetadataFlushScheduled = true
@@ -398,9 +425,24 @@ function flushUnknownConversationMetadata(): void {
     })
 }
 
-function scheduleUnknownConversationMetadataFetch(id: number): void {
-  if (!needsConversationMetadata(id, useAppWorkspaceStore.getState())) return
-  queuedUnknownConversationIds.add(id)
+function scheduleUnknownConversationMetadataFetch(
+  id: number,
+  opts?: { reconcileStatus?: boolean }
+): void {
+  const state = useAppWorkspaceStore.getState()
+  if (opts?.reconcileStatus) {
+    if (
+      id <= 0 ||
+      deletedIds.has(id) ||
+      state.conversations.some((c) => c.id === id)
+    ) {
+      return
+    }
+    queuedReconcileStatusIds.add(id)
+  } else {
+    if (!needsConversationMetadata(id, state)) return
+    queuedUnknownConversationIds.add(id)
+  }
   if (!unknownMetadataFlushScheduled && !unknownMetadataFetchInFlight) {
     unknownMetadataFlushScheduled = true
     queueMicrotask(flushUnknownConversationMetadata)
@@ -688,6 +730,14 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
               scheduleUnknownConversationMetadataFetch(uncheckedId)
             }
           }
+        }
+        for (const runningId of getCheckableInProgressConversationIds()) {
+          if (deletedIds.has(runningId) || liveRootIds.has(runningId)) {
+            continue
+          }
+          scheduleUnknownConversationMetadataFetch(runningId, {
+            reconcileStatus: true,
+          })
         }
       } catch (err) {
         set({ conversationsError: toErrorMessage(err) })
@@ -1410,6 +1460,7 @@ export function resetAppWorkspaceStore() {
   // would need per-store fetch epochs. See `RemoteConnectionGate`.
   deletedIds.clear()
   queuedUnknownConversationIds.clear()
+  queuedReconcileStatusIds.clear()
   resolvedNonChildIds.clear()
   unknownMetadataEpoch += 1
   unknownMetadataFlushScheduled = false
