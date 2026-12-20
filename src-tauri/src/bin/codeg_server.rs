@@ -426,6 +426,7 @@ async fn async_main(
         feedback_config,
         question_config,
         session_info_config,
+        session_messaging_config,
         chat_authoring_config,
         browser_tools_config,
         computer_tools_config,
@@ -457,6 +458,7 @@ async fn async_main(
         feedback_config: feedback_config.clone(),
         question_config: question_config.clone(),
         session_info_config: session_info_config.clone(),
+        session_messaging_config: session_messaging_config.clone(),
         chat_authoring_config: chat_authoring_config.clone(),
         browser_tools_config: browser_tools_config.clone(),
         computer_tools_config: computer_tools_config.clone(),
@@ -500,6 +502,11 @@ async fn async_main(
     codeg_lib::commands::session_info::apply_persisted_session_info_config(
         &state.db.conn,
         &session_info_config,
+    )
+    .await;
+    codeg_lib::commands::session_messaging::apply_persisted_session_messaging_config(
+        &state.db.conn,
+        &session_messaging_config,
     )
     .await;
     // Same for the chat-authoring flags, so the first companion launch knows
@@ -625,7 +632,17 @@ async fn async_main(
             Arc::new(codeg_lib::acp::result_tool::ConnectionManagerResultLookup {
                 manager: Arc::new(state.connection_manager.clone_ref()),
             }),
-        );
+        )
+        .with_session_messaging(Arc::new(
+            codeg_lib::commands::session_messaging::DbSessionMessaging::new(
+                Arc::new(codeg_lib::db::AppDatabase {
+                    conn: state.db.conn.clone(),
+                }),
+                Arc::new(state.connection_manager.clone_ref()),
+                state.data_dir.clone(),
+                session_messaging_config.clone(),
+            ),
+        ));
         // Bind through the service handle rather than a bare `listener.run`
         // spawn: it keeps the bind error and the accept-loop handle around, so
         // the workspace status indicator can report why the broker socket is

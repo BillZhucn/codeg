@@ -4766,6 +4766,11 @@
       "codegMcpTool": {
         "getSessionInfo": "セッション {session} を読み取り中",
         "getSessionInfoNoId": "セッションを読み取り中",
+        "listSessions": "セッション一覧を取得",
+        "listSessionsWithFilter": "セッション一覧を取得 ({filter})",
+        "sendSessionMessage": "セッション {session} へメッセージを送信",
+        "sendSessionMessageWithText": "セッション {session} へメッセージを送信: {message}",
+        "sendSessionMessageNoTarget": "他のセッションへメッセージを送信",
         "taskProgress": "進捗: {message}",
         "taskProgressNoMessage": "タスクの進捗を報告",
         "taskComplete": "タスク終了 · {verdict}",
@@ -6602,6 +6607,11 @@
       "label": "セッション情報の取得",
       "short": "過去のセッションと結果を調べます。",
       "hint": "メッセージ内で参照したセッション（セッションバッジ）をエージェントが照会し、タイトル・エージェント・ステータス・ワークスペース・トークン使用量・最近のメッセージを読み取れるようにします。"
+    },
+    "sessionMessaging": {
+      "label": "セッション間メッセージ",
+      "short": "他のセッションを一覧取得し、非同期メッセージを送ります。",
+      "hint": "エージェントが最近またはアクティブな Codeg セッションを一覧表示し、エージェントやワークスペースをまたいで他のセッションに非同期メッセージを送信できるようにします。実行中のセッションにはステアリングやフィードバックとして届き、待機中・オフラインのセッションは必要に応じて再開し新しいターンを開始します。連続ホップ上限により無限ループを防ぎます。オフにすると実行中のセッションにも即座に反映されます。"
     },
     "browser": {
       "label": "内蔵ブラウザーの読み取りと操作",

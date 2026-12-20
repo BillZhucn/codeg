@@ -59,6 +59,10 @@ pub struct AppState {
     /// the session-info settings command on save. Populated at startup by
     /// `apply_persisted_session_info_config`.
     pub session_info_config: crate::acp::session_info::SessionInfoRuntimeConfig,
+    /// Hot-swappable cross-session messaging (`list_sessions` /
+    /// `send_session_message`) enable flag. Shared with `DelegationInjection`
+    /// and re-checked on every tool call.
+    pub session_messaging_config: crate::acp::session_messaging::SessionMessagingRuntimeConfig,
     /// Hot-swappable chat-authoring flags (`create_automation` /
     /// `create_work_task`). Shared with the `DelegationInjection` so MCP
     /// injection reads it, re-read by the authoring write path at call time, and
@@ -139,6 +143,7 @@ pub fn default_chat_channel_manager() -> ChatChannelManager {
 /// The listener task is _not_ spawned here — callers spawn it after they
 /// own an `Arc<AppState>` (or the relevant pieces) so the listener can
 /// borrow the long-lived state without circular Arc shenanigans.
+#[allow(clippy::type_complexity)]
 pub fn build_delegation_stack(
     connection_manager: &ConnectionManager,
     db_conn: sea_orm::DatabaseConnection,
@@ -150,6 +155,7 @@ pub fn build_delegation_stack(
     crate::acp::feedback::FeedbackRuntimeConfig,
     crate::acp::question::QuestionRuntimeConfig,
     crate::acp::session_info::SessionInfoRuntimeConfig,
+    crate::acp::session_messaging::SessionMessagingRuntimeConfig,
     crate::acp::chat_authoring::ChatAuthoringRuntimeConfig,
     crate::acp::browser_tools::BrowserToolsRuntimeConfig,
     crate::acp::computer_tools::ComputerToolsRuntimeConfig,
@@ -209,6 +215,7 @@ pub fn build_delegation_stack(
     let feedback = crate::acp::feedback::FeedbackRuntimeConfig::new();
     let ask = crate::acp::question::QuestionRuntimeConfig::new();
     let sessions = crate::acp::session_info::SessionInfoRuntimeConfig::new();
+    let session_messaging = crate::acp::session_messaging::SessionMessagingRuntimeConfig::new();
     let authoring = crate::acp::chat_authoring::ChatAuthoringRuntimeConfig::new();
     let browser = crate::acp::browser_tools::BrowserToolsRuntimeConfig::new();
     let computer = crate::acp::computer_tools::ComputerToolsRuntimeConfig::new();
@@ -223,6 +230,7 @@ pub fn build_delegation_stack(
         feedback: feedback.clone(),
         ask: ask.clone(),
         sessions: sessions.clone(),
+        session_messaging: session_messaging.clone(),
         authoring: authoring.clone(),
         browser: browser.clone(),
         computer: computer.clone(),
@@ -239,7 +247,16 @@ pub fn build_delegation_stack(
     });
 
     (
-        broker, tokens, socket_path, feedback, ask, sessions, authoring, browser, computer,
+        broker,
+        tokens,
+        socket_path,
+        feedback,
+        ask,
+        sessions,
+        session_messaging,
+        authoring,
+        browser,
+        computer,
     )
 }
 
@@ -294,6 +311,7 @@ impl AppState {
             feedback_config,
             question_config,
             session_info_config,
+            session_messaging_config,
             chat_authoring_config,
             browser_tools_config,
             computer_tools_config,
@@ -321,6 +339,7 @@ impl AppState {
             feedback_config,
             question_config,
             session_info_config,
+            session_messaging_config,
             chat_authoring_config,
             browser_tools_config,
             computer_tools_config,

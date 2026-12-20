@@ -4766,6 +4766,11 @@
       "codegMcpTool": {
         "getSessionInfo": "Reading session {session}",
         "getSessionInfoNoId": "Reading a session",
+        "listSessions": "Listing sessions",
+        "listSessionsWithFilter": "Listing sessions ({filter})",
+        "sendSessionMessage": "Messaging session {session}",
+        "sendSessionMessageWithText": "Messaging session {session}: {message}",
+        "sendSessionMessageNoTarget": "Messaging another session",
         "taskProgress": "Progress: {message}",
         "taskProgressNoMessage": "Reporting task progress",
         "taskComplete": "Task finished · {verdict}",
@@ -6602,6 +6607,11 @@
       "label": "Get session info",
       "short": "Look up past sessions and their results.",
       "hint": "Let agents look up a session you reference in your message (a session badge) to read its title, agent, status, workspace, token usage, and recent messages."
+    },
+    "sessionMessaging": {
+      "label": "Cross-session messaging",
+      "short": "List other sessions and send them async messages.",
+      "hint": "Lets agents list recent or live Codeg sessions and send asynchronous messages to any other session across agents and workspaces. Running targets receive steering or queued feedback; idle or offline targets start a new turn (resuming their session if needed). A consecutive hop limit prevents ping-pong loops. Turning this off takes effect immediately, including for running sessions."
     },
     "browser": {
       "label": "Read and drive the built-in browser",

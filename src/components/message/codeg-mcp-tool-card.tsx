@@ -28,6 +28,7 @@ import {
   CircleAlert,
   CircleCheckBig,
   ClipboardList,
+  List,
   RotateCcw,
   Send,
   Signpost,
@@ -83,6 +84,8 @@ export const CODEG_MCP_TOOL_ICONS: Record<
   typeof BookOpen
 > = {
   get_session_info: BookOpen,
+  list_sessions: List,
+  send_session_message: Send,
   task_progress: Signpost,
   task_complete: CircleCheckBig,
   create_automation: CalendarClock,
@@ -178,6 +181,22 @@ export function CodegMcpToolCard({
         return model.detail
           ? t("getSessionInfo", { session: `#${model.detail}` })
           : t("getSessionInfoNoId")
+      case "list_sessions":
+        return model.detail
+          ? t("listSessionsWithFilter", { filter: model.detail })
+          : t("listSessions")
+      case "send_session_message": {
+        const target = model.targetSession ? `#${model.targetSession}` : null
+        if (target && model.detail) {
+          return t("sendSessionMessageWithText", {
+            session: target,
+            message: model.detail,
+          })
+        }
+        return target
+          ? t("sendSessionMessage", { session: target })
+          : t("sendSessionMessageNoTarget")
+      }
       case "task_progress":
         return model.detail
           ? t("taskProgress", { message: model.detail })
@@ -223,7 +242,8 @@ export function CodegMcpToolCard({
   const report =
     tool === "task_progress" ||
     tool === "task_complete" ||
-    tool === "steer_delegation"
+    tool === "steer_delegation" ||
+    tool === "send_session_message"
       ? (model.detail ?? "")
       : ""
   const ack = model.ack

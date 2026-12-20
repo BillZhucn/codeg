@@ -546,6 +546,25 @@ describe("inferLiveToolName meta.claudeCode.toolName override", () => {
         },
       })
     ).toBe("steer_delegation")
+    // Cross-session messaging companions.
+    expect(
+      inferLiveToolName({
+        title: "codeg-mcp__list_sessions",
+        kind: "other",
+        rawInput: JSON.stringify({ active_only: true }),
+        meta: { "x.ai/tool": { name: "use_tool" } },
+      })
+    ).toBe("list_sessions")
+    expect(
+      inferLiveToolName({
+        title: "mcp__codeg-mcp__send_session_message",
+        kind: "other",
+        rawInput: JSON.stringify({ session_id: 42, message: "hi" }),
+        meta: {
+          claudeCode: { toolName: "mcp__codeg-mcp__send_session_message" },
+        },
+      })
+    ).toBe("send_session_message")
     // Siblings stay correct too.
     expect(
       inferLiveToolName({

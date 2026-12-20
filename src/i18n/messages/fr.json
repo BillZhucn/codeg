@@ -4766,6 +4766,11 @@
       "codegMcpTool": {
         "getSessionInfo": "Lecture de la session {session}",
         "getSessionInfoNoId": "Lecture d’une session",
+        "listSessions": "Liste des sessions",
+        "listSessionsWithFilter": "Liste des sessions ({filter})",
+        "sendSessionMessage": "Message vers la session {session}",
+        "sendSessionMessageWithText": "Message vers la session {session} : {message}",
+        "sendSessionMessageNoTarget": "Message vers une autre session",
         "taskProgress": "Progression : {message}",
         "taskProgressNoMessage": "Signalement de la progression",
         "taskComplete": "Tâche terminée · {verdict}",
@@ -6602,6 +6607,11 @@
       "label": "Obtenir les infos de session",
       "short": "Consulte les sessions passées et leurs résultats.",
       "hint": "Permet aux agents de consulter une session que vous mentionnez dans votre message (un badge de session) pour lire son titre, son agent, son statut, son espace de travail, sa consommation de jetons et ses messages récents."
+    },
+    "sessionMessaging": {
+      "label": "Messagerie inter-sessions",
+      "short": "Lister d'autres sessions et leur envoyer des messages asynchrones.",
+      "hint": "Permet aux agents de lister les sessions Codeg récentes ou actives et d'envoyer des messages asynchrones à n'importe quelle autre session, quel que soit l'agent ou l'espace de travail. Les sessions actives reçoivent un guidage ou un retour en file d'attente ; les sessions inactives ou hors ligne démarrent un nouveau tour. Une limite de sauts consécutifs empêche les boucles infinies. La désactivation prend effet immédiatement, y compris pour les sessions en cours."
     },
     "browser": {
       "label": "Lire et piloter le navigateur intégré",

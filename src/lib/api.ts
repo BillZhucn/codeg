@@ -7628,6 +7628,23 @@ export async function setSessionInfoSettings(
   return getTransport().call("set_session_info_settings", { settings })
 }
 
+// ─── Cross-session messaging settings ──────────────────────────────────────
+
+/** Mirror of Rust `SessionMessagingSettings` (default ON). */
+export interface SessionMessagingSettings {
+  enabled: boolean
+}
+
+export async function getSessionMessagingSettings(): Promise<SessionMessagingSettings> {
+  return getTransport().call("get_session_messaging_settings")
+}
+
+export async function setSessionMessagingSettings(
+  settings: SessionMessagingSettings
+): Promise<SessionMessagingSettings> {
+  return getTransport().call("set_session_messaging_settings", { settings })
+}
+
 // ─── Built-in browser tools settings ───────────────────────────────────────
 
 /** Mirror of Rust `BrowserToolsSettings` (default OFF). Whether agents get

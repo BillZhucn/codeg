@@ -645,4 +645,33 @@ describe("CodegMcpToolCard", () => {
     )
     expect(screen.getByText("Reporting task progress")).toBeInTheDocument()
   })
+
+  it("renders list_sessions and send_session_message cards", () => {
+    const { unmount } = renderWithIntl(
+      <CodegMcpToolCard
+        tool="list_sessions"
+        input={JSON.stringify({ agent_type: "codex", active_only: true })}
+        output={envelope("#2 [codex] Auth (live/idle, codeg)", { ok: true })}
+        state="output-available"
+      />
+    )
+    expect(
+      screen.getByText("Listing sessions (codex · active)")
+    ).toBeInTheDocument()
+    unmount()
+
+    renderWithIntl(
+      <CodegMcpToolCard
+        tool="send_session_message"
+        input={JSON.stringify({ session_id: 214, message: "check build" })}
+        output={envelope("Message delivered to session #214.", { ok: true })}
+        state="output-available"
+      />
+    )
+    expect(
+      screen.getByText("Messaging session #214: check build")
+    ).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button"))
+    expect(screen.getAllByTestId("markdown-response")).toHaveLength(2)
+  })
 })

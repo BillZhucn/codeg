@@ -218,6 +218,31 @@
     }
   },
   {
+    "name": "list_sessions",
+    "description": "List recent or live codeg sessions (id, agent, status, workspace). Read-only.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "folder_path": { "type": "string" },
+        "agent_type": { "type": "string" },
+        "active_only": { "type": "boolean" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+      }
+    }
+  },
+  {
+    "name": "send_session_message",
+    "description": "Send an async message to another codeg session (steers if running; starts/resumes turn if idle). Fire-and-forget.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["session_id", "message"],
+      "properties": {
+        "session_id": { "type": "integer" },
+        "message": { "type": "string" }
+      }
+    }
+  },
+  {
     "name": "create_automation",
     "description": "Save a codeg automation: a prompt and a project that codeg runs unattended on a cron schedule, or on demand. For work that should repeat or happen at a set time ('every morning', 'nightly'), not work to do now. Each run starts fresh without this chat, so `prompt` must be self-contained. Saving doesn't run it; returns the id and next fire time.",
     "inputSchema": {

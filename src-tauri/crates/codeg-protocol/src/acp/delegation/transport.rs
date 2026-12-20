@@ -228,6 +228,29 @@ pub struct BrokerSessionRequest {
     pub max_messages: Option<u32>,
 }
 
+/// List recent or live sessions for the `list_sessions` MCP tool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerListSessionsRequest {
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    #[serde(default)]
+    pub active_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Send an asynchronous cross-session message for the `send_session_message`
+/// MCP tool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerSendSessionMessageRequest {
+    pub token: String,
+    pub session_id: i32,
+    pub message: String,
+}
+
 /// Report a progress milestone for the work task driving the parent session.
 /// Backs the `task_progress` MCP tool. Authenticated by the per-launch `token`;
 /// the listener resolves the parent connection from it and the task engine maps
@@ -495,6 +518,8 @@ pub enum BrokerMessage {
     CommitFeedback(BrokerCommitFeedbackRequest),
     Ask(BrokerAskRequest),
     SessionInfo(BrokerSessionRequest),
+    ListSessions(BrokerListSessionsRequest),
+    SendSessionMessage(BrokerSendSessionMessageRequest),
     TaskProgress(BrokerTaskProgressRequest),
     TaskComplete(BrokerTaskCompleteRequest),
     ResultSchema(BrokerResultSchemaRequest),
@@ -904,6 +929,28 @@ pub async fn client_session_round_trip(
     req: &BrokerSessionRequest,
 ) -> io::Result<BrokerResponse> {
     message_round_trip(socket_path, &BrokerMessage::SessionInfo(req.clone())).await
+}
+
+/// Dispatch a `list_sessions` request and read back the serialized
+/// [`crate::acp::session_messaging::SessionListOutcome`].
+pub async fn client_list_sessions_round_trip(
+    socket_path: &str,
+    req: &BrokerListSessionsRequest,
+) -> io::Result<BrokerResponse> {
+    message_round_trip(socket_path, &BrokerMessage::ListSessions(req.clone())).await
+}
+
+/// Dispatch a `send_session_message` request and read back the serialized
+/// [`crate::acp::session_messaging::SendSessionMessageOutcome`].
+pub async fn client_send_session_message_round_trip(
+    socket_path: &str,
+    req: &BrokerSendSessionMessageRequest,
+) -> io::Result<BrokerResponse> {
+    message_round_trip(
+        socket_path,
+        &BrokerMessage::SendSessionMessage(req.clone()),
+    )
+    .await
 }
 
 /// Dispatch a `task_progress` report and read back the `{ recorded }` ack.
@@ -1651,5 +1698,46 @@ mod tests {
             .expect("a live listener's answer");
         assert_eq!(resp.outcome["recorded"], true);
         server.abort();
+    }
+
+    #[test]
+    fn list_sessions_and_send_session_message_round_trip_serde() {
+        let list = BrokerMessage::ListSessions(BrokerListSessionsRequest {
+            token: "tok-1".into(),
+            folder_path: Some("/repo".into()),
+            agent_type: Some("codex".into()),
+            active_only: true,
+            limit: Some(10),
+        });
+        let list_json = serde_json::to_value(&list).unwrap();
+        assert_eq!(list_json["kind"], "list_sessions");
+        let list_decoded: BrokerMessage = serde_json::from_value(list_json).unwrap();
+        match list_decoded {
+            BrokerMessage::ListSessions(req) => {
+                assert_eq!(req.token, "tok-1");
+                assert_eq!(req.folder_path.as_deref(), Some("/repo"));
+                assert_eq!(req.agent_type.as_deref(), Some("codex"));
+                assert!(req.active_only);
+                assert_eq!(req.limit, Some(10));
+            }
+            other => panic!("expected ListSessions, got {other:?}"),
+        }
+
+        let send = BrokerMessage::SendSessionMessage(BrokerSendSessionMessageRequest {
+            token: "tok-2".into(),
+            session_id: 42,
+            message: "hello from sibling".into(),
+        });
+        let send_json = serde_json::to_value(&send).unwrap();
+        assert_eq!(send_json["kind"], "send_session_message");
+        let send_decoded: BrokerMessage = serde_json::from_value(send_json).unwrap();
+        match send_decoded {
+            BrokerMessage::SendSessionMessage(req) => {
+                assert_eq!(req.token, "tok-2");
+                assert_eq!(req.session_id, 42);
+                assert_eq!(req.message, "hello from sibling");
+            }
+            other => panic!("expected SendSessionMessage, got {other:?}"),
+        }
     }
 }

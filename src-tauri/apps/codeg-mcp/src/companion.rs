@@ -60,8 +60,10 @@ use codeg_protocol::acp::delegation::transport::{
     client_computer_launch_round_trip, client_computer_snapshot_round_trip,
     client_computer_verify_round_trip, client_computer_windows_round_trip,
     client_create_automation_round_trip, client_create_work_task_round_trip,
-    client_feedback_round_trip, client_list_assistants_round_trip, client_ping,
+    client_feedback_round_trip, client_list_assistants_round_trip,
+    client_list_sessions_round_trip, client_ping,
     client_result_schema_round_trip, client_resume_task_round_trip, client_round_trip,
+    client_send_session_message_round_trip,
     client_session_round_trip, client_status_round_trip, client_steer_task_round_trip,
     client_submit_result_round_trip,
     client_task_complete_round_trip, client_task_progress_round_trip, BrokerAskRequest,
@@ -72,12 +74,16 @@ use codeg_protocol::acp::delegation::transport::{
     BrokerComputerCaptureRequest, BrokerComputerClipboardRequest, BrokerComputerLaunchRequest,
     BrokerComputerSnapshotRequest, BrokerComputerVerifyRequest, BrokerComputerWindowsRequest,
     BrokerCreateAutomationRequest, BrokerCreateWorkTaskRequest, BrokerFeedbackRequest,
-    BrokerListAssistantsRequest, BrokerRequest, BrokerResponse, BrokerResultSchemaRequest,
-    BrokerResumeTaskRequest, BrokerSessionRequest, BrokerStatusRequest, BrokerSteerTaskRequest,
+    BrokerListAssistantsRequest, BrokerListSessionsRequest, BrokerRequest, BrokerResponse,
+    BrokerResultSchemaRequest, BrokerResumeTaskRequest, BrokerSendSessionMessageRequest,
+    BrokerSessionRequest, BrokerStatusRequest, BrokerSteerTaskRequest,
     BrokerSubmitResultRequest, BrokerTaskCompleteRequest, BrokerTaskProgressRequest, ThreadReply,
 };
 use codeg_protocol::acp::question::parse_questions;
 use codeg_protocol::acp::session_info::MAX_SESSION_MESSAGES;
+use codeg_protocol::acp::session_messaging::{
+    DEFAULT_LIST_SESSIONS_LIMIT, MAX_LIST_SESSIONS_LIMIT,
+};
 use codeg_protocol::models::automation::AutomationAction;
 
 /// Upper bound on one broker-side cancel round-trip. Bounds both
@@ -167,6 +173,8 @@ pub struct CompanionFeatures {
     pub feedback: bool,
     pub ask: bool,
     pub sessions: bool,
+    /// Cross-session async messaging (`list_sessions` / `send_session_message`).
+    pub session_messaging: bool,
     /// Work-task reporting tools (`task_progress` / `task_complete`) — injected
     /// only into spawns launched by the task engine.
     pub tasks: bool,
@@ -241,6 +249,7 @@ impl CompanionFeatures {
                 feedback: false,
                 ask: false,
                 sessions: false,
+                session_messaging: false,
                 tasks: false,
                 result: false,
                 automations: false,
@@ -259,6 +268,7 @@ impl CompanionFeatures {
             feedback: false,
             ask: false,
             sessions: false,
+            session_messaging: false,
             tasks: false,
             result: false,
             automations: false,
@@ -277,6 +287,7 @@ impl CompanionFeatures {
                 "feedback" => f.feedback = true,
                 "ask" => f.ask = true,
                 "sessions" => f.sessions = true,
+                "session_messaging" => f.session_messaging = true,
                 "tasks" => f.tasks = true,
                 "result" => f.result = true,
                 "automations" => f.automations = true,
@@ -302,6 +313,7 @@ impl CompanionFeatures {
             "check_user_feedback" => self.feedback,
             "ask_user_question" => self.ask,
             "get_session_info" => self.sessions,
+            "list_sessions" | "send_session_message" => self.session_messaging,
             "task_progress" | "task_complete" => self.tasks,
             "submit_result" => self.result,
             "create_automation" => self.automations,
@@ -1320,6 +1332,78 @@ async fn build_tools_call_spawn(
             let round_trip =
                 Box::pin(async move { client_session_round_trip(&socket, &req).await });
             register_and_spawn(inflight, id, None, round_trip, render_session_result).await
+        }
+        "list_sessions" => {
+            let folder_path = arguments
+                .get("folder_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let agent_type = arguments
+                .get("agent_type")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let active_only = arguments
+                .get("active_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit = parse_list_sessions_limit(&arguments);
+            let req = BrokerListSessionsRequest {
+                token: ctx.token.clone(),
+                folder_path,
+                agent_type,
+                active_only,
+                limit: Some(limit),
+            };
+            let round_trip =
+                Box::pin(async move { client_list_sessions_round_trip(&socket, &req).await });
+            register_and_spawn(inflight, id, None, round_trip, render_list_sessions_result).await
+        }
+        "send_session_message" => {
+            let session_id = match parse_session_id(&arguments) {
+                Some(id) if id > 0 => id,
+                _ => {
+                    return LineAction::Respond(err(
+                        id,
+                        -32602,
+                        "send_session_message requires a positive integer `session_id`",
+                    ));
+                }
+            };
+            let message = match arguments
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(m) => m.to_string(),
+                None => {
+                    return LineAction::Respond(err(
+                        id,
+                        -32602,
+                        "send_session_message requires a non-empty `message` string",
+                    ));
+                }
+            };
+            let req = BrokerSendSessionMessageRequest {
+                token: ctx.token.clone(),
+                session_id,
+                message,
+            };
+            let round_trip = Box::pin(async move {
+                client_send_session_message_round_trip(&socket, &req).await
+            });
+            register_and_spawn(
+                inflight,
+                id,
+                None,
+                round_trip,
+                render_send_session_message_result,
+            )
+            .await
         }
         "browser_list_tabs" => {
             let req = BrokerBrowserTabsRequest {
@@ -2546,6 +2630,150 @@ pub fn render_session_result(outcome: &Value) -> Value {
     json!({
         "content": [{ "type": "text", "text": text }],
         "isError": false,
+        "structuredContent": outcome.clone(),
+    })
+}
+
+/// Parse optional `list_sessions` `limit` (accepts integer, whole float, or
+/// numeric string), clamped to `1..=MAX_LIST_SESSIONS_LIMIT`.
+fn parse_list_sessions_limit(arguments: &Value) -> u32 {
+    let Some(v) = arguments.get("limit") else {
+        return DEFAULT_LIST_SESSIONS_LIMIT;
+    };
+    let raw: Option<u64> = if let Some(n) = v.as_u64() {
+        Some(n)
+    } else if let Some(f) = v.as_f64() {
+        (f.fract() == 0.0 && f >= 0.0).then_some(f as u64)
+    } else if let Some(s) = v.as_str() {
+        s.trim().parse::<u64>().ok()
+    } else {
+        None
+    };
+    match raw {
+        Some(n) => n.clamp(1, u64::from(MAX_LIST_SESSIONS_LIMIT)) as u32,
+        None => DEFAULT_LIST_SESSIONS_LIMIT,
+    }
+}
+
+/// Map a `SessionListOutcome` into an MCP `tools/call` result.
+pub fn render_list_sessions_result(outcome: &Value) -> Value {
+    let ok = outcome.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let text = if !ok {
+        outcome
+            .get("note")
+            .and_then(Value::as_str)
+            .unwrap_or("Unable to list sessions.")
+            .to_string()
+    } else {
+        let sessions = outcome
+            .get("sessions")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if sessions.is_empty() {
+            outcome
+                .get("note")
+                .and_then(Value::as_str)
+                .unwrap_or("No matching sessions found.")
+                .to_string()
+        } else {
+            let mut lines = Vec::with_capacity(sessions.len() + 1);
+            if let Some(current) = outcome.get("current_session_id").and_then(Value::as_i64) {
+                lines.push(format!("Current session: #{current}"));
+            }
+            for s in sessions {
+                let id = s.get("session_id").and_then(Value::as_i64).unwrap_or(0);
+                let agent = s.get("agent_type").and_then(Value::as_str).unwrap_or("unknown");
+                let title = s
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or("(untitled)");
+                let is_live = s.get("is_live").and_then(Value::as_bool).unwrap_or(false);
+                let busy = s
+                    .get("turn_in_flight")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let current = s.get("is_current").and_then(Value::as_bool).unwrap_or(false);
+                let state = if busy {
+                    "live/busy"
+                } else if is_live {
+                    "live/idle"
+                } else {
+                    "offline"
+                };
+                let ws = s
+                    .get("workspace_name")
+                    .and_then(Value::as_str)
+                    .or_else(|| s.get("workspace_path").and_then(Value::as_str))
+                    .unwrap_or("-");
+                let self_tag = if current { " [self]" } else { "" };
+                lines.push(format!("#{id} [{agent}] {title} ({state}, {ws}){self_tag}"));
+            }
+            if let Some(note) = outcome.get("note").and_then(Value::as_str) {
+                lines.push(note.to_string());
+            }
+            lines.join("\n")
+        }
+    };
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": !ok,
+        "structuredContent": outcome.clone(),
+    })
+}
+
+/// Map a `SendSessionMessageOutcome` into an MCP `tools/call` result.
+pub fn render_send_session_message_result(outcome: &Value) -> Value {
+    let ok = outcome.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let session_id = outcome
+        .get("session_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let text = if ok {
+        let delivery = outcome
+            .get("delivery")
+            .and_then(Value::as_str)
+            .unwrap_or("delivered");
+        let agent = outcome.get("agent_type").and_then(Value::as_str).unwrap_or("");
+        let title = outcome.get("title").and_then(Value::as_str).unwrap_or("");
+        let target = match (agent.is_empty(), title.is_empty()) {
+            (false, false) => format!("#{session_id} [{agent}] {title}"),
+            (false, true) => format!("#{session_id} [{agent}]"),
+            (true, false) => format!("#{session_id} {title}"),
+            (true, true) => format!("#{session_id}"),
+        };
+        let how = match delivery {
+            "steered" => "steered into the active turn",
+            "queued_feedback" => "queued as live feedback for the active turn",
+            "started_turn" => "started a new turn on the live session",
+            "resumed_and_started" => "resumed the session and started a new turn",
+            other => other,
+        };
+        let hop_info = match (
+            outcome.get("hop_count").and_then(Value::as_u64),
+            outcome.get("max_hops").and_then(Value::as_u64),
+        ) {
+            (Some(h), Some(m)) => format!(" (hop {h}/{m})"),
+            _ => String::new(),
+        };
+        format!(
+            "Message delivered to session {target}: {how}{hop_info}. Delivery is async; the target may reply via send_session_message or you can check progress with get_session_info."
+        )
+    } else {
+        let code = outcome
+            .get("error_code")
+            .and_then(Value::as_str)
+            .unwrap_or("refused");
+        let msg = outcome
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Message was not delivered.");
+        format!("Could not deliver message to session #{session_id} ({code}): {msg}")
+    };
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": !ok,
         "structuredContent": outcome.clone(),
     })
 }
@@ -4883,6 +5111,7 @@ mod tests {
             feedback: false,
             ask: false,
             sessions: false,
+            session_messaging: false,
             tasks: false,
             result: false,
             automations: false,
@@ -5516,6 +5745,7 @@ mod tests {
         feedback: true,
         ask: false,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
@@ -5533,6 +5763,7 @@ mod tests {
         feedback: true,
         ask: false,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
@@ -5550,6 +5781,7 @@ mod tests {
         feedback: false,
         ask: true,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
@@ -5567,6 +5799,7 @@ mod tests {
         feedback: false,
         ask: false,
         sessions: true,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
@@ -6087,6 +6320,115 @@ mod tests {
         assert_eq!(names, vec!["get_session_info".to_string()]);
     }
 
+    const SESSION_MESSAGING_ONLY: CompanionFeatures = CompanionFeatures {
+        session_messaging: true,
+        sessions: false,
+        ..SESSIONS_ONLY
+    };
+
+    #[tokio::test]
+    async fn tools_list_gates_session_messaging_tools() {
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let default_names = list_tool_names(dispatch_for_test(list).await);
+        assert!(!default_names.contains(&"list_sessions".to_string()));
+        assert!(!default_names.contains(&"send_session_message".to_string()));
+
+        let names = list_tool_names(dispatch_with_features(SESSION_MESSAGING_ONLY, list).await);
+        assert_eq!(
+            names,
+            vec!["list_sessions".to_string(), "send_session_message".to_string()]
+        );
+        assert!(CompanionFeatures::parse(Some("session_messaging")).session_messaging);
+        assert!(!CompanionFeatures::parse(Some("sessions")).session_messaging);
+    }
+
+    #[tokio::test]
+    async fn send_session_message_validates_args_synchronously() {
+        for args in [
+            json!({ "message": "hi" }),
+            json!({ "session_id": 0, "message": "hi" }),
+            json!({ "session_id": -5, "message": "hi" }),
+            json!({ "session_id": 12, "message": "   " }),
+            json!({ "session_id": 12 }),
+        ] {
+            let line = json!({
+                "jsonrpc": "2.0", "id": 40, "method": "tools/call",
+                "params": { "name": "send_session_message", "arguments": args }
+            })
+            .to_string();
+            let resp =
+                unwrap_respond(dispatch_with_features(SESSION_MESSAGING_ONLY, &line).await);
+            assert_eq!(resp.error.unwrap().code, -32602);
+        }
+
+        let ok_line = json!({
+            "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+            "params": { "name": "send_session_message", "arguments": { "session_id": "12", "message": "ping" } }
+        })
+        .to_string();
+        assert!(matches!(
+            dispatch_with_features(SESSION_MESSAGING_ONLY, &ok_line).await,
+            LineAction::Spawn(_)
+        ));
+    }
+
+    #[test]
+    fn render_list_and_send_session_message_results() {
+        assert_eq!(parse_list_sessions_limit(&json!({})), DEFAULT_LIST_SESSIONS_LIMIT);
+        assert_eq!(parse_list_sessions_limit(&json!({ "limit": 0 })), 1);
+        assert_eq!(
+            parse_list_sessions_limit(&json!({ "limit": 999 })),
+            MAX_LIST_SESSIONS_LIMIT
+        );
+
+        let listed = render_list_sessions_result(&json!({
+            "ok": true,
+            "current_session_id": 1,
+            "sessions": [
+                {
+                    "session_id": 2,
+                    "agent_type": "codex",
+                    "title": "Fix parser",
+                    "status": "pending_review",
+                    "workspace_name": "codeg",
+                    "is_live": true,
+                    "turn_in_flight": false,
+                    "is_current": false,
+                    "updated_at": "2026-12-20T10:00:00Z"
+                }
+            ]
+        }));
+        assert_eq!(listed["isError"], false);
+        let text = listed["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("#2 [codex] Fix parser (live/idle, codeg)"));
+
+        let delivered = render_send_session_message_result(&json!({
+            "ok": true,
+            "session_id": 2,
+            "delivery": "resumed_and_started",
+            "agent_type": "codex",
+            "title": "Fix parser",
+            "hop_count": 2,
+            "max_hops": 6
+        }));
+        assert_eq!(delivered["isError"], false);
+        let dtext = delivered["content"][0]["text"].as_str().unwrap();
+        assert!(dtext.contains("resumed the session and started a new turn"));
+        assert!(dtext.contains("(hop 2/6)"));
+
+        let refused = render_send_session_message_result(&json!({
+            "ok": false,
+            "session_id": 2,
+            "error_code": "hop_limit_exceeded",
+            "message": "too many hops"
+        }));
+        assert_eq!(refused["isError"], true);
+        assert!(refused["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hop_limit_exceeded"));
+    }
+
     #[tokio::test]
     async fn get_session_info_spawns_when_valid_and_enabled() {
         let line = json!({
@@ -6155,6 +6497,7 @@ mod tests {
         feedback: false,
         ask: false,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: true,
@@ -6172,6 +6515,7 @@ mod tests {
         feedback: false,
         ask: false,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
@@ -6209,6 +6553,7 @@ mod tests {
         feedback: false,
         ask: false,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
@@ -7205,6 +7550,7 @@ mod tests {
         feedback: false,
         ask: false,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
