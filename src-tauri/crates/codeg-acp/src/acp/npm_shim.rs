@@ -27,7 +27,7 @@ enum BlockState {
 }
 
 /// Parse a Windows npm-generated `.cmd` shim and resolve a direct `node.exe`
-/// + script launch. Returns `None` conservatively on any unrecognized line,
+/// and script launch. Returns `None` conservatively on any unrecognized line,
 /// extra env var, extra Node flag, multiple scripts, non-`.exe` `node` target
 /// (including `node.com`), or missing/non-regular file.
 pub(crate) fn resolve_windows_npm_shim_direct(

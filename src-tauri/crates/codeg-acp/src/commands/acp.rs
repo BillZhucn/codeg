@@ -281,7 +281,7 @@ fn resolve_system_agent_binary_for_in_family(
         .or_else(|| resolve_system_agent_installer_binary(family, cmd, home))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 fn resolve_system_agent_binary_for_in(
     agent_type: AgentType,
     cmd: &str,
@@ -13973,6 +13973,7 @@ pub async fn spawn_and_bind_conversation_selection(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[codeg_macros::boxed_async]
 pub async fn spawn_and_bind_conversation_selection_with_target(
     manager: &ConnectionManager,
     db: &sea_orm::DatabaseConnection,

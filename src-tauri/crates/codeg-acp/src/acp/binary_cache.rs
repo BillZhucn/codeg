@@ -630,6 +630,7 @@ fn installed_binary_path(agent_id: &str, version: &str, cmd_name: &str) -> Optio
     installed_binary_path_with_dir_entry(agent_id, version, cmd_name, dir_entry_for_agent_id(agent_id))
 }
 
+#[cfg(test)]
 fn installed_binary_path_in(
     root: &Path,
     agent_id: &str,

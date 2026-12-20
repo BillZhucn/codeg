@@ -1757,12 +1757,12 @@ const MCP_SUSPECT_SENTINEL: &str = "__codeg_mcp_suspect__";
 const AUTH_REQUIRED_SENTINEL: &str = "__codeg_auth_required__";
 
 /// Sentinel appended to a `session/new` or `session/load` failure that is pi-acp
-/// reporting a pi too old for it ([`pi_runtime_is_outdated`]), so the outer
+/// reporting a pi too old for it ([`pi_runtime_is_outdated_for_family`]), so the outer
 /// `.map_err(...)` can raise `AcpError::AgentRuntimeOutdated`. Same trick as
 /// [`INIT_TIMEOUT_SENTINEL`].
 const PI_RUNTIME_OUTDATED_SENTINEL: &str = "__codeg_pi_runtime_outdated__";
 
-/// [`pi_runtime_is_outdated`]'s verdict, carried out of the typed inner future
+/// [`pi_runtime_is_outdated_for_family`]'s verdict, carried out of the typed inner future
 /// on [`PI_RUNTIME_OUTDATED_SENTINEL`].
 fn tag_pi_runtime_outdated_for_snapshot(
     err: &agent_client_protocol::Error,
@@ -2056,7 +2056,7 @@ fn codex_app_server_log_dir() -> Option<String> {
 /// process spawn on every connect, and a version string only guesses at the
 /// capability (a custom build may report anything, `0.0.0` included). Opening
 /// the session reports the real incompatibility instead — see
-/// [`pi_runtime_is_outdated`].
+/// [`pi_runtime_is_outdated_for_family`].
 ///
 /// The message contains the literal substring "is not installed", which the
 /// frontend matches to show the localized SDK-missing prompt with an "Open Agent
@@ -2102,11 +2102,6 @@ fn pi_runtime_is_outdated_for_family(
         && err
             .to_string()
             .contains("Unknown command: get_available_thinking_levels")
-}
-
-#[cfg(test)]
-fn pi_runtime_is_outdated(err: &agent_client_protocol::Error, agent_type: AgentType) -> bool {
-    pi_runtime_is_outdated_for_family(err, crate::acp::agent_family::builtin_family(agent_type))
 }
 
 /// The explanation [`AcpError::AgentRuntimeOutdated`] carries for pi.

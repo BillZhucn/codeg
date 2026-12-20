@@ -1080,6 +1080,7 @@ impl ConnectionManager {
     /// [`crate::acp::connection::VerifiedLaunchTarget`] validated against the
     /// spawn's fresh `LaunchSnapshot`.
     #[allow(clippy::too_many_arguments)]
+    #[codeg_macros::boxed_async]
     pub async fn spawn_agent_with_target(
         &self,
         purpose: crate::acp::ext_launch::LaunchPurpose,
@@ -1378,6 +1379,7 @@ impl ConnectionManager {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[codeg_macros::boxed_async]
     async fn spawn_agent_seeded(
         &self,
         purpose: crate::acp::ext_launch::LaunchPurpose,
