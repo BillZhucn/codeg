@@ -13586,6 +13586,7 @@ pub struct ConnectSelection {
 /// The row, the task binding and the automation-run link are read in ONE read
 /// transaction under the persister lock, so it never mixes a pre-relink NULL
 /// selection with a post-relink "no owner" and never reads mid-write.
+#[codeg_macros::boxed_async]
 pub async fn resolve_connect_selection(
     db: &sea_orm::DatabaseConnection,
     manager: &ConnectionManager,

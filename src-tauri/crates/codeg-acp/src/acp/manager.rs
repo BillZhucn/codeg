@@ -1162,6 +1162,7 @@ impl ConnectionManager {
     /// Like [`Self::spawn_agent_for_conversation`], preserving `connection_id`
     /// alongside `aborted_error` when a resumed session handshake ends early.
     #[allow(clippy::too_many_arguments)]
+    #[codeg_macros::boxed_async]
     pub async fn spawn_agent_for_conversation_outcome(
         &self,
         purpose: crate::acp::ext_launch::LaunchPurpose,
@@ -6593,6 +6594,7 @@ impl ConnectionManager {
     ///
     /// `source` is who sends it, for its admission (plan §7.3): a board task's
     /// guidance, the assistant's. Answers as [`Self::submit_feedback`].
+    #[codeg_macros::boxed_async]
     pub async fn submit_feedback_for_turn(
         &self,
         conn_id: &str,
