@@ -212,6 +212,9 @@ test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and 
   for (const eol of ["\r\n", "\n"]) {
     const fixture = makeFixtureRepo(eol)
     try {
+      const initialPinned = parsePinnedRegistry(
+        fs.readFileSync(path.join(fixture, REGISTRY_REL), "utf8")
+      )
       const agyPlatforms = {}
       ANTIGRAVITY_PLATFORMS.forEach((spec, idx) => {
         agyPlatforms[spec.platform] = {
@@ -225,7 +228,7 @@ test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and 
         repoRoot: fixture,
         entry: {
           agent: "antigravity",
-          pinnedVersion: "1.5.32",
+          pinnedVersion: initialPinned.antigravity.version,
           updateAvailable: true,
           latestVersion: "9.9.9",
           platforms: agyPlatforms,
@@ -237,7 +240,7 @@ test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and 
         repoRoot: fixture,
         entry: {
           agent: "codex",
-          pinnedVersion: "2.16.1",
+          pinnedVersion: initialPinned.codex.version,
           updateAvailable: true,
           latestVersion: "9.1.0",
           nodeFloor: "22.0.0",
@@ -250,7 +253,7 @@ test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and 
         repoRoot: fixture,
         entry: {
           agent: "claude",
-          pinnedVersion: "0.118.1",
+          pinnedVersion: initialPinned.claude.version,
           updateAvailable: true,
           latestVersion: "9.2.0",
           nodeFloor: "22.0.0",
@@ -326,7 +329,7 @@ test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and 
             repoRoot: fixture,
             entry: {
               agent: "codex",
-              pinnedVersion: "2.16.1",
+              pinnedVersion: initialPinned.codex.version,
               updateAvailable: true,
               latestVersion: "9.2.0",
             },
