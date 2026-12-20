@@ -249,21 +249,81 @@ export function parsePinnedRegistry(registryRsText) {
   }
 }
 
+export function resolveTarCommand(
+  platform = process.platform,
+  env = process.env,
+  existsSync = fs.existsSync
+) {
+  if (platform === "win32") {
+    const rawSystemRoot =
+      env?.SystemRoot || env?.SYSTEMROOT || env?.windir || env?.WINDIR || ""
+    const systemRoot =
+      typeof rawSystemRoot === "string" && rawSystemRoot.trim().length > 0
+        ? rawSystemRoot.trim()
+        : "C:\\Windows"
+    const systemTar = path.win32.join(systemRoot, "System32", "tar.exe")
+    if (existsSync(systemTar)) {
+      return systemTar
+    }
+    return "tar.exe"
+  }
+  return "tar"
+}
+
+function stripWinExtendedPrefix(p) {
+  if (process.platform !== "win32" || typeof p !== "string") return p
+  if (p.startsWith("\\\\?\\UNC\\")) {
+    return `\\\\${p.slice("\\\\?\\UNC\\".length)}`
+  }
+  if (p.startsWith("\\\\?\\")) {
+    return p.slice("\\\\?\\".length)
+  }
+  return p
+}
+
+function canonicalizePath(absPath) {
+  let current = stripWinExtendedPrefix(path.resolve(absPath))
+  const tail = []
+  while (true) {
+    try {
+      const real = stripWinExtendedPrefix(fs.realpathSync.native(current))
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        break
+      }
+      const parent = path.dirname(current)
+      if (parent === current) {
+        break
+      }
+      tail.push(path.basename(current))
+      current = parent
+    }
+  }
+  return stripWinExtendedPrefix(path.resolve(absPath))
+}
+
 export function assertInsideSandbox(targetPath, sandboxRoot, options = {}) {
   const { repoRoot = DEFAULT_REPO_ROOT, homeDir = os.homedir() } = options
-  const resolvedRoot = path.resolve(sandboxRoot)
-  const resolvedTarget = path.resolve(targetPath)
+  const resolvedRoot = stripWinExtendedPrefix(path.resolve(sandboxRoot))
+  const resolvedTarget = stripWinExtendedPrefix(path.resolve(targetPath))
   const isWin = process.platform === "win32"
   const norm = (p) => (isWin ? p.toLowerCase() : p)
 
-  const rootNorm = norm(resolvedRoot)
-  const targetNorm = norm(resolvedTarget)
-  const repoNorm = norm(path.resolve(repoRoot))
-  const homeNorm = norm(path.resolve(homeDir))
+  const canonicalRoot = canonicalizePath(resolvedRoot)
+  const canonicalTarget = canonicalizePath(resolvedTarget)
+  const canonicalRepo = canonicalizePath(path.resolve(repoRoot))
+  const canonicalHome = canonicalizePath(path.resolve(homeDir))
 
-  const rel = path.relative(resolvedRoot, resolvedTarget)
+  const rootNorm = norm(canonicalRoot)
+  const targetNorm = norm(canonicalTarget)
+  const repoNorm = norm(canonicalRepo)
+  const homeNorm = norm(canonicalHome)
+
+  const rel = path.relative(rootNorm, targetNorm)
   if (
-    rel.startsWith("..") ||
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
     path.isAbsolute(rel) ||
     (rel === "" && targetNorm !== rootNorm)
   ) {
@@ -282,7 +342,7 @@ export function assertInsideSandbox(targetPath, sandboxRoot, options = {}) {
     path.join(homeDir, ".claude"),
   ]
   for (const forbidden of forbiddenDirs) {
-    const fNorm = norm(path.resolve(forbidden))
+    const fNorm = norm(canonicalizePath(forbidden))
     if (targetNorm === fNorm || targetNorm.startsWith(`${fNorm}${path.sep}`)) {
       throw new Error(
         `Sandbox violation: ${resolvedTarget} overlaps production config ${forbidden}`
@@ -1301,7 +1361,7 @@ async function acquireAntigravityBinary({
 
   const extractDir = path.join(destDir, "extract")
   fs.mkdirSync(extractDir, { recursive: true })
-  const tarCmd = process.platform === "win32" ? "tar.exe" : "tar"
+  const tarCmd = resolveTarCommand()
   const tarArgs = platformSpec.asset.endsWith(".tar.gz")
     ? ["-xzf", archivePath, "-C", extractDir]
     : ["-xf", archivePath, "-C", extractDir]
@@ -1481,9 +1541,15 @@ export async function runSingleSmoke({
   sandboxParent = os.tmpdir(),
   requestTimeoutMs = 60_000,
 }) {
-  const sandboxRoot = fs.mkdtempSync(
+  const rawSandboxRoot = fs.mkdtempSync(
     path.join(sandboxParent, "codeg-acp-smoke-")
   )
+  let sandboxRoot = path.resolve(rawSandboxRoot)
+  try {
+    sandboxRoot = stripWinExtendedPrefix(fs.realpathSync.native(rawSandboxRoot))
+  } catch {
+    // Keep resolved mkdtemp path if realpath is unavailable.
+  }
   const steps = []
   let gateway = null
   let client1 = null
