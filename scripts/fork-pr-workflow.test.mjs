@@ -20,6 +20,7 @@ import {
   parsePrNumber,
   resolveAllowedRepoDir,
   resolveDefaultRepoRoot,
+  resolveWorkflowToken,
   runForkPrWorkflow,
   summarizeCheckRuns,
   validateStagedRelativePaths,
@@ -1461,6 +1462,59 @@ test("findExistingCodexReviewTrigger and review prevent duplicate triggers per h
       commentId: 7006,
       createdAt: "2026-12-18T12:10:00Z",
     }
+  )
+})
+
+test("resolveWorkflowToken uses GH_TOKEN only in GitHub Actions for BillZhucn/codeg", () => {
+  const invoke = (env) => {
+    let called = false
+    const token = resolveWorkflowToken("BillZhucn", {
+      env,
+      execFile() {
+        called = true
+        return "local-gh-auth-token\n"
+      },
+    })
+    return { token, called }
+  }
+
+  assert.deepEqual(
+    invoke({
+      GITHUB_REPOSITORY: FORK_FULL_REPO,
+      GH_TOKEN: "ci-token",
+    }),
+    { token: "local-gh-auth-token", called: true }
+  )
+  assert.deepEqual(
+    invoke({
+      GITHUB_ACTIONS: "true",
+      GITHUB_REPOSITORY: "other-owner/codeg",
+      GH_TOKEN: "ci-token",
+    }),
+    { token: "local-gh-auth-token", called: true }
+  )
+  assert.deepEqual(
+    invoke({
+      GITHUB_ACTIONS: "true",
+      GH_TOKEN: "ci-token",
+    }),
+    { token: "local-gh-auth-token", called: true }
+  )
+  assert.deepEqual(
+    invoke({
+      GITHUB_ACTIONS: "true",
+      GITHUB_REPOSITORY: "billzhucn/codeg",
+      GH_TOKEN: "  ci-token-123  ",
+    }),
+    { token: "ci-token-123", called: false }
+  )
+  assert.deepEqual(
+    invoke({
+      GITHUB_ACTIONS: "true",
+      GITHUB_REPOSITORY: FORK_FULL_REPO,
+      GH_TOKEN: "   ",
+    }),
+    { token: "local-gh-auth-token", called: true }
   )
 })
 

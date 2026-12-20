@@ -304,21 +304,20 @@ jobs:
               continue
             fi
 
-            if PR_OUTPUT=$(gh pr create \
-              --repo "${GITHUB_REPOSITORY}" \
-              --draft \
-              --base fork/personal \
-              --head "${BRANCH}" \
+            if PR_JSON=$(node scripts/fork-pr-workflow.mjs create \
               --title "chore(acp): bump ${DISPLAY_NAME} to ${LATEST_VER}" \
-              --body-file "acp-bump-artifacts/pr-body-${AGENT}.md" 2>&1); then
-              echo "Created Draft PR: ${PR_OUTPUT}"
-              PR_NUM=$(node -e 'const m=process.argv[1].match(/\/pull\/(\d+)/);console.log(m?m[1]:"")' "${PR_OUTPUT}")
+              --body-file "acp-bump-artifacts/pr-body-${AGENT}.md" \
+              --head "${BRANCH}" 2>"acp-bump-artifacts/pr-create-${AGENT}.err"); then
+              PR_NUM=$(node -e 'const d=JSON.parse(process.argv[1]);console.log(d.pr??"")' "${PR_JSON}")
+              PR_URL=$(node -e 'const d=JSON.parse(process.argv[1]);console.log(d.url??"")' "${PR_JSON}")
+              echo "Created Draft PR: ${PR_URL}"
               if [[ -n "${PR_NUM}" ]]; then
-                gh pr comment "${PR_NUM}" --repo "${GITHUB_REPOSITORY}" --body "@codex review" || echo "::warning::Failed posting @codex review comment on PR #${PR_NUM}"
+                node scripts/fork-pr-workflow.mjs review "${PR_NUM}" || echo "::warning::Failed posting @codex review comment on PR #${PR_NUM}"
               fi
-              echo "- ✅ 已创建 Draft 升级 PR：${PR_OUTPUT}" >> "$GITHUB_STEP_SUMMARY"
+              echo "- ✅ 已创建 Draft 升级 PR：${PR_URL}" >> "$GITHUB_STEP_SUMMARY"
             else
-              echo "::warning::gh pr create failed for ${AGENT}: ${PR_OUTPUT}"
+              PR_ERR=$(cat "acp-bump-artifacts/pr-create-${AGENT}.err" || true)
+              echo "::warning::fork-pr-workflow create failed for ${AGENT}: ${PR_ERR}"
               echo "::warning::Enable 'Allow GitHub Actions to create and approve pull requests' or configure FORK_ACP_BOT_TOKEN secret."
               echo "- ⚠️ 分支 \`${BRANCH}\` 已推送，但创建 PR 失败（请在仓库 Settings → Actions → General 勾选允许 GitHub Actions 创建 PR，或配置 \`FORK_ACP_BOT_TOKEN\`；补丁已作为 artifact 上传）。" >> "$GITHUB_STEP_SUMMARY"
             fi
