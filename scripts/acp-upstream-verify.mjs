@@ -1505,8 +1505,10 @@ export async function runSingleSmoke({
       `${versionRes.stdout ?? ""}\n${versionRes.stderr ?? ""}`.trim()
     const versionOk =
       versionRes.status === 0 &&
-      (versionText.includes(normalizeVersion(version)) ||
-        versionText.length > 0)
+      (agent === "antigravity"
+        ? versionText.includes(normalizeVersion(version))
+        : versionText.includes(normalizeVersion(version)) ||
+          versionText.length > 0)
     recordStep(
       steps,
       "version_probe",
@@ -1760,6 +1762,44 @@ export function compareSmokeResults(baseline, candidate) {
   }
 }
 
+export function resolveAntigravityAssetForVersion({
+  version,
+  hostPlatform,
+  pinned,
+  entry,
+}) {
+  const cleanTarget = normalizeVersion(version)
+  if (!isStableSemver(cleanTarget)) {
+    throw new Error(`Invalid Antigravity version: ${version}`)
+  }
+  const candidates = []
+  if (pinned?.antigravity?.version) {
+    candidates.push({
+      version: normalizeVersion(pinned.antigravity.version),
+      info: pinned.antigravity.platforms?.[hostPlatform],
+    })
+  }
+  if (entry?.latestVersion) {
+    candidates.push({
+      version: normalizeVersion(entry.latestVersion),
+      info: entry.platforms?.[hostPlatform],
+    })
+  }
+  const match = candidates.find(
+    (c) =>
+      c.version === cleanTarget &&
+      c.info?.url &&
+      SHA256_HEX_RE.test(c.info?.sha256 || "") &&
+      c.info.url.includes(`/download/${cleanTarget}/`)
+  )
+  if (!match) {
+    throw new Error(
+      `No matching Antigravity asset metadata for version ${cleanTarget} (${hostPlatform})`
+    )
+  }
+  return match.info
+}
+
 export async function runSmokeCommand({
   agent,
   checkFile,
@@ -1784,24 +1824,44 @@ export async function runSmokeCommand({
   const candidateVersion =
     candidateOverride ?? entry?.latestVersion ?? baselineVersion
 
+  if (agent === "antigravity") {
+    if (!skipBaseline && baselineVersion !== candidateVersion) {
+      resolveAntigravityAssetForVersion({
+        version: baselineVersion,
+        hostPlatform,
+        pinned,
+        entry,
+      })
+    }
+    resolveAntigravityAssetForVersion({
+      version: candidateVersion,
+      hostPlatform,
+      pinned,
+      entry,
+    })
+  }
+
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "codeg-acp-dl-"))
   let baseline = null
   let candidate = null
   try {
-    const prepare = async (version, isCandidate) => {
+    const prepare = async (version) => {
       const destDir = path.join(workDir, `${agent}-${version}`)
       if (agent === "antigravity") {
         const spec = ANTIGRAVITY_PLATFORMS.find(
           (p) => p.platform === hostPlatform
         )
-        const info = isCandidate
-          ? entry?.platforms?.[hostPlatform]
-          : pinned.antigravity.platforms[hostPlatform]
+        const info = resolveAntigravityAssetForVersion({
+          version,
+          hostPlatform,
+          pinned,
+          entry,
+        })
         return acquireAntigravityBinary({
           version,
           platformSpec: spec,
-          url: info?.url,
-          expectedSha256: info?.sha256,
+          url: info.url,
+          expectedSha256: info.sha256,
           destDir,
         })
       }
@@ -1815,7 +1875,7 @@ export async function runSmokeCommand({
     }
 
     if (!skipBaseline && baselineVersion !== candidateVersion) {
-      const baseSpec = await prepare(baselineVersion, false)
+      const baseSpec = await prepare(baselineVersion)
       baseline = await runSingleSmoke({
         agent,
         version: baselineVersion,
@@ -1824,10 +1884,7 @@ export async function runSmokeCommand({
         keepTemp,
       })
     }
-    const candSpec = await prepare(
-      candidateVersion,
-      candidateVersion !== baselineVersion
-    )
+    const candSpec = await prepare(candidateVersion)
     candidate = await runSingleSmoke({
       agent,
       version: candidateVersion,

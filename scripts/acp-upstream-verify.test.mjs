@@ -18,6 +18,7 @@ import {
   parsePinnedRegistry,
   renderPrBody,
   renderReport,
+  resolveAntigravityAssetForVersion,
   runCheck,
   runSingleSmoke,
 } from "./acp-upstream-verify.mjs"
@@ -585,6 +586,75 @@ rl.on("line", async (line) => {
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
+})
+
+test("resolveAntigravityAssetForVersion rejects mismatched version overrides", () => {
+  const pinned = {
+    antigravity: {
+      version: "1.5.32",
+      platforms: {
+        "linux-x86_64": {
+          url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.32/agy_cli_linux_x64.tar.gz",
+          sha256: makeFakeDigest("1"),
+        },
+      },
+    },
+  }
+  const entry = {
+    latestVersion: "1.6.1",
+    platforms: {
+      "linux-x86_64": {
+        url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.1/agy_cli_linux_x64.tar.gz",
+        sha256: makeFakeDigest("2"),
+      },
+    },
+  }
+  assert.equal(
+    resolveAntigravityAssetForVersion({
+      version: "1.5.32",
+      hostPlatform: "linux-x86_64",
+      pinned,
+      entry,
+    }).sha256,
+    makeFakeDigest("1")
+  )
+  assert.equal(
+    resolveAntigravityAssetForVersion({
+      version: "1.6.1",
+      hostPlatform: "linux-x86_64",
+      pinned,
+      entry,
+    }).sha256,
+    makeFakeDigest("2")
+  )
+  assert.throws(
+    () =>
+      resolveAntigravityAssetForVersion({
+        version: "9.9.9",
+        hostPlatform: "linux-x86_64",
+        pinned,
+        entry,
+      }),
+    /No matching Antigravity asset metadata/
+  )
+  assert.throws(
+    () =>
+      resolveAntigravityAssetForVersion({
+        version: "1.6.1",
+        hostPlatform: "linux-x86_64",
+        pinned,
+        entry: {
+          latestVersion: "1.6.1",
+          platforms: {
+            "linux-x86_64": {
+              url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.32/agy_cli_linux_x64.tar.gz",
+              sha256: makeFakeDigest("2"),
+            },
+          },
+        },
+      }),
+    /No matching Antigravity asset metadata/
+  )
 })
 
 test("renderReport and renderPrBody produce structured template-aligned markdown", () => {
