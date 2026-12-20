@@ -1,14 +1,20 @@
+#[cfg(not(unix))]
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
+use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
 
 use crate::models::*;
+#[cfg(not(unix))]
+use crate::parsers::subagent_transcript_paths_checked;
 use crate::parsers::{
-    add_usage_to_turn_current_at, folder_name_from_path, is_safe_subagent_id,
+    add_usage_to_turn_current_at, detail_cache, folder_name_from_path, is_safe_subagent_id,
     subagent_transcript_paths, title_from_user_text, truncate_str, AgentEnv, AgentParser,
     ParseError,
 };
@@ -1456,25 +1462,132 @@ fn record_is_clear_command(value: &serde_json::Value) -> bool {
     text.contains("<command-name>/clear</command-name>")
 }
 
-/// Timestamp of the `/clear` record at the head of a rollover file, if any.
-fn clear_rollover_started_at(path: &Path) -> Option<DateTime<Utc>> {
-    let file = fs::File::open(path).ok()?;
-    let reader = BufReader::new(file);
-    for (i, line) in reader.lines().enumerate() {
-        if i >= CLEAR_ROLLOVER_PEEK_LINES {
+#[cfg(not(unix))]
+const CLEAR_ROLLOVER_HEAD_CACHE_MAX_ENTRIES: usize = 2048;
+#[cfg(not(unix))]
+const CLEAR_ROLLOVER_HEAD_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(not(unix))]
+const CLEAR_ROLLOVER_HEAD_CACHE_MAX_ENTRY_BYTES: usize = 4096;
+
+#[cfg(not(unix))]
+type ClearRolloverHeadKey = (PathBuf, u64, Option<std::time::SystemTime>);
+
+#[cfg(not(unix))]
+fn clear_rollover_head_cache(
+) -> &'static Mutex<detail_cache::ByteBoundedLru<ClearRolloverHeadKey, Option<DateTime<Utc>>>> {
+    static CACHE: OnceLock<
+        Mutex<detail_cache::ByteBoundedLru<ClearRolloverHeadKey, Option<DateTime<Utc>>>>,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(detail_cache::ByteBoundedLru::new(
+            CLEAR_ROLLOVER_HEAD_CACHE_MAX_ENTRIES,
+            CLEAR_ROLLOVER_HEAD_CACHE_MAX_BYTES,
+            CLEAR_ROLLOVER_HEAD_CACHE_MAX_ENTRY_BYTES,
+        ))
+    })
+}
+
+struct ClearRolloverHeadScan {
+    found: Option<DateTime<Utc>>,
+    verified_key: Option<(u64, Option<std::time::SystemTime>)>,
+}
+
+/// Checked head scan for a `/clear` command timestamp. Returns any real OS
+/// I/O or non-regular-file error so callers never cache a transient failure.
+fn clear_rollover_started_at_checked(
+    path: &Path,
+) -> Result<ClearRolloverHeadScan, detail_cache::ReadFailure> {
+    let (file, meta_before) = detail_cache::with_reader_tag(detail_cache::ReaderTag::Index, || {
+        detail_cache::open_checked_regular_file(path)
+    })?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut found = None;
+    for _ in 0..CLEAR_ROLLOVER_PEEK_LINES {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
             break;
         }
-        let Ok(line) = line else {
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
             continue;
         };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        // Lossless pre-filter: `slash_command_display` matches
+        // `<command-name>...</command-name>`, so any matching record without a
+        // JSON `\u` escape must literally contain both substrings.
+        if !line.contains("\\u") && !(line.contains("command-name") && line.contains("clear")) {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
         if record_is_clear_command(&value) {
-            return record_timestamp(&value);
+            found = record_timestamp(&value);
+            break;
         }
     }
-    None
+    #[cfg(unix)]
+    {
+        let _ = meta_before;
+        Ok(ClearRolloverHeadScan {
+            found,
+            verified_key: None,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let file = reader.into_inner();
+        let meta_after = detail_cache::fd_fstat_retry_once(&file, path)?;
+        let before_key = (meta_before.len(), meta_before.modified().ok());
+        let after_key = (meta_after.len(), meta_after.modified().ok());
+        let verified_key = (before_key == after_key).then_some(after_key);
+        Ok(ClearRolloverHeadScan {
+            found,
+            verified_key,
+        })
+    }
+}
+
+/// Timestamp of the `/clear` record at the head of a rollover file, if any.
+fn clear_rollover_started_at(path: &Path) -> Option<DateTime<Utc>> {
+    #[cfg(unix)]
+    {
+        clear_rollover_started_at_checked(path).ok()?.found
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = detail_cache::hook_path_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let key = (path.to_path_buf(), meta.len(), meta.modified().ok());
+        if let Ok(mut guard) = clear_rollover_head_cache().lock() {
+            if let Some(cached) = guard.get(&key) {
+                return *cached;
+            }
+        }
+        match clear_rollover_started_at_checked(path) {
+            Ok(ClearRolloverHeadScan {
+                found,
+                verified_key: Some(verified_key),
+            }) => {
+                let store_key = (path.to_path_buf(), verified_key.0, verified_key.1);
+                let est = store_key.0.as_os_str().len().saturating_add(64);
+                if let Ok(mut guard) = clear_rollover_head_cache().lock() {
+                    guard.insert(store_key, found, est);
+                }
+                found
+            }
+            Ok(ClearRolloverHeadScan {
+                found,
+                verified_key: None,
+            }) => found,
+            Err(_) => None,
+        }
+    }
 }
 
 /// Last JSONL record timestamp, read from a trailing window so a large
@@ -1899,6 +2012,10 @@ pub struct ClaudeRecordAccumulator {
     /// the divider, which is what made the reopened conversation disagree with
     /// the one that was just streaming.
     compaction_summary_slot: Option<usize>,
+    #[cfg(not(unix))]
+    subagent_deps: HashMap<PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>>,
+    #[cfg(not(unix))]
+    subagent_deps_complete: bool,
 }
 
 impl ClaudeRecordAccumulator {
@@ -1925,6 +2042,10 @@ impl ClaudeRecordAccumulator {
             seen_record_uuids: std::collections::HashSet::new(),
             compaction_prompt_slot: None,
             compaction_summary_slot: None,
+            #[cfg(not(unix))]
+            subagent_deps: HashMap::new(),
+            #[cfg(not(unix))]
+            subagent_deps_complete: true,
         }
     }
 
@@ -2047,6 +2168,10 @@ impl ClaudeRecordAccumulator {
             seen_record_uuids,
             compaction_prompt_slot,
             compaction_summary_slot,
+            #[cfg(not(unix))]
+            subagent_deps,
+            #[cfg(not(unix))]
+            subagent_deps_complete,
         } = self;
 
         // A record already taken in is the history written out again by a
@@ -2351,6 +2476,7 @@ impl ClaudeRecordAccumulator {
                                 let subagent_dir = path.with_extension("").join("subagents");
                                 let subagent_path =
                                     subagent_dir.join(format!("agent-{}.jsonl", agent_id));
+                                #[cfg(unix)]
                                 if subagent_path.exists() {
                                     let (calls, timeline, _, _, duration_ms) =
                                         parse_subagent_tool_calls(&subagent_path);
@@ -2361,6 +2487,34 @@ impl ClaudeRecordAccumulator {
                                     // more direct measurement.
                                     stats.total_duration_ms =
                                         stats.total_duration_ms.or(duration_ms);
+                                }
+                                #[cfg(not(unix))]
+                                match parse_subagent_transcript_checked(&subagent_path) {
+                                    Ok(((calls, timeline, _, _, duration_ms), dep_state)) => {
+                                        let is_present = !matches!(
+                                            dep_state,
+                                            detail_cache::DependencyState::Absent
+                                        );
+                                        record_claude_dep(
+                                            subagent_deps,
+                                            subagent_path,
+                                            dep_state,
+                                        );
+                                        if is_present {
+                                            stats.tool_calls = calls;
+                                            stats.timeline = timeline;
+                                            stats.total_duration_ms =
+                                                stats.total_duration_ms.or(duration_ms);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        *subagent_deps_complete = false;
+                                        record_claude_dep(
+                                            subagent_deps,
+                                            subagent_path,
+                                            detail_cache::DependencyState::Unverifiable,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2897,19 +3051,128 @@ impl ClaudeRecordAccumulator {
     }
 }
 
+#[cfg(not(unix))]
+struct ClaudeCacheMeta {
+    rewind_state: detail_cache::DependencyState<detail_cache::StrongFileToken>,
+    subagent_paths: Vec<PathBuf>,
+    subagent_deps: Vec<(PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>)>,
+    patch_deps: Vec<(PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>)>,
+}
+
+#[cfg(not(unix))]
+fn record_claude_dep(
+    deps: &mut HashMap<PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>>,
+    path: PathBuf,
+    next: detail_cache::DependencyState<detail_cache::StrongFileToken>,
+) {
+    match deps.get(&path) {
+        None => {
+            deps.insert(path, next);
+        }
+        Some(existing) if existing == &next => {}
+        Some(_) => {
+            deps.insert(path, detail_cache::DependencyState::Unverifiable);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn validate_claude_cache_meta(primary_path: &Path, meta: &ClaudeCacheMeta) -> bool {
+    if meta.rewind_state.is_unverifiable() {
+        return false;
+    }
+    let rewind_path = primary_path.with_extension("").join("rewind.json");
+    if detail_cache::strong_file_token_exact(&rewind_path) != meta.rewind_state {
+        return false;
+    }
+    match subagent_transcript_paths_checked(primary_path) {
+        Ok(live_paths) if live_paths == meta.subagent_paths => {}
+        _ => return false,
+    }
+    for (dep_path, expected) in &meta.subagent_deps {
+        if expected.is_unverifiable()
+            || detail_cache::strong_file_token_append_only(dep_path) != *expected
+        {
+            return false;
+        }
+    }
+    for (patch_path, expected) in &meta.patch_deps {
+        if expected.is_unverifiable()
+            || detail_cache::strong_file_token_exact(patch_path) != *expected
+        {
+            return false;
+        }
+    }
+    true
+}
+
 impl ClaudeParser {
     fn parse_conversation_detail(
         &self,
         path: &PathBuf,
         conversation_id: &str,
     ) -> Result<ConversationDetail, ParseError> {
+        #[cfg(not(unix))]
+        let cache_key = detail_cache::DetailCacheKey {
+            agent_type: AgentType::ClaudeCode,
+            primary_path: path.clone(),
+            conversation_id: conversation_id.to_string(),
+            variant: 0,
+            scope_key: self.base_dir.clone(),
+        };
+        #[cfg(not(unix))]
+        if let Some(hit) =
+            detail_cache::global_detail_cache_lookup::<ClaudeCacheMeta, _, _>(&cache_key, |entry| {
+                if detail_cache::strong_file_token_append_only(path)
+                    != detail_cache::DependencyState::Verified(entry.primary_token.clone())
+                {
+                    return None;
+                }
+                if !validate_claude_cache_meta(path, &entry.metadata) {
+                    return None;
+                }
+                Some(entry.detail.clone())
+            })
+        {
+            return Ok(hit);
+        }
+
         // Read the file fully up front: `transcript_watermark` must be EXACTLY
         // the byte length this parse consumed. Stat-ing around a streaming read
         // could over-claim (bytes appended mid-parse get counted but not read),
         // and an over-claiming watermark makes the frontend retire background-
         // overlay turns whose content this detail does NOT include — silent
         // loss. An exact length risks at most a transient duplicate.
-        let bytes = fs::read(path)?;
+        let (bytes, primary_token) = {
+            let (mut file, meta_before) =
+                detail_cache::with_reader_tag(detail_cache::ReaderTag::Primary, || {
+                    detail_cache::open_checked_regular_file(path)
+                })
+                .map_err(|err| err.into_io_error())?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            #[cfg(unix)]
+            let primary_token = {
+                let _ = meta_before;
+                None::<()>
+            };
+            #[cfg(not(unix))]
+            let primary_token = {
+                let meta_after = detail_cache::fd_fstat_retry_once(&file, path)?;
+                let before_key = (meta_before.len(), meta_before.modified().ok());
+                let after_key = (meta_after.len(), meta_after.modified().ok());
+                if before_key == after_key {
+                    detail_cache::append_only_token_from_bytes(
+                        &bytes,
+                        meta_after.len(),
+                        meta_after.modified().ok(),
+                    )
+                } else {
+                    None
+                }
+            };
+            (bytes, primary_token)
+        };
         let transcript_watermark = bytes.len() as u64;
 
         // Mirror `BufReader::lines()`: a line that isn't valid UTF-8 is
@@ -2920,7 +3183,24 @@ impl ClaudeParser {
             .collect();
         // A rewound branch is still in the file; Claude Code no longer reads
         // it, and neither does this (see `claude_rewind`).
-        let pending_drop = super::claude_rewind::pending_rewind_drop(path);
+        let rewind_outcome = detail_cache::with_reader_tag(detail_cache::ReaderTag::Index, || {
+            super::claude_rewind::pending_rewind_drop_with_hash(path)
+        });
+        let (pending_drop, rewind_state) = match rewind_outcome {
+            Ok(super::claude_rewind::PendingRewindOutcome::Absent) => {
+                (None, detail_cache::DependencyState::Absent)
+            }
+            Ok(super::claude_rewind::PendingRewindOutcome::Present { dropped_id, read }) => {
+                let state = match read.verified_token() {
+                    Some(token) => detail_cache::DependencyState::Verified(token.clone()),
+                    None => detail_cache::DependencyState::Unverifiable,
+                };
+                (dropped_id, state)
+            }
+            Err(_) => (None, detail_cache::DependencyState::Unverifiable),
+        };
+        #[cfg(unix)]
+        let _ = rewind_state;
         let rewound = super::claude_rewind::rewound_lines(&lines, pending_drop.as_deref());
         let mut acc = ClaudeRecordAccumulator::new(path.clone());
         for (idx, line) in lines.iter().enumerate() {
@@ -2942,6 +3222,10 @@ impl ClaudeParser {
             custom_title,
             first_timestamp,
             last_timestamp,
+            #[cfg(not(unix))]
+            mut subagent_deps,
+            #[cfg(not(unix))]
+            mut subagent_deps_complete,
             ..
         } = acc;
 
@@ -2951,7 +3235,9 @@ impl ClaudeParser {
         let mut turns = group_into_turns(messages);
         super::relocate_orphaned_tool_results(&mut turns);
         super::structurize_read_tool_output(&mut turns);
-        super::resolve_patch_line_numbers(&mut turns, cwd.as_deref());
+        let patch_deps = super::resolve_patch_line_numbers_tracking(&mut turns, cwd.as_deref());
+        #[cfg(unix)]
+        let _ = patch_deps;
         // Only very old Claude Code builds wrote `system` / `turn_duration`
         // records; current ones log no timings at all, so without this every
         // reply lost its elapsed-time chip the moment the live timer stopped.
@@ -2965,7 +3251,15 @@ impl ClaudeParser {
         let context_window_used_tokens = latest_claude_context_window_used_tokens(&turns);
         let context_window_max_tokens =
             claude_context_window_max_tokens_for_model(model.as_deref());
+        #[cfg(unix)]
         attribute_subagent_usage(path, &mut turns);
+        #[cfg(not(unix))]
+        let subagent_paths = attribute_subagent_usage_tracked_win(
+            path,
+            &mut turns,
+            &mut subagent_deps,
+            &mut subagent_deps_complete,
+        );
         let session_stats = merge_claude_context_window_stats(
             super::compute_session_stats(&turns),
             context_window_used_tokens,
@@ -2992,12 +3286,60 @@ impl ClaudeParser {
             delegation_call_id: None,
         };
 
-        Ok(ConversationDetail {
+        let detail = ConversationDetail {
             summary,
             turns,
             session_stats,
             transcript_watermark: Some(transcript_watermark),
-        })
+        };
+
+        #[cfg(unix)]
+        let _ = primary_token;
+
+        #[cfg(not(unix))]
+        if let (Some(primary_token), Some(subagent_paths)) = (primary_token, subagent_paths) {
+            let est = detail_cache::estimate_detail_bytes(&detail);
+            let mut dep_list: Vec<_> = subagent_deps.into_iter().collect();
+            dep_list.sort_by(|a, b| a.0.cmp(&b.0));
+            let all_verified = subagent_deps_complete
+                && !rewind_state.is_unverifiable()
+                && dep_list.iter().all(|(_, s)| !s.is_unverifiable())
+                && patch_deps.iter().all(|(_, s)| !s.is_unverifiable())
+                && est <= detail_cache::DETAIL_CACHE_MAX_ENTRY_BYTES;
+            if all_verified {
+                let meta = ClaudeCacheMeta {
+                    rewind_state,
+                    subagent_paths,
+                    subagent_deps: dep_list,
+                    patch_deps,
+                };
+                // Pre-publish race check: confirm primary, rewind.json, and
+                // subagent directory listing did not drift mid-parse (0 extra
+                // parser opens).
+                let rewind_path = path.with_extension("").join("rewind.json");
+                let primary_stable = detail_cache::strong_file_token_append_only(path)
+                    == detail_cache::DependencyState::Verified(primary_token.clone());
+                let rewind_stable =
+                    detail_cache::strong_file_token_exact(&rewind_path) == meta.rewind_state;
+                let dir_stable = subagent_transcript_paths_checked(path)
+                    .ok()
+                    .as_deref()
+                    == Some(meta.subagent_paths.as_slice());
+                if primary_stable && rewind_stable && dir_stable {
+                    detail_cache::global_detail_cache_store(
+                        cache_key,
+                        detail_cache::DetailCacheEntry {
+                            primary_token,
+                            detail: detail.clone(),
+                            metadata: meta,
+                        },
+                        est,
+                    );
+                }
+            }
+        }
+
+        Ok(detail)
     }
 }
 
@@ -3711,6 +4053,7 @@ fn extract_agent_execution_stats(tur: &serde_json::Value) -> AgentExecutionStats
 /// Runs on turns rather than messages, and deliberately after the context
 /// window has been read: delegated tokens are this session's *spend*, but they
 /// never occupied this session's prompt.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn attribute_subagent_usage(session_path: &Path, turns: &mut [MessageTurn]) {
     for transcript in subagent_transcript_paths(session_path) {
         let (_, _, usage, started_at, _) = parse_subagent_tool_calls(&transcript);
@@ -3718,6 +4061,41 @@ fn attribute_subagent_usage(session_path: &Path, turns: &mut [MessageTurn]) {
         // The turn that was speaking when the sub-agent began.
         add_usage_to_turn_current_at(turns, started_at, &extra);
     }
+}
+
+#[cfg(not(unix))]
+fn attribute_subagent_usage_tracked_win(
+    session_path: &Path,
+    turns: &mut [MessageTurn],
+    deps: &mut HashMap<PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>>,
+    deps_complete: &mut bool,
+) -> Option<Vec<PathBuf>> {
+    let paths = match subagent_transcript_paths_checked(session_path) {
+        Ok(paths) => paths,
+        Err(_) => {
+            *deps_complete = false;
+            return None;
+        }
+    };
+    for transcript in &paths {
+        match parse_subagent_transcript_checked(transcript) {
+            Ok(((_, _, usage, started_at, _), dep_state)) => {
+                record_claude_dep(deps, transcript.clone(), dep_state);
+                if let Some(extra) = usage {
+                    add_usage_to_turn_current_at(turns, started_at, &extra);
+                }
+            }
+            Err(_) => {
+                *deps_complete = false;
+                record_claude_dep(
+                    deps,
+                    transcript.clone(),
+                    detail_cache::DependencyState::Unverifiable,
+                );
+            }
+        }
+    }
+    Some(paths)
 }
 
 /// Per-entry cap for thinking/text blocks folded into a sub-agent timeline, so
@@ -3824,13 +4202,179 @@ pub type SubagentTranscript = (
 /// Fork rule: a `subagent_type: "fork"` child's transcript opens with context
 /// it inherited, and everything up to its directive message is dropped from
 /// all five results (see [`is_fork_directive_record`]).
-pub fn parse_subagent_tool_calls(path: &PathBuf) -> SubagentTranscript {
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return (Vec::new(), Vec::new(), None, None, None),
-    };
-    let reader = BufReader::new(file);
+#[cfg(not(unix))]
+const SUBAGENT_TRANSCRIPT_CACHE_MAX_ENTRIES: usize = 512;
+#[cfg(not(unix))]
+const SUBAGENT_TRANSCRIPT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(not(unix))]
+const SUBAGENT_TRANSCRIPT_CACHE_MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 
+#[cfg(not(unix))]
+type SubagentCacheEntry = (detail_cache::StrongFileToken, SubagentTranscript);
+
+#[cfg(not(unix))]
+fn subagent_transcript_cache(
+) -> &'static Mutex<detail_cache::ByteBoundedLru<PathBuf, SubagentCacheEntry>> {
+    static CACHE: OnceLock<Mutex<detail_cache::ByteBoundedLru<PathBuf, SubagentCacheEntry>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(detail_cache::ByteBoundedLru::new(
+            SUBAGENT_TRANSCRIPT_CACHE_MAX_ENTRIES,
+            SUBAGENT_TRANSCRIPT_CACHE_MAX_BYTES,
+            SUBAGENT_TRANSCRIPT_CACHE_MAX_ENTRY_BYTES,
+        ))
+    })
+}
+
+fn empty_subagent_transcript() -> SubagentTranscript {
+    (Vec::new(), Vec::new(), None, None, None)
+}
+
+#[cfg(not(unix))]
+fn estimate_subagent_transcript_bytes(transcript: &SubagentTranscript) -> usize {
+    let (calls, timeline, _, _, _) = transcript;
+    let mut total = 256usize;
+    for call in calls {
+        total += std::mem::size_of_val(call)
+            + call.tool_name.len()
+            + call.input_preview.as_deref().map_or(0, str::len)
+            + call.output_preview.as_deref().map_or(0, str::len);
+    }
+    for entry in timeline {
+        total += std::mem::size_of_val(entry)
+            + entry.entry_type.len()
+            + entry.text.as_deref().map_or(0, str::len);
+    }
+    total
+}
+
+pub(crate) fn parse_subagent_transcript_checked(
+    path: &Path,
+) -> Result<
+    (
+        SubagentTranscript,
+        detail_cache::DependencyState<detail_cache::StrongFileToken>,
+    ),
+    detail_cache::ReadFailure,
+> {
+    #[cfg(unix)]
+    {
+        let (file, _) = detail_cache::with_reader_tag(detail_cache::ReaderTag::Statistics, || {
+            detail_cache::open_checked_regular_file(path)
+        })?;
+        let transcript = parse_subagent_lines(BufReader::new(file))?;
+        Ok((transcript, detail_cache::DependencyState::Unverifiable))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let cached_token = subagent_transcript_cache()
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.get(path).map(|(tok, _)| tok.clone()));
+        let mut can_store = true;
+        if let Some(cached_token) = cached_token {
+            match detail_cache::strong_file_token_append_only(path) {
+                detail_cache::DependencyState::Verified(live_token)
+                    if live_token == cached_token =>
+                {
+                    if let Ok(mut guard) = subagent_transcript_cache().lock() {
+                        if let Some((tok, transcript)) = guard.get(path) {
+                            if *tok == live_token {
+                                return Ok((
+                                    transcript.clone(),
+                                    detail_cache::DependencyState::Verified(live_token),
+                                ));
+                            }
+                        }
+                    }
+                }
+                detail_cache::DependencyState::Absent => {
+                    if let Ok(mut guard) = subagent_transcript_cache().lock() {
+                        guard.remove(path);
+                    }
+                    return Ok((
+                        empty_subagent_transcript(),
+                        detail_cache::DependencyState::Absent,
+                    ));
+                }
+                detail_cache::DependencyState::Unverifiable => {
+                    can_store = false;
+                }
+                detail_cache::DependencyState::Verified(_) => {}
+            }
+        }
+
+        let (file, meta_before) =
+            match detail_cache::with_reader_tag(detail_cache::ReaderTag::Statistics, || {
+                detail_cache::open_checked_regular_file(path)
+            }) {
+                Ok(pair) => pair,
+                Err(err) if err.is_not_found() => {
+                    if let Ok(mut guard) = subagent_transcript_cache().lock() {
+                        guard.remove(path);
+                    }
+                    return Ok((
+                        empty_subagent_transcript(),
+                        detail_cache::DependencyState::Absent,
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
+
+        if meta_before.len() > SUBAGENT_TRANSCRIPT_CACHE_MAX_ENTRY_BYTES as u64 {
+            let transcript = parse_subagent_lines(BufReader::new(file))?;
+            return Ok((transcript, detail_cache::DependencyState::Unverifiable));
+        }
+
+        let mut file = file;
+        let mut bytes = Vec::new();
+        file.by_ref()
+            .take((SUBAGENT_TRANSCRIPT_CACHE_MAX_ENTRY_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > SUBAGENT_TRANSCRIPT_CACHE_MAX_ENTRY_BYTES {
+            let reader = BufReader::new(std::io::Cursor::new(bytes).chain(file));
+            let transcript = parse_subagent_lines(reader)?;
+            return Ok((transcript, detail_cache::DependencyState::Unverifiable));
+        }
+
+        let meta_after = detail_cache::fd_fstat_retry_once(&file, path)?;
+        let before_key = (meta_before.len(), meta_before.modified().ok());
+        let after_key = (meta_after.len(), meta_after.modified().ok());
+        let token = (before_key == after_key)
+            .then(|| {
+                detail_cache::append_only_token_from_bytes(
+                    &bytes,
+                    meta_after.len(),
+                    meta_after.modified().ok(),
+                )
+            })
+            .flatten();
+
+        let transcript = parse_subagent_lines(BufReader::new(std::io::Cursor::new(&bytes)))?;
+        if can_store {
+            if let Some(token) = token {
+                let est = estimate_subagent_transcript_bytes(&transcript);
+                if est <= SUBAGENT_TRANSCRIPT_CACHE_MAX_ENTRY_BYTES {
+                    if let Ok(mut guard) = subagent_transcript_cache().lock() {
+                        guard.insert(path.to_path_buf(), (token.clone(), transcript.clone()), est);
+                    }
+                    return Ok((transcript, detail_cache::DependencyState::Verified(token)));
+                }
+            }
+        }
+        Ok((transcript, detail_cache::DependencyState::Unverifiable))
+    }
+}
+
+pub fn parse_subagent_tool_calls(path: &PathBuf) -> SubagentTranscript {
+    match parse_subagent_transcript_checked(path) {
+        Ok((transcript, _)) => transcript,
+        Err(_) => empty_subagent_transcript(),
+    }
+}
+
+fn parse_subagent_lines<R: BufRead>(mut reader: R) -> Result<SubagentTranscript, detail_cache::ReadFailure> {
     // Collect tool_use entries and build a result map
     let mut calls: Vec<(String, String, Option<String>)> = Vec::new(); // (id, name, input)
     let mut results: std::collections::HashMap<String, (Option<String>, bool)> =
@@ -3847,11 +4391,19 @@ pub fn parse_subagent_tool_calls(path: &PathBuf) -> SubagentTranscript {
     // tool_call entry into `calls` — safe to record at push time because the
     // final `tool_calls` array below keeps `calls`' arrival order untouched.
     let mut timeline: Vec<AgentTimelineEntry> = Vec::new();
+    let mut buf = Vec::new();
 
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
         };
         if line.trim().is_empty() {
             continue;
@@ -4048,7 +4600,7 @@ pub fn parse_subagent_tool_calls(path: &PathBuf) -> SubagentTranscript {
         }
         _ => None,
     };
-    (calls, timeline, usage, started_at, duration_ms)
+    Ok((calls, timeline, usage, started_at, duration_ms))
 }
 
 /// The header Claude Code writes above a subagent's report inside the raw
@@ -10478,5 +11030,207 @@ mod tests {
             ClaudeParser::for_env(&env).base_dir,
             PathBuf::from("/relocated/claude").join("projects")
         );
+    }
+
+    #[test]
+    fn clear_rollover_prefilter_handles_unicode_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollover.jsonl");
+        let ts = "2026-12-10T01:02:03.000Z";
+        let escaped = format!(
+            r#"{{"type":"user","timestamp":"{ts}","message":{{"role":"user","content":"\u003ccommand-name\u003e/clear\u003c/command-name\u003e"}}}}"#
+        );
+        std::fs::write(&path, format!("{{\"type\":\"progress\"}}\n{escaped}\n")).unwrap();
+        let parsed = clear_rollover_started_at(&path).expect("escaped /clear must match");
+        assert_eq!(parsed.to_rfc3339(), "2026-12-10T01:02:03+00:00");
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn clear_rollover_head_cache_does_not_poison_on_open_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollover-fault.jsonl");
+        let ts = "2026-12-11T04:05:06.000Z";
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"type":"user","timestamp":"{ts}","message":{{"role":"user","content":"<command-name>/clear</command-name>"}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let _guard = detail_cache::test_hooks::install();
+        detail_cache::test_hooks::inject_fault(
+            &path,
+            detail_cache::test_hooks::FaultOp::Open,
+            1,
+            std::io::ErrorKind::PermissionDenied,
+        );
+        assert!(clear_rollover_started_at(&path).is_none());
+        let after_recovery = clear_rollover_started_at(&path).expect("must recover after fault");
+        assert_eq!(after_recovery.to_rfc3339(), "2026-12-11T04:05:06+00:00");
+
+        detail_cache::test_hooks::reset_counters();
+        let cached = clear_rollover_started_at(&path).expect("cache hit");
+        assert_eq!(cached, after_recovery);
+        assert_eq!(
+            detail_cache::test_hooks::snapshot_counters()
+                .opens_by_path
+                .get(&path)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn subagent_transcript_cache_does_not_poison_on_open_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-fault.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"type":"assistant","timestamp":"2026-12-11T00:00:00.000Z","message":{"id":"m1","content":[{"type":"text","text":"done"}]}}"#,
+        )
+        .unwrap();
+
+        let _guard = detail_cache::test_hooks::install();
+        detail_cache::test_hooks::inject_fault(
+            &path,
+            detail_cache::test_hooks::FaultOp::Open,
+            1,
+            std::io::ErrorKind::PermissionDenied,
+        );
+        assert!(parse_subagent_transcript_checked(&path).is_err());
+        let (parsed, state) = parse_subagent_transcript_checked(&path).expect("recovered");
+        assert_eq!(parsed.1.len(), 1);
+        assert!(state.is_verified());
+
+        detail_cache::test_hooks::reset_counters();
+        let (cached, _) = parse_subagent_transcript_checked(&path).expect("cache hit");
+        assert_eq!(cached.1.len(), 1);
+        assert_eq!(
+            detail_cache::test_hooks::snapshot_counters()
+                .statistics_open_attempts,
+            0
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn claude_detail_cache_invalidates_on_rewind_json_and_subagent_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let session_id = "claude-cache-deps";
+        let transcript = proj.join(format!("{session_id}.jsonl"));
+        let session_dir = proj.join(session_id);
+        let subagents_dir = session_dir.join("subagents");
+        let lines = [
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "timestamp": "2026-12-12T00:00:00.000Z",
+                "message": {"role": "user", "content": "first prompt"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "timestamp": "2026-12-12T00:00:01.000Z",
+                "message": {
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "first reply"}],
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                }
+            }),
+        ];
+        std::fs::write(
+            &transcript,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let parser = ClaudeParser::with_base_dir(dir.path().to_path_buf());
+        let first = parser.get_conversation(session_id).expect("first parse");
+        assert_eq!(first.turns.len(), 2);
+
+        // 1) Warm hit performs zero primary parser opens.
+        let _guard = detail_cache::test_hooks::install();
+        let warm = parser.get_conversation(session_id).expect("warm hit");
+        assert_eq!(warm.turns.len(), 2);
+        assert_eq!(
+            detail_cache::test_hooks::snapshot_counters().primary_open_attempts,
+            0
+        );
+
+        // 2) Creating `<session>/rewind.json` invalidates detail_cache.
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::write(
+            session_dir.join("rewind.json"),
+            r#"{"resumeSessionAt":"none","droppedPromptUuid":"u1"}"#,
+        )
+        .unwrap();
+        detail_cache::test_hooks::reset_counters();
+        let after_rewind = parser.get_conversation(session_id).expect("after rewind");
+        assert_eq!(after_rewind.turns.len(), 0);
+        assert!(
+            detail_cache::test_hooks::snapshot_counters().primary_open_attempts >= 1,
+            "rewind.json change must invalidate detail_cache"
+        );
+
+        // Clear rewind.json so turns return for subagent check.
+        std::fs::remove_file(session_dir.join("rewind.json")).unwrap();
+        let restored = parser.get_conversation(session_id).expect("restored");
+        assert_eq!(restored.turns.len(), 2);
+
+        // 3) Adding `<session>/subagents/agent-1.jsonl` invalidates detail_cache.
+        std::fs::create_dir_all(&subagents_dir).unwrap();
+        std::fs::write(
+            subagents_dir.join("agent-1.jsonl"),
+            r#"{"type":"assistant","timestamp":"2026-12-12T00:00:02.000Z","message":{"id":"sm1","content":[{"type":"text","text":"sub"}],"usage":{"input_tokens":7,"output_tokens":3}}}"#,
+        )
+        .unwrap();
+        detail_cache::test_hooks::reset_counters();
+        let after_sub = parser.get_conversation(session_id).expect("after subagent");
+        assert_eq!(after_sub.turns.len(), 2);
+        assert!(
+            detail_cache::test_hooks::snapshot_counters().primary_open_attempts >= 1,
+            "new subagent transcript must invalidate detail_cache"
+        );
+        let sub_tokens = after_sub
+            .session_stats
+            .as_ref()
+            .and_then(|s| s.total_usage.as_ref())
+            .map(|u| u.input_tokens + u.output_tokens)
+            .unwrap_or(0);
+        assert_eq!(sub_tokens, 25);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_unix_get_conversation_opens_primary_once_with_zero_fp_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let session_id = "unix-one-open";
+        let transcript = proj.join(format!("{session_id}.jsonl"));
+        let line = json!({
+            "type": "user",
+            "uuid": "u1",
+            "timestamp": "2026-12-12T00:00:00.000Z",
+            "message": {"role": "user", "content": "hi"}
+        });
+        std::fs::write(&transcript, format!("{line}\n")).unwrap();
+
+        let parser = ClaudeParser::with_base_dir(dir.path().to_path_buf());
+        let _guard = detail_cache::test_hooks::install();
+        let _ = parser.get_conversation(session_id).expect("first");
+        let _ = parser.get_conversation(session_id).expect("second");
+        let counters = detail_cache::test_hooks::snapshot_counters();
+        assert_eq!(counters.primary_open_attempts, 2);
+        assert_eq!(counters.windows_fingerprint_opens, 0);
     }
 }

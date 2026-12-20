@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -19,14 +19,24 @@ use crate::parsers::codex_code_mode::{
     Separator, CODEX_SCRIPT_TOOL_NAME,
 };
 use crate::parsers::{
-    codex_desktop_attachments, folder_name_from_path, title_from_user_text, truncate_str, AgentEnv,
-    AgentParser, ParseError,
+    codex_desktop_attachments, detail_cache, folder_name_from_path, title_from_user_text,
+    truncate_str, AgentEnv, AgentParser, ParseError,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CodexText {
     Display,
     Fork,
+}
+
+impl CodexText {
+    #[cfg_attr(unix, allow(dead_code))]
+    fn cache_variant(self) -> u8 {
+        match self {
+            CodexText::Display => 0,
+            CodexText::Fork => 1,
+        }
+    }
 }
 
 pub struct CodexParser {
@@ -164,8 +174,10 @@ fn attached_thread_forked_from_id(lines: &[String]) -> Option<String> {
 
 /// Read one rollout file's own lines, dropping any seeded sub-agent replay prefix.
 fn read_own_rollout_lines(path: &Path) -> Result<Vec<String>, ParseError> {
+    let (file, _) =
+        detail_cache::open_checked_regular_file(path).map_err(|e| e.into_io_error())?;
     let mut own = Vec::new();
-    for line in BufReader::new(fs::File::open(path)?).lines() {
+    for line in BufReader::new(file).lines() {
         match line {
             Ok(line) => own.push(line),
             // Preserve tolerance for trailing invalid UTF-8 while propagating
@@ -176,6 +188,894 @@ fn read_own_rollout_lines(path: &Path) -> Result<Vec<String>, ParseError> {
         }
     }
     Ok(trim_subagent_replay_prefix(own))
+}
+
+#[cfg(not(unix))]
+fn read_own_rollout_lines_with_token(
+    path: &Path,
+) -> Result<(Vec<String>, Option<detail_cache::StrongFileToken>), ParseError> {
+    let (mut file, meta_before) =
+        detail_cache::open_checked_regular_file(path).map_err(|e| e.into_io_error())?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let meta_after = detail_cache::fd_fstat_retry_once(&file, path)?;
+    let before_key = (meta_before.len(), meta_before.modified().ok());
+    let after_key = (meta_after.len(), meta_after.modified().ok());
+    let token = (before_key == after_key)
+        .then(|| {
+            detail_cache::append_only_token_from_bytes(
+                &bytes,
+                meta_after.len(),
+                meta_after.modified().ok(),
+            )
+        })
+        .flatten();
+    let mut own = Vec::new();
+    for line in BufReader::new(std::io::Cursor::new(&bytes)).lines() {
+        match line {
+            Ok(line) => own.push(line),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok((trim_subagent_replay_prefix(own), token))
+}
+
+/// Single-pass per-call snapshot of all rollout files under `base_dir`,
+/// preserving all three tie-break rules without any cross-call directory cache.
+struct RolloutSnapshot {
+    /// FIRST-MATCH map matching `find_rollout_by_rollout_id`.
+    by_rollout_id: HashMap<String, PathBuf>,
+    /// LAST-MAX map matching `find_current_rollout` (`max_by` tie-break).
+    current_last_max: HashMap<String, ((String, String), PathBuf)>,
+    /// FIRST-MAX map matching `attribute_subagent_usage` (`*best >= recency`).
+    current_first_max: HashMap<String, ((String, String), PathBuf)>,
+    /// Every `.jsonl` file in traversal order for `get_conversation`'s fallback.
+    all_jsonl: Vec<PathBuf>,
+    /// True iff zero directory-enumeration errors occurred during the walk.
+    complete: bool,
+}
+
+fn scan_rollout_snapshot(base_dir: &Path) -> RolloutSnapshot {
+    #[cfg(test)]
+    detail_cache::test_hooks::record_tree_walk();
+
+    let mut snap = RolloutSnapshot {
+        by_rollout_id: HashMap::new(),
+        current_last_max: HashMap::new(),
+        current_first_max: HashMap::new(),
+        all_jsonl: Vec::new(),
+        complete: true,
+    };
+
+    #[cfg(test)]
+    let dir_error = std::cell::Cell::new(false);
+    let walker = WalkDir::new(base_dir).into_iter().filter_entry(|entry| {
+        #[cfg(test)]
+        if entry.file_type().is_dir()
+            && detail_cache::test_hooks::record_dir_enum(entry.path()).is_err()
+        {
+            dir_error.set(true);
+            return false;
+        }
+        #[cfg(not(test))]
+        let _ = entry;
+        true
+    });
+
+    for entry in walker {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => {
+                snap.complete = false;
+                continue;
+            }
+        };
+        let path = entry.into_path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let is_rollout = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .starts_with("rollout-");
+        if is_rollout {
+            if let Some(name) = RolloutFileName::parse(&path) {
+                snap.by_rollout_id
+                    .entry(name.rollout_id.to_string())
+                    .or_insert_with(|| path.clone());
+                let recency = (name.timestamp.to_string(), name.rollout_id.to_string());
+                let thread = name.thread_id.to_string();
+                match snap.current_last_max.get(&thread) {
+                    Some((best, _)) if *best > recency => {}
+                    _ => {
+                        snap.current_last_max
+                            .insert(thread.clone(), (recency.clone(), path.clone()));
+                    }
+                }
+                match snap.current_first_max.get(&thread) {
+                    Some((best, _)) if *best >= recency => {}
+                    _ => {
+                        snap.current_first_max
+                            .insert(thread, (recency, path.clone()));
+                    }
+                }
+            }
+        }
+        snap.all_jsonl.push(path);
+    }
+
+    #[cfg(test)]
+    if dir_error.get() {
+        snap.complete = false;
+    }
+
+    snap
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnixStatToken {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+impl UnixStatToken {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_unix_stat_retry_once(path: &Path) -> Option<UnixStatToken> {
+    let meta = match detail_cache::hook_path_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => detail_cache::hook_path_metadata(path).ok()?,
+    };
+    meta.file_type()
+        .is_file()
+        .then(|| UnixStatToken::from_metadata(&meta))
+}
+
+#[derive(Clone)]
+struct CompactHeader {
+    parent: Option<String>,
+    inherited_history_pointer: Option<(String, u64)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum CompactTokenInfo {
+    Total(TurnUsage),
+    Last(TurnUsage),
+}
+
+#[derive(Clone)]
+enum CompactEventKind {
+    SessionMeta { parent: Option<String> },
+    SubagentActivity { thread_id: String },
+    TokenCount {
+        timestamp: Option<DateTime<Utc>>,
+        info: CompactTokenInfo,
+    },
+    SpawnAgentCall { call_id: String },
+    SpawnAgentOutput { call_id: String, agent_id: String },
+}
+
+#[derive(Clone)]
+struct CompactEvent {
+    ordinal: Option<u64>,
+    kind: CompactEventKind,
+}
+
+#[derive(Clone)]
+struct CompactAttributionFile {
+    header: Option<CompactHeader>,
+    events: Vec<CompactEvent>,
+    estimated_bytes: usize,
+}
+
+fn compact_ord_dominates(existing: Option<u64>, curr: Option<u64>) -> bool {
+    match (existing, curr) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(e), Some(c)) => e <= c,
+    }
+}
+
+fn compact_region(ord: Option<u64>, self_cut: Option<u64>) -> u8 {
+    match (self_cut, ord) {
+        (Some(cut), Some(o)) if o < cut => 0,
+        _ => 1,
+    }
+}
+
+fn estimate_compact_file_bytes(file: &CompactAttributionFile) -> usize {
+    let mut total = 128usize;
+    if let Some(ref h) = file.header {
+        total += h.parent.as_deref().map_or(0, str::len);
+        if let Some((ref id, _)) = h.inherited_history_pointer {
+            total += id.len();
+        }
+    }
+    for ev in &file.events {
+        total += std::mem::size_of::<CompactEvent>();
+        match &ev.kind {
+            CompactEventKind::SessionMeta { parent } => {
+                total += parent.as_deref().map_or(0, str::len);
+            }
+            CompactEventKind::SubagentActivity { thread_id } => total += thread_id.len(),
+            CompactEventKind::TokenCount { .. } => {}
+            CompactEventKind::SpawnAgentCall { call_id } => total += call_id.len(),
+            CompactEventKind::SpawnAgentOutput { call_id, agent_id } => {
+                total += call_id.len() + agent_id.len();
+            }
+        }
+    }
+    total
+}
+
+fn extract_header_from_session_meta(value: &serde_json::Value) -> Option<CompactHeader> {
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    let payload = value.get("payload")?;
+    let parent = codex_parent_thread_id(payload);
+    let pointer = |id: Option<&serde_json::Value>, cut: Option<&serde_json::Value>| {
+        let id = id?.as_str().map(str::trim).filter(|id| !id.is_empty())?;
+        Some((id.to_string(), cut?.as_u64()?))
+    };
+    let history_base = payload.get("history_base");
+    let inherited_history_pointer = pointer(
+        history_base.and_then(|base| base.get("thread_id")),
+        history_base.and_then(|base| base.get("end_ordinal_exclusive")),
+    )
+    .or_else(|| {
+        pointer(
+            payload.get("forked_from_id"),
+            payload.get("forked_from_ordinal_exclusive"),
+        )
+    });
+    Some(CompactHeader {
+        parent,
+        inherited_history_pointer,
+    })
+}
+
+fn extract_trim_spec_from_window(header_window: &[String]) -> Option<(usize, u64)> {
+    header_window
+        .iter()
+        .enumerate()
+        .take(FORK_HEADER_SCAN_LINES)
+        .find_map(|(idx, line)| {
+            let value: serde_json::Value = serde_json::from_str(line).ok()?;
+            if value.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
+                return None;
+            }
+            let payload = value.get("payload")?;
+            codex_parent_thread_id(payload)?;
+            let cut = payload
+                .get("subagent_history_start_ordinal")
+                .and_then(serde_json::Value::as_u64)?;
+            Some((idx, cut))
+        })
+}
+
+#[cfg(unix)]
+type CompactAttributionToken = Option<UnixStatToken>;
+#[cfg(not(unix))]
+type CompactAttributionToken = Option<detail_cache::StrongFileToken>;
+
+/// Streaming compact reader for attribution rollouts (both OSes).
+///
+/// Runs `trim_subagent_replay_prefix` on the raw line stream BEFORE filtering,
+/// retains NO `serde_json::Value` or raw lines, applies cut-aware 2-region
+/// lossless coalescing, and enforces the exact `SpawnAgentOutput` retention
+/// rule (drop locally unmatched ONLY after `post_trim_idx >= 4` confirms
+/// `inherited_history_pointer == None`).
+fn read_compact_attribution_file(
+    path: &Path,
+) -> Result<(CompactAttributionFile, CompactAttributionToken), ParseError> {
+    let (file, meta_before) =
+        detail_cache::open_checked_regular_file(path).map_err(|e| e.into_io_error())?;
+
+    struct Builder {
+        post_trim_idx: usize,
+        header: Option<CompactHeader>,
+        header_seen: bool,
+        events: Vec<CompactEvent>,
+        last_token_by_region: [Option<(Option<u64>, CompactTokenInfo)>; 2],
+        seen_subagent: HashMap<(u8, String), Option<u64>>,
+        seen_spawn_calls_min: HashMap<(u8, String), Option<u64>>,
+        seen_spawn_call_ids: HashSet<String>,
+        seen_spawn_outputs: HashMap<(u8, String, String), Option<u64>>,
+    }
+
+    impl Builder {
+        fn new() -> Self {
+            Self {
+                post_trim_idx: 0,
+                header: None,
+                header_seen: false,
+                events: Vec::new(),
+                last_token_by_region: [None, None],
+                seen_subagent: HashMap::new(),
+                seen_spawn_calls_min: HashMap::new(),
+                seen_spawn_call_ids: HashSet::new(),
+                seen_spawn_outputs: HashMap::new(),
+            }
+        }
+
+        fn feed_post_trim(&mut self, line: &str) {
+            let idx = self.post_trim_idx;
+            self.post_trim_idx = self.post_trim_idx.saturating_add(1);
+            if line.trim().is_empty() {
+                return;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                return;
+            };
+            let ord = value.get("ordinal").and_then(serde_json::Value::as_u64);
+            let msg_type = value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let Some(payload) = value.get("payload") else {
+                return;
+            };
+
+            if idx < FORK_HEADER_SCAN_LINES && self.header.is_none() && msg_type == "session_meta" {
+                self.header = extract_header_from_session_meta(&value);
+            }
+
+            let can_coalesce =
+                self.post_trim_idx >= FORK_HEADER_SCAN_LINES || self.header.is_some();
+            let self_cut = self
+                .header
+                .as_ref()
+                .and_then(|h| h.inherited_history_pointer.as_ref().map(|(_, c)| *c));
+            let header_confirmed_none = self.post_trim_idx >= FORK_HEADER_SCAN_LINES
+                && self
+                    .header
+                    .as_ref()
+                    .is_none_or(|h| h.inherited_history_pointer.is_none());
+            let region = compact_region(ord, self_cut);
+
+            match msg_type {
+                "session_meta" if !self.header_seen => {
+                    self.header_seen = true;
+                    let parent = codex_parent_thread_id(payload);
+                    self.events.push(CompactEvent {
+                        ordinal: ord,
+                        kind: CompactEventKind::SessionMeta { parent },
+                    });
+                }
+                "event_msg" => {
+                    let payload_type = payload
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if let Some(activity) = codex_subagent_activity_record(payload_type, payload) {
+                        let key = (region, activity.thread_id.to_string());
+                        if !can_coalesce {
+                            self.events.push(CompactEvent {
+                                ordinal: ord,
+                                kind: CompactEventKind::SubagentActivity { thread_id: key.1 },
+                            });
+                        } else {
+                            let dominated = self
+                                .seen_subagent
+                                .get(&key)
+                                .is_some_and(|prev| compact_ord_dominates(*prev, ord));
+                            if !dominated {
+                                let new_min = match self.seen_subagent.get(&key) {
+                                    Some(prev) if compact_ord_dominates(ord, *prev) => ord,
+                                    Some(prev) => *prev,
+                                    None => ord,
+                                };
+                                self.seen_subagent.insert(key.clone(), new_min);
+                                self.events.push(CompactEvent {
+                                    ordinal: ord,
+                                    kind: CompactEventKind::SubagentActivity { thread_id: key.1 },
+                                });
+                            }
+                        }
+                    }
+                    if payload_type == "token_count" {
+                        if let Some(info) = payload.get("info").filter(|info| !info.is_null()) {
+                            let token_info = if let Some(total) = info.get("total_token_usage") {
+                                Some(CompactTokenInfo::Total(codex_usage_counters(total)))
+                            } else {
+                                info.get("last_token_usage")
+                                    .map(|last| CompactTokenInfo::Last(codex_usage_counters(last)))
+                            };
+                            if let Some(token_info) = token_info {
+                                let r_idx = region as usize;
+                                if !can_coalesce {
+                                    self.events.push(CompactEvent {
+                                        ordinal: ord,
+                                        kind: CompactEventKind::TokenCount {
+                                            timestamp: parse_codex_timestamp(&value),
+                                            info: token_info,
+                                        },
+                                    });
+                                } else {
+                                    let dominated = self.last_token_by_region[r_idx]
+                                        .as_ref()
+                                        .is_some_and(|(prev_ord, prev_info)| {
+                                            prev_info == &token_info
+                                                && compact_ord_dominates(*prev_ord, ord)
+                                        });
+                                    if !dominated {
+                                        self.last_token_by_region[r_idx] =
+                                            Some((ord, token_info.clone()));
+                                        self.events.push(CompactEvent {
+                                            ordinal: ord,
+                                            kind: CompactEventKind::TokenCount {
+                                                timestamp: parse_codex_timestamp(&value),
+                                                info: token_info,
+                                            },
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "response_item" => {
+                    let call_id = || {
+                        payload
+                            .get("call_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    };
+                    match payload.get("type").and_then(serde_json::Value::as_str) {
+                        Some("function_call")
+                            if payload.get("name").and_then(serde_json::Value::as_str)
+                                == Some("spawn_agent") =>
+                        {
+                            if let Some(cid) = call_id() {
+                                let key = (region, cid.clone());
+                                if !can_coalesce {
+                                    self.seen_spawn_call_ids.insert(cid.clone());
+                                    self.seen_spawn_outputs
+                                        .retain(|(_, existing_cid, _), _| existing_cid != &cid);
+                                    self.events.push(CompactEvent {
+                                        ordinal: ord,
+                                        kind: CompactEventKind::SpawnAgentCall { call_id: cid },
+                                    });
+                                } else {
+                                    let dominated = self
+                                        .seen_spawn_calls_min
+                                        .get(&key)
+                                        .is_some_and(|prev| compact_ord_dominates(*prev, ord));
+                                    if !dominated {
+                                        let new_min = match self.seen_spawn_calls_min.get(&key) {
+                                            Some(prev) if compact_ord_dominates(ord, *prev) => ord,
+                                            Some(prev) => *prev,
+                                            None => ord,
+                                        };
+                                        self.seen_spawn_calls_min.insert(key, new_min);
+                                        self.seen_spawn_call_ids.insert(cid.clone());
+                                        // Non-dominated kept SpawnAgentCall clears
+                                        // seen_spawn_outputs for `call_id` across BOTH regions.
+                                        self.seen_spawn_outputs
+                                            .retain(|(_, existing_cid, _), _| existing_cid != &cid);
+                                        self.events.push(CompactEvent {
+                                            ordinal: ord,
+                                            kind: CompactEventKind::SpawnAgentCall { call_id: cid },
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        Some("function_call_output") => {
+                            if let Some(cid) = call_id() {
+                                // Exact rule: drop locally unmatched ONLY AFTER header resolution
+                                // (`post_trim_idx >= 4`) confirms `inherited_history_pointer == None`.
+                                if header_confirmed_none && !self.seen_spawn_call_ids.contains(&cid)
+                                {
+                                    return;
+                                }
+                                if let Some(agent_id) = parse_codex_json_output(payload)
+                                    .as_ref()
+                                    .and_then(|output| output.get("agent_id"))
+                                    .and_then(serde_json::Value::as_str)
+                                {
+                                    let key = (region, cid.clone(), agent_id.to_string());
+                                    if !can_coalesce {
+                                        self.events.push(CompactEvent {
+                                            ordinal: ord,
+                                            kind: CompactEventKind::SpawnAgentOutput {
+                                                call_id: key.1,
+                                                agent_id: key.2,
+                                            },
+                                        });
+                                    } else {
+                                        let dominated = self
+                                            .seen_spawn_outputs
+                                            .get(&key)
+                                            .is_some_and(|prev| compact_ord_dominates(*prev, ord));
+                                        if !dominated {
+                                            let new_min = match self.seen_spawn_outputs.get(&key) {
+                                                Some(prev) if compact_ord_dominates(ord, *prev) => {
+                                                    ord
+                                                }
+                                                Some(prev) => *prev,
+                                                None => ord,
+                                            };
+                                            self.seen_spawn_outputs.insert(key.clone(), new_min);
+                                            self.events.push(CompactEvent {
+                                                ordinal: ord,
+                                                kind: CompactEventKind::SpawnAgentOutput {
+                                                    call_id: key.1,
+                                                    agent_id: key.2,
+                                                },
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut builder = Builder::new();
+    let mut header_window: Vec<String> = Vec::with_capacity(FORK_HEADER_SCAN_LINES);
+    let mut trim_resolved = false;
+    let mut trim_spec: Option<(usize, u64)> = None;
+    let mut boundary_found = false;
+    let mut raw_idx: usize = 0;
+
+    #[cfg(not(unix))]
+    let mut hasher_bytes: Option<Vec<u8>> = (meta_before.len() <= 32 * 1024 * 1024)
+        .then(|| Vec::with_capacity(meta_before.len() as usize));
+
+    let mut reader = BufReader::new(file);
+    let mut line_buf = Vec::new();
+    let mut feed_trimmed = |line: &str,
+                            r_idx: usize,
+                            spec: (usize, u64),
+                            window: &[String],
+                            b_found: &mut bool,
+                            b: &mut Builder| {
+        if *b_found {
+            b.feed_post_trim(line);
+            return;
+        }
+        let (_, cut) = spec;
+        if codex_line_ordinal(line).is_none_or(|ord| ord >= cut) {
+            *b_found = true;
+            let (header_idx, _) = spec;
+            if r_idx <= header_idx {
+                for prev in &window[..r_idx] {
+                    b.feed_post_trim(prev);
+                }
+                b.feed_post_trim(line);
+            } else {
+                b.feed_post_trim(&window[header_idx]);
+                b.feed_post_trim(line);
+            }
+        }
+    };
+
+    loop {
+        line_buf.clear();
+        let n = match reader.read_until(b'\n', &mut line_buf) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => break,
+            Err(err) => return Err(err.into()),
+        };
+        if n == 0 {
+            break;
+        }
+        #[cfg(not(unix))]
+        if let Some(ref mut hb) = hasher_bytes {
+            if hb.len().saturating_add(line_buf.len()) <= 32 * 1024 * 1024 {
+                hb.extend_from_slice(&line_buf);
+            } else {
+                hasher_bytes = None;
+            }
+        }
+        while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
+            line_buf.pop();
+        }
+        let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+            break;
+        };
+
+        if !trim_resolved {
+            header_window.push(line_str.to_string());
+            if header_window.len() == FORK_HEADER_SCAN_LINES {
+                trim_resolved = true;
+                trim_spec = extract_trim_spec_from_window(&header_window);
+                match trim_spec {
+                    None => {
+                        for prev in &header_window {
+                            builder.feed_post_trim(prev);
+                        }
+                    }
+                    Some(spec) => {
+                        for (i, prev) in header_window.iter().enumerate() {
+                            if boundary_found {
+                                builder.feed_post_trim(prev);
+                            } else {
+                                let (_, cut) = spec;
+                                if codex_line_ordinal(prev).is_none_or(|ord| ord >= cut) {
+                                    boundary_found = true;
+                                    let (header_idx, _) = spec;
+                                    if i <= header_idx {
+                                        for earlier in &header_window[..=i] {
+                                            builder.feed_post_trim(earlier);
+                                        }
+                                    } else {
+                                        builder.feed_post_trim(&header_window[header_idx]);
+                                        builder.feed_post_trim(prev);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            raw_idx = raw_idx.saturating_add(1);
+            continue;
+        }
+
+        match trim_spec {
+            None => builder.feed_post_trim(line_str),
+            Some(spec) => {
+                feed_trimmed(
+                    line_str,
+                    raw_idx,
+                    spec,
+                    &header_window,
+                    &mut boundary_found,
+                    &mut builder,
+                );
+            }
+        }
+        raw_idx = raw_idx.saturating_add(1);
+    }
+
+    if !trim_resolved {
+        let spec = extract_trim_spec_from_window(&header_window);
+        match spec {
+            None => {
+                for prev in &header_window {
+                    builder.feed_post_trim(prev);
+                }
+            }
+            Some(spec) => {
+                let mut found = false;
+                for (i, prev) in header_window.iter().enumerate() {
+                    if found {
+                        builder.feed_post_trim(prev);
+                    } else {
+                        let (_, cut) = spec;
+                        if codex_line_ordinal(prev).is_none_or(|ord| ord >= cut) {
+                            found = true;
+                            let (header_idx, _) = spec;
+                            if i <= header_idx {
+                                for earlier in &header_window[..=i] {
+                                    builder.feed_post_trim(earlier);
+                                }
+                            } else {
+                                builder.feed_post_trim(&header_window[header_idx]);
+                                builder.feed_post_trim(prev);
+                            }
+                        }
+                    }
+                }
+                if !found {
+                    builder.feed_post_trim(&header_window[spec.0]);
+                }
+            }
+        }
+    } else if trim_spec.is_some() && !boundary_found {
+        if let Some((header_idx, _)) = trim_spec {
+            builder.feed_post_trim(&header_window[header_idx]);
+        }
+    }
+
+    let file_inner = reader.into_inner();
+    #[cfg(unix)]
+    let token = {
+        let before = UnixStatToken::from_metadata(&meta_before);
+        detail_cache::fd_fstat_retry_once(&file_inner, path)
+            .ok()
+            .map(|after| UnixStatToken::from_metadata(&after))
+            .filter(|after| *after == before)
+    };
+    #[cfg(not(unix))]
+    let token = {
+        let meta_after = detail_cache::fd_fstat_retry_once(&file_inner, path).ok();
+        let before_key = (meta_before.len(), meta_before.modified().ok());
+        meta_after.and_then(|after| {
+            let after_key = (after.len(), after.modified().ok());
+            if before_key != after_key {
+                return None;
+            }
+            let bytes = hasher_bytes.as_deref()?;
+            detail_cache::append_only_token_from_bytes(bytes, after.len(), after.modified().ok())
+        })
+    };
+
+    let mut compact = CompactAttributionFile {
+        header: builder.header,
+        events: builder.events,
+        estimated_bytes: 0,
+    };
+    compact.estimated_bytes = estimate_compact_file_bytes(&compact);
+    Ok((compact, token))
+}
+
+/// Replay a spliced chain of compact attribution files (oldest first) into a
+/// [`CodexChildRollout`], mirroring `read_child_rollout` + `rollout_lines_tagged`.
+fn evaluate_compact_chain(
+    root_has_header: bool,
+    root_header_parent: Option<String>,
+    oldest: &CompactAttributionFile,
+    oldest_foreign: bool,
+    continuations: Vec<(&CompactAttributionFile, bool, u64)>,
+) -> CodexChildRollout {
+    let mut assembled: Vec<(Option<u64>, bool, &CompactEventKind)> = oldest
+        .events
+        .iter()
+        .map(|ev| (ev.ordinal, oldest_foreign, &ev.kind))
+        .collect();
+    for (own, own_foreign, cut) in continuations {
+        let mut spliced = Vec::with_capacity(assembled.len() + own.events.len());
+        spliced.extend(
+            assembled
+                .into_iter()
+                .filter(|(ord, _, _)| ord.is_none_or(|o| o < cut)),
+        );
+        spliced.extend(
+            own.events
+                .iter()
+                .filter(|ev| ev.ordinal.is_none_or(|o| o >= cut))
+                .map(|ev| (ev.ordinal, own_foreign, &ev.kind)),
+        );
+        assembled = spliced;
+    }
+
+    let mut read = CodexChildRollout::default();
+    let mut meter = CodexRoundMeter::default();
+    let mut header_seen = root_has_header;
+    read.parent = root_header_parent;
+    let mut spawn_calls: HashSet<&str> = HashSet::new();
+
+    for (_, inherited, kind) in assembled {
+        match kind {
+            CompactEventKind::SessionMeta { parent } if !header_seen => {
+                header_seen = true;
+                read.parent = parent.clone();
+            }
+            CompactEventKind::SubagentActivity { thread_id } if !inherited => {
+                read.spawned.insert(thread_id.clone());
+            }
+            CompactEventKind::TokenCount { timestamp, info } => {
+                let round = meter.round_from_compact(info);
+                if !inherited && !codex_usage_is_zero(&round) {
+                    read.rounds.push((*timestamp, round));
+                }
+            }
+            CompactEventKind::SpawnAgentCall { call_id } if !inherited => {
+                spawn_calls.insert(call_id.as_str());
+            }
+            CompactEventKind::SpawnAgentOutput { call_id, agent_id }
+                if !inherited && spawn_calls.contains(call_id.as_str()) =>
+            {
+                read.spawned.insert(agent_id.clone());
+            }
+            _ => {}
+        }
+    }
+    read
+}
+
+#[cfg(unix)]
+struct UnixCachedChildSnapshot {
+    child_stat: Option<UnixStatToken>,
+    resolved_ancestors: Vec<(String, PathBuf, Option<UnixStatToken>)>,
+    unresolved_ancestors: Vec<String>,
+    rollout: std::sync::Arc<CodexChildRollout>,
+}
+
+#[cfg(unix)]
+struct UnixChildCacheEntry {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    baseline_parent: Option<String>,
+    baseline_spawned: BTreeSet<String>,
+    snapshot: std::sync::Arc<UnixCachedChildSnapshot>,
+}
+
+#[cfg(unix)]
+const UNIX_CHILD_CACHE_MAX_ENTRIES: usize = 4096;
+#[cfg(unix)]
+const UNIX_REPAIR_OVERFLOW_MAX_ENTRIES: usize = 256;
+
+#[cfg(unix)]
+fn unix_child_cache() -> &'static Mutex<HashMap<PathBuf, UnixChildCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, UnixChildCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+#[cfg(unix)]
+fn unix_repair_overflow_cache() -> &'static Mutex<HashMap<PathBuf, std::sync::Arc<UnixCachedChildSnapshot>>> {
+    static OVERFLOW: OnceLock<Mutex<HashMap<PathBuf, std::sync::Arc<UnixCachedChildSnapshot>>>> =
+        OnceLock::new();
+    OVERFLOW.get_or_init(Default::default)
+}
+
+#[cfg(unix)]
+enum PhaseAEdgeOutcome {
+    CacheHit {
+        parent: String,
+        child: String,
+        path: PathBuf,
+        snapshot: std::sync::Arc<UnixCachedChildSnapshot>,
+        live_child_stat: Option<UnixStatToken>,
+    },
+    Parsed {
+        parent: String,
+        child: String,
+        path: PathBuf,
+        rollout: std::sync::Arc<CodexChildRollout>,
+    },
+    FailedMandatory {
+        parent: String,
+        child: String,
+        path: PathBuf,
+    },
+}
+
+#[cfg(unix)]
+type CompactFileLru = detail_cache::ByteBoundedLru<
+    PathBuf,
+    (Option<UnixStatToken>, std::sync::Arc<CompactAttributionFile>),
+>;
+
+#[cfg(unix)]
+struct CodexFinalStatsContext {
+    inherited_counter: bool,
+    latest_total_usage: Option<TurnUsage>,
+    latest_total_tokens: Option<u64>,
+    recorded_round_usage: TurnUsage,
+    context_window_used_tokens: Option<u64>,
+    context_window_max_tokens: Option<u64>,
+}
+
+#[cfg(unix)]
+struct DeferredAttributionPhaseB {
+    outcomes: Vec<PhaseAEdgeOutcome>,
+    pre_assistant_slots: Vec<(String, DateTime<Utc>)>,
+    current: HashMap<String, ((String, String), PathBuf)>,
+    by_rollout_id: Option<HashMap<String, PathBuf>>,
+    thread_id: String,
+    stats: CodexFinalStatsContext,
 }
 
 /// Whether `lines` (from a rollout's own records, excluding inherited parent
@@ -474,13 +1374,14 @@ impl CodexParser {
     /// be read from the file name.
     fn rollout_lines_tagged(&self, path: &Path) -> Result<Vec<(String, bool)>, ParseError> {
         let own = read_own_rollout_lines(path)?;
-        self.rollout_lines_tagged_with_initial(path, own)
+        self.rollout_lines_tagged_with_initial(path, own, None)
     }
 
     fn rollout_lines_tagged_with_initial(
         &self,
         path: &Path,
         mut lines: Vec<String>,
+        snapshot: Option<&RolloutSnapshot>,
     ) -> Result<Vec<(String, bool)>, ParseError> {
         let own_thread = RolloutFileName::parse(path).map(|name| name.thread_id.to_string());
         let foreign = |file: &Path| match (&own_thread, RolloutFileName::parse(file)) {
@@ -505,7 +1406,11 @@ impl CodexParser {
                 );
                 break;
             }
-            let Some(base_path) = self.find_rollout_by_rollout_id(&base_id) else {
+            let base_path = match snapshot {
+                Some(snap) => snap.by_rollout_id.get(&base_id).cloned(),
+                None => self.find_rollout_by_rollout_id(&base_id),
+            };
+            let Some(base_path) = base_path else {
                 tracing::debug!(target: "codeg_lib::parsers::codex",
                     rollout_id = %base_id,
                     "[codex] rollout inherits from a rollout with no file here"
@@ -585,14 +1490,7 @@ impl CodexParser {
     }
 
     /// The rollout a thread currently uses.
-    ///
-    /// Usually its only one. `thread/revert` moves a thread onto a new rollout
-    /// under the same thread id and leaves the old file in place, so the id
-    /// matches several files and traversal order would decide — on NTFS, whose
-    /// listings are name-sorted, always in favour of the stale original. codex
-    /// records the switch in its SQLite state; codeg reads only the rollouts, so
-    /// this is codex's own rule for when that state is unavailable: the newest
-    /// file.
+    #[allow(dead_code)]
     fn find_current_rollout(&self, thread_id: &str) -> Option<PathBuf> {
         self.rollout_paths()
             .filter_map(|path| {
@@ -606,27 +1504,7 @@ impl CodexParser {
     }
 
     /// Fold what this thread's sub-agents spent into its turns.
-    ///
-    /// A codex sub-agent (`spawn_agent`) runs as a thread of its own with a
-    /// rollout of its own, which declares this thread as its parent and is
-    /// never a conversation — import refuses anything with a parent — so its
-    /// spend was counted nowhere: a real session that delegated to three
-    /// workers recorded 111.5M tokens while the workers spent another 79M.
-    ///
-    /// `spawned` is every thread id this thread's own records name as one it
-    /// spawned. Each is read from its current rollout, but only if that
-    /// rollout's header names THIS thread as its parent — an id from a copied
-    /// history, or one that resolves elsewhere, contributes nothing. A child's
-    /// counter is its own: the parent history codex seeds it with carries no
-    /// `token_count` (none of 66 on-disk sub-agent rollouts has one before its
-    /// `subagent_history_start_ordinal`, and every child's counter starts
-    /// fresh), and [`Self::rollout_lines_tagged`] drops that seed regardless.
-    /// The workers a child spawned are followed the same way, each thread
-    /// read at most once.
-    ///
-    /// Every round lands on the assistant turn current at its own timestamp,
-    /// so a worker that keeps going while the parent moves on is billed
-    /// beside the parent's work at the time, and on the right day.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn attribute_subagent_usage(
         &self,
         turns: &mut [MessageTurn],
@@ -636,8 +1514,6 @@ impl CodexParser {
         if spawned.is_empty() {
             return;
         }
-        // One walk names every thread's current rollout, however many
-        // generations the lookups below go.
         let mut current: HashMap<String, ((String, String), PathBuf)> = HashMap::new();
         for path in self.rollout_paths() {
             let Some(name) = RolloutFileName::parse(&path) else {
@@ -665,12 +1541,14 @@ impl CodexParser {
             let Some((_, path)) = current.get(&child) else {
                 continue;
             };
+            #[cfg(unix)]
             let Some(rollout) = self.child_rollout(path) else {
                 continue;
             };
-            // Seen only once accepted: a legacy child that replays its parent
-            // inline names its siblings too, and that copied edge — rejected
-            // here — must not shadow the real one still waiting in the list.
+            #[cfg(not(unix))]
+            let Some(rollout) = self.read_child_rollout(path).ok().map(std::sync::Arc::new) else {
+                continue;
+            };
             if rollout.parent.as_deref() != Some(parent.as_str()) {
                 continue;
             }
@@ -687,48 +1565,745 @@ impl CodexParser {
         }
     }
 
-    /// [`read_child_rollout`] for `path`, from a cache that holds while the
-    /// file's length and modification time do: the session viewer re-reads a
-    /// running parent every couple of seconds, and a busy worker's rollout runs
-    /// to tens of megabytes.
-    fn child_rollout(&self, path: &Path) -> Option<std::sync::Arc<CodexChildRollout>> {
-        type Cache = HashMap<
-            PathBuf,
-            (
-                u64,
-                Option<std::time::SystemTime>,
-                std::sync::Arc<CodexChildRollout>,
-            ),
-        >;
-        static CACHE: OnceLock<std::sync::Mutex<Cache>> = OnceLock::new();
-        /// Plenty for every sub-agent a machine keeps; past it the cache just
-        /// starts over rather than track recency.
-        const MAX_ENTRIES: usize = 4096;
+    #[cfg(unix)]
+    fn read_child_rollout_unix_snapshot(
+        &self,
+        path: &Path,
+        by_rollout_id: Option<&HashMap<String, PathBuf>>,
+        mut compact_lru: Option<&mut CompactFileLru>,
+        mut failed_paths: Option<&mut HashSet<PathBuf>>,
+        reader_tag: detail_cache::ReaderTag,
+    ) -> Result<std::sync::Arc<UnixCachedChildSnapshot>, ParseError> {
+        let load_file = |file_path: &Path,
+                         lru: &mut Option<&mut CompactFileLru>,
+                         failed: &mut Option<&mut HashSet<PathBuf>>|
+         -> Result<(std::sync::Arc<CompactAttributionFile>, Option<UnixStatToken>), ParseError> {
+            if let Some(ref mut f) = failed {
+                if f.contains(file_path) {
+                    return Err(ParseError::Io(std::io::Error::other(
+                        "previous repair failed in this call",
+                    )));
+                }
+            }
+            if let Some(ref mut cache) = lru {
+                if let Some((cached_stat, cached_file)) = cache.get_cloned(file_path) {
+                    if cached_stat.is_some()
+                        && read_unix_stat_retry_once(file_path) == cached_stat
+                    {
+                        return Ok((cached_file, cached_stat));
+                    }
+                    cache.remove(file_path);
+                }
+            }
+            let read_res = detail_cache::with_reader_tag(reader_tag, || {
+                read_compact_attribution_file(file_path)
+            });
+            match read_res {
+                Ok((compact, stat)) => {
+                    let est = compact.estimated_bytes;
+                    let arc = std::sync::Arc::new(compact);
+                    if let Some(ref mut cache) = lru {
+                        if stat.is_some() {
+                            cache.insert(file_path.to_path_buf(), (stat, arc.clone()), est);
+                        }
+                    }
+                    Ok((arc, stat))
+                }
+                Err(err) => {
+                    if let Some(ref mut f) = failed {
+                        f.insert(file_path.to_path_buf());
+                    }
+                    Err(err)
+                }
+            }
+        };
 
-        let meta = fs::metadata(path).ok()?;
-        let token = (meta.len(), meta.modified().ok());
-        let cache = CACHE.get_or_init(Default::default);
-        if let Ok(guard) = cache.lock() {
-            if let Some((len, modified, hit)) = guard.get(path) {
-                if (*len, *modified) == token {
-                    return Some(hit.clone());
+        let own_thread = RolloutFileName::parse(path).map(|name| name.thread_id.to_string());
+        let foreign = |file: &Path| match (&own_thread, RolloutFileName::parse(file)) {
+            (Some(own), Some(name)) => name.thread_id != own,
+            _ => false,
+        };
+
+        let (root_file, child_stat) = load_file(path, &mut compact_lru, &mut failed_paths)?;
+        let root_has_header = root_file.header.is_some();
+        let root_header_parent = root_file.header.as_ref().and_then(|h| h.parent.clone());
+
+        let mut current_file = root_file;
+        let mut current_foreign = false;
+        let mut continuations: Vec<(std::sync::Arc<CompactAttributionFile>, bool, u64)> =
+            Vec::new();
+        let mut resolved_ancestors: Vec<(String, PathBuf, Option<UnixStatToken>)> = Vec::new();
+        let mut unresolved_ancestors: Vec<String> = Vec::new();
+        let mut visited: HashSet<String> = RolloutFileName::parse(path)
+            .map(|name| name.rollout_id.to_string())
+            .into_iter()
+            .collect();
+
+        while let Some((base_id, cut)) = current_file
+            .header
+            .as_ref()
+            .and_then(|h| h.inherited_history_pointer.clone())
+        {
+            if !visited.insert(base_id.clone()) {
+                break;
+            }
+            let base_path = match by_rollout_id {
+                Some(map) => map.get(&base_id).cloned(),
+                None => self.find_rollout_by_rollout_id(&base_id),
+            };
+            let Some(base_path) = base_path else {
+                unresolved_ancestors.push(base_id);
+                break;
+            };
+            let (base_file, base_stat) =
+                load_file(&base_path, &mut compact_lru, &mut failed_paths)?;
+            resolved_ancestors.push((base_id, base_path.clone(), base_stat));
+            let base_foreign = foreign(&base_path);
+            let prev = std::mem::replace(&mut current_file, base_file);
+            let prev_foreign = std::mem::replace(&mut current_foreign, base_foreign);
+            continuations.push((prev, prev_foreign, cut));
+        }
+
+        continuations.reverse();
+        let cont_refs: Vec<(&CompactAttributionFile, bool, u64)> = continuations
+            .iter()
+            .map(|(f, is_f, cut)| (f.as_ref(), *is_f, *cut))
+            .collect();
+        let rollout = std::sync::Arc::new(evaluate_compact_chain(
+            root_has_header,
+            root_header_parent,
+            current_file.as_ref(),
+            current_foreign,
+            cont_refs,
+        ));
+        Ok(std::sync::Arc::new(UnixCachedChildSnapshot {
+            child_stat,
+            resolved_ancestors,
+            unresolved_ancestors,
+            rollout,
+        }))
+    }
+
+    #[cfg(unix)]
+    fn attribution_phase_a_unix(
+        &self,
+        thread_id: &str,
+        spawned: BTreeSet<String>,
+        snapshot: Option<&RolloutSnapshot>,
+        pre_assistant_slots: Vec<(String, DateTime<Utc>)>,
+        stats: CodexFinalStatsContext,
+    ) -> Option<DeferredAttributionPhaseB> {
+        if spawned.is_empty() {
+            return None;
+        }
+        let current = match snapshot {
+            Some(snap) => snap.current_first_max.clone(),
+            None => {
+                let mut map: HashMap<String, ((String, String), PathBuf)> = HashMap::new();
+                for path in self.rollout_paths() {
+                    let Some(name) = RolloutFileName::parse(&path) else {
+                        continue;
+                    };
+                    let recency = (name.timestamp.to_string(), name.rollout_id.to_string());
+                    let thread = name.thread_id.to_string();
+                    match map.get(&thread) {
+                        Some((best, _)) if *best >= recency => {}
+                        _ => {
+                            map.insert(thread, (recency, path));
+                        }
+                    }
+                }
+                map
+            }
+        };
+        let by_rollout_id = snapshot.map(|s| s.by_rollout_id.clone());
+
+        let mut outcomes: Vec<PhaseAEdgeOutcome> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::from([thread_id.to_string()]);
+        let mut pending: Vec<(String, String)> = spawned
+            .into_iter()
+            .map(|child| (thread_id.to_string(), child))
+            .collect();
+
+        while let Some((parent, child)) = pending.pop() {
+            if seen.contains(&child) {
+                continue;
+            }
+            let Some((_, path)) = current.get(&child) else {
+                continue;
+            };
+            let live_meta = match detail_cache::hook_path_metadata(path) {
+                Ok(m) => Some(m),
+                Err(_) => detail_cache::hook_path_metadata(path).ok(),
+            };
+            let live_token = live_meta
+                .as_ref()
+                .map(|m| (m.len(), m.modified().ok()));
+            let live_child_stat = live_meta
+                .as_ref()
+                .filter(|m| m.file_type().is_file())
+                .map(UnixStatToken::from_metadata);
+
+            let cache_hit = live_token.and_then(|token| {
+                let guard = unix_child_cache().lock().ok()?;
+                let entry = guard.get(path)?;
+                if (entry.len, entry.modified) == token {
+                    Some((
+                        entry.baseline_parent.clone(),
+                        entry.baseline_spawned.clone(),
+                        entry.snapshot.clone(),
+                    ))
+                } else {
+                    None
+                }
+            });
+
+            if let Some((baseline_parent, baseline_spawned, snap)) = cache_hit {
+                outcomes.push(PhaseAEdgeOutcome::CacheHit {
+                    parent: parent.clone(),
+                    child: child.clone(),
+                    path: path.clone(),
+                    snapshot: snap,
+                    live_child_stat,
+                });
+                if baseline_parent.as_deref() == Some(parent.as_str()) {
+                    seen.insert(child.clone());
+                    pending.extend(
+                        baseline_spawned
+                            .into_iter()
+                            .map(|grandchild| (child.clone(), grandchild)),
+                    );
+                }
+                continue;
+            }
+
+            let read_res = self.read_child_rollout_unix_snapshot(
+                path,
+                by_rollout_id.as_ref(),
+                None,
+                None,
+                detail_cache::ReaderTag::AttributionPhaseA,
+            );
+            match read_res {
+                Ok(snap) => {
+                    if let Some(token) = live_token {
+                        if let Ok(mut guard) = unix_child_cache().lock() {
+                            if guard.len() >= UNIX_CHILD_CACHE_MAX_ENTRIES {
+                                guard.clear();
+                            }
+                            guard.insert(
+                                path.clone(),
+                                UnixChildCacheEntry {
+                                    len: token.0,
+                                    modified: token.1,
+                                    baseline_parent: snap.rollout.parent.clone(),
+                                    baseline_spawned: snap.rollout.spawned.clone(),
+                                    snapshot: snap.clone(),
+                                },
+                            );
+                        }
+                    }
+                    let rollout = snap.rollout.clone();
+                    outcomes.push(PhaseAEdgeOutcome::Parsed {
+                        parent: parent.clone(),
+                        child: child.clone(),
+                        path: path.clone(),
+                        rollout: rollout.clone(),
+                    });
+                    if rollout.parent.as_deref() == Some(parent.as_str()) {
+                        seen.insert(child.clone());
+                        pending.extend(
+                            rollout
+                                .spawned
+                                .iter()
+                                .map(|grandchild| (child.clone(), grandchild.clone())),
+                        );
+                    }
+                }
+                Err(_) => {
+                    outcomes.push(PhaseAEdgeOutcome::FailedMandatory {
+                        parent,
+                        child,
+                        path: path.clone(),
+                    });
                 }
             }
         }
-        let read = std::sync::Arc::new(self.read_child_rollout(path).ok()?);
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= MAX_ENTRIES {
+
+        Some(DeferredAttributionPhaseB {
+            outcomes,
+            pre_assistant_slots,
+            current,
+            by_rollout_id,
+            thread_id: thread_id.to_string(),
+            stats,
+        })
+    }
+
+    #[cfg(unix)]
+    fn finish_deferred_phase_b(
+        &self,
+        detail: &mut ConversationDetail,
+        phase_b: DeferredAttributionPhaseB,
+    ) {
+        let mut compact_lru: CompactFileLru =
+            detail_cache::ByteBoundedLru::new(4096, 16 * 1024 * 1024, 16 * 1024 * 1024);
+        let mut failed_paths: HashSet<PathBuf> = HashSet::new();
+
+        let snapshot_is_fresh = |snap: &UnixCachedChildSnapshot,
+                                 live_child_stat: Option<UnixStatToken>|
+         -> bool {
+            if snap.child_stat.is_none() || snap.child_stat != live_child_stat {
+                return false;
+            }
+            let Some(ref by_id) = phase_b.by_rollout_id else {
+                return false;
+            };
+            if snap
+                .unresolved_ancestors
+                .iter()
+                .any(|id| by_id.contains_key(id))
+            {
+                return false;
+            }
+            for (base_id, resolved_path, expected_stat) in &snap.resolved_ancestors {
+                if expected_stat.is_none() {
+                    return false;
+                }
+                if by_id.get(base_id) != Some(resolved_path) {
+                    return false;
+                }
+                if read_unix_stat_retry_once(resolved_path) != *expected_stat {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let store_repaired =
+            |path: &Path, new_snap: &std::sync::Arc<UnixCachedChildSnapshot>| {
+                let mut updated_in_place = false;
+                if let Ok(mut guard) = unix_child_cache().lock() {
+                    if let Some(entry) = guard.get_mut(path) {
+                        // Keep `baseline_parent` and `baseline_spawned` immutable.
+                        entry.snapshot = new_snap.clone();
+                        updated_in_place = true;
+                    }
+                }
+                if !updated_in_place {
+                    if let Ok(mut overflow) = unix_repair_overflow_cache().lock() {
+                        if overflow.len() >= UNIX_REPAIR_OVERFLOW_MAX_ENTRIES {
+                            overflow.clear();
+                        }
+                        overflow.insert(path.to_path_buf(), new_snap.clone());
+                    }
+                }
+            };
+
+        let mut attr_seen: HashSet<String> = HashSet::from([phase_b.thread_id.clone()]);
+        let mut attr_pending: Vec<(String, String)> = Vec::new();
+        let mut rounds_to_apply: Vec<(Option<DateTime<Utc>>, TurnUsage)> = Vec::new();
+
+        for outcome in phase_b.outcomes {
+            match outcome {
+                PhaseAEdgeOutcome::FailedMandatory { .. } => {}
+                PhaseAEdgeOutcome::Parsed {
+                    parent,
+                    child,
+                    rollout,
+                    ..
+                } => {
+                    if attr_seen.contains(&child) {
+                        continue;
+                    }
+                    if rollout.parent.as_deref() != Some(parent.as_str()) {
+                        continue;
+                    }
+                    attr_seen.insert(child.clone());
+                    rounds_to_apply.extend(rollout.rounds.iter().cloned());
+                    attr_pending.extend(
+                        rollout
+                            .spawned
+                            .iter()
+                            .map(|grandchild| (child.clone(), grandchild.clone())),
+                    );
+                }
+                PhaseAEdgeOutcome::CacheHit {
+                    parent,
+                    child,
+                    path,
+                    snapshot,
+                    live_child_stat,
+                } => {
+                    if attr_seen.contains(&child) {
+                        continue;
+                    }
+                    let current_rollout = if snapshot_is_fresh(&snapshot, live_child_stat) {
+                        snapshot.rollout.clone()
+                    } else {
+                        match self.read_child_rollout_unix_snapshot(
+                            &path,
+                            phase_b.by_rollout_id.as_ref(),
+                            Some(&mut compact_lru),
+                            Some(&mut failed_paths),
+                            detail_cache::ReaderTag::AttributionPhaseB,
+                        ) {
+                            Ok(repaired) => {
+                                store_repaired(&path, &repaired);
+                                repaired.rollout.clone()
+                            }
+                            Err(_) => continue,
+                        }
+                    };
+                    if current_rollout.parent.as_deref() != Some(parent.as_str()) {
+                        continue;
+                    }
+                    attr_seen.insert(child.clone());
+                    rounds_to_apply.extend(current_rollout.rounds.iter().cloned());
+                    attr_pending.extend(
+                        current_rollout
+                            .spawned
+                            .iter()
+                            .map(|grandchild| (child.clone(), grandchild.clone())),
+                    );
+                }
+            }
+        }
+
+        // Drain any newly discovered grandchildren surfaced by repaired snapshots.
+        while let Some((parent, child)) = attr_pending.pop() {
+            if attr_seen.contains(&child) {
+                continue;
+            }
+            let Some((_, path)) = phase_b.current.get(&child) else {
+                continue;
+            };
+            let live_stat = read_unix_stat_retry_once(path);
+            let cached = unix_repair_overflow_cache()
+                .lock()
+                .ok()
+                .and_then(|g| g.get(path).cloned())
+                .or_else(|| {
+                    unix_child_cache()
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.get(path).map(|e| e.snapshot.clone()))
+                });
+            let current_rollout = match cached {
+                Some(snap) if snapshot_is_fresh(&snap, live_stat) => snap.rollout.clone(),
+                _ => match self.read_child_rollout_unix_snapshot(
+                    path,
+                    phase_b.by_rollout_id.as_ref(),
+                    Some(&mut compact_lru),
+                    Some(&mut failed_paths),
+                    detail_cache::ReaderTag::AttributionPhaseB,
+                ) {
+                    Ok(repaired) => {
+                        store_repaired(path, &repaired);
+                        repaired.rollout.clone()
+                    }
+                    Err(_) => continue,
+                },
+            };
+            if current_rollout.parent.as_deref() != Some(parent.as_str()) {
+                continue;
+            }
+            attr_seen.insert(child.clone());
+            rounds_to_apply.extend(current_rollout.rounds.iter().cloned());
+            attr_pending.extend(
+                current_rollout
+                    .spawned
+                    .iter()
+                    .map(|grandchild| (child.clone(), grandchild.clone())),
+            );
+        }
+
+        // Map each round via pre-relocation assistant slots -> target turn id -> post-relocation turns.
+        let slots = &phase_b.pre_assistant_slots;
+        for (at, extra) in rounds_to_apply {
+            let target_slot = match at {
+                Some(at) => slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, ts))| *ts <= at)
+                    .max_by_key(|(i, (_, ts))| (*ts, *i))
+                    .or_else(|| {
+                        slots
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, ts))| *ts > at)
+                            .min_by_key(|(i, (_, ts))| (*ts, *i))
+                    })
+                    .map(|(i, _)| i),
+                None => slots.len().checked_sub(1),
+            };
+            let Some((target_id, _)) = target_slot.and_then(|i| slots.get(i)) else {
+                continue;
+            };
+            if let Some(turn) = detail.turns.iter_mut().find(|t| t.id == *target_id) {
+                turn.usage = Some(match turn.usage.take() {
+                    Some(own) => codex_usage_add(&own, &extra),
+                    None => extra,
+                });
+            }
+        }
+
+        let mut session_stats = super::compute_session_stats(&detail.turns);
+        let mut latest_total_usage = phase_b.stats.latest_total_usage;
+        let mut latest_total_tokens = phase_b.stats.latest_total_tokens;
+        if phase_b.stats.inherited_counter {
+            let turns_carry_usage = session_stats
+                .as_ref()
+                .is_some_and(|stats| stats.total_usage.is_some());
+            latest_total_usage = (!turns_carry_usage
+                && !codex_usage_is_zero(&phase_b.stats.recorded_round_usage))
+            .then(|| phase_b.stats.recorded_round_usage.clone());
+            latest_total_tokens = latest_total_usage.as_ref().map(|u| {
+                u.input_tokens
+                    .saturating_add(u.output_tokens)
+                    .saturating_add(u.cache_creation_input_tokens)
+                    .saturating_add(u.cache_read_input_tokens)
+            });
+        }
+        session_stats =
+            merge_codex_total_usage_stats(session_stats, latest_total_usage, latest_total_tokens);
+        session_stats = merge_codex_context_window_stats(
+            session_stats,
+            phase_b.stats.context_window_used_tokens,
+            phase_b.stats.context_window_max_tokens,
+        );
+        detail.session_stats = session_stats;
+    }
+
+    #[cfg(not(unix))]
+    fn attribute_subagent_usage_tracked_win(
+        &self,
+        turns: &mut [MessageTurn],
+        thread_id: &str,
+        spawned: BTreeSet<String>,
+        snapshot: Option<&RolloutSnapshot>,
+        tracker: &mut CodexWinAttributionTracker,
+    ) {
+        if spawned.is_empty() {
+            return;
+        }
+        let current = match snapshot {
+            Some(snap) => snap.current_first_max.clone(),
+            None => {
+                let mut map: HashMap<String, ((String, String), PathBuf)> = HashMap::new();
+                for path in self.rollout_paths() {
+                    let Some(name) = RolloutFileName::parse(&path) else {
+                        continue;
+                    };
+                    let recency = (name.timestamp.to_string(), name.rollout_id.to_string());
+                    let thread = name.thread_id.to_string();
+                    match map.get(&thread) {
+                        Some((best, _)) if *best >= recency => {}
+                        _ => {
+                            map.insert(thread, (recency, path));
+                        }
+                    }
+                }
+                map
+            }
+        };
+        let by_rollout_id = snapshot.map(|s| &s.by_rollout_id);
+        let mut seen: HashSet<String> = HashSet::from([thread_id.to_string()]);
+        let mut pending: Vec<(String, String)> = spawned
+            .into_iter()
+            .map(|child| (thread_id.to_string(), child))
+            .collect();
+        while let Some((parent, child)) = pending.pop() {
+            if seen.contains(&child) {
+                continue;
+            }
+            let Some((_, path)) = current.get(&child) else {
+                tracker.consulted_children.push((
+                    child,
+                    None,
+                    detail_cache::DependencyState::Absent,
+                ));
+                continue;
+            };
+            match self.read_child_rollout_tracked_win(path, by_rollout_id) {
+                Ok(WinChildRolloutRead {
+                    rollout,
+                    token_state,
+                    ancestor_deps,
+                    has_unresolved,
+                }) => {
+                    tracker.consulted_children.push((
+                        child.clone(),
+                        Some(path.clone()),
+                        token_state,
+                    ));
+                    for (base_id, base_path, dep_state) in ancestor_deps {
+                        if dep_state.is_unverifiable() {
+                            tracker.deps_complete = false;
+                        }
+                        tracker
+                            .consulted_child_ancestors
+                            .push((base_id, base_path, dep_state));
+                    }
+                    if has_unresolved {
+                        tracker.deps_complete = false;
+                    }
+                    if rollout.parent.as_deref() != Some(parent.as_str()) {
+                        continue;
+                    }
+                    seen.insert(child.clone());
+                    for (at, usage) in &rollout.rounds {
+                        super::add_usage_to_turn_current_at(turns, *at, usage);
+                    }
+                    pending.extend(
+                        rollout
+                            .spawned
+                            .iter()
+                            .map(|grandchild| (child.clone(), grandchild.clone())),
+                    );
+                }
+                Err(_) => {
+                    tracker.deps_complete = false;
+                    tracker.consulted_children.push((
+                        child,
+                        Some(path.clone()),
+                        detail_cache::DependencyState::Unverifiable,
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn read_child_rollout_tracked_win(
+        &self,
+        path: &Path,
+        by_rollout_id: Option<&HashMap<String, PathBuf>>,
+    ) -> Result<WinChildRolloutRead, ParseError> {
+        let own_thread = RolloutFileName::parse(path).map(|name| name.thread_id.to_string());
+        let foreign = |file: &Path| match (&own_thread, RolloutFileName::parse(file)) {
+            (Some(own), Some(name)) => name.thread_id != own,
+            _ => false,
+        };
+        let (root_file, root_tok) =
+            detail_cache::with_reader_tag(detail_cache::ReaderTag::AttributionPhaseA, || {
+                read_compact_attribution_file(path)
+            })?;
+        let token_state = match root_tok {
+            Some(tok) => detail_cache::DependencyState::Verified(tok),
+            None => detail_cache::DependencyState::Unverifiable,
+        };
+        let root_has_header = root_file.header.is_some();
+        let root_header_parent = root_file.header.as_ref().and_then(|h| h.parent.clone());
+
+        let mut current_file = root_file;
+        let mut current_foreign = false;
+        let mut continuations: Vec<(CompactAttributionFile, bool, u64)> = Vec::new();
+        let mut ancestor_deps = Vec::new();
+        let mut has_unresolved = false;
+        let mut visited: HashSet<String> = RolloutFileName::parse(path)
+            .map(|name| name.rollout_id.to_string())
+            .into_iter()
+            .collect();
+
+        while let Some((base_id, cut)) = current_file
+            .header
+            .as_ref()
+            .and_then(|h| h.inherited_history_pointer.clone())
+        {
+            if !visited.insert(base_id.clone()) {
+                break;
+            }
+            let base_path = match by_rollout_id {
+                Some(map) => map.get(&base_id).cloned(),
+                None => self.find_rollout_by_rollout_id(&base_id),
+            };
+            let Some(base_path) = base_path else {
+                has_unresolved = true;
+                ancestor_deps.push((base_id, None, detail_cache::DependencyState::Absent));
+                break;
+            };
+            let (base_file, base_tok) =
+                detail_cache::with_reader_tag(detail_cache::ReaderTag::AttributionPhaseA, || {
+                    read_compact_attribution_file(&base_path)
+                })?;
+            let base_state = match base_tok {
+                Some(tok) => detail_cache::DependencyState::Verified(tok),
+                None => detail_cache::DependencyState::Unverifiable,
+            };
+            ancestor_deps.push((base_id, Some(base_path.clone()), base_state));
+            let base_foreign = foreign(&base_path);
+            let prev = std::mem::replace(&mut current_file, base_file);
+            let prev_foreign = std::mem::replace(&mut current_foreign, base_foreign);
+            continuations.push((prev, prev_foreign, cut));
+        }
+
+        continuations.reverse();
+        let cont_refs: Vec<(&CompactAttributionFile, bool, u64)> = continuations
+            .iter()
+            .map(|(f, is_f, cut)| (f, *is_f, *cut))
+            .collect();
+        let rollout = evaluate_compact_chain(
+            root_has_header,
+            root_header_parent,
+            &current_file,
+            current_foreign,
+            cont_refs,
+        );
+        Ok(WinChildRolloutRead {
+            rollout,
+            token_state,
+            ancestor_deps,
+            has_unresolved,
+        })
+    }
+
+    /// [`read_child_rollout`] for `path`, from a Unix-only cache that holds
+    /// while the file's length and modification time do.
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    fn child_rollout(&self, path: &Path) -> Option<std::sync::Arc<CodexChildRollout>> {
+        let meta = detail_cache::hook_path_metadata(path).ok()?;
+        let token = (meta.len(), meta.modified().ok());
+        if let Ok(guard) = unix_child_cache().lock() {
+            if let Some(entry) = guard.get(path) {
+                if (entry.len, entry.modified) == token {
+                    return Some(entry.snapshot.rollout.clone());
+                }
+            }
+        }
+        let snap = self
+            .read_child_rollout_unix_snapshot(
+                path,
+                None,
+                None,
+                None,
+                detail_cache::ReaderTag::AttributionPhaseA,
+            )
+            .ok()?;
+        if let Ok(mut guard) = unix_child_cache().lock() {
+            if guard.len() >= UNIX_CHILD_CACHE_MAX_ENTRIES {
                 guard.clear();
             }
-            guard.insert(path.to_path_buf(), (token.0, token.1, read.clone()));
+            guard.insert(
+                path.to_path_buf(),
+                UnixChildCacheEntry {
+                    len: token.0,
+                    modified: token.1,
+                    baseline_parent: snap.rollout.parent.clone(),
+                    baseline_spawned: snap.rollout.spawned.clone(),
+                    snapshot: snap.clone(),
+                },
+            );
         }
-        Some(read)
+        Some(snap.rollout.clone())
     }
 
     /// What a sub-agent's rollout contributes to its parent's accounting: the
     /// parent its header declares, what each of its own round-trips spent
     /// (metered exactly as a thread's own, see [`CodexRoundMeter`]), and the
     /// threads it spawned in turn.
+    #[cfg_attr(unix, allow(dead_code))]
     fn read_child_rollout(&self, path: &Path) -> Result<CodexChildRollout, ParseError> {
         let mut read = CodexChildRollout::default();
         let mut meter = CodexRoundMeter::default();
@@ -805,36 +2380,130 @@ impl CodexParser {
     /// fallback source, so a missing/unreadable index or a malformed line is
     /// deliberately ignored. Later non-empty records for the same session win.
     pub fn load_thread_name_index(&self) -> HashMap<String, String> {
-        let mut titles = HashMap::new();
         let Some(home_dir) = self.base_dir.parent() else {
-            return titles;
+            return HashMap::new();
         };
-        let Ok(file) = fs::File::open(home_dir.join("session_index.jsonl")) else {
-            return titles;
+        let index_path = home_dir.join("session_index.jsonl");
+
+        let parse_index_bytes = |bytes: &[u8]| -> HashMap<String, String> {
+            let mut titles = HashMap::new();
+            for line in BufReader::new(std::io::Cursor::new(bytes)).lines() {
+                let line = match line {
+                    Ok(line) => line,
+                    Err(_) => break,
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let session_id = value.get("id").and_then(serde_json::Value::as_str);
+                let thread_name = value
+                    .get("thread_name")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(codex_thread_title);
+                if let (Some(id), Some(name)) = (session_id, thread_name) {
+                    titles.insert(id.to_string(), name);
+                }
+            }
+            titles
         };
 
-        for line in BufReader::new(file).lines() {
-            let line = match line {
-                Ok(line) => line,
-                Err(_) => break,
+        #[cfg(unix)]
+        {
+            let Ok((mut file, _)) =
+                detail_cache::with_reader_tag(detail_cache::ReaderTag::Index, || {
+                    detail_cache::open_checked_regular_file(&index_path)
+                })
+            else {
+                return HashMap::new();
             };
-            if line.trim().is_empty() {
-                continue;
+            let mut bytes = Vec::new();
+            if file.read_to_end(&mut bytes).is_err() {
+                return HashMap::new();
             }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            let session_id = value.get("id").and_then(serde_json::Value::as_str);
-            let thread_name = value
-                .get("thread_name")
-                .and_then(serde_json::Value::as_str)
-                .and_then(codex_thread_title);
-            if let (Some(id), Some(name)) = (session_id, thread_name) {
-                titles.insert(id.to_string(), name);
-            }
+            parse_index_bytes(&bytes)
         }
 
-        titles
+        #[cfg(not(unix))]
+        {
+            const MAX_HOMES: usize = 16;
+            const MAX_BYTES: usize = 8 * 1024 * 1024;
+            const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+            type IndexCache = detail_cache::ByteBoundedLru<
+                PathBuf,
+                (detail_cache::StrongFileToken, HashMap<String, String>),
+            >;
+            static CACHE: OnceLock<Mutex<IndexCache>> = OnceLock::new();
+            let cache = CACHE.get_or_init(|| {
+                Mutex::new(detail_cache::ByteBoundedLru::new(
+                    MAX_HOMES,
+                    MAX_BYTES,
+                    MAX_ENTRY_BYTES,
+                ))
+            });
+
+            let has_cached = cache
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.get(&index_path).map(|(tok, _)| tok.clone()));
+            let mut can_store = true;
+            if let Some(cached_tok) = has_cached {
+                match detail_cache::strong_file_token_exact(&index_path) {
+                    detail_cache::DependencyState::Verified(live_tok)
+                        if live_tok == cached_tok =>
+                    {
+                        if let Ok(mut guard) = cache.lock() {
+                            if let Some((tok, titles)) = guard.get(&index_path) {
+                                if *tok == live_tok {
+                                    return titles.clone();
+                                }
+                            }
+                        }
+                    }
+                    detail_cache::DependencyState::Absent => {
+                        if let Ok(mut guard) = cache.lock() {
+                            guard.remove(&index_path);
+                        }
+                        return HashMap::new();
+                    }
+                    detail_cache::DependencyState::Unverifiable => {
+                        can_store = false;
+                    }
+                    detail_cache::DependencyState::Verified(_) => {}
+                }
+            }
+
+            let read = match detail_cache::with_reader_tag(detail_cache::ReaderTag::Index, || {
+                detail_cache::read_mutable_bytes(&index_path, MAX_ENTRY_BYTES)
+            }) {
+                Ok(read) => read,
+                Err(err) if err.is_not_found() => {
+                    if let Ok(mut guard) = cache.lock() {
+                        guard.remove(&index_path);
+                    }
+                    return HashMap::new();
+                }
+                Err(_) => return HashMap::new(),
+            };
+            let titles = parse_index_bytes(read.bytes());
+            if can_store {
+                if let Some(tok) = read.verified_token() {
+                    let est: usize = titles
+                        .iter()
+                        .map(|(k, v)| k.len() + v.len() + 48)
+                        .sum::<usize>()
+                        .saturating_add(64);
+                    if est <= MAX_ENTRY_BYTES {
+                        if let Ok(mut guard) = cache.lock() {
+                            guard.insert(index_path, (tok.clone(), titles.clone()), est);
+                        }
+                    }
+                }
+            }
+            titles
+        }
     }
 
     /// Check whether an `attached_thread` side conversation has any turns of its
@@ -899,7 +2568,7 @@ impl CodexParser {
             return Ok(None);
         }
         let lines: Vec<String> = self
-            .rollout_lines_tagged_with_initial(path, own)?
+            .rollout_lines_tagged_with_initial(path, own, None)?
             .into_iter()
             .map(|(line, _)| line)
             .collect();
@@ -1534,33 +3203,51 @@ impl AgentParser for CodexParser {
             ));
         }
 
-        // A conversation id is a thread id, read from the rollout the thread
-        // currently uses. One that names no rollout's thread — a summary that
-        // fell back to its file stem — still finds its file by name.
-        let path = self.find_current_rollout(conversation_id).or_else(|| {
-            WalkDir::new(&self.base_dir)
-                .into_iter()
-                .filter_map(|e| e.ok())
-                .map(walkdir::DirEntry::into_path)
-                .find(|path| {
-                    path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                        && path
-                            .file_name()
+        // Single-pass rollout walk: preserves walk #1 primary selection even on
+        // `had_enum_error == true` (NEVER re-runs `find_current_rollout`), and
+        // only falls back to filename substring match when `current_last_max`
+        // has no entry for `conversation_id`. On `complete == false`, discard
+        // the snapshot (`None`) for all subsequent ancestor / attribution lookups.
+        let walk_snapshot = scan_rollout_snapshot(&self.base_dir);
+        let path = walk_snapshot
+            .current_last_max
+            .get(conversation_id)
+            .map(|(_, path)| path.clone())
+            .or_else(|| {
+                walk_snapshot
+                    .all_jsonl
+                    .iter()
+                    .find(|path| {
+                        path.file_name()
                             .unwrap_or_default()
                             .to_string_lossy()
                             .contains(conversation_id)
-                })
-        });
+                    })
+                    .cloned()
+            });
         let Some(path) = path else {
             return Err(ParseError::ConversationNotFound(
                 conversation_id.to_string(),
             ));
         };
 
-        let mut detail = self.parse_conversation_detail(&path, conversation_id)?;
+        let active_snapshot = walk_snapshot.complete.then_some(&walk_snapshot);
+        #[cfg(unix)]
+        let (mut detail, deferred_phase_b) =
+            self.parse_conversation_detail_with_snapshot(&path, conversation_id, active_snapshot)?;
+        #[cfg(not(unix))]
+        let mut detail =
+            self.parse_conversation_detail_with_snapshot(&path, conversation_id, active_snapshot)?;
+
         if let Some(title) = self.load_thread_name_index().get(conversation_id) {
             detail.summary.title = Some(title.clone());
         }
+
+        #[cfg(unix)]
+        if let Some(phase_b) = deferred_phase_b {
+            self.finish_deferred_phase_b(&mut detail, phase_b);
+        }
+
         Ok(detail)
     }
 }
@@ -3596,10 +5283,10 @@ fn is_forked_thread_header(value: &serde_json::Value) -> bool {
             .is_some_and(|id| !id.trim().is_empty())
 }
 
-fn parse_codex_subagent_stats(
+fn resolve_codex_subagent_stats_file(
     session_dir: &std::path::Path,
     agent_id: &str,
-) -> Option<AgentExecutionStats> {
+) -> Option<PathBuf> {
     if agent_id.len() > 64 || agent_id.contains("..") || agent_id.contains('/') {
         return None;
     }
@@ -3608,8 +5295,8 @@ fn parse_codex_subagent_stats(
     // back to files whose stem ends with the agent_id. Collect and sort
     // candidates to ensure deterministic selection across platforms.
     let exact_path = session_dir.join(format!("agent-{}.jsonl", agent_id));
-    let session_file = if exact_path.is_file() {
-        exact_path
+    if exact_path.is_file() {
+        Some(exact_path)
     } else {
         let mut candidates: Vec<_> = fs::read_dir(session_dir)
             .ok()?
@@ -3619,8 +5306,6 @@ fn parse_codex_subagent_stats(
                     return None;
                 }
                 let stem = path.file_stem()?.to_string_lossy().into_owned();
-                // Match only if the stem ends with the agent_id after a separator
-                // (e.g., "session-abc123" matches agent_id "abc123")
                 if stem == agent_id
                     || stem
                         .strip_suffix(agent_id)
@@ -3633,11 +5318,194 @@ fn parse_codex_subagent_stats(
             })
             .collect();
         candidates.sort();
-        candidates.into_iter().next()?
+        candidates.into_iter().next()
+    }
+}
+
+#[cfg(not(unix))]
+fn estimate_agent_execution_stats_bytes(stats: &Option<AgentExecutionStats>) -> usize {
+    let Some(s) = stats else {
+        return 64;
+    };
+    let mut total = std::mem::size_of::<AgentExecutionStats>() + 64;
+    for tc in &s.tool_calls {
+        total += std::mem::size_of_val(tc)
+            + tc.tool_name.len()
+            + tc.input_preview.as_deref().map_or(0, str::len)
+            + tc.output_preview.as_deref().map_or(0, str::len);
+    }
+    total
+}
+
+#[cfg(not(unix))]
+fn parse_codex_subagent_stats_tracked_win(
+    session_dir: &std::path::Path,
+    agent_id: &str,
+) -> (
+    Option<AgentExecutionStats>,
+    Option<PathBuf>,
+    detail_cache::DependencyState<detail_cache::StrongFileToken>,
+) {
+    const MAX_ENTRIES: usize = 4096;
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+    type StatsCache = detail_cache::ByteBoundedLru<
+        PathBuf,
+        (detail_cache::StrongFileToken, Option<AgentExecutionStats>),
+    >;
+    static CACHE: OnceLock<Mutex<StatsCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new(detail_cache::ByteBoundedLru::new(
+            MAX_ENTRIES,
+            MAX_BYTES,
+            MAX_ENTRY_BYTES,
+        ))
+    });
+
+    if agent_id.len() > 64 || agent_id.contains("..") || agent_id.contains('/') {
+        return (None, None, detail_cache::DependencyState::Absent);
+    }
+    let Some(session_file) = resolve_codex_subagent_stats_file(session_dir, agent_id) else {
+        return (None, None, detail_cache::DependencyState::Absent);
     };
 
-    let file = fs::File::open(&session_file).ok()?;
-    let reader = BufReader::new(file);
+    let cached_tok = cache
+        .lock()
+        .ok()
+        .and_then(|mut g| g.get(&session_file).map(|(tok, _)| tok.clone()));
+    let mut can_store = true;
+    if let Some(cached_tok) = cached_tok {
+        match detail_cache::strong_file_token_append_only(&session_file) {
+            detail_cache::DependencyState::Verified(live_tok) if live_tok == cached_tok => {
+                if let Ok(mut g) = cache.lock() {
+                    if let Some((tok, stats)) = g.get(&session_file) {
+                        if *tok == live_tok {
+                            return (
+                                stats.clone(),
+                                Some(session_file),
+                                detail_cache::DependencyState::Verified(live_tok),
+                            );
+                        }
+                    }
+                }
+            }
+            detail_cache::DependencyState::Absent => {
+                if let Ok(mut g) = cache.lock() {
+                    g.remove(&session_file);
+                }
+                return (None, None, detail_cache::DependencyState::Absent);
+            }
+            detail_cache::DependencyState::Unverifiable => {
+                can_store = false;
+            }
+            detail_cache::DependencyState::Verified(_) => {}
+        }
+    }
+
+    let (mut file, meta_before) =
+        match detail_cache::with_reader_tag(detail_cache::ReaderTag::Statistics, || {
+            detail_cache::open_checked_regular_file(&session_file)
+        }) {
+            Ok(pair) => pair,
+            Err(err) if err.is_not_found() => {
+                return (None, None, detail_cache::DependencyState::Absent);
+            }
+            Err(_) => {
+                return (
+                    None,
+                    Some(session_file),
+                    detail_cache::DependencyState::Unverifiable,
+                );
+            }
+        };
+
+    if meta_before.len() > MAX_ENTRY_BYTES as u64 {
+        let stats = parse_codex_subagent_stats_from_reader(BufReader::new(file));
+        return (
+            stats,
+            Some(session_file),
+            detail_cache::DependencyState::Unverifiable,
+        );
+    }
+
+    let mut bytes = Vec::new();
+    if file
+        .by_ref()
+        .take((MAX_ENTRY_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return (
+            None,
+            Some(session_file),
+            detail_cache::DependencyState::Unverifiable,
+        );
+    }
+    if bytes.len() > MAX_ENTRY_BYTES {
+        let reader = BufReader::new(std::io::Cursor::new(bytes).chain(file));
+        let stats = parse_codex_subagent_stats_from_reader(reader);
+        return (
+            stats,
+            Some(session_file),
+            detail_cache::DependencyState::Unverifiable,
+        );
+    }
+
+    let Ok(meta_after) = detail_cache::fd_fstat_retry_once(&file, &session_file) else {
+        return (
+            None,
+            Some(session_file),
+            detail_cache::DependencyState::Unverifiable,
+        );
+    };
+    let before_key = (meta_before.len(), meta_before.modified().ok());
+    let after_key = (meta_after.len(), meta_after.modified().ok());
+    let token = (before_key == after_key)
+        .then(|| {
+            detail_cache::append_only_token_from_bytes(
+                &bytes,
+                meta_after.len(),
+                meta_after.modified().ok(),
+            )
+        })
+        .flatten();
+    let stats = parse_codex_subagent_stats_from_reader(BufReader::new(std::io::Cursor::new(&bytes)));
+    if can_store {
+        if let Some(tok) = token {
+            let est = estimate_agent_execution_stats_bytes(&stats);
+            if est <= MAX_ENTRY_BYTES {
+                if let Ok(mut g) = cache.lock() {
+                    g.insert(session_file.clone(), (tok.clone(), stats.clone()), est);
+                }
+                return (
+                    stats,
+                    Some(session_file),
+                    detail_cache::DependencyState::Verified(tok),
+                );
+            }
+        }
+    }
+    (
+        stats,
+        Some(session_file),
+        detail_cache::DependencyState::Unverifiable,
+    )
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn parse_codex_subagent_stats(
+    session_dir: &std::path::Path,
+    agent_id: &str,
+) -> Option<AgentExecutionStats> {
+    let session_file = resolve_codex_subagent_stats_file(session_dir, agent_id)?;
+    let (file, _) = detail_cache::with_reader_tag(detail_cache::ReaderTag::Statistics, || {
+        detail_cache::open_checked_regular_file(&session_file)
+    })
+    .ok()?;
+    parse_codex_subagent_stats_from_reader(BufReader::new(file))
+}
+
+fn parse_codex_subagent_stats_from_reader<R: BufRead>(reader: R) -> Option<AgentExecutionStats> {
 
     let mut tool_calls = Vec::new();
     // A code-mode `exec` call expands to one entry per inner `tools.*` call, so
@@ -3843,13 +5711,304 @@ fn parse_codex_subagent_stats(
     })
 }
 
+#[cfg(unix)]
+type CodexDetailParseOut = (ConversationDetail, Option<DeferredAttributionPhaseB>);
+#[cfg(not(unix))]
+type CodexDetailParseOut = ConversationDetail;
+
+#[cfg(not(unix))]
+type WinLineageDep = (
+    String,
+    Option<PathBuf>,
+    detail_cache::DependencyState<detail_cache::StrongFileToken>,
+);
+
+#[cfg(not(unix))]
+struct WinChildRolloutRead {
+    rollout: CodexChildRollout,
+    token_state: detail_cache::DependencyState<detail_cache::StrongFileToken>,
+    ancestor_deps: Vec<WinLineageDep>,
+    has_unresolved: bool,
+}
+
+#[cfg(not(unix))]
+struct WinTaggedRolloutLines {
+    lines: Vec<(String, bool)>,
+    primary_token: Option<detail_cache::StrongFileToken>,
+    ancestor_deps: Vec<WinLineageDep>,
+    has_unresolved: bool,
+}
+
+#[cfg(not(unix))]
+struct CodexWinAttributionTracker {
+    consulted_children: Vec<WinLineageDep>,
+    consulted_child_ancestors: Vec<WinLineageDep>,
+    deps_complete: bool,
+}
+
+#[cfg(not(unix))]
+struct CodexLineageMeta {
+    primary_ancestors: Vec<WinLineageDep>,
+    consulted_attribution_children: Vec<WinLineageDep>,
+    consulted_child_ancestors: Vec<WinLineageDep>,
+    consulted_stats_agents: Vec<WinLineageDep>,
+    session_dir: Option<PathBuf>,
+    patch_deps: Vec<(PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>)>,
+}
+
+#[cfg(not(unix))]
+fn validate_codex_lineage_meta(
+    snapshot: &RolloutSnapshot,
+    meta: &CodexLineageMeta,
+) -> bool {
+    for (base_id, expected_path, expected_state) in meta
+        .primary_ancestors
+        .iter()
+        .chain(meta.consulted_child_ancestors.iter())
+    {
+        if expected_state.is_unverifiable() {
+            return false;
+        }
+        let live_path = snapshot.by_rollout_id.get(base_id);
+        if live_path != expected_path.as_ref() {
+            return false;
+        }
+        if let Some(p) = live_path {
+            if detail_cache::strong_file_token_append_only(p) != *expected_state {
+                return false;
+            }
+        }
+    }
+    for (child_id, expected_path, expected_state) in &meta.consulted_attribution_children {
+        if expected_state.is_unverifiable() {
+            return false;
+        }
+        let live_path = snapshot.current_first_max.get(child_id).map(|(_, p)| p);
+        if live_path != expected_path.as_ref() {
+            return false;
+        }
+        if let Some(p) = live_path {
+            if detail_cache::strong_file_token_append_only(p) != *expected_state {
+                return false;
+            }
+        }
+    }
+    for (agent_id, expected_path, expected_state) in &meta.consulted_stats_agents {
+        if expected_state.is_unverifiable() {
+            return false;
+        }
+        let live_path = meta
+            .session_dir
+            .as_deref()
+            .and_then(|dir| resolve_codex_subagent_stats_file(dir, agent_id));
+        if live_path != *expected_path {
+            return false;
+        }
+        if let Some(p) = live_path.as_deref() {
+            if detail_cache::strong_file_token_append_only(p) != *expected_state {
+                return false;
+            }
+        }
+    }
+    for (patch_path, expected_state) in &meta.patch_deps {
+        if expected_state.is_unverifiable()
+            || detail_cache::strong_file_token_exact(patch_path) != *expected_state
+        {
+            return false;
+        }
+    }
+    true
+}
+
 impl CodexParser {
+    #[cfg(not(unix))]
+    fn rollout_lines_tagged_tracked_win(
+        &self,
+        path: &Path,
+        snapshot: Option<&RolloutSnapshot>,
+    ) -> Result<WinTaggedRolloutLines, ParseError> {
+        let (own, primary_token) =
+            detail_cache::with_reader_tag(detail_cache::ReaderTag::Primary, || {
+                read_own_rollout_lines_with_token(path)
+            })?;
+        let own_thread = RolloutFileName::parse(path).map(|name| name.thread_id.to_string());
+        let foreign = |file: &Path| match (&own_thread, RolloutFileName::parse(file)) {
+            (Some(own), Some(name)) => name.thread_id != own,
+            _ => false,
+        };
+
+        let mut lines = own;
+        let mut lines_foreign = false;
+        let mut continuations = Vec::new();
+        let mut ancestor_deps = Vec::new();
+        let mut has_unresolved = false;
+        let mut visited: HashSet<String> = RolloutFileName::parse(path)
+            .map(|name| name.rollout_id.to_string())
+            .into_iter()
+            .collect();
+
+        while let Some((header_idx, base_id, cut)) = inherited_history_pointer(&lines) {
+            if !visited.insert(base_id.clone()) {
+                tracing::warn!(target: "codeg_lib::parsers::codex",
+                    rollout_id = %base_id,
+                    "[codex] rollout history points back into itself; rendering what was reached"
+                );
+                break;
+            }
+            let base_path = match snapshot {
+                Some(snap) => snap.by_rollout_id.get(&base_id).cloned(),
+                None => self.find_rollout_by_rollout_id(&base_id),
+            };
+            let Some(base_path) = base_path else {
+                has_unresolved = true;
+                ancestor_deps.push((base_id.clone(), None, detail_cache::DependencyState::Absent));
+                tracing::debug!(target: "codeg_lib::parsers::codex",
+                    rollout_id = %base_id,
+                    "[codex] rollout inherits from a rollout with no file here"
+                );
+                break;
+            };
+            let (base, base_tok) =
+                detail_cache::with_reader_tag(detail_cache::ReaderTag::Primary, || {
+                    read_own_rollout_lines_with_token(&base_path)
+                })?;
+            let base_state = match base_tok {
+                Some(tok) => detail_cache::DependencyState::Verified(tok),
+                None => detail_cache::DependencyState::Unverifiable,
+            };
+            ancestor_deps.push((base_id, Some(base_path.clone()), base_state));
+            let base_foreign = foreign(&base_path);
+            continuations.push((
+                std::mem::replace(&mut lines, base),
+                std::mem::replace(&mut lines_foreign, base_foreign),
+                header_idx,
+                cut,
+            ));
+        }
+
+        if continuations.is_empty() {
+            return Ok(WinTaggedRolloutLines {
+                lines: lines.into_iter().map(|line| (line, false)).collect(),
+                primary_token,
+                ancestor_deps,
+                has_unresolved,
+            });
+        }
+
+        let with_ordinals =
+            |lines: Vec<String>, foreign: bool| -> Vec<(Option<u64>, String, bool)> {
+                lines
+                    .into_iter()
+                    .map(|line| (codex_line_ordinal(&line), line, foreign))
+                    .collect()
+            };
+        let mut assembled = with_ordinals(lines, lines_foreign);
+        for (own, own_foreign, header_idx, cut) in continuations.into_iter().rev() {
+            let mut own = with_ordinals(own, own_foreign);
+            let header = own.remove(header_idx);
+            let mut spliced = Vec::with_capacity(assembled.len() + own.len() + 1);
+            spliced.push(header);
+            spliced.extend(
+                assembled
+                    .into_iter()
+                    .filter(|(ord, _, _)| ord.is_none_or(|ord| ord < cut)),
+            );
+            spliced.extend(
+                own.into_iter()
+                    .filter(|(ord, _, _)| ord.is_none_or(|ord| ord >= cut)),
+            );
+            assembled = spliced;
+        }
+        Ok(WinTaggedRolloutLines {
+            lines: assembled
+                .into_iter()
+                .map(|(_, line, foreign)| (line, foreign))
+                .collect(),
+            primary_token,
+            ancestor_deps,
+            has_unresolved,
+        })
+    }
+
     fn parse_conversation_detail(
         &self,
         path: &Path,
         conversation_id: &str,
     ) -> Result<ConversationDetail, ParseError> {
-        let lines = self.rollout_lines_tagged(path)?;
+        let walk_snapshot = scan_rollout_snapshot(&self.base_dir);
+        let active_snapshot = walk_snapshot.complete.then_some(&walk_snapshot);
+        #[cfg(unix)]
+        {
+            let (mut detail, deferred_phase_b) = self.parse_conversation_detail_with_snapshot(
+                path,
+                conversation_id,
+                active_snapshot,
+            )?;
+            if let Some(phase_b) = deferred_phase_b {
+                self.finish_deferred_phase_b(&mut detail, phase_b);
+            }
+            Ok(detail)
+        }
+        #[cfg(not(unix))]
+        {
+            self.parse_conversation_detail_with_snapshot(path, conversation_id, active_snapshot)
+        }
+    }
+
+    fn parse_conversation_detail_with_snapshot(
+        &self,
+        path: &Path,
+        conversation_id: &str,
+        active_snapshot: Option<&RolloutSnapshot>,
+    ) -> Result<CodexDetailParseOut, ParseError> {
+        #[cfg(not(unix))]
+        let cache_key = detail_cache::DetailCacheKey {
+            agent_type: AgentType::Codex,
+            primary_path: path.to_path_buf(),
+            conversation_id: conversation_id.to_string(),
+            variant: self.text.cache_variant(),
+            scope_key: self.base_dir.clone(),
+        };
+        #[cfg(not(unix))]
+        if let Some(snap) = active_snapshot {
+            if let Some(hit) = detail_cache::global_detail_cache_lookup::<CodexLineageMeta, _, _>(
+                &cache_key,
+                |entry| {
+                    if detail_cache::strong_file_token_append_only(path)
+                        != detail_cache::DependencyState::Verified(entry.primary_token.clone())
+                    {
+                        return None;
+                    }
+                    if !validate_codex_lineage_meta(snap, &entry.metadata) {
+                        return None;
+                    }
+                    Some(entry.detail.clone())
+                },
+            ) {
+                return Ok(hit);
+            }
+        }
+
+        #[cfg(unix)]
+        let lines = detail_cache::with_reader_tag(detail_cache::ReaderTag::Primary, || {
+            let own = read_own_rollout_lines(path)?;
+            self.rollout_lines_tagged_with_initial(path, own, active_snapshot)
+        })?;
+        #[cfg(not(unix))]
+        let WinTaggedRolloutLines {
+            lines,
+            primary_token,
+            ancestor_deps: primary_ancestors,
+            has_unresolved: deps_unresolved,
+        } = self.rollout_lines_tagged_tracked_win(path, active_snapshot)?;
+        #[cfg(not(unix))]
+        let mut consulted_stats_agents: Vec<WinLineageDep> = Vec::new();
+        #[cfg(not(unix))]
+        let mut attr_tracker = CodexWinAttributionTracker {
+            consulted_children: Vec::new(),
+            consulted_child_ancestors: Vec::new(),
+            deps_complete: active_snapshot.is_some(),
+        };
 
         let mut messages = Vec::new();
         let mut cwd: Option<String> = None;
@@ -6082,9 +8241,29 @@ impl CodexParser {
                                     *is_error = true;
                                 }
                                 if let Some(dir) = session_dir {
-                                    let stats = agent_stats_cache.entry(agent_id.to_string())
+                                    #[cfg(unix)]
+                                    let stats = agent_stats_cache
+                                        .entry(agent_id.to_string())
                                         .or_insert_with(|| {
                                             parse_codex_subagent_stats(dir, agent_id)
+                                        });
+                                    #[cfg(not(unix))]
+                                    let stats = agent_stats_cache
+                                        .entry(agent_id.to_string())
+                                        .or_insert_with(|| {
+                                            let (st, resolved_path, dep_state) =
+                                                parse_codex_subagent_stats_tracked_win(
+                                                    dir, agent_id,
+                                                );
+                                            if dep_state.is_unverifiable() {
+                                                attr_tracker.deps_complete = false;
+                                            }
+                                            consulted_stats_agents.push((
+                                                agent_id.to_string(),
+                                                resolved_path,
+                                                dep_state,
+                                            ));
+                                            st
                                         });
                                     if stats.is_some() {
                                         *agent_stats = stats.clone();
@@ -6293,11 +8472,43 @@ impl CodexParser {
         }
         let mut turns = group_into_turns(messages);
         reconcile_turn_usage(&mut turns, &recorded_round_usage);
-        // After the reconcile, whose invariant is the thread's OWN counter.
-        self.attribute_subagent_usage(&mut turns, conversation_id, spawned_threads);
+
+        #[cfg(unix)]
+        let deferred_phase_b = {
+            let pre_assistant_slots: Vec<(String, DateTime<Utc>)> = turns
+                .iter()
+                .filter(|t| matches!(t.role, TurnRole::Assistant))
+                .map(|t| (t.id.clone(), t.timestamp))
+                .collect();
+            let stats_ctx = CodexFinalStatsContext {
+                inherited_counter,
+                latest_total_usage: latest_total_usage.clone(),
+                latest_total_tokens,
+                recorded_round_usage: recorded_round_usage.clone(),
+                context_window_used_tokens,
+                context_window_max_tokens,
+            };
+            self.attribution_phase_a_unix(
+                conversation_id,
+                spawned_threads,
+                active_snapshot,
+                pre_assistant_slots,
+                stats_ctx,
+            )
+        };
+        #[cfg(not(unix))]
+        self.attribute_subagent_usage_tracked_win(
+            &mut turns,
+            conversation_id,
+            spawned_threads,
+            active_snapshot,
+            &mut attr_tracker,
+        );
         super::relocate_orphaned_tool_results(&mut turns);
         super::structurize_read_tool_output(&mut turns);
-        super::resolve_patch_line_numbers(&mut turns, cwd.as_deref());
+        let patch_deps = super::resolve_patch_line_numbers_tracking(&mut turns, cwd.as_deref());
+        #[cfg(unix)]
+        let _ = patch_deps;
         // After relocation every turn's `completed_at` is final — tile the
         // timeline into per-reply durations before stats aggregate them.
         super::backfill_turn_durations(&mut turns, turn_starts);
@@ -6345,12 +8556,98 @@ impl CodexParser {
             delegation_call_id: None,
         };
 
-        Ok(ConversationDetail {
+        let detail = ConversationDetail {
             summary,
             turns,
             session_stats,
             transcript_watermark: None,
-        })
+        };
+
+        #[cfg(not(unix))]
+        if attr_tracker.deps_complete && !deps_unresolved {
+            if let Some(primary_token) = primary_token {
+                let consulted_attribution_children = attr_tracker.consulted_children;
+                let consulted_child_ancestors = attr_tracker.consulted_child_ancestors;
+                let est = detail_cache::estimate_detail_bytes(&detail);
+                let ancestors_ok = primary_ancestors
+                    .iter()
+                    .chain(consulted_child_ancestors.iter())
+                    .all(|(_, _, s)| !s.is_unverifiable());
+                let children_ok = consulted_attribution_children
+                    .iter()
+                    .all(|(_, _, s)| !s.is_unverifiable());
+                let stats_ok = consulted_stats_agents
+                    .iter()
+                    .all(|(_, _, s)| !s.is_unverifiable());
+                let patches_ok = patch_deps.iter().all(|(_, s)| !s.is_unverifiable());
+                if ancestors_ok
+                    && children_ok
+                    && stats_ok
+                    && patches_ok
+                    && est <= detail_cache::DETAIL_CACHE_MAX_ENTRY_BYTES
+                {
+                    // Pre-publish content recheck (keeps rollout_tree_walks == 1!):
+                    // confirm primary, ancestors P, child ancestors, attribution children C,
+                    // and stats S did not drift during parsing.
+                    let primary_stable = detail_cache::strong_file_token_append_only(path)
+                        == detail_cache::DependencyState::Verified(primary_token.clone());
+                    let ancestors_stable = primary_ancestors
+                        .iter()
+                        .chain(consulted_child_ancestors.iter())
+                        .all(|(_, p, expected)| match p.as_deref() {
+                            Some(file_p) => {
+                                detail_cache::strong_file_token_append_only(file_p) == *expected
+                            }
+                            None => false,
+                        });
+                    let children_stable =
+                        consulted_attribution_children
+                            .iter()
+                            .all(|(_, p, expected)| match p.as_deref() {
+                                Some(file_p) => {
+                                    detail_cache::strong_file_token_append_only(file_p) == *expected
+                                }
+                                None => true,
+                            });
+                    let stats_stable = consulted_stats_agents.iter().all(|(_, p, expected)| {
+                        match p.as_deref() {
+                            Some(file_p) => {
+                                detail_cache::strong_file_token_append_only(file_p) == *expected
+                            }
+                            None => true,
+                        }
+                    });
+                    if primary_stable && ancestors_stable && children_stable && stats_stable {
+                        let meta = CodexLineageMeta {
+                            primary_ancestors,
+                            consulted_attribution_children,
+                            consulted_child_ancestors,
+                            consulted_stats_agents,
+                            session_dir: path.parent().map(Path::to_path_buf),
+                            patch_deps,
+                        };
+                        detail_cache::global_detail_cache_store(
+                            cache_key,
+                            detail_cache::DetailCacheEntry {
+                                primary_token,
+                                detail: detail.clone(),
+                                metadata: meta,
+                            },
+                            est,
+                        );
+                    }
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            Ok((detail, deferred_phase_b))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(detail)
+        }
     }
 }
 
@@ -6459,6 +8756,27 @@ struct CodexRoundMeter {
 }
 
 impl CodexRoundMeter {
+    fn round_from_compact(&mut self, info: &CompactTokenInfo) -> TurnUsage {
+        match info {
+            CompactTokenInfo::Total(total) => {
+                let round = codex_round_usage(self.previous_total.as_ref(), total);
+                self.previous_total = Some(total.clone());
+                round
+            }
+            CompactTokenInfo::Last(last) => {
+                let repeated = self.previous_last.as_ref().is_some_and(|prev| prev == last);
+                self.previous_last = Some(last.clone());
+                if repeated {
+                    TurnUsage::default()
+                } else {
+                    let base = self.previous_total.clone().unwrap_or_default();
+                    self.previous_total = Some(codex_usage_add(&base, last));
+                    last.clone()
+                }
+            }
+        }
+    }
+
     /// What the round-trip a `token_count`'s non-null `info` reports added.
     fn round(&mut self, info: &serde_json::Value) -> TurnUsage {
         match info.get("total_token_usage") {
@@ -20750,6 +23068,519 @@ mod tests {
         assert_eq!(
             extract_codex_title_candidate(human, true).as_deref(),
             Some(human)
+        );
+    }
+
+    #[test]
+    fn rollout_snapshot_preserves_all_three_tie_breakers() {
+        let dir = tempfile::tempdir().unwrap();
+        let d1 = dir.path().join("a");
+        let d2 = dir.path().join("b");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        let name = "rollout-2026-12-01T10-00-00-thread1_roll1.jsonl";
+        let p1 = d1.join(name);
+        let p2 = d2.join(name);
+        std::fs::write(&p1, "").unwrap();
+        std::fs::write(&p2, "").unwrap();
+
+        let snap = scan_rollout_snapshot(dir.path());
+        assert!(snap.complete);
+        let mut ordered = vec![p1.clone(), p2.clone()];
+        ordered.sort();
+        // Verify all 3 tie-breakers:
+        // - by_rollout_id: FIRST-MATCH
+        // - current_last_max: LAST-MAX
+        // - current_first_max: FIRST-MAX
+        let first_seen = snap.all_jsonl.first().unwrap().clone();
+        let last_seen = snap.all_jsonl.last().unwrap().clone();
+        assert_ne!(first_seen, last_seen);
+        assert_eq!(snap.by_rollout_id.get("roll1"), Some(&first_seen));
+        assert_eq!(
+            snap.current_first_max.get("thread1").map(|(_, p)| p),
+            Some(&first_seen)
+        );
+        assert_eq!(
+            snap.current_last_max.get("thread1").map(|(_, p)| p),
+            Some(&last_seen)
+        );
+    }
+
+    #[test]
+    fn compact_attribution_retains_unmatched_spawn_output_with_inherited_history_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_path = dir
+            .path()
+            .join("rollout-2026-12-01T10-00-00-parent_base1.jsonl");
+        let child_path = dir
+            .path()
+            .join("rollout-2026-12-01T10-01-00-child_child1.jsonl");
+
+        let base_lines = [
+            serde_json::json!({
+                "ordinal": 0,
+                "type": "session_meta",
+                "payload": {"id": "parent"}
+            }),
+            serde_json::json!({
+                "ordinal": 1,
+                "type": "response_item",
+                "payload": {"type": "function_call", "name": "spawn_agent", "call_id": "c-cross"}
+            }),
+        ];
+        std::fs::write(
+            &base_path,
+            base_lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let child_lines = [
+            serde_json::json!({
+                "ordinal": 0,
+                "type": "session_meta",
+                "payload": {
+                    "id": "child",
+                    "parent_thread_id": "parent",
+                    "history_base": {"thread_id": "base1", "end_ordinal_exclusive": 2}
+                }
+            }),
+            serde_json::json!({"ordinal": 2, "type": "event_msg", "payload": {"type": "noop"}}),
+            serde_json::json!({"ordinal": 3, "type": "event_msg", "payload": {"type": "noop"}}),
+            serde_json::json!({"ordinal": 4, "type": "event_msg", "payload": {"type": "noop"}}),
+            // Arrives at post_trim_idx >= 4 with NO local SpawnAgentCall in child file!
+            serde_json::json!({
+                "ordinal": 5,
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "c-cross",
+                    "output": "{\"agent_id\":\"grandchild-1\"}"
+                }
+            }),
+        ];
+        std::fs::write(
+            &child_path,
+            child_lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let (base_compact, _) = read_compact_attribution_file(&base_path).unwrap();
+        let (child_compact, _) = read_compact_attribution_file(&child_path).unwrap();
+        assert!(
+            child_compact.events.iter().any(|ev| matches!(
+                &ev.kind,
+                CompactEventKind::SpawnAgentOutput { call_id, agent_id }
+                    if call_id == "c-cross" && agent_id == "grandchild-1"
+            )),
+            "must retain unmatched SpawnAgentOutput when inherited_history_pointer is Some"
+        );
+        let evaluated = evaluate_compact_chain(
+            child_compact.header.is_some(),
+            child_compact.header.as_ref().and_then(|h| h.parent.clone()),
+            &base_compact,
+            false,
+            vec![(&child_compact, false, 2)],
+        );
+        assert!(evaluated.spawned.contains("grandchild-1"));
+    }
+
+    #[test]
+    fn compact_attribution_clears_seen_spawn_outputs_on_non_dominated_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-2026-12-01T10-00-00-t_r.jsonl");
+        let lines = [
+            serde_json::json!({
+                "ordinal": 0,
+                "type": "session_meta",
+                "payload": {
+                    "id": "t",
+                    "history_base": {"thread_id": "base", "end_ordinal_exclusive": 10}
+                }
+            }),
+            serde_json::json!({"ordinal": 1, "type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent", "call_id": "c1"}}),
+            serde_json::json!({"ordinal": 2, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "{\"agent_id\":\"a1\"}"}}),
+            // Non-dominated call in region 1 (ord 11 >= cut 10) must clear seen_spawn_outputs across BOTH regions.
+            serde_json::json!({"ordinal": 11, "type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent", "call_id": "c1"}}),
+            serde_json::json!({"ordinal": 12, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "{\"agent_id\":\"a1\"}"}}),
+            // Duplicate TokenCount in region 1 keeps earliest.
+            serde_json::json!({"ordinal": 13, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 10, "output_tokens": 5}}}}),
+            serde_json::json!({"ordinal": 14, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 10, "output_tokens": 5}}}}),
+        ];
+        std::fs::write(
+            &path,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let (compact, _) = read_compact_attribution_file(&path).unwrap();
+        let outputs = compact
+            .events
+            .iter()
+            .filter(|ev| matches!(&ev.kind, CompactEventKind::SpawnAgentOutput { .. }))
+            .count();
+        assert_eq!(outputs, 2);
+        let tokens = compact
+            .events
+            .iter()
+            .filter(|ev| matches!(&ev.kind, CompactEventKind::TokenCount { .. }))
+            .count();
+        assert_eq!(tokens, 1);
+    }
+
+    #[test]
+    fn get_conversation_uses_single_walk_and_preserves_selection_on_enum_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let ok_dir = sessions.join("ok");
+        let bad_dir = sessions.join("bad");
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let tid = "11111111-1111-1111-1111-111111111111";
+        let path = ok_dir.join(format!("rollout-2026-12-01T10-00-00-{tid}.jsonl"));
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"ordinal": 0, "type": "session_meta", "payload": {"id": tid}}),
+                serde_json::json!({"ordinal": 1, "type": "event_msg", "payload": {"type": "user_message", "message": "hello"}})
+            ),
+        )
+        .unwrap();
+
+        let parser = CodexParser::with_base_dir(sessions.clone());
+        let _guard = detail_cache::test_hooks::install();
+        detail_cache::test_hooks::inject_fault(
+            &bad_dir,
+            detail_cache::test_hooks::FaultOp::DirEnum,
+            1,
+            std::io::ErrorKind::PermissionDenied,
+        );
+        let detail = parser.get_conversation(tid).expect("primary preserved");
+        assert_eq!(detail.summary.id, tid);
+        let counters = detail_cache::test_hooks::snapshot_counters();
+        assert_eq!(counters.rollout_tree_walks, 1);
+
+        // Error-free call also uses exactly 1 rollout tree walk.
+        detail_cache::test_hooks::reset_counters();
+        let detail2 = parser.get_conversation(tid).expect("clean single walk");
+        assert_eq!(detail2.summary.id, tid);
+        assert_eq!(
+            detail_cache::test_hooks::snapshot_counters().rollout_tree_walks,
+            1
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn codex_thread_name_index_cache_and_subagent_stats_cache_ignore_faults() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let index_path = dir.path().join("session_index.jsonl");
+        std::fs::write(
+            &index_path,
+            r#"{"id":"s1","thread_name":"Title One"}"#,
+        )
+        .unwrap();
+        let stats_path = sessions.join("agent-child1.jsonl");
+        std::fs::write(
+            &stats_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type": "session_meta", "payload": {"id": "child1"}}),
+                serde_json::json!({"type": "response_item", "payload": {"type": "function_call", "call_id": "k1", "name": "exec_command", "arguments": "{\"cmd\":\"echo ok\"}"}})
+            ),
+        )
+        .unwrap();
+
+        let parser = CodexParser::with_base_dir(sessions.clone());
+        let _guard = detail_cache::test_hooks::install();
+        detail_cache::test_hooks::inject_fault(
+            &index_path,
+            detail_cache::test_hooks::FaultOp::Open,
+            1,
+            std::io::ErrorKind::PermissionDenied,
+        );
+        assert!(parser.load_thread_name_index().is_empty());
+        assert_eq!(
+            parser.load_thread_name_index().get("s1").map(String::as_str),
+            Some("Title One")
+        );
+
+        detail_cache::test_hooks::inject_fault(
+            &stats_path,
+            detail_cache::test_hooks::FaultOp::Open,
+            1,
+            std::io::ErrorKind::PermissionDenied,
+        );
+        let (miss_stats, _, miss_state) = parse_codex_subagent_stats_tracked_win(&sessions, "child1");
+        assert!(miss_stats.is_none());
+        assert!(miss_state.is_unverifiable());
+        let (ok_stats, _, ok_state) = parse_codex_subagent_stats_tracked_win(&sessions, "child1");
+        assert!(ok_stats.is_some());
+        assert!(ok_state.is_verified());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_unix_stat_retry_once_recovers_without_extra_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("child.jsonl");
+        std::fs::write(&file, b"x").unwrap();
+
+        let _guard = detail_cache::test_hooks::install();
+        detail_cache::test_hooks::inject_fault(
+            &file,
+            detail_cache::test_hooks::FaultOp::PathMetadata,
+            1,
+            std::io::ErrorKind::Interrupted,
+        );
+        assert!(read_unix_stat_retry_once(&file).is_some());
+        let counters = detail_cache::test_hooks::snapshot_counters();
+        assert_eq!(counters.path_metadata_calls, 2);
+        assert_eq!(counters.total_physical_opens(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_unix_repair_overflow_cache_stays_isolated_from_main_cache() {
+        let mut overflow = unix_repair_overflow_cache().lock().unwrap();
+        overflow.clear();
+        let snap = std::sync::Arc::new(UnixCachedChildSnapshot {
+            child_stat: None,
+            resolved_ancestors: Vec::new(),
+            unresolved_ancestors: Vec::new(),
+            rollout: std::sync::Arc::new(CodexChildRollout::default()),
+        });
+        for i in 0..UNIX_REPAIR_OVERFLOW_MAX_ENTRIES {
+            overflow.insert(PathBuf::from(format!("/tmp/overflow-{i}.jsonl")), snap.clone());
+        }
+        assert_eq!(overflow.len(), UNIX_REPAIR_OVERFLOW_MAX_ENTRIES);
+        drop(overflow);
+
+        // Main cache entry must survive overflow clear.
+        let sentinel = PathBuf::from("/tmp/sentinel-main-cache-entry.jsonl");
+        if let Ok(mut main_guard) = unix_child_cache().lock() {
+            main_guard.insert(
+                sentinel.clone(),
+                UnixChildCacheEntry {
+                    len: 1,
+                    modified: None,
+                    baseline_parent: None,
+                    baseline_spawned: BTreeSet::new(),
+                    snapshot: snap,
+                },
+            );
+        }
+        if let Ok(mut overflow) = unix_repair_overflow_cache().lock() {
+            if overflow.len() >= UNIX_REPAIR_OVERFLOW_MAX_ENTRIES {
+                overflow.clear();
+            }
+            overflow.insert(
+                PathBuf::from("/tmp/overflow-trigger.jsonl"),
+                std::sync::Arc::new(UnixCachedChildSnapshot {
+                    child_stat: None,
+                    resolved_ancestors: Vec::new(),
+                    unresolved_ancestors: Vec::new(),
+                    rollout: std::sync::Arc::new(CodexChildRollout::default()),
+                }),
+            );
+        }
+        assert!(unix_child_cache().lock().unwrap().contains_key(&sentinel));
+        unix_child_cache().lock().unwrap().remove(&sentinel);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn codex_detail_cache_invalidates_on_interior_patch_rewrite_above_8kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        let target = work.join("big.txt");
+        let mut file_lines: Vec<String> =
+            (0..600).map(|i| format!("line-{i:04}-abcdefgh")).collect();
+        let body_a = file_lines.join("\n");
+        assert!(body_a.len() > 8 * 1024);
+        let sentinel_time =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::write(&target, &body_a).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap();
+        f.set_modified(sentinel_time).unwrap();
+        drop(f);
+
+        let tid = "22222222-2222-2222-2222-222222222222";
+        let rollout = sessions.join(format!("rollout-2026-12-01T10-00-00-{tid}.jsonl"));
+        let patch = format!(
+            "*** Update File: {}\n@@\n line-0300-abcdefgh\n-line-0301-abcdefgh\n+line-0301-replaced\n",
+            target.display()
+        );
+        let records = [
+            serde_json::json!({
+                "ordinal": 0,
+                "type": "session_meta",
+                "payload": {"id": tid, "cwd": work.to_string_lossy()}
+            }),
+            serde_json::json!({
+                "ordinal": 1,
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "call_id": "patch-1",
+                    "name": "apply_patch",
+                    "input": patch
+                }
+            }),
+        ];
+        std::fs::write(
+            &rollout,
+            records
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let parser = CodexParser::with_base_dir(sessions);
+        let first = parser.get_conversation(tid).expect("first parse");
+        let first_json = serde_json::to_string(&first.turns).unwrap();
+        assert!(
+            first_json.contains("@@ -301,"),
+            "expected resolved hunk header in {first_json}"
+        );
+
+        // Interior-only rewrite (> 8 KiB) preserving exact size and mtime.
+        file_lines.swap(300, 305);
+        file_lines.swap(301, 306);
+        let body_b = file_lines.join("\n");
+        assert_eq!(body_a.len(), body_b.len());
+        std::fs::write(&target, &body_b).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap();
+        f.set_modified(sentinel_time).unwrap();
+        drop(f);
+
+        let _guard = detail_cache::test_hooks::install();
+        let second = parser.get_conversation(tid).expect("second parse");
+        let second_json = serde_json::to_string(&second.turns).unwrap();
+        assert!(
+            !second_json.contains("@@ -301,"),
+            "ExactContent patch dep must invalidate detail_cache after interior-only rewrite"
+        );
+        assert!(
+            detail_cache::test_hooks::snapshot_counters().primary_open_attempts >= 1,
+            "cache miss must re-read primary rollout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_unix_fd_fstat_fault_recovers_on_subsequent_warm_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            dir.path().join("session_index.jsonl"),
+            r#"{"id":"33333333-3333-3333-3333-333333333333","thread_name":"Indexed Title"}"#,
+        )
+        .unwrap();
+
+        let parent_id = "33333333-3333-3333-3333-333333333333";
+        let child_id = "44444444-4444-4444-4444-444444444444";
+        let parent_path = sessions.join(format!("rollout-2026-12-01T10-00-00-{parent_id}.jsonl"));
+        let child_path = sessions.join(format!("rollout-2026-12-01T10-01-00-{child_id}.jsonl"));
+
+        let parent_lines = [
+            serde_json::json!({"ordinal": 0, "type": "session_meta", "payload": {"id": parent_id}}),
+            serde_json::json!({"ordinal": 1, "type": "event_msg", "payload": {"type": "user_message", "message": "go"}}),
+            serde_json::json!({"ordinal": 2, "type": "event_msg", "payload": {"type": "agent_message", "message": "spawning"}}),
+            serde_json::json!({"ordinal": 3, "type": "event_msg", "payload": {"type": "sub_agent_activity", "agent_thread_id": child_id}}),
+        ];
+        std::fs::write(
+            &parent_path,
+            parent_lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let child_lines = [
+            serde_json::json!({"ordinal": 0, "type": "session_meta", "payload": {"id": child_id, "parent_thread_id": parent_id}}),
+            serde_json::json!({"ordinal": 1, "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 20, "output_tokens": 10}}}}),
+        ];
+        std::fs::write(
+            &child_path,
+            child_lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let parser = CodexParser::with_base_dir(sessions);
+        let _guard = detail_cache::test_hooks::install();
+        // Force fd_fstat failure on the post-read check (attempts 2..=3 after open's 1)
+        // so the initial cached child snapshot records `child_stat = None`.
+        detail_cache::test_hooks::inject_fault(
+            &child_path,
+            detail_cache::test_hooks::FaultOp::FdFstat,
+            2,
+            std::io::ErrorKind::Interrupted,
+        );
+        detail_cache::test_hooks::inject_fault(
+            &child_path,
+            detail_cache::test_hooks::FaultOp::FdFstat,
+            3,
+            std::io::ErrorKind::Interrupted,
+        );
+
+        let first = parser.get_conversation(parent_id).expect("first parse");
+        assert_eq!(first.summary.title.as_deref(), Some("Indexed Title"));
+        let tokens_1 = first
+            .session_stats
+            .as_ref()
+            .and_then(|s| s.total_usage.as_ref())
+            .map(|u| u.input_tokens + u.output_tokens)
+            .unwrap_or(0);
+        assert_eq!(tokens_1, 30);
+
+        // Next warm request sees `child_stat == None`, repairs in Phase B,
+        // and recovers a verified `child_stat` in place.
+        detail_cache::test_hooks::reset_counters();
+        let second = parser.get_conversation(parent_id).expect("second parse");
+        assert_eq!(second.summary.title.as_deref(), Some("Indexed Title"));
+        let tokens_2 = second
+            .session_stats
+            .as_ref()
+            .and_then(|s| s.total_usage.as_ref())
+            .map(|u| u.input_tokens + u.output_tokens)
+            .unwrap_or(0);
+        assert_eq!(tokens_2, 30);
+        assert_eq!(
+            detail_cache::test_hooks::snapshot_counters().attribution_lineage_repair_opens,
+            1
+        );
+
+        // Third warm request now hits cleanly with zero Phase B repair opens.
+        detail_cache::test_hooks::reset_counters();
+        let third = parser.get_conversation(parent_id).expect("third parse");
+        assert_eq!(third.summary.title.as_deref(), Some("Indexed Title"));
+        assert_eq!(
+            detail_cache::test_hooks::snapshot_counters().attribution_lineage_repair_opens,
+            0
         );
     }
 }

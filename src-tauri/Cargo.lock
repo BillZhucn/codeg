@@ -1776,6 +1776,7 @@ dependencies = [
  "flate2",
  "insta",
  "jsonc-parser",
+ "libc",
  "percent-encoding",
  "prost",
  "regex",

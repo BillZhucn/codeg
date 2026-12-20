@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, LazyLock};
 
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, DatabaseConnection, EntityTrait,
@@ -68,6 +69,32 @@ fn build_parser(agent_type: AgentType, env: &AgentEnv) -> Box<dyn AgentParser> {
 /// apart by the directory they ran in.
 /// Duplicates are dropped by `(agent_type, id)`, matching
 /// `list_conversations_sync`.
+const LOCAL_SUMMARY_SCAN_CONCURRENCY: usize = 4;
+
+fn local_summary_scan_semaphore() -> Arc<tokio::sync::Semaphore> {
+    static SEM: LazyLock<Arc<tokio::sync::Semaphore>> =
+        LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(LOCAL_SUMMARY_SCAN_CONCURRENCY)));
+    Arc::clone(&SEM)
+}
+
+async fn spawn_blocking_with_permit<T, F>(
+    semaphore: Arc<tokio::sync::Semaphore>,
+    f: F,
+) -> tokio::task::JoinHandle<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = semaphore
+        .acquire_owned()
+        .await
+        .expect("local summary scan semaphore must stay open");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+}
+
 pub async fn collect_local_summaries<F>(
     envs: &AgentEnvs,
     mut on_agent_done: F,
@@ -76,26 +103,24 @@ where
     F: FnMut(AgentType, u32, u32, u32),
 {
     let total = ALL_PARSER_AGENTS.len() as u32;
+    let semaphore = local_summary_scan_semaphore();
 
-    let tasks: Vec<(AgentType, tokio::task::JoinHandle<Vec<ConversationSummary>>)> =
-        ALL_PARSER_AGENTS
-            .into_iter()
-            .map(|at| {
-                let env = envs.get(at);
-                (
-                    at,
-                    tokio::task::spawn_blocking(move || {
-                        match build_parser(at, &env).list_conversations() {
-                            Ok(convs) => convs,
-                            Err(e) => {
-                                tracing::error!(target: "codeg_lib::db::service::import_service", "Error listing {} conversations: {}", at, e);
-                                Vec::new()
-                            }
-                        }
-                    }),
-                )
-            })
-            .collect();
+    let mut tasks: Vec<(AgentType, tokio::task::JoinHandle<Vec<ConversationSummary>>)> =
+        Vec::with_capacity(ALL_PARSER_AGENTS.len());
+    for at in ALL_PARSER_AGENTS {
+        let env = envs.get(at);
+        let handle = spawn_blocking_with_permit(Arc::clone(&semaphore), move || {
+            match build_parser(at, &env).list_conversations() {
+                Ok(convs) => convs,
+                Err(e) => {
+                    tracing::error!(target: "codeg_lib::db::service::import_service", "Error listing {} conversations: {}", at, e);
+                    Vec::new()
+                }
+            }
+        })
+        .await;
+        tasks.push((at, handle));
+    }
 
     let mut all: Vec<(AgentType, ConversationSummary)> = Vec::new();
     let mut seen: std::collections::HashSet<(AgentType, String)> = std::collections::HashSet::new();
@@ -2559,5 +2584,79 @@ mod tests {
             None,
             "hidden edit branch session on disk must never be re-imported"
         );
+    }
+
+    #[tokio::test]
+    async fn scan_permit_stays_held_after_caller_cancelled_until_blocking_finishes() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(LOCAL_SUMMARY_SCAN_CONCURRENCY));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let handle = spawn_blocking_with_permit(Arc::clone(&sem), move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            let _ = done_tx.send(());
+        })
+        .await;
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("blocking scan started");
+        assert_eq!(
+            sem.available_permits(),
+            LOCAL_SUMMARY_SCAN_CONCURRENCY - 1,
+            "permit must be acquired before blocking task completes"
+        );
+
+        // Dropping the JoinHandle simulates the caller being cancelled mid-scan.
+        drop(handle);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            sem.available_permits(),
+            LOCAL_SUMMARY_SCAN_CONCURRENCY - 1,
+            "OwnedSemaphorePermit must remain held after caller cancellation"
+        );
+
+        let _ = release_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), done_rx)
+            .await
+            .expect("blocking scan completed")
+            .expect("done signal");
+        for _ in 0..50 {
+            if sem.available_permits() == LOCAL_SUMMARY_SCAN_CONCURRENCY {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(sem.available_permits(), LOCAL_SUMMARY_SCAN_CONCURRENCY);
+    }
+
+    #[tokio::test]
+    async fn scan_semaphore_caps_concurrent_blocking_scans_at_four() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(LOCAL_SUMMARY_SCAN_CONCURRENCY));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for _ in 0..8 {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let h = spawn_blocking_with_permit(Arc::clone(&sem), move || {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                active.fetch_sub(1, Ordering::SeqCst);
+            })
+            .await;
+            handles.push(h);
+        }
+        for h in handles {
+            h.await.expect("join");
+        }
+        assert!(max_active.load(Ordering::SeqCst) <= LOCAL_SUMMARY_SCAN_CONCURRENCY);
+        assert_eq!(sem.available_permits(), LOCAL_SUMMARY_SCAN_CONCURRENCY);
     }
 }

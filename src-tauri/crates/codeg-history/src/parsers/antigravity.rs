@@ -2202,9 +2202,9 @@ pub fn next_migration_nonce() -> u64 {
 
 /// 将旧版 SQLite 轨迹库导出为自包含的单文件副本。
 ///
-/// 优先使用 SQLite Online Backup API（自动合并 `-wal` 中的未 checkpoint 页），
+/// 使用 SQLite Online Backup API 备份旧轨迹库（自动合并 `-wal` 中的未 checkpoint 页），
 /// 先尝试只读打开，遇 `SQLITE_READONLY_RECOVERY` 时回退读写模式（与解析器一致）。
-/// 若源库不存在非空 `-wal` 且 SQLite 备份异常，则回退普通文件拷贝。
+/// 若两次备份均失败则直接报错（fail closed，绝不回退普通 `std::fs::copy`）。
 pub fn copy_legacy_sqlite_db(src: &Path, dest: &Path) -> Result<(), String> {
     let try_backup = |flags: OpenFlags| -> Result<(), rusqlite::Error> {
         let _ = std::fs::remove_file(dest);
@@ -2221,22 +2221,11 @@ pub fn copy_legacy_sqlite_db(src: &Path, dest: &Path) -> Result<(), String> {
     };
 
     if let Some(err) = backup_err {
-        let mut wal_os = src.as_os_str().to_os_string();
-        wal_os.push("-wal");
-        let has_pending_wal = is_non_empty_file(Path::new(&wal_os));
-        if has_pending_wal {
-            return Err(format!(
-                "SQLite 备份旧轨迹库失败且存在未合并 WAL ({}): {err}",
-                src.display()
-            ));
-        }
         let _ = std::fs::remove_file(dest);
-        std::fs::copy(src, dest).map_err(|copy_err| {
-            format!(
-                "复制旧轨迹库失败 ({}): sqlite={err}; copy={copy_err}",
-                src.display()
-            )
-        })?;
+        return Err(format!(
+            "SQLite 备份旧轨迹库失败 ({}): {err}",
+            src.display()
+        ));
     }
 
     if !is_non_empty_file(dest) {
@@ -3813,6 +3802,13 @@ pub struct AntigravityParser {
     pub fallback: Option<PathBuf>,
 }
 
+#[cfg(not(unix))]
+type AgySubagentDep = (
+    String,
+    Option<PathBuf>,
+    super::detail_cache::DependencyState<super::sqlite_ro::SqliteHeaderFingerprint>,
+);
+
 impl AntigravityParser {
     pub fn new() -> Self {
         Self::for_env(&AgentEnv::inherited())
@@ -3988,6 +3984,158 @@ impl AntigravityParser {
                 }
             }
         }
+    }
+
+    #[cfg(not(unix))]
+    fn attach_subagent_stats_tracked_win(
+        &self,
+        parent_id: &str,
+        parsed: &mut SessionParse,
+    ) -> Vec<AgySubagentDep> {
+        const MAX_ENTRIES: usize = 256;
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+        type SubStatsCache = super::detail_cache::ByteBoundedLru<
+            PathBuf,
+            (
+                super::sqlite_ro::SqliteHeaderFingerprint,
+                Option<AgentExecutionStats>,
+            ),
+        >;
+        static CACHE: OnceLock<Mutex<SubStatsCache>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| {
+            Mutex::new(super::detail_cache::ByteBoundedLru::new(
+                MAX_ENTRIES,
+                MAX_BYTES,
+                MAX_ENTRY_BYTES,
+            ))
+        });
+
+        let mut deps = Vec::new();
+        for launch in &parsed.subagent_launches {
+            // Always re-run `resolve_db` so winner switches invalidate cleanly.
+            let Some(db_path) = self.resolve_db(&launch.child_id) else {
+                deps.push((
+                    launch.child_id.clone(),
+                    None,
+                    super::detail_cache::DependencyState::Absent,
+                ));
+                continue;
+            };
+            let fp_before = super::sqlite_ro::strict_header_fingerprint(&db_path);
+            let mut cached_stats = None;
+            if let super::detail_cache::DependencyState::Verified(ref fp) = fp_before {
+                if let Ok(mut guard) = cache.lock() {
+                    if let Some((cached_fp, stats)) = guard.get(&db_path) {
+                        if cached_fp == fp {
+                            cached_stats = Some(stats.clone());
+                        }
+                    }
+                }
+            }
+            let (stats_opt, dep_state) = if let Some(mut stats) = cached_stats {
+                if let Some(ref mut s) = stats {
+                    // Always stamp this launch's own `type_name`.
+                    s.agent_type = launch.type_name.clone();
+                }
+                (stats, fp_before)
+            } else {
+                let mut child_tx_failed = false;
+                let outcome = super::detail_cache::with_reader_tag(
+                    super::detail_cache::ReaderTag::Statistics,
+                    || {
+                        super::sqlite_ro::with_read_tx_tracked(
+                            &db_path,
+                            probe_trajectory_steps,
+                            |conn| {
+                                let mut read = match try_read_steps(conn, &db_path) {
+                                    Ok(r) => r,
+                                    Err(_) => {
+                                        child_tx_failed = true;
+                                        return TrajectorySteps::default();
+                                    }
+                                };
+                                fill_saved_uploads(&mut read.steps, &db_path, TrajectoryRead::Summary);
+                                if !backfill_last_step_model(&mut read.steps, conn) {
+                                    match try_read_gen_models(conn) {
+                                        Ok(models) => backfill_step_models(&mut read.steps, &models),
+                                        Err(_) => {
+                                            child_tx_failed = true;
+                                        }
+                                    }
+                                }
+                                read
+                            },
+                        )
+                    },
+                );
+                let read = outcome.value.unwrap_or_default();
+                let child = project_steps_in(&read.steps, Some(&read.idx), Some(parent_id));
+                let stats = subagent_stats(&child.turns, launch);
+                let fp_after = super::sqlite_ro::strict_header_fingerprint(&db_path);
+                let placeholder_ok = is_placeholder_db(&db_path) && !outcome.had_open_or_probe_failure;
+                let read_complete = (outcome.tx_completed
+                    && !outcome.had_open_or_probe_failure
+                    && !child_tx_failed)
+                    || placeholder_ok;
+                let verified_state = if read_complete
+                    && fp_before == fp_after
+                    && matches!(fp_after, super::detail_cache::DependencyState::Verified(_))
+                {
+                    if let super::detail_cache::DependencyState::Verified(ref fp) = fp_after {
+                        let est = stats.as_ref().map_or(64, |s| {
+                            let tc_bytes: usize = s
+                                .tool_calls
+                                .iter()
+                                .map(|tc| {
+                                    tc.tool_name.len()
+                                        + tc.input_preview.as_deref().map_or(0, str::len)
+                                        + tc.output_preview.as_deref().map_or(0, str::len)
+                                        + 48
+                                })
+                                .sum();
+                            let tl_bytes: usize = s
+                                .timeline
+                                .iter()
+                                .map(|tl| {
+                                    tl.entry_type.len()
+                                        + tl.text.as_deref().map_or(0, str::len)
+                                        + 32
+                                })
+                                .sum();
+                            tc_bytes + tl_bytes + 128
+                        });
+                        if est <= MAX_ENTRY_BYTES {
+                            if let Ok(mut guard) = cache.lock() {
+                                guard.insert(db_path.clone(), (fp.clone(), stats.clone()), est);
+                            }
+                        }
+                    }
+                    fp_after
+                } else {
+                    super::detail_cache::DependencyState::Unverifiable
+                };
+                (stats, verified_state)
+            };
+            deps.push((launch.child_id.clone(), Some(db_path), dep_state));
+            let Some(stats) = stats_opt else {
+                continue;
+            };
+            for block in parsed.turns.iter_mut().flat_map(|t| t.blocks.iter_mut()) {
+                if let ContentBlock::ToolResult {
+                    tool_use_id: Some(id),
+                    agent_stats,
+                    ..
+                } = block
+                {
+                    if *id == launch.call_id {
+                        *agent_stats = Some(stats);
+                        break;
+                    }
+                }
+            }
+        }
+        deps
     }
 }
 
@@ -4167,19 +4315,153 @@ impl AgentParser for AntigravityParser {
                 conversation_id.to_string(),
             ));
         };
-        let mut parsed = self.build(conversation_id, &db_path, None, TrajectoryRead::Full);
-        self.attach_subagent_stats(conversation_id, &mut parsed);
 
-        let mut turns = parsed.turns.clone();
+        #[cfg(not(unix))]
+        let primary_before = super::sqlite_ro::strict_header_fingerprint(&db_path);
+        #[cfg(not(unix))]
+        let cache_key = super::detail_cache::DetailCacheKey {
+            agent_type: AgentType::Antigravity,
+            primary_path: db_path.clone(),
+            conversation_id: conversation_id.to_string(),
+            variant: 0,
+            scope_key: self.base_dir.clone(),
+        };
+
+        #[cfg(not(unix))]
+        if let super::detail_cache::DependencyState::Verified(ref fp_live) = primary_before {
+            if let Some((mut detail, base_has_cwd, base_title)) =
+                super::detail_cache::global_detail_cache_lookup::<AgyDetailCacheMeta, _, _>(
+                    &cache_key,
+                    |entry| {
+                        let meta = &entry.metadata;
+                        if meta.primary_fp != *fp_live {
+                            return None;
+                        }
+                        if !validate_agy_detail_cache_meta(self, meta) {
+                            return None;
+                        }
+                        Some((
+                            entry.detail.clone(),
+                            meta.base_has_cwd,
+                            meta.base_title.clone(),
+                        ))
+                    },
+                )
+            {
+                let cwd_summary_db = self.summary_db_path();
+                let title_summary_db = summary_db_beside(&db_path);
+                let (idx_cwd, idx_title) = load_summary_overlay_win(
+                    &cwd_summary_db,
+                    title_summary_db.as_deref(),
+                    conversation_id,
+                    !base_has_cwd,
+                );
+                if !base_has_cwd {
+                    let cwd = idx_cwd.or_else(|| {
+                        self.resolve_meta(conversation_id)
+                            .and_then(|p| read_sidecar_cwd(&p))
+                    });
+                    detail.summary.folder_name = cwd.as_deref().map(folder_name_from_path);
+                    detail.summary.folder_path = cwd;
+                }
+                if let Some(title) = idx_title {
+                    detail.summary.title = Some(title);
+                } else {
+                    detail.summary.title = base_title;
+                }
+                return Ok(detail);
+            }
+        }
+
+        // Single-snapshot primary read: steps + gen_metadata + trajectory_metadata
+        // all execute inside ONE `BEGIN DEFERRED` read transaction.
+        let mut tx_query_failed = false;
+        let outcome = super::detail_cache::with_reader_tag(
+            super::detail_cache::ReaderTag::PrimarySqlite,
+            || {
+                super::sqlite_ro::with_read_tx_tracked(
+                    &db_path,
+                    probe_trajectory_steps,
+                    |conn| {
+                        let steps = match try_read_steps(conn, &db_path) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                tx_query_failed = true;
+                                TrajectorySteps::default()
+                            }
+                        };
+                        let gen_models = match try_read_gen_models(conn) {
+                            Ok(m) => m,
+                            Err(_) => {
+                                tx_query_failed = true;
+                                GenModels::default()
+                            }
+                        };
+                        let trajectory_meta = match try_read_trajectory_metadata_from_conn(conn) {
+                            Ok(m) => m,
+                            Err(_) => {
+                                tx_query_failed = true;
+                                None
+                            }
+                        };
+                        (steps, gen_models, trajectory_meta)
+                    },
+                )
+            },
+        );
+        #[cfg(not(unix))]
+        let primary_after = super::sqlite_ro::strict_header_fingerprint(&db_path);
+        #[cfg(unix)]
+        let _ = tx_query_failed;
+
+        let (mut read, gen_models, trajectory_meta) = outcome.value.unwrap_or_default();
+        // FS projections run strictly outside the SQLite read transaction.
+        #[cfg(unix)]
+        fill_saved_uploads(&mut read.steps, &db_path, TrajectoryRead::Full);
+        #[cfg(not(unix))]
+        let upload_deps =
+            fill_saved_uploads_tracked_win(&mut read.steps, &db_path, TrajectoryRead::Full);
+        backfill_step_models(&mut read.steps, &gen_models);
+
+        let parent = trajectory_meta
+            .as_ref()
+            .and_then(|meta| meta.parent_for(conversation_id));
+        let mut parsed = project_steps_in(&read.steps, Some(&read.idx), parent.as_deref());
+        parsed.watermark = read.watermark;
+        parsed.parent_conversation_id = parent;
+
+        let sibling_meta = db_path.with_extension(METADATA_FILE_SUFFIX);
+        let (sibling_cwd, sibling_meta_state) = read_sidecar_cwd_checked(&sibling_meta);
+        #[cfg(unix)]
+        let _ = &sibling_meta_state;
+        parsed.cwd = sibling_cwd
+            .or_else(|| trajectory_meta.as_ref().and_then(TrajectoryMetadata::cwd));
+        parsed.agent_title = trajectory_meta
+            .as_ref()
+            .and_then(TrajectoryMetadata::workflow_role);
+        let base_has_cwd = parsed.cwd.is_some();
+        let base_title = parsed
+            .agent_title
+            .clone()
+            .or_else(|| parsed.first_user_text.clone());
+
+        #[cfg(not(unix))]
+        let meta_deps: Vec<(
+            PathBuf,
+            super::detail_cache::DependencyState<super::detail_cache::StrongFileToken>,
+        )> = vec![(sibling_meta.clone(), sibling_meta_state)];
+
+        #[cfg(unix)]
+        self.attach_subagent_stats(conversation_id, &mut parsed);
+        #[cfg(not(unix))]
+        let subagent_deps = self.attach_subagent_stats_tracked_win(conversation_id, &mut parsed);
+
+        // Preserve exact zero-clone move of turns out of `parsed`.
+        let mut turns = std::mem::take(&mut parsed.turns);
         relocate_orphaned_tool_results(&mut turns);
         structurize_read_tool_output(&mut turns);
         backfill_turn_durations(&mut turns, &[]);
 
-        // Context-window occupancy is the LATEST step's input side, never the
-        // per-turn sum: usage is recorded per step and every step re-sends the
-        // whole prefix, so summing would re-count the cached prompt once per
-        // step. Capacity is inferred from the model name — the trajectory
-        // records no window size of its own (see `agy_context_window`).
         let mut unplaced = TurnUsage::default();
         for (at, usage) in &parsed.spend_elsewhere {
             if !crate::parsers::add_usage_to_turn_current_at(&mut turns, *at, usage) {
@@ -4202,13 +4484,227 @@ impl AgentParser for AntigravityParser {
             max_tokens,
         );
 
-        Ok(ConversationDetail {
-            summary: self.summary_from(conversation_id, &parsed),
+        let base_summary = self.summary_from(conversation_id, &parsed);
+        let mut detail = ConversationDetail {
+            summary: base_summary,
             turns,
             session_stats,
             transcript_watermark: parsed.watermark,
-        })
+        };
+
+        // Store the pre-summary-overlay detail in Windows `detail_cache` so
+        // external `conversation_summaries.db` edits never require invalidation.
+        #[cfg(not(unix))]
+        {
+            let is_placeholder = is_placeholder_db(&db_path);
+            let tx_ok = if is_placeholder {
+                !outcome.had_open_or_probe_failure
+            } else {
+                outcome.tx_completed && !outcome.had_open_or_probe_failure && !tx_query_failed
+            };
+            if tx_ok && primary_before == primary_after {
+                if let super::detail_cache::DependencyState::Verified(primary_fp) = primary_after {
+                    let est = super::detail_cache::estimate_detail_bytes(&detail);
+                    let meta_ok = meta_deps.iter().all(|(_, s)| !s.is_unverifiable());
+                    let uploads_ok = upload_deps.iter().all(|(_, s)| !s.is_unverifiable());
+                    let subs_ok = subagent_deps.iter().all(|(_, _, s)| !s.is_unverifiable());
+                    if meta_ok
+                        && uploads_ok
+                        && subs_ok
+                        && est <= super::detail_cache::DETAIL_CACHE_MAX_ENTRY_BYTES
+                    {
+                        let meta = AgyDetailCacheMeta {
+                            primary_fp,
+                            meta_deps,
+                            upload_deps,
+                            subagents: subagent_deps,
+                            base_has_cwd,
+                            base_title: base_title.clone(),
+                        };
+                        let dummy_tok = super::detail_cache::StrongFileToken::AppendOnly {
+                            size: 0,
+                            mtime: None,
+                            digest: [0u8; 32],
+                            full_hash: true,
+                        };
+                        super::detail_cache::global_detail_cache_store(
+                            cache_key,
+                            super::detail_cache::DetailCacheEntry {
+                                primary_token: dummy_tok,
+                                detail: detail.clone(),
+                                metadata: meta,
+                            },
+                            est,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Overlay external `conversation_summaries.db` (and fallback `.meta`)
+        // OUTSIDE `detail_cache`.
+        let cwd_summary_db = self.summary_db_path();
+        let title_summary_db = summary_db_beside(&db_path);
+        #[cfg(unix)]
+        let (idx_cwd, idx_title) = load_summary_overlay_unix(
+            &cwd_summary_db,
+            title_summary_db.as_deref(),
+            conversation_id,
+            !base_has_cwd,
+        );
+        #[cfg(not(unix))]
+        let (idx_cwd, idx_title) = load_summary_overlay_win(
+            &cwd_summary_db,
+            title_summary_db.as_deref(),
+            conversation_id,
+            !base_has_cwd,
+        );
+        if !base_has_cwd {
+            let cwd = idx_cwd.or_else(|| {
+                self.resolve_meta(conversation_id)
+                    .and_then(|p| read_sidecar_cwd(&p))
+            });
+            detail.summary.folder_name = cwd.as_deref().map(folder_name_from_path);
+            detail.summary.folder_path = cwd;
+        }
+        if let Some(title) = idx_title {
+            detail.summary.title = Some(title);
+        } else {
+            detail.summary.title = base_title;
+        }
+
+        Ok(detail)
     }
+}
+
+#[cfg(not(unix))]
+struct AgyDetailCacheMeta {
+    primary_fp: super::sqlite_ro::SqliteHeaderFingerprint,
+    meta_deps: Vec<(
+        PathBuf,
+        super::detail_cache::DependencyState<super::detail_cache::StrongFileToken>,
+    )>,
+    upload_deps: Vec<(
+        PathBuf,
+        super::detail_cache::DependencyState<super::detail_cache::StrongFileToken>,
+    )>,
+    subagents: Vec<AgySubagentDep>,
+    base_has_cwd: bool,
+    base_title: Option<String>,
+}
+
+#[cfg(not(unix))]
+fn validate_agy_detail_cache_meta(parser: &AntigravityParser, meta: &AgyDetailCacheMeta) -> bool {
+    for (p, expected) in &meta.meta_deps {
+        if expected.is_unverifiable() || super::detail_cache::strong_file_token_exact(p) != *expected
+        {
+            return false;
+        }
+    }
+    for (p, expected) in &meta.upload_deps {
+        if expected.is_unverifiable() || super::detail_cache::strong_file_token_exact(p) != *expected
+        {
+            return false;
+        }
+    }
+    for (child_id, expected_path, expected_fp) in &meta.subagents {
+        if expected_fp.is_unverifiable() {
+            return false;
+        }
+        let live_path = parser.resolve_db(child_id);
+        if live_path != *expected_path {
+            return false;
+        }
+        if let Some(ref p) = live_path {
+            if super::sqlite_ro::strict_header_fingerprint(p) != *expected_fp {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn load_summary_overlay_unix(
+    cwd_db: &Path,
+    title_db: Option<&Path>,
+    conversation_id: &str,
+    want_cwd: bool,
+) -> (Option<String>, Option<String>) {
+    let read_one = |db: &Path, do_cwd: bool, do_title: bool| -> (Option<String>, Option<String>) {
+        if !db.is_file() {
+            return (None, None);
+        }
+        super::detail_cache::with_reader_tag(super::detail_cache::ReaderTag::SummarySqlite, || {
+            super::sqlite_ro::with_read_tx(db, probe_summary_db, |conn| {
+                let cwd = do_cwd
+                    .then(|| {
+                        conn.query_row(
+                            "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?1",
+                            [conversation_id],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .ok()
+                        .and_then(|raw| parse_primary_workspace_uri(&raw))
+                    })
+                    .flatten();
+                let title = do_title
+                    .then(|| {
+                        conn.query_row(
+                            "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
+                            [conversation_id],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .ok()
+                        .and_then(|raw| summary_title(&raw))
+                    })
+                    .flatten();
+                (cwd, title)
+            })
+        })
+        .unwrap_or((None, None))
+    };
+
+    if let Some(tdb) = title_db {
+        if tdb == cwd_db {
+            return read_one(cwd_db, want_cwd, true);
+        }
+        let cwd = if want_cwd {
+            read_one(cwd_db, true, false).0
+        } else {
+            None
+        };
+        let title = read_one(tdb, false, true).1;
+        (cwd, title)
+    } else if want_cwd {
+        (read_one(cwd_db, true, false).0, None)
+    } else {
+        (None, None)
+    }
+}
+
+#[cfg(not(unix))]
+fn load_summary_overlay_win(
+    cwd_db: &Path,
+    title_db: Option<&Path>,
+    conversation_id: &str,
+    want_cwd: bool,
+) -> (Option<String>, Option<String>) {
+    let cwd = if want_cwd {
+        load_summary_index_checked_win(cwd_db)
+            .cwds
+            .get(conversation_id)
+            .cloned()
+    } else {
+        None
+    };
+    let title = title_db.and_then(|tdb| {
+        load_summary_index_checked_win(tdb)
+            .titles
+            .get(conversation_id)
+            .cloned()
+    });
+    (cwd, title)
 }
 
 // ---------------------------------------------------------------------------
@@ -4321,6 +4817,38 @@ fn fill_saved_uploads(steps: &mut [Step], db_path: &Path, depth: TrajectoryRead)
             TrajectoryRead::Summary => vec![0],
         };
     }
+}
+
+#[cfg(not(unix))]
+fn fill_saved_uploads_tracked_win(
+    steps: &mut [Step],
+    db_path: &Path,
+    depth: TrajectoryRead,
+) -> Vec<(
+    PathBuf,
+    super::detail_cache::DependencyState<super::detail_cache::StrongFileToken>,
+)> {
+    let mut deps = Vec::new();
+    let saved = steps
+        .iter_mut()
+        .filter_map(|step| step.user_input.as_mut())
+        .flat_map(|input| input.media.iter_mut())
+        .filter(|media| {
+            media.data.is_empty() && !media.uri.is_empty() && media.mime_type.starts_with("image/")
+        });
+    for media in saved {
+        media.data = match depth {
+            TrajectoryRead::Full => {
+                let (bytes_opt, path_opt, state) = read_saved_upload_checked(media, db_path);
+                if let Some(p) = path_opt {
+                    deps.push((p, state));
+                }
+                bytes_opt.unwrap_or_default()
+            }
+            TrajectoryRead::Summary => vec![0],
+        };
+    }
+    deps
 }
 
 /// The listing's half of [`backfill_step_models`]: only the step the
@@ -4473,18 +5001,21 @@ pub fn try_read_recent_response_models(
     Ok(out)
 }
 
-/// Read every `gen_metadata` row that names its model. A missing table (the
-/// standalone server's older stores) or an undecodable row just yields fewer
-/// entries — the model is display data, never a reason to drop the session.
-pub fn read_gen_models(conn: &Connection) -> GenModels {
+fn is_missing_table_err(err: &rusqlite::Error) -> bool {
+    matches!(err, rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("no such table"))
+        || err.to_string().contains("no such table")
+}
+
+fn try_read_gen_models(conn: &Connection) -> Result<GenModels, rusqlite::Error> {
     let mut models = GenModels::default();
-    let Ok(mut stmt) = conn.prepare("SELECT data FROM gen_metadata ORDER BY idx") else {
-        return models;
+    let mut stmt = match conn.prepare("SELECT data FROM gen_metadata ORDER BY idx") {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_table_err(&err) => return Ok(models),
+        Err(err) => return Err(err),
     };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0)) else {
-        return models;
-    };
-    for data in rows.flatten() {
+    let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+    for row in rows {
+        let data = row?;
         let Ok(gen) = GenMetadata::decode(data.as_slice()) else {
             continue;
         };
@@ -4512,7 +5043,14 @@ pub fn read_gen_models(conn: &Connection) -> GenModels {
                 .insert(gen.execution_id, name.to_string());
         }
     }
-    models
+    Ok(models)
+}
+
+/// Read every `gen_metadata` row that names its model. A missing table (the
+/// standalone server's older stores) or an undecodable row just yields fewer
+/// entries — the model is display data, never a reason to drop the session.
+pub fn read_gen_models(conn: &Connection) -> GenModels {
+    try_read_gen_models(conn).unwrap_or_default()
 }
 
 /// Give each generated step that carries no `model_info` (every `agy acp`
@@ -4657,19 +5195,61 @@ pub fn try_open_trajectory(db_path: &Path, flags: OpenFlags) -> Option<Connectio
     Some(conn)
 }
 
+fn is_sqlite_companion_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|name| {
+            name.ends_with(".db")
+                || name.ends_with(".db-wal")
+                || name.ends_with(".db-shm")
+                || name.ends_with(".db-journal")
+        })
+}
+
+fn read_sidecar_cwd_checked(
+    meta_path: &Path,
+) -> (
+    Option<String>,
+    super::detail_cache::DependencyState<super::detail_cache::StrongFileToken>,
+) {
+    const META_MAX_BYTES: usize = 1024 * 1024;
+    if is_sqlite_companion_path(meta_path) {
+        return (None, super::detail_cache::DependencyState::Unverifiable);
+    }
+    let read = match super::detail_cache::with_reader_tag(
+        super::detail_cache::ReaderTag::Index,
+        || super::detail_cache::read_mutable_bytes(meta_path, META_MAX_BYTES),
+    ) {
+        Ok(read) => read,
+        Err(err) if err.is_not_found() => {
+            return (None, super::detail_cache::DependencyState::Absent);
+        }
+        Err(_) => return (None, super::detail_cache::DependencyState::Unverifiable),
+    };
+    let cwd = serde_json::from_slice::<serde_json::Value>(read.bytes())
+        .ok()
+        .and_then(|value| {
+            value
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let state = match read.verified_token() {
+        Some(tok) => super::detail_cache::DependencyState::Verified(tok.clone()),
+        None => super::detail_cache::DependencyState::Unverifiable,
+    };
+    (cwd, state)
+}
+
 /// The `cwd` the session ran in, from its `.meta` sidecar. Deliberately no
 /// fallback to the Gemini home (which is what the server's own `session/list`
 /// substitutes): an unknown cwd must read as unknown here, not as a folder the
 /// user never worked in.
 pub fn read_sidecar_cwd(meta_path: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(meta_path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    value
-        .get("cwd")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    read_sidecar_cwd_checked(meta_path).0
 }
 
 /// `trajectory_metadata_blob.data` — the per-conversation metadata record, a
@@ -4718,15 +5298,23 @@ pub fn read_trajectory_metadata(db_path: &Path) -> Option<TrajectoryMetadata> {
     read_trajectory_metadata_from_conn(&conn)
 }
 
+fn try_read_trajectory_metadata_from_conn(
+    conn: &Connection,
+) -> Result<Option<TrajectoryMetadata>, rusqlite::Error> {
+    match conn.query_row(
+        "SELECT data FROM trajectory_metadata_blob ORDER BY id = 'main' DESC LIMIT 1",
+        [],
+        |row| row.get::<_, Vec<u8>>(0),
+    ) {
+        Ok(data) => Ok(TrajectoryMetadata::decode(data.as_slice()).ok()),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(err) if is_missing_table_err(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 pub fn read_trajectory_metadata_from_conn(conn: &Connection) -> Option<TrajectoryMetadata> {
-    let data: Vec<u8> = conn
-        .query_row(
-            "SELECT data FROM trajectory_metadata_blob ORDER BY id = 'main' DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .ok()?;
-    TrajectoryMetadata::decode(data.as_slice()).ok()
+    try_read_trajectory_metadata_from_conn(conn).ok().flatten()
 }
 
 impl TrajectoryMetadata {
@@ -4835,6 +5423,52 @@ fn load_summary_index_opt(summary_db: &Path) -> Option<SummaryIndex> {
         cwds: load_summary_cwds(conn),
         titles: load_summary_titles(conn),
     })
+}
+
+#[cfg(not(unix))]
+fn load_summary_index_checked_win(summary_db: &Path) -> Arc<SummaryIndex> {
+    let fp_before = super::sqlite_ro::strict_header_fingerprint(summary_db);
+    let super::detail_cache::DependencyState::Verified(fp) = fp_before else {
+        return Arc::new(SummaryIndex::default());
+    };
+    if let Ok(cache) = summary_index_cache().lock() {
+        if let Some(entry) = cache.get(summary_db) {
+            if entry.fingerprint == fp {
+                return Arc::clone(&entry.index);
+            }
+        }
+    }
+    let outcome = super::detail_cache::with_reader_tag(
+        super::detail_cache::ReaderTag::SummarySqlite,
+        || {
+            super::sqlite_ro::with_read_tx_tracked(summary_db, probe_summary_db, |conn| {
+                SummaryIndex {
+                    cwds: load_summary_cwds(conn),
+                    titles: load_summary_titles(conn),
+                }
+            })
+        },
+    );
+    let Some(loaded) = outcome.value else {
+        return Arc::new(SummaryIndex::default());
+    };
+    let index = Arc::new(loaded);
+    if outcome.tx_completed
+        && !outcome.had_open_or_probe_failure
+        && super::sqlite_ro::strict_header_fingerprint(summary_db)
+            == super::detail_cache::DependencyState::Verified(fp.clone())
+    {
+        if let Ok(mut cache) = summary_index_cache().lock() {
+            cache.insert(
+                summary_db.to_path_buf(),
+                CachedSummaryIndex {
+                    fingerprint: fp,
+                    index: Arc::clone(&index),
+                },
+            );
+        }
+    }
+    index
 }
 
 fn load_summary_index_cached(summary_db: &Path) -> Arc<SummaryIndex> {
@@ -5089,27 +5723,187 @@ const SAVED_UPLOAD_MAX_BYTES: u64 = 24 * 1024 * 1024;
 /// or sibling `<cli>/brain/` store and names a non-empty file of at most
 /// [`SAVED_UPLOAD_MAX_BYTES`]. Arbitrary paths outside the Antigravity store
 /// are refused so an imported/crafted trajectory cannot read local secrets.
-fn read_saved_upload(media: &UserMedia, db_path: &Path) -> Option<Vec<u8>> {
+fn read_saved_upload_checked(
+    media: &UserMedia,
+    db_path: &Path,
+) -> (
+    Option<Vec<u8>>,
+    Option<PathBuf>,
+    super::detail_cache::DependencyState<super::detail_cache::StrongFileToken>,
+) {
     let path = Path::new(&media.uri);
     if !path.is_absolute() {
-        return None;
+        return (None, None, super::detail_cache::DependencyState::Absent);
     }
-    let canon = std::fs::canonicalize(path).ok()?;
-    let db_dir = db_path.parent()?;
-    let canon_db_dir = std::fs::canonicalize(db_dir).ok()?;
+    let Ok(canon) = std::fs::canonicalize(path) else {
+        return (None, None, super::detail_cache::DependencyState::Absent);
+    };
+    let Some(db_dir) = db_path.parent() else {
+        return (None, None, super::detail_cache::DependencyState::Absent);
+    };
+    let Ok(canon_db_dir) = std::fs::canonicalize(db_dir) else {
+        return (None, None, super::detail_cache::DependencyState::Absent);
+    };
     let allowed = canon.starts_with(&canon_db_dir)
         || db_dir
             .parent()
             .and_then(|cli_root| std::fs::canonicalize(cli_root.join("brain")).ok())
             .is_some_and(|brain_dir| canon.starts_with(brain_dir));
     if !allowed {
-        return None;
+        return (None, None, super::detail_cache::DependencyState::Absent);
     }
-    let meta = std::fs::metadata(&canon).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > SAVED_UPLOAD_MAX_BYTES {
-        return None;
+    if is_sqlite_companion_path(&canon) {
+        return (
+            None,
+            Some(canon),
+            super::detail_cache::DependencyState::Unverifiable,
+        );
     }
-    std::fs::read(&canon).ok()
+
+    #[cfg(not(unix))]
+    {
+        const MAX_ENTRIES: usize = 32;
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
+        const MAX_ENTRY_BYTES: usize = SAVED_UPLOAD_MAX_BYTES as usize;
+        type UploadCache = super::detail_cache::ByteBoundedLru<
+            PathBuf,
+            (super::detail_cache::StrongFileToken, Vec<u8>),
+        >;
+        static CACHE: OnceLock<Mutex<UploadCache>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| {
+            Mutex::new(super::detail_cache::ByteBoundedLru::new(
+                MAX_ENTRIES,
+                MAX_BYTES,
+                MAX_ENTRY_BYTES,
+            ))
+        });
+
+        let cached_tok = cache
+            .lock()
+            .ok()
+            .and_then(|mut g| g.get(&canon).map(|(tok, _)| tok.clone()));
+        let mut can_store = true;
+        if let Some(cached_tok) = cached_tok {
+            match super::detail_cache::strong_file_token_exact(&canon) {
+                super::detail_cache::DependencyState::Verified(live_tok)
+                    if live_tok == cached_tok =>
+                {
+                    if let Ok(mut g) = cache.lock() {
+                        if let Some((tok, bytes)) = g.get(&canon) {
+                            if *tok == live_tok {
+                                return (
+                                    Some(bytes.clone()),
+                                    Some(canon),
+                                    super::detail_cache::DependencyState::Verified(live_tok),
+                                );
+                            }
+                        }
+                    }
+                }
+                super::detail_cache::DependencyState::Absent => {
+                    if let Ok(mut g) = cache.lock() {
+                        g.remove(&canon);
+                    }
+                    return (
+                        None,
+                        Some(canon),
+                        super::detail_cache::DependencyState::Absent,
+                    );
+                }
+                super::detail_cache::DependencyState::Unverifiable => {
+                    can_store = false;
+                }
+                super::detail_cache::DependencyState::Verified(_) => {}
+            }
+        }
+
+        let read = match super::detail_cache::with_reader_tag(
+            super::detail_cache::ReaderTag::Other,
+            || super::detail_cache::read_mutable_bytes(&canon, MAX_ENTRY_BYTES),
+        ) {
+            Ok(read) => read,
+            Err(err) if err.is_not_found() => {
+                return (
+                    None,
+                    Some(canon),
+                    super::detail_cache::DependencyState::Absent,
+                );
+            }
+            Err(_) => {
+                return (
+                    None,
+                    Some(canon),
+                    super::detail_cache::DependencyState::Unverifiable,
+                );
+            }
+        };
+        if read.bytes().is_empty() || matches!(read, super::detail_cache::MutableRead::Oversized(_))
+        {
+            return (
+                None,
+                Some(canon),
+                super::detail_cache::DependencyState::Unverifiable,
+            );
+        }
+        let state = match read.verified_token() {
+            Some(tok) if can_store => {
+                let bytes = read.bytes().to_vec();
+                if let Ok(mut g) = cache.lock() {
+                    g.insert(canon.clone(), (tok.clone(), bytes.clone()), bytes.len());
+                }
+                return (
+                    Some(bytes),
+                    Some(canon),
+                    super::detail_cache::DependencyState::Verified(tok.clone()),
+                );
+            }
+            _ => super::detail_cache::DependencyState::Unverifiable,
+        };
+        (Some(read.into_bytes()), Some(canon), state)
+    }
+
+    #[cfg(unix)]
+    {
+        let read = match super::detail_cache::with_reader_tag(
+            super::detail_cache::ReaderTag::Other,
+            || {
+                super::detail_cache::read_mutable_bytes(&canon, SAVED_UPLOAD_MAX_BYTES as usize)
+            },
+        ) {
+            Ok(read) => read,
+            Err(err) if err.is_not_found() => {
+                return (
+                    None,
+                    Some(canon),
+                    super::detail_cache::DependencyState::Absent,
+                );
+            }
+            Err(_) => {
+                return (
+                    None,
+                    Some(canon),
+                    super::detail_cache::DependencyState::Unverifiable,
+                );
+            }
+        };
+        if read.bytes().is_empty() || matches!(read, super::detail_cache::MutableRead::Oversized(_))
+        {
+            return (
+                None,
+                Some(canon),
+                super::detail_cache::DependencyState::Unverifiable,
+            );
+        }
+        (
+            Some(read.into_bytes()),
+            Some(canon),
+            super::detail_cache::DependencyState::Unverifiable,
+        )
+    }
+}
+
+fn read_saved_upload(media: &UserMedia, db_path: &Path) -> Option<Vec<u8>> {
+    read_saved_upload_checked(media, db_path).0
 }
 
 /// Project steps read without their `idx` (a slice of a trajectory): the
@@ -10354,5 +11148,148 @@ mod tests {
             .expect("cached + incremental trajectory scan should retain sentinel");
         assert_eq!(second.runs.len(), 1);
         assert_eq!(second.runs[0].sentinel_id, sentinel);
+    }
+
+    #[test]
+    fn copy_legacy_sqlite_db_fails_closed_without_fs_copy_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("corrupt.db");
+        let dest = dir.path().join("dest.db");
+        std::fs::write(&src, b"not a sqlite database at all").unwrap();
+        let err = copy_legacy_sqlite_db(&src, &dest).expect_err("must fail closed");
+        assert!(!err.is_empty());
+        assert!(!dest.exists(), "must never fall back to raw fs::copy");
+    }
+
+    #[test]
+    fn read_sidecar_cwd_rejects_sqlite_companion_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["s.db", "s.db-wal", "s.db-shm", "s.db-journal"] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, r#"{"cwd":"/should/be/rejected"}"#).unwrap();
+            let (cwd, state) = read_sidecar_cwd_checked(&p);
+            assert!(cwd.is_none());
+            assert!(state.is_unverifiable());
+        }
+    }
+
+    #[test]
+    fn antigravity_single_snapshot_and_placeholder_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli_dir = dir.path().join("antigravity-cli");
+        let sessions_dir = cli_dir.join("conversations");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let id = "12345678-1234-1234-1234-1234567890ab";
+        let db_path = sessions_dir.join(format!("{id}.db"));
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB)",
+            [],
+        )
+        .unwrap();
+        let step = Step {
+            user_input: Some(UserInput {
+                user_response: "hello agy".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO steps (idx, step_payload) VALUES (0, ?1)",
+            [step.encode_to_vec()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let parser = AntigravityParser::with_base_dir(sessions_dir.clone());
+        let _guard = super::super::detail_cache::test_hooks::install();
+        let first = parser.get_conversation(id).expect("first read");
+        assert_eq!(first.turns.len(), 1);
+        let c1 = super::super::detail_cache::test_hooks::snapshot_counters();
+        assert_eq!(c1.primary_sqlite_open_attempts, 1);
+
+        #[cfg(not(unix))]
+        {
+            super::super::detail_cache::test_hooks::reset_counters();
+            let second = parser.get_conversation(id).expect("warm hit");
+            assert_eq!(second.turns.len(), 1);
+            let c2 = super::super::detail_cache::test_hooks::snapshot_counters();
+            assert_eq!(c2.primary_sqlite_open_attempts, 0);
+        }
+
+        // Genuine 0-byte placeholder vs 0-byte main + non-empty -wal.
+        let ph = dir.path().join("empty.db");
+        std::fs::write(&ph, b"").unwrap();
+        assert!(is_placeholder_db(&ph));
+        std::fs::write(super::super::sqlite_ro::wal_path(&ph), b"pending").unwrap();
+        assert!(!is_placeholder_db(&ph));
+        #[cfg(not(unix))]
+        assert!(super::super::sqlite_ro::strict_header_fingerprint(&ph).is_unverifiable());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn antigravity_summary_overlay_updates_outside_detail_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli_dir = dir.path().join("antigravity-cli");
+        let sessions_dir = cli_dir.join("conversations");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let db_path = sessions_dir.join(format!("{id}.db"));
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB)",
+            [],
+        )
+        .unwrap();
+        let step = Step {
+            user_input: Some(UserInput {
+                user_response: "prompt".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO steps (idx, step_payload) VALUES (0, ?1)",
+            [step.encode_to_vec()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let sum_db = cli_dir.join(SUMMARY_DB_NAME);
+        let sconn = Connection::open(&sum_db).unwrap();
+        sconn
+            .execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT, title TEXT)",
+                [],
+            )
+            .unwrap();
+        sconn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '[]', 'First Title')",
+                [id],
+            )
+            .unwrap();
+
+        let parser = AntigravityParser::with_base_dir(sessions_dir);
+        let first = parser.get_conversation(id).unwrap();
+        assert_eq!(first.summary.title.as_deref(), Some("First Title"));
+
+        sconn
+            .execute(
+                "UPDATE conversation_summaries SET title = 'Updated Title' WHERE conversation_id = ?1",
+                [id],
+            )
+            .unwrap();
+        drop(sconn);
+
+        let _guard = super::super::detail_cache::test_hooks::install();
+        let second = parser.get_conversation(id).unwrap();
+        assert_eq!(second.summary.title.as_deref(), Some("Updated Title"));
+        assert_eq!(
+            super::super::detail_cache::test_hooks::snapshot_counters()
+                .primary_sqlite_open_attempts,
+            0
+        );
     }
 }

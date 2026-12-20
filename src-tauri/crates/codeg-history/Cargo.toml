@@ -49,6 +49,9 @@ zstd = { workspace = true }
 
 # The parsers' fixture constructors (`with_base_dir`) exist only under
 # `test-utils`; CI runs these with `--features codeg-history/test-utils`.
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [[test]]
 name = "parsers_snapshot"
 required-features = ["test-utils"]
