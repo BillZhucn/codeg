@@ -6,7 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react"
-import type { ReactNode, Ref } from "react"
+import { useSyncExternalStore, type ReactNode, type Ref } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type {
   ConnectionState,
@@ -54,7 +54,20 @@ const testState = vi.hoisted(() => ({
   tabViewMounts: new Set<string>(),
   tabViewLazyProps: new Map<string, boolean>(),
   acpEventHandlers: new Set<(envelope: EventEnvelope) => void>(),
+  heldTabIds: new Set<string>(),
+  heldTabListeners: new Set<() => void>(),
 }))
+
+function setTestTabHeld(tabId: string, held: boolean) {
+  if (held) {
+    testState.heldTabIds.add(tabId)
+  } else {
+    testState.heldTabIds.delete(tabId)
+  }
+  for (const listener of testState.heldTabListeners) {
+    listener()
+  }
+}
 
 function createMockConnection(
   tabId: string,
@@ -320,16 +333,31 @@ vi.mock("@/components/message/message-list-view", () => ({
   }: {
     conversationId: number
     scrollRestoreKey?: string | number
-  }) => (
-    <div
-      data-testid={
-        scrollRestoreKey != null
-          ? `msg-list-${String(scrollRestoreKey)}`
-          : "msg-list"
-      }
-      data-conversation-id={String(conversationId)}
-    />
-  ),
+  }) => {
+    const held = useSyncExternalStore(
+      (onStoreChange) => {
+        testState.heldTabListeners.add(onStoreChange)
+        return () => {
+          testState.heldTabListeners.delete(onStoreChange)
+        }
+      },
+      () =>
+        scrollRestoreKey != null &&
+        testState.heldTabIds.has(String(scrollRestoreKey)),
+      () => false
+    )
+    useTabHibernationHold(held)
+    return (
+      <div
+        data-testid={
+          scrollRestoreKey != null
+            ? `msg-list-${String(scrollRestoreKey)}`
+            : "msg-list"
+        }
+        data-conversation-id={String(conversationId)}
+      />
+    )
+  },
 }))
 
 vi.mock("@/components/conversations/conversation-detail-header", () => ({
@@ -443,6 +471,12 @@ import {
   selectResidentTabIds,
 } from "./conversation-detail-panel"
 import {
+  acquireTabHibernationHold,
+  clearTabHibernationHolds,
+  hasTabHibernationHold,
+  useTabHibernationHold,
+} from "@/contexts/tab-hibernation-hold-context"
+import {
   clearRetainedSessionFeedback,
   setRetainedSessionFeedback,
 } from "@/hooks/use-session-feedback"
@@ -511,6 +545,7 @@ function resetAll() {
   clearTabScrollCache()
   clearRetainedSessionFeedback()
   clearActiveTabViewWork()
+  clearTabHibernationHolds()
   testState.connections.clear()
   testState.disconnect.mockClear()
   testState.disconnectIfIdle.mockClear()
@@ -525,6 +560,8 @@ function resetAll() {
   testState.tabViewMounts.clear()
   testState.tabViewLazyProps.clear()
   testState.acpEventHandlers.clear()
+  testState.heldTabIds.clear()
+  testState.heldTabListeners.clear()
   for (let i = 1; i <= 12; i++) {
     discardRetainedMessageQueue(`tab-${i}`)
     setLiveComposerContent(
@@ -1328,5 +1365,103 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
     })
     expect(afterClear.has("tab-7")).toBe(false)
     expect(afterClear.has("tab-8")).toBe(false)
+  })
+
+  it("exempts tabs with active hibernation holds until all holds are released", () => {
+    const tabs = Array.from({ length: 8 }, (_, idx) =>
+      makeTab(`tab-${idx + 1}`, idx + 1)
+    )
+    const lruOrder = tabs.map((tab) => tab.id)
+    const lookup = {
+      visibleTabIds: new Set(tabs.map((tab) => tab.id)),
+      activeTabId: "tab-1",
+      groupSelection: { "g-main": "tab-1" },
+      inScopeGroupIds: new Set(["g-main"]),
+      groupOfTabId: () => "g-main",
+      isGroupTiled: () => false,
+      getConnection: () => undefined,
+      getRuntimeSession: () => undefined,
+    }
+
+    const releaseA = acquireTabHibernationHold("tab-7")
+    const releaseB = acquireTabHibernationHold("tab-7")
+    expect(selectResidentTabIds(tabs, lruOrder, lookup).has("tab-7")).toBe(true)
+
+    releaseA()
+    expect(selectResidentTabIds(tabs, lruOrder, lookup).has("tab-7")).toBe(true)
+
+    releaseB()
+    expect(selectResidentTabIds(tabs, lruOrder, lookup).has("tab-7")).toBe(
+      false
+    )
+  })
+
+  it("keeps a tab with a descendant hibernation hold mounted across switches and clears holds on close", () => {
+    const tabs = Array.from({ length: 9 }, (_, idx) =>
+      makeTab(`tab-${idx + 1}`, idx + 1)
+    )
+    for (const tab of tabs) {
+      testState.connections.set(
+        tab.id,
+        createMockConnection(tab.id, { status: "connected" })
+      )
+    }
+    testState.heldTabIds.add("tab-1")
+
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      conversations: [],
+    })
+    useTabStore.setState({
+      rawTabs: tabs,
+      tabs,
+      activeTabId: "tab-1",
+      groupLayout: singleGroupLayout("g-main"),
+      groupOf: {},
+      groupSelection: { "g-main": "tab-1" },
+      tileByGroup: {},
+      groupViews: {},
+    })
+
+    render(<ConversationDetailPanel />)
+    expect(hasTabHibernationHold("tab-1")).toBe(true)
+    expect(screen.getByTestId("shell-tab-1")).toBeInTheDocument()
+
+    // Visit tabs 2..8 so tab-1 falls past MAX_RESIDENT_TABS = 6.
+    for (let i = 2; i <= 8; i++) {
+      act(() => {
+        useTabStore.setState({
+          activeTabId: `tab-${i}`,
+          groupSelection: { "g-main": `tab-${i}` },
+        })
+      })
+    }
+    expect(screen.getByTestId("shell-tab-1")).toBeInTheDocument()
+
+    // Release the descendant hold and switch once more -> tab-1 hibernates.
+    act(() => {
+      setTestTabHeld("tab-1", false)
+    })
+    expect(hasTabHibernationHold("tab-1")).toBe(false)
+    act(() => {
+      useTabStore.setState({
+        activeTabId: "tab-9",
+        groupSelection: { "g-main": "tab-9" },
+      })
+    })
+    expect(screen.queryByTestId("shell-tab-1")).toBeNull()
+
+    // Closing a held tab clears its hold registry entry.
+    acquireTabHibernationHold("tab-2")
+    expect(hasTabHibernationHold("tab-2")).toBe(true)
+    const withoutTab2 = tabs.filter((tab) => tab.id !== "tab-2")
+    act(() => {
+      useTabStore.setState({
+        rawTabs: withoutTab2,
+        tabs: withoutTab2,
+      })
+    })
+    expect(hasTabHibernationHold("tab-2")).toBe(false)
   })
 })

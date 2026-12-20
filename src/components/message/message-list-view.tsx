@@ -18,6 +18,7 @@ import {
   useConversationRuntimeStore,
 } from "@/stores/conversation-runtime-store"
 import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
+import { useTabHibernationHold } from "@/contexts/tab-hibernation-hold-context"
 import { useOptionalAuxPanelContext } from "@/contexts/aux-panel-context"
 import { useOptionalWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useVisibleRuntimeSession } from "@/hooks/use-visible-runtime-session"
@@ -1646,7 +1647,7 @@ const UserMessageEditButton = memo(function UserMessageEditButton({
  * send stays pending until the rewind answered, and the editor stays open when
  * it did not go through, so nothing the user typed is lost.
  */
-function UserMessageEditor({
+export function UserMessageEditor({
   initialText,
   disabled,
   editMode,
@@ -1659,6 +1660,7 @@ function UserMessageEditor({
   onCancel: () => void
   onSubmit: (text: string) => Promise<void>
 }) {
+  useTabHibernationHold(true)
   const t = useTranslations("Folder.chat.messageList")
   const [text, setText] = useState(initialText)
   const [pending, setPending] = useState(false)

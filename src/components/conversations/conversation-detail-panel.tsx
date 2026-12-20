@@ -108,6 +108,11 @@ import { TileScrollContainer } from "@/components/conversations/tile-scroll-cont
 import { stableTabViewOrder } from "@/lib/tab-view-order"
 import { GroupSplitHandle } from "@/components/conversations/group-split-handle"
 import { OverlayHostHiddenProvider } from "@/components/ui/overlay-host-hidden"
+import {
+  clearTabHibernationHolds,
+  hasTabHibernationHold,
+  TabHibernationHoldProvider,
+} from "@/contexts/tab-hibernation-hold-context"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import {
   Popover,
@@ -3611,7 +3616,8 @@ const ConversationTabView = memo(function ConversationTabView({
     composerInject != null ||
     firstSendFailed ||
     sendsPending > 0 ||
-    admitting
+    admitting ||
+    composerDiagnosticsOpen
   useLayoutEffect(() => {
     if (hasActiveTabWork) {
       tabsWithActiveTabViewWork.add(tabId)
@@ -4255,7 +4261,11 @@ export function selectResidentTabIds(
       continue
     }
 
-    if (hasRetainedSessionFeedback(tab.id) || hasActiveTabViewWork(tab.id)) {
+    if (
+      hasRetainedSessionFeedback(tab.id) ||
+      hasActiveTabViewWork(tab.id) ||
+      hasTabHibernationHold(tab.id)
+    ) {
       resident.add(tab.id)
       continue
     }
@@ -4725,6 +4735,7 @@ export function ConversationDetailPanel() {
           clearTabScrollCache(prevId)
           clearRetainedSessionFeedback(prevId)
           clearActiveTabViewWork(prevId)
+          clearTabHibernationHolds(prevId)
           if (prevHibernatedIdsRef.current.has(prevId)) {
             disconnectIfIdle(prevId).catch(() => {})
             if (
@@ -4902,7 +4913,9 @@ export function ConversationDetailPanel() {
             user switched to. The flag is additive, so a visible tab inside a
             covered workspace stays hidden. */}
         <OverlayHostHiddenProvider hidden={!visible}>
-          {view}
+          <TabHibernationHoldProvider tabId={tab.id}>
+            {view}
+          </TabHibernationHoldProvider>
         </OverlayHostHiddenProvider>
       </div>
     )
