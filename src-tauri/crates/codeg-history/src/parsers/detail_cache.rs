@@ -1212,7 +1212,7 @@ mod tests {
         let mut content = [b'a'; 16 * 1024];
         let sentinel_time =
             SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        std::fs::write(&path, &content).unwrap();
+        std::fs::write(&path, content).unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         f.set_modified(sentinel_time).unwrap();
         drop(f);
@@ -1224,7 +1224,7 @@ mod tests {
 
         // Flip bytes strictly in the middle while preserving exact size & mtime.
         content[8 * 1024] = b'Z';
-        std::fs::write(&path, &content).unwrap();
+        std::fs::write(&path, content).unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         f.set_modified(sentinel_time).unwrap();
         drop(f);
