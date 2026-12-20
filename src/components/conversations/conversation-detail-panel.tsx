@@ -576,12 +576,21 @@ const ConversationTabView = memo(function ConversationTabView({
   // remounted by a reparent carries on with its predecessor's key, which for a
   // tab that started as a draft is still the virtual one (see
   // `reparentedViewRuntimeConversationId`).
-  const [effectiveConversationId] = useState(
-    () =>
-      reparentedViewRuntimeConversationId(useTabStore.getState(), tabId) ??
-      conversationId ??
-      buildVirtualConversationId(`draft-${tabId}`)
-  )
+  const [effectiveConversationId] = useState(() => {
+    const state = useTabStore.getState()
+    const reparented = reparentedViewRuntimeConversationId(state, tabId)
+    if (reparented != null) return reparented
+    const tabRuntimeId = state.tabs.find(
+      (tab) => tab.id === tabId
+    )?.runtimeConversationId
+    if (
+      tabRuntimeId != null &&
+      useConversationRuntimeStore.getState().byConversationId.has(tabRuntimeId)
+    ) {
+      return tabRuntimeId
+    }
+    return conversationId ?? buildVirtualConversationId(`draft-${tabId}`)
+  })
   useEffect(
     () => trackConversationView(tabId, groupId, effectiveConversationId),
     [tabId, groupId, effectiveConversationId]
@@ -1573,18 +1582,20 @@ const ConversationTabView = memo(function ConversationTabView({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      if (isReparentUnmount(useTabStore.getState(), tabId, groupId)) {
+      if (
+        isReparentUnmount(useTabStore.getState(), tabId, groupId) ||
+        isHibernatedUnmountRef.current?.(tabId) === true
+      ) {
         // Dragging the tab into another group reparents this view: React
-        // remounts it under that group's shell while the tab stays open. The
-        // connection is already held across that unmount (see
-        // `isTransientUnmount` above) and the runtime session has to be held
-        // with it — it holds the transcript. Dropping it emptied the message
-        // list and nothing brought it back: the remounted view re-registers
-        // its live-message sink on the connection it just kept, which recreates
-        // the session with a `liveMessage` and no `detail`, and `fetchDetail`
-        // skips a session that already has live data. Header, title and
-        // composer all read the tab row, so they looked untouched while the
-        // transcript stayed blank until the tab was closed and reopened.
+        // remounts it under that group's shell while the tab stays open. LRU
+        // hibernation likewise unmounts only the DOM while keeping the tab
+        // open. In both cases the runtime session has to be held (including
+        // any paged-in older history window, localTurns, sessionStats, and
+        // externalId) — dropping it on reparent blanked the transcript, and
+        // dropping it on hibernation forced wake to refetch TAIL_TURNS_DEFAULT
+        // while tabScrollCache restored a pixel offset from the larger prior
+        // window. If a hibernated tab is later closed, ConversationDetailPanel
+        // releases its runtime session in the tab-close pruning effect.
         //
         // The post-turn metadata sync is left running for the same reason: it
         // patches the session, not this view, and short of reopening the
@@ -4233,6 +4244,7 @@ export function ConversationDetailPanel() {
   const {
     completeTurn: runtimeCompleteTurn,
     removeConversation: runtimeRemoveConversation,
+    setPendingCleanup: runtimeSetPendingCleanup,
   } = useConversationRuntimeActions()
   const connectionStore = useConnectionStore()
   const { activeFolder: folder } = useActiveFolder()
@@ -4601,26 +4613,55 @@ export function ConversationDetailPanel() {
     []
   )
 
-  // Prune scroll cache entries and any idle warm connection left over from a
-  // hibernated tab when tabs are closed.
-  const prevOpenTabIdsRef = useRef<Set<string> | null>(null)
+  // Prune scroll cache entries, preserved runtime sessions, and any idle warm
+  // connection left over from a hibernated tab when tabs are closed.
+  const prevOpenTabsRef = useRef<Map<string, number | null> | null>(null)
   const prevHibernatedIdsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
-    const currentIds = new Set(tabs.map((tab) => tab.id))
-    const prevIds = prevOpenTabIdsRef.current
-    if (prevIds) {
-      for (const prevId of prevIds) {
-        if (!currentIds.has(prevId)) {
+    const currentOpenTabs = new Map<string, number | null>(
+      tabs.map((tab) => [
+        tab.id,
+        tab.runtimeConversationId ?? tab.conversationId ?? null,
+      ])
+    )
+    const remainingRuntimeIds = new Set<number>()
+    for (const runtimeId of currentOpenTabs.values()) {
+      if (runtimeId != null) remainingRuntimeIds.add(runtimeId)
+    }
+    const prevTabs = prevOpenTabsRef.current
+    if (prevTabs) {
+      for (const [prevId, prevRuntimeId] of prevTabs) {
+        if (!currentOpenTabs.has(prevId)) {
           clearTabScrollCache(prevId)
           if (prevHibernatedIdsRef.current.has(prevId)) {
             disconnectIfIdle(prevId).catch(() => {})
+            if (
+              prevRuntimeId != null &&
+              !remainingRuntimeIds.has(prevRuntimeId) &&
+              useConversationRuntimeStore
+                .getState()
+                .byConversationId.has(prevRuntimeId)
+            ) {
+              const conn = connectionStore.getConnection(prevId)
+              if (conn?.status === "prompting" && !conn.isViewer) {
+                runtimeSetPendingCleanup(prevRuntimeId, true)
+              } else {
+                releaseRuntimeSession(prevRuntimeId)
+              }
+            }
           }
         }
       }
     }
-    prevOpenTabIdsRef.current = currentIds
+    prevOpenTabsRef.current = currentOpenTabs
     prevHibernatedIdsRef.current = hibernatedTabIds
-  }, [tabs, hibernatedTabIds, disconnectIfIdle])
+  }, [
+    tabs,
+    hibernatedTabIds,
+    disconnectIfIdle,
+    connectionStore,
+    runtimeSetPendingCleanup,
+  ])
 
   const tileTabRefs = useRef<Map<string, HTMLDivElement | null>>(new Map())
   const groupContainerRef = useRef<HTMLDivElement | null>(null)

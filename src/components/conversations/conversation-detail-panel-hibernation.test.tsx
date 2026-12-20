@@ -22,9 +22,10 @@ import {
   setLiveComposerContent,
 } from "@/lib/message-input-draft"
 import { singleGroupLayout, splitGroup } from "@/lib/tab-group-layout"
-import type { AgentType, PromptDraft } from "@/lib/types"
+import type { AgentType, DbConversationDetail, PromptDraft } from "@/lib/types"
 import {
   resetConversationRuntimeStore,
+  useConversationRuntimeStore,
   type ConversationRuntimeSession,
 } from "@/stores/conversation-runtime-store"
 import type { TabItemInternal } from "@/stores/tab-store"
@@ -294,8 +295,10 @@ vi.mock("@/components/chat/conversation-shell", () => ({
 
 vi.mock("@/components/message/message-list-view", () => ({
   MessageListView: ({
+    conversationId,
     scrollRestoreKey,
   }: {
+    conversationId: number
     scrollRestoreKey?: string | number
   }) => (
     <div
@@ -304,6 +307,7 @@ vi.mock("@/components/message/message-list-view", () => ({
           ? `msg-list-${String(scrollRestoreKey)}`
           : "msg-list"
       }
+      data-conversation-id={String(conversationId)}
     />
   ),
 }))
@@ -849,5 +853,253 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       />
     )
     expect(screen.getByTestId("scroll-viewport").scrollTop).toBe(0)
+  })
+
+  it("preserves a paged-in history window across tab hibernation and wake", async () => {
+    const tabs = Array.from({ length: 8 }, (_, idx) =>
+      makeTab(`tab-${idx + 1}`, idx + 1)
+    )
+    for (const tab of tabs) {
+      testState.connections.set(
+        tab.id,
+        createMockConnection(tab.id, { status: "connected" })
+      )
+    }
+
+    const turns = Array.from({ length: 200 }, (_, idx) => ({
+      id: `turn-${40 + idx}`,
+      role: (idx % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      blocks: [{ type: "text" as const, text: `msg ${40 + idx}` }],
+      timestamp: "2026-12-20T00:00:00.000Z",
+    }))
+    const windowedDetail = {
+      summary: {
+        id: 6,
+        folder_id: 1,
+        agent_type: "claude_code",
+        external_id: "ext-6",
+        title: "Long conversation",
+        status: "idle",
+        message_count: 240,
+        created_at: "2026-12-20T00:00:00.000Z",
+        updated_at: "2026-12-20T00:00:00.000Z",
+        title_locked: false,
+      },
+      turns,
+      session_stats: null,
+      transcript_watermark: null,
+      in_flight_user_turn_id: null,
+      turns_offset: 40,
+      turns_total: 240,
+      assistant_turns_before_offset: 20,
+      user_turns_before_offset: 20,
+      prefix_hash: "0123456789abcdef",
+      uncovered_prefix_max_ts: null,
+    } as unknown as DbConversationDetail
+
+    useConversationRuntimeStore.setState({
+      byConversationId: new Map([
+        [6, makeRuntimeSession(6, { detail: windowedDetail })],
+      ]),
+    })
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      conversations: [],
+    })
+    useTabStore.setState({
+      rawTabs: tabs,
+      tabs,
+      activeTabId: "tab-1",
+      groupLayout: singleGroupLayout("g-main"),
+      groupOf: {},
+      groupSelection: { "g-main": "tab-1" },
+      tileByGroup: {},
+      groupViews: {},
+    })
+
+    render(<ConversationDetailPanel />)
+    expect(screen.getByTestId("shell-tab-6")).toBeInTheDocument()
+
+    // Hibernate tab-6 by switching to tab-7.
+    act(() => {
+      useTabStore.setState({
+        activeTabId: "tab-7",
+        groupSelection: { "g-main": "tab-7" },
+      })
+    })
+    expect(screen.queryByTestId("shell-tab-6")).toBeNull()
+
+    // Wait past releaseRuntimeSession's setTimeout(0) deferral.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10))
+    })
+
+    const preserved = useConversationRuntimeStore
+      .getState()
+      .byConversationId.get(6)?.detail
+    expect(preserved).toBeDefined()
+    expect(preserved?.turns_offset).toBe(40)
+    expect(preserved?.turns).toHaveLength(200)
+
+    // Wake tab-6 back up and confirm the exact loaded window remains intact.
+    act(() => {
+      useTabStore.setState({
+        activeTabId: "tab-6",
+        groupSelection: { "g-main": "tab-6" },
+      })
+    })
+    expect(screen.getByTestId("shell-tab-6")).toBeInTheDocument()
+    const woken = useConversationRuntimeStore
+      .getState()
+      .byConversationId.get(6)?.detail
+    expect(woken?.turns_offset).toBe(40)
+    expect(woken?.turns).toHaveLength(200)
+  })
+
+  it("releases a preserved runtime session when a hibernated tab is closed", async () => {
+    const tabs = Array.from({ length: 8 }, (_, idx) =>
+      makeTab(`tab-${idx + 1}`, idx + 1)
+    )
+    for (const tab of tabs) {
+      testState.connections.set(
+        tab.id,
+        createMockConnection(tab.id, { status: "connected" })
+      )
+    }
+
+    useConversationRuntimeStore.setState({
+      byConversationId: new Map([[8, makeRuntimeSession(8)]]),
+    })
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      conversations: [],
+    })
+    useTabStore.setState({
+      rawTabs: tabs,
+      tabs,
+      activeTabId: "tab-1",
+      groupLayout: singleGroupLayout("g-main"),
+      groupOf: {},
+      groupSelection: { "g-main": "tab-1" },
+      tileByGroup: {},
+      groupViews: {},
+    })
+
+    render(<ConversationDetailPanel />)
+    expect(screen.queryByTestId("shell-tab-8")).toBeNull()
+    expect(useConversationRuntimeStore.getState().byConversationId.has(8)).toBe(
+      true
+    )
+
+    act(() => {
+      const remaining = tabs.filter((t) => t.id !== "tab-8")
+      useTabStore.setState({
+        rawTabs: remaining,
+        tabs: remaining,
+      })
+    })
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10))
+    })
+
+    expect(testState.disconnectIfIdle).toHaveBeenCalledWith("tab-8")
+    expect(useConversationRuntimeStore.getState().byConversationId.has(8)).toBe(
+      false
+    )
+  })
+
+  it("re-adopts the preserved virtual runtimeConversationId when waking a bound draft-originated tab", () => {
+    const tabs = Array.from({ length: 8 }, (_, idx) =>
+      idx === 7
+        ? {
+            ...makeTab("tab-draft-bound", 99),
+            runtimeConversationId: -9901,
+          }
+        : makeTab(`tab-${idx + 1}`, idx + 1)
+    )
+    for (const tab of tabs) {
+      testState.connections.set(
+        tab.id,
+        createMockConnection(tab.id, { status: "connected" })
+      )
+    }
+
+    const preservedDetail = {
+      summary: {
+        id: 99,
+        folder_id: 1,
+        agent_type: "claude_code",
+        external_id: "ext-99",
+        title: "Draft bound",
+        status: "idle",
+        message_count: 160,
+        created_at: "2026-12-20T00:00:00.000Z",
+        updated_at: "2026-12-20T00:00:00.000Z",
+        title_locked: false,
+      },
+      turns: [],
+      session_stats: null,
+      transcript_watermark: null,
+      in_flight_user_turn_id: null,
+      turns_offset: 20,
+      turns_total: 160,
+      assistant_turns_before_offset: 10,
+      user_turns_before_offset: 10,
+      prefix_hash: "fedcba9876543210",
+      uncovered_prefix_max_ts: null,
+    } as unknown as DbConversationDetail
+
+    useConversationRuntimeStore.setState({
+      byConversationId: new Map([
+        [
+          -9901,
+          makeRuntimeSession(-9901, {
+            dbConversationId: 99,
+            detail: preservedDetail,
+          }),
+        ],
+      ]),
+    })
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      conversations: [],
+    })
+    useTabStore.setState({
+      rawTabs: tabs,
+      tabs,
+      activeTabId: "tab-1",
+      groupLayout: singleGroupLayout("g-main"),
+      groupOf: {},
+      groupSelection: { "g-main": "tab-1" },
+      tileByGroup: {},
+      groupViews: {},
+    })
+
+    render(<ConversationDetailPanel />)
+    expect(screen.queryByTestId("shell-tab-draft-bound")).toBeNull()
+
+    // Wake the hibernated draft-originated tab.
+    act(() => {
+      useTabStore.setState({
+        activeTabId: "tab-draft-bound",
+        groupSelection: { "g-main": "tab-draft-bound" },
+      })
+    })
+
+    expect(screen.getByTestId("msg-list-tab-draft-bound")).toHaveAttribute(
+      "data-conversation-id",
+      "-9901"
+    )
+    expect(
+      useConversationRuntimeStore.getState().byConversationId.get(-9901)?.detail
+        ?.turns_offset
+    ).toBe(20)
+    expect(
+      useConversationRuntimeStore.getState().byConversationId.has(99)
+    ).toBe(false)
   })
 })
