@@ -559,6 +559,8 @@ mod group_12 {
         crate::commands::question::set_question_settings,
         crate::commands::session_info::get_session_info_settings,
         crate::commands::session_info::set_session_info_settings,
+        crate::commands::session_messaging::get_session_messaging_settings,
+        crate::commands::session_messaging::set_session_messaging_settings,
     }
 }
 

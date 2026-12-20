@@ -4766,6 +4766,11 @@
       "codegMcpTool": {
         "getSessionInfo": "Sitzung {session} wird gelesen",
         "getSessionInfoNoId": "Sitzung wird gelesen",
+        "listSessions": "Sitzungen auflisten",
+        "listSessionsWithFilter": "Sitzungen auflisten ({filter})",
+        "sendSessionMessage": "Nachricht an Sitzung {session} senden",
+        "sendSessionMessageWithText": "Nachricht an Sitzung {session}: {message}",
+        "sendSessionMessageNoTarget": "Nachricht an eine Sitzung senden",
         "taskProgress": "Fortschritt: {message}",
         "taskProgressNoMessage": "Aufgabenfortschritt wird gemeldet",
         "taskComplete": "Aufgabe beendet · {verdict}",
@@ -6602,6 +6607,11 @@
       "label": "Sitzungsinformationen abrufen",
       "short": "Schlägt frühere Sitzungen und Ergebnisse nach.",
       "hint": "Erlaubt Agenten, eine in deiner Nachricht referenzierte Sitzung (ein Sitzungs-Badge) nachzuschlagen, um Titel, Agent, Status, Arbeitsbereich, Token-Verbrauch und letzte Nachrichten zu lesen."
+    },
+    "sessionMessaging": {
+      "label": "Sitzungsübergreifende Nachrichten",
+      "short": "Andere Sitzungen finden und asynchron Nachrichten senden.",
+      "hint": "Erlaubt Agenten, aktuelle oder aktive Codeg-Sitzungen aufzulisten und asynchrone Nachrichten an beliebige andere Sitzungen (agenten- und arbeitsbereichsübergreifend) zu senden. Laufende Sitzungen werden gesteuert, inaktive oder getrennte Sitzungen für einen neuen Zug geweckt; ein Hop-Limit verhindert Endlosschleifen. Das Deaktivieren wirkt sofort, auch für bereits laufende Sitzungen."
     },
     "browser": {
       "label": "Integrierten Browser lesen und steuern",

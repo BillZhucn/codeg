@@ -219,3 +219,43 @@ describe("parseCodegMcpToolCall: steer_delegation", () => {
     expect(model.resultText).toBe("Not delivered: the task was canceled.")
   })
 })
+
+describe("parseCodegMcpToolCall: list_sessions & send_session_message", () => {
+  it("summarizes list_sessions filters", () => {
+    const empty = parseCodegMcpToolCall({
+      tool: "list_sessions",
+      input: JSON.stringify({}),
+      state: "input-available",
+    })
+    expect(empty.detail).toBeNull()
+    expect(empty.status).toBe("running")
+
+    const filtered = parseCodegMcpToolCall({
+      tool: "list_sessions",
+      input: JSON.stringify({ agent_type: "codex", active_only: true }),
+      output: JSON.stringify({
+        content: [{ type: "text", text: "#2 [codex] Auth (live/idle, codeg)" }],
+        isError: false,
+      }),
+      state: "output-available",
+    })
+    expect(filtered.detail).toBe("codex · active")
+    expect(filtered.resultText).toBe("#2 [codex] Auth (live/idle, codeg)")
+  })
+
+  it("extracts target session id and message for send_session_message", () => {
+    const model = parseCodegMcpToolCall({
+      tool: "send_session_message",
+      input: JSON.stringify({ session_id: 214, message: "please check tests" }),
+      output: JSON.stringify({
+        content: [{ type: "text", text: "Message delivered to session #214." }],
+        isError: false,
+      }),
+      state: "output-available",
+    })
+    expect(model.targetSession).toBe("214")
+    expect(model.detail).toBe("please check tests")
+    expect(model.resultText).toBe("Message delivered to session #214.")
+    expect(model.status).toBe("ok")
+  })
+})

@@ -1279,6 +1279,7 @@ mod tauri_app {
                         feedback_config,
                         question_config,
                         session_info_config,
+                        session_messaging_config,
                         chat_authoring_config,
                         browser_tools_config,
                         computer_tools_config,
@@ -1295,6 +1296,7 @@ mod tauri_app {
                     app.manage(feedback_config.clone());
                     app.manage(question_config.clone());
                     app.manage(session_info_config.clone());
+                    app.manage(session_messaging_config.clone());
                     app.manage(chat_authoring_config.clone());
                     app.manage(browser_tools_config.clone());
                     // The desktop app always serves computer use (its service
@@ -1313,6 +1315,7 @@ mod tauri_app {
                     let feedback_for_init = feedback_config.clone();
                     let question_for_init = question_config.clone();
                     let session_info_for_init = session_info_config.clone();
+                    let session_messaging_for_init = session_messaging_config.clone();
                     let chat_authoring_for_init = chat_authoring_config.clone();
                     let browser_tools_for_init = browser_tools_config.clone();
                     let computer_tools_for_init = computer_tools_config.clone();
@@ -1335,6 +1338,11 @@ mod tauri_app {
                         crate::commands::session_info::apply_persisted_session_info_config(
                             &db_for_init,
                             &session_info_for_init,
+                        )
+                        .await;
+                        crate::commands::session_messaging::apply_persisted_session_messaging_config(
+                            &db_for_init,
+                            &session_messaging_for_init,
                         )
                         .await;
                         crate::commands::chat_authoring::apply_persisted_chat_authoring_config(
@@ -1425,7 +1433,17 @@ mod tauri_app {
                                 manager: std::sync::Arc::new(cm_state.clone_ref()),
                             },
                         ),
-                    );
+                    )
+                    .with_session_messaging(std::sync::Arc::new(
+                        crate::commands::session_messaging::DbSessionMessaging::new(
+                            std::sync::Arc::new(db::AppDatabase {
+                                conn: db_conn.clone(),
+                            }),
+                            std::sync::Arc::new(cm_state.clone_ref()),
+                            effective_data_dir.clone(),
+                            session_messaging_config.clone(),
+                        ),
+                    ));
                     // Bind through the service handle rather than a bare
                     // `listener.run` spawn: it keeps the bind error and the
                     // accept-loop handle around, which is what lets the

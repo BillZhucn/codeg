@@ -37,6 +37,8 @@ const CHECK_USER_FEEDBACK_SUFFIX_RE = /[^a-z0-9]check_user_feedback$/
  */
 const CODEG_MCP_WORKBENCH_NAMES: ReadonlySet<string> = new Set([
   "get_session_info",
+  "list_sessions",
+  "send_session_message",
   "task_progress",
   "task_complete",
   "create_automation",
@@ -45,7 +47,7 @@ const CODEG_MCP_WORKBENCH_NAMES: ReadonlySet<string> = new Set([
   "steer_delegation",
 ])
 const CODEG_MCP_WORKBENCH_SUFFIX_RE =
-  /[^a-z0-9](?:get_session_info|task_progress|task_complete|create_automation|create_work_task|resume_delegation|steer_delegation)$/
+  /[^a-z0-9](?:get_session_info|list_sessions|send_session_message|task_progress|task_complete|create_automation|create_work_task|resume_delegation|steer_delegation)$/
 
 export function isAgentLikeToolName(toolName: string): boolean {
   const name = toolName.toLowerCase().trim()

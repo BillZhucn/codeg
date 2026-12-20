@@ -208,6 +208,12 @@ fn desktop_app_state(app: &tauri::AppHandle) -> AppState {
             .state::<crate::acp::session_info::SessionInfoRuntimeConfig>()
             .inner()
             .clone(),
+        // Reuse the same cross-session messaging config handle MCP injection
+        // and the listener read, so HTTP-side saves take effect immediately.
+        session_messaging_config: app
+            .state::<crate::acp::session_messaging::SessionMessagingRuntimeConfig>()
+            .inner()
+            .clone(),
         // Reuse the same chat-authoring config handle desktop MCP injection and
         // the authoring write path read, so HTTP-side saves target the same flags.
         chat_authoring_config: app

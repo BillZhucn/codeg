@@ -4766,6 +4766,11 @@
       "codegMcpTool": {
         "getSessionInfo": "读取会话 {session}",
         "getSessionInfoNoId": "读取会话",
+        "listSessions": "正在查看会话列表",
+        "listSessionsWithFilter": "正在查看会话列表（{filter}）",
+        "sendSessionMessage": "给会话 {session} 发消息",
+        "sendSessionMessageWithText": "给会话 {session} 发消息：{message}",
+        "sendSessionMessageNoTarget": "给其他会话发消息",
         "taskProgress": "进度：{message}",
         "taskProgressNoMessage": "上报任务进度",
         "taskComplete": "任务结束 · {verdict}",
@@ -6602,6 +6607,11 @@
       "label": "获取会话信息",
       "short": "查询历史会话及其结果。",
       "hint": "允许智能体查询你在消息中提及的会话（会话徽章），读取其标题、智能体、状态、工作区、Token 用量和最近消息。"
+    },
+    "sessionMessaging": {
+      "label": "跨会话发消息",
+      "short": "查看其他会话并异步发送消息。",
+      "hint": "允许智能体列出近期或活跃的 Codeg 会话，并跨智能体、跨工作区向任意其他会话发送异步消息。目标运行中会注入实时引导或排队反馈；空闲或离线则唤醒原会话并开启新一轮对话。内置连续跳数上限防止死循环，关闭后会立即对已运行会话生效。"
     },
     "browser": {
       "label": "读取和操作内置浏览器",

@@ -754,6 +754,12 @@ export const CHAT_AUTHORING_SETTINGS_CHANGED_EVENT =
 export const BROWSER_TOOLS_SETTINGS_CHANGED_EVENT =
   "browser-tools-settings://changed"
 
+/** Global side-channel announcing a cross-session messaging switch move
+ *  (payload is `SessionMessagingSettings`). Mirrors the Rust
+ *  `SESSION_MESSAGING_SETTINGS_CHANGED_EVENT`. */
+export const SESSION_MESSAGING_SETTINGS_CHANGED_EVENT =
+  "session-messaging-settings://changed"
+
 /** Global side-channel announcing a delegation-settings write (payload is
  *  `DelegationSettings`). Same two-editor problem as
  *  [CHAT_AUTHORING_SETTINGS_CHANGED_EVENT]: the settings form writes all four

@@ -228,6 +228,14 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::session_info::set_session_info_settings),
         )
         .route(
+            "/get_session_messaging_settings",
+            post(handlers::session_messaging::get_session_messaging_settings),
+        )
+        .route(
+            "/set_session_messaging_settings",
+            post(handlers::session_messaging::set_session_messaging_settings),
+        )
+        .route(
             "/get_browser_tools_settings",
             post(handlers::browser_tools::get_browser_tools_settings),
         )

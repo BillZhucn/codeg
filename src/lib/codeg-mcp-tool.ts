@@ -43,6 +43,8 @@ import type { ToolCallState } from "@/lib/adapters/ai-elements-adapter"
  */
 export const CODEG_MCP_WORKBENCH_TOOLS = [
   "get_session_info",
+  "list_sessions",
+  "send_session_message",
   "task_progress",
   "task_complete",
   "create_automation",
@@ -111,6 +113,11 @@ export interface CodegMcpToolModel {
    * reports how many were attached, never which.
    */
   attachments: string[]
+  /**
+   * Target Codeg session id for `send_session_message` (as a string without
+   * `#`, matching `get_session_info`'s `detail`). `null` for other tools.
+   */
+  targetSession: string | null
   /**
    * `resume_delegation`'s optional `reason` argument — why the run was being
    * revived. `null` for every other tool and when the LLM omitted it.
@@ -250,6 +257,22 @@ const ARG_SPECS: Record<
       if (typeof raw === "string" && raw.trim()) return raw.trim()
       return null
     },
+  },
+  list_sessions: {
+    fields: ["folder_path", "agent_type", "active_only", "limit"],
+    detail: (args) => {
+      const parts: string[] = []
+      const agent = str(args, "agent_type")
+      if (agent) parts.push(agent)
+      const folder = str(args, "folder_path")
+      if (folder) parts.push(folder)
+      if (args.active_only === true) parts.push("active")
+      return parts.length > 0 ? parts.join(" · ") : null
+    },
+  },
+  send_session_message: {
+    fields: ["session_id", "sessionId", "message"],
+    detail: (args) => str(args, "message"),
   },
   task_progress: {
     fields: ["message"],
@@ -453,8 +476,17 @@ export function parseCodegMcpToolCall(params: {
   const ack = reporting && !isError ? readTaskAck(params.output) : null
   const resultText = ack ? null : parseResultText(params.output)
 
+  const targetSession = (() => {
+    if (params.tool !== "send_session_message" || !args) return null
+    const raw = args.session_id ?? args.sessionId
+    if (typeof raw === "number" && Number.isFinite(raw)) return String(raw)
+    if (typeof raw === "string" && raw.trim()) return raw.trim()
+    return null
+  })()
+
   return {
     detail: args ? spec.detail(args) : null,
+    targetSession,
     verdict: params.tool === "task_complete" ? parseVerdict(args) : null,
     prompt: authoring && args ? str(args, "prompt") : null,
     attachments:
