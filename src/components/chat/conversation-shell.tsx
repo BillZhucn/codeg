@@ -65,7 +65,8 @@ interface ConversationShellProps {
   pendingAskQuestion: PendingQuestionState | null
   /** Awaiting-decision Grok `exit_plan_mode` approval. */
   pendingPlanApproval: PendingPlanApprovalState | null
-  onFocus: () => void
+  onFocus: (source?: "user" | "programmatic") => void
+  onUserInteraction?: () => void
   onSend: (draft: PromptDraft, modeId?: string | null) => void
   onCancel: () => void
   /** Pass-through: see `MessageInput.isAdmitting`. */
@@ -193,6 +194,7 @@ export function ConversationShell({
   pendingAskQuestion,
   pendingPlanApproval,
   onFocus,
+  onUserInteraction,
   onSend,
   onCancel,
   admitting = false,
@@ -346,6 +348,7 @@ export function ConversationShell({
               defaultPath={defaultPath}
               agentName={agentName}
               onFocus={onFocus}
+              onUserInteraction={onUserInteraction}
               onSend={onSend}
               onCancel={onCancel}
               admitting={admitting}

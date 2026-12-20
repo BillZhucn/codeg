@@ -10,7 +10,9 @@ import {
   useState,
 } from "react"
 import { useTranslations } from "next-intl"
+import { Selection } from "@tiptap/pm/state"
 import { isImeCompositionKey } from "@/lib/ime-composition"
+import { matchShortcutEvent } from "@/lib/keyboard-shortcuts"
 import { Button } from "@/components/ui/button"
 import {
   BookOpenText,
@@ -214,7 +216,8 @@ interface MessageInputProps {
   defaultPath?: string
   disabled?: boolean
   autoFocus?: boolean
-  onFocus?: () => void
+  onFocus?: (source?: "user" | "programmatic") => void
+  onUserInteraction?: () => void
   className?: string
   isPrompting?: boolean
   /** A prompt sent from here is still being admitted (extension hooks run
@@ -351,6 +354,17 @@ interface MessageInputProps {
  *  toast on screen instead of stacking another copy of it. */
 const HELD_WHILE_RESPONDING_TOAST = "composer-held-while-responding"
 
+const MODIFIER_ONLY_KEYS = new Set([
+  "Shift",
+  "Control",
+  "Alt",
+  "Meta",
+  "AltGraph",
+  "CapsLock",
+  "NumLock",
+  "ScrollLock",
+])
+
 function SelectorLoadingChip({ label }: { label: string }) {
   return (
     <div className="flex items-center gap-2 px-3 py-2 text-sm text-muted-foreground">
@@ -367,6 +381,7 @@ export function MessageInput({
   disabled = false,
   autoFocus = false,
   onFocus,
+  onUserInteraction,
   className,
   isPrompting = false,
   isAdmitting = false,
@@ -568,11 +583,15 @@ export function MessageInput({
     },
     [appendTextSnapshotAttachment]
   )
+  const triggerUserInteraction = useCallback(() => {
+    editorRef.current?.cancelProgrammaticFocus()
+    onUserInteraction?.()
+  }, [onUserInteraction])
   const handleExtensionInsertText = useCallback((text: string) => {
     const handle = editorRef.current
     const editor = handle?.getEditor()
     if (!handle || !editor) return
-    handle.insertTextAtCursor(text)
+    handle.insertTextProgrammatic(text)
     setComposerEmpty(isComposerEmpty(editor))
   }, [])
   const menuShortcuts = useComposerShortcuts({
@@ -722,7 +741,8 @@ export function MessageInput({
           hydrateFromBlocks(
             editor,
             editingDraftBlocks,
-            knownInvocationsRef.current
+            knownInvocationsRef.current,
+            { focus: false }
           )
         } else if (editingDraftText != null) {
           ed.setText(editingDraftText)
@@ -774,12 +794,13 @@ export function MessageInput({
   useEffect(() => {
     if (!isActive || !composerReady || isPrompting) return
     if (isPrimaryPointerCoarse()) return
-    const raf = requestAnimationFrame(() => {
-      editorRef.current?.focus()
-    })
+    const handle = editorRef.current
+    handle?.focusProgrammatic("end")
     // Dropped if the tab goes inactive or a turn starts before the frame runs.
     // A tiled group keeps that composer on screen, where it would take the caret.
-    return () => cancelAnimationFrame(raf)
+    return () => {
+      handle?.cancelProgrammaticFocus()
+    }
   }, [isActive, composerReady, isPrompting])
 
   // Re-hydrate when the user (re)edits a *different* queue item after the
@@ -795,21 +816,27 @@ export function MessageInput({
       // Same flushSync deferral as the hydration effect above: hydrateFromBlocks
       // can insert reference-badge NodeViews (synchronous @tiptap/react
       // flushSync). Mutation + focus run next frame, off the commit phase.
+      const cancelFocus = editorRef.current?.cancelProgrammaticFocus
       const raf = requestAnimationFrame(() => {
-        const editor = editorRef.current?.getEditor()
+        const handle = editorRef.current
+        const editor = handle?.getEditor()
         if (editingDraftBlocks && editingDraftBlocks.length > 0 && editor) {
           hydrateFromBlocks(
             editor,
             editingDraftBlocks,
-            knownInvocationsRef.current
+            knownInvocationsRef.current,
+            { focus: false }
           )
         } else if (editingDraftText != null) {
-          editorRef.current?.setText(editingDraftText)
+          handle?.setText(editingDraftText)
         }
         setComposerEmpty(editor ? isComposerEmpty(editor) : true)
-        editorRef.current?.focus()
+        handle?.focusProgrammatic("end")
       })
-      return () => cancelAnimationFrame(raf)
+      return () => {
+        cancelAnimationFrame(raf)
+        cancelFocus?.()
+      }
     } else if (!isEditingQueueItem) {
       prevEditingItemIdRef.current = null
     }
@@ -832,6 +859,7 @@ export function MessageInput({
     // same rAF pattern the hydration effects above use. onInjectConsumed fires
     // inside the frame so the synchronous body never flips injectContent → null
     // and lets the cleanup cancel our own rAF before it runs.
+    const cancelFocus = editorRef.current?.cancelProgrammaticFocus
     const raf = requestAnimationFrame(() => {
       const handle = editorRef.current
       if ("handBack" in payload) {
@@ -844,22 +872,21 @@ export function MessageInput({
             editor,
             payload.handBack,
             knownInvocationsRef.current,
-            { append: true }
+            { append: true, focus: false }
           )
           setComposerEmpty(isComposerEmpty(editor))
+          handle?.focusProgrammatic("end")
         }
       } else if (handle) {
         if (payload.mode === "append") {
           // Land at the end of whatever is already drafted, separated by a blank
           // line so a Markdown block (the quote) is never glued onto the tail of
-          // the user's own sentence. `focus()` places the caret at end-of-doc
-          // first: the user was interacting with the transcript, so the editor's
-          // remembered selection is stale and could be anywhere.
+          // the user's own sentence.
           const editor = handle.getEditor()
           const existing = editor ? serializeDocToText(editor.state.doc) : ""
-          handle.focus()
-          handle.insertTextAtCursor(
-            `${blankLineAfter(existing)}${payload.text}\n\n`
+          handle.insertTextProgrammatic(
+            `${blankLineAfter(existing)}${payload.text}\n\n`,
+            { atEnd: true }
           )
         } else {
           handle.setText(payload.text)
@@ -868,28 +895,35 @@ export function MessageInput({
           if (payload.skill) {
             const editor = handle.getEditor()
             if (editor) {
-              applyExpertReference(editor, {
-                refType: "skill",
-                id: payload.skill.id,
-                label: payload.skill.label,
-                uri: null,
-                meta: {
-                  invocationPrefix: skillPrefix,
-                  scope: "expert",
-                  ...(payload.skill.expertId
-                    ? { expertId: payload.skill.expertId }
-                    : {}),
+              applyExpertReference(
+                editor,
+                {
+                  refType: "skill",
+                  id: payload.skill.id,
+                  label: payload.skill.label,
+                  uri: null,
+                  meta: {
+                    invocationPrefix: skillPrefix,
+                    scope: "expert",
+                    ...(payload.skill.expertId
+                      ? { expertId: payload.skill.expertId }
+                      : {}),
+                  },
                 },
-              })
+                { focus: false }
+              )
             }
           }
-          handle.focus()
+          handle.focusNowProgrammatic("end")
         }
         setComposerEmpty(false)
       }
       onInjectConsumed?.()
     })
-    return () => cancelAnimationFrame(raf)
+    return () => {
+      cancelAnimationFrame(raf)
+      cancelFocus?.()
+    }
   }, [
     injectContent,
     composerReady,
@@ -916,13 +950,16 @@ export function MessageInput({
       if (!handle || !editor) return false
       if (isComposerEmpty(editor)) {
         handle.setText(request.text)
+        handle.focusNowProgrammatic("end")
       } else {
         const existing = serializeDocToText(editor.state.doc)
-        handle.focus()
-        handle.insertTextAtCursor(`${blankLineAfter(existing)}${request.text}`)
+        handle.insertTextProgrammatic(
+          `${blankLineAfter(existing)}${request.text}`,
+          { atEnd: true }
+        )
+        handle.focusNowProgrammatic("end")
       }
       setComposerEmpty(isComposerEmpty(editor))
-      handle.focus()
       return true
     })
   }, [conversationId, isActive])
@@ -1171,18 +1208,17 @@ export function MessageInput({
       if (!handle || !editor) return
       if (result.kind === "replaceDraft") {
         handle.setText(result.text)
-        handle.focus()
+        handle.focusNowProgrammatic("end")
       } else if (result.kind === "insertText") {
         const pos =
           spot && spot.doc === editor.state.doc
             ? spot.pos
             : editor.state.selection.to
-        editor.chain().setTextSelection(pos).run()
         // `\n` → hard breaks, as a paste or a quick message inserts.
-        handle.insertTextAtCursor(result.text)
+        handle.insertTextProgrammatic(result.text, { pos })
       } else {
         // `clear`: the `/name args` text is already gone.
-        editor.commands.focus()
+        handle.focusNowProgrammatic("end")
       }
       setComposerEmpty(isComposerEmpty(editor))
     },
@@ -1508,10 +1544,15 @@ export function MessageInput({
     // non-secure context, so the range is removed only once the write succeeds —
     // otherwise the selection is kept and the failure is surfaced (no data loss).
     const { from, to } = editor.state.selection
+    const docBefore = editor.state.doc
     await cutSelectionToClipboard({
       text: selectionPlainText(editor),
       copy: copyTextFromMenu,
-      remove: () => editor.chain().focus().deleteRange({ from, to }).run(),
+      remove: () => {
+        if (editor.isDestroyed || editor.state.doc !== docBefore) return
+        editor.chain().deleteRange({ from, to }).run()
+        editorRef.current?.focusNowProgrammatic("preserve")
+      },
       onWriteFailed: () => toast.error(t("clipboardWriteFailed")),
     })
   }, [disabled, selectionPlainText, t])
@@ -1605,8 +1646,7 @@ export function MessageInput({
     if (text) {
       // Route through ProseMirror's own text paste so newlines, marks and the
       // editor's paste pipeline behave exactly like a keyboard paste.
-      editor.view.focus()
-      editor.view.pasteText(text)
+      editorRef.current?.pasteTextProgrammatic(text)
       return
     }
     // No text — try a pasted image (screenshot), mirroring `handlePasteFiles`.
@@ -1695,10 +1735,11 @@ export function MessageInput({
         reference.uri &&
         editorHasReference(editor, "session", reference.uri)
       ) {
-        editor.commands.focus()
+        editorRef.current?.focusNowProgrammatic("preserve")
         return
       }
-      editor.chain().focus().insertReference(reference).insertContent(" ").run()
+      editor.chain().insertReference(reference).insertContent(" ").run()
+      editorRef.current?.focusNowProgrammatic("preserve")
     }
 
     window.addEventListener(
@@ -1759,11 +1800,15 @@ export function MessageInput({
           const needsSpace = editorRef.current?.isEmpty() === false
           editor
             .chain()
-            .focus("end")
+            .command(({ tr, dispatch }) => {
+              if (dispatch) tr.setSelection(Selection.atEnd(tr.doc))
+              return true
+            })
             .insertContent(
               textToInlineContent(`${needsSpace ? "\n\n" : ""}${detail.text}`)
             )
             .run()
+          editorRef.current?.focusNowProgrammatic("end")
         }
       }
       if (detail.image) void attach.appendFilesFromInput([detail.image])
@@ -1793,9 +1838,13 @@ export function MessageInput({
       const needsSpace = ed != null && !ed.isEmpty()
       editor
         .chain()
-        .focus("end")
+        .command(({ tr, dispatch }) => {
+          if (dispatch) tr.setSelection(Selection.atEnd(tr.doc))
+          return true
+        })
         .insertContent(`${needsSpace ? " " : ""}${appendText}`)
         .run()
+      editorRef.current?.focusNowProgrammatic("end")
     }
 
     window.addEventListener(APPEND_TEXT_TO_SESSION_EVENT, handleAppendText)
@@ -1895,6 +1944,7 @@ export function MessageInput({
   })
 
   const handleSend = useCallback(() => {
+    triggerUserInteraction()
     // The editor stays editable while `disabled` (the agent is busy) so the user
     // can keep typing, but a plain send is blocked — only enqueue / queue-edit
     // save go through. Mirrors the legacy textarea's keydown guard.
@@ -1955,6 +2005,7 @@ export function MessageInput({
     showModeSelector,
     effectiveDraftStorageKey,
     resetComposer,
+    triggerUserInteraction,
   ])
 
   // Mid-turn send over the session's live-feedback channel: a native push
@@ -2125,6 +2176,12 @@ export function MessageInput({
     (e: React.KeyboardEvent) => {
       if (isImeCompositionKey(e)) return
       if (
+        !MODIFIER_ONLY_KEYS.has(e.key) &&
+        !(disabled && matchShortcutEvent(e.nativeEvent, "mod+shift+v"))
+      ) {
+        triggerUserInteraction()
+      }
+      if (
         isEditingQueueItem &&
         e.key === "Escape" &&
         !slashMenuVisible &&
@@ -2134,7 +2191,13 @@ export function MessageInput({
         onCancelQueueEdit()
       }
     },
-    [isEditingQueueItem, slashMenuVisible, onCancelQueueEdit]
+    [
+      disabled,
+      triggerUserInteraction,
+      isEditingQueueItem,
+      slashMenuVisible,
+      onCancelQueueEdit,
+    ]
   )
 
   // Clicking (or tapping) the input's empty chrome — its padding, the blank
@@ -2183,7 +2246,7 @@ export function MessageInput({
     const ed = editorRef.current
     if (!ed || !offeredSuggestion) return
     ed.setText(offeredSuggestion)
-    ed.focus()
+    ed.focusNowProgrammatic("end")
   }, [offeredSuggestion])
 
   const actionButtons = isEditingQueueItem ? (
@@ -2333,7 +2396,11 @@ export function MessageInput({
       // native drag-drop event by hit-testing the drop point; this attribute
       // lets that hit-test route the drop to this session's input (see the tree
       // tab's desktop commit). Absent when there's no tab to attach to.
-      data-tree-drop-composer={attachmentTabId ?? undefined}
+      data-tree-drop-composer={
+        !disabled ? (attachmentTabId ?? undefined) : undefined
+      }
+      onPointerDownCapture={triggerUserInteraction}
+      onPaste={triggerUserInteraction}
       onKeyDown={handleContainerKeyDown}
       {...attach.containerDragProps}
     >
@@ -2527,6 +2594,8 @@ export function MessageInput({
                 onPasteFiles={attach.handlePasteFiles}
                 onDropFiles={attach.handleEditorDrop}
                 onPlainPaste={handlePlainPasteShortcut}
+                plainPasteDisabled={disabled}
+                onUserNativePaste={triggerUserInteraction}
                 submitShortcut={shortcuts.send_message}
                 newlineShortcut={shortcuts.newline_in_message}
                 isExternalMenuOpen={slashMenuVisible}

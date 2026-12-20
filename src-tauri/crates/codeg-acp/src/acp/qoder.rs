@@ -118,7 +118,7 @@ pub enum LaunchError {
     },
 }
 
-fn lower_extension(path: &Path) -> String {
+pub(crate) fn lower_extension(path: &Path) -> String {
     path.extension()
         .and_then(|value| value.to_str())
         .unwrap_or("")
@@ -139,14 +139,14 @@ fn is_relative_path(value: &str) -> bool {
 /// Anchor a resolved file to the process cwd, so the returned launch survives
 /// a child with a different (workspace) cwd. Unlike cwd.join(), absolute()
 /// also resolves drive-relative Windows paths such as C:tools\qodercli.exe.
-fn absolutize(path: &Path) -> Result<PathBuf, LaunchError> {
+pub(crate) fn absolutize(path: &Path) -> Result<PathBuf, LaunchError> {
     std::path::absolute(path).map_err(|source| LaunchError::PathResolution {
         path: path.display().to_string(),
         source,
     })
 }
 
-fn read_launcher(path: &Path) -> Option<String> {
+pub(crate) fn read_launcher(path: &Path) -> Option<String> {
     let metadata = std::fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > 32 * 1024 {
         return None;
@@ -186,7 +186,7 @@ fn npm_entry(root: &Path, manifest: &serde_json::Value) -> Option<PathBuf> {
     entry.is_file().then_some(entry)
 }
 
-fn env_lookup(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
+pub(crate) fn env_lookup(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
     env.iter()
         .rev()
         .find(|(name, _)| name.eq_ignore_ascii_case(key))
@@ -199,7 +199,7 @@ fn env_lookup(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
 /// committed to the repo must not shadow the installed CLI through cmd.exe's
 /// current-directory-first search. Resolve PATHEXT locally: which caches the
 /// process PATHEXT and cannot honor an agent's override.
-fn which_in_path(program: &str, env: &BTreeMap<String, String>) -> Option<PathBuf> {
+pub(crate) fn which_in_path(program: &str, env: &BTreeMap<String, String>) -> Option<PathBuf> {
     let path = env_lookup(env, "PATH").unwrap_or_default();
     let pathext = env_lookup(env, "PATHEXT")
         .filter(|value| !value.is_empty())

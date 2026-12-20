@@ -65,7 +65,11 @@ afterEach(() => {
 
 function renderAttachments() {
   const editorRef = {
-    current: { getEditor: () => editor } as unknown as RichComposerHandle,
+    current: {
+      getEditor: () => editor,
+      focusNowProgrammatic: vi.fn(),
+      placeSelectionAtCoords: vi.fn(),
+    } as unknown as RichComposerHandle,
   }
   return renderHook(() =>
     useComposerAttachments({
