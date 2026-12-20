@@ -5428,16 +5428,24 @@ fn load_summary_index_opt(summary_db: &Path) -> Option<SummaryIndex> {
 #[cfg(not(unix))]
 fn load_summary_index_checked_win(summary_db: &Path) -> Arc<SummaryIndex> {
     let fp_before = super::sqlite_ro::strict_header_fingerprint(summary_db);
-    let super::detail_cache::DependencyState::Verified(fp) = fp_before else {
-        return Arc::new(SummaryIndex::default());
-    };
-    if let Ok(cache) = summary_index_cache().lock() {
-        if let Some(entry) = cache.get(summary_db) {
-            if entry.fingerprint == fp {
-                return Arc::clone(&entry.index);
-            }
+    let cache_fp = match fp_before {
+        super::detail_cache::DependencyState::Absent => {
+            return Arc::new(SummaryIndex::default());
         }
-    }
+        super::detail_cache::DependencyState::Verified(fp) => {
+            if let Ok(cache) = summary_index_cache().lock() {
+                if let Some(entry) = cache.get(summary_db) {
+                    if entry.fingerprint == fp {
+                        return Arc::clone(&entry.index);
+                    }
+                }
+            }
+            Some(fp)
+        }
+        // Treat an unverifiable fingerprint (e.g. >4096 WAL frames or missing
+        // `-shm`) as a cache bypass and still perform an uncached SQLite read.
+        super::detail_cache::DependencyState::Unverifiable => None,
+    };
     let outcome = super::detail_cache::with_reader_tag(
         super::detail_cache::ReaderTag::SummarySqlite,
         || {
@@ -5453,19 +5461,21 @@ fn load_summary_index_checked_win(summary_db: &Path) -> Arc<SummaryIndex> {
         return Arc::new(SummaryIndex::default());
     };
     let index = Arc::new(loaded);
-    if outcome.tx_completed
-        && !outcome.had_open_or_probe_failure
-        && super::sqlite_ro::strict_header_fingerprint(summary_db)
-            == super::detail_cache::DependencyState::Verified(fp.clone())
-    {
-        if let Ok(mut cache) = summary_index_cache().lock() {
-            cache.insert(
-                summary_db.to_path_buf(),
-                CachedSummaryIndex {
-                    fingerprint: fp,
-                    index: Arc::clone(&index),
-                },
-            );
+    if let Some(fp) = cache_fp {
+        if outcome.tx_completed
+            && !outcome.had_open_or_probe_failure
+            && super::sqlite_ro::strict_header_fingerprint(summary_db)
+                == super::detail_cache::DependencyState::Verified(fp.clone())
+        {
+            if let Ok(mut cache) = summary_index_cache().lock() {
+                cache.insert(
+                    summary_db.to_path_buf(),
+                    CachedSummaryIndex {
+                        fingerprint: fp,
+                        index: Arc::clone(&index),
+                    },
+                );
+            }
         }
     }
     index
@@ -11290,6 +11300,54 @@ mod tests {
             super::super::detail_cache::test_hooks::snapshot_counters()
                 .primary_sqlite_open_attempts,
             0
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn load_summary_index_checked_win_falls_back_to_uncached_read_when_unverifiable() {
+        let dir = tempfile::tempdir().unwrap();
+        let sum_db = dir.path().join(SUMMARY_DB_NAME);
+        let conn = Connection::open(&sum_db).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT, title TEXT)",
+            [],
+        )
+        .unwrap();
+        let workspace_dir = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        let workspace_uri = url::Url::from_file_path(&workspace_dir).unwrap().to_string();
+        let workspace_uris_json = serde_json::to_string(&vec![workspace_uri]).unwrap();
+        let expected_cwd = workspace_dir.to_string_lossy().into_owned();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('c1', ?1, 'Live Title')",
+            [&workspace_uris_json],
+        )
+        .unwrap();
+        drop(conn);
+        let wal = super::super::sqlite_ro::wal_path(&sum_db);
+        std::fs::write(&wal, b"bad").unwrap();
+        assert!(super::super::sqlite_ro::strict_header_fingerprint(&sum_db).is_unverifiable());
+        std::fs::remove_file(&wal).unwrap();
+
+        let _guard = super::super::detail_cache::test_hooks::install();
+        super::super::detail_cache::test_hooks::inject_fault(
+            &wal,
+            super::super::detail_cache::test_hooks::FaultOp::PathMetadata,
+            1,
+            std::io::ErrorKind::PermissionDenied,
+        );
+        let index = load_summary_index_checked_win(&sum_db);
+        assert_eq!(index.titles.get("c1").map(String::as_str), Some("Live Title"));
+        assert_eq!(
+            index.cwds.get("c1").map(String::as_str),
+            Some(expected_cwd.as_str())
+        );
+        assert_eq!(
+            super::super::detail_cache::test_hooks::snapshot_counters()
+                .summary_sqlite_open_attempts,
+            1
         );
     }
 }

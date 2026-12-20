@@ -392,6 +392,28 @@ fn estimate_json_bytes(value: &serde_json::Value) -> usize {
     }
 }
 
+/// Conservative heap byte estimate for nested [`crate::models::AgentExecutionStats`].
+#[cfg_attr(unix, allow(dead_code))]
+fn estimate_agent_stats_bytes(stats: &crate::models::AgentExecutionStats) -> usize {
+    let mut total = std::mem::size_of_val(stats)
+        + stats.agent_type.as_deref().map_or(0, str::len)
+        + stats.status.as_deref().map_or(0, str::len)
+        + stats.recovered_result.as_deref().map_or(0, str::len)
+        + stats.child_session_id.as_deref().map_or(0, str::len);
+    for call in &stats.tool_calls {
+        total += std::mem::size_of_val(call)
+            + call.tool_name.len()
+            + call.input_preview.as_deref().map_or(0, str::len)
+            + call.output_preview.as_deref().map_or(0, str::len);
+    }
+    for entry in &stats.timeline {
+        total += std::mem::size_of_val(entry)
+            + entry.entry_type.len()
+            + entry.text.as_deref().map_or(0, str::len);
+    }
+    total
+}
+
 /// Conservative heap size estimate for a [`ConversationDetail`] entry so the
 /// bounded LRU enforces its byte budget without expensive serialization.
 #[cfg_attr(unix, allow(dead_code))]
@@ -453,11 +475,15 @@ pub(crate) fn estimate_detail_bytes(detail: &ConversationDetail) -> usize {
                 crate::models::ContentBlock::ToolResult {
                     tool_use_id,
                     output_preview,
+                    agent_stats,
                     images,
                     ..
                 } => {
                     total += tool_use_id.as_deref().map_or(0, str::len)
                         + output_preview.as_deref().map_or(0, str::len);
+                    if let Some(stats) = agent_stats {
+                        total += estimate_agent_stats_bytes(stats);
+                    }
                     for img in images {
                         total += img.data.len()
                             + img.mime_type.len()
@@ -1241,5 +1267,72 @@ mod tests {
         let counters = test_hooks::snapshot_counters();
         assert_eq!(counters.total_physical_opens(), 0);
         assert_eq!(counters.windows_fingerprint_opens, 0);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn estimate_detail_bytes_includes_nested_agent_stats() {
+        let make_detail = |agent_stats: Option<crate::models::AgentExecutionStats>| {
+            crate::models::ConversationDetail {
+                summary: crate::models::ConversationSummary {
+                    id: "s1".to_string(),
+                    agent_type: AgentType::ClaudeCode,
+                    folder_path: None,
+                    folder_name: None,
+                    title: None,
+                    started_at: chrono::Utc::now(),
+                    ended_at: None,
+                    message_count: 1,
+                    model: None,
+                    git_branch: None,
+                    parent_id: None,
+                    parent_tool_use_id: None,
+                    delegation_call_id: None,
+                },
+                turns: vec![crate::models::MessageTurn {
+                    id: "t1".to_string(),
+                    role: crate::models::TurnRole::Assistant,
+                    blocks: vec![crate::models::ContentBlock::ToolResult {
+                        tool_use_id: Some("tu1".to_string()),
+                        output_preview: None,
+                        is_error: false,
+                        agent_stats,
+                        images: Vec::new(),
+                    }],
+                    timestamp: chrono::Utc::now(),
+                    usage: None,
+                    duration_ms: None,
+                    model: None,
+                    completed_at: None,
+                    agent_message_id: None,
+                    send_id: None,
+                    extension_appended: Vec::new(),
+                }],
+                session_stats: None,
+                transcript_watermark: None,
+            }
+        };
+
+        let base = estimate_detail_bytes(&make_detail(None));
+        let large_text = "x".repeat(4096);
+        let with_stats = estimate_detail_bytes(&make_detail(Some(
+            crate::models::AgentExecutionStats {
+                agent_type: Some("research".to_string()),
+                recovered_result: Some(large_text.clone()),
+                tool_calls: vec![crate::models::AgentToolCall {
+                    tool_name: "read".to_string(),
+                    input_preview: Some(large_text.clone()),
+                    output_preview: Some(large_text.clone()),
+                    is_error: false,
+                }],
+                timeline: vec![crate::models::AgentTimelineEntry {
+                    entry_type: "text".to_string(),
+                    text: Some(large_text),
+                    child_index: None,
+                }],
+                ..Default::default()
+            },
+        )));
+        assert!(with_stats >= base + 16 * 1024);
     }
 }
