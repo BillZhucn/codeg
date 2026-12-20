@@ -72,6 +72,10 @@ export function getCheckableInProgressConversationIds(): number[] {
   return out
 }
 
+export function getPendingUnknownKindConversationIds(): number[] {
+  return Array.from(pendingUnknownKindIds)
+}
+
 const inProgressIds = new Set<number>()
 const pendingUnknownKindIds = new Set<number>()
 const manualSettledSuppressUntil = new Map<number, number>()

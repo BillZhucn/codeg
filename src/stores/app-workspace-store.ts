@@ -2,6 +2,7 @@ import { create } from "zustand"
 import { registerBackendScopedStoreReset } from "@/stores/backend-scoped-store-reset"
 import {
   getCheckableInProgressConversationIds,
+  getPendingUnknownKindConversationIds,
   getUncheckedStatusMutationSeq,
   hasKnownConversationKind,
   resetConversationUncheckedStore,
@@ -730,6 +731,12 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
               scheduleUnknownConversationMetadataFetch(uncheckedId)
             }
           }
+        }
+        for (const pendingId of getPendingUnknownKindConversationIds()) {
+          if (deletedIds.has(pendingId) || liveRootIds.has(pendingId)) {
+            continue
+          }
+          scheduleUnknownConversationMetadataFetch(pendingId)
         }
         for (const runningId of getCheckableInProgressConversationIds()) {
           if (deletedIds.has(runningId) || liveRootIds.has(runningId)) {
