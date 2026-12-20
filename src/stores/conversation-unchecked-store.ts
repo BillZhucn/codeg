@@ -330,9 +330,11 @@ export const useConversationUncheckedStore =
       for (const s of summaries) {
         if (s.id <= 0) continue
         recordKnownKind(s.id, s.kind)
-        if (
+        if (NON_CHECKABLE_KINDS.has(s.kind)) {
+          pendingUnknownKindIds.delete(s.id)
+          draft = removeUncheckedId(current, draft, s.id)
+        } else if (
           pendingUnknownKindIds.delete(s.id) &&
-          !NON_CHECKABLE_KINDS.has(s.kind) &&
           !inProgressIds.has(s.id) &&
           !isAttendedPredicate(s.id)
         ) {
@@ -343,6 +345,7 @@ export const useConversationUncheckedStore =
         for (const id of absentIds) {
           if (id <= 0) continue
           pendingUnknownKindIds.delete(id)
+          draft = removeUncheckedId(current, draft, id)
           if (!knownKinds.has(id)) {
             recordKnownKind(id, "personal")
           }
@@ -517,9 +520,15 @@ export const useConversationUncheckedStore =
 
 export function followStoredUncheckedResults(event: StorageEvent): void {
   if (event.key !== uncheckedStorageKey()) return
+  const prev = useConversationUncheckedStore.getState().uncheckedIds
   const next = parseStoredIds(event.newValue)
-  if (!sameIdSet(useConversationUncheckedStore.getState().uncheckedIds, next)) {
+  if (!sameIdSet(prev, next)) {
     useConversationUncheckedStore.setState({ uncheckedIds: next })
+    for (const id of next) {
+      if (!prev.has(id) && !knownKinds.has(id)) {
+        unknownConversationResolver?.(id)
+      }
+    }
   }
 }
 

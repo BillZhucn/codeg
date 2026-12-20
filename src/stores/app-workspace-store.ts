@@ -266,9 +266,24 @@ const DELETED_TOMBSTONE_CAP = 512
 const deletedIds = new Set<number>()
 
 const queuedUnknownConversationIds = new Set<number>()
+const resolvedNonChildIds = new Set<number>()
 let unknownMetadataEpoch = 0
 let unknownMetadataFlushScheduled = false
 let unknownMetadataFetchInFlight = false
+
+function needsConversationMetadata(
+  id: number,
+  state: AppWorkspaceStoreState
+): boolean {
+  if (id <= 0 || deletedIds.has(id)) return false
+  const rootIds = new Set(state.conversations.map((c) => c.id))
+  if (rootIds.has(id)) return false
+  if (!hasKnownConversationKind(id)) return true
+  if (resolvedNonChildIds.has(id)) return false
+  return (
+    resolveAncestorRootId(id, state.parentByConversationId, rootIds) === null
+  )
+}
 
 function flushUnknownConversationMetadata(): void {
   unknownMetadataFlushScheduled = false
@@ -276,9 +291,8 @@ function flushUnknownConversationMetadata(): void {
     return
   }
   const state = useAppWorkspaceStore.getState()
-  const rootIds = new Set(state.conversations.map((c) => c.id))
   for (const id of Array.from(queuedUnknownConversationIds)) {
-    if (deletedIds.has(id) || rootIds.has(id) || hasKnownConversationKind(id)) {
+    if (!needsConversationMetadata(id, state)) {
       queuedUnknownConversationIds.delete(id)
     }
   }
@@ -288,6 +302,7 @@ function flushUnknownConversationMetadata(): void {
   queuedUnknownConversationIds.clear()
   const epoch = unknownMetadataEpoch
   const parentSeqAtRequest = parentMutationSeq
+  const uncheckedSeqAtRequest = getUncheckedStatusMutationSeq()
   unknownMetadataFetchInFlight = true
 
   void listAllConversations({ include_children: true })
@@ -299,6 +314,11 @@ function flushUnknownConversationMetadata(): void {
         seenIds.add(row.id)
         if (deletedIds.has(row.id)) continue
         liveRows.push(row)
+        if (row.parent_id == null || row.kind === "delegate") {
+          resolvedNonChildIds.add(row.id)
+        } else {
+          resolvedNonChildIds.delete(row.id)
+        }
       }
 
       const currentState = useAppWorkspaceStore.getState()
@@ -352,11 +372,14 @@ function flushUnknownConversationMetadata(): void {
       for (const id of batchIds) {
         if (!seenIds.has(id) && !deletedIds.has(id)) {
           absentIds.push(id)
+          resolvedNonChildIds.add(id)
         }
       }
-      useConversationUncheckedStore
-        .getState()
-        .observeConversationKinds(liveRows, absentIds)
+      const uncheckedStore = useConversationUncheckedStore.getState()
+      uncheckedStore.observeSnapshot(liveRows, {
+        snapshotSeq: uncheckedSeqAtRequest,
+      })
+      uncheckedStore.observeConversationKinds(liveRows, absentIds)
     })
     .catch(() => {
       // Keep pending unknown-kind transitions intact so a later subtree load or
@@ -376,10 +399,7 @@ function flushUnknownConversationMetadata(): void {
 }
 
 function scheduleUnknownConversationMetadataFetch(id: number): void {
-  if (id <= 0 || deletedIds.has(id) || hasKnownConversationKind(id)) return
-  if (useAppWorkspaceStore.getState().conversations.some((c) => c.id === id)) {
-    return
-  }
+  if (!needsConversationMetadata(id, useAppWorkspaceStore.getState())) return
   queuedUnknownConversationIds.add(id)
   if (!unknownMetadataFlushScheduled && !unknownMetadataFetchInFlight) {
     unknownMetadataFlushScheduled = true
@@ -651,6 +671,24 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
           ...withConversations(list),
           conversationsError: null,
         })
+        const uncheckedIds =
+          useConversationUncheckedStore.getState().uncheckedIds
+        if (uncheckedIds.size > 0) {
+          for (const uncheckedId of uncheckedIds) {
+            if (deletedIds.has(uncheckedId) || liveRootIds.has(uncheckedId)) {
+              continue
+            }
+            if (
+              resolveAncestorRootId(
+                uncheckedId,
+                nextParents,
+                liveRootsWithChildren
+              ) === null
+            ) {
+              scheduleUnknownConversationMetadataFetch(uncheckedId)
+            }
+          }
+        }
       } catch (err) {
         set({ conversationsError: toErrorMessage(err) })
       } finally {
@@ -763,6 +801,7 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
         .getState()
         .observeConversationUpsert(summary, prevRoot?.status)
       if (summary.parent_id != null) {
+        resolvedNonChildIds.delete(summary.id)
         const prevParents = get().parentByConversationId
         let nextParents = prevParents
         if (prevParents.get(summary.id) !== summary.parent_id) {
@@ -779,6 +818,9 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
           nextParents,
           new Set(nextConvs.map((c) => c.id))
         )
+        if (rootId === null && summary.kind !== "delegate") {
+          scheduleUnknownConversationMetadataFetch(summary.id)
+        }
         const childStamp = summary.tree_updated_at ?? summary.updated_at
         const childTs = Date.parse(childStamp)
         let bumpedRootOnly = false
@@ -1368,6 +1410,7 @@ export function resetAppWorkspaceStore() {
   // would need per-store fetch epochs. See `RemoteConnectionGate`.
   deletedIds.clear()
   queuedUnknownConversationIds.clear()
+  resolvedNonChildIds.clear()
   unknownMetadataEpoch += 1
   unknownMetadataFlushScheduled = false
   unknownMetadataFetchInFlight = false

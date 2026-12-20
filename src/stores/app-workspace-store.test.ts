@@ -11,7 +11,10 @@ import {
   resetAppWorkspaceStore,
   useAppWorkspaceStore,
 } from "./app-workspace-store"
-import { useConversationUncheckedStore } from "./conversation-unchecked-store"
+import {
+  uncheckedStorageKey,
+  useConversationUncheckedStore,
+} from "./conversation-unchecked-store"
 import type { DbConversationSummary, FolderDetail } from "@/lib/types"
 
 vi.mock("@/lib/api", () => ({
@@ -1103,5 +1106,71 @@ describe("unknown child metadata resolution for unchecked status events", () => 
     expect(after.conversations[0]?.tree_updated_at).toBe(
       "2026-01-01T00:05:00.000Z"
     )
+  })
+
+  it("resolves parent links for hydrated unchecked child ids after reload without refetching absent ids", async () => {
+    localStorage.setItem(uncheckedStorageKey(), JSON.stringify([99, 999]))
+    useConversationUncheckedStore.getState().hydrate()
+    mockListAllConversations.mockClear()
+    mockListAllConversations
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+      ])
+      .mockResolvedValueOnce([
+        makeSummary({
+          id: 10,
+          status: "completed",
+          child_count: 1,
+          updated_at: "2026-01-01T00:00:00.000Z",
+        }),
+        makeSummary({
+          id: 99,
+          kind: "ask",
+          parent_id: 10,
+          status: "pending_review",
+          updated_at: "2026-01-01T00:06:00.000Z",
+        }),
+      ])
+
+    await useAppWorkspaceStore.getState().refreshConversations()
+
+    await vi.waitFor(() => {
+      expect(mockListAllConversations).toHaveBeenCalledTimes(2)
+      expect(
+        useAppWorkspaceStore.getState().parentByConversationId.get(99)
+      ).toBe(10)
+    })
+    expect(mockListAllConversations).toHaveBeenNthCalledWith(2, {
+      include_children: true,
+    })
+    expect(useConversationUncheckedStore.getState().uncheckedIds.has(99)).toBe(
+      true
+    )
+    expect(useConversationUncheckedStore.getState().uncheckedIds.has(999)).toBe(
+      false
+    )
+    expect(
+      useAppWorkspaceStore.getState().conversations[0]?.tree_updated_at
+    ).toBe("2026-01-01T00:06:00.000Z")
+
+    // Subsequent refresh must not re-fetch metadata for the already-resolved
+    // absent id (999) or the already-linked child (99).
+    mockListAllConversations.mockResolvedValueOnce([
+      makeSummary({
+        id: 10,
+        status: "completed",
+        child_count: 1,
+        updated_at: "2026-01-01T00:00:00.000Z",
+      }),
+    ])
+    await useAppWorkspaceStore.getState().refreshConversations()
+    await Promise.resolve()
+    expect(mockListAllConversations).toHaveBeenCalledTimes(3)
+    localStorage.clear()
   })
 })
