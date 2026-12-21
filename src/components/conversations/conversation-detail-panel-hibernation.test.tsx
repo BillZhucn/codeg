@@ -56,7 +56,21 @@ const testState = vi.hoisted(() => ({
   acpEventHandlers: new Set<(envelope: EventEnvelope) => void>(),
   heldTabIds: new Set<string>(),
   heldTabListeners: new Set<() => void>(),
+  detailOverrides: new Map<number, DbConversationDetail>(),
+  detailOverrideVersion: 0,
+  detailOverrideListeners: new Set<() => void>(),
 }))
+
+function setTestDetailOverride(
+  conversationId: number,
+  detail: DbConversationDetail
+) {
+  testState.detailOverrides.set(conversationId, detail)
+  testState.detailOverrideVersion += 1
+  for (const listener of testState.detailOverrideListeners) {
+    listener()
+  }
+}
 
 function setTestTabHeld(tabId: string, held: boolean) {
   if (held) {
@@ -194,12 +208,24 @@ vi.mock("@/hooks/use-acp-agents", () => ({
 }))
 
 vi.mock("@/hooks/use-conversation-detail", () => ({
-  useConversationDetail: () => ({
-    detail: null,
-    loading: false,
-    error: null,
-    acpLoadError: null,
-  }),
+  useConversationDetail: (conversationId: number) => {
+    useSyncExternalStore(
+      (cb) => {
+        testState.detailOverrideListeners.add(cb)
+        return () => {
+          testState.detailOverrideListeners.delete(cb)
+        }
+      },
+      () => testState.detailOverrideVersion,
+      () => testState.detailOverrideVersion
+    )
+    return {
+      detail: testState.detailOverrides.get(conversationId) ?? null,
+      loading: false,
+      error: null,
+      acpLoadError: null,
+    }
+  },
 }))
 
 vi.mock("@/hooks/use-out-of-turn-content-notice", () => ({
@@ -266,6 +292,7 @@ vi.mock("@/contexts/sidebar-context", () => ({
 
 vi.mock("@/contexts/aux-panel-context", () => ({
   useAuxPanelContext: () => ({ isOpen: false }),
+  useOptionalAuxPanelContext: () => null,
 }))
 
 vi.mock("@/contexts/workspace-context", () => ({
@@ -1472,5 +1499,144 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       })
     })
     expect(hasTabHibernationHold("tab-2")).toBe(false)
+  })
+
+  it("mirrors pendingUserMessage across a mid-turn detail refetch that clears optimisticTurns", () => {
+    const tab = makeTab("tab-live-msg", 271)
+    testState.connections.set(
+      tab.id,
+      createMockConnection(tab.id, {
+        status: "prompting",
+        pendingUserMessage: {
+          messageId: "msg-271",
+          blocks: [{ type: "text", text: "from #271" }],
+        },
+      })
+    )
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      conversations: [],
+    })
+    useTabStore.setState({
+      rawTabs: [tab],
+      tabs: [tab],
+      activeTabId: tab.id,
+      groupLayout: singleGroupLayout("g-main"),
+      groupOf: {},
+      groupSelection: { "g-main": tab.id },
+      tileByGroup: {},
+      groupViews: {},
+    })
+
+    render(<ConversationDetailPanel />)
+
+    expect(
+      useConversationRuntimeStore
+        .getState()
+        .byConversationId.get(271)
+        ?.optimisticTurns.some((t) => t.id === "msg-271")
+    ).toBe(true)
+
+    // Mid-turn settled detail without the new prompt clears optimisticTurns;
+    // the detail dependency re-mirrors conn.pendingUserMessage immediately.
+    act(() => {
+      const prev = useConversationRuntimeStore
+        .getState()
+        .byConversationId.get(271)
+      if (!prev) throw new Error("expected runtime session 271")
+      const nextDetail = {
+        summary: {
+          id: 271,
+          folder_id: 1,
+          agent_type: "claude_code",
+          external_id: "sess-tab-live-msg",
+          status: "in_progress",
+        },
+        turns: [],
+      } as unknown as DbConversationDetail
+      useConversationRuntimeStore.setState({
+        byConversationId: new Map([
+          [271, { ...prev, optimisticTurns: [], detail: nextDetail }],
+        ]),
+      })
+      setTestDetailOverride(271, nextDetail)
+    })
+
+    expect(
+      useConversationRuntimeStore
+        .getState()
+        .byConversationId.get(271)
+        ?.optimisticTurns.some((t) => t.id === "msg-271")
+    ).toBe(true)
+    testState.detailOverrides.delete(271)
+  })
+
+  it("auto-attaches an unfocused visible split pane via attachOnly when its conversation becomes in_progress", () => {
+    const leftTab = makeTab("tab-left", 101)
+    const rightTab = makeTab("tab-right", 271)
+    testState.connections.set(
+      leftTab.id,
+      createMockConnection(leftTab.id, { status: "connected" })
+    )
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      conversations: [
+        {
+          id: 271,
+          folder_id: 1,
+          agent_type: "claude_code",
+          external_id: "ext-271",
+          status: "pending_review",
+        } as never,
+      ],
+    })
+    useTabStore.setState({
+      rawTabs: [leftTab, rightTab],
+      tabs: [leftTab, rightTab],
+      activeTabId: leftTab.id,
+      groupLayout: splitGroup(
+        singleGroupLayout("g-left"),
+        "g-left",
+        "right",
+        "g-right"
+      ),
+      groupOf: { [leftTab.id]: "g-left", [rightTab.id]: "g-right" },
+      groupSelection: { "g-left": leftTab.id, "g-right": rightTab.id },
+      tileByGroup: {},
+      groupViews: {},
+    })
+
+    render(<ConversationDetailPanel />)
+    expect(testState.connect).not.toHaveBeenCalledWith(
+      "claude_code",
+      "/repo",
+      undefined,
+      271,
+      { attachOnly: true }
+    )
+
+    act(() => {
+      useAppWorkspaceStore.setState({
+        conversations: [
+          {
+            id: 271,
+            folder_id: 1,
+            agent_type: "claude_code",
+            external_id: "ext-271",
+            status: "in_progress",
+          } as never,
+        ],
+      })
+    })
+
+    expect(testState.connect).toHaveBeenCalledWith(
+      "claude_code",
+      "/repo",
+      "sess-tab-right",
+      271,
+      { attachOnly: true }
+    )
   })
 })

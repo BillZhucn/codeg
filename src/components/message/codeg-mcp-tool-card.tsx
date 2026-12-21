@@ -17,7 +17,7 @@
  * wrapping and result envelopes, so this component is presentation-only.
  */
 
-import { useId, useMemo, useState } from "react"
+import { useContext, useId, useMemo, useState } from "react"
 import { useTranslations } from "next-intl"
 import {
   BookOpen,
@@ -43,6 +43,10 @@ import {
 } from "@/lib/codeg-mcp-tool"
 import type { ToolCallState } from "@/lib/adapters/ai-elements-adapter"
 import { MessageResponse } from "@/components/ai-elements/message"
+import { SessionLinkButton } from "@/components/ai-elements/session-link-button"
+import { SessionLinkOpenerContext } from "@/components/ai-elements/session-link-opener"
+import { ReferenceBadge } from "@/components/chat/composer/badges/reference-badge"
+import type { ReferenceAttrs } from "@/components/chat/composer/types"
 import {
   RowChevron,
   RowFigure,
@@ -160,6 +164,7 @@ export function CodegMcpToolCard({
 }: Props) {
   const timeline = layout === "timeline"
   const t = useTranslations("Folder.chat.codegMcpTool")
+  const openSession = useContext(SessionLinkOpenerContext)
   const [expanded, setExpanded] = useState(false)
   const panelId = useId()
 
@@ -174,6 +179,23 @@ export function CodegMcpToolCard({
     [tool, model.detail]
   )
   const showsSessionPreview = sessionId !== null
+  const targetSessionId = useMemo(
+    () =>
+      tool === "send_session_message"
+        ? parsePositiveSessionId(model.targetSession)
+        : null,
+    [tool, model.targetSession]
+  )
+  const targetSessionRef = useMemo<ReferenceAttrs | null>(() => {
+    if (targetSessionId == null) return null
+    return {
+      refType: "session",
+      id: String(targetSessionId),
+      label: `#${targetSessionId}`,
+      uri: `codeg://session/${targetSessionId}`,
+      meta: null,
+    }
+  }, [targetSessionId])
 
   const label = useMemo(() => {
     switch (tool) {
@@ -255,6 +277,7 @@ export function CodegMcpToolCard({
   // worth a look.
   const expandable =
     showsSessionPreview ||
+    targetSessionId !== null ||
     resultText !== "" ||
     prompt !== "" ||
     attachments.length > 0 ||
@@ -375,6 +398,20 @@ export function CodegMcpToolCard({
           {/* The instruction the automation / board task will run. Shown as
               plain pre-wrapped text, NOT Markdown: it is an argument the user
               is auditing, so it must read exactly as it was sent. */}
+          {targetSessionId !== null && targetSessionRef && (
+            <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
+              <span>{t("targetSessionLabel")}</span>
+              {openSession ? (
+                <SessionLinkButton
+                  reference={targetSessionRef}
+                  sessionId={targetSessionId}
+                  openSession={openSession}
+                />
+              ) : (
+                <ReferenceBadge data={targetSessionRef} openable />
+              )}
+            </div>
+          )}
           {prompt !== "" && (
             <div>
               <div className="mb-1 text-3xs font-medium uppercase tracking-wide text-muted-foreground">

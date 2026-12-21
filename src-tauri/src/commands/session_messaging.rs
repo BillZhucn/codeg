@@ -30,7 +30,7 @@ use crate::acp::session_messaging::{
     SessionMessagingRuntimeConfig, MAX_SESSION_MESSAGE_CHARS, MAX_SESSION_MESSAGE_HOPS,
     SESSION_MESSAGE_HEADER_PREFIX,
 };
-use crate::acp::types::{PromptInputBlock, PromptSendOutcome};
+use crate::acp::types::{ConnectionStatus, PromptInputBlock, PromptSendOutcome};
 use crate::app_error::AppCommandError;
 use crate::db::entities::conversation::{self, ConversationKind};
 use crate::db::service::{
@@ -227,6 +227,37 @@ impl DbSessionMessaging {
             !row.enabled
                 && serde_json::from_str::<AgentType>(&row.agent_type).ok() == Some(agent_type)
         })
+    }
+
+    async fn find_live_target_connection(&self, target: &DbConversationSummary) -> Option<String> {
+        let fence = self.manager.relocation_fence(&self.db.conn, target.id).await;
+        let dir = fence.as_ref().map(|(_, path)| path.as_str());
+        let conn_id = match self
+            .manager
+            .find_connection_by_conversation_id_in(target.id, dir)
+            .await
+        {
+            Some(id) => id,
+            None => {
+                let ext_id = target
+                    .external_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                self.manager
+                    .find_connection_by_external_id_in(ext_id, target.agent_type, dir)
+                    .await?
+            }
+        };
+        let state_arc = self.manager.get_state(&conn_id).await?;
+        let status = state_arc.read().await.status.clone();
+        if matches!(
+            status,
+            ConnectionStatus::Disconnected | ConnectionStatus::Error
+        ) {
+            return None;
+        }
+        Some(conn_id)
     }
 
     async fn deliver_to_live(
@@ -590,11 +621,7 @@ impl SessionMessagingAccess for DbSessionMessaging {
         let target_agent = Some(agent_type_str(target.agent_type));
         let target_title = target.title.clone().filter(|t| !t.trim().is_empty());
 
-        if let Some(conn_id) = self
-            .manager
-            .find_connection_by_conversation_id(target_session_id)
-            .await
-        {
+        if let Some(conn_id) = self.find_live_target_connection(&target).await {
             return self
                 .deliver_to_live(&conn_id, &target, envelope, next_hop)
                 .await;
@@ -1159,5 +1186,60 @@ mod tests {
         let missing = messaging.send_message("missing", 999_999, "hi".into()).await;
         assert!(!missing.ok);
         assert_eq!(missing.error_code.as_deref(), Some("not_found"));
+    }
+
+    #[tokio::test]
+    async fn find_live_target_connection_falls_back_to_external_id_and_skips_terminal() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let folder_id = crate::db::test_helpers::seed_folder(&db, "/tmp/session-msg-find").await;
+        let created = conversation_service::create(
+            &db.conn,
+            folder_id,
+            AgentType::Codex,
+            Some("Target".into()),
+            None,
+        )
+        .await
+        .expect("create conversation");
+        let mut target = conversation_service::get_by_id(&db.conn, created.id)
+            .await
+            .expect("get summary");
+        target.external_id = Some("ext-target-1".into());
+
+        let manager = Arc::new(ConnectionManager::new());
+        manager
+            .insert_test_connection("live-ext", AgentType::Codex, None, EventEmitter::Noop)
+            .await;
+        {
+            let state = manager.get_state("live-ext").await.expect("state");
+            state.write().await.external_id = Some("ext-target-1".into());
+        }
+
+        let messaging = DbSessionMessaging::new(
+            Arc::new(AppDatabase {
+                conn: db.conn.clone(),
+            }),
+            manager.clone(),
+            PathBuf::from("/tmp"),
+            SessionMessagingRuntimeConfig::new(),
+        );
+
+        assert_eq!(
+            messaging.find_live_target_connection(&target).await.as_deref(),
+            Some("live-ext")
+        );
+
+        // Terminal statuses must be ignored so send_message wakes cleanly instead
+        // of targeting a dying connection.
+        for terminal in [ConnectionStatus::Disconnected, ConnectionStatus::Error] {
+            {
+                let state = manager.get_state("live-ext").await.expect("state");
+                state.write().await.status = terminal;
+            }
+            assert_eq!(
+                messaging.find_live_target_connection(&target).await,
+                None
+            );
+        }
     }
 }

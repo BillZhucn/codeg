@@ -14,6 +14,7 @@ import type { MessageRole } from "@/lib/types"
 import { buildActivity } from "@/lib/activity/build-activity"
 import type { ActivityModel } from "@/lib/activity/types"
 import { contextCompactionSummary } from "@/lib/context-compaction"
+import { parseSessionMessageEnvelope } from "@/lib/session-message-envelope"
 import {
   findHtmlFileMentions,
   hasCodexVisualizeRef,
@@ -33,6 +34,7 @@ import { GeneratedImagesBlock } from "./generated-images-block"
 import { HtmlFilePreviews } from "./html-file-previews"
 import { PlainTextWithBadges } from "./plain-text-with-badges"
 import { PlanMarkdownCard } from "./plan-mode-card"
+import { SessionMessageBubble } from "./session-message-bubble"
 import { TurnErrorPart } from "./turn-error-part"
 
 /**
@@ -59,7 +61,14 @@ const TextPart = memo(function TextPart({
   /** The prose the agent is writing right now: its words fade in. */
   live?: boolean
 }) {
+  const sessionEnvelope = useMemo(
+    () => (isUser ? parseSessionMessageEnvelope(text) : null),
+    [isUser, text]
+  )
   if (isUser) {
+    if (sessionEnvelope) {
+      return <SessionMessageBubble envelope={sessionEnvelope} />
+    }
     return (
       <div className="break-words text-sm">
         <PlainTextWithBadges text={text} />

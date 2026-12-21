@@ -23,6 +23,7 @@ import { useTranslations } from "next-intl"
 import { Check, CircleAlert, Clock, PenLine, X } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { useExtensionText } from "@/lib/extensions/text"
+import { parseSessionMessageEnvelope } from "@/lib/session-message-envelope"
 import type { FeedbackItem, FeedbackRewrite } from "@/lib/types"
 import { useExtensionsStore } from "@/stores/extensions-store"
 
@@ -81,6 +82,10 @@ export function FeedbackNotesDisplay({
           const sent = note.status === "sent"
           const failed = note.status === "failed"
           const recoverable = expired || failed
+          const envelope = parseSessionMessageEnvelope(note.text)
+          const displayText = envelope
+            ? `${envelope.sessionId != null ? `#${envelope.sessionId} · ` : ""}${envelope.body || note.text}`
+            : note.text
           return (
             <div
               key={note.id}
@@ -90,7 +95,7 @@ export function FeedbackNotesDisplay({
                   ? "border-amber-500/40 bg-amber-500/5"
                   : "bg-muted/40 border-border/70"
               )}
-              title={note.delivery_error ?? note.text}
+              title={note.delivery_error ?? displayText}
             >
               {recoverable ? (
                 <CircleAlert className="h-3 w-3 shrink-0 text-amber-500" />
@@ -112,7 +117,7 @@ export function FeedbackNotesDisplay({
               )}
               {failed && <span className="shrink-0">{t("submitFailed")}</span>}
               <span className="min-w-0 flex-1 truncate text-3xs text-foreground/80">
-                {note.text}
+                {displayText}
               </span>
               {note.rewrite ? (
                 <span

@@ -142,4 +142,20 @@ describe("FeedbackNotesDisplay", () => {
     await userEvent.click(screen.getByTitle(LF.dismiss))
     expect(onDismiss).toHaveBeenCalledWith("s1")
   })
+
+  it("formats cross-session message envelopes cleanly in pull feedback strips", () => {
+    renderList({
+      notes: [
+        note(
+          "xm1",
+          "[Message from codeg://session/271 (codex · Audit)]\nPlease verify Fresnel factor\n\n(Reply to session #271 via send_session_message if a response is needed.)"
+        ),
+      ],
+    })
+    expect(
+      screen.getByText("#271 · Please verify Fresnel factor")
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/Message from codeg:\/\//)).toBeNull()
+    expect(screen.queryByText(/Reply to session #271/)).toBeNull()
+  })
 })
