@@ -56,6 +56,9 @@ const testState = vi.hoisted(() => ({
   acpEventHandlers: new Set<(envelope: EventEnvelope) => void>(),
   heldTabIds: new Set<string>(),
   heldTabListeners: new Set<() => void>(),
+  isMobile: false,
+  attention: new Map<number, "permission" | "question" | "plan">(),
+  attentionListeners: new Set<() => void>(),
 }))
 
 function setTestTabHeld(tabId: string, held: boolean) {
@@ -121,8 +124,13 @@ const mockConnectionStore: ConnectionStoreApi = {
   subscribeKey: () => () => {},
   subscribeActiveKey: () => () => {},
   getAttention: () =>
-    new Map() as ReturnType<ConnectionStoreApi["getAttention"]>,
-  subscribeAttention: () => () => {},
+    testState.attention as ReturnType<ConnectionStoreApi["getAttention"]>,
+  subscribeAttention: (cb) => {
+    testState.attentionListeners.add(cb)
+    return () => {
+      testState.attentionListeners.delete(cb)
+    }
+  },
 }
 
 vi.mock("next-intl", () => ({
@@ -154,6 +162,7 @@ vi.mock("@/contexts/acp-connections-context", async (importOriginal) => {
   return {
     ...actual,
     useConnectionStore: () => mockConnectionStore,
+    useOptionalConnectionStore: () => mockConnectionStore,
     useAcpActions: () => stableAcpActions,
     useAcpEvent: (handler: (envelope: EventEnvelope) => void) => {
       useEffect(() => {
@@ -277,8 +286,8 @@ vi.mock("@/contexts/workspace-context", () => ({
 }))
 
 vi.mock("@/hooks/use-mobile", () => ({
-  useIsMobile: () => false,
-  isMobileViewport: () => false,
+  useIsMobile: () => testState.isMobile,
+  isMobileViewport: () => testState.isMobile,
 }))
 
 vi.mock("@/hooks/use-platform", () => ({
@@ -477,6 +486,7 @@ import {
   clearActiveTabViewWork,
   ConversationDetailPanel,
   MAX_RESIDENT_TABS,
+  MAX_RESIDENT_TABS_MOBILE,
   selectResidentTabIds,
 } from "./conversation-detail-panel"
 import {
@@ -556,6 +566,10 @@ function resetAll() {
   clearActiveTabViewWork()
   clearTabHibernationHolds()
   testState.connections.clear()
+  testState.isMobile = false
+  testState.attention = new Map()
+  testState.attentionListeners.clear()
+  testState.connect.mockClear()
   testState.disconnect.mockClear()
   testState.disconnectIfIdle.mockClear()
   testState.connect.mockClear()
@@ -585,15 +599,16 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
   beforeEach(resetAll)
   afterEach(resetAll)
 
-  it("caps resident idle tabs at MAX_RESIDENT_TABS = 6 and updates MRU order cleanly", () => {
-    expect(MAX_RESIDENT_TABS).toBe(6)
+  it("keeps desktop cap at 20 and mobile cap at 8, while evicting past an explicit cap", () => {
+    expect(MAX_RESIDENT_TABS).toBe(20)
+    expect(MAX_RESIDENT_TABS_MOBILE).toBe(8)
     const tabs = Array.from({ length: 9 }, (_, idx) =>
       makeTab(`tab-${idx + 1}`, idx + 1)
     )
     let order = advanceLruOrder([], tabs, "tab-1", { "g-main": "tab-1" })
     expect(order[0]).toBe("tab-1")
 
-    // Visit tab-7 then tab-8 -> both move to front, pushing older tabs past cap 6.
+    // Visit tab-7 then tab-8 -> both move to front.
     order = advanceLruOrder(order, tabs, "tab-7", { "g-main": "tab-7" })
     order = advanceLruOrder(order, tabs, "tab-8", { "g-main": "tab-8" })
     expect(order.slice(0, 3)).toEqual(["tab-8", "tab-7", "tab-1"])
@@ -602,7 +617,7 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       order
     )
 
-    const resident = selectResidentTabIds(tabs, order, {
+    const lookup = {
       visibleTabIds: new Set(tabs.map((t) => t.id)),
       activeTabId: "tab-8",
       groupSelection: { "g-main": "tab-8" },
@@ -611,8 +626,14 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       isGroupTiled: () => false,
       getConnection: () => undefined,
       getRuntimeSession: () => undefined,
-    })
+    }
 
+    // Default desktop cap (20) keeps all 9 tabs resident.
+    const defaultResident = selectResidentTabIds(tabs, order, lookup)
+    expect(defaultResident.size).toBe(9)
+
+    // Explicit cap 6 evicts the oldest idle tabs cleanly.
+    const resident = selectResidentTabIds(tabs, order, lookup, 6)
     expect(resident.size).toBe(6)
     expect([...resident]).toEqual([
       "tab-8",
@@ -720,16 +741,22 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       true
     )
 
-    const resident = selectResidentTabIds(tabs, lruOrder, {
-      visibleTabIds: new Set(tabs.map((t) => t.id)),
-      activeTabId: "tab-1",
-      groupSelection: { "g-1": "tab-1", "g-2": "tab-2" },
-      inScopeGroupIds: new Set(["g-1", "g-2"]),
-      groupOfTabId: (id) => (id === "tab-2" || id === "tab-3" ? "g-2" : "g-1"),
-      isGroupTiled: (groupId) => groupId === "g-2",
-      getConnection: (id) => testState.connections.get(id),
-      getRuntimeSession: (cid) => runtimeSessions.get(cid),
-    })
+    const resident = selectResidentTabIds(
+      tabs,
+      lruOrder,
+      {
+        visibleTabIds: new Set(tabs.map((t) => t.id)),
+        activeTabId: "tab-1",
+        groupSelection: { "g-1": "tab-1", "g-2": "tab-2" },
+        inScopeGroupIds: new Set(["g-1", "g-2"]),
+        groupOfTabId: (id) =>
+          id === "tab-2" || id === "tab-3" ? "g-2" : "g-1",
+        isGroupTiled: (groupId) => groupId === "g-2",
+        getConnection: (id) => testState.connections.get(id),
+        getRuntimeSession: (cid) => runtimeSessions.get(cid),
+      },
+      6
+    )
 
     for (const exemptId of [
       "tab-1",
@@ -754,9 +781,17 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
   })
 
   it("hibernates excess idle tabs in ConversationDetailPanel without disconnecting warm ACP connections, and clears scroll cache on close", () => {
-    const tabs = Array.from({ length: 8 }, (_, idx) =>
-      makeTab(`tab-${idx + 1}`, idx + 1)
-    )
+    // Mobile cap = 8: add two pad tabs after tab-1 so tab-1..tab-6 stay resident
+    // while tab-7 and tab-8 start hibernated.
+    testState.isMobile = true
+    const tabs = [
+      makeTab("tab-1", 1),
+      makeTab("tab-pad-a", 1001),
+      makeTab("tab-pad-b", 1002),
+      ...Array.from({ length: 7 }, (_, idx) =>
+        makeTab(`tab-${idx + 2}`, idx + 2)
+      ),
+    ]
     for (const tab of tabs) {
       testState.connections.set(
         tab.id,
@@ -782,7 +817,7 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
 
     const { container } = render(<ConversationDetailPanel />)
 
-    // Only the first 6 tabs mount ConversationTabView; tab-7 and tab-8 are hibernated.
+    // First 8 tabs (tab-1, pad-a, pad-b, tab-2..tab-6) mount; tab-7 and tab-8 are hibernated.
     expect(screen.getByTestId("shell-tab-1")).toHaveAttribute(
       "data-lazy",
       "false"
@@ -795,9 +830,9 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
     }
     expect(screen.queryByTestId("shell-tab-7")).toBeNull()
     expect(screen.queryByTestId("shell-tab-8")).toBeNull()
-    // Outer wrapper divs remain present for all 8 tabs.
+    // Outer wrapper divs remain present for all 10 tabs.
     expect(container.querySelectorAll("[data-tile-scroll-item]")).toHaveLength(
-      8
+      10
     )
 
     // Switch to tab-7 -> wakes tab-7 (with lazyMountComposer=false), hibernates tab-6!
@@ -841,7 +876,7 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
     })
     expect(testState.disconnectIfIdle).toHaveBeenCalledWith("tab-8")
     expect(container.querySelectorAll("[data-tile-scroll-item]")).toHaveLength(
-      7
+      9
     )
 
     // Closing a split-group active tab or non-hibernated tab-2 disconnects normally.
@@ -930,9 +965,15 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
   })
 
   it("preserves a paged-in history window across tab hibernation and wake", async () => {
-    const tabs = Array.from({ length: 8 }, (_, idx) =>
-      makeTab(`tab-${idx + 1}`, idx + 1)
-    )
+    testState.isMobile = true
+    const tabs = [
+      makeTab("tab-1", 1),
+      makeTab("tab-pad-a", 1001),
+      makeTab("tab-pad-b", 1002),
+      ...Array.from({ length: 7 }, (_, idx) =>
+        makeTab(`tab-${idx + 2}`, idx + 2)
+      ),
+    ]
     for (const tab of tabs) {
       testState.connections.set(
         tab.id,
@@ -1032,9 +1073,15 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
   })
 
   it("releases a preserved runtime session when a hibernated tab is closed", async () => {
-    const tabs = Array.from({ length: 8 }, (_, idx) =>
-      makeTab(`tab-${idx + 1}`, idx + 1)
-    )
+    testState.isMobile = true
+    const tabs = [
+      makeTab("tab-1", 1),
+      makeTab("tab-pad-a", 1001),
+      makeTab("tab-pad-b", 1002),
+      ...Array.from({ length: 7 }, (_, idx) =>
+        makeTab(`tab-${idx + 2}`, idx + 2)
+      ),
+    ]
     for (const tab of tabs) {
       testState.connections.set(
         tab.id,
@@ -1086,14 +1133,20 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
   })
 
   it("re-adopts the preserved virtual runtimeConversationId when waking a bound draft-originated tab", () => {
-    const tabs = Array.from({ length: 8 }, (_, idx) =>
-      idx === 7
-        ? {
-            ...makeTab("tab-draft-bound", 99),
-            runtimeConversationId: -9901,
-          }
-        : makeTab(`tab-${idx + 1}`, idx + 1)
-    )
+    testState.isMobile = true
+    const tabs = [
+      makeTab("tab-1", 1),
+      makeTab("tab-pad-a", 1001),
+      makeTab("tab-pad-b", 1002),
+      ...Array.from({ length: 7 }, (_, idx) =>
+        idx === 6
+          ? {
+              ...makeTab("tab-draft-bound", 99),
+              runtimeConversationId: -9901,
+            }
+          : makeTab(`tab-${idx + 2}`, idx + 2)
+      ),
+    ]
     for (const tab of tabs) {
       testState.connections.set(
         tab.id,
@@ -1178,11 +1231,17 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
   })
 
   it("detects unrendered out-of-turn content on hibernated warm connections", () => {
-    const tabs = Array.from({ length: 8 }, (_, idx) =>
-      idx === 5
-        ? makeTab("tab-6", 6, "codex")
-        : makeTab(`tab-${idx + 1}`, idx + 1, "claude_code")
-    )
+    testState.isMobile = true
+    const tabs = [
+      makeTab("tab-1", 1, "claude_code"),
+      makeTab("tab-pad-a", 1001, "claude_code"),
+      makeTab("tab-pad-b", 1002, "claude_code"),
+      ...Array.from({ length: 7 }, (_, idx) =>
+        idx === 4
+          ? makeTab("tab-6", 6, "codex")
+          : makeTab(`tab-${idx + 2}`, idx + 2, "claude_code")
+      ),
+    ]
     for (const tab of tabs) {
       testState.connections.set(
         tab.id,
@@ -1288,9 +1347,15 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
   })
 
   it("wakes a hibernated tab when its retained connection becomes busy", () => {
-    const tabs = Array.from({ length: 8 }, (_, idx) =>
-      makeTab(`tab-${idx + 1}`, idx + 1)
-    )
+    testState.isMobile = true
+    const tabs = [
+      makeTab("tab-1", 1),
+      makeTab("tab-pad-a", 1001),
+      makeTab("tab-pad-b", 1002),
+      ...Array.from({ length: 7 }, (_, idx) =>
+        makeTab(`tab-${idx + 2}`, idx + 2)
+      ),
+    ]
     for (const tab of tabs) {
       testState.connections.set(
         tab.id,
@@ -1363,15 +1428,20 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
     }
 
     setRetainedSessionFeedback("tab-7", true)
-    const resident = selectResidentTabIds(tabs, lruOrder, lookup)
+    const resident = selectResidentTabIds(tabs, lruOrder, lookup, 6)
     expect(resident.has("tab-7")).toBe(true)
     expect(resident.has("tab-8")).toBe(true)
 
     setRetainedSessionFeedback("tab-7", false)
-    const afterClear = selectResidentTabIds(tabs, lruOrder, {
-      ...lookup,
-      getRuntimeSession: () => undefined,
-    })
+    const afterClear = selectResidentTabIds(
+      tabs,
+      lruOrder,
+      {
+        ...lookup,
+        getRuntimeSession: () => undefined,
+      },
+      6
+    )
     expect(afterClear.has("tab-7")).toBe(false)
     expect(afterClear.has("tab-8")).toBe(false)
   })
@@ -1394,19 +1464,24 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
 
     const releaseA = acquireTabHibernationHold("tab-7")
     const releaseB = acquireTabHibernationHold("tab-7")
-    expect(selectResidentTabIds(tabs, lruOrder, lookup).has("tab-7")).toBe(true)
+    expect(selectResidentTabIds(tabs, lruOrder, lookup, 6).has("tab-7")).toBe(
+      true
+    )
 
     releaseA()
-    expect(selectResidentTabIds(tabs, lruOrder, lookup).has("tab-7")).toBe(true)
+    expect(selectResidentTabIds(tabs, lruOrder, lookup, 6).has("tab-7")).toBe(
+      true
+    )
 
     releaseB()
-    expect(selectResidentTabIds(tabs, lruOrder, lookup).has("tab-7")).toBe(
+    expect(selectResidentTabIds(tabs, lruOrder, lookup, 6).has("tab-7")).toBe(
       false
     )
   })
 
   it("keeps a tab with a descendant hibernation hold mounted across switches and clears holds on close", () => {
-    const tabs = Array.from({ length: 9 }, (_, idx) =>
+    testState.isMobile = true
+    const tabs = Array.from({ length: 11 }, (_, idx) =>
       makeTab(`tab-${idx + 1}`, idx + 1)
     )
     for (const tab of tabs) {
@@ -1437,8 +1512,8 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
     expect(hasTabHibernationHold("tab-1")).toBe(true)
     expect(screen.getByTestId("shell-tab-1")).toBeInTheDocument()
 
-    // Visit tabs 2..8 so tab-1 falls past MAX_RESIDENT_TABS = 6.
-    for (let i = 2; i <= 8; i++) {
+    // Visit tabs 2..10 so tab-1 falls past MAX_RESIDENT_TABS_MOBILE = 8.
+    for (let i = 2; i <= 10; i++) {
       act(() => {
         useTabStore.setState({
           activeTabId: `tab-${i}`,
@@ -1455,8 +1530,8 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
     expect(hasTabHibernationHold("tab-1")).toBe(false)
     act(() => {
       useTabStore.setState({
-        activeTabId: "tab-9",
-        groupSelection: { "g-main": "tab-9" },
+        activeTabId: "tab-11",
+        groupSelection: { "g-main": "tab-11" },
       })
     })
     expect(screen.queryByTestId("shell-tab-1")).toBeNull()
@@ -1472,5 +1547,155 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       })
     })
     expect(hasTabHibernationHold("tab-2")).toBe(false)
+  })
+
+  it("keeps 8+ tabs resident on desktop and idle-warms hidden resident composers", async () => {
+    const idleCallbacks: Array<() => void> = []
+    const origRic = window.requestIdleCallback
+    const origCic = window.cancelIdleCallback
+    Object.defineProperty(window, "requestIdleCallback", {
+      configurable: true,
+      value: (cb: () => void) => {
+        idleCallbacks.push(cb)
+        return idleCallbacks.length
+      },
+    })
+    Object.defineProperty(window, "cancelIdleCallback", {
+      configurable: true,
+      value: () => {},
+    })
+    try {
+      const tabs = Array.from({ length: 10 }, (_, idx) =>
+        makeTab(`tab-${idx + 1}`, idx + 1)
+      )
+      for (const tab of tabs) {
+        testState.connections.set(
+          tab.id,
+          createMockConnection(tab.id, { status: "connected" })
+        )
+      }
+      useAppWorkspaceStore.setState({
+        folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+        allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+        conversations: [],
+      })
+      useTabStore.setState({
+        rawTabs: tabs,
+        tabs,
+        activeTabId: "tab-1",
+        groupLayout: singleGroupLayout("g-main"),
+        groupOf: {},
+        groupSelection: { "g-main": "tab-1" },
+        tileByGroup: {},
+        groupViews: {},
+      })
+
+      render(<ConversationDetailPanel />)
+      for (let i = 1; i <= 10; i++) {
+        expect(screen.getByTestId(`shell-tab-${i}`)).toBeInTheDocument()
+      }
+      expect(screen.getByTestId("shell-tab-2")).toHaveAttribute(
+        "data-lazy",
+        "true"
+      )
+      act(() => {
+        for (const cb of idleCallbacks) cb()
+      })
+      expect(screen.getByTestId("shell-tab-2")).toHaveAttribute(
+        "data-lazy",
+        "false"
+      )
+    } finally {
+      Object.defineProperty(window, "requestIdleCallback", {
+        configurable: true,
+        value: origRic,
+      })
+      Object.defineProperty(window, "cancelIdleCallback", {
+        configurable: true,
+        value: origCic,
+      })
+    }
+  })
+
+  it("auto-attaches an active visible tab with attachOnly when attention reports permission or status becomes in_progress", () => {
+    const tab = makeTab("tab-perm", 42)
+    testState.connections.set(
+      tab.id,
+      createMockConnection(tab.id, { status: "disconnected" })
+    )
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      conversations: [
+        {
+          id: 42,
+          folder_id: 1,
+          agent_type: "claude_code",
+          external_id: "ext-42",
+          title: "Needs approval",
+          status: "completed",
+          message_count: 1,
+          created_at: "2026-12-20T00:00:00.000Z",
+          updated_at: "2026-12-20T00:00:00.000Z",
+          title_locked: false,
+        } as never,
+      ],
+    })
+    useTabStore.setState({
+      rawTabs: [tab],
+      tabs: [tab],
+      activeTabId: "tab-perm",
+      groupLayout: singleGroupLayout("g-main"),
+      groupOf: {},
+      groupSelection: { "g-main": "tab-perm" },
+      tileByGroup: {},
+      groupViews: {},
+    })
+
+    render(<ConversationDetailPanel />)
+    testState.connect.mockClear()
+
+    act(() => {
+      testState.attention = new Map([[42, "permission"]])
+      for (const listener of testState.attentionListeners) listener()
+    })
+    expect(testState.connect).toHaveBeenCalledWith(
+      "claude_code",
+      "/repo",
+      "sess-tab-perm",
+      42,
+      { attachOnly: true }
+    )
+
+    testState.connect.mockClear()
+    act(() => {
+      testState.attention = new Map()
+      for (const listener of testState.attentionListeners) listener()
+    })
+    act(() => {
+      useAppWorkspaceStore.setState({
+        conversations: [
+          {
+            id: 42,
+            folder_id: 1,
+            agent_type: "claude_code",
+            external_id: "ext-42",
+            title: "Running remotely",
+            status: "in_progress",
+            message_count: 1,
+            created_at: "2026-12-20T00:00:00.000Z",
+            updated_at: "2026-12-20T00:00:00.000Z",
+            title_locked: false,
+          } as never,
+        ],
+      })
+    })
+    expect(testState.connect).toHaveBeenCalledWith(
+      "claude_code",
+      "/repo",
+      "sess-tab-perm",
+      42,
+      { attachOnly: true }
+    )
   })
 })

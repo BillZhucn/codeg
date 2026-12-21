@@ -23,6 +23,7 @@ use std::io::{ErrorKind, Read};
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 #[cfg(not(unix))]
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
@@ -119,6 +120,15 @@ impl From<std::io::Error> for ReadFailure {
     }
 }
 
+/// Stat-only file identity used on Windows warm-hit validation paths (0 file
+/// opens, 0 SHA-256 reads).
+#[cfg_attr(unix, allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FastFileMeta {
+    pub size: u64,
+    pub mtime: Option<SystemTime>,
+}
+
 /// Content fingerprint used to validate cached entries on Windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StrongFileToken {
@@ -138,6 +148,20 @@ pub(crate) enum StrongFileToken {
         mtime: Option<SystemTime>,
         digest: [u8; 32],
     },
+}
+
+impl StrongFileToken {
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(crate) fn fast_meta(&self) -> FastFileMeta {
+        match self {
+            Self::AppendOnly { size, mtime, .. } | Self::ExactContent { size, mtime, .. } => {
+                FastFileMeta {
+                    size: *size,
+                    mtime: *mtime,
+                }
+            }
+        }
+    }
 }
 
 /// Outcome of reading a mutable sidecar file in a single open.
@@ -306,9 +330,9 @@ impl<K: Clone + Eq + Hash, V> ByteBoundedLru<K, V> {
     }
 }
 
-/// Typed, metadata-erased Windows detail cache slot stored as `Box<dyn Any + Send>`.
+/// Typed, metadata-erased Windows detail cache slot stored as `Arc<dyn Any + Send + Sync>`.
 #[cfg(not(unix))]
-type AnyDetailEntry = Box<dyn std::any::Any + Send>;
+type AnyDetailEntry = Arc<dyn std::any::Any + Send + Sync>;
 
 #[cfg(not(unix))]
 fn global_detail_cache() -> &'static Mutex<ByteBoundedLru<DetailCacheKey, AnyDetailEntry>> {
@@ -322,16 +346,25 @@ fn global_detail_cache() -> &'static Mutex<ByteBoundedLru<DetailCacheKey, AnyDet
     })
 }
 
+/// Fetch an `Arc`-wrapped cached entry and immediately release the global
+/// mutex so callers run all filesystem validation and cloning lock-free.
 #[cfg(not(unix))]
-pub(crate) fn global_detail_cache_lookup<M, F, R>(key: &DetailCacheKey, validate: F) -> Option<R>
+pub(crate) fn global_detail_cache_get<M>(key: &DetailCacheKey) -> Option<Arc<DetailCacheEntry<M>>>
 where
-    M: 'static + Send,
-    F: FnOnce(&DetailCacheEntry<M>) -> Option<R>,
+    M: 'static + Send + Sync,
 {
-    let mut guard = global_detail_cache().lock().ok()?;
-    let any_entry = guard.get(key)?;
-    let entry = any_entry.downcast_ref::<DetailCacheEntry<M>>()?;
-    validate(entry)
+    let any_entry = {
+        let mut guard = global_detail_cache().lock().ok()?;
+        guard.get(key).map(Arc::clone)?
+    };
+    Arc::downcast::<DetailCacheEntry<M>>(any_entry).ok()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn global_detail_cache_remove(key: &DetailCacheKey) {
+    if let Ok(mut guard) = global_detail_cache().lock() {
+        guard.remove(key);
+    }
 }
 
 #[cfg(not(unix))]
@@ -341,23 +374,26 @@ pub(crate) fn global_detail_cache_store<M>(
     estimated_bytes: usize,
 ) -> bool
 where
-    M: 'static + Send,
+    M: 'static + Send + Sync,
 {
     let Ok(mut guard) = global_detail_cache().lock() else {
         return false;
     };
-    guard.insert(key, Box::new(entry), estimated_bytes)
+    guard.insert(key, Arc::new(entry) as AnyDetailEntry, estimated_bytes)
 }
 
 #[cfg(unix)]
 #[allow(dead_code)]
-pub(crate) fn global_detail_cache_lookup<M, F, R>(_key: &DetailCacheKey, _validate: F) -> Option<R>
+pub(crate) fn global_detail_cache_get<M>(_key: &DetailCacheKey) -> Option<Arc<DetailCacheEntry<M>>>
 where
-    M: 'static + Send,
-    F: FnOnce(&DetailCacheEntry<M>) -> Option<R>,
+    M: 'static + Send + Sync,
 {
     None
 }
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn global_detail_cache_remove(_key: &DetailCacheKey) {}
 
 #[cfg(unix)]
 #[allow(dead_code)]
@@ -367,9 +403,49 @@ pub(crate) fn global_detail_cache_store<M>(
     _estimated_bytes: usize,
 ) -> bool
 where
-    M: 'static + Send,
+    M: 'static + Send + Sync,
 {
     false
+}
+
+/// Stat-only dependency check (0 file opens, 0 SHA-256 reads).
+#[cfg(not(unix))]
+pub(crate) fn fast_file_meta(path: &Path) -> DependencyState<FastFileMeta> {
+    let meta = match hook_path_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return DependencyState::Absent,
+        Err(_) => return DependencyState::Unverifiable,
+    };
+    if !meta.file_type().is_file() {
+        return DependencyState::Unverifiable;
+    }
+    DependencyState::Verified(FastFileMeta {
+        size: meta.len(),
+        mtime: meta.modified().ok(),
+    })
+}
+
+/// Returns `true` iff `path` is a regular file whose `(size, mtime)` matches
+/// `expected` (0 file opens, 0 SHA-256 reads).
+#[cfg(not(unix))]
+pub(crate) fn fast_meta_matches_token(path: &Path, expected: &StrongFileToken) -> bool {
+    matches!(
+        fast_file_meta(path),
+        DependencyState::Verified(live) if live == expected.fast_meta()
+    )
+}
+
+/// Three-state stat-only match against a cached `StrongFileToken` state.
+#[cfg(not(unix))]
+pub(crate) fn fast_meta_matches_token_state(
+    path: &Path,
+    expected: &DependencyState<StrongFileToken>,
+) -> bool {
+    match expected {
+        DependencyState::Absent => matches!(fast_file_meta(path), DependencyState::Absent),
+        DependencyState::Verified(tok) => fast_meta_matches_token(path, tok),
+        DependencyState::Unverifiable => false,
+    }
 }
 
 /// Zero-allocation recursive byte estimator for opaque JSON metadata values.
@@ -1001,6 +1077,7 @@ pub(crate) fn append_only_token_from_bytes(
 
 /// Build an exact-content token from already-read bytes without reopening.
 #[cfg(not(unix))]
+#[allow(dead_code)]
 pub(crate) fn exact_token_from_bytes(
     bytes: &[u8],
     size: u64,
@@ -1017,7 +1094,7 @@ pub(crate) fn exact_token_from_bytes(
 /// Compute a [`StrongFileToken`] for an append-only file.
 ///
 /// Always returns [`DependencyState::Unverifiable`] with 0 opens on Unix.
-#[cfg_attr(unix, allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn strong_file_token_append_only(path: &Path) -> DependencyState<StrongFileToken> {
     #[cfg(unix)]
     {
@@ -1091,7 +1168,7 @@ pub(crate) fn strong_file_token_append_only(path: &Path) -> DependencyState<Stro
 /// Compute an exact full-content [`StrongFileToken`] for a mutable sidecar or
 /// mutable patch target. Always returns [`DependencyState::Unverifiable`] with
 /// 0 opens on Unix.
-#[cfg_attr(unix, allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn strong_file_token_exact(path: &Path) -> DependencyState<StrongFileToken> {
     #[cfg(unix)]
     {

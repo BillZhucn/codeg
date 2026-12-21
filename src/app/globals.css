@@ -3159,14 +3159,16 @@
 }
 
 /* Keep-alive conversation tabs (see ConversationDetailPanel) hide inactive
-   subtrees while staying mounted. Using `content-visibility: hidden` +
-   `contain: layout style paint` skips subtree layout, style, and paint work
-   immediately when hidden (preventing `transition-all` descendants from
-   ghosting over the newly active tab without a universal `*` selector).
-   Keep `transition-property: none !important;` on the wrapper itself so its
-   own visibility snaps immediately. */
+   subtrees while staying mounted. Using `opacity: 0 !important` (alongside
+   Tailwind `invisible` = `visibility: hidden`) + `contain: layout style paint`
+   creates a 0-alpha stacking context that prevents `transition-all`
+   descendants from ghosting over the newly active tab without a universal `*`
+   selector, while preserving laid-out geometry, `clientHeight`, `scrollTop`,
+   and virtualizer measurements across warm tab switches. Keep
+   `transition-property: none !important;` on the wrapper itself so its own
+   visibility snaps immediately. */
 .conversation-tab-hidden {
-  content-visibility: hidden;
+  opacity: 0 !important;
   contain: layout style paint;
   transition-property: none !important;
 }

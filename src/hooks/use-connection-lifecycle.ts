@@ -29,7 +29,7 @@ import {
 import { getAgentLabel } from "@/lib/custom-agents"
 
 /** Delay before auto-connecting a cold, unpinned preview tab. */
-export const PREVIEW_TAB_CONNECT_DEBOUNCE_MS = 250
+export const PREVIEW_TAB_CONNECT_DEBOUNCE_MS = 0
 
 interface UseConnectionLifecycleOptions {
   contextKey: string
@@ -423,8 +423,9 @@ export function useConnectionLifecycle({
   // Depends on isActive + workingDir + agentType so that connections wait
   // for folder info to load (workingDir transitions from undefined →
   // folder.path), and so that changing folders or agents on an already-
-  // connected tab triggers a reconnect. Cold unpinned preview tabs wait
-  // PREVIEW_TAB_CONNECT_DEBOUNCE_MS so quick browsing skips spawning agents.
+  // connected tab triggers a reconnect. Connects immediately (no debounce gap)
+  // so opening a preview tab does not flash preparing -> disconnected ->
+  // connecting before starting the agent handshake.
   // Status changes must NOT re-trigger this to avoid infinite reconnect loops
   // on transient errors.
   useEffect(() => {
@@ -432,7 +433,11 @@ export function useConnectionLifecycle({
     if (!isActive || hasLoadError) return
     if (!workingDir) return
     let cancelled = false
-    if (isPreviewTabRef.current && !hasWarmConnectionRef.current) {
+    if (
+      PREVIEW_TAB_CONNECT_DEBOUNCE_MS > 0 &&
+      isPreviewTabRef.current &&
+      !hasWarmConnectionRef.current
+    ) {
       previewDebounceTimerRef.current = setTimeout(() => {
         previewDebounceTimerRef.current = null
         if (cancelled || !isActiveRef.current || !workingDirRef.current) return
