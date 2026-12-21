@@ -53,6 +53,7 @@ import {
   popClosedTab,
   resetClosedTabStackForTests,
 } from "@/lib/closed-tab-stack"
+import { getSavedPrefsForConnect } from "@/lib/selector-prefs-storage"
 import {
   resetFolderTabsStore,
   useFolderTabsStore,
@@ -6028,6 +6029,98 @@ describe("Folder-tabs file closes, restores and selection", () => {
       })
     })
     expect(scopedWorkspace.fileTabs).toHaveLength(0)
+  })
+
+  it("opens draft ask tabs beside files, updates them in place, deduplicates, syncs events, and clears connect selection on close", async () => {
+    let draftTabId = ""
+    act(() => {
+      draftTabId = scopedWorkspace.openNewAskTab({
+        parentConversationId: 101,
+        agentType: "codex",
+        folderId: 1,
+        workingDir: "/repo",
+        initialSend: {
+          draft: {
+            blocks: [{ type: "text", text: "Explain this diff" }],
+            displayText: "Explain this diff",
+          },
+          modeId: "plan",
+        },
+        configValues: { model: "gpt-5.5" },
+      })
+    })
+
+    expect(draftTabId.startsWith("ask-draft:")).toBe(true)
+    expect(scopedWorkspace.mode).toBe("fusion")
+    expect(scopedWorkspace.activePane).toBe("files")
+    expect(scopedWorkspace.activeFileTabId).toBe(draftTabId)
+    const createdTab = scopedWorkspace.fileTabs.find(
+      (tab) => tab.id === draftTabId
+    )
+    expect(createdTab?.kind).toBe("ask")
+    if (createdTab?.kind !== "ask") throw new Error("expected ask tab")
+    const contextKey = createdTab.ask.contextKey!
+    expect(getSavedPrefsForConnect("codex", contextKey).configValues).toEqual({
+      model: "gpt-5.5",
+    })
+
+    act(() => {
+      scopedWorkspace.updateAskTabCreated?.(draftTabId, 88, 101)
+      scopedWorkspace.consumeAskTabInitialSend?.(draftTabId)
+    })
+    const updatedTab = scopedWorkspace.fileTabs.find(
+      (tab) => tab.id === draftTabId
+    )
+    expect(updatedTab?.kind).toBe("ask")
+    if (updatedTab?.kind !== "ask") throw new Error("expected ask tab")
+    expect(updatedTab.ask.conversationId).toBe(88)
+    expect(updatedTab.ask.initialSend).toBeNull()
+
+    // Re-opening by persisted conversation id focuses the same draft tab id.
+    act(() => {
+      const againId = scopedWorkspace.openAskTab({
+        kind: "ask",
+        conversationId: 88,
+        parentConversationId: 101,
+        agentType: "codex",
+        folderId: 1,
+        workingDir: "/repo",
+        title: "Diff explanation",
+      })
+      expect(againId).toBe(draftTabId)
+    })
+    expect(scopedWorkspace.fileTabs).toHaveLength(1)
+
+    // Upsert rename updates the created draft tab.
+    await act(async () => {
+      await Promise.resolve()
+      platformEvents.emit(CONVERSATION_CHANGED_EVENT, {
+        kind: "upsert",
+        summary: {
+          id: 88,
+          folder_id: 1,
+          parent_id: 101,
+          kind: "ask",
+          agent_type: "codex",
+          title: "Renamed draft ask",
+          status: "completed",
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:01:00Z",
+        },
+      })
+    })
+    expect(scopedWorkspace.fileTabs[0]?.title).toBe("Renamed draft ask")
+
+    // Closing via conversation deletion clears connect selection too.
+    await act(async () => {
+      await Promise.resolve()
+      platformEvents.emit(CONVERSATION_CHANGED_EVENT, {
+        kind: "deleted",
+        id: 88,
+      })
+    })
+    expect(scopedWorkspace.fileTabs).toHaveLength(0)
+    expect(getSavedPrefsForConnect("codex", contextKey).configValues).toBeNull()
   })
 })
 

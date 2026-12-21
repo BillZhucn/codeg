@@ -1196,11 +1196,11 @@ export function useFileTabLabel(
     tab.kind === "ask" ? tab.ask.kind : "ask"
   )
   const askLinked =
-    tab.kind === "ask"
+    tab.kind === "ask" && tab.ask.conversationId != null
       ? (linkedAsks?.find((row) => row.id === tab.ask.conversationId) ?? null)
       : null
   const askUnlinked = useAppWorkspaceStore((s) =>
-    tab.kind === "ask"
+    tab.kind === "ask" && tab.ask.conversationId != null
       ? (s.conversations.find((c) => c.id === tab.ask.conversationId) ?? null)
       : null
   )

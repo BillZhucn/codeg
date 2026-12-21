@@ -30,16 +30,35 @@ import {
 vi.mock("@/components/message/session-viewer-host", () => ({
   SessionViewerHost: ({ children }: { children: ReactNode }) => <>{children}</>,
 }))
-const { activateConversationPane, openAskTab } = vi.hoisted(() => ({
-  activateConversationPane: vi.fn(),
-  openAskTab: vi.fn(() => "ask:88"),
-}))
+const {
+  activateConversationPane,
+  openAskTab,
+  openNewAskTab,
+  workspaceActionsState,
+} = vi.hoisted(() => {
+  const activateConversationPane = vi.fn()
+  const openAskTab = vi.fn(() => "ask:88")
+  const openNewAskTab = vi.fn(() => "ask-draft:new-1")
+  const workspaceActionsState = {
+    openNewAskTab: openNewAskTab as typeof openNewAskTab | undefined,
+  }
+  return {
+    activateConversationPane,
+    openAskTab,
+    openNewAskTab,
+    workspaceActionsState,
+  }
+})
 vi.mock("@/contexts/workspace-context", () => ({
   useWorkspaceActions: () => ({
     openFilePreview: vi.fn(),
     openSessionFileDiff: vi.fn(),
   }),
-  useOptionalWorkspaceActions: () => ({ activateConversationPane, openAskTab }),
+  useOptionalWorkspaceActions: () => ({
+    activateConversationPane,
+    openAskTab,
+    openNewAskTab: workspaceActionsState.openNewAskTab,
+  }),
 }))
 vi.mock("@/contexts/active-folder-context", () => ({
   useActiveFolder: () => ({ activeFolder: { path: "/repo" } }),
@@ -395,9 +414,13 @@ describe("SessionDetailsInsights", () => {
 
       beforeEach(() => {
         askComposerProps.length = 0
+        openNewAskTab.mockClear()
+        activateConversationPane.mockClear()
+        workspaceActionsState.openNewAskTab = openNewAskTab
       })
 
       afterEach(() => {
+        workspaceActionsState.openNewAskTab = openNewAskTab
         act(() =>
           useAskConversationDrawerStore.setState({
             target: null,
@@ -455,7 +478,26 @@ describe("SessionDetailsInsights", () => {
         })
       })
 
-      it("sends the question to a new ask in the drawer, linked here", () => {
+      it("sends the question to a new ask tab docked beside files by default", () => {
+        renderAskable()
+        fireEvent.click(
+          screen.getByRole("button", { name: "Ask about this session…" })
+        )
+        fireEvent.click(screen.getByRole("button", { name: "send-ask" }))
+        expect(openNewAskTab).toHaveBeenCalledWith({
+          parentConversationId: PARENT,
+          agentType: "claude_code",
+          folderId: 3,
+          workingDir: "/repo",
+          initialSend: { draft: ASK_DRAFT, modeId: "plan" },
+          configValues: { model: "opus" },
+        })
+        expect(useAskConversationDrawerStore.getState().target).toBeNull()
+        expect(screen.queryByTestId("ask-composer")).not.toBeInTheDocument()
+      })
+
+      it("falls back to the drawer when docked ask tabs are unavailable", () => {
+        workspaceActionsState.openNewAskTab = undefined
         renderAskable()
         fireEvent.click(
           screen.getByRole("button", { name: "Ask about this session…" })
@@ -476,7 +518,8 @@ describe("SessionDetailsInsights", () => {
         expect(activateConversationPane).toHaveBeenCalledTimes(1)
       })
 
-      it("keeps the question while the drawer holds another unsent one", () => {
+      it("keeps the question while the drawer fallback holds another unsent one", () => {
+        workspaceActionsState.openNewAskTab = undefined
         renderAskable()
         act(() =>
           useAskConversationDrawerStore.setState({
@@ -605,13 +648,15 @@ describe("SessionDetailsInsights", () => {
       expect(mockDetach).not.toHaveBeenCalled()
     })
 
-    it("docks a linked ask conversation beside files in the files pane", () => {
+    it("opens a linked ask conversation beside files directly when clicked", () => {
       openAskTab.mockClear()
       renderAsks()
-      const dockButtons = screen.getAllByRole("button", {
-        name: enMessages.Folder.askConversations.openBesideFiles,
-      })
-      fireEvent.click(dockButtons[0])
+      expect(
+        screen.queryByRole("button", {
+          name: enMessages.Folder.askConversations.openBesideFiles,
+        })
+      ).not.toBeInTheDocument()
+      fireEvent.click(screen.getByText("What does this do?"))
       expect(openAskTab).toHaveBeenCalledWith({
         kind: "ask",
         conversationId: 71,
@@ -621,6 +666,7 @@ describe("SessionDetailsInsights", () => {
         workingDir: null,
         title: "What does this do?",
       })
+      expect(useAskConversationDrawerStore.getState().target).toBeNull()
     })
   })
 
@@ -679,7 +725,8 @@ describe("SessionDetailsInsights", () => {
       ).toHaveTextContent("0 conversations")
     })
 
-    it("opens a check in the drawer, as a check", () => {
+    it("opens a check in the drawer by default and keeps the dock-beside-files button", () => {
+      openAskTab.mockClear()
       renderChecks()
       fireEvent.click(screen.getByText("Check: the cache is cleared on save"))
       expect(useAskConversationDrawerStore.getState().target).toMatchObject({
@@ -690,6 +737,20 @@ describe("SessionDetailsInsights", () => {
         folderId: 1,
       })
       expect(activateConversationPane).toHaveBeenCalledTimes(1)
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: enMessages.Folder.askConversations.openBesideFiles,
+        })
+      )
+      expect(openAskTab).toHaveBeenCalledWith({
+        kind: "check",
+        conversationId: 91,
+        parentConversationId: PARENT,
+        agentType: "codex",
+        folderId: 1,
+        workingDir: null,
+        title: "Check: the cache is cleared on save",
+      })
     })
 
     it("converts a check only once confirmed", () => {

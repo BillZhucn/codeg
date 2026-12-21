@@ -48,6 +48,7 @@ import {
   type AgentType,
   type ConversationChange,
   type FileEditContent,
+  type PromptDraft,
 } from "@/lib/types"
 import {
   expandHomePath,
@@ -81,6 +82,11 @@ import {
   type ImageDiffSource,
 } from "@/lib/image-diff"
 import { toErrorMessage } from "@/lib/app-error"
+import { promptDraftTitleSeed } from "@/lib/prompt-draft"
+import {
+  clearConnectSelection,
+  setConnectSelection,
+} from "@/lib/selector-prefs-storage"
 import {
   HIDDEN_TAB_CONTENT_BUDGET_CHARS,
   selectTabsToUnload,
@@ -228,14 +234,22 @@ export interface BrowserWorkspaceTab extends FileWorkspaceTabBase {
   browser: BrowserTabSeed
 }
 
+function releaseAskTabSelection(tab: FileWorkspaceTab) {
+  if (tab.kind === "ask" && tab.ask.contextKey) {
+    clearConnectSelection(tab.ask.contextKey)
+  }
+}
+
 /** A docked ask/check conversation inside the right file workspace pane. */
 export interface AskTabSeed {
+  contextKey?: string
   kind: LinkedConversationKind
-  conversationId: number
+  conversationId: number | null
   parentConversationId: number | null
   agentType: AgentType
   folderId: number
   workingDir: string | null
+  initialSend?: { draft: PromptDraft; modeId: string | null } | null
 }
 
 /** An ask/check conversation tab: lives beside files, no filesystem path. */
@@ -462,6 +476,26 @@ export interface WorkspaceActionsValue {
     workingDir: string | null
     title?: string | null
   }) => string
+  /** Open a new draft ask conversation tab docked beside open files and send
+   *  `initialSend` as soon as its agent connects. */
+  openNewAskTab: (args: {
+    parentConversationId: number
+    agentType: AgentType
+    folderId: number
+    workingDir: string | null
+    initialSend: { draft: PromptDraft; modeId: string | null }
+    configValues?: Record<string, string> | null
+    title?: string | null
+  }) => string
+  /** Record the created database row on a docked draft ask tab without
+   *  changing its tab id (keeps the live conversation surface mounted). */
+  updateAskTabCreated?: (
+    tabId: string,
+    conversationId: number,
+    parentConversationId: number
+  ) => void
+  /** Clear a docked draft ask tab's queued `initialSend` after handover. */
+  consumeAskTabInitialSend?: (tabId: string) => void
 }
 
 /** What a browser tab needs to come back after a restart (see
@@ -2226,18 +2260,22 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         (args.parentConversationId != null
           ? (`conv:${args.parentConversationId}` as SessionFileScope)
           : null)
-      const existing = fileTabsRef.current.find((tab) => tab.id === tabId)
+      const existing = fileTabsRef.current.find(
+        (tab) =>
+          tab.id === tabId ||
+          (tab.kind === "ask" && tab.ask.conversationId === args.conversationId)
+      )
       if (existing) {
         const nextTitle = args.title?.trim()
         if (nextTitle && existing.title !== nextTitle) {
           setFileTabs((prev) =>
             prev.map((tab) =>
-              tab.id === tabId ? { ...tab, title: nextTitle } : tab
+              tab.id === existing.id ? { ...tab, title: nextTitle } : tab
             )
           )
         }
-        activateTab(tabId, false, targetScope, sessionScope)
-        return tabId
+        activateTab(existing.id, false, targetScope, sessionScope)
+        return existing.id
       }
       const convState = useTabStore.getState()
       const parentTab =
@@ -2301,6 +2339,140 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     },
     [activateFilePane, activateTab, setActiveFileTabId]
   )
+
+  const openNewAskTab = useCallback(
+    (args: {
+      parentConversationId: number
+      agentType: AgentType
+      folderId: number
+      workingDir: string | null
+      initialSend: { draft: PromptDraft; modeId: string | null }
+      configValues?: Record<string, string> | null
+      title?: string | null
+    }) => {
+      const draftId = randomUUID()
+      const tabId = buildFileTabId({ kind: "ask-draft", draftId })
+      const contextKey = `file-ask-new-${draftId}`
+      if (args.configValues) {
+        setConnectSelection(contextKey, args.agentType, args.configValues)
+      }
+      const folderTabs = useFolderTabsStore.getState()
+      const targetScope = folderTabs.enabled
+        ? folderTabs.scope
+        : openingScope(args.folderId)
+      const sessionScope =
+        resolveCurrentSessionScope() ??
+        (`conv:${args.parentConversationId}` as SessionFileScope)
+      const convState = useTabStore.getState()
+      const parentTab =
+        convState.tabs.find(
+          (t) => t.conversationId === args.parentConversationId
+        ) ??
+        convState.rawTabs.find(
+          (t) => t.conversationId === args.parentConversationId
+        ) ??
+        null
+      const origin: FileTabSessionOrigin = parentTab
+        ? {
+            openedByTabId: parentTab.id,
+            openedByConversationId: parentTab.conversationId ?? null,
+            openedByAgentType: parentTab.agentType ?? null,
+            openedBySessionTitle: parentTab.title || null,
+          }
+        : {
+            openedByTabId: null,
+            openedByConversationId: args.parentConversationId,
+            openedByAgentType: null,
+            openedBySessionTitle: null,
+          }
+      const record: AskWorkspaceTab = {
+        id: tabId,
+        kind: "ask",
+        folderId: args.folderId,
+        title:
+          args.title?.trim() ||
+          promptDraftTitleSeed(args.initialSend.draft, "") ||
+          "",
+        description: null,
+        path: null,
+        language: "ask",
+        content: "",
+        loading: false,
+        readonly: true,
+        ask: {
+          contextKey,
+          kind: "ask",
+          conversationId: null,
+          parentConversationId: args.parentConversationId,
+          agentType: args.agentType,
+          folderId: args.folderId,
+          workingDir: args.workingDir,
+          initialSend: args.initialSend,
+        },
+        ...origin,
+      }
+      folderTabs.addFile(record.id, targetScope, true)
+      if (sessionScope != null) {
+        useSessionFileTabsStore
+          .getState()
+          .addFile(record.id, sessionScope, true)
+      }
+      setFileTabs((prev) =>
+        prev.some((tab) => tab.id === record.id) ? prev : [...prev, record]
+      )
+      setActiveFileTabId(record.id)
+      activateFilePane()
+      return tabId
+    },
+    [activateFilePane, setActiveFileTabId]
+  )
+
+  const updateAskTabCreated = useCallback(
+    (tabId: string, conversationId: number, parentConversationId: number) => {
+      setFileTabs((prev) => {
+        let changed = false
+        const next = prev.map((tab) => {
+          if (tab.id !== tabId || tab.kind !== "ask") return tab
+          if (
+            tab.ask.conversationId === conversationId &&
+            tab.ask.parentConversationId === parentConversationId
+          ) {
+            return tab
+          }
+          changed = true
+          return {
+            ...tab,
+            ask: {
+              ...tab.ask,
+              conversationId,
+              parentConversationId,
+            },
+          }
+        })
+        return changed ? next : prev
+      })
+    },
+    []
+  )
+
+  const consumeAskTabInitialSend = useCallback((tabId: string) => {
+    setFileTabs((prev) => {
+      let changed = false
+      const next = prev.map((tab) => {
+        if (tab.id !== tabId || tab.kind !== "ask") return tab
+        if (tab.ask.initialSend == null) return tab
+        changed = true
+        return {
+          ...tab,
+          ask: {
+            ...tab.ask,
+            initialSend: null,
+          },
+        }
+      })
+      return changed ? next : prev
+    })
+  }, [])
 
   // Mark an existing tab as refreshing. Preserves content / originalContent /
   // modifiedContent / gitBaseContent / savedContent / etag / mtimeMs /
@@ -4218,6 +4390,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           pushClosedTab(closedBrowserTab(tab, idx))
           releaseBrowserTab(tab.id)
         }
+        releaseAskTabSelection(tab)
 
         pendingForgetRef.current.add(tabId)
         const next = prev.filter((candidate) => candidate.id !== tabId)
@@ -4327,6 +4500,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             pushClosedTab(closedBrowserTab(tab, slot))
             releaseBrowserTab(tab.id)
           }
+          releaseAskTabSelection(tab)
           inFlightLoadsRef.current.delete(tab.id)
         }
         return prev.filter((tab) => !closing.has(tab.id))
@@ -4393,6 +4567,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             pushClosedTab(closedBrowserTab(tab, slot))
             releaseBrowserTab(tab.id)
           }
+          releaseAskTabSelection(tab)
           inFlightLoadsRef.current.delete(tab.id)
         }
         return prev.filter((tab) => !closing.has(tab.id))
@@ -4441,6 +4616,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             pushClosedTab(closedBrowserTab(closing, slot))
             releaseBrowserTab(closing.id)
           }
+          releaseAskTabSelection(closing)
           pendingForgetRef.current.add(closing.id)
           inFlightLoadsRef.current.delete(closing.id)
         }
@@ -4485,6 +4661,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           pushClosedTab(closedBrowserTab(tab, slot))
           releaseBrowserTab(tab.id)
         }
+        releaseAskTabSelection(tab)
       }
 
       for (const tab of prev) pendingForgetRef.current.add(tab.id)
@@ -4563,6 +4740,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
                 pushClosedTab(closedBrowserTab(tab, slot))
                 releaseBrowserTab(tab.id)
               }
+              releaseAskTabSelection(tab)
               inFlightLoadsRef.current.delete(tab.id)
             }
             return prev.filter((tab) => !closing.has(tab.id))
@@ -4621,6 +4799,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
               pushClosedTab(closedBrowserTab(tab, slot))
               releaseBrowserTab(tab.id)
             }
+            releaseAskTabSelection(tab)
             inFlightLoadsRef.current.delete(tab.id)
           }
           return prev.filter((tab) => !closing.has(tab.id))
@@ -4652,6 +4831,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             pushClosedTab(closedBrowserTab(closing, slot))
             releaseBrowserTab(closing.id)
           }
+          releaseAskTabSelection(closing)
           pendingForgetRef.current.add(closing.id)
           inFlightLoadsRef.current.delete(closing.id)
         }
@@ -4838,26 +5018,34 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         (change) => {
           if (change.kind === "deleted") {
             useSessionFileTabsStore.getState().dropScope(`conv:${change.id}`)
-            const tabId = buildFileTabId({
-              kind: "ask",
-              conversationId: change.id,
-            })
-            if (fileTabsRef.current.some((tab) => tab.id === tabId)) {
-              closeFileTabRef.current(tabId, { allScopes: true })
+            const matchingIds = fileTabsRef.current
+              .filter(
+                (tab) =>
+                  tab.kind === "ask" && tab.ask.conversationId === change.id
+              )
+              .map((tab) => tab.id)
+            for (const id of matchingIds) {
+              closeFileTabRef.current(id, { allScopes: true })
             }
             return
           }
           if (change.kind === "upsert") {
-            const tabId = buildFileTabId({
-              kind: "ask",
-              conversationId: change.summary.id,
-            })
-            if (!fileTabsRef.current.some((tab) => tab.id === tabId)) return
+            const matchingIds = new Set(
+              fileTabsRef.current
+                .filter(
+                  (tab) =>
+                    tab.kind === "ask" &&
+                    tab.ask.conversationId === change.summary.id
+                )
+                .map((tab) => tab.id)
+            )
+            if (matchingIds.size === 0) return
             const nextTitle = change.summary.title?.trim() || ""
             setFileTabs((prev) => {
               let changed = false
               const next = prev.map((tab) => {
-                if (tab.id !== tabId || tab.title === nextTitle) return tab
+                if (!matchingIds.has(tab.id) || tab.title === nextTitle)
+                  return tab
                 changed = true
                 return { ...tab, title: nextTitle }
               })
@@ -4930,6 +5118,9 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       suspendBrowserTab,
       setBrowserTabDevice,
       openAskTab,
+      openNewAskTab,
+      updateAskTabCreated,
+      consumeAskTabInitialSend,
     }),
     [
       setActivePane,
@@ -4969,6 +5160,9 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       suspendBrowserTab,
       setBrowserTabDevice,
       openAskTab,
+      openNewAskTab,
+      updateAskTabCreated,
+      consumeAskTabInitialSend,
     ]
   )
 
