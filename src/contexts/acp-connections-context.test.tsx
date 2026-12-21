@@ -12,6 +12,7 @@ import {
 } from "vitest"
 import {
   AcpConnectionsProvider,
+  extractRemoteAttentionEntries,
   modeOptionsPointedAt,
   modesFollowingModeOption,
   STREAM_FLUSH_FRAME_MS,
@@ -75,6 +76,18 @@ const h = vi.hoisted(() => {
     acpTouchConnection: vi.fn(),
     acpCancel: vi.fn(),
     acpCursorTrustWorkspace: vi.fn(),
+    listActivePetSessions: vi.fn(async () => ({
+      runningCount: 0,
+      waitingCount: 0,
+      errorCount: 0,
+      sessions: [],
+    })),
+    reconnectListeners: new Set<() => void>(),
+    eventListeners: new Map<string, Set<(payload: unknown) => void>>(),
+    defaultSubscribeImpl: null as unknown as (
+      event: string,
+      cb: (payload: unknown) => void
+    ) => Promise<() => void>,
     buildDelegationSeedEnvelopes: vi.fn(() => []),
     denormalizeSnapshot: vi.fn(),
     // Stable across renders so tests can assert on what the error handler
@@ -106,9 +119,36 @@ vi.mock("next-intl", () => ({
   },
 }))
 
-vi.mock("@/lib/platform", () => ({
-  subscribe: vi.fn(async () => () => {}),
-  getEventStream: () => h.eventStreamValue,
+vi.mock("@/lib/platform", () => {
+  const defaultSubscribeImpl = async (
+    event: string,
+    cb: (payload: unknown) => void
+  ) => {
+    let set = h.eventListeners.get(event)
+    if (!set) {
+      set = new Set()
+      h.eventListeners.set(event, set)
+    }
+    set.add(cb)
+    return () => {
+      set?.delete(cb)
+    }
+  }
+  h.defaultSubscribeImpl = defaultSubscribeImpl
+  return {
+    subscribe: vi.fn(defaultSubscribeImpl),
+    getEventStream: () => h.eventStreamValue,
+    onTransportReconnect: (cb: () => void) => {
+      h.reconnectListeners.add(cb)
+      return () => {
+        h.reconnectListeners.delete(cb)
+      }
+    },
+  }
+})
+
+vi.mock("@/lib/pet/api", () => ({
+  listActivePetSessions: h.listActivePetSessions,
 }))
 
 vi.mock("@/lib/delegation-seed", () => ({
@@ -255,6 +295,15 @@ beforeEach(() => {
   h.acpDisconnect.mockResolvedValue(undefined)
   h.acpGetSessionSnapshot.mockResolvedValue(null)
   h.acpTouchConnection.mockReset()
+  h.listActivePetSessions.mockReset()
+  h.listActivePetSessions.mockResolvedValue({
+    runningCount: 0,
+    waitingCount: 0,
+    errorCount: 0,
+    sessions: [],
+  })
+  h.reconnectListeners.clear()
+  h.eventListeners.clear()
   // Default: the backend still holds every connection under test. The liveness
   // probe treats `false` as "gone", so a default of `undefined` would settle
   // healthy connections in unrelated suites.
@@ -7384,7 +7433,9 @@ describe("global acp://event listener is mount-once", () => {
     h.eventStreamValue = null
     unlisten = vi.fn()
     vi.mocked(subscribe).mockClear()
-    vi.mocked(subscribe).mockImplementation(async () => unlisten)
+    vi.mocked(subscribe).mockImplementation(async (event) =>
+      event === "acp://event" ? unlisten : () => {}
+    )
   })
 
   // Restore the suite-wide default. `subscribe` is a module-level mock that
@@ -7393,7 +7444,7 @@ describe("global acp://event listener is mount-once", () => {
   // listener's `.then()` throw) installed would break any desktop-path test
   // added after this block.
   afterEach(() => {
-    vi.mocked(subscribe).mockImplementation(async () => () => {})
+    vi.mocked(subscribe).mockImplementation(h.defaultSubscribeImpl)
   })
 
   it("subscribes exactly once across provider re-renders", async () => {
@@ -7407,8 +7458,9 @@ describe("global acp://event listener is mount-once", () => {
     const { rerender } = mountDesktop()
     await act(async () => {})
 
-    expect(vi.mocked(subscribe)).toHaveBeenCalledTimes(1)
-    expect(vi.mocked(subscribe).mock.calls[0]![0]).toBe("acp://event")
+    const acpSubscribeCalls = () =>
+      vi.mocked(subscribe).mock.calls.filter(([ev]) => ev === "acp://event")
+    expect(acpSubscribeCalls()).toHaveLength(1)
 
     for (let i = 0; i < 3; i++) {
       await act(async () => {
@@ -7420,7 +7472,7 @@ describe("global acp://event listener is mount-once", () => {
       })
     }
 
-    expect(vi.mocked(subscribe)).toHaveBeenCalledTimes(1)
+    expect(acpSubscribeCalls()).toHaveLength(1)
     // Never torn down while mounted — no window with two live listeners.
     expect(unlisten).not.toHaveBeenCalled()
   })
@@ -7484,7 +7536,9 @@ describe("global acp://event listener is mount-once", () => {
     const { unmount } = mountDesktop()
     await act(async () => {})
 
-    expect(vi.mocked(subscribe)).toHaveBeenCalledTimes(1)
+    expect(
+      vi.mocked(subscribe).mock.calls.filter(([ev]) => ev === "acp://event")
+    ).toHaveLength(1)
     unmount()
     expect(unlisten).toHaveBeenCalledTimes(1)
   })
@@ -8317,7 +8371,7 @@ describe("routing survives every surface watching one connection", () => {
   })
 
   afterEach(() => {
-    vi.mocked(subscribe).mockImplementation(async () => () => {})
+    vi.mocked(subscribe).mockImplementation(h.defaultSubscribeImpl)
   })
 
   it("keeps the tab streaming after the transcript viewer detaches", async () => {
@@ -8499,7 +8553,7 @@ describe("a `prompting` state whose connection is gone can always recover", () =
   })
 
   afterEach(() => {
-    vi.mocked(subscribe).mockImplementation(async () => () => {})
+    vi.mocked(subscribe).mockImplementation(h.defaultSubscribeImpl)
   })
 
   /** Drive a tab into `prompting` on a connection it owns. */
@@ -8789,7 +8843,7 @@ describe("connect() teardown races", () => {
   })
 
   afterEach(() => {
-    vi.mocked(subscribe).mockImplementation(async () => () => {})
+    vi.mocked(subscribe).mockImplementation(h.defaultSubscribeImpl)
   })
 
   it("abandons a connect whose tab is disconnected during the liveness probe", async () => {
@@ -11897,6 +11951,518 @@ describe("AcpConnectionsProvider permission answer settlement", () => {
     })
     expect(h.store!.getConnection(TAB)?.pendingPermission).toBeNull()
     expect(h.toastWarning).not.toHaveBeenCalled()
+  })
+})
+
+describe("warm connect fast-path, remote attention sync, and attachOnly", () => {
+  it("connect() skips acpGetAgentStatus and connectPending when already connected with matching agent and cwd", async () => {
+    h.acpFindConnectionForConversation.mockResolvedValue(null)
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+    })
+    // Move connection to `connected` via status event / attach handler.
+    const onHandlers = h.attach.mock.calls[0]?.[2] as AttachHandlers | undefined
+    act(() => {
+      onHandlers?.onEvent({
+        seq: 1,
+        connection_id: "spawned-conn",
+        type: "status_changed",
+        status: "connected",
+      } as EventEnvelope)
+    })
+    expect(h.store!.getConnection(TAB)?.status).toBe("connected")
+
+    h.acpGetAgentStatus.mockClear()
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42)
+    })
+    expect(h.acpGetAgentStatus).not.toHaveBeenCalled()
+    expect(h.store!.getConnectPending(TAB)).toBeUndefined()
+  })
+
+  it("extractRemoteAttentionEntries attributes delegation children to parent and skips terminal entries", () => {
+    const entries = extractRemoteAttentionEntries({
+      runningCount: 1,
+      waitingCount: 2,
+      errorCount: 1,
+      sessions: [
+        {
+          connectionId: "c1",
+          conversationId: 10,
+          folderId: 1,
+          agentType: "claude_code",
+          title: "Main",
+          status: "prompting",
+          pending: { requestId: "r1", toolCall: {}, options: [] },
+        },
+        {
+          connectionId: "c2",
+          conversationId: 99,
+          folderId: 1,
+          agentType: "codex",
+          title: "Child",
+          status: "prompting",
+          ask: { kind: "question", text: "Which one?" },
+          parent: {
+            conversationId: 20,
+            folderId: 1,
+            agentType: "claude_code",
+            title: "Parent",
+          },
+        },
+        {
+          connectionId: "c3",
+          conversationId: 30,
+          folderId: 1,
+          agentType: "claude_code",
+          title: "Dead",
+          status: "disconnected",
+          pending: { requestId: "r3", toolCall: {}, options: [] },
+        },
+      ],
+    })
+    expect(entries).toEqual([
+      { connectionId: "c1", conversationId: 10, kind: "permission" },
+      { connectionId: "c2", conversationId: 20, kind: "question" },
+    ])
+  })
+
+  it("extractRemoteAttentionEntries walks nested parent chains to the root and stops on cycles", () => {
+    const entries = extractRemoteAttentionEntries({
+      runningCount: 0,
+      waitingCount: 3,
+      errorCount: 0,
+      sessions: [
+        {
+          connectionId: "c-mid",
+          conversationId: 20,
+          folderId: 1,
+          agentType: "codex",
+          title: "Child",
+          status: "prompting",
+          parent: {
+            conversationId: 10,
+            folderId: 1,
+            agentType: "claude_code",
+            title: "Root",
+          },
+        },
+        {
+          connectionId: "c-grand",
+          conversationId: 30,
+          folderId: 1,
+          agentType: "codex",
+          title: "Grandchild",
+          status: "prompting",
+          pending: { requestId: "rg", toolCall: {}, options: [] },
+          parent: {
+            conversationId: 20,
+            folderId: 1,
+            agentType: "codex",
+            title: "Child",
+          },
+        },
+        {
+          connectionId: "c-cyc-a",
+          conversationId: 40,
+          folderId: 1,
+          agentType: "codex",
+          title: "CycleA",
+          status: "prompting",
+          ask: { kind: "plan", text: "Approve?" },
+          parent: {
+            conversationId: 41,
+            folderId: 1,
+            agentType: "codex",
+            title: "CycleB",
+          },
+        },
+        {
+          connectionId: "c-cyc-b",
+          conversationId: 41,
+          folderId: 1,
+          agentType: "codex",
+          title: "CycleB",
+          status: "prompting",
+          parent: {
+            conversationId: 40,
+            folderId: 1,
+            agentType: "codex",
+            title: "CycleA",
+          },
+        },
+      ],
+    })
+    expect(entries).toEqual([
+      { connectionId: "c-grand", conversationId: 10, kind: "permission" },
+      { connectionId: "c-cyc-a", conversationId: 41, kind: "plan" },
+    ])
+  })
+
+  it("syncs remote attention on mount, activity://asks, reconnect, and visibilitychange, and lets hydrated local state override stale remote marks", async () => {
+    h.listActivePetSessions.mockResolvedValue({
+      runningCount: 0,
+      waitingCount: 1,
+      errorCount: 0,
+      sessions: [
+        {
+          connectionId: "remote-perm-conn",
+          conversationId: 77,
+          folderId: 1,
+          agentType: "claude_code",
+          title: "Background session",
+          status: "prompting",
+          pending: { requestId: "rp-1", toolCall: {}, options: [] },
+        },
+      ],
+    })
+    await mountProvider()
+    expect(h.listActivePetSessions).toHaveBeenCalledTimes(1)
+    expect(h.store!.getAttention().get(77)).toBe("permission")
+
+    // activity://asks triggers refresh.
+    h.listActivePetSessions.mockResolvedValue({
+      runningCount: 0,
+      waitingCount: 1,
+      errorCount: 0,
+      sessions: [
+        {
+          connectionId: "remote-perm-conn",
+          conversationId: 88,
+          folderId: 1,
+          agentType: "claude_code",
+          title: "Child",
+          status: "prompting",
+          pending: { requestId: "rp-2", toolCall: {}, options: [] },
+          parent: {
+            conversationId: 80,
+            folderId: 1,
+            agentType: "claude_code",
+            title: "Parent",
+          },
+        },
+      ],
+    })
+    await act(async () => {
+      for (const cb of h.eventListeners.get("activity://asks") ?? []) {
+        cb({ connection_id: "remote-perm-conn" })
+      }
+    })
+    expect(h.store!.getAttention().get(77)).toBeUndefined()
+    expect(h.store!.getAttention().get(80)).toBe("permission")
+
+    // Local hydrated connection overrides stale remote entry once permission resolves locally.
+    h.acpFindConnectionForConversation.mockResolvedValue({
+      connection_id: "remote-perm-conn",
+      event_seq: 1,
+    })
+    await act(async () => {
+      await h.actions!.connect(
+        "viewer-tab",
+        "claude_code",
+        "/tmp/x",
+        "sess-80",
+        80,
+        { attachOnly: true }
+      )
+    })
+    const viewerHandlers = h.attach.mock.calls[0]?.[2] as
+      | AttachHandlers
+      | undefined
+    act(() => {
+      viewerHandlers?.onEvent({
+        seq: 2,
+        connection_id: "remote-perm-conn",
+        type: "permission_resolved",
+        request_id: "rp-2",
+      } as EventEnvelope)
+    })
+    expect(h.store!.getAttention().get(80)).toBeUndefined()
+
+    // onTransportReconnect and visibilitychange both re-sync.
+    const callsBefore = h.listActivePetSessions.mock.calls.length
+    await act(async () => {
+      for (const cb of h.reconnectListeners) cb()
+    })
+    expect(h.listActivePetSessions.mock.calls.length).toBeGreaterThan(
+      callsBefore
+    )
+    const callsBeforeVis = h.listActivePetSessions.mock.calls.length
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    })
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"))
+    })
+    expect(h.listActivePetSessions.mock.calls.length).toBeGreaterThan(
+      callsBeforeVis
+    )
+  })
+
+  it("connect({ attachOnly: true }) discovers and attaches as viewer without calling acpGetAgentStatus or acpConnect", async () => {
+    h.acpFindConnectionForConversation.mockResolvedValue(null)
+    await mountProvider()
+    h.acpGetAgentStatus.mockClear()
+
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42, {
+        attachOnly: true,
+      })
+    })
+    expect(h.acpFindConnectionForConversation).toHaveBeenCalledWith(
+      42,
+      "sess-1",
+      "claude_code"
+    )
+    expect(h.acpGetAgentStatus).not.toHaveBeenCalled()
+    expect(h.acpConnect).not.toHaveBeenCalled()
+    expect(h.store!.getConnection(TAB)).toBeUndefined()
+
+    h.acpFindConnectionForConversation.mockResolvedValue({
+      connection_id: "other-owner-conn",
+      event_seq: 5,
+    })
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x", "sess-1", 42, {
+        attachOnly: true,
+      })
+    })
+    expect(h.acpGetAgentStatus).not.toHaveBeenCalled()
+    expect(h.acpConnect).not.toHaveBeenCalled()
+    expect(h.store!.getConnection(TAB)?.isViewer).toBe(true)
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("other-owner-conn")
+  })
+
+  it("remembers conversationId on attachOnly so local hydration preserves pending permission attention until resolved", async () => {
+    const TAB_ATTACH = "tab-attach-perm"
+    h.listActivePetSessions.mockResolvedValue({
+      runningCount: 0,
+      waitingCount: 1,
+      errorCount: 0,
+      sessions: [
+        {
+          connectionId: "remote-perm-42",
+          conversationId: 42,
+          folderId: 1,
+          agentType: "claude_code",
+          title: "Waiting",
+          status: "prompting",
+          pending: { requestId: "rp-42", toolCall: {}, options: [] },
+        },
+      ],
+    })
+    h.denormalizeSnapshot.mockReturnValue({
+      ...snapshotBase(),
+      connectionId: "remote-perm-42",
+      status: "prompting",
+      eventSeq: 5,
+      pendingPermission: {
+        request_id: "rp-42",
+        tool_call: { toolCallId: "tc-42" },
+        options: [],
+      },
+    })
+    h.acpFindConnectionForConversation.mockResolvedValue({
+      connection_id: "remote-perm-42",
+      event_seq: 5,
+    })
+    await mountProvider()
+    expect(h.store!.getAttention().get(42)).toBe("permission")
+
+    await act(async () => {
+      await h.actions!.connect(
+        TAB_ATTACH,
+        "claude_code",
+        "/tmp/x",
+        "sess-42",
+        42,
+        { attachOnly: true }
+      )
+    })
+    const handlers = h.attach.mock.calls[0]?.[2] as AttachHandlers | undefined
+    act(() => {
+      handlers?.onSnapshot(
+        {
+          connection_id: "remote-perm-42",
+          event_seq: 5,
+        } as LiveSessionSnapshot,
+        5
+      )
+    })
+    expect(h.store!.getAttention().get(42)).toBe("permission")
+
+    act(() => {
+      handlers?.onEvent({
+        seq: 6,
+        connection_id: "remote-perm-42",
+        type: "permission_resolved",
+        request_id: "rp-42",
+      } as EventEnvelope)
+    })
+    expect(h.store!.getAttention().get(42)).toBeUndefined()
+  })
+
+  it("cancels pending attachOnly discovery on disconnect so closed tabs never leak a viewer subscription", async () => {
+    const TAB_CANCEL = "tab-attach-cancel"
+    let resolveDiscovery: (
+      value: { connection_id: string; event_seq: number } | null
+    ) => void = () => {}
+    h.acpFindConnectionForConversation.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDiscovery = resolve
+        })
+    )
+    await mountProvider()
+
+    let attachPromise!: Promise<void>
+    act(() => {
+      attachPromise = h.actions!.connect(
+        TAB_CANCEL,
+        "claude_code",
+        "/tmp/x",
+        "sess-cancel",
+        99,
+        { attachOnly: true }
+      )
+    })
+    await act(async () => {
+      await h.actions!.disconnect(TAB_CANCEL)
+    })
+    await act(async () => {
+      resolveDiscovery({ connection_id: "late-owner-conn", event_seq: 2 })
+      await attachPromise
+    })
+
+    expect(h.store!.getConnection(TAB_CANCEL)).toBeUndefined()
+    expect(h.attach).not.toHaveBeenCalled()
+  })
+
+  it("preserves remote attention when only a self-parented transcript viewer is hydrated", async () => {
+    const TRANSCRIPT_CONN = "task-conn-remote"
+    h.listActivePetSessions.mockResolvedValue({
+      runningCount: 0,
+      waitingCount: 1,
+      errorCount: 0,
+      sessions: [
+        {
+          connectionId: TRANSCRIPT_CONN,
+          conversationId: 88,
+          folderId: 1,
+          agentType: "claude_code",
+          title: "Work task waiting",
+          status: "prompting",
+          pending: { requestId: "rp-88", toolCall: {}, options: [] },
+        },
+      ],
+    })
+    h.denormalizeSnapshot.mockReturnValue({
+      ...snapshotBase(),
+      connectionId: TRANSCRIPT_CONN,
+      status: "prompting",
+      eventSeq: 3,
+      pendingPermission: {
+        request_id: "rp-88",
+        tool_call: { toolCallId: "tc-88" },
+        options: [],
+      },
+    })
+    await mountProvider()
+    expect(h.store!.getAttention().get(88)).toBe("permission")
+
+    act(() => {
+      h.actions!.attachDelegationChild({
+        connectionId: TRANSCRIPT_CONN,
+        parentConnectionId: TRANSCRIPT_CONN,
+        parentToolUseId: "work-task-88",
+        agentType: "claude_code",
+        hydrate: true,
+      })
+    })
+    const handlers = h.attach.mock.calls[0]?.[2] as AttachHandlers | undefined
+    act(() => {
+      handlers?.onSnapshot(
+        { connection_id: TRANSCRIPT_CONN, event_seq: 3 } as LiveSessionSnapshot,
+        3
+      )
+    })
+
+    expect(h.store!.getAttention().get(88)).toBe("permission")
+  })
+
+  it("retires an unhydrated attachOnly viewer on normal connect so a late snapshot cannot remove the active tab connection", async () => {
+    const TAB_RACE = "tab-attach-normal-race"
+    const SHARED_CONN = "shared-viewer-conn"
+    h.eventStreamValue = null
+    h.acpFindConnectionForConversation.mockResolvedValue({
+      connection_id: SHARED_CONN,
+      event_seq: 4,
+    })
+    h.denormalizeSnapshot.mockImplementation((snap) => ({
+      ...snapshotBase(),
+      connectionId: SHARED_CONN,
+      status: "connected",
+      eventSeq: (snap as { event_seq: number }).event_seq,
+    }))
+    let resolveAttachSnapshot: (
+      value: Record<string, unknown> | null
+    ) => void = () => {}
+    h.acpGetSessionSnapshot
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveAttachSnapshot = resolve
+          })
+      )
+      .mockResolvedValueOnce({
+        connection_id: SHARED_CONN,
+        event_seq: 5,
+      })
+
+    await mountProvider()
+
+    let attachPromise!: Promise<void>
+    act(() => {
+      attachPromise = h.actions!.connect(
+        TAB_RACE,
+        "claude_code",
+        "/tmp/x",
+        "sess-race",
+        101,
+        { attachOnly: true }
+      )
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(h.store!.getConnection(TAB_RACE)?.status).toBe("connecting")
+    expect(h.acpGetSessionSnapshot).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await h.actions!.connect(
+        TAB_RACE,
+        "claude_code",
+        "/tmp/x",
+        "sess-race",
+        101
+      )
+    })
+    expect(h.acpGetSessionSnapshot).toHaveBeenCalledTimes(2)
+    expect(h.store!.getConnection(TAB_RACE)?.status).toBe("connected")
+    expect(h.store!.getConnection(TAB_RACE)?.lastAppliedSeq).toBe(5)
+
+    // The superseded attachOnly snapshot resolving late must not tear down
+    // the normal connect()'s viewer connection sharing the same connectionId.
+    await act(async () => {
+      resolveAttachSnapshot({ connection_id: SHARED_CONN, event_seq: 4 })
+      await attachPromise
+    })
+    expect(h.store!.getConnection(TAB_RACE)?.connectionId).toBe(SHARED_CONN)
+    expect(h.store!.getConnection(TAB_RACE)?.status).toBe("connected")
+    expect(h.store!.getConnection(TAB_RACE)?.lastAppliedSeq).toBe(5)
   })
 })
 

@@ -133,6 +133,7 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { usePlatform } from "@/hooks/use-platform"
 import { useZoomLevel } from "@/hooks/use-appearance"
 import { isDesktop, onTransportReconnect } from "@/lib/platform"
+import { useAwaitingAnswer } from "@/hooks/use-conversation-attention"
 import {
   getWebConnectionServerSnapshot,
   getWebConnectionSnapshot,
@@ -507,12 +508,22 @@ const ConversationTabView = memo(function ConversationTabView({
   isVisible,
   isHibernatedUnmount,
 }: ConversationTabViewProps) {
-  const [hasBeenVisible, setHasBeenVisible] = useState(
+  const [composerWarmed, setComposerWarmed] = useState(
     () => isVisible || isActive
   )
-  if ((isVisible || isActive) && !hasBeenVisible) {
-    setHasBeenVisible(true)
+  if ((isVisible || isActive) && !composerWarmed) {
+    setComposerWarmed(true)
   }
+  const shouldMountComposer = isVisible || isActive || composerWarmed
+  useEffect(() => {
+    if (composerWarmed || isVisible || isActive) return
+    if (typeof window !== "undefined" && "requestIdleCallback" in window) {
+      const handle = window.requestIdleCallback(() => setComposerWarmed(true))
+      return () => window.cancelIdleCallback(handle)
+    }
+    const timer = setTimeout(() => setComposerWarmed(true), 200)
+    return () => clearTimeout(timer)
+  }, [composerWarmed, isVisible, isActive])
   const isHibernatedUnmountRef = useRef(isHibernatedUnmount)
   useLayoutEffect(() => {
     isHibernatedUnmountRef.current = isHibernatedUnmount
@@ -1038,7 +1049,68 @@ const ConversationTabView = memo(function ConversationTabView({
       [tabId, groupId]
     ),
   })
-  const { status: connStatus, sessionId: connSessionId } = conn
+  const {
+    status: connStatus,
+    sessionId: connSessionId,
+    connect: connConnect,
+  } = conn
+  const conversationAttention = useAwaitingAnswer(dbConversationId)
+  const workspaceConversationStatus = useAppWorkspaceStore((s) =>
+    dbConversationId != null
+      ? (s.conversations.find((c) => c.id === dbConversationId)?.status ?? null)
+      : null
+  )
+  const [reconnectTick, setReconnectTick] = useState(0)
+  const isVisibleOrActiveRef = useRef(isVisible || isActive)
+  useEffect(() => {
+    isVisibleOrActiveRef.current = isVisible || isActive
+  }, [isVisible, isActive])
+  const lastViewerAttachAttemptRef = useRef<string | null>(null)
+  useEffect(() => {
+    const needsAttach =
+      workspaceConversationStatus === "in_progress" ||
+      conversationAttention != null
+    const isDisconnected =
+      connStatus === null ||
+      connStatus === "disconnected" ||
+      connStatus === "error"
+    if (!needsAttach || !isDisconnected) {
+      lastViewerAttachAttemptRef.current = null
+      return
+    }
+    if (
+      !(isVisible || isActive) ||
+      dbConversationId == null ||
+      dbConversationId <= 0 ||
+      !workingDirForConnection ||
+      selectedAgentNotInstalled
+    ) {
+      return
+    }
+    const attemptKey = `${dbConversationId}:${workspaceConversationStatus ?? ""}:${conversationAttention ?? ""}:${reconnectTick}`
+    if (lastViewerAttachAttemptRef.current === attemptKey) return
+    lastViewerAttachAttemptRef.current = attemptKey
+    void connConnect(
+      selectedAgent,
+      workingDirForConnection,
+      externalId,
+      dbConversationId,
+      { attachOnly: true }
+    ).catch(() => {})
+  }, [
+    isVisible,
+    isActive,
+    workspaceConversationStatus,
+    conversationAttention,
+    dbConversationId,
+    workingDirForConnection,
+    selectedAgentNotInstalled,
+    connStatus,
+    reconnectTick,
+    connConnect,
+    selectedAgent,
+    externalId,
+  ])
   // A turn ran on this tab's session, so the session has a transcript again.
   if (connStatus === "prompting" && firstSendFailed) {
     setFirstSendFailed(false)
@@ -1340,7 +1412,10 @@ const ConversationTabView = memo(function ConversationTabView({
     }
   })
   useEffect(() => {
-    const off = onTransportReconnect(() => reloadOnReconnectRef.current())
+    const off = onTransportReconnect(() => {
+      if (isVisibleOrActiveRef.current) setReconnectTick((n) => n + 1)
+      reloadOnReconnectRef.current()
+    })
     return () => {
       off?.()
     }
@@ -1509,56 +1584,6 @@ const ConversationTabView = memo(function ConversationTabView({
     detail,
     effectiveConversationId,
     appendViewerUserTurn,
-  ])
-
-  // Auto-attach a visible but unfocused split pane as a viewer when another
-  // session (e.g. `send_session_message`) moves its conversation to
-  // `in_progress`. `attachOnly` probes discovery and never spawns a new agent.
-  const workspaceConversationStatus = useAppWorkspaceStore((s) =>
-    dbConversationId != null
-      ? (s.conversations.find((c) => c.id === dbConversationId)?.status ?? null)
-      : null
-  )
-  const attachAttemptedConvIdRef = useRef<number | null>(null)
-  const connConnect = conn.connect
-  useEffect(() => {
-    if (workspaceConversationStatus !== "in_progress") {
-      attachAttemptedConvIdRef.current = null
-      return
-    }
-    if (
-      !isVisible ||
-      isActive ||
-      !canAutoConnect ||
-      dbConversationId == null ||
-      dbConversationId <= 0 ||
-      !workingDirForConnection ||
-      (connStatus !== null &&
-        connStatus !== "disconnected" &&
-        connStatus !== "error")
-    ) {
-      return
-    }
-    if (attachAttemptedConvIdRef.current === dbConversationId) return
-    attachAttemptedConvIdRef.current = dbConversationId
-    void connConnect(
-      selectedAgent,
-      workingDirForConnection,
-      externalId,
-      dbConversationId,
-      { attachOnly: true }
-    ).catch(() => {})
-  }, [
-    isVisible,
-    isActive,
-    canAutoConnect,
-    dbConversationId,
-    workingDirForConnection,
-    workspaceConversationStatus,
-    connStatus,
-    connConnect,
-    selectedAgent,
-    externalId,
   ])
 
   // Cross-client VIEWER (Bug 2): a `user_message` event for THIS connection
@@ -3991,7 +4016,7 @@ const ConversationTabView = memo(function ConversationTabView({
   return (
     <ConversationShell
       resizableWidth
-      lazyMountComposer={!hasBeenVisible}
+      lazyMountComposer={!shouldMountComposer}
       getSentHistory={getSentHistory}
       topBanner={topBanner}
       status={composerConnStatus}
@@ -4179,7 +4204,7 @@ const ConversationTabView = memo(function ConversationTabView({
                 conversationId={dbConversationId}
                 flush
                 tall
-                lazyMountComposer={!hasBeenVisible}
+                lazyMountComposer={!shouldMountComposer}
               />
             </div>
             <div className="flex-1" />
@@ -4302,7 +4327,8 @@ function SplitStripCornerReserve({ side }: { side: "left" | "right" }) {
   return <ChromeReserve width={width} />
 }
 
-export const MAX_RESIDENT_TABS = 6
+export const MAX_RESIDENT_TABS = 20
+export const MAX_RESIDENT_TABS_MOBILE = 8
 
 const tabsWithActiveTabViewWork = new Set<string>()
 
@@ -4808,46 +4834,59 @@ export function ConversationDetailPanel() {
   const [lruOrder, setLruOrder] = useState<string[]>(() =>
     advanceLruOrder([], tabs, activeTabId, groupSelection)
   )
-  const nextLruOrder = advanceLruOrder(
-    lruOrder,
-    tabs,
-    activeTabId,
-    groupSelection
+  useEffect(() => {
+    return useTabStore.subscribe((s) => {
+      setLruOrder((prev) =>
+        advanceLruOrder(prev, s.tabs, s.activeTabId, s.groupSelection)
+      )
+    })
+  }, [])
+  const effectiveLruOrder = useMemo(
+    () => advanceLruOrder(lruOrder, tabs, activeTabId, groupSelection),
+    [lruOrder, tabs, activeTabId, groupSelection]
   )
-  if (nextLruOrder !== lruOrder) {
-    setLruOrder(nextLruOrder)
-  }
 
   const runtimeByConversationId =
     useConversationRuntimeStore.getState().byConversationId
   const tabGroupState = { rawTabs: tabs, groupOf, groupLayout, groupViews }
-  const residentTabIds = selectResidentTabIds(tabs, nextLruOrder, {
-    visibleTabIds,
-    activeTabId,
-    groupSelection,
-    inScopeGroupIds: new Set(groupRects.keys()),
-    groupOfTabId: (tabId) =>
-      visibleTabIds.has(tabId)
-        ? groupOfTab(groupOf, groupLayout, tabId)
-        : shellGroupOfTab(tabGroupState, tabId),
-    isGroupTiled: (groupId) => {
-      if (!tileByGroup[groupId]) return false
-      const groupTabs = tabsByGroup.get(groupId) ?? []
-      return groupTabs.filter((tab) => visibleTabIds.has(tab.id)).length > 1
+  const nextResidentTabIds = selectResidentTabIds(
+    tabs,
+    effectiveLruOrder,
+    {
+      visibleTabIds,
+      activeTabId,
+      groupSelection,
+      inScopeGroupIds: new Set(groupRects.keys()),
+      groupOfTabId: (tabId) =>
+        visibleTabIds.has(tabId)
+          ? groupOfTab(groupOf, groupLayout, tabId)
+          : shellGroupOfTab(tabGroupState, tabId),
+      isGroupTiled: (groupId) => {
+        if (!tileByGroup[groupId]) return false
+        const groupTabs = tabsByGroup.get(groupId) ?? []
+        return groupTabs.filter((tab) => visibleTabIds.has(tab.id)).length > 1
+      },
+      getConnection: (tabId) => connectionStore.getConnection(tabId),
+      getRuntimeSession: (conversationId) =>
+        runtimeByConversationId.get(conversationId),
     },
-    getConnection: (tabId) => connectionStore.getConnection(tabId),
-    getRuntimeSession: (conversationId) =>
-      runtimeByConversationId.get(conversationId),
-  })
-  const hibernatedTabIds = useMemo(() => {
-    const next = new Set<string>()
-    for (const tab of tabs) {
-      if (!residentTabIds.has(tab.id)) {
-        next.add(tab.id)
-      }
-    }
-    return next
-  }, [tabs, residentTabIds])
+    isMobile ? MAX_RESIDENT_TABS_MOBILE : MAX_RESIDENT_TABS
+  )
+  const residentTabIdsKey = [...nextResidentTabIds].sort().join("\0")
+  const residentTabIds = useMemo(
+    () => new Set(residentTabIdsKey ? residentTabIdsKey.split("\0") : []),
+    [residentTabIdsKey]
+  )
+
+  const hibernatedTabIdsKey = tabs
+    .filter((tab) => !residentTabIds.has(tab.id))
+    .map((tab) => tab.id)
+    .sort()
+    .join("\0")
+  const hibernatedTabIds = useMemo(
+    () => new Set(hibernatedTabIdsKey ? hibernatedTabIdsKey.split("\0") : []),
+    [hibernatedTabIdsKey]
+  )
   const hibernatedTabIdsRef = useRef<Set<string>>(new Set())
   useLayoutEffect(() => {
     hibernatedTabIdsRef.current = hibernatedTabIds

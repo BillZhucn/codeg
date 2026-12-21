@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
+use crate::acp::types::ConnectionStatus;
 use crate::acp::{AcpEvent, EventEnvelope, SessionState};
 use crate::web::event_bridge::{
     emit_event, ConversationChange, EventEmitter, ACTIVITY_ASKS_EVENT, CONVERSATION_CHANGED_EVENT,
@@ -74,6 +75,15 @@ where
 ///
 /// `build` may also update backend-internal fields the event's reducer does not
 /// own, and those updates stand even when it returns `None`.
+fn has_live_blocking_prompt(state: &SessionState) -> bool {
+    !matches!(
+        state.status,
+        ConnectionStatus::Disconnected | ConnectionStatus::Error
+    ) && (state.pending_permission.is_some()
+        || state.pending_question.is_some()
+        || state.pending_plan_approval.is_some())
+}
+
 pub async fn emit_with_state_built<F>(
     state: &Arc<RwLock<SessionState>>,
     emitter: &EventEmitter,
@@ -82,12 +92,14 @@ pub async fn emit_with_state_built<F>(
 where
     F: FnOnce(&mut SessionState) -> Option<AcpEvent>,
 {
-    let (envelope_arc, stream, evicted, turn_file_jobs) = {
+    let (envelope_arc, stream, evicted, turn_file_jobs, blocking_changed) = {
         let mut s = state.write().await;
         let Some(payload) = build(&mut s) else {
             return false;
         };
+        let had_blocking = has_live_blocking_prompt(&s);
         s.apply_event(&payload);
+        let has_blocking = has_live_blocking_prompt(&s);
         s.event_seq += 1;
         let envelope = Arc::new(EventEnvelope {
             seq: s.event_seq,
@@ -96,7 +108,13 @@ where
         });
         let evicted = s.push_recent_event(Arc::clone(&envelope));
         let turn_file_jobs = std::mem::take(&mut s.turn_file_jobs);
-        (envelope, s.event_stream(), evicted, turn_file_jobs)
+        (
+            envelope,
+            s.event_stream(),
+            evicted,
+            turn_file_jobs,
+            had_blocking != has_blocking,
+        )
     };
 
     // Office auto-preview: confirm the files this turn's tool calls named.
@@ -185,18 +203,21 @@ where
             );
         }
     }
-    // A session's request raised or answered: every client's activity panel
-    // reads its rows again (7.5) — the per-connection stream above reaches
-    // only clients attached to this one.
-    if matches!(
-        &envelope_arc.payload,
-        AcpEvent::PermissionRequest { .. }
-            | AcpEvent::PermissionResolved { .. }
-            | AcpEvent::QuestionRequest { .. }
-            | AcpEvent::QuestionResolved { .. }
-            | AcpEvent::PlanApprovalRequest { .. }
-            | AcpEvent::PlanApprovalResolved { .. }
-    ) {
+    // A session's request raised, answered, or implicitly cleared (e.g. turn
+    // end or disconnect): every client's activity panel reads its rows again
+    // (7.5) — the per-connection stream above reaches only clients attached to
+    // this one.
+    if blocking_changed
+        || matches!(
+            &envelope_arc.payload,
+            AcpEvent::PermissionRequest { .. }
+                | AcpEvent::PermissionResolved { .. }
+                | AcpEvent::QuestionRequest { .. }
+                | AcpEvent::QuestionResolved { .. }
+                | AcpEvent::PlanApprovalRequest { .. }
+                | AcpEvent::PlanApprovalResolved { .. }
+        )
+    {
         emit_event(
             emitter,
             ACTIVITY_ASKS_EVENT,
@@ -335,5 +356,101 @@ mod tests {
             .await
             .expect("TurnComplete received without Lagged");
         assert!(matches!(e2.payload, AcpEvent::TurnComplete { .. }));
+    }
+
+    #[tokio::test]
+    async fn emit_with_state_emits_activity_asks_when_turn_complete_clears_permission() {
+        let state = fresh_state();
+        let broadcaster = Arc::new(WebEventBroadcaster::new());
+        let mut rx = broadcaster.subscribe();
+        let emitter = EventEmitter::test_web_only(broadcaster);
+
+        emit_with_state(
+            &state,
+            &emitter,
+            AcpEvent::PermissionRequest {
+                request_id: "perm-1".to_string(),
+                tool_call: serde_json::json!({ "toolCallId": "tc-1" }),
+                options: vec![],
+                queued: 0,
+            },
+        )
+        .await;
+        let raised = rx.try_recv().expect("PermissionRequest emits activity://asks");
+        assert_eq!(raised.channel, ACTIVITY_ASKS_EVENT);
+
+        emit_with_state(
+            &state,
+            &emitter,
+            AcpEvent::TurnComplete {
+                origin: Default::default(),
+                session_id: "sess-1".into(),
+                stop_reason: "end_turn".into(),
+                agent_type: "claude_code".into(),
+            },
+        )
+        .await;
+        let cleared = rx
+            .try_recv()
+            .expect("TurnComplete clearing pending permission emits activity://asks");
+        assert_eq!(cleared.channel, ACTIVITY_ASKS_EVENT);
+    }
+
+    #[tokio::test]
+    async fn emit_with_state_emits_activity_asks_when_disconnect_clears_permission() {
+        let state = fresh_state();
+        let broadcaster = Arc::new(WebEventBroadcaster::new());
+        let mut rx = broadcaster.subscribe();
+        let emitter = EventEmitter::test_web_only(broadcaster);
+
+        emit_with_state(
+            &state,
+            &emitter,
+            AcpEvent::PermissionRequest {
+                request_id: "perm-2".to_string(),
+                tool_call: serde_json::json!({ "toolCallId": "tc-2" }),
+                options: vec![],
+                queued: 0,
+            },
+        )
+        .await;
+        assert_eq!(rx.try_recv().unwrap().channel, ACTIVITY_ASKS_EVENT);
+
+        emit_with_state(
+            &state,
+            &emitter,
+            AcpEvent::StatusChanged {
+                status: ConnectionStatus::Disconnected,
+            },
+        )
+        .await;
+        let cleared = rx
+            .try_recv()
+            .expect("StatusChanged(Disconnected) clearing pending permission emits activity://asks");
+        assert_eq!(cleared.channel, ACTIVITY_ASKS_EVENT);
+    }
+
+    #[tokio::test]
+    async fn emit_with_state_turn_complete_without_pending_prompt_skips_activity_asks() {
+        let state = fresh_state();
+        let broadcaster = Arc::new(WebEventBroadcaster::new());
+        let mut rx = broadcaster.subscribe();
+        let emitter = EventEmitter::test_web_only(broadcaster);
+
+        emit_with_state(
+            &state,
+            &emitter,
+            AcpEvent::TurnComplete {
+                origin: Default::default(),
+                session_id: "sess-1".into(),
+                stop_reason: "end_turn".into(),
+                agent_type: "claude_code".into(),
+            },
+        )
+        .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "TurnComplete without pending prompt must not emit activity://asks"
+        );
     }
 }

@@ -3057,7 +3057,6 @@ struct ClaudeCacheMeta {
     rewind_state: detail_cache::DependencyState<detail_cache::StrongFileToken>,
     subagent_paths: Vec<PathBuf>,
     subagent_deps: Vec<(PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>)>,
-    patch_deps: Vec<(PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>)>,
 }
 
 #[cfg(not(unix))]
@@ -3083,7 +3082,7 @@ fn validate_claude_cache_meta(primary_path: &Path, meta: &ClaudeCacheMeta) -> bo
         return false;
     }
     let rewind_path = primary_path.with_extension("").join("rewind.json");
-    if detail_cache::strong_file_token_exact(&rewind_path) != meta.rewind_state {
+    if !detail_cache::fast_meta_matches_token_state(&rewind_path, &meta.rewind_state) {
         return false;
     }
     match subagent_transcript_paths_checked(primary_path) {
@@ -3092,14 +3091,7 @@ fn validate_claude_cache_meta(primary_path: &Path, meta: &ClaudeCacheMeta) -> bo
     }
     for (dep_path, expected) in &meta.subagent_deps {
         if expected.is_unverifiable()
-            || detail_cache::strong_file_token_append_only(dep_path) != *expected
-        {
-            return false;
-        }
-    }
-    for (patch_path, expected) in &meta.patch_deps {
-        if expected.is_unverifiable()
-            || detail_cache::strong_file_token_exact(patch_path) != *expected
+            || !detail_cache::fast_meta_matches_token_state(dep_path, expected)
         {
             return false;
         }
@@ -3122,20 +3114,13 @@ impl ClaudeParser {
             scope_key: self.base_dir.clone(),
         };
         #[cfg(not(unix))]
-        if let Some(hit) =
-            detail_cache::global_detail_cache_lookup::<ClaudeCacheMeta, _, _>(&cache_key, |entry| {
-                if detail_cache::strong_file_token_append_only(path)
-                    != detail_cache::DependencyState::Verified(entry.primary_token.clone())
-                {
-                    return None;
-                }
-                if !validate_claude_cache_meta(path, &entry.metadata) {
-                    return None;
-                }
-                Some(entry.detail.clone())
-            })
-        {
-            return Ok(hit);
+        if let Some(entry) = detail_cache::global_detail_cache_get::<ClaudeCacheMeta>(&cache_key) {
+            if detail_cache::fast_meta_matches_token(path, &entry.primary_token)
+                && validate_claude_cache_meta(path, &entry.metadata)
+            {
+                return Ok(entry.detail.clone());
+            }
+            detail_cache::global_detail_cache_remove(&cache_key);
         }
 
         // Read the file fully up front: `transcript_watermark` must be EXACTLY
@@ -3236,9 +3221,7 @@ impl ClaudeParser {
         let mut turns = group_into_turns(messages);
         super::relocate_orphaned_tool_results(&mut turns);
         super::structurize_read_tool_output(&mut turns);
-        let patch_deps = super::resolve_patch_line_numbers_tracking(&mut turns, cwd.as_deref());
-        #[cfg(unix)]
-        let _ = patch_deps;
+        super::resolve_patch_line_numbers_tracking(&mut turns, cwd.as_deref());
         // Only very old Claude Code builds wrote `system` / `turn_duration`
         // records; current ones log no timings at all, so without this every
         // reply lost its elapsed-time chip the moment the live timer stopped.
@@ -3305,23 +3288,20 @@ impl ClaudeParser {
             let all_verified = subagent_deps_complete
                 && !rewind_state.is_unverifiable()
                 && dep_list.iter().all(|(_, s)| !s.is_unverifiable())
-                && patch_deps.iter().all(|(_, s)| !s.is_unverifiable())
                 && est <= detail_cache::DETAIL_CACHE_MAX_ENTRY_BYTES;
             if all_verified {
                 let meta = ClaudeCacheMeta {
                     rewind_state,
                     subagent_paths,
                     subagent_deps: dep_list,
-                    patch_deps,
                 };
-                // Pre-publish race check: confirm primary, rewind.json, and
-                // subagent directory listing did not drift mid-parse (0 extra
-                // parser opens).
+                // Pre-publish race check (stat-only, 0 extra opens): confirm
+                // primary, rewind.json, and subagent directory listing did not
+                // drift mid-parse.
                 let rewind_path = path.with_extension("").join("rewind.json");
-                let primary_stable = detail_cache::strong_file_token_append_only(path)
-                    == detail_cache::DependencyState::Verified(primary_token.clone());
+                let primary_stable = detail_cache::fast_meta_matches_token(path, &primary_token);
                 let rewind_stable =
-                    detail_cache::strong_file_token_exact(&rewind_path) == meta.rewind_state;
+                    detail_cache::fast_meta_matches_token_state(&rewind_path, &meta.rewind_state);
                 let dir_stable = subagent_transcript_paths_checked(path)
                     .ok()
                     .as_deref()

@@ -1976,18 +1976,13 @@ const PATCH_FILE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// - **Unix**: preserves exact baseline per-patch reads via
 ///   [`detail_cache::read_checked_regular_file_bytes`] (**0 patch LRU**).
 /// - **Windows**: caches parsed file lines in a per-call LRU (512 KiB/file,
-///   16 MiB total) and records read-time `ExactContent` [`detail_cache::StrongFileToken`]
-///   states for every consulted patch target so interior-only rewrites of files
-///   larger than 8 KiB with preserved size and mtime invalidate `detail_cache`.
+///   16 MiB total) without hashing patch target contents for cross-call
+///   `detail_cache` invalidation.
 #[cfg_attr(unix, allow(dead_code))]
-pub(crate) fn resolve_patch_line_numbers_tracking(
-    turns: &mut [MessageTurn],
-    cwd: Option<&str>,
-) -> Vec<(PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>)> {
+pub(crate) fn resolve_patch_line_numbers_tracking(turns: &mut [MessageTurn], cwd: Option<&str>) {
     #[cfg(unix)]
     {
         resolve_patch_line_numbers(turns, cwd);
-        Vec::new()
     }
 
     #[cfg(not(unix))]
@@ -1998,10 +1993,6 @@ pub(crate) fn resolve_patch_line_numbers_tracking(
                 PATCH_FILE_CACHE_MAX_BYTES,
                 PATCH_FILE_CACHE_MAX_ENTRY_BYTES,
             );
-        let mut deps: HashMap<
-            PathBuf,
-            detail_cache::DependencyState<detail_cache::StrongFileToken>,
-        > = HashMap::new();
 
         for turn in turns.iter_mut() {
             for block in turn.blocks.iter_mut() {
@@ -2021,35 +2012,12 @@ pub(crate) fn resolve_patch_line_numbers_tracking(
                     if let Some(resolved) = input_preview
                         .as_deref()
                         .filter(|text| text.contains("@@\n") || text.contains("@@\r\n"))
-                        .and_then(|text| {
-                            resolve_patch_text_tracked_win(text, cwd, &mut lru, &mut deps)
-                        })
+                        .and_then(|text| resolve_patch_text_tracked_win(text, cwd, &mut lru))
                     {
                         *input_preview = Some(resolved);
                     }
                 }
             }
-        }
-
-        let mut out: Vec<_> = deps.into_iter().collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        out
-    }
-}
-
-#[cfg(not(unix))]
-fn record_patch_dep(
-    deps: &mut HashMap<PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>>,
-    path: PathBuf,
-    next: detail_cache::DependencyState<detail_cache::StrongFileToken>,
-) {
-    match deps.get(&path) {
-        None => {
-            deps.insert(path, next);
-        }
-        Some(existing) if existing == &next => {}
-        Some(_) => {
-            deps.insert(path, detail_cache::DependencyState::Unverifiable);
         }
     }
 }
@@ -2059,82 +2027,43 @@ fn load_file_lines_tracked_win(
     path: &str,
     cwd: Option<&str>,
     lru: &mut detail_cache::ByteBoundedLru<PathBuf, Option<Vec<String>>>,
-    deps: &mut HashMap<PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>>,
 ) -> Option<Vec<String>> {
-    use detail_cache::{DependencyState, ReadFailure};
-
     let read_one = |candidate: &Path,
-                    lru: &mut detail_cache::ByteBoundedLru<PathBuf, Option<Vec<String>>>,
-                    deps: &mut HashMap<
-        PathBuf,
-        DependencyState<detail_cache::StrongFileToken>,
-    >|
+                    lru: &mut detail_cache::ByteBoundedLru<PathBuf, Option<Vec<String>>>|
      -> Option<Vec<String>> {
         if let Some(cached) = lru.get(candidate) {
             return cached.clone();
         }
-        let result = (|| -> Result<(Vec<String>, usize, detail_cache::StrongFileToken), ReadFailure> {
-            let (file, meta_before) = detail_cache::with_reader_tag(
-                detail_cache::ReaderTag::Patch,
-                || detail_cache::open_checked_regular_file(candidate),
-            )?;
-            let mut bytes = Vec::new();
-            let mut reader = file;
-            std::io::Read::read_to_end(&mut reader, &mut bytes)?;
-            let meta_after = detail_cache::fd_fstat_retry_once(&reader, candidate)?;
-            let before_key = (meta_before.len(), meta_before.modified().ok());
-            let after_key = (meta_after.len(), meta_after.modified().ok());
-            if before_key != after_key || bytes.len() as u64 != meta_after.len() {
-                return Err(ReadFailure::Io(
-                    std::io::ErrorKind::Other,
-                    "file changed during patch read".to_string(),
-                ));
-            }
-            let token = detail_cache::exact_token_from_bytes(
-                &bytes,
-                meta_after.len(),
-                meta_after.modified().ok(),
-            );
-            let content = String::from_utf8(bytes).map_err(|_| {
-                ReadFailure::Io(
-                    std::io::ErrorKind::InvalidData,
-                    "patch target is not valid UTF-8".to_string(),
-                )
-            })?;
-            let lines: Vec<String> = content.lines().map(str::to_string).collect();
-            let est = lines.iter().map(|s| s.len() + 24).sum::<usize>();
-            Ok((lines, est, token))
-        })();
-
+        let result = detail_cache::with_reader_tag(detail_cache::ReaderTag::Patch, || {
+            detail_cache::read_checked_regular_file_bytes(candidate, None)
+        });
         match result {
-            Ok((lines, est, token)) => {
-                record_patch_dep(deps, candidate.to_path_buf(), DependencyState::Verified(token));
+            Ok(bytes) => {
+                let content = String::from_utf8(bytes).ok()?;
+                let lines: Vec<String> = content.lines().map(str::to_string).collect();
+                let est = lines.iter().map(|s| s.len() + 24).sum::<usize>();
                 if est <= PATCH_FILE_CACHE_MAX_ENTRY_BYTES {
                     lru.insert(candidate.to_path_buf(), Some(lines.clone()), est);
                 }
                 Some(lines)
             }
             Err(err) if err.is_not_found() => {
-                record_patch_dep(deps, candidate.to_path_buf(), DependencyState::Absent);
                 lru.insert(candidate.to_path_buf(), None, 64);
                 None
             }
-            Err(_) => {
-                record_patch_dep(deps, candidate.to_path_buf(), DependencyState::Unverifiable);
-                None
-            }
+            Err(_) => None,
         }
     };
 
     let p = Path::new(path);
     if p.is_absolute() {
-        if let Some(lines) = read_one(p, lru, deps) {
+        if let Some(lines) = read_one(p, lru) {
             return Some(lines);
         }
     }
     if let Some(base) = cwd {
         let full = Path::new(base).join(path);
-        if let Some(lines) = read_one(&full, lru, deps) {
+        if let Some(lines) = read_one(&full, lru) {
             return Some(lines);
         }
     }
@@ -2146,7 +2075,6 @@ fn resolve_patch_text_tracked_win(
     patch: &str,
     cwd: Option<&str>,
     lru: &mut detail_cache::ByteBoundedLru<PathBuf, Option<Vec<String>>>,
-    deps: &mut HashMap<PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>>,
 ) -> Option<String> {
     let mut output = String::with_capacity(patch.len() + 256);
     let mut current_file_path: Option<String> = None;
@@ -2165,7 +2093,7 @@ fn resolve_patch_text_tracked_win(
         {
             let path = rest.trim();
             current_file_path = Some(path.to_string());
-            file_lines = load_file_lines_tracked_win(path, cwd, lru, deps);
+            file_lines = load_file_lines_tracked_win(path, cwd, lru);
             output.push_str(line);
             output.push('\n');
             i += 1;
@@ -3088,7 +3016,9 @@ mod tests {
     };
     use crate::models::{MessageTurn, SessionStats, TurnRole, TurnUsage};
     #[cfg(not(unix))]
-    use super::{detail_cache, resolve_patch_line_numbers_tracking};
+    use super::{
+        detail_cache, resolve_patch_line_numbers_tracking, PATCH_FILE_CACHE_MAX_ENTRY_BYTES,
+    };
     #[cfg(not(unix))]
     use crate::models::ContentBlock;
 
@@ -3675,37 +3605,42 @@ mod tests {
 
     #[cfg(not(unix))]
     #[test]
-    fn resolve_patch_line_numbers_tracking_catches_interior_rewrite_above_8kib() {
+    fn resolve_patch_line_numbers_tracking_reuses_per_call_lru_without_hashing() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("big-patch.txt");
-        let mut file_lines: Vec<String> =
+        let file_lines: Vec<String> =
             (0..600).map(|i| format!("line-{i:04}-abcdefgh")).collect();
-        let body_a = file_lines.join("\n");
-        assert!(body_a.len() > 8 * 1024);
-        let sentinel_time =
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        std::fs::write(&target, &body_a).unwrap();
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&target)
-            .unwrap();
-        f.set_modified(sentinel_time).unwrap();
-        drop(f);
+        let body = file_lines.join("\n");
+        assert!(body.len() > 8 * 1024);
+        std::fs::write(&target, &body).unwrap();
 
-        let patch = format!(
+        let patch_one = format!(
             "*** Update File: {}\n@@\n line-0300-abcdefgh\n-line-0301-abcdefgh\n+line-0301-replaced\n",
+            target.display()
+        );
+        let patch_two = format!(
+            "*** Update File: {}\n@@\n line-0100-abcdefgh\n-line-0101-abcdefgh\n+line-0101-replaced\n",
             target.display()
         );
         let mut turns = [MessageTurn {
             id: "t1".to_string(),
             role: TurnRole::Assistant,
-            blocks: vec![ContentBlock::ToolUse {
-                tool_use_id: Some("tu1".to_string()),
-                tool_name: "apply_patch".to_string(),
-                input_preview: Some(patch),
-                status: None,
-                meta: None,
-            }],
+            blocks: vec![
+                ContentBlock::ToolUse {
+                    tool_use_id: Some("tu1".to_string()),
+                    tool_name: "apply_patch".to_string(),
+                    input_preview: Some(patch_one),
+                    status: None,
+                    meta: None,
+                },
+                ContentBlock::ToolUse {
+                    tool_use_id: Some("tu2".to_string()),
+                    tool_name: "apply_patch".to_string(),
+                    input_preview: Some(patch_two),
+                    status: None,
+                    meta: None,
+                },
+            ],
             timestamp: chrono::Utc::now(),
             usage: None,
             duration_ms: None,
@@ -3715,35 +3650,85 @@ mod tests {
             send_id: None,
             extension_appended: Vec::new(),
         }];
-        let deps_before = resolve_patch_line_numbers_tracking(&mut turns, None);
-        assert_eq!(deps_before.len(), 1);
-        assert_eq!(deps_before[0].0, target);
-        let tok_before = deps_before[0].1.clone();
-        assert!(tok_before.is_verified());
+        let _guard = detail_cache::test_hooks::install();
+        resolve_patch_line_numbers_tracking(&mut turns, None);
         let resolved_first = match &turns[0].blocks[0] {
             ContentBlock::ToolUse { input_preview, .. } => input_preview.clone().unwrap(),
             _ => unreachable!(),
         };
+        let resolved_second = match &turns[0].blocks[1] {
+            ContentBlock::ToolUse { input_preview, .. } => input_preview.clone().unwrap(),
+            _ => unreachable!(),
+        };
         assert!(resolved_first.contains("@@ -301,"));
+        assert!(resolved_second.contains("@@ -101,"));
+        let counters = detail_cache::test_hooks::snapshot_counters();
+        assert_eq!(counters.patch_open_attempts, 1);
+        assert_eq!(counters.windows_fingerprint_opens, 0);
+    }
 
-        // Interior-only rewrite (> 8 KiB) preserving exact size and mtime.
-        file_lines.swap(300, 305);
-        file_lines.swap(301, 306);
-        let body_b = file_lines.join("\n");
-        assert_eq!(body_a.len(), body_b.len());
-        std::fs::write(&target, &body_b).unwrap();
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&target)
-            .unwrap();
-        f.set_modified(sentinel_time).unwrap();
-        drop(f);
+    #[cfg(not(unix))]
+    #[test]
+    fn resolve_patch_line_numbers_tracking_resolves_oversized_target_without_caching_in_lru() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("oversized-patch.txt");
+        let file_lines: Vec<String> = (0..26_000)
+            .map(|i| format!("line-{i:05}-abcdefghijklmnop"))
+            .collect();
+        let body = file_lines.join("\n");
+        assert!(body.len() > PATCH_FILE_CACHE_MAX_ENTRY_BYTES);
+        std::fs::write(&target, &body).unwrap();
 
-        let tok_after = detail_cache::strong_file_token_exact(&target);
-        assert!(tok_after.is_verified());
-        assert_ne!(
-            tok_before, tok_after,
-            "ExactContent patch dep must detect interior-only rewrite above 8 KiB"
+        let patch_one = format!(
+            "*** Update File: {}\n@@\n line-01000-abcdefghijklmnop\n-line-01001-abcdefghijklmnop\n+line-01001-replaced\n",
+            target.display()
         );
+        let patch_two = format!(
+            "*** Update File: {}\n@@\n line-20000-abcdefghijklmnop\n-line-20001-abcdefghijklmnop\n+line-20001-replaced\n",
+            target.display()
+        );
+        let mut turns = [MessageTurn {
+            id: "t1".to_string(),
+            role: TurnRole::Assistant,
+            blocks: vec![
+                ContentBlock::ToolUse {
+                    tool_use_id: Some("tu1".to_string()),
+                    tool_name: "apply_patch".to_string(),
+                    input_preview: Some(patch_one),
+                    status: None,
+                    meta: None,
+                },
+                ContentBlock::ToolUse {
+                    tool_use_id: Some("tu2".to_string()),
+                    tool_name: "apply_patch".to_string(),
+                    input_preview: Some(patch_two),
+                    status: None,
+                    meta: None,
+                },
+            ],
+            timestamp: chrono::Utc::now(),
+            usage: None,
+            duration_ms: None,
+            model: None,
+            completed_at: None,
+            agent_message_id: None,
+            send_id: None,
+            extension_appended: Vec::new(),
+        }];
+        let _guard = detail_cache::test_hooks::install();
+        resolve_patch_line_numbers_tracking(&mut turns, None);
+        let resolved_first = match &turns[0].blocks[0] {
+            ContentBlock::ToolUse { input_preview, .. } => input_preview.clone().unwrap(),
+            _ => unreachable!(),
+        };
+        let resolved_second = match &turns[0].blocks[1] {
+            ContentBlock::ToolUse { input_preview, .. } => input_preview.clone().unwrap(),
+            _ => unreachable!(),
+        };
+        assert!(resolved_first.contains("@@ -1001,"));
+        assert!(resolved_second.contains("@@ -20001,"));
+        let counters = detail_cache::test_hooks::snapshot_counters();
+        assert_eq!(counters.patch_open_attempts, 2);
+        assert_eq!(counters.windows_fingerprint_opens, 0);
     }
 }
