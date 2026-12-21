@@ -55,28 +55,36 @@ export function ServerFileBrowserDialog({
   const [error, setError] = useState<string | null>(null)
 
   const initialized = useRef(false)
+  const inFlightRef = useRef(new Map<string, Promise<DirectoryItem[] | null>>())
   const { loadHomeDir, resolvePath } = useHomePathResolver(open)
 
   const loadEntries = useCallback(
-    async (path: string): Promise<DirectoryItem[] | null> => {
-      if (entries.has(path)) return entries.get(path)!
+    (path: string): Promise<DirectoryItem[] | null> => {
+      if (entries.has(path)) return Promise.resolve(entries.get(path)!)
+      const existing = inFlightRef.current.get(path)
+      if (existing) return existing
 
       setLoading((prev) => new Set(prev).add(path))
       setError(null)
-      try {
-        const result = await listDirectoryWithFiles(path)
-        setEntries((prev) => new Map(prev).set(path, result))
-        return result
-      } catch {
-        setError(t("errorLoadingDir"))
-        return null
-      } finally {
-        setLoading((prev) => {
-          const next = new Set(prev)
-          next.delete(path)
-          return next
-        })
-      }
+      const promise = (async () => {
+        try {
+          const result = await listDirectoryWithFiles(path)
+          setEntries((prev) => new Map(prev).set(path, result))
+          return result
+        } catch {
+          setError(t("errorLoadingDir"))
+          return null
+        } finally {
+          inFlightRef.current.delete(path)
+          setLoading((prev) => {
+            const next = new Set(prev)
+            next.delete(path)
+            return next
+          })
+        }
+      })()
+      inFlightRef.current.set(path, promise)
+      return promise
     },
     [entries, t]
   )
@@ -129,14 +137,23 @@ export function ServerFileBrowserDialog({
 
   const handleToggleExpand = useCallback(
     async (path: string) => {
-      const newExpanded = new Set(expandedPaths)
-      if (newExpanded.has(path)) {
-        newExpanded.delete(path)
-        setExpandedPaths(newExpanded)
-      } else {
-        await loadEntries(path)
-        newExpanded.add(path)
-        setExpandedPaths(newExpanded)
+      if (expandedPaths.has(path)) {
+        setExpandedPaths((prev) => {
+          const next = new Set(prev)
+          next.delete(path)
+          return next
+        })
+        return
+      }
+      setExpandedPaths((prev) => new Set(prev).add(path))
+      const result = await loadEntries(path)
+      if (result === null) {
+        setExpandedPaths((prev) => {
+          if (!prev.has(path)) return prev
+          const next = new Set(prev)
+          next.delete(path)
+          return next
+        })
       }
     },
     [expandedPaths, loadEntries]

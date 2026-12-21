@@ -10,9 +10,18 @@ import type {
 
 // Capture the handler `useAcpEvent` registers so tests can fire events.
 let capturedHandler: ((env: EventEnvelope) => void) | null = null
+let capturedReconnect: (() => void) | null = null
 vi.mock("@/contexts/acp-connections-context", () => ({
   useAcpEvent: (handler: (env: EventEnvelope) => void) => {
     capturedHandler = handler
+  },
+}))
+vi.mock("@/lib/platform", () => ({
+  onTransportReconnect: (cb: () => void) => {
+    capturedReconnect = cb
+    return () => {
+      if (capturedReconnect === cb) capturedReconnect = null
+    }
   },
 }))
 
@@ -83,6 +92,7 @@ const baseProps = {
 
 beforeEach(() => {
   capturedHandler = null
+  capturedReconnect = null
   clearRetainedSessionFeedback()
   vi.clearAllMocks()
   mockSnapshot.mockResolvedValue(snapshot())
@@ -1118,5 +1128,59 @@ describe("useSessionFeedback steered-note strips", () => {
     expect(hasRetainedSessionFeedback("tab-feedback")).toBe(true)
     unmount()
     expect(hasRetainedSessionFeedback("tab-feedback")).toBe(false)
+  })
+
+  it("reconciles cleared and updated notes on snapshotSyncRev advance while preserving failed notes", async () => {
+    const { result, rerender } = renderHook(
+      (props: UseSessionFeedbackArgs) => useSessionFeedback(props),
+      {
+        initialProps: {
+          ...baseProps,
+          snapshotSyncRev: 0,
+        } as UseSessionFeedbackArgs,
+      }
+    )
+    act(() => {
+      capturedHandler?.({
+        type: "feedback_submitted",
+        connection_id: "c1",
+        item: note("n-old", "old turn pending"),
+      } as unknown as EventEnvelope)
+      capturedHandler?.({
+        type: "feedback_submitted",
+        connection_id: "c1",
+        item: {
+          ...note("n-fail", "failed steer"),
+          status: "failed",
+          delivery_error: "rejected",
+        },
+      } as unknown as EventEnvelope)
+    })
+    await waitFor(() => expect(result.current.notes).toHaveLength(2))
+
+    rerender({
+      ...baseProps,
+      snapshotSyncRev: 1,
+      snapshotFeedback: [],
+      snapshotFeedbackToolAvailable: true,
+      snapshotNativeSteeringAvailable: true,
+    })
+    await waitFor(() =>
+      expect(result.current.notes.map((n) => n.id)).toEqual(["n-fail"])
+    )
+  })
+
+  it("re-fetches and reconciles stale notes on transport reconnect", async () => {
+    mockSnapshot.mockResolvedValueOnce(
+      snapshot({ feedback: [note("n1", "stale pending")] })
+    )
+    const { result } = renderHook(() => useSessionFeedback(baseProps))
+    await waitFor(() => expect(result.current.notes).toHaveLength(1))
+
+    mockSnapshot.mockResolvedValueOnce(snapshot({ feedback: [] }))
+    act(() => {
+      capturedReconnect?.()
+    })
+    await waitFor(() => expect(result.current.notes).toHaveLength(0))
   })
 })

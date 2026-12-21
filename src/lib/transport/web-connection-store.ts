@@ -60,8 +60,8 @@ export function getWebConnectionServerSnapshot(): WebConnState {
 }
 
 /** Manual "Reconnect now" from the dialog: forces an immediate health probe. */
-export function reconnectWebNow(): void {
-  webTransport()?.reconnectNow()
+export function reconnectWebNow(options?: { force?: boolean }): void {
+  webTransport()?.reconnectNow(options)
 }
 
 /**

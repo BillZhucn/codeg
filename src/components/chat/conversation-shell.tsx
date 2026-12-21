@@ -179,6 +179,8 @@ interface ConversationShellProps {
   resizableWidth?: boolean
   /** Pass-through: see `MessageInput.lazyMountComposer`. */
   lazyMountComposer?: boolean
+  /** Immediate inline warning strip while web transport reconnects. */
+  webReconnecting?: boolean
 }
 
 export const ConversationShell = memo(function ConversationShell({
@@ -249,6 +251,7 @@ export const ConversationShell = memo(function ConversationShell({
   connectionId,
   resizableWidth = false,
   lazyMountComposer = false,
+  webReconnecting = false,
 }: ConversationShellProps) {
   return (
     // The gutter keeps the chat column (transcript and composer alike) off
@@ -402,6 +405,7 @@ export const ConversationShell = memo(function ConversationShell({
         claudeApiRetry={claudeApiRetry}
         sessionFailures={sessionFailures}
         onSessionFailureDismiss={onSessionFailureDismiss}
+        webReconnecting={webReconnecting}
       />
     </div>
   )

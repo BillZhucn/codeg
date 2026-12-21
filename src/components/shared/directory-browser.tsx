@@ -164,6 +164,9 @@ export const DirectoryBrowser = forwardRef<
   const newFolderInputRef = useRef<HTMLInputElement>(null)
 
   const initialized = useRef(false)
+  const inFlightRef = useRef(
+    new Map<string, Promise<DirectoryEntry[] | null>>()
+  )
   // Monotonic session id, bumped synchronously on every real show/hide
   // transition. Async flows capture it before awaiting and discard their writes
   // when it changes, so a slow request from a previous session can't clobber —
@@ -218,33 +221,40 @@ export const DirectoryBrowser = forwardRef<
   }, [confirming, creatingFolder])
 
   const loadEntries = useCallback(
-    async (path: string): Promise<DirectoryEntry[] | null> => {
+    (path: string): Promise<DirectoryEntry[] | null> => {
       // Already cached
-      if (entries.has(path)) return entries.get(path)!
+      if (entries.has(path)) return Promise.resolve(entries.get(path)!)
+      const existing = inFlightRef.current.get(path)
+      if (existing) return existing
 
       const gen = sessionGen.current
       setLoading((prev) => new Set(prev).add(path))
       setError(null)
-      try {
-        const result = await listDirectoryEntries(path)
-        // Skip writes if a hide/show happened mid-flight — they belong to a
-        // session that no longer exists and would surface stale data.
-        if (gen === sessionGen.current) {
-          setEntries((prev) => new Map(prev).set(path, result))
+      const promise = (async () => {
+        try {
+          const result = await listDirectoryEntries(path)
+          // Skip writes if a hide/show happened mid-flight — they belong to a
+          // session that no longer exists and would surface stale data.
+          if (gen === sessionGen.current) {
+            setEntries((prev) => new Map(prev).set(path, result))
+          }
+          return result
+        } catch {
+          if (gen === sessionGen.current) setError(t("errorLoadingDir"))
+          return null
+        } finally {
+          inFlightRef.current.delete(path)
+          if (gen === sessionGen.current) {
+            setLoading((prev) => {
+              const next = new Set(prev)
+              next.delete(path)
+              return next
+            })
+          }
         }
-        return result
-      } catch {
-        if (gen === sessionGen.current) setError(t("errorLoadingDir"))
-        return null
-      } finally {
-        if (gen === sessionGen.current) {
-          setLoading((prev) => {
-            const next = new Set(prev)
-            next.delete(path)
-            return next
-          })
-        }
-      }
+      })()
+      inFlightRef.current.set(path, promise)
+      return promise
     },
     [entries, t]
   )
@@ -344,11 +354,18 @@ export const DirectoryBrowser = forwardRef<
         return
       }
       const gen = sessionGen.current
-      await loadEntries(path)
-      if (gen !== sessionGen.current) return
-      // Functional update so two folders expanded concurrently compose instead
-      // of overwriting each other with a stale snapshot.
+      // Optimistically expand so the loading spinner is visible immediately.
       setExpandedPaths((prev) => new Set(prev).add(path))
+      const result = await loadEntries(path)
+      if (gen !== sessionGen.current) return
+      if (result === null) {
+        setExpandedPaths((prev) => {
+          if (!prev.has(path)) return prev
+          const next = new Set(prev)
+          next.delete(path)
+          return next
+        })
+      }
     },
     [expandedPaths, loadEntries]
   )

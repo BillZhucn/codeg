@@ -1,7 +1,8 @@
-import { describe, it, expect } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, renderHook } from "@testing-library/react"
 import {
   __retainedMessageQueueForTests,
+  discardPersistedMessageQueue,
   discardRetainedMessageQueue,
   useMessageQueue,
 } from "./use-message-queue"
@@ -219,5 +220,188 @@ describe("useMessageQueue retained across remounts", () => {
     expect(__retainedMessageQueueForTests(key)).toBeUndefined()
     view.unmount()
     expect(__retainedMessageQueueForTests(key)).toBeUndefined()
+  })
+})
+
+describe("useMessageQueue localStorage persistence", () => {
+  const usedStorageKeys = new Set<string>()
+  const usedRetainKeys = new Set<string>()
+
+  function trackStorage(key: string): string {
+    usedStorageKeys.add(key)
+    return key
+  }
+
+  function trackRetain(key: string): string {
+    usedRetainKeys.add(key)
+    return key
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    for (const key of usedStorageKeys) discardPersistedMessageQueue(key)
+    usedStorageKeys.clear()
+    for (const key of usedRetainKeys) discardRetainedMessageQueue(key)
+    usedRetainKeys.clear()
+  })
+
+  it("persists enqueue, edit, and reorder and hydrates on a fresh mount without retainKey", () => {
+    const storageKey = trackStorage("conv:persist-1")
+    const first = renderHook(() => useMessageQueue({ storageKey }))
+    act(() => {
+      first.result.current.enqueue(draft("A"), null)
+      first.result.current.enqueue(draft("B"), "plan")
+    })
+    const [a, b] = first.result.current.queue
+    act(() => {
+      first.result.current.updateItem(a.id, draft("A edited"))
+      first.result.current.reorder([b, a])
+    })
+    first.unmount()
+
+    const raw = window.localStorage.getItem(
+      `codeg:message-queue:v1:${storageKey}`
+    )
+    expect(raw).not.toBeNull()
+
+    const second = renderHook(() => useMessageQueue({ storageKey }))
+    expect(texts(second.result.current.queue)).toEqual(["B", "A edited"])
+    expect(second.result.current.queue[0]?.modeId).toBe("plan")
+    expect(second.result.current.queue[1]?.modeId).toBeNull()
+    second.unmount()
+  })
+
+  it("strips server-only promptHandle before persisting to localStorage", () => {
+    const storageKey = trackStorage("conv:persist-handle")
+    const first = renderHook(() => useMessageQueue({ storageKey }))
+    act(() => {
+      first.result.current.enqueue(draft("held"), null, {
+        promptHandle: "handle-secret-123" as never,
+      })
+    })
+    first.unmount()
+
+    const raw = window.localStorage.getItem(
+      `codeg:message-queue:v1:${storageKey}`
+    )
+    expect(raw).not.toContain("handle-secret-123")
+    expect(raw).not.toContain("promptHandle")
+
+    const second = renderHook(() => useMessageQueue({ storageKey }))
+    expect(texts(second.result.current.queue)).toEqual(["held"])
+    expect(second.result.current.queue[0]?.promptHandle).toBeUndefined()
+    second.unmount()
+  })
+
+  it("migrates persisted queue when storageKey switches from tab draft to conversation", () => {
+    const draftKey = trackStorage("tab:draft-1")
+    const convKey = trackStorage("conv:42")
+    const view = renderHook(
+      ({ storageKey }) => useMessageQueue({ storageKey }),
+      { initialProps: { storageKey: draftKey } }
+    )
+    act(() => {
+      view.result.current.enqueue(draft("hello"), "agent")
+    })
+    expect(
+      window.localStorage.getItem(`codeg:message-queue:v1:${draftKey}`)
+    ).not.toBeNull()
+
+    view.rerender({ storageKey: convKey })
+    expect(
+      window.localStorage.getItem(`codeg:message-queue:v1:${draftKey}`)
+    ).toBeNull()
+    expect(
+      window.localStorage.getItem(`codeg:message-queue:v1:${convKey}`)
+    ).not.toBeNull()
+    view.unmount()
+
+    const reopened = renderHook(() => useMessageQueue({ storageKey: convKey }))
+    expect(texts(reopened.result.current.queue)).toEqual(["hello"])
+    expect(reopened.result.current.queue[0]?.modeId).toBe("agent")
+    reopened.unmount()
+  })
+
+  it("removes persisted storage when emptied or permanently unmounted", () => {
+    const storageKey = trackStorage("conv:persist-clear")
+    const retainKey = trackRetain("tab-persist-clear")
+    const view = renderHook(() =>
+      useMessageQueue({
+        retainKey,
+        storageKey,
+        retainOnUnmount: () => false,
+      })
+    )
+    act(() => {
+      view.result.current.enqueue(draft("temp"), null)
+    })
+    expect(
+      window.localStorage.getItem(`codeg:message-queue:v1:${storageKey}`)
+    ).not.toBeNull()
+
+    act(() => {
+      view.result.current.dequeue()
+    })
+    expect(
+      window.localStorage.getItem(`codeg:message-queue:v1:${storageKey}`)
+    ).toBeNull()
+
+    act(() => {
+      view.result.current.enqueue(draft("gone-on-close"), null)
+    })
+    expect(
+      window.localStorage.getItem(`codeg:message-queue:v1:${storageKey}`)
+    ).not.toBeNull()
+    view.unmount()
+    expect(
+      window.localStorage.getItem(`codeg:message-queue:v1:${storageKey}`)
+    ).toBeNull()
+
+    const reopened = renderHook(() => useMessageQueue({ storageKey }))
+    expect(reopened.result.current.queue).toEqual([])
+    reopened.unmount()
+  })
+
+  it("falls back to persisting displayText when localStorage quota is exceeded", () => {
+    const storageKey = trackStorage("conv:persist-quota")
+    const originalSetItem = Storage.prototype.setItem
+    let attempts = 0
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string
+    ) {
+      if (key === `codeg:message-queue:v1:${storageKey}` && attempts === 0) {
+        attempts += 1
+        throw new DOMException("Quota exceeded", "QuotaExceededError")
+      }
+      return originalSetItem.call(this, key, value)
+    })
+
+    const richDraft: PromptDraft = {
+      blocks: [
+        { type: "text", text: "look at this" },
+        {
+          type: "image",
+          data: "a".repeat(100),
+          mimeType: "image/png",
+        } as unknown as PromptDraft["blocks"][number],
+      ],
+      displayText: "look at this",
+    }
+
+    const first = renderHook(() => useMessageQueue({ storageKey }))
+    act(() => {
+      first.result.current.enqueue(richDraft, null)
+    })
+    first.unmount()
+
+    const second = renderHook(() => useMessageQueue({ storageKey }))
+    expect(second.result.current.queue).toHaveLength(1)
+    expect(second.result.current.queue[0]?.draft).toEqual({
+      blocks: [{ type: "text", text: "look at this" }],
+      displayText: "look at this",
+    })
+    second.unmount()
   })
 })

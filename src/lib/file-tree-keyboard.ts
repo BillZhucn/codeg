@@ -27,7 +27,9 @@ export interface VisibleTreeRow {
 export function buildVisibleTreeRows(
   nodes: readonly FileTreeNode[],
   expandedPaths: ReadonlySet<string>,
-  rootPath: string
+  rootPath: string,
+  dirVisibleLimit?: Record<string, number>,
+  defaultDirLimit?: number
 ): VisibleTreeRow[] {
   const rows: VisibleTreeRow[] = []
   const rootExpanded = expandedPaths.has(rootPath)
@@ -38,8 +40,14 @@ export function buildVisibleTreeRows(
     isExpanded: rootExpanded,
   })
 
+  const sliceFor = (items: readonly FileTreeNode[], dirPath: string) => {
+    const limit = dirVisibleLimit?.[dirPath] ?? defaultDirLimit
+    if (limit == null || items.length <= limit) return items
+    return items.slice(0, limit)
+  }
+
   const walk = (items: readonly FileTreeNode[], parentPath: string) => {
-    for (const item of items) {
+    for (const item of sliceFor(items, parentPath)) {
       if (item.kind === "file") {
         rows.push({
           path: item.path,

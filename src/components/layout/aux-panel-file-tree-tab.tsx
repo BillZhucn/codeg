@@ -2,6 +2,7 @@
 
 import {
   createContext,
+  memo,
   useCallback,
   useContext,
   useDeferredValue,
@@ -15,13 +16,14 @@ import {
 } from "react"
 import { revealItemInDir, subscribe } from "@/lib/platform"
 import ignore from "ignore"
-import { Check, ChevronRight, Link2 } from "lucide-react"
+import { Check, ChevronRight, Link2, Loader2 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useAuxPanelContext } from "@/contexts/aux-panel-context"
 import { useTabStore } from "@/contexts/tab-context"
 import { useTerminalContext } from "@/contexts/terminal-context"
+import { useAuxTabActive } from "@/hooks/use-aux-tab-active"
 import { useIsMobile } from "@/hooks/use-mobile"
 import {
   useWorkspaceActions,
@@ -137,7 +139,19 @@ function baseName(path: string): string {
 }
 
 const FILE_TREE_ROOT_PATH = "__workspace_root__"
+const FILE_TREE_DIR_PAGE_SIZE = 200
 const GITIGNORE_MUTED_CLASS = "text-muted-foreground/55"
+
+function sameStringSet(
+  a: ReadonlySet<string>,
+  b: ReadonlySet<string>
+): boolean {
+  if (a.size !== b.size) return false
+  for (const value of a) {
+    if (!b.has(value)) return false
+  }
+  return true
+}
 
 /**
  * The directory drop zone highlighted by an in-flight *desktop* native drag
@@ -620,6 +634,9 @@ interface RenderNodeProps {
   gitignoreIgnoredPaths: ReadonlySet<string>
   ancestorGitignoreIgnored: boolean
   ancestorUntracked: boolean
+  dirVisibleLimit: Record<string, number>
+  loadingDirs: ReadonlySet<string>
+  onShowMoreDir: (dirPath: string) => void
   onOpenFilePreview: (path: string) => void
   onOpenFileDiff: (path: string) => void
   onOpenDirDiff: (path: string) => void
@@ -637,7 +654,7 @@ interface RenderNodeProps {
   onRefresh: () => void
 }
 
-function RenderNode({
+const RenderNode = memo(function RenderNode({
   node,
   depth,
   expandedPaths,
@@ -653,6 +670,9 @@ function RenderNode({
   gitignoreIgnoredPaths,
   ancestorGitignoreIgnored,
   ancestorUntracked,
+  dirVisibleLimit,
+  loadingDirs,
+  onShowMoreDir,
   onOpenFilePreview,
   onOpenFileDiff,
   onOpenDirDiff,
@@ -671,6 +691,7 @@ function RenderNode({
 }: RenderNodeProps) {
   const t = useTranslations("Folder.fileTreeTab")
   const tCommon = useTranslations("Folder.common")
+  const tGitChanges = useTranslations("Folder.gitChangesTab")
   // `dragging` dims this row while it is the drag source; `dropActive` lights a
   // directory row up while a valid drop hovers it (files are never drop targets).
   const [dragging, setDragging] = useState(false)
@@ -986,43 +1007,84 @@ function RenderNode({
             },
           }}
         >
-          {shouldRenderChildren
-            ? node.children.map((child) => (
-                <RenderNode
-                  key={child.path}
-                  node={child}
-                  depth={depth + 1}
-                  expandedPaths={expandedPaths}
-                  workspacePath={workspacePath}
-                  activeSessionTabId={activeSessionTabId}
-                  dnd={dnd}
-                  gitEnabled={gitEnabled}
-                  webMode={webMode}
-                  folderUploadSupported={folderUploadSupported}
-                  gitStatusByPath={gitStatusByPath}
-                  gitChangedDirPaths={gitChangedDirPaths}
-                  untrackedDirPaths={untrackedDirPaths}
-                  gitignoreIgnoredPaths={gitignoreIgnoredPaths}
-                  ancestorGitignoreIgnored={isGitignoreIgnored}
-                  ancestorUntracked={isThisDirUntracked}
-                  onOpenFilePreview={onOpenFilePreview}
-                  onOpenFileDiff={onOpenFileDiff}
-                  onOpenDirDiff={onOpenDirDiff}
-                  onOpenCommitWindow={onOpenCommitWindow}
-                  onRequestCompareWithBranch={onRequestCompareWithBranch}
-                  onRequestRollback={onRequestRollback}
-                  onOpenDirInTerminal={onOpenDirInTerminal}
-                  onRequestCreate={onRequestCreate}
-                  onRequestAddToVcs={onRequestAddToVcs}
-                  onRequestRename={onRequestRename}
-                  onRequestDelete={onRequestDelete}
-                  onRequestUpload={onRequestUpload}
-                  onRequestDownloadFile={onRequestDownloadFile}
-                  onRequestDownloadDir={onRequestDownloadDir}
-                  onRefresh={onRefresh}
+          {shouldRenderChildren ? (
+            loadingDirs.has(node.path) && node.children.length === 0 ? (
+              <div
+                className="flex items-center gap-1.5 py-1 text-2xs text-muted-foreground"
+                style={{ paddingLeft: `${(depth + 1) * 14 + 20}px` }}
+              >
+                <Loader2
+                  className="h-3 w-3 shrink-0 animate-spin"
+                  aria-hidden
                 />
-              ))
-            : null}
+                <span>{tCommon("loading")}</span>
+              </div>
+            ) : (
+              (() => {
+                const limit =
+                  dirVisibleLimit[node.path] ?? FILE_TREE_DIR_PAGE_SIZE
+                const visibleChildren =
+                  node.children.length > limit
+                    ? node.children.slice(0, limit)
+                    : node.children
+                const remaining = node.children.length - visibleChildren.length
+                return (
+                  <>
+                    {visibleChildren.map((child) => (
+                      <RenderNode
+                        key={child.path}
+                        node={child}
+                        depth={depth + 1}
+                        expandedPaths={expandedPaths}
+                        workspacePath={workspacePath}
+                        activeSessionTabId={activeSessionTabId}
+                        dnd={dnd}
+                        gitEnabled={gitEnabled}
+                        webMode={webMode}
+                        folderUploadSupported={folderUploadSupported}
+                        gitStatusByPath={gitStatusByPath}
+                        gitChangedDirPaths={gitChangedDirPaths}
+                        untrackedDirPaths={untrackedDirPaths}
+                        gitignoreIgnoredPaths={gitignoreIgnoredPaths}
+                        ancestorGitignoreIgnored={isGitignoreIgnored}
+                        ancestorUntracked={isThisDirUntracked}
+                        dirVisibleLimit={dirVisibleLimit}
+                        loadingDirs={loadingDirs}
+                        onShowMoreDir={onShowMoreDir}
+                        onOpenFilePreview={onOpenFilePreview}
+                        onOpenFileDiff={onOpenFileDiff}
+                        onOpenDirDiff={onOpenDirDiff}
+                        onOpenCommitWindow={onOpenCommitWindow}
+                        onRequestCompareWithBranch={onRequestCompareWithBranch}
+                        onRequestRollback={onRequestRollback}
+                        onOpenDirInTerminal={onOpenDirInTerminal}
+                        onRequestCreate={onRequestCreate}
+                        onRequestAddToVcs={onRequestAddToVcs}
+                        onRequestRename={onRequestRename}
+                        onRequestDelete={onRequestDelete}
+                        onRequestUpload={onRequestUpload}
+                        onRequestDownloadFile={onRequestDownloadFile}
+                        onRequestDownloadDir={onRequestDownloadDir}
+                        onRefresh={onRefresh}
+                      />
+                    ))}
+                    {remaining > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onShowMoreDir(node.path)}
+                        className="flex w-full items-center py-1 pr-2 text-left text-2xs text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                        style={{ paddingLeft: `${(depth + 1) * 14 + 20}px` }}
+                      >
+                        {tGitChanges("showRemainingItems", {
+                          count: remaining,
+                        })}
+                      </button>
+                    )}
+                  </>
+                )
+              })()
+            )
+          ) : null}
         </FileTreeFolder>
       </ContextMenuTrigger>
       <ContextMenuContent>
@@ -1131,11 +1193,12 @@ function RenderNode({
       </ContextMenuContent>
     </ContextMenu>
   )
-}
+})
 
 export function FileTreeTab() {
   const t = useTranslations("Folder.fileTreeTab")
   const tCommon = useTranslations("Folder.common")
+  const tGitChanges = useTranslations("Folder.gitChangesTab")
   const {
     pendingRevealPath,
     consumePendingRevealPath,
@@ -1177,7 +1240,11 @@ export function FileTreeTab() {
         ?.relPath ?? undefined
     )
   }, [activeFilePath, folder])
-  const workspaceState = useWorkspaceStateStore(folder?.path ?? null)
+  const tabActive = useAuxTabActive("file_tree")
+  const workspaceState = useWorkspaceStateStore(
+    tabActive ? (folder?.path ?? null) : null,
+    "full"
+  )
   const [nodes, setNodes] = useState<FileTreeNode[]>([])
   // The row the user last clicked (file OR directory). Drives the tree's
   // selection highlight so a clicked directory looks focused too — the active
@@ -1256,6 +1323,14 @@ export function FileTreeTab() {
   const [gitignoreIgnoredPaths, setGitignoreIgnoredPaths] = useState<
     Set<string>
   >(new Set())
+  const [dirVisibleLimit, setDirVisibleLimit] = useState<
+    Record<string, number>
+  >({})
+  const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set())
+  const gitignoreCacheRef = useRef<
+    Map<string, { content: string; matcher: ReturnType<typeof ignore> }>
+  >(new Map())
+  const [gitignoreCacheVersion, setGitignoreCacheVersion] = useState(0)
   const filePathSetRef = useRef<Set<string>>(new Set())
   // Request generation for async dialog loaders: bumped on every folder switch so
   // a folder-A `gitStatus` / branch fetch still in flight can't write into (or
@@ -1305,6 +1380,9 @@ export function FileTreeTab() {
     setExpandedPaths(new Set([FILE_TREE_ROOT_PATH]))
     previousExpandedPathsRef.current = new Set([FILE_TREE_ROOT_PATH])
     setGitignoreIgnoredPaths(new Set())
+    setDirVisibleLimit({})
+    setLoadingDirs(new Set())
+    gitignoreCacheRef.current.clear()
     lazyLoadedChildrenByPathRef.current.clear()
     lazyLoadingDirPathsRef.current.clear()
   }, [folder?.path])
@@ -1356,7 +1434,41 @@ export function FileTreeTab() {
     // drops the request). Re-runs once folderStale clears on the settled tree.
     if (!pendingRevealPath || !hasNodes || folderStale) return
     consumePendingRevealPath()
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- consumes a one-shot reveal request from the workspace store
+    const segments = pendingRevealPath.split("/").filter(Boolean)
+    const bumps: Array<[string, number]> = []
+    let cursorNodes: readonly FileTreeNode[] = nodes
+    let parentKey = FILE_TREE_ROOT_PATH
+    let currentPath = ""
+    for (const segment of segments) {
+      currentPath = currentPath ? `${currentPath}/${segment}` : segment
+      const idx = cursorNodes.findIndex((item) => item.path === currentPath)
+      if (idx === -1) break
+      if (idx >= FILE_TREE_DIR_PAGE_SIZE) {
+        bumps.push([
+          parentKey,
+          Math.ceil((idx + 1) / FILE_TREE_DIR_PAGE_SIZE) *
+            FILE_TREE_DIR_PAGE_SIZE,
+        ])
+      }
+      const matched = cursorNodes[idx]
+      if (matched.kind !== "dir") break
+      cursorNodes = matched.children
+      parentKey = matched.path
+    }
+    if (bumps.length > 0) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- expands pagination limits along the revealed path
+      setDirVisibleLimit((prev) => {
+        let changed = false
+        const next = { ...prev }
+        for (const [key, minLimit] of bumps) {
+          if ((next[key] ?? FILE_TREE_DIR_PAGE_SIZE) < minLimit) {
+            next[key] = minLimit
+            changed = true
+          }
+        }
+        return changed ? next : prev
+      })
+    }
     setExpandedPaths((prev) => {
       const next = new Set(prev)
       next.add(FILE_TREE_ROOT_PATH)
@@ -1368,7 +1480,13 @@ export function FileTreeTab() {
       next.add(pendingRevealPath)
       return next
     })
-  }, [pendingRevealPath, consumePendingRevealPath, hasNodes, folderStale])
+  }, [
+    pendingRevealPath,
+    consumePendingRevealPath,
+    hasNodes,
+    folderStale,
+    nodes,
+  ])
 
   // activeSessionTabId is selected directly via a primitive useTabStore selector above.
 
@@ -1398,6 +1516,8 @@ export function FileTreeTab() {
         (path) => path !== FILE_TREE_ROOT_PATH
       )
       lazyLoadedChildrenByPathRef.current.clear()
+      gitignoreCacheRef.current.clear()
+      setGitignoreCacheVersion((v) => v + 1)
       await workspaceState.requestResync("manual_refresh")
       // Re-hydrate children for directories beyond WORKSPACE_TREE_MAX_DEPTH
       // that are still expanded — the backend snapshot does not include them.
@@ -1417,6 +1537,7 @@ export function FileTreeTab() {
   // wasted work on health / seq / error / git transitions that don't touch
   // the tree shape (e.g. the intermediate "resyncing" patch during a refresh).
   useEffect(() => {
+    if (!tabActive) return
     workspaceTreeRef.current = workspaceState.tree
     setNodes(
       applyLazyTreeOverrides(
@@ -1424,9 +1545,10 @@ export function FileTreeTab() {
         lazyLoadedChildrenByPathRef.current
       )
     )
-  }, [folder?.path, workspaceState.tree])
+  }, [tabActive, folder?.path, workspaceState.tree])
 
   useEffect(() => {
+    if (!tabActive) return
     const nextStatusByPath = new Map<string, string>()
     for (const entry of workspaceState.git) {
       nextStatusByPath.set(entry.path, entry.status)
@@ -1436,15 +1558,21 @@ export function FileTreeTab() {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- mirrors external workspace store, also written by fetchTree
     setGitStatusByPath(nextStatusByPath)
     setGitEnabled(true)
-  }, [workspaceState.git])
+  }, [tabActive, workspaceState.git])
 
   useEffect(() => {
+    if (!tabActive) return
     // eslint-disable-next-line react-hooks/set-state-in-effect -- mirrors external workspace store, also written by fetchTree
     setLoading(
       workspaceState.health === "resyncing" && workspaceState.seq === 0
     )
     setError(workspaceState.health === "degraded" ? workspaceState.error : null)
-  }, [workspaceState.error, workspaceState.health, workspaceState.seq])
+  }, [
+    tabActive,
+    workspaceState.error,
+    workspaceState.health,
+    workspaceState.seq,
+  ])
 
   const loadDirectoryChildren = useCallback(
     async (dirPath: string) => {
@@ -1472,6 +1600,12 @@ export function FileTreeTab() {
       }
 
       lazyLoadingDirPathsRef.current.add(normalizedDirPath)
+      setLoadingDirs((prev) => {
+        if (prev.has(normalizedDirPath)) return prev
+        const next = new Set(prev)
+        next.add(normalizedDirPath)
+        return next
+      })
       try {
         const subtree = await getFileTree(
           joinFsPath(rootPath, normalizedDirPath),
@@ -1486,6 +1620,12 @@ export function FileTreeTab() {
         // Ignore lazy load failures and keep current collapsed/empty state.
       } finally {
         lazyLoadingDirPathsRef.current.delete(normalizedDirPath)
+        setLoadingDirs((prev) => {
+          if (!prev.has(normalizedDirPath)) return prev
+          const next = new Set(prev)
+          next.delete(normalizedDirPath)
+          return next
+        })
       }
     },
     [folder?.path]
@@ -1528,10 +1668,15 @@ export function FileTreeTab() {
       const loader = loadDirectoryChildrenRef.current
       const cache = lazyLoadedChildrenByPathRef.current
       const invalidated = new Set<string>()
+      let gitignoreInvalidated = false
 
       for (const changed of paths) {
         const normalized = normalizeComparePath(changed)
         if (!normalized) continue
+        if (normalized === ".gitignore" || normalized.endsWith("/.gitignore")) {
+          gitignoreCacheRef.current.delete(normalized)
+          gitignoreInvalidated = true
+        }
         // When the changed path is itself a cached directory (FS events
         // that report the directory directly, e.g. a rename or a dir-level
         // notification), its own entry is stale — invalidate it.
@@ -1556,6 +1701,9 @@ export function FileTreeTab() {
         }
       }
 
+      if (gitignoreInvalidated) {
+        setGitignoreCacheVersion((v) => v + 1)
+      }
       if (invalidated.size === 0) return
       for (const path of invalidated) {
         cache.delete(path)
@@ -1572,15 +1720,21 @@ export function FileTreeTab() {
       }
     }
 
-    const unsubscribe = subscribeWorkspaceEnvelopes(({ changed_paths }) => {
-      if (!changed_paths || changed_paths.length === 0) return
-      for (const path of changed_paths) {
-        pendingPaths.add(path)
+    const unsubscribe = subscribeWorkspaceEnvelopes(
+      ({ kind, changed_paths }) => {
+        if (kind === "resync" || kind === "overflow") {
+          gitignoreCacheRef.current.clear()
+          setGitignoreCacheVersion((v) => v + 1)
+        }
+        if (!changed_paths || changed_paths.length === 0) return
+        for (const path of changed_paths) {
+          pendingPaths.add(path)
+        }
+        if (flushScheduled) return
+        flushScheduled = true
+        queueMicrotask(flushPending)
       }
-      if (flushScheduled) return
-      flushScheduled = true
-      queueMicrotask(flushPending)
-    })
+    )
 
     return () => {
       disposed = true
@@ -1670,8 +1824,19 @@ export function FileTreeTab() {
         if (!gitignoreNode || gitignoreNode.kind !== "file") continue
 
         try {
-          const result = await readFilePreview(folder.path, gitignoreNode.path)
-          const matcher = ignore().add(result.content)
+          let cached = gitignoreCacheRef.current.get(gitignoreNode.path)
+          if (!cached) {
+            const result = await readFilePreview(
+              folder.path,
+              gitignoreNode.path
+            )
+            cached = {
+              content: result.content,
+              matcher: ignore().add(result.content),
+            }
+            gitignoreCacheRef.current.set(gitignoreNode.path, cached)
+          }
+          const matcher = cached.matcher
 
           // Collect all descendant nodes so multi-level patterns like
           // "public/vs" can be matched using relative paths.
@@ -1706,7 +1871,9 @@ export function FileTreeTab() {
       }
 
       if (!canceled) {
-        setGitignoreIgnoredPaths(nextIgnoredPaths)
+        setGitignoreIgnoredPaths((prev) =>
+          sameStringSet(prev, nextIgnoredPaths) ? prev : nextIgnoredPaths
+        )
       }
     }
 
@@ -1715,7 +1882,7 @@ export function FileTreeTab() {
     return () => {
       canceled = true
     }
-  }, [dirChildrenByPath, expandedDirPaths, folder?.path])
+  }, [dirChildrenByPath, expandedDirPaths, folder?.path, gitignoreCacheVersion])
 
   const gitChangedDirPaths = useMemo(() => {
     const dirs = new Set<string>()
@@ -1769,8 +1936,44 @@ export function FileTreeTab() {
   // Flatten what is actually on screen (root + descendants of expanded dirs) so
   // arrow keys can move by visible row.
   const visibleTreeRows = useMemo(
-    () => buildVisibleTreeRows(nodes, expandedPaths, FILE_TREE_ROOT_PATH),
-    [nodes, expandedPaths]
+    () =>
+      buildVisibleTreeRows(
+        nodes,
+        expandedPaths,
+        FILE_TREE_ROOT_PATH,
+        dirVisibleLimit,
+        FILE_TREE_DIR_PAGE_SIZE
+      ),
+    [nodes, expandedPaths, dirVisibleLimit]
+  )
+
+  const handleShowMoreDir = useCallback((dirPath: string) => {
+    setDirVisibleLimit((prev) => ({
+      ...prev,
+      [dirPath]:
+        (prev[dirPath] ?? FILE_TREE_DIR_PAGE_SIZE) + FILE_TREE_DIR_PAGE_SIZE,
+    }))
+  }, [])
+
+  const handleOpenFilePreviewRow = useCallback(
+    (path: string) => {
+      void openFilePreview(path)
+    },
+    [openFilePreview]
+  )
+
+  const handleOpenFileDiffRow = useCallback(
+    (path: string) => {
+      void openWorkingTreeDiff(path)
+    },
+    [openWorkingTreeDiff]
+  )
+
+  const handleOpenDirDiffRow = useCallback(
+    (path: string) => {
+      void openWorkingTreeDiff(path, { mode: "overview" })
+    },
+    [openWorkingTreeDiff]
   )
 
   const expandTreePath = useCallback((path: string) => {
@@ -2869,6 +3072,28 @@ export function FileTreeTab() {
     [rootNodeName]
   )
 
+  const handleRequestDownloadFileRow = useCallback(
+    (target: FileActionTarget) => {
+      void handleRequestDownloadFile(target)
+    },
+    [handleRequestDownloadFile]
+  )
+
+  const handleRequestDownloadDirRow = useCallback(
+    (target: FileActionTarget) => {
+      void handleRequestDownloadDir(target)
+    },
+    [handleRequestDownloadDir]
+  )
+
+  const rootLimit =
+    dirVisibleLimit[FILE_TREE_ROOT_PATH] ?? FILE_TREE_DIR_PAGE_SIZE
+  const visibleRootNodes = useMemo(
+    () => (nodes.length > rootLimit ? nodes.slice(0, rootLimit) : nodes),
+    [nodes, rootLimit]
+  )
+  const remainingRootCount = nodes.length - visibleRootNodes.length
+
   if (!folder) {
     return <AuxPanelNoFolderEmpty />
   }
@@ -2913,7 +3138,7 @@ export function FileTreeTab() {
       )}
       <ContextMenu>
         <ContextMenuTrigger asChild>
-          <ScrollArea className="flex-1 min-h-0 pb-1" x="scroll">
+          <ScrollArea className="flex-1 min-h-0 pb-1" x="scroll" dir="ltr">
             <FileTree
               key={folder?.path ?? "file-tree-empty"}
               ref={treeContainerRef}
@@ -2950,7 +3175,7 @@ export function FileTreeTab() {
                     */}
                     <ContextMenuTrigger asChild>
                       <RootDropFolder name={rootNodeName} dnd={treeDndValue}>
-                        {nodes.map((node) => (
+                        {visibleRootNodes.map((node) => (
                           <RenderNode
                             key={node.path}
                             node={node}
@@ -2968,17 +3193,12 @@ export function FileTreeTab() {
                             gitignoreIgnoredPaths={gitignoreIgnoredPaths}
                             ancestorGitignoreIgnored={false}
                             ancestorUntracked={false}
-                            onOpenFilePreview={(path) => {
-                              void openFilePreview(path)
-                            }}
-                            onOpenFileDiff={(path) => {
-                              void openWorkingTreeDiff(path)
-                            }}
-                            onOpenDirDiff={(path) => {
-                              void openWorkingTreeDiff(path, {
-                                mode: "overview",
-                              })
-                            }}
+                            dirVisibleLimit={dirVisibleLimit}
+                            loadingDirs={loadingDirs}
+                            onShowMoreDir={handleShowMoreDir}
+                            onOpenFilePreview={handleOpenFilePreviewRow}
+                            onOpenFileDiff={handleOpenFileDiffRow}
+                            onOpenDirDiff={handleOpenDirDiffRow}
                             onOpenCommitWindow={handleOpenCommitWindow}
                             onRequestCompareWithBranch={
                               handleRequestCompareWithBranch
@@ -2990,15 +3210,25 @@ export function FileTreeTab() {
                             onRequestRename={handleRequestRename}
                             onRequestDelete={handleRequestDelete}
                             onRequestUpload={handleRequestUpload}
-                            onRequestDownloadFile={(target) =>
-                              void handleRequestDownloadFile(target)
-                            }
-                            onRequestDownloadDir={(target) =>
-                              void handleRequestDownloadDir(target)
-                            }
+                            onRequestDownloadFile={handleRequestDownloadFileRow}
+                            onRequestDownloadDir={handleRequestDownloadDirRow}
                             onRefresh={fetchTree}
                           />
                         ))}
+                        {remainingRootCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleShowMoreDir(FILE_TREE_ROOT_PATH)
+                            }
+                            className="flex w-full items-center py-1 pr-2 text-left text-2xs text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                            style={{ paddingLeft: "34px" }}
+                          >
+                            {tGitChanges("showRemainingItems", {
+                              count: remainingRootCount,
+                            })}
+                          </button>
+                        )}
                       </RootDropFolder>
                     </ContextMenuTrigger>
                     <ContextMenuContent>

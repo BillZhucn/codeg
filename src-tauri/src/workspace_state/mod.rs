@@ -19,7 +19,15 @@ use crate::web::event_bridge::{emit_event, EventEmitter};
 
 pub const WORKSPACE_STATE_PROTOCOL_VERSION: u16 = 1;
 
-const WATCH_IGNORED_DIRS: &[&str] = &["__pycache__"];
+const WATCH_IGNORED_DIRS: &[&str] = &[
+    "__pycache__",
+    "node_modules",
+    "target",
+    ".next",
+    ".turbo",
+    ".cache",
+    ".venv",
+];
 const WATCH_DEBOUNCE_MS: u64 = 300;
 const WATCH_MAX_BATCH_WINDOW_MS: u64 = 1_500;
 const WATCH_MAX_CHANGED_PATHS: usize = 2_000;
@@ -2507,5 +2515,26 @@ mod tests {
                 renamed("docs/moved.txt"),
             ]
         );
+    }
+
+    #[test]
+    fn watch_ignores_heavy_build_and_dependency_dirs() {
+        let root = Path::new("/repo");
+        for rel in [
+            "node_modules/pkg/index.js",
+            "web/node_modules/a/b.js",
+            "src-tauri/target/debug/codeg",
+            ".next/static/chunks/app.js",
+            ".turbo/cache/hash",
+            ".cache/tool/entry",
+            ".venv/lib/site-packages/foo.py",
+            "__pycache__/mod.cpython-312.pyc",
+        ] {
+            assert!(
+                is_ignored_watch_path(&root.join(rel), root),
+                "expected {rel} to be ignored"
+            );
+        }
+        assert!(!is_ignored_watch_path(&root.join("src/main.rs"), root));
     }
 }

@@ -4352,6 +4352,26 @@ pub async fn git_continue_operation(
 }
 
 const FILE_TREE_IGNORED_DIRS: &[&str] = &[".git", "__pycache__"];
+/// Heavy generated/dependency directories kept visible in depth-2+ background
+/// snapshots without descending into their children; clicking them still loads
+/// their direct children via `get_file_tree(subpath, Some(1))`.
+const FILE_TREE_SHALLOW_ONLY_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "out",
+    ".gradle",
+    "Pods",
+];
+const DIR_HAS_CHILDREN_PEEK_CAP: usize = 256;
+const DIR_WITH_FILES_HAS_CHILDREN_PEEK_CAP: usize = 64;
 
 /// Hard limit: refuse to open files larger than 50 MB in the text editor.
 const FILE_OPEN_HARD_LIMIT: usize = 50_000_000;
@@ -4964,61 +4984,79 @@ pub struct DirectoryEntry {
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 #[codeg_macros::boxed_async]
 pub async fn list_directory_entries(path: String) -> Result<Vec<DirectoryEntry>, AppCommandError> {
-    let root = crate::paths::expand_home_path(&path);
-    if !root.is_dir() {
-        return Err(AppCommandError::io_error("Path is not a directory").with_detail(path));
-    }
-
-    let mut entries: Vec<DirectoryEntry> = Vec::new();
-    let read_dir = std::fs::read_dir(&root).map_err(|e| {
-        AppCommandError::io_error("Failed to read directory").with_detail(e.to_string())
-    })?;
-
-    for entry in read_dir {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let file_type = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
-        // Follow symlinks: check if the resolved path is a directory
-        if !entry_presents_as_dir(&file_type, &entry.path()) {
-            continue;
+    tokio::task::spawn_blocking(move || {
+        let root = crate::paths::expand_home_path(&path);
+        if !root.is_dir() {
+            return Err(AppCommandError::io_error("Path is not a directory").with_detail(path));
         }
-        let name = entry.file_name().to_string_lossy().to_string();
-        // Skip hidden directories (starting with '.')
-        if name.starts_with('.') {
-            continue;
-        }
-        let abs_path = entry.path().to_string_lossy().to_string();
 
-        // Peek into subdirectory to check if it has child directories
-        let has_children = match std::fs::read_dir(entry.path()) {
-            Ok(sub) => sub.filter_map(|e| e.ok()).any(|e| {
-                let ft = e.file_type().ok();
-                let is_sub_dir = ft.is_some_and(|ft| entry_presents_as_dir(&ft, &e.path()));
-                if !is_sub_dir {
-                    return false;
+        let mut entries: Vec<DirectoryEntry> = Vec::new();
+        let read_dir = std::fs::read_dir(&root).map_err(|e| {
+            AppCommandError::io_error("Failed to read directory").with_detail(e.to_string())
+        })?;
+
+        for entry in read_dir {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            // Follow symlinks: check if the resolved path is a directory
+            if !entry_presents_as_dir(&file_type, &entry.path()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            // Skip hidden directories (starting with '.')
+            if name.starts_with('.') {
+                continue;
+            }
+            let abs_path = entry.path().to_string_lossy().to_string();
+
+            // Peek into subdirectory with a cap so huge flat directories cannot stall listing.
+            let has_children = match std::fs::read_dir(entry.path()) {
+                Ok(sub) => {
+                    let mut found = false;
+                    for (seen, e) in sub.filter_map(|e| e.ok()).enumerate() {
+                        if seen >= DIR_HAS_CHILDREN_PEEK_CAP {
+                            found = true;
+                            break;
+                        }
+                        let ft = e.file_type().ok();
+                        let is_sub_dir = ft.is_some_and(|ft| entry_presents_as_dir(&ft, &e.path()));
+                        if !is_sub_dir {
+                            continue;
+                        }
+                        let sub_name = e.file_name().to_string_lossy().to_string();
+                        if !sub_name.starts_with('.') {
+                            found = true;
+                            break;
+                        }
+                    }
+                    found
                 }
-                let sub_name = e.file_name().to_string_lossy().to_string();
-                !sub_name.starts_with('.')
-            }),
-            Err(_) => false,
-        };
+                Err(_) => false,
+            };
 
-        entries.push(DirectoryEntry {
-            name,
-            path: abs_path,
-            has_children,
-        });
-    }
+            entries.push(DirectoryEntry {
+                name,
+                path: abs_path,
+                has_children,
+            });
+        }
 
-    // Sort by name, case-insensitive
-    entries.sort_by_key(|a| a.name.to_lowercase());
+        // Sort by name, case-insensitive
+        entries.sort_by_key(|a| a.name.to_lowercase());
 
-    Ok(entries)
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| {
+        AppCommandError::task_execution_failed("Failed to list directory entries")
+            .with_detail(e.to_string())
+    })?
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5041,64 +5079,82 @@ pub struct DirectoryItem {
 pub async fn list_directory_with_files(
     path: String,
 ) -> Result<Vec<DirectoryItem>, AppCommandError> {
-    let root = crate::paths::expand_home_path(&path);
-    if !root.is_dir() {
-        return Err(AppCommandError::io_error("Path is not a directory").with_detail(path));
-    }
-
-    let mut items: Vec<DirectoryItem> = Vec::new();
-    let read_dir = std::fs::read_dir(&root).map_err(|e| {
-        AppCommandError::io_error("Failed to read directory").with_detail(e.to_string())
-    })?;
-
-    for entry in read_dir {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let file_type = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
+    tokio::task::spawn_blocking(move || {
+        let root = crate::paths::expand_home_path(&path);
+        if !root.is_dir() {
+            return Err(AppCommandError::io_error("Path is not a directory").with_detail(path));
         }
-        // Follow symlinks for the dir/file classification.
-        let is_dir = entry_presents_as_dir(&file_type, &entry.path());
-        let abs_path = entry.path().to_string_lossy().to_string();
 
-        let (has_children, size) = if is_dir {
-            let has = match std::fs::read_dir(entry.path()) {
-                Ok(sub) => sub.filter_map(|e| e.ok()).any(|e| {
-                    let sub_name = e.file_name().to_string_lossy().to_string();
-                    !sub_name.starts_with('.')
-                }),
-                Err(_) => false,
+        let mut items: Vec<DirectoryItem> = Vec::new();
+        let read_dir = std::fs::read_dir(&root).map_err(|e| {
+            AppCommandError::io_error("Failed to read directory").with_detail(e.to_string())
+        })?;
+
+        for entry in read_dir {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
             };
-            (has, None)
-        } else {
-            let size = entry.metadata().ok().map(|m| m.len());
-            (false, size)
-        };
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            // Follow symlinks for the dir/file classification.
+            let is_dir = entry_presents_as_dir(&file_type, &entry.path());
+            let abs_path = entry.path().to_string_lossy().to_string();
 
-        items.push(DirectoryItem {
-            name,
-            path: abs_path,
-            is_dir,
-            has_children,
-            size,
+            let (has_children, size) = if is_dir {
+                let has = match std::fs::read_dir(entry.path()) {
+                    Ok(sub) => {
+                        let mut found = false;
+                        for (seen, e) in sub.filter_map(|e| e.ok()).enumerate() {
+                            if seen >= DIR_WITH_FILES_HAS_CHILDREN_PEEK_CAP {
+                                found = true;
+                                break;
+                            }
+                            let sub_name = e.file_name().to_string_lossy().to_string();
+                            if !sub_name.starts_with('.') {
+                                found = true;
+                                break;
+                            }
+                        }
+                        found
+                    }
+                    Err(_) => false,
+                };
+                (has, None)
+            } else {
+                let size = entry.metadata().ok().map(|m| m.len());
+                (false, size)
+            };
+
+            items.push(DirectoryItem {
+                name,
+                path: abs_path,
+                is_dir,
+                has_children,
+                size,
+            });
+        }
+
+        // Sort: directories first, then files; each group by name case-insensitive.
+        items.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
         });
-    }
 
-    // Sort: directories first, then files; each group by name case-insensitive.
-    items.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-    });
-
-    Ok(items)
+        Ok(items)
+    })
+    .await
+    .map_err(|e| {
+        AppCommandError::task_execution_failed("Failed to list directory items")
+            .with_detail(e.to_string())
+    })?
 }
 
 /// Directories the user linked into `root`, as `(link name, canonical target)`
@@ -5206,7 +5262,7 @@ fn build_file_tree(
     let mut dir_order: Vec<PathBuf> = Vec::new();
     let mut dir_paths_by_rel: HashMap<String, PathBuf> = HashMap::new();
 
-    for entry in WalkDir::new(root)
+    let mut iter = WalkDir::new(root)
         .max_depth(depth)
         .sort_by_file_name()
         .into_iter()
@@ -5220,8 +5276,9 @@ fn build_file_tree(
             } else {
                 name != ".DS_Store"
             }
-        })
-    {
+        });
+
+    while let Some(entry) = iter.next() {
         // Skip unreadable entries (permission errors, races, a symlink loop
         // somewhere in the tree) instead of failing the whole tree: one bad
         // directory should not blank out the file panel.
@@ -5283,11 +5340,17 @@ fn build_file_tree(
                 .entry(parent)
                 .or_default()
                 .push(FileTreeNode::Dir {
-                    name,
+                    name: name.clone(),
                     path: rel_path,
                     children: vec![],
                     symlink: false,
                 });
+            // Keep heavy generated/dependency directories visible without
+            // descending into them during depth-2+ snapshots. Only skip real
+            // directories (`entry.file_type().is_dir()`), never symlinks/files.
+            if depth > 1 && FILE_TREE_SHALLOW_ONLY_DIRS.contains(&name.as_str()) {
+                iter.skip_current_dir();
+            }
         } else {
             dir_children
                 .entry(parent)
@@ -5428,12 +5491,19 @@ fn build_file_tree(
 pub async fn list_workspace_files(
     path: String,
 ) -> Result<Vec<WorkspaceFileEntry>, AppCommandError> {
-    let mut entries = Vec::new();
-    visit_workspace_files(&path, |entry| {
-        entries.push(entry);
-        true
-    });
-    Ok(entries)
+    tokio::task::spawn_blocking(move || {
+        let mut entries = Vec::new();
+        visit_workspace_files(&path, |entry| {
+            entries.push(entry);
+            true
+        });
+        entries
+    })
+    .await
+    .map_err(|e| {
+        AppCommandError::task_execution_failed("Failed to list workspace files")
+            .with_detail(e.to_string())
+    })
 }
 
 /// Visit the search-visible entries without collecting the whole workspace.
@@ -10201,6 +10271,41 @@ mod workspace_confinement_tests {
                 .iter()
                 .any(|n| matches!(n, FileTreeNode::Dir { path, .. } if path == "sub")),
             "nested directories come back expandable: {nodes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_tree_keeps_shallow_only_dirs_collapsed_at_depth_2() {
+        let root = tempfile::tempdir().expect("root");
+        let node_modules = root.path().join("node_modules");
+        std::fs::create_dir_all(node_modules.join("pkg")).expect("mkdir");
+        std::fs::write(node_modules.join("pkg/index.js"), b"").expect("write");
+
+        let nodes = get_file_tree(root.path().to_string_lossy().into_owned(), Some(2))
+            .await
+            .expect("depth-2 tree");
+        let nm = nodes
+            .iter()
+            .find(|n| matches!(n, FileTreeNode::Dir { name, .. } if name == "node_modules"))
+            .expect("node_modules node must remain visible");
+        match nm {
+            FileTreeNode::Dir { children, .. } => {
+                assert!(
+                    children.is_empty(),
+                    "depth-2 snapshot must not descend into node_modules: {children:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        let expanded = get_file_tree(node_modules.to_string_lossy().into_owned(), Some(1))
+            .await
+            .expect("depth-1 expansion");
+        assert!(
+            expanded
+                .iter()
+                .any(|n| matches!(n, FileTreeNode::Dir { name, .. } if name == "pkg")),
+            "explicit depth-1 expand must still list direct children: {expanded:?}"
         );
     }
 

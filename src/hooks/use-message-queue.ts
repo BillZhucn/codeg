@@ -16,6 +16,85 @@ import { randomUUID } from "@/lib/utils"
 const retainedQueues = new Map<string, QueuedMessage[]>()
 const retainedEditingItemIds = new Map<string, string>()
 
+const QUEUE_STORAGE_PREFIX = "codeg:message-queue:v1:"
+
+function queueStorageFullKey(storageKey: string): string {
+  return `${QUEUE_STORAGE_PREFIX}${storageKey}`
+}
+
+function isValidQueuedMessage(raw: unknown): raw is QueuedMessage {
+  if (!raw || typeof raw !== "object") return false
+  const item = raw as Partial<QueuedMessage>
+  if (typeof item.id !== "string" || !item.id) return false
+  if (item.modeId !== null && typeof item.modeId !== "string") return false
+  if (!item.draft || typeof item.draft !== "object") return false
+  const draft = item.draft as Partial<PromptDraft>
+  return Array.isArray(draft.blocks) && typeof draft.displayText === "string"
+}
+
+function readPersistedQueue(storageKey: string | undefined): QueuedMessage[] {
+  if (!storageKey || typeof window === "undefined") return []
+  try {
+    const raw = window.localStorage.getItem(queueStorageFullKey(storageKey))
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    const items: QueuedMessage[] = []
+    for (const entry of parsed) {
+      if (!isValidQueuedMessage(entry)) continue
+      items.push(withoutPromptHandle(entry))
+    }
+    return items
+  } catch {
+    return []
+  }
+}
+
+function writePersistedQueue(
+  storageKey: string | undefined,
+  next: QueuedMessage[]
+): void {
+  if (!storageKey || typeof window === "undefined") return
+  const fullKey = queueStorageFullKey(storageKey)
+  if (next.length === 0) {
+    try {
+      window.localStorage.removeItem(fullKey)
+    } catch {
+      /* ignore */
+    }
+    return
+  }
+  const serializable = next.map(withoutPromptHandle)
+  try {
+    window.localStorage.setItem(fullKey, JSON.stringify(serializable))
+  } catch {
+    // QuotaExceededError (e.g. large base64 image in a queued draft): fall back
+    // to persisting display text so the user's message text is never lost.
+    const textOnly: QueuedMessage[] = serializable.map((item) => ({
+      ...item,
+      draft: {
+        blocks: [{ type: "text", text: item.draft.displayText }],
+        displayText: item.draft.displayText,
+      },
+    }))
+    try {
+      window.localStorage.setItem(fullKey, JSON.stringify(textOnly))
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** Remove the persisted queue for `storageKey`. */
+export function discardPersistedMessageQueue(storageKey: string): void {
+  if (typeof window === "undefined") return
+  try {
+    window.localStorage.removeItem(queueStorageFullKey(storageKey))
+  } catch {
+    /* ignore */
+  }
+}
+
 function retainQueue(key: string | undefined, next: QueuedMessage[]): void {
   if (!key) return
   if (next.length === 0) retainedQueues.delete(key)
@@ -158,6 +237,12 @@ export interface UseMessageQueueOptions {
    */
   retainKey?: string
   /**
+   * Persist the queue in `localStorage` under this key (e.g. `conv:<id>` or
+   * `tab:<tabId>`) so disconnects and page reloads never drop queued messages.
+   * Server-only `promptHandle` values are stripped before persisting.
+   */
+  storageKey?: string
+  /**
    * Asked on unmount: whether the surface still exists (its tab is open), so
    * the queue is kept for the view that replaces it. Absent or false drops it.
    */
@@ -167,10 +252,12 @@ export interface UseMessageQueueOptions {
 export function useMessageQueue(
   options: UseMessageQueueOptions = {}
 ): UseMessageQueueReturn {
-  const { retainKey } = options
-  const [queue, setQueue] = useState<QueuedMessage[]>(() =>
-    retainKey ? (retainedQueues.get(retainKey) ?? []) : []
-  )
+  const { retainKey, storageKey } = options
+  const [queue, setQueue] = useState<QueuedMessage[]>(() => {
+    const retained = retainKey ? retainedQueues.get(retainKey) : undefined
+    if (retained) return retained
+    return readPersistedQueue(storageKey)
+  })
   const [editingItemId, setEditingItemId] = useState<string | null>(() => {
     if (!retainKey) return null
     const retainedId = retainedEditingItemIds.get(retainKey) ?? null
@@ -188,10 +275,33 @@ export function useMessageQueue(
   const queueRef = useRef<QueuedMessage[]>(queue)
   const editingItemIdRef = useRef<string | null>(editingItemId)
   const retainKeyRef = useRef(retainKey)
+  const storageKeyRef = useRef(storageKey)
   const retainOnUnmountRef = useRef(options.retainOnUnmount)
   useEffect(() => {
     retainOnUnmountRef.current = options.retainOnUnmount
   })
+  useEffect(() => {
+    const prevKey = storageKeyRef.current
+    if (prevKey === storageKey) return
+    storageKeyRef.current = storageKey
+    if (prevKey && queueRef.current.length > 0) {
+      writePersistedQueue(storageKey, queueRef.current)
+      discardPersistedMessageQueue(prevKey)
+      return
+    }
+    if (prevKey) {
+      discardPersistedMessageQueue(prevKey)
+    }
+    if (queueRef.current.length === 0 && storageKey) {
+      const hydrated = readPersistedQueue(storageKey)
+      if (hydrated.length > 0) {
+        queueRef.current = hydrated
+        retainQueue(retainKeyRef.current, hydrated)
+        // eslint-disable-next-line react-hooks/set-state-in-effect -- hydrates persisted queue after storageKey switches
+        setQueue(hydrated)
+      }
+    }
+  }, [storageKey])
   useEffect(() => {
     const key = retainKeyRef.current
     return () => {
@@ -202,6 +312,9 @@ export function useMessageQueue(
       } else {
         retainedQueues.delete(key)
         retainedEditingItemIds.delete(key)
+        if (storageKeyRef.current) {
+          discardPersistedMessageQueue(storageKeyRef.current)
+        }
       }
     }
   }, [])
@@ -212,6 +325,7 @@ export function useMessageQueue(
   const commit = useCallback((next: QueuedMessage[]) => {
     queueRef.current = next
     retainQueue(retainKeyRef.current, next)
+    writePersistedQueue(storageKeyRef.current, next)
     setQueue(next)
   }, [])
 

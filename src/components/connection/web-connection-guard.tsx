@@ -156,7 +156,7 @@ export function WebConnectionGuard() {
               {t("goToLogin")}
             </Button>
           ) : (
-            <Button onClick={() => reconnectWebNow()}>
+            <Button onClick={() => reconnectWebNow({ force: true })}>
               {t("reconnectNow")}
             </Button>
           )}

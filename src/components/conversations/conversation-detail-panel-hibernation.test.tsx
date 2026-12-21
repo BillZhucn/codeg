@@ -294,6 +294,14 @@ vi.mock("@/lib/platform", () => ({
   onTransportReconnect: () => () => {},
 }))
 
+vi.mock("@/lib/transport/web-connection-store", () => ({
+  subscribeWebConnection: () => () => {},
+  getWebConnectionSnapshot: () => "connected",
+  getWebConnectionServerSnapshot: () => "connected",
+  reconnectWebNow: vi.fn(),
+  notifyWebUnauthorized: vi.fn(),
+}))
+
 vi.mock("@/lib/use-export-labels", () => ({
   useExportLabels: () => ({}),
 }))

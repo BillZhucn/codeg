@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest"
 import {
   flushRetryDelayMs,
   isConnectionReady,
+  isTransientNetworkSendError,
   QUEUE_FLUSH_RETRY_BACKOFF_MS,
   shouldQueueDirectSend,
   shouldRejectDuplicateCreate,
@@ -122,5 +123,39 @@ describe("shouldRejectDuplicateCreate", () => {
   it("never single-flights a persisted conversation (it allows concurrent queued sends)", () => {
     expect(shouldRejectDuplicateCreate(true, true)).toBe(false)
     expect(shouldRejectDuplicateCreate(true, false)).toBe(false)
+  })
+})
+
+describe("isTransientNetworkSendError", () => {
+  it("recognizes transient network and timeout failures", () => {
+    expect(isTransientNetworkSendError(new TypeError("Failed to fetch"))).toBe(
+      true
+    )
+    expect(isTransientNetworkSendError(new Error("Load failed"))).toBe(true)
+    expect(
+      isTransientNetworkSendError(
+        new Error("NetworkError when attempting to fetch resource")
+      )
+    ).toBe(true)
+    expect(isTransientNetworkSendError(new Error("Request timed out"))).toBe(
+      true
+    )
+    expect(isTransientNetworkSendError({ code: "network_error" })).toBe(true)
+    expect(isTransientNetworkSendError({ code: "timeout" })).toBe(true)
+  })
+
+  it("returns false for deterministic or empty errors", () => {
+    expect(
+      isTransientNetworkSendError(new Error("413 Payload Too Large"))
+    ).toBe(false)
+    expect(
+      isTransientNetworkSendError({
+        code: "validation_error",
+        message: "Invalid input",
+      })
+    ).toBe(false)
+    expect(isTransientNetworkSendError(null)).toBe(false)
+    expect(isTransientNetworkSendError(undefined)).toBe(false)
+    expect(isTransientNetworkSendError("")).toBe(false)
   })
 })

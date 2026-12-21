@@ -102,3 +102,29 @@ export function shouldRejectDuplicateCreate(
 ): boolean {
   return !hasPersistedId && createPending
 }
+
+const TRANSIENT_NETWORK_ERROR_RE =
+  /failed to fetch|load failed|networkerror|request timed out|network request failed/i
+
+/**
+ * True when a send failure looks like a transient transport/connectivity drop
+ * (mobile handoff, WebKit `Load failed`, fetch timeout, `network_error`) rather
+ * than a deterministic server rejection (413, invalid input, auth). Auto-flushed
+ * queued messages are re-queued at the head on transient network errors so they
+ * retry automatically after reconnect instead of falling out of the queue.
+ */
+export function isTransientNetworkSendError(error: unknown): boolean {
+  if (error instanceof TypeError) return true
+  if (typeof error === "string") {
+    return TRANSIENT_NETWORK_ERROR_RE.test(error)
+  }
+  if (error && typeof error === "object") {
+    const code = (error as { code?: unknown }).code
+    if (code === "network_error" || code === "timeout") return true
+    const message = (error as { message?: unknown }).message
+    if (typeof message === "string") {
+      return TRANSIENT_NETWORK_ERROR_RE.test(message)
+    }
+  }
+  return false
+}

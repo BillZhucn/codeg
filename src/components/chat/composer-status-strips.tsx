@@ -45,6 +45,9 @@ export interface ComposerStatusStripsProps {
   claudeApiRetry: ClaudeApiRetryState | null
   sessionFailures?: SessionFailureRecord[]
   onSessionFailureDismiss?: (ids: string[]) => void
+  /** Immediate non-blocking cue while the web transport reconnects during the
+   *  grace window before the blocking reconnect dialog opens. */
+  webReconnecting?: boolean
 }
 
 export function ComposerStatusStrips({
@@ -52,10 +55,22 @@ export function ComposerStatusStrips({
   claudeApiRetry,
   sessionFailures = NO_FAILURES,
   onSessionFailureDismiss,
+  webReconnecting = false,
 }: ComposerStatusStripsProps) {
+  const tWeb = useTranslations("WebConnection")
   const retryLineText = useRetryLineText(claudeApiRetry)
   return (
     <>
+      {webReconnecting && (
+        <ComposerDockStrip
+          role="status"
+          tone="warning"
+          icon={Loader2}
+          iconClassName="animate-spin"
+          title={tWeb("reconnectingInline")}
+        />
+      )}
+
       {sessionFailures.length > 0 && (
         <SessionFailureBanner
           failures={sessionFailures}

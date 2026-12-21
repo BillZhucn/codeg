@@ -86,6 +86,7 @@ import type {
   ContentBlock,
   ConversationConnectionInfo,
   EventEnvelope,
+  FeedbackItem,
   PlanEntryInfo,
   PermissionOptionInfo,
   PendingQuestionState,
@@ -445,6 +446,13 @@ export interface ConnectionState {
    * could leave a message showing nowhere at all.
    */
   steeredMessageIds: string[]
+  /** Monotonic revision incremented on every fresh `HYDRATE_FROM_SNAPSHOT`,
+   *  paired with the feedback fields below so `useSessionFeedback` reconciles
+   *  stale strips across reconnects without re-fetching redundantly. */
+  snapshotSyncRev?: number
+  snapshotFeedback?: FeedbackItem[]
+  snapshotFeedbackToolAvailable?: boolean
+  snapshotNativeSteeringAvailable?: boolean
   pendingQuestion: PendingQuestion | null
   /** Awaiting-answer multiple-choice `ask_user_question` (the codeg-mcp blocking
    *  tool). Set from a `question_request` event or a snapshot's
@@ -1962,6 +1970,7 @@ export function dropEchoedFailureText(
 /** Shared empty `steeredMessageIds`, so a turn that steers nothing (almost all
  *  of them) keeps a stable reference through `connRenderEqual`. */
 const EMPTY_STEERED_MESSAGE_IDS: string[] = []
+const EMPTY_FEEDBACK_ITEMS: FeedbackItem[] = []
 const EMPTY_DELEGATED_CHILDREN: string[] = []
 const EMPTY_BACKGROUND_TASKS: readonly BackgroundOutstandingTask[] = []
 
@@ -2283,6 +2292,10 @@ function connectionsReducer(
         pendingPermission: null,
         pendingUserMessage: null,
         steeredMessageIds: EMPTY_STEERED_MESSAGE_IDS,
+        snapshotSyncRev: 0,
+        snapshotFeedback: EMPTY_FEEDBACK_ITEMS,
+        snapshotFeedbackToolAvailable: false,
+        snapshotNativeSteeringAvailable: false,
         pendingQuestion: null,
         pendingAskQuestion: null,
         pendingPlanApproval: null,
@@ -2353,6 +2366,10 @@ function connectionsReducer(
         pendingPermission: null,
         pendingUserMessage: null,
         steeredMessageIds: EMPTY_STEERED_MESSAGE_IDS,
+        snapshotSyncRev: 0,
+        snapshotFeedback: EMPTY_FEEDBACK_ITEMS,
+        snapshotFeedbackToolAvailable: false,
+        snapshotNativeSteeringAvailable: false,
         pendingQuestion: null,
         pendingAskQuestion: null,
         pendingPlanApproval: null,
@@ -2430,6 +2447,12 @@ function connectionsReducer(
         current.availableCommands ?? action.patch.availableCommands
       const mergedPromptCapabilities =
         action.patch.promptCapabilities ?? current.promptCapabilities
+      const mergedSnapshotFeedbackToolAvailable =
+        (current.snapshotFeedbackToolAvailable ?? false) ||
+        action.patch.feedbackToolAvailable
+      const mergedSnapshotNativeSteeringAvailable =
+        (current.snapshotNativeSteeringAvailable ?? false) ||
+        action.patch.nativeSteeringAvailable
       // Latched like `selectorsReady`: a turn that ran stays run, however old
       // the snapshot that reports it.
       const mergedHasPrompted = action.patch.hasPrompted || current.hasPrompted
@@ -2502,7 +2525,11 @@ function connectionsReducer(
           mergedHasPrompted === current.hasPrompted &&
           mergedSessionFailures === current.sessionFailures &&
           mergedToolApprovals === current.toolApprovals &&
-          mergedAsyncTasks === current.asyncTasks
+          mergedAsyncTasks === current.asyncTasks &&
+          mergedSnapshotFeedbackToolAvailable ===
+            (current.snapshotFeedbackToolAvailable ?? false) &&
+          mergedSnapshotNativeSteeringAvailable ===
+            (current.snapshotNativeSteeringAvailable ?? false)
         ) {
           return state
         }
@@ -2522,6 +2549,9 @@ function connectionsReducer(
           sessionFailures: mergedSessionFailures,
           toolApprovals: mergedToolApprovals,
           asyncTasks: mergedAsyncTasks,
+          snapshotFeedbackToolAvailable: mergedSnapshotFeedbackToolAvailable,
+          snapshotNativeSteeringAvailable:
+            mergedSnapshotNativeSteeringAvailable,
         })
         return next
       }
@@ -2570,6 +2600,13 @@ function connectionsReducer(
         // whose persisted copy the transcript is already showing gets a strip
         // beside it until the turn ends. Turn-scoped, and visible.
         steeredMessageIds: EMPTY_STEERED_MESSAGE_IDS,
+        snapshotSyncRev: (current.snapshotSyncRev ?? 0) + 1,
+        snapshotFeedback:
+          action.patch.feedback.length > 0
+            ? action.patch.feedback
+            : EMPTY_FEEDBACK_ITEMS,
+        snapshotFeedbackToolAvailable: mergedSnapshotFeedbackToolAvailable,
+        snapshotNativeSteeringAvailable: action.patch.nativeSteeringAvailable,
         pendingPermission: hydratedPendingPermission,
         pendingAskQuestion: action.patch.pendingAskQuestion,
         pendingPlanApproval: action.patch.pendingPlanApproval,

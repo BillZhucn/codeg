@@ -578,4 +578,39 @@ describe("DirectoryBrowser — tilde (~) expansion", () => {
     expect(api.listDirectoryEntries).toHaveBeenCalledWith("/home/me/proj ")
     expect(latestValue).toBe("/home/me/proj ")
   })
+
+  it("expands optimistically while loading and deduplicates concurrent directory loads", async () => {
+    listing.set("/home/me", [dir("slow", "/home/me/slow", true)])
+    let resolveSlow: (entries: DirectoryEntry[]) => void = () => {}
+    api.listDirectoryEntries.mockImplementation((path: string) => {
+      if (path === "/home/me/slow") {
+        return new Promise<DirectoryEntry[]>((resolve) => {
+          resolveSlow = resolve
+        })
+      }
+      return Promise.resolve(listing.get(path) ?? [])
+    })
+
+    render(<Harness />)
+    const row = await screen.findByText("slow")
+    const toggle =
+      row.closest("button")?.querySelector("[role='button']") ?? row
+
+    // First click optimistically expands and starts loading.
+    fireEvent.click(toggle)
+    // Second click collapses while still loading; third click re-expands and
+    // must reuse the in-flight request instead of firing a duplicate load.
+    fireEvent.click(toggle)
+    fireEvent.click(toggle)
+    expect(
+      api.listDirectoryEntries.mock.calls.filter(
+        ([path]) => path === "/home/me/slow"
+      )
+    ).toHaveLength(1)
+
+    await act(async () => {
+      resolveSlow([dir("child", "/home/me/slow/child")])
+    })
+    await screen.findByText("child")
+  })
 })

@@ -108,6 +108,87 @@ export function conversationTreeUpdatedAt(
   return bestIso
 }
 
+function buildSortKeyMaps(
+  list: readonly DbConversationSummary[],
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN
+): { updated: Map<number, number>; created: Map<number, number> } {
+  const updated = new Map<number, number>()
+  const created = new Map<number, number>()
+  for (const conv of list) {
+    updated.set(
+      conv.id,
+      parseTimestamp(conversationTreeUpdatedAt(conv, childrenByParent))
+    )
+    created.set(conv.id, parseTimestamp(conv.created_at))
+  }
+  return { updated, created }
+}
+
+function sortByTimestampDesc(
+  list: DbConversationSummary[],
+  sortMode: SidebarSortMode,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN
+): void {
+  if (list.length <= 1) return
+  const { updated, created } = buildSortKeyMaps(list, childrenByParent)
+  if (sortMode === "updated") {
+    list.sort((left, right) => {
+      const updatedDiff =
+        (updated.get(right.id) ?? 0) - (updated.get(left.id) ?? 0)
+      if (updatedDiff !== 0) return updatedDiff
+      const createdDiff =
+        (created.get(right.id) ?? 0) - (created.get(left.id) ?? 0)
+      if (createdDiff !== 0) return createdDiff
+      return right.id - left.id
+    })
+    return
+  }
+  list.sort((left, right) => {
+    const createdDiff =
+      (created.get(right.id) ?? 0) - (created.get(left.id) ?? 0)
+    if (createdDiff !== 0) return createdDiff
+    const updatedDiff =
+      (updated.get(right.id) ?? 0) - (updated.get(left.id) ?? 0)
+    if (updatedDiff !== 0) return updatedDiff
+    return right.id - left.id
+  })
+}
+
+export interface LocalDayBoundaries {
+  todayStart: number
+  yesterdayStart: number
+  weekdayStarts: readonly { groupId: ActivityGroupId; dayStartMs: number }[]
+  previous7Start: number
+  previous30Start: number
+}
+
+function createDayBoundaries(now: number): LocalDayBoundaries {
+  const today = new Date(now)
+  const year = today.getFullYear()
+  const month = today.getMonth()
+  const date = today.getDate()
+  const dayStart = (daysAgo: number) =>
+    new Date(year, month, date - daysAgo).getTime()
+  const weekdayStarts: { groupId: ActivityGroupId; dayStartMs: number }[] = []
+  for (let daysAgo = 2; daysAgo <= 6; daysAgo += 1) {
+    const boundary = dayStart(daysAgo)
+    weekdayStarts.push({ groupId: `weekday:${boundary}`, dayStartMs: boundary })
+  }
+  return {
+    todayStart: dayStart(0),
+    yesterdayStart: dayStart(1),
+    weekdayStarts,
+    previous7Start: weekdayStarts[4].dayStartMs,
+    previous30Start: dayStart(29),
+  }
+}
+
 export function compareByUpdatedAtDesc(
   left: DbConversationSummary,
   right: DbConversationSummary,
@@ -340,15 +421,8 @@ export function groupByFolderWithReuse(
     else next.set(groupId, [conv])
   }
 
-  const baseComparator =
-    sortMode === "updated" ? compareByUpdatedAtDesc : compareByCreatedAtDesc
-  const comparator =
-    childrenByParent.size > 0
-      ? (left: DbConversationSummary, right: DbConversationSummary) =>
-          baseComparator(left, right, childrenByParent)
-      : baseComparator
   for (const [folderId, list] of next) {
-    list.sort(comparator)
+    sortByTimestampDesc(list, sortMode, childrenByParent)
     const prevList = prev.get(folderId)
     // Replacing an existing key's value mid-iteration is safe (we never add or
     // remove keys here).
@@ -432,11 +506,7 @@ export function selectChatConversationsWithReuse(
     }
     next.push(conv)
   }
-  if (childrenByParent.size > 0) {
-    next.sort((l, r) => compareByUpdatedAtDesc(l, r, childrenByParent))
-  } else {
-    next.sort(compareByUpdatedAtDesc)
-  }
+  sortByTimestampDesc(next, "updated", childrenByParent)
   return arraysShallowEqual(prev, next) ? prev : next
 }
 
@@ -465,6 +535,7 @@ export function classifyRecentConversation(
     childrenLoading?: ReadonlySet<number>
     parentByConversationId?: ReadonlyMap<number, number>
     uncheckedIds?: ReadonlySet<number>
+    boundaries?: LocalDayBoundaries
   }
 ): RecentTimeGroupId {
   if (
@@ -485,17 +556,11 @@ export function classifyRecentConversation(
   )
   const ts = parseTimestamp(effectiveUpdated || conv.created_at)
   if (!ts) return "older"
-  const today = new Date(now)
-  const dayStart = (daysAgo: number) =>
-    new Date(
-      today.getFullYear(),
-      today.getMonth(),
-      today.getDate() - daysAgo
-    ).getTime()
-  if (ts >= dayStart(0)) return "today"
-  if (ts >= dayStart(1)) return "yesterday"
-  if (ts >= dayStart(6)) return "previous7Days"
-  if (ts >= dayStart(29)) return "previous30Days"
+  const boundaries = options?.boundaries ?? createDayBoundaries(now)
+  if (ts >= boundaries.todayStart) return "today"
+  if (ts >= boundaries.yesterdayStart) return "yesterday"
+  if (ts >= boundaries.previous7Start) return "previous7Days"
+  if (ts >= boundaries.previous30Start) return "previous30Days"
   return "older"
 }
 
@@ -588,11 +653,7 @@ export function selectRecentConversationsWithReuse(
     if (filter === "cli" && conv.source !== "cli") continue
     next.push(conv)
   }
-  if (childrenByParent.size > 0) {
-    next.sort((l, r) => compareByUpdatedAtDesc(l, r, childrenByParent))
-  } else {
-    next.sort(compareByUpdatedAtDesc)
-  }
+  sortByTimestampDesc(next, "updated", childrenByParent)
   return arraysShallowEqual(prev, next) ? prev : next
 }
 
@@ -1947,27 +2008,34 @@ export function selectActivityConversationsWithReuse(
     if (!showCompleted && conv.status === "completed" && !priority) continue
     next.push(conv)
   }
-  next.sort((left, right) => {
-    const tierDiff =
-      activityTier(
-        left,
-        attention,
-        childrenByParent,
-        childrenLoading,
-        parentByConversationId,
-        uncheckedIds
-      ) -
-      activityTier(
-        right,
-        attention,
-        childrenByParent,
-        childrenLoading,
-        parentByConversationId,
-        uncheckedIds
+  if (next.length > 1) {
+    const tiers = new Map<number, number>()
+    for (const conv of next) {
+      tiers.set(
+        conv.id,
+        activityTier(
+          conv,
+          attention,
+          childrenByParent,
+          childrenLoading,
+          parentByConversationId,
+          uncheckedIds
+        )
       )
-    if (tierDiff !== 0) return tierDiff
-    return compareByUpdatedAtDesc(left, right, childrenByParent)
-  })
+    }
+    const { updated, created } = buildSortKeyMaps(next, childrenByParent)
+    next.sort((left, right) => {
+      const tierDiff = (tiers.get(left.id) ?? 2) - (tiers.get(right.id) ?? 2)
+      if (tierDiff !== 0) return tierDiff
+      const updatedDiff =
+        (updated.get(right.id) ?? 0) - (updated.get(left.id) ?? 0)
+      if (updatedDiff !== 0) return updatedDiff
+      const createdDiff =
+        (created.get(right.id) ?? 0) - (created.get(left.id) ?? 0)
+      if (createdDiff !== 0) return createdDiff
+      return right.id - left.id
+    })
+  }
   return arraysShallowEqual(prev, next) ? prev : next
 }
 
@@ -1987,7 +2055,8 @@ export function classifyActivityConversation(
   > = EMPTY_CHILDREN,
   childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED,
   parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID,
-  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED,
+  boundaries?: LocalDayBoundaries
 ): { groupId: ActivityGroupId; dayStartMs?: number } {
   if (
     isConversationPriority(
@@ -2004,22 +2073,15 @@ export function classifyActivityConversation(
   const effectiveUpdated = conversationTreeUpdatedAt(conv, childrenByParent)
   const ts = parseTimestamp(effectiveUpdated || conv.created_at)
   if (!ts) return { groupId: "older" }
-  const today = new Date(now)
-  const dayStart = (daysAgo: number) =>
-    new Date(
-      today.getFullYear(),
-      today.getMonth(),
-      today.getDate() - daysAgo
-    ).getTime()
-  if (ts >= dayStart(0)) return { groupId: "today" }
-  if (ts >= dayStart(1)) return { groupId: "yesterday" }
-  for (let daysAgo = 2; daysAgo <= 6; daysAgo += 1) {
-    const boundary = dayStart(daysAgo)
-    if (ts >= boundary) {
-      return { groupId: `weekday:${boundary}`, dayStartMs: boundary }
+  const b = boundaries ?? createDayBoundaries(now)
+  if (ts >= b.todayStart) return { groupId: "today" }
+  if (ts >= b.yesterdayStart) return { groupId: "yesterday" }
+  for (const weekday of b.weekdayStarts) {
+    if (ts >= weekday.dayStartMs) {
+      return weekday
     }
   }
-  if (ts >= dayStart(29)) return { groupId: "previous30Days" }
+  if (ts >= b.previous30Start) return { groupId: "previous30Days" }
   return { groupId: "older" }
 }
 
@@ -2052,22 +2114,8 @@ export function buildActivityRows(args: {
     return [{ kind: "activity-empty" }]
   }
 
-  const today = new Date(currentTime)
-  const weekdayBoundaries: Array<{
-    groupId: ActivityGroupId
-    dayStartMs: number
-  }> = []
-  for (let daysAgo = 2; daysAgo <= 6; daysAgo += 1) {
-    const boundary = new Date(
-      today.getFullYear(),
-      today.getMonth(),
-      today.getDate() - daysAgo
-    ).getTime()
-    weekdayBoundaries.push({
-      groupId: `weekday:${boundary}`,
-      dayStartMs: boundary,
-    })
-  }
+  const boundaries = createDayBoundaries(currentTime)
+  const weekdayBoundaries = boundaries.weekdayStarts
 
   const buckets = new Map<
     ActivityGroupId,
@@ -2081,7 +2129,8 @@ export function buildActivityRows(args: {
       childrenByParent,
       childrenLoading,
       parentByConversationId,
-      uncheckedIds
+      uncheckedIds,
+      boundaries
     )
     const bucket = buckets.get(groupId)
     if (bucket) {
@@ -2589,34 +2638,41 @@ export function buildRows(args: {
       // "进行中") across the ENTIRE reachable Recent list — even if the root's
       // own `updated_at` sits beyond the current page limit — while the
       // remaining slots up to `recentLimit` are filled from the dated run.
-      let shown: readonly DbConversationSummary[]
-      let priorityCount = 0
+      const boundaries = createDayBoundaries(currentTime)
       const classifyOpts = {
         attention,
         childrenByParent,
         childrenLoading,
         parentByConversationId,
         uncheckedIds,
+        boundaries,
       }
+      const groupById = new Map<number, RecentTimeGroupId>()
+      let shown: readonly DbConversationSummary[]
+      let priorityCount = 0
       if (recentLimit == null) {
         shown = recentConversations
         for (const conv of shown) {
-          if (
-            classifyRecentConversation(conv, currentTime, classifyOpts) ===
-            "priorities"
-          ) {
-            priorityCount += 1
-          }
+          const gid = classifyRecentConversation(
+            conv,
+            currentTime,
+            classifyOpts
+          )
+          groupById.set(conv.id, gid)
+          if (gid === "priorities") priorityCount += 1
         }
       } else {
         const cap = Math.max(0, recentLimit)
         const priorityItems: DbConversationSummary[] = []
         const datedItems: DbConversationSummary[] = []
         for (const conv of recentConversations) {
-          if (
-            classifyRecentConversation(conv, currentTime, classifyOpts) ===
-            "priorities"
-          ) {
+          const gid = classifyRecentConversation(
+            conv,
+            currentTime,
+            classifyOpts
+          )
+          groupById.set(conv.id, gid)
+          if (gid === "priorities") {
             priorityItems.push(conv)
           } else {
             datedItems.push(conv)
@@ -2637,7 +2693,9 @@ export function buildRows(args: {
 
       const buckets = new Map<RecentTimeGroupId, DbConversationSummary[]>()
       for (const conv of shown) {
-        const gid = classifyRecentConversation(conv, currentTime, classifyOpts)
+        const gid =
+          groupById.get(conv.id) ??
+          classifyRecentConversation(conv, currentTime, classifyOpts)
         const bucket = buckets.get(gid)
         if (bucket) bucket.push(conv)
         else buckets.set(gid, [conv])
