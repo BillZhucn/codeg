@@ -48,6 +48,14 @@ const MAX_LIMIT: usize = 50;
 const MAX_ON_DEMAND_CANDIDATES: usize = 120;
 /// Soft wall-clock budget for Tier 2 on-demand transcript scanning.
 const ON_DEMAND_TIME_BUDGET: Duration = Duration::from_secs(2);
+/// Maximum conversations scanned per Tier 1 short-term (< 3 chars) lookup.
+const MAX_TIER1_SHORT_SCAN_CONVS: usize = 500;
+/// Maximum indexed documents body-fetched per Tier 1 short-Unicode lookup.
+const MAX_TIER1_UNICODE_SCAN_DOCS: usize = 4_000;
+/// Soft wall-clock budget per Tier 1 short-term (< 3 chars) lookup.
+const TIER1_SHORT_SCAN_BUDGET: Duration = Duration::from_secs(1);
+/// Conversations batched per SQL `LIKE` query during short Tier 1 scans.
+const SHORT_LIKE_CONV_BATCH: usize = 32;
 /// Number of conversations parsed concurrently per batch during Tier 2.
 const PARSE_CONCURRENCY: usize = 4;
 /// Per-turn character limit stored in the in-memory text cache.
@@ -541,44 +549,203 @@ fn push_tier1_common_filters(
     }
 }
 
+type TurnMatchesMap = HashMap<i32, HashMap<String, (DateTime<Utc>, i32)>>;
+
+#[derive(Clone, Copy)]
+struct Tier1ScanLimits {
+    max_short_convs: usize,
+    max_unicode_docs: usize,
+    short_budget: Duration,
+}
+
+impl Default for Tier1ScanLimits {
+    fn default() -> Self {
+        Self {
+            max_short_convs: MAX_TIER1_SHORT_SCAN_CONVS,
+            max_unicode_docs: MAX_TIER1_UNICODE_SCAN_DOCS,
+            short_budget: TIER1_SHORT_SCAN_BUDGET,
+        }
+    }
+}
+
+struct Tier1Filter<'a> {
+    fresh_indexed_ids: &'a HashSet<i32>,
+    folder_ids: Option<&'a [i32]>,
+    agent_type: Option<AgentType>,
+    include_children: bool,
+}
+
+/// True when a term contains non-ASCII characters whose case changes under
+/// Unicode folding (e.g. `öl`, `ß`, `İ`), so SQLite's ASCII-only `LIKE` cannot
+/// match them identically to Tier 2's `FoldedText`. Caseless scripts (CJK)
+/// stay on fast SQL `LIKE`.
+fn needs_unicode_case_fold(term: &str) -> bool {
+    term.chars().any(|ch| {
+        !ch.is_ascii()
+            && (!ch.to_lowercase().eq(std::iter::once(ch))
+                || !ch.to_uppercase().eq(std::iter::once(ch)))
+    })
+}
+
+fn nth_conv_updated_at(
+    matched_convs: &HashMap<i32, DateTime<Utc>>,
+    limit: usize,
+) -> Option<DateTime<Utc>> {
+    if matched_convs.len() < limit {
+        return None;
+    }
+    let mut timestamps: Vec<DateTime<Utc>> = matched_convs.values().copied().collect();
+    timestamps.sort_unstable_by(|a, b| b.cmp(a));
+    timestamps.get(limit - 1).copied()
+}
+
+fn record_matched_conv(
+    matched_convs: &mut HashMap<i32, DateTime<Utc>>,
+    prev_matched: Option<&TurnMatchesMap>,
+    row: &TermHistoryMatch,
+    conv_ts: DateTime<Utc>,
+) {
+    let matches_prev = prev_matched.is_none_or(|prev| {
+        prev.get(&row.ref_id)
+            .is_some_and(|turns| turns.contains_key(base_turn_part(&row.part)))
+    });
+    if matches_prev {
+        matched_convs.entry(row.ref_id).or_insert(conv_ts);
+    }
+}
+
 async fn query_tier1_short_unicode_matches(
     conn: &sea_orm::DatabaseConnection,
     term: &str,
-    fresh_indexed_ids: &HashSet<i32>,
-    folder_ids: Option<&[i32]>,
-    agent_type: Option<AgentType>,
-    include_children: bool,
-    restrict_ref_ids: Option<&[i32]>,
-) -> Vec<TermHistoryMatch> {
-    const PAGE_SIZE: i64 = 500;
+    target_convs: &[(i32, DateTime<Utc>)],
+    prev_matched: Option<&TurnMatchesMap>,
+    early_stop_limit: Option<usize>,
+    limits: Tier1ScanLimits,
+) -> (Vec<TermHistoryMatch>, Option<DateTime<Utc>>) {
     let needle = fold_term(term);
-    if needle.is_empty() {
-        return Vec::new();
+    if needle.is_empty() || target_convs.is_empty() {
+        return (Vec::new(), None);
     }
 
+    let deadline = Instant::now() + limits.short_budget;
     let mut out = Vec::new();
-    let mut last_doc_id = 0i32;
-    loop {
-        let mut values: Vec<Value> = vec![last_doc_id.into()];
-        let mut where_clause = "WHERE d.id > ?".to_string();
-        push_tier1_common_filters(
-            &mut where_clause,
-            &mut values,
-            folder_ids,
-            agent_type,
-            include_children,
-            restrict_ref_ids,
-        );
-        values.push(PAGE_SIZE.into());
-        let sql = format!(
-            "SELECT d.id AS doc_id, d.ref_id, d.part, d.at, d.body \
-             FROM personal_agent_history_doc d \
-             JOIN conversation c ON c.id = d.ref_id \
-             {where_clause} \
-             ORDER BY d.id ASC \
-             LIMIT ?"
-        );
+    let mut matched_convs: HashMap<i32, DateTime<Utc>> = HashMap::new();
+    let mut convs_scanned = 0usize;
+    let mut docs_scanned = 0usize;
+    let mut stopped_at: Option<DateTime<Utc>> = None;
+
+    for &(conv_id, conv_ts) in target_convs {
+        if early_stop_limit
+            .and_then(|lim| nth_conv_updated_at(&matched_convs, lim))
+            .is_some_and(|ts| conv_ts < ts)
+        {
+            break;
+        }
+        if convs_scanned >= limits.max_short_convs
+            || docs_scanned >= limits.max_unicode_docs
+            || Instant::now() >= deadline
+        {
+            stopped_at = Some(conv_ts);
+            break;
+        }
+
+        let remaining_docs = limits.max_unicode_docs - docs_scanned;
+        let fetch_limit = (remaining_docs + 1) as i64;
+        let sql = "SELECT d.id AS doc_id, d.ref_id, d.part, d.at, d.body \
+                   FROM personal_agent_history_doc d \
+                   WHERE d.source = 'session' AND d.ref_id = ? AND d.role != 'title' \
+                   ORDER BY d.at DESC, d.id DESC \
+                   LIMIT ?";
         let page = TermHistoryMatchWithBody::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            sql,
+            vec![conv_id.into(), fetch_limit.into()],
+        ))
+        .all(conn)
+        .await
+        .unwrap_or_default();
+
+        let hit_doc_cap = page.len() > remaining_docs;
+        let slice_len = page.len().min(remaining_docs);
+        for row in page.into_iter().take(slice_len) {
+            if FoldedText::new(&row.body).contains(&needle) {
+                let matched = TermHistoryMatch {
+                    doc_id: row.doc_id,
+                    ref_id: row.ref_id,
+                    part: row.part,
+                    at: row.at,
+                };
+                record_matched_conv(&mut matched_convs, prev_matched, &matched, conv_ts);
+                out.push(matched);
+            }
+        }
+        docs_scanned += slice_len;
+        convs_scanned += 1;
+        if hit_doc_cap {
+            stopped_at = Some(conv_ts);
+            break;
+        }
+    }
+
+    (out, stopped_at)
+}
+
+async fn query_tier1_short_like_matches(
+    conn: &sea_orm::DatabaseConnection,
+    term: &str,
+    target_convs: &[(i32, DateTime<Utc>)],
+    prev_matched: Option<&TurnMatchesMap>,
+    early_stop_limit: Option<usize>,
+    limits: Tier1ScanLimits,
+) -> (Vec<TermHistoryMatch>, Option<DateTime<Utc>>) {
+    if target_convs.is_empty() {
+        return (Vec::new(), None);
+    }
+
+    let deadline = Instant::now() + limits.short_budget;
+    let like_pattern = escape_like_term(term);
+    let mut out = Vec::new();
+    let mut matched_convs: HashMap<i32, DateTime<Utc>> = HashMap::new();
+    let mut convs_scanned = 0usize;
+    let mut stopped_at: Option<DateTime<Utc>> = None;
+
+    for batch in target_convs.chunks(SHORT_LIKE_CONV_BATCH) {
+        if early_stop_limit
+            .and_then(|lim| nth_conv_updated_at(&matched_convs, lim))
+            .is_some_and(|ts| batch[0].1 < ts)
+        {
+            break;
+        }
+        if convs_scanned >= limits.max_short_convs || Instant::now() >= deadline {
+            stopped_at = Some(batch[0].1);
+            break;
+        }
+
+        let remaining_convs = limits.max_short_convs - convs_scanned;
+        let take_n = batch.len().min(remaining_convs);
+        let active_batch = &batch[..take_n];
+        let next_unscanned_ts = (take_n < batch.len()).then(|| batch[take_n].1);
+
+        let mut values: Vec<Value> = Vec::with_capacity(take_n + 1);
+        let mut conv_ts_by_id: HashMap<i32, DateTime<Utc>> = HashMap::with_capacity(take_n);
+        let mut placeholders = String::new();
+        for (idx, &(conv_id, conv_ts)) in active_batch.iter().enumerate() {
+            if idx > 0 {
+                placeholders.push_str(", ");
+            }
+            placeholders.push('?');
+            values.push(conv_id.into());
+            conv_ts_by_id.insert(conv_id, conv_ts);
+        }
+        values.push(like_pattern.clone().into());
+
+        let sql = format!(
+            "SELECT d.id AS doc_id, d.ref_id, d.part, d.at \
+             FROM personal_agent_history_doc d \
+             WHERE d.source = 'session' AND d.ref_id IN ({placeholders}) AND d.role != 'title' \
+               AND d.body LIKE ? ESCAPE '\\'"
+        );
+        let rows = TermHistoryMatch::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             sql,
             values,
@@ -586,80 +753,43 @@ async fn query_tier1_short_unicode_matches(
         .all(conn)
         .await
         .unwrap_or_default();
-        let fetched = page.len() as i64;
-        if fetched == 0 {
-            break;
-        }
-        for row in page {
-            last_doc_id = row.doc_id;
-            if !fresh_indexed_ids.contains(&row.ref_id) {
-                continue;
+
+        for row in rows {
+            if let Some(&conv_ts) = conv_ts_by_id.get(&row.ref_id) {
+                record_matched_conv(&mut matched_convs, prev_matched, &row, conv_ts);
             }
-            if FoldedText::new(&row.body).contains(&needle) {
-                out.push(TermHistoryMatch {
-                    doc_id: row.doc_id,
-                    ref_id: row.ref_id,
-                    part: row.part,
-                    at: row.at,
-                });
-            }
+            out.push(row);
         }
-        if fetched < PAGE_SIZE {
+        convs_scanned += take_n;
+        if let Some(next_ts) = next_unscanned_ts {
+            let cutoff_satisfied = early_stop_limit
+                .and_then(|lim| nth_conv_updated_at(&matched_convs, lim))
+                .is_some_and(|ts| next_ts < ts);
+            if !cutoff_satisfied {
+                stopped_at = Some(next_ts);
+            }
             break;
         }
     }
-    out
+
+    (out, stopped_at)
 }
 
-async fn query_tier1_term_matches(
+async fn query_tier1_fts_matches(
     conn: &sea_orm::DatabaseConnection,
     term: &str,
-    fresh_indexed_ids: &HashSet<i32>,
-    folder_ids: Option<&[i32]>,
-    agent_type: Option<AgentType>,
-    include_children: bool,
+    filter: &Tier1Filter<'_>,
     restrict_ref_ids: Option<&[i32]>,
 ) -> Vec<TermHistoryMatch> {
-    if term.chars().count() < 3 && !term.is_ascii() {
-        // SQLite's default LIKE folds only ASCII case; match short non-ASCII
-        // terms with `FoldedText` in paged scans for parity with Tier 2.
-        return query_tier1_short_unicode_matches(
-            conn,
-            term,
-            fresh_indexed_ids,
-            folder_ids,
-            agent_type,
-            include_children,
-            restrict_ref_ids,
-        )
-        .await;
-    }
-
-    let mut values: Vec<Value> = Vec::new();
-    let (from_clause, mut where_clause) = if term.chars().count() >= 3 {
-        let expr = format!("\"{}\"", term.replace('"', "\"\""));
-        values.push(expr.into());
-        (
-            "FROM personal_agent_history_fts \
-             JOIN personal_agent_history_doc d ON d.id = personal_agent_history_fts.rowid \
-             JOIN conversation c ON c.id = d.ref_id",
-            "WHERE personal_agent_history_fts MATCH ?".to_string(),
-        )
-    } else {
-        values.push(escape_like_term(term).into());
-        (
-            "FROM personal_agent_history_doc d \
-             JOIN conversation c ON c.id = d.ref_id",
-            "WHERE d.body LIKE ? ESCAPE '\\'".to_string(),
-        )
-    };
-
+    let expr = format!("\"{}\"", term.replace('"', "\"\""));
+    let mut values: Vec<Value> = vec![expr.into()];
+    let mut where_clause = "WHERE personal_agent_history_fts MATCH ?".to_string();
     push_tier1_common_filters(
         &mut where_clause,
         &mut values,
-        folder_ids,
-        agent_type,
-        include_children,
+        filter.folder_ids,
+        filter.agent_type,
+        filter.include_children,
         restrict_ref_ids,
     );
 
@@ -667,7 +797,11 @@ async fn query_tier1_term_matches(
     // docs, or chatty conversations cannot crowd out eligible fresh-indexed
     // matches.
     let sql = format!(
-        "SELECT d.id AS doc_id, d.ref_id, d.part, d.at {from_clause} {where_clause}"
+        "SELECT d.id AS doc_id, d.ref_id, d.part, d.at \
+         FROM personal_agent_history_fts \
+         JOIN personal_agent_history_doc d ON d.id = personal_agent_history_fts.rowid \
+         JOIN conversation c ON c.id = d.ref_id \
+         {where_clause}"
     );
     TermHistoryMatch::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Sqlite,
@@ -682,51 +816,90 @@ async fn query_tier1_term_matches(
 async fn query_tier1_matches(
     conn: &sea_orm::DatabaseConnection,
     terms: &[String],
-    fresh_indexed_ids: &HashSet<i32>,
-    folder_ids: Option<&[i32]>,
-    agent_type: Option<AgentType>,
-    include_children: bool,
-) -> Vec<GroupedHistoryMatch> {
-    if terms.is_empty() || fresh_indexed_ids.is_empty() {
-        return Vec::new();
+    fresh_ordered: &[(i32, DateTime<Utc>)],
+    filter: &Tier1Filter<'_>,
+    limits: Tier1ScanLimits,
+    result_limit: usize,
+) -> (Vec<GroupedHistoryMatch>, Option<DateTime<Utc>>) {
+    if terms.is_empty() || fresh_ordered.is_empty() {
+        return (Vec::new(), None);
     }
 
-    // Order FTS-eligible terms (>= 3 chars) before ASCII short LIKE terms and
-    // short non-ASCII FoldedText scans so cheap indexed terms narrow first.
+    // Order FTS-eligible terms (>= 3 chars) before short SQL LIKE terms
+    // (ASCII and caseless scripts like CJK) and cased short-Unicode
+    // FoldedText scans so cheap indexed lookups narrow first.
     let mut ordered_terms: Vec<&str> = terms.iter().map(String::as_str).collect();
     ordered_terms.sort_by_key(|t| {
         if t.chars().count() >= 3 {
             0usize
-        } else if t.is_ascii() {
+        } else if !needs_unicode_case_fold(t) {
             1usize
         } else {
             2usize
         }
     });
 
+    let total_terms = ordered_terms.len();
+    let mut stopped_at: Option<DateTime<Utc>> = None;
+
     // Map `ref_id -> (base_turn_part -> newest (at, doc_id))` across chunks of
     // the same turn so terms separated by >4,000 chars still match after
     // `personal_agent::history::split`.
-    let mut matched: HashMap<i32, HashMap<String, (DateTime<Utc>, i32)>> = HashMap::new();
+    let mut matched: TurnMatchesMap = HashMap::new();
     for (idx, term) in ordered_terms.into_iter().enumerate() {
-        let restrict_ids: Option<Vec<i32>> = if idx > 0 && matched.len() <= 500 {
-            Some(matched.keys().copied().collect())
+        let early_stop_limit = (idx + 1 == total_terms).then_some(result_limit);
+        let (rows, term_stopped) = if term.chars().count() >= 3 {
+            let restrict_ids: Option<Vec<i32>> = if idx > 0 && matched.len() <= 500 {
+                Some(matched.keys().copied().collect())
+            } else {
+                None
+            };
+            (
+                query_tier1_fts_matches(conn, term, filter, restrict_ids.as_deref()).await,
+                None,
+            )
         } else {
-            None
+            let narrowed: Vec<(i32, DateTime<Utc>)>;
+            let targets: &[(i32, DateTime<Utc>)] = if idx == 0 {
+                fresh_ordered
+            } else {
+                narrowed = fresh_ordered
+                    .iter()
+                    .copied()
+                    .filter(|(id, _)| matched.contains_key(id))
+                    .collect();
+                &narrowed
+            };
+            let prev = (idx > 0).then_some(&matched);
+            if needs_unicode_case_fold(term) {
+                query_tier1_short_unicode_matches(
+                    conn,
+                    term,
+                    targets,
+                    prev,
+                    early_stop_limit,
+                    limits,
+                )
+                .await
+            } else {
+                query_tier1_short_like_matches(
+                    conn,
+                    term,
+                    targets,
+                    prev,
+                    early_stop_limit,
+                    limits,
+                )
+                .await
+            }
         };
-        let rows = query_tier1_term_matches(
-            conn,
-            term,
-            fresh_indexed_ids,
-            folder_ids,
-            agent_type,
-            include_children,
-            restrict_ids.as_deref(),
-        )
-        .await;
+        stopped_at = match (stopped_at, term_stopped) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         if idx == 0 {
             for row in rows {
-                if !fresh_indexed_ids.contains(&row.ref_id) {
+                if !filter.fresh_indexed_ids.contains(&row.ref_id) {
                     continue;
                 }
                 let turn_key = base_turn_part(&row.part);
@@ -741,7 +914,7 @@ async fn query_tier1_matches(
                 }
             }
         } else {
-            let mut next: HashMap<i32, HashMap<String, (DateTime<Utc>, i32)>> = HashMap::new();
+            let mut next: TurnMatchesMap = HashMap::new();
             for row in rows {
                 let Some(prev_turns) = matched.get(&row.ref_id) else {
                     continue;
@@ -763,11 +936,11 @@ async fn query_tier1_matches(
             matched = next;
         }
         if matched.is_empty() {
-            return Vec::new();
+            return (Vec::new(), stopped_at);
         }
     }
 
-    matched
+    let grouped = matched
         .into_iter()
         .filter_map(|(ref_id, turns)| {
             let match_count = u32::try_from(turns.len()).unwrap_or(u32::MAX);
@@ -778,7 +951,8 @@ async fn query_tier1_matches(
                 match_count,
             })
         })
-        .collect()
+        .collect();
+    (grouped, stopped_at)
 }
 
 struct PendingHit {
@@ -805,6 +979,14 @@ fn nth_hit_updated_at(hits: &[PendingHit], limit: usize) -> Option<DateTime<Utc>
 pub(crate) async fn search_conversation_contents_core(
     conn: &sea_orm::DatabaseConnection,
     options: SearchConversationContentsOptions,
+) -> Result<ConversationContentSearchResult, AppCommandError> {
+    search_conversation_contents_with_limits(conn, options, Tier1ScanLimits::default()).await
+}
+
+async fn search_conversation_contents_with_limits(
+    conn: &sea_orm::DatabaseConnection,
+    options: SearchConversationContentsOptions,
+    tier1_limits: Tier1ScanLimits,
 ) -> Result<ConversationContentSearchResult, AppCommandError> {
     let terms = query_terms(&options.query);
     if terms.is_empty() {
@@ -852,23 +1034,33 @@ pub(crate) async fn search_conversation_contents_core(
         .filter_map(|row| Some((row.ref_id, row.at?)))
         .collect();
 
-    let fresh_indexed_ids: HashSet<i32> = candidates
+    let mut fresh_ordered: Vec<(i32, DateTime<Utc>)> = candidates
         .iter()
         .filter(|c| stamped.get(&c.id) == Some(&c.updated_at))
-        .map(|c| c.id)
+        .map(|c| (c.id, c.updated_at))
         .collect();
+    fresh_ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let fresh_indexed_ids: HashSet<i32> = fresh_ordered.iter().map(|&(id, _)| id).collect();
 
     let mut tier1_hits: HashMap<i32, PendingHit> = HashMap::new();
+    let mut tier1_stopped_at: Option<DateTime<Utc>> = None;
     if !fresh_indexed_ids.is_empty() {
-        let mut grouped = query_tier1_matches(
+        let tier1_filter = Tier1Filter {
+            fresh_indexed_ids: &fresh_indexed_ids,
+            folder_ids: options.folder_ids.as_deref(),
+            agent_type: options.agent_type,
+            include_children: options.include_children,
+        };
+        let (mut grouped, stopped) = query_tier1_matches(
             conn,
             &terms,
-            &fresh_indexed_ids,
-            options.folder_ids.as_deref(),
-            options.agent_type,
-            options.include_children,
+            &fresh_ordered,
+            &tier1_filter,
+            tier1_limits,
+            limit,
         )
         .await;
+        tier1_stopped_at = stopped;
         grouped.retain(|row| summary_by_id.contains_key(&row.ref_id));
         grouped.sort_by(|a, b| {
             let a_ts = summary_by_id.get(&a.ref_id).map(|s| s.updated_at);
@@ -1026,6 +1218,13 @@ pub(crate) async fn search_conversation_contents_core(
         if deadline_omitted_qualifying || cap_omitted_qualifying {
             truncated = true;
         }
+    }
+
+    let final_cutoff = nth_hit_updated_at(&combined, limit);
+    let tier1_omitted_qualifying = tier1_stopped_at
+        .is_some_and(|next_ts| final_cutoff.is_none_or(|ts| next_ts >= ts));
+    if tier1_omitted_qualifying {
+        truncated = true;
     }
 
     // Resolve parent titles: reuse `summary_by_id` first, then batch-fetch any
@@ -1787,5 +1986,173 @@ mod tests {
                 res.hits[0].excerpt
             );
         }
+    }
+
+    #[test]
+    fn needs_unicode_case_fold_distinguishes_caseless_cjk_from_cased_unicode() {
+        for caseless in ["go", "搜索", "中A"] {
+            assert!(
+                !needs_unicode_case_fold(caseless),
+                "expected {caseless:?} to use SQL LIKE"
+            );
+        }
+        for cased in ["öl", "ß", "İ"] {
+            assert!(
+                needs_unicode_case_fold(cased),
+                "expected {cased:?} to use FoldedText"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tier1_short_unicode_scan_bounds_work_and_reports_truncation() {
+        use sea_orm::sea_query::Expr;
+
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let folder = folder_service::add_folder(conn, "/tmp/search-unicode-bound")
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let mut convs = Vec::new();
+        for idx in 1..=4 {
+            let conv = conversation_service::create(
+                conn,
+                folder.id,
+                AgentType::Codex,
+                Some(format!("Conv {idx}")),
+                Some(format!("ext-ubound-{idx}")),
+            )
+            .await
+            .unwrap();
+            let ts = now - chrono::Duration::hours(5 - idx);
+            conversation::Entity::update_many()
+                .col_expr(conversation::Column::UpdatedAt, Expr::value(ts))
+                .filter(conversation::Column::Id.eq(conv.id))
+                .exec(conn)
+                .await
+                .unwrap();
+            let body = if idx == 1 {
+                "Ölwechsel im ältesten Gespräch"
+            } else {
+                "Keine Übereinstimmung hier"
+            };
+            replace_session(
+                conn,
+                conv.id,
+                ts,
+                vec![NewDoc {
+                    source: SESSION,
+                    ref_id: conv.id,
+                    part: "0:t0".into(),
+                    role: "assistant",
+                    bot_id: None,
+                    peer_bot_id: None,
+                    folder_id: Some(folder.id),
+                    agent_type: Some("codex".into()),
+                    title: Some(format!("Conv {idx}")),
+                    body: body.into(),
+                    weight: 1,
+                    at: ts,
+                    row_id: None,
+                    conversation_id: Some(conv.id),
+                }],
+            )
+            .await
+            .unwrap();
+            convs.push((conv.id, ts));
+        }
+
+        let by_conv_cap = search_conversation_contents_with_limits(
+            conn,
+            SearchConversationContentsOptions {
+                query: "öl".into(),
+                folder_ids: Some(vec![folder.id]),
+                include_children: true,
+                ..Default::default()
+            },
+            Tier1ScanLimits {
+                max_short_convs: 2,
+                max_unicode_docs: 100,
+                short_budget: Duration::from_secs(5),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(by_conv_cap.hits.is_empty());
+        assert!(by_conv_cap.truncated);
+
+        let by_doc_cap = search_conversation_contents_with_limits(
+            conn,
+            SearchConversationContentsOptions {
+                query: "öl".into(),
+                folder_ids: Some(vec![folder.id]),
+                include_children: true,
+                ..Default::default()
+            },
+            Tier1ScanLimits {
+                max_short_convs: 100,
+                max_unicode_docs: 2,
+                short_budget: Duration::from_secs(5),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(by_doc_cap.hits.is_empty());
+        assert!(by_doc_cap.truncated);
+
+        // Once the newest conversation matches and satisfies `limit = 1`, the
+        // scan stops cleanly without reporting truncation.
+        let (newest_id, newest_ts) = convs[3];
+        replace_session(
+            conn,
+            newest_id,
+            newest_ts,
+            vec![NewDoc {
+                source: SESSION,
+                ref_id: newest_id,
+                part: "0:t0".into(),
+                role: "assistant",
+                bot_id: None,
+                peer_bot_id: None,
+                folder_id: Some(folder.id),
+                agent_type: Some("codex".into()),
+                title: Some("Conv 4".into()),
+                body: "Ölwechsel im neuesten Gespräch".into(),
+                weight: 1,
+                at: newest_ts,
+                row_id: None,
+                conversation_id: Some(newest_id),
+            }],
+        )
+        .await
+        .unwrap();
+
+        let satisfied = search_conversation_contents_with_limits(
+            conn,
+            SearchConversationContentsOptions {
+                query: "öl".into(),
+                folder_ids: Some(vec![folder.id]),
+                include_children: true,
+                limit: Some(1),
+                ..Default::default()
+            },
+            Tier1ScanLimits {
+                max_short_convs: 2,
+                max_unicode_docs: 2,
+                short_budget: Duration::from_secs(5),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!satisfied.truncated);
+        assert_eq!(
+            satisfied
+                .hits
+                .iter()
+                .map(|h| h.conversation.id)
+                .collect::<Vec<_>>(),
+            vec![newest_id]
+        );
     }
 }
