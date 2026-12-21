@@ -243,12 +243,13 @@ describe("AcpAgentSettings — local Claude Code CLI reuse & updates", () => {
     )
     expect(pathInput).toHaveValue(DETECTED_PATH)
 
-    // Clearing the path keeps the input mounted so users can paste a new path.
+    // Clearing the path keeps the input mounted and typing spaces is preserved.
+    const spacedPath = "C:\\Program Files\\Claude Code\\claude.exe"
     await user.clear(pathInput)
     expect(pathInput).toBeVisible()
     expect(pathInput).toHaveValue("")
-    await user.type(pathInput, DETECTED_PATH)
-    expect(pathInput).toHaveValue(DETECTED_PATH)
+    await user.type(pathInput, spacedPath)
+    expect(pathInput).toHaveValue(spacedPath)
 
     await user.click(
       screen.getByRole("button", { name: "Save environment variables" })
@@ -257,7 +258,7 @@ describe("AcpAgentSettings — local Claude Code CLI reuse & updates", () => {
       expect(acpUpdateAgentEnv).toHaveBeenCalledWith("claude_code", {
         enabled: true,
         env: expect.objectContaining({
-          CLAUDE_CODE_EXECUTABLE: DETECTED_PATH,
+          CLAUDE_CODE_EXECUTABLE: spacedPath,
         }),
         binding: null,
       })

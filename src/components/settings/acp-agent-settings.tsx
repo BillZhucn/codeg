@@ -5435,8 +5435,11 @@ export function AcpAgentSettings() {
     error: string | null
   }>({ status: null, loading: false, error: null })
   const [updatingClaudeLocalCli, setUpdatingClaudeLocalCli] = useState(false)
-  const [claudeLocalCliEditingEmpty, setClaudeLocalCliEditingEmpty] =
-    useState(false)
+  // Raw text while #claude-local-cli-path is being edited, so trailing spaces
+  // and temporary empty values are not stripped mid-keystroke by trim().
+  const [claudeLocalCliDraftInput, setClaudeLocalCliDraftInput] = useState<
+    string | null
+  >(null)
   const [pluginModalOpen, setPluginModalOpen] = useState(false)
   const [pluginModalAgent, setPluginModalAgent] = useState<AgentType | null>(
     null
@@ -5829,7 +5832,7 @@ export function AcpAgentSettings() {
   const isClaudeAgentSelected = selectedAgent?.agent_type === "claude_code"
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- reset paired with visit-scoped fetch below
-    setClaudeLocalCliEditingEmpty(false)
+    setClaudeLocalCliDraftInput(null)
     if (!isClaudeAgentSelected) {
       setClaudeLocalCliState({ status: null, loading: false, error: null })
       return
@@ -9632,7 +9635,9 @@ export function AcpAgentSettings() {
                       )
                       const cliEnabled = draftCliPath.length > 0
                       const cliExpanded =
-                        cliEnabled || claudeLocalCliEditingEmpty
+                        cliEnabled || claudeLocalCliDraftInput !== null
+                      const cliInputValue =
+                        claudeLocalCliDraftInput ?? draftCliPath
                       const savedCliPath = findEnvValueCaseInsensitive(
                         selectedAgent.env ?? {},
                         CLAUDE_LOCAL_CLI_ENV
@@ -9660,7 +9665,7 @@ export function AcpAgentSettings() {
                               id="claude-use-local-cli"
                               checked={cliExpanded}
                               onCheckedChange={(checked) => {
-                                setClaudeLocalCliEditingEmpty(false)
+                                setClaudeLocalCliDraftInput(null)
                                 updateSelectedDraft((current) => ({
                                   ...current,
                                   envText: setClaudeLocalCliExecutable(
@@ -9791,8 +9796,11 @@ export function AcpAgentSettings() {
                                         type="button"
                                         variant="ghost"
                                         size="xs"
+                                        onMouseDown={(event) => {
+                                          event.preventDefault()
+                                        }}
                                         onClick={() => {
-                                          setClaudeLocalCliEditingEmpty(false)
+                                          setClaudeLocalCliDraftInput(null)
                                           updateSelectedDraft((current) => ({
                                             ...current,
                                             envText:
@@ -9809,17 +9817,30 @@ export function AcpAgentSettings() {
                                 </div>
                                 <Input
                                   id="claude-local-cli-path"
-                                  value={draftCliPath}
+                                  value={cliInputValue}
                                   onChange={(event) => {
                                     const nextPath = event.target.value
-                                    setClaudeLocalCliEditingEmpty(
-                                      nextPath.trim().length === 0
-                                    )
+                                    setClaudeLocalCliDraftInput(nextPath)
                                     updateSelectedDraft((current) => ({
                                       ...current,
                                       envText: setClaudeLocalCliExecutable(
                                         current.envText,
                                         nextPath
+                                      ),
+                                    }))
+                                  }}
+                                  onBlur={() => {
+                                    if (claudeLocalCliDraftInput === null) {
+                                      return
+                                    }
+                                    const normalized =
+                                      claudeLocalCliDraftInput.trim()
+                                    setClaudeLocalCliDraftInput(null)
+                                    updateSelectedDraft((current) => ({
+                                      ...current,
+                                      envText: setClaudeLocalCliExecutable(
+                                        current.envText,
+                                        normalized || undefined
                                       ),
                                     }))
                                   }}
