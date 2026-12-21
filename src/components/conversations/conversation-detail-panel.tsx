@@ -1044,6 +1044,8 @@ const ConversationTabView = memo(function ConversationTabView({
     // Survive a remount of this view while its tab stays open (768px layout
     // swap, split reparent, workbench route): queued messages are kept per tab.
     retainKey: tabId,
+    // useMessageQueue automatically namespaces persisted keys by active backend
+    // (`local` vs `remote-<id>:<baseUrl>`) so shared-origin windows never mix.
     storageKey:
       dbConversationId != null ? `conv:${dbConversationId}` : `tab:${tabId}`,
     retainOnUnmount: () =>

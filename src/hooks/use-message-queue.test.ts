@@ -8,6 +8,16 @@ import {
 } from "./use-message-queue"
 import type { PromptDraft } from "@/lib/types"
 
+const mockTransportState = vi.hoisted(() => ({
+  remoteId: null as number | null,
+  serverBaseUrl: "http://localhost:3000",
+}))
+
+vi.mock("@/lib/transport", () => ({
+  getActiveRemoteConnectionId: () => mockTransportState.remoteId,
+  getServerBaseUrl: () => mockTransportState.serverBaseUrl,
+}))
+
 function draft(text: string): PromptDraft {
   return { blocks: [{ type: "text", text }], displayText: text }
 }
@@ -241,8 +251,12 @@ describe("useMessageQueue localStorage persistence", () => {
   const WIN_A = "11111111-1111-4111-8111-111111111111"
   const WIN_B = "22222222-2222-4222-8222-222222222222"
 
-  function ownerKey(storageKey: string, ownerId = WIN_TEST): string {
-    return `codeg:message-queue:v1:${storageKey}::${ownerId}`
+  function ownerKey(
+    storageKey: string,
+    ownerId = WIN_TEST,
+    backendScope = "local"
+  ): string {
+    return `codeg:message-queue:v1:${backendScope}:${storageKey}::${ownerId}`
   }
 
   function setWindowOwner(ownerId: string): void {
@@ -251,10 +265,18 @@ describe("useMessageQueue localStorage persistence", () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
+    mockTransportState.remoteId = null
+    mockTransportState.serverBaseUrl = "http://localhost:3000"
     window.name = ""
     window.sessionStorage.clear()
     for (const key of usedStorageKeys) discardPersistedMessageQueue(key)
     usedStorageKeys.clear()
+    const leftoverKeys: string[] = []
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i)
+      if (key?.startsWith("codeg:message-queue:v1:")) leftoverKeys.push(key)
+    }
+    for (const key of leftoverKeys) window.localStorage.removeItem(key)
     for (const key of usedRetainKeys) discardRetainedMessageQueue(key)
     usedRetainKeys.clear()
   })
@@ -593,5 +615,134 @@ describe("useMessageQueue localStorage persistence", () => {
     expect(window.localStorage.getItem(keyA)).toBe(snapshotA)
     cloned.unmount()
     winA.unmount()
+  })
+
+  it("isolates persisted queues by backend identity across local, remote connections, and repointed URLs", () => {
+    const storageKey = trackStorage("conv:42")
+    const legacyKey = `codeg:message-queue:v1:${storageKey}`
+    const released = (text: string) =>
+      JSON.stringify({
+        v: 2,
+        ownerId: null,
+        updatedAt: Date.now(),
+        items: [{ id: `id-${text}`, draft: draft(text), modeId: null }],
+      })
+
+    // Seed a legacy unscoped key and a released local bucket.
+    window.localStorage.setItem(legacyKey, released("legacy-local"))
+    window.localStorage.setItem(
+      ownerKey(storageKey, WIN_A, "local"),
+      released("local-msg")
+    )
+
+    // Remote connection 1 must ignore both legacy and local keys.
+    mockTransportState.remoteId = 1
+    mockTransportState.serverBaseUrl = "https://one.example.com"
+    setWindowOwner(WIN_B)
+    const remote1 = renderHook(() => useMessageQueue({ storageKey }))
+    expect(remote1.result.current.queue).toEqual([])
+    act(() => {
+      remote1.result.current.enqueue(draft("remote-1"), null)
+    })
+    remote1.unmount()
+
+    // Remote connection 2 must not recover remote 1's released queue.
+    const scope1 = `remote-1:${encodeURIComponent("https://one.example.com")}`
+    const key1 = ownerKey(storageKey, WIN_B, scope1)
+    window.localStorage.setItem(key1, released("remote-1-released"))
+    mockTransportState.remoteId = 2
+    mockTransportState.serverBaseUrl = "https://two.example.com"
+    setWindowOwner(WIN_A)
+    const remote2 = renderHook(() => useMessageQueue({ storageKey }))
+    expect(remote2.result.current.queue).toEqual([])
+    remote2.unmount()
+
+    // Repointed remote connection 1 (different baseUrl) must not recover old URL's queue.
+    mockTransportState.remoteId = 1
+    mockTransportState.serverBaseUrl = "https://repointed.example.com"
+    const remote1Repointed = renderHook(() => useMessageQueue({ storageKey }))
+    expect(remote1Repointed.result.current.queue).toEqual([])
+    remote1Repointed.unmount()
+
+    // Original remote connection 1 recovers its own released queue.
+    mockTransportState.remoteId = 1
+    mockTransportState.serverBaseUrl = "https://one.example.com"
+    const remote1Recovered = renderHook(() => useMessageQueue({ storageKey }))
+    expect(texts(remote1Recovered.result.current.queue)).toEqual([
+      "remote-1-released",
+    ])
+    remote1Recovered.unmount()
+
+    // Local still recovers both its released bucket and legacy key.
+    mockTransportState.remoteId = null
+    mockTransportState.serverBaseUrl = "http://localhost:3000"
+    const localRecovered = renderHook(() => useMessageQueue({ storageKey }))
+    expect(texts(localRecovered.result.current.queue)).toEqual([
+      "local-msg",
+      "legacy-local",
+    ])
+    localRecovered.unmount()
+  })
+
+  it("preserves retained queues across remount when persistence fails, while still dropping reclaimed persisted queues", () => {
+    setWindowOwner(WIN_TEST)
+    const storageKey = trackStorage("conv:quota-retain")
+    const retainKey = trackRetain("tab-quota-retain")
+
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError")
+    })
+
+    const first = renderHook(() =>
+      useMessageQueue({
+        retainKey,
+        storageKey,
+        retainOnUnmount: () => true,
+      })
+    )
+    act(() => {
+      first.result.current.enqueue(draft("survives quota"), null)
+    })
+    expect(window.localStorage.getItem(ownerKey(storageKey))).toBeNull()
+    first.unmount()
+
+    const remounted = renderHook(() =>
+      useMessageQueue({
+        retainKey,
+        storageKey,
+        retainOnUnmount: () => true,
+      })
+    )
+    expect(texts(remounted.result.current.queue)).toEqual(["survives quota"])
+    remounted.unmount()
+
+    // Contrast: once persistence succeeds, deleting the bucket externally
+    // while unmounted means another window reclaimed it, so remount drops it.
+    vi.restoreAllMocks()
+    const storageKey2 = trackStorage("conv:reclaimed-retain")
+    const retainKey2 = trackRetain("tab-reclaimed-retain")
+    const second = renderHook(() =>
+      useMessageQueue({
+        retainKey: retainKey2,
+        storageKey: storageKey2,
+        retainOnUnmount: () => true,
+      })
+    )
+    act(() => {
+      second.result.current.enqueue(draft("claimed elsewhere"), null)
+    })
+    expect(window.localStorage.getItem(ownerKey(storageKey2))).not.toBeNull()
+    second.unmount()
+
+    window.localStorage.removeItem(ownerKey(storageKey2))
+    const remounted2 = renderHook(() =>
+      useMessageQueue({
+        retainKey: retainKey2,
+        storageKey: storageKey2,
+        retainOnUnmount: () => true,
+      })
+    )
+    expect(remounted2.result.current.queue).toEqual([])
+    remounted2.unmount()
   })
 })
