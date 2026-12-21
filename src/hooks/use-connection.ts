@@ -166,7 +166,8 @@ export interface UseConnectionReturn {
     agentType: AgentType,
     workingDir?: string,
     sessionId?: string,
-    conversationId?: number
+    conversationId?: number,
+    opts?: { attachOnly?: boolean }
   ) => Promise<void>
   disconnect: (onlyIfIdle?: boolean) => Promise<void>
   /** Restart the session (disconnect + resume same sessionId) so it picks up
@@ -314,9 +315,16 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   // agent has spawned, handshaken and resumed the session, so reporting `null`
   // for that whole stretch told every consumer "idle, nothing in flight" —
   // which is how opening a historical conversation ended up with no composer
-  // placeholder, no loading cue and no status-bar task. A real entry always
-  // wins: once it exists, its own status is the more specific truth.
-  const status = connection?.status ?? (connectPending ? "connecting" : null)
+  // A live entry always wins: once it is connecting/connected/prompting, its own
+  // status is the more specific truth. A terminal entry (`disconnected` /
+  // `error`) kept after a failed load must yield to a new in-flight connect so
+  // retrying surfaces `connecting` right away.
+  const connIsTerminal =
+    connection?.status === "disconnected" || connection?.status === "error"
+  const status =
+    connectPending && connIsTerminal
+      ? "connecting"
+      : (connection?.status ?? (connectPending ? "connecting" : null))
   const getConnectErrorSnapshot = useCallback(
     () => store.getConnectError(contextKey),
     [store, contextKey]
@@ -381,14 +389,16 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       agentType: AgentType,
       workingDir?: string,
       sessionId?: string,
-      conversationId?: number
+      conversationId?: number,
+      opts?: { attachOnly?: boolean }
     ) =>
       actions.connect(
         contextKey,
         agentType,
         workingDir,
         sessionId,
-        conversationId
+        conversationId,
+        opts
       ),
     [actions, contextKey]
   )

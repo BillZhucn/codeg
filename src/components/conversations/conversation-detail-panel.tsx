@@ -1477,12 +1477,13 @@ const ConversationTabView = memo(function ConversationTabView({
   }, [acpActions, tabId, effectiveConversationId, setLiveMessage])
 
   // Cross-client VIEWER (Bug 2): mirror the connection's in-flight user prompt
-  // (from a snapshot's `pending_user_message`, captured when we attach
-  // mid-turn) into the runtime as a synthesized user turn. The reducer
-  // sender-guards + dedups by id, so this is a no-op on the sender and
-  // idempotent against the live `user_message` event below. This branch covers
-  // the prompt that was sent BEFORE we attached; the live handler covers
-  // prompts sent AFTER.
+  // (from a snapshot's `pending_user_message` or a live `user_message` event
+  // captured on the connection) into the runtime as a synthesized user turn.
+  // The reducer sender-guards + dedups by id, so this is a no-op on the sender
+  // and idempotent against the live `user_message` event below. Re-runs when
+  // `detail` changes so a mid-turn refetch that cleared `optimisticTurns`
+  // before the agent flushed the user turn still keeps the incoming prompt
+  // visible above the live stream.
   useEffect(() => {
     const pending = conn.pendingUserMessage
     if (!pending) return
@@ -1490,16 +1491,75 @@ const ConversationTabView = memo(function ConversationTabView({
       pending.messageId,
       pending.blocks
     )
+    const sentBy =
+      pending.origin?.kind === "extension" ? pending.origin.instance : undefined
     // A held prompt this tab sent by handle, caught up from a snapshot (a
     // reconnect): what went out replaces the display copy, as on the live echo.
-    if (heldSendIdsRef.current.delete(pending.messageId)) {
+    const heldSend = heldSendIdsRef.current.delete(pending.messageId)
+    if (sentBy || heldSend) {
       appendViewerUserTurn(effectiveConversationId, turn, {
-        replacesCopy: true,
+        ...(sentBy ? { sentBy } : {}),
+        ...(heldSend ? { replacesCopy: true } : {}),
       })
     } else {
       appendViewerUserTurn(effectiveConversationId, turn)
     }
-  }, [conn.pendingUserMessage, effectiveConversationId, appendViewerUserTurn])
+  }, [
+    conn.pendingUserMessage,
+    detail,
+    effectiveConversationId,
+    appendViewerUserTurn,
+  ])
+
+  // Auto-attach a visible but unfocused split pane as a viewer when another
+  // session (e.g. `send_session_message`) moves its conversation to
+  // `in_progress`. `attachOnly` probes discovery and never spawns a new agent.
+  const workspaceConversationStatus = useAppWorkspaceStore((s) =>
+    dbConversationId != null
+      ? (s.conversations.find((c) => c.id === dbConversationId)?.status ?? null)
+      : null
+  )
+  const attachAttemptedConvIdRef = useRef<number | null>(null)
+  const connConnect = conn.connect
+  useEffect(() => {
+    if (workspaceConversationStatus !== "in_progress") {
+      attachAttemptedConvIdRef.current = null
+      return
+    }
+    if (
+      !isVisible ||
+      isActive ||
+      !canAutoConnect ||
+      dbConversationId == null ||
+      dbConversationId <= 0 ||
+      !workingDirForConnection ||
+      (connStatus !== null &&
+        connStatus !== "disconnected" &&
+        connStatus !== "error")
+    ) {
+      return
+    }
+    if (attachAttemptedConvIdRef.current === dbConversationId) return
+    attachAttemptedConvIdRef.current = dbConversationId
+    void connConnect(
+      selectedAgent,
+      workingDirForConnection,
+      externalId,
+      dbConversationId,
+      { attachOnly: true }
+    ).catch(() => {})
+  }, [
+    isVisible,
+    isActive,
+    canAutoConnect,
+    dbConversationId,
+    workingDirForConnection,
+    workspaceConversationStatus,
+    connStatus,
+    connConnect,
+    selectedAgent,
+    externalId,
+  ])
 
   // Cross-client VIEWER (Bug 2): a `user_message` event for THIS connection
   // that arrives while we're attached. The owner added its user turn

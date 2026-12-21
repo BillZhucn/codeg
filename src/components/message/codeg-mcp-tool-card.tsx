@@ -44,7 +44,10 @@ import {
 } from "@/lib/codeg-mcp-tool"
 import type { ToolCallState } from "@/lib/adapters/ai-elements-adapter"
 import { MessageResponse } from "@/components/ai-elements/message"
+import { SessionLinkButton } from "@/components/ai-elements/session-link-button"
 import { SessionLinkOpenerContext } from "@/components/ai-elements/session-link-opener"
+import { ReferenceBadge } from "@/components/chat/composer/badges/reference-badge"
+import type { ReferenceAttrs } from "@/components/chat/composer/types"
 import {
   RowChevron,
   RowFigure,
@@ -162,6 +165,7 @@ export function CodegMcpToolCard({
 }: Props) {
   const timeline = layout === "timeline"
   const t = useTranslations("Folder.chat.codegMcpTool")
+  const openSession = useContext(SessionLinkOpenerContext)
   const [expanded, setExpanded] = useState(false)
   const panelId = useId()
 
@@ -170,22 +174,30 @@ export function CodegMcpToolCard({
     [tool, input, output, errorText, state]
   )
 
-  const openSession = useContext(SessionLinkOpenerContext)
   const sessionId = useMemo(
     () =>
       tool === "get_session_info" ? parsePositiveSessionId(model.detail) : null,
     [tool, model.detail]
   )
-  const sendTargetSessionId = useMemo(
+  const showsSessionPreview = sessionId !== null
+  const targetSessionId = useMemo(
     () =>
       tool === "send_session_message"
         ? parsePositiveSessionId(model.targetSession)
         : null,
     [tool, model.targetSession]
   )
-  const showsSessionPreview = sessionId !== null
-  const showSendTargetLink =
-    openSession !== null && sendTargetSessionId !== null
+  const showSendTargetLink = openSession !== null && targetSessionId !== null
+  const targetSessionRef = useMemo<ReferenceAttrs | null>(() => {
+    if (targetSessionId == null) return null
+    return {
+      refType: "session",
+      id: String(targetSessionId),
+      label: `#${targetSessionId}`,
+      uri: `codeg://session/${targetSessionId}`,
+      meta: null,
+    }
+  }, [targetSessionId])
 
   const label = useMemo(() => {
     switch (tool) {
@@ -267,6 +279,7 @@ export function CodegMcpToolCard({
   // worth a look.
   const expandable =
     showsSessionPreview ||
+    targetSessionId !== null ||
     resultText !== "" ||
     prompt !== "" ||
     attachments.length > 0 ||
@@ -333,22 +346,22 @@ export function CodegMcpToolCard({
   const sendTargetButton = showSendTargetLink ? (
     <button
       type="button"
-      data-session-link={sendTargetSessionId}
-      title={t("openSessionTarget", { session: `#${sendTargetSessionId}` })}
+      data-session-link={targetSessionId}
+      title={t("openSessionTarget", { session: `#${targetSessionId}` })}
       aria-label={t("openSessionTarget", {
-        session: `#${sendTargetSessionId}`,
+        session: `#${targetSessionId}`,
       })}
       onClick={(event) => {
         event.preventDefault()
         event.stopPropagation()
-        openSession(sendTargetSessionId)
+        openSession(targetSessionId)
       }}
       className={cn(
         "inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-sm border border-border/70 bg-muted/40 px-1.5 py-0.5 text-3xs font-medium leading-none text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         !timeline && "me-2"
       )}
     >
-      <span className="tabular-nums">{`#${sendTargetSessionId}`}</span>
+      <span className="tabular-nums">{`#${targetSessionId}`}</span>
       <ArrowUpRight className="h-3 w-3 shrink-0" aria-hidden />
     </button>
   ) : null
@@ -426,6 +439,20 @@ export function CodegMcpToolCard({
           {/* The instruction the automation / board task will run. Shown as
               plain pre-wrapped text, NOT Markdown: it is an argument the user
               is auditing, so it must read exactly as it was sent. */}
+          {targetSessionId !== null && targetSessionRef && (
+            <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
+              <span>{t("targetSessionLabel")}</span>
+              {openSession ? (
+                <SessionLinkButton
+                  reference={targetSessionRef}
+                  sessionId={targetSessionId}
+                  openSession={openSession}
+                />
+              ) : (
+                <ReferenceBadge data={targetSessionRef} openable />
+              )}
+            </div>
+          )}
           {prompt !== "" && (
             <div>
               <div className="mb-1 text-3xs font-medium uppercase tracking-wide text-muted-foreground">

@@ -220,6 +220,7 @@ export function useConnectionLifecycle({
   const { setActiveKey, releaseActiveKey, touchActivity } = useAcpActions()
   const { addTask, updateTask, removeTask } = useTaskContext()
   const conn = useConnection(contextKey)
+  const hasLoadError = Boolean(conn.loadError)
 
   // Destructure stable callbacks (depend only on actions + contextKey)
   // vs. volatile derived state (status, modes, etc.)
@@ -428,7 +429,7 @@ export function useConnectionLifecycle({
   // on transient errors.
   useEffect(() => {
     clearPreviewDebounceTimer()
-    if (!isActive) return
+    if (!isActive || hasLoadError) return
     if (!workingDir) return
     let cancelled = false
     if (isPreviewTabRef.current && !hasWarmConnectionRef.current) {
@@ -451,7 +452,7 @@ export function useConnectionLifecycle({
       clearPreviewDebounceTimer()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActive, workingDir, agentType])
+  }, [isActive, hasLoadError, workingDir, agentType])
 
   // Flush a pending preview debounce once when the user explicitly pins the
   // tab. Pinning while already connecting or connected is a 0-call no-op.
@@ -636,7 +637,7 @@ export function useConnectionLifecycle({
       // Respect the caller's readiness gate — e.g. historical conversations
       // set isActive=false until the session's external_id resolves, to
       // avoid connecting with sessionId=undefined and orphaning context.
-      if (!isActiveRef.current) return
+      if (!isActiveRef.current || hasLoadError) return
       touchActivity(contextKey)
       if (source === "programmatic") return
       if (!workingDirRef.current) return
@@ -663,7 +664,13 @@ export function useConnectionLifecycle({
         })
       }
     },
-    [connConnect, contextKey, flushPreviewConnectIfPending, touchActivity]
+    [
+      connConnect,
+      contextKey,
+      flushPreviewConnectIfPending,
+      hasLoadError,
+      touchActivity,
+    ]
   )
 
   // Why connecting failed, for the composer's inline banner. The auto-connect's
