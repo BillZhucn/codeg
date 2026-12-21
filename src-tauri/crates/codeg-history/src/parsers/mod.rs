@@ -2034,10 +2034,7 @@ fn load_file_lines_tracked_win(
             return cached.clone();
         }
         let result = detail_cache::with_reader_tag(detail_cache::ReaderTag::Patch, || {
-            detail_cache::read_checked_regular_file_bytes(
-                candidate,
-                Some(PATCH_FILE_CACHE_MAX_ENTRY_BYTES),
-            )
+            detail_cache::read_checked_regular_file_bytes(candidate, None)
         });
         match result {
             Ok(bytes) => {
@@ -3664,6 +3661,71 @@ mod tests {
         assert!(resolved_second.contains("@@ -101,"));
         let counters = detail_cache::test_hooks::snapshot_counters();
         assert_eq!(counters.patch_open_attempts, 1);
+        assert_eq!(counters.windows_fingerprint_opens, 0);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn resolve_patch_line_numbers_tracking_resolves_oversized_target_without_caching_in_lru() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("oversized-patch.txt");
+        let file_lines: Vec<String> = (0..26_000)
+            .map(|i| format!("line-{i:05}-abcdefghijklmnop"))
+            .collect();
+        let body = file_lines.join("\n");
+        assert!(body.len() > PATCH_FILE_CACHE_MAX_ENTRY_BYTES);
+        std::fs::write(&target, &body).unwrap();
+
+        let patch_one = format!(
+            "*** Update File: {}\n@@\n line-01000-abcdefghijklmnop\n-line-01001-abcdefghijklmnop\n+line-01001-replaced\n",
+            target.display()
+        );
+        let patch_two = format!(
+            "*** Update File: {}\n@@\n line-20000-abcdefghijklmnop\n-line-20001-abcdefghijklmnop\n+line-20001-replaced\n",
+            target.display()
+        );
+        let mut turns = [MessageTurn {
+            id: "t1".to_string(),
+            role: TurnRole::Assistant,
+            blocks: vec![
+                ContentBlock::ToolUse {
+                    tool_use_id: Some("tu1".to_string()),
+                    tool_name: "apply_patch".to_string(),
+                    input_preview: Some(patch_one),
+                    status: None,
+                    meta: None,
+                },
+                ContentBlock::ToolUse {
+                    tool_use_id: Some("tu2".to_string()),
+                    tool_name: "apply_patch".to_string(),
+                    input_preview: Some(patch_two),
+                    status: None,
+                    meta: None,
+                },
+            ],
+            timestamp: chrono::Utc::now(),
+            usage: None,
+            duration_ms: None,
+            model: None,
+            completed_at: None,
+            agent_message_id: None,
+            send_id: None,
+            extension_appended: Vec::new(),
+        }];
+        let _guard = detail_cache::test_hooks::install();
+        resolve_patch_line_numbers_tracking(&mut turns, None);
+        let resolved_first = match &turns[0].blocks[0] {
+            ContentBlock::ToolUse { input_preview, .. } => input_preview.clone().unwrap(),
+            _ => unreachable!(),
+        };
+        let resolved_second = match &turns[0].blocks[1] {
+            ContentBlock::ToolUse { input_preview, .. } => input_preview.clone().unwrap(),
+            _ => unreachable!(),
+        };
+        assert!(resolved_first.contains("@@ -1001,"));
+        assert!(resolved_second.contains("@@ -20001,"));
+        let counters = detail_cache::test_hooks::snapshot_counters();
+        assert_eq!(counters.patch_open_attempts, 2);
         assert_eq!(counters.windows_fingerprint_opens, 0);
     }
 }

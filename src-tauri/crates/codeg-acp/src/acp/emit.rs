@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
+use crate::acp::types::ConnectionStatus;
 use crate::acp::{AcpEvent, EventEnvelope, SessionState};
 use crate::web::event_bridge::{
     emit_event, ConversationChange, EventEmitter, ACTIVITY_ASKS_EVENT, CONVERSATION_CHANGED_EVENT,
@@ -77,7 +78,7 @@ where
 fn has_live_blocking_prompt(state: &SessionState) -> bool {
     !matches!(
         state.status,
-        crate::acp::ConnectionStatus::Disconnected | crate::acp::ConnectionStatus::Error
+        ConnectionStatus::Disconnected | ConnectionStatus::Error
     ) && (state.pending_permission.is_some()
         || state.pending_question.is_some()
         || state.pending_plan_approval.is_some())
@@ -419,7 +420,7 @@ mod tests {
             &state,
             &emitter,
             AcpEvent::StatusChanged {
-                status: crate::acp::ConnectionStatus::Disconnected,
+                status: ConnectionStatus::Disconnected,
             },
         )
         .await;
