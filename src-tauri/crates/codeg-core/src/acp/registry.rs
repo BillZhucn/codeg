@@ -4383,8 +4383,8 @@ fn build_builtin_agent_meta(agent_type: AgentType) -> AcpAgentMeta {
             //     #1832 shows the model the CLI runs on a fresh session started
             //     with an SDK `model` option, which codeg never passes.
             distribution: AgentDistribution::Npx {
-                version: "0.118.1",
-                package: "@agentclientprotocol/claude-agent-acp@0.118.1",
+                version: "0.119.0",
+                package: "@agentclientprotocol/claude-agent-acp@0.119.0",
                 cmd: "claude-agent-acp",
                 args: &[],
                 env: &[],
@@ -13775,8 +13775,8 @@ mod tests {
     fn registry_pins_current_acp_agent_versions() {
         assert_npx_version(
             AgentType::ClaudeCode,
-            "0.118.1",
-            "@agentclientprotocol/claude-agent-acp@0.118.1",
+            "0.119.0",
+            "@agentclientprotocol/claude-agent-acp@0.119.0",
             Some("22.0.0"),
         );
         assert_npx_version(
