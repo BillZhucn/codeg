@@ -5,6 +5,7 @@ import {
   computeWindowPacing,
   formatPaceRate,
   formatPaceSpan,
+  paceMarkerPercent,
   resolveWindowDurationMs,
 } from "./pacing"
 
@@ -245,6 +246,21 @@ describe("computeWindowPacing", () => {
       remainingPercent: 60,
       remainingHours: 3,
     })
+  })
+})
+
+describe("paceMarkerPercent", () => {
+  it("maps elapsed percentage for used and left readouts and clamps bounds", () => {
+    expect(paceMarkerPercent(25, "used")).toBe(25)
+    expect(paceMarkerPercent(25, "left")).toBe(75)
+    expect(paceMarkerPercent(0, "used")).toBe(0)
+    expect(paceMarkerPercent(0, "left")).toBe(100)
+    expect(paceMarkerPercent(100, "used")).toBe(100)
+    expect(paceMarkerPercent(100, "left")).toBe(0)
+    expect(paceMarkerPercent(-5, "used")).toBe(0)
+    expect(paceMarkerPercent(-5, "left")).toBe(100)
+    expect(paceMarkerPercent(120, "used")).toBe(100)
+    expect(paceMarkerPercent(120, "left")).toBe(0)
   })
 })
 

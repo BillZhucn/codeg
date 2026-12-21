@@ -32,6 +32,10 @@ import {
   timeAgo,
   usageTone,
 } from "@/lib/usage-limits/format"
+import {
+  computeWindowPacing,
+  paceMarkerPercent,
+} from "@/lib/usage-limits/pacing"
 import { useNow } from "@/lib/usage-limits/use-now"
 import { useUsageViewPrefs } from "@/lib/usage-limits/view-prefs"
 import { cn } from "@/lib/utils"
@@ -43,6 +47,7 @@ import {
   WindowBar,
   reportIconAgent,
   useHeadlineBalance,
+  usePaceMarkerTitle,
   useProblemText,
   useReportTitle,
 } from "./usage-limit-card"
@@ -92,6 +97,8 @@ interface PillWindowMetric {
   text: string
   barPct: number
   tone: "ok" | "warn" | "danger"
+  paceMarkerPct: number | null
+  paceMarkerTitle: string | null
 }
 
 interface PillItem {
@@ -224,6 +231,7 @@ export function UsageLimitsStatusSummary() {
   const [open, setOpen] = useState(false)
   const [manualRefreshing, setManualRefreshing] = useState(false)
   const problemText = useProblemText()
+  const paceMarkerTitle = usePaceMarkerTitle()
   const headlineBalance = useHeadlineBalance()
   const reportTitle = useReportTitle()
   const now = useNow(30_000)
@@ -298,7 +306,21 @@ export function UsageLimitsStatusSummary() {
           credits
             ? credits
             : `${pct}%`
-        return { key: w.id, tag, tagKind, text, barPct: pct, tone }
+        const pacing = computeWindowPacing(w, now)
+        const paceMarkerPct = pacing
+          ? paceMarkerPercent(pacing.elapsedPercent, readout)
+          : null
+        const markerTitle = pacing ? paceMarkerTitle(pacing) : null
+        return {
+          key: w.id,
+          tag,
+          tagKind,
+          text,
+          barPct: pct,
+          tone,
+          paceMarkerPct,
+          paceMarkerTitle: markerTitle,
+        }
       })
       const extraCredits =
         includeCredits &&
@@ -483,17 +505,29 @@ export function UsageLimitsStatusSummary() {
                                 </span>
                               ) : null}
                               <span
-                                className="h-1 w-5 shrink-0 overflow-hidden rounded-full bg-muted"
+                                className="relative flex h-2.5 w-6 shrink-0 items-center"
                                 aria-hidden="true"
+                                title={metric.paceMarkerTitle ?? undefined}
                               >
-                                <span
-                                  className={cn(
-                                    "block h-full rounded-full",
-                                    "transition-[width]",
-                                    metricTone
-                                  )}
-                                  style={{ width: `${metric.barPct}%` }}
-                                />
+                                <span className="h-1 w-full overflow-hidden rounded-full bg-foreground/15">
+                                  <span
+                                    className={cn(
+                                      "block h-full rounded-full",
+                                      "transition-[width]",
+                                      metricTone
+                                    )}
+                                    style={{ width: `${metric.barPct}%` }}
+                                  />
+                                </span>
+                                {metric.paceMarkerPct !== null ? (
+                                  <span
+                                    data-testid="status-bar-pace-marker"
+                                    className="pointer-events-none absolute top-1/2 h-2.5 w-px -translate-x-1/2 -translate-y-1/2 rounded-full bg-foreground/80 ring-1 ring-muted rtl:translate-x-1/2"
+                                    style={{
+                                      insetInlineStart: `${metric.paceMarkerPct}%`,
+                                    }}
+                                  />
+                                ) : null}
                               </span>
                               <span
                                 className={cn(
@@ -619,7 +653,7 @@ export function UsageLimitsStatusSummary() {
                 {windows.length > 0 ? (
                   <div
                     className={cn(
-                      "mt-2 space-y-1.5",
+                      "mt-2 space-y-2",
                       report.state.kind === "unavailable" && "opacity-65"
                     )}
                   >
@@ -629,6 +663,7 @@ export function UsageLimitsStatusSummary() {
                         window={window}
                         readout={readout}
                         now={now}
+                        showPaceMarker
                       />
                     ))}
                   </div>
