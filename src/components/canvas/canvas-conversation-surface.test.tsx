@@ -777,4 +777,54 @@ describe("CanvasConversationSurface live-feedback steering and message queue", (
     expect(queue[0]?.draft.displayText).toBe("follow up later")
     expect(toast.info).toHaveBeenCalledWith("steerQueuedInstead")
   })
+
+  it("retains queued messages across remounts when retainQueueOnUnmount returns true and drops them when false", () => {
+    const view1 = render(
+      <CanvasConversationSurface
+        contextKey="file-ask-retain-1"
+        conversationId={5}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        retainQueueOnUnmount={() => true}
+        isActive
+      />
+    )
+    const onEnqueue = shell.props?.onEnqueue as (
+      d: PromptDraft,
+      modeId: string | null
+    ) => void
+    act(() => {
+      onEnqueue(
+        { blocks: [{ type: "text", text: "keep me" }], displayText: "keep me" },
+        null
+      )
+    })
+    view1.unmount()
+
+    const view2 = render(
+      <CanvasConversationSurface
+        contextKey="file-ask-retain-1"
+        conversationId={5}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        retainQueueOnUnmount={() => false}
+        isActive
+      />
+    )
+    expect(
+      (shell.props?.queue as QueuedMessage[]).map((m) => m.draft.displayText)
+    ).toEqual(["keep me"])
+    view2.unmount()
+
+    render(
+      <CanvasConversationSurface
+        contextKey="file-ask-retain-1"
+        conversationId={5}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        isActive
+      />
+    )
+    expect(shell.props?.queue as QueuedMessage[]).toHaveLength(0)
+  })
 })

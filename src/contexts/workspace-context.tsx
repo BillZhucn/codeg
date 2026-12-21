@@ -81,6 +81,10 @@ import {
   type ImageDiffSides,
   type ImageDiffSource,
 } from "@/lib/image-diff"
+import {
+  discardRetainedMessageQueue,
+  surfaceQueueRetainKey,
+} from "@/hooks/use-message-queue"
 import { toErrorMessage } from "@/lib/app-error"
 import { promptDraftTitleSeed } from "@/lib/prompt-draft"
 import {
@@ -234,10 +238,25 @@ export interface BrowserWorkspaceTab extends FileWorkspaceTabBase {
   browser: BrowserTabSeed
 }
 
-function releaseAskTabSelection(tab: FileWorkspaceTab) {
-  if (tab.kind === "ask" && tab.ask.contextKey) {
+function askTabRetainKey(tab: AskWorkspaceTab): string {
+  const contextKey =
+    tab.ask.contextKey ??
+    (tab.ask.conversationId != null
+      ? `file-ask-${tab.ask.conversationId}`
+      : `file-ask-${tab.id}`)
+  return surfaceQueueRetainKey(contextKey)
+}
+
+function releaseAskTabSelection(
+  tab: FileWorkspaceTab,
+  openAskTabIds?: Set<string>
+) {
+  if (tab.kind !== "ask") return
+  openAskTabIds?.delete(tab.id)
+  if (tab.ask.contextKey) {
     clearConnectSelection(tab.ask.contextKey)
   }
+  discardRetainedMessageQueue(askTabRetainKey(tab))
 }
 
 /** A docked ask/check conversation inside the right file workspace pane. */
@@ -496,6 +515,9 @@ export interface WorkspaceActionsValue {
   ) => void
   /** Clear a docked draft ask tab's queued `initialSend` after handover. */
   consumeAskTabInitialSend?: (tabId: string) => void
+  /** Whether a docked ask/check tab is still open (survives desktop/mobile
+   *  layout remounts so its surface queue can be retained in memory). */
+  isAskTabOpen?: (tabId: string) => boolean
 }
 
 /** What a browser tab needs to come back after a restart (see
@@ -1288,6 +1310,11 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     new Map()
   )
   const fileTabsRef = useRef<FileWorkspaceTab[]>([])
+  const openAskTabIdsRef = useRef<Set<string>>(new Set())
+  const isAskTabOpen = useCallback(
+    (tabId: string) => openAskTabIdsRef.current.has(tabId),
+    []
+  )
   // Office auto-preview's window-lifetime memory: a path shown once (and
   // possibly closed since) is never auto-opened again in this window, across
   // folder changes, effect re-subscriptions and later agent turns.
@@ -2324,6 +2351,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         },
         ...origin,
       }
+      openAskTabIdsRef.current.add(record.id)
       folderTabs.addFile(record.id, targetScope, true)
       if (sessionScope != null) {
         useSessionFileTabsStore
@@ -2411,6 +2439,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         },
         ...origin,
       }
+      openAskTabIdsRef.current.add(record.id)
       folderTabs.addFile(record.id, targetScope, true)
       if (sessionScope != null) {
         useSessionFileTabsStore
@@ -4390,7 +4419,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           pushClosedTab(closedBrowserTab(tab, idx))
           releaseBrowserTab(tab.id)
         }
-        releaseAskTabSelection(tab)
+        releaseAskTabSelection(tab, openAskTabIdsRef.current)
 
         pendingForgetRef.current.add(tabId)
         const next = prev.filter((candidate) => candidate.id !== tabId)
@@ -4500,7 +4529,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             pushClosedTab(closedBrowserTab(tab, slot))
             releaseBrowserTab(tab.id)
           }
-          releaseAskTabSelection(tab)
+          releaseAskTabSelection(tab, openAskTabIdsRef.current)
           inFlightLoadsRef.current.delete(tab.id)
         }
         return prev.filter((tab) => !closing.has(tab.id))
@@ -4567,7 +4596,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             pushClosedTab(closedBrowserTab(tab, slot))
             releaseBrowserTab(tab.id)
           }
-          releaseAskTabSelection(tab)
+          releaseAskTabSelection(tab, openAskTabIdsRef.current)
           inFlightLoadsRef.current.delete(tab.id)
         }
         return prev.filter((tab) => !closing.has(tab.id))
@@ -4616,7 +4645,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             pushClosedTab(closedBrowserTab(closing, slot))
             releaseBrowserTab(closing.id)
           }
-          releaseAskTabSelection(closing)
+          releaseAskTabSelection(closing, openAskTabIdsRef.current)
           pendingForgetRef.current.add(closing.id)
           inFlightLoadsRef.current.delete(closing.id)
         }
@@ -4661,7 +4690,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           pushClosedTab(closedBrowserTab(tab, slot))
           releaseBrowserTab(tab.id)
         }
-        releaseAskTabSelection(tab)
+        releaseAskTabSelection(tab, openAskTabIdsRef.current)
       }
 
       for (const tab of prev) pendingForgetRef.current.add(tab.id)
@@ -4740,7 +4769,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
                 pushClosedTab(closedBrowserTab(tab, slot))
                 releaseBrowserTab(tab.id)
               }
-              releaseAskTabSelection(tab)
+              releaseAskTabSelection(tab, openAskTabIdsRef.current)
               inFlightLoadsRef.current.delete(tab.id)
             }
             return prev.filter((tab) => !closing.has(tab.id))
@@ -4799,7 +4828,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
               pushClosedTab(closedBrowserTab(tab, slot))
               releaseBrowserTab(tab.id)
             }
-            releaseAskTabSelection(tab)
+            releaseAskTabSelection(tab, openAskTabIdsRef.current)
             inFlightLoadsRef.current.delete(tab.id)
           }
           return prev.filter((tab) => !closing.has(tab.id))
@@ -4831,7 +4860,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
             pushClosedTab(closedBrowserTab(closing, slot))
             releaseBrowserTab(closing.id)
           }
-          releaseAskTabSelection(closing)
+          releaseAskTabSelection(closing, openAskTabIdsRef.current)
           pendingForgetRef.current.add(closing.id)
           inFlightLoadsRef.current.delete(closing.id)
         }
@@ -5121,6 +5150,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       openNewAskTab,
       updateAskTabCreated,
       consumeAskTabInitialSend,
+      isAskTabOpen,
     }),
     [
       setActivePane,
@@ -5163,6 +5193,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       openNewAskTab,
       updateAskTabCreated,
       consumeAskTabInitialSend,
+      isAskTabOpen,
     ]
   )
 

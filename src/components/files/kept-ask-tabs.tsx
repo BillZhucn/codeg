@@ -175,8 +175,12 @@ const KeptAskTabView = memo(function KeptAskTabView({
 }) {
   const t = useTranslations("Folder.askConversations")
   const tCheck = useTranslations("Folder.checkConversations")
-  const { closeFileTab, updateAskTabCreated, consumeAskTabInitialSend } =
-    useWorkspaceActions()
+  const {
+    closeFileTab,
+    updateAskTabCreated,
+    consumeAskTabInitialSend,
+    isAskTabOpen,
+  } = useWorkspaceActions()
   const detach = useDetachAskConversation()
   const attach = useAttachAskConversation()
 
@@ -250,6 +254,10 @@ const KeptAskTabView = memo(function KeptAskTabView({
   const handleInitialSendConsumed = useCallback(
     () => consumeAskTabInitialSend?.(tab.id),
     [consumeAskTabInitialSend, tab.id]
+  )
+  const retainQueueOnUnmount = useCallback(
+    () => isAskTabOpen?.(tab.id) ?? false,
+    [isAskTabOpen, tab.id]
   )
 
   const handleOpenInSplitTab = useCallback(() => {
@@ -340,6 +348,7 @@ const KeptAskTabView = memo(function KeptAskTabView({
           folderPickerOverride={folderPickerOverride}
           checksOpenInDrawer
           isActive={shown}
+          retainQueueOnUnmount={retainQueueOnUnmount}
           className="min-h-0 flex-1"
         />
       </OverlayHostHiddenProvider>

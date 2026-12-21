@@ -41,6 +41,12 @@ export function isEditingRetainedMessageQueue(key: string): boolean {
   return retainedEditingItemIds.has(key)
 }
 
+/** Retain-map key for a secondary `CanvasConversationSurface` queue, kept
+ *  distinct from workspace-tab `tabId` keys so the two never collide. */
+export function surfaceQueueRetainKey(contextKey: string): string {
+  return `surface:${contextKey}`
+}
+
 /** Forget the queue kept under `key` (its surface is gone for good). */
 export function discardRetainedMessageQueue(key: string): void {
   retainedQueues.delete(key)

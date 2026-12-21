@@ -6060,6 +6060,7 @@ describe("Folder-tabs file closes, restores and selection", () => {
     expect(createdTab?.kind).toBe("ask")
     if (createdTab?.kind !== "ask") throw new Error("expected ask tab")
     const contextKey = createdTab.ask.contextKey!
+    expect(scopedWorkspace.isAskTabOpen?.(draftTabId)).toBe(true)
     expect(getSavedPrefsForConnect("codex", contextKey).configValues).toEqual({
       model: "gpt-5.5",
     })
@@ -6120,6 +6121,7 @@ describe("Folder-tabs file closes, restores and selection", () => {
       })
     })
     expect(scopedWorkspace.fileTabs).toHaveLength(0)
+    expect(scopedWorkspace.isAskTabOpen?.(draftTabId)).toBe(false)
     expect(getSavedPrefsForConnect("codex", contextKey).configValues).toBeNull()
   })
 })

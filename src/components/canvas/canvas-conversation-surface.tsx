@@ -28,7 +28,11 @@ import { useAcpAgents } from "@/hooks/use-acp-agents"
 import { useConnectionLifecycle } from "@/hooks/use-connection-lifecycle"
 import { useConversationDetail } from "@/hooks/use-conversation-detail"
 import { useFeedbackEnabled } from "@/hooks/use-feedback-enabled"
-import { useMessageQueue, type QueuedMessage } from "@/hooks/use-message-queue"
+import {
+  surfaceQueueRetainKey,
+  useMessageQueue,
+  type QueuedMessage,
+} from "@/hooks/use-message-queue"
 import { useSessionFeedback } from "@/hooks/use-session-feedback"
 import {
   acpStopAsyncTask,
@@ -110,9 +114,10 @@ import { useShallow } from "zustand/react/shallow"
  * "open in workspace" menu entry is one click away from. The message queue and
  * live-feedback steering are wired directly here so ask/check drawers, docked
  * ask tabs, and canvas cards support the same mid-turn steering controls as
- * workspace tabs. The queue is component-scoped (no shared `storageKey` or
- * `retainKey`) so opening the same conversation in both a tab and a secondary
- * surface can never clobber or clear the tab's persisted queue.
+ * workspace tabs. The queue uses a surface-scoped in-memory `retainKey`
+ * (no shared `storageKey` with workspace tabs) so layout remounts preserve
+ * pending messages while never colliding with or clearing a tab's persisted
+ * queue.
  *
  * `contextKey` is the ACP connection key and must be STABLE for the card's
  * lifetime; when this conversation is also open in a workspace tab, the two
@@ -186,6 +191,10 @@ interface CanvasConversationSurfaceProps {
   checksOpenInDrawer?: boolean
   /** Focus/priority hint for the connection lifecycle and the transcript. */
   isActive?: boolean
+  /** Asked on unmount: whether this surface's host target (e.g. a docked ask
+   *  tab or open ask drawer) is still open so its in-memory queue survives a
+   *  desktop/mobile layout remount. */
+  retainQueueOnUnmount?: () => boolean
   className?: string
 }
 
@@ -255,6 +264,7 @@ export function CanvasConversationSurface({
   folderPickerOverride,
   checksOpenInDrawer = false,
   isActive = true,
+  retainQueueOnUnmount,
   className,
 }: CanvasConversationSurfaceProps) {
   const t = useTranslations("Canvas")
@@ -504,10 +514,13 @@ export function CanvasConversationSurface({
     connStatusRef.current = connStatus
   }, [connStatus])
 
-  // Component-scoped queue: never share `storageKey` / `retainKey` with a
-  // workspace tab for the same conversation id, or unmounting this surface
-  // would discard the tab's persisted queue.
-  const messageQueue = useMessageQueue()
+  // Surface-scoped queue: retain in memory across desktop/mobile layout
+  // remounts when the host stays open, without sharing `storageKey` or
+  // `retainKey` with a workspace tab for the same conversation id.
+  const messageQueue = useMessageQueue({
+    retainKey: surfaceQueueRetainKey(contextKey),
+    retainOnUnmount: retainQueueOnUnmount,
+  })
   const {
     queue: msgQueue,
     enqueue: mqEnqueue,

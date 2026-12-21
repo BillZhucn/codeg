@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   closeFileTab: vi.fn(),
   updateAskTabCreated: vi.fn(),
   consumeAskTabInitialSend: vi.fn(),
+  isAskTabOpen: vi.fn(() => true),
   createAskConversation: vi.fn(),
   registerLiveSurfaceKeys: vi.fn(),
   setActiveKey: vi.fn(),
@@ -46,6 +47,7 @@ vi.mock("@/contexts/workspace-context", () => ({
     closeFileTab: mocks.closeFileTab,
     updateAskTabCreated: mocks.updateAskTabCreated,
     consumeAskTabInitialSend: mocks.consumeAskTabInitialSend,
+    isAskTabOpen: mocks.isAskTabOpen,
   }),
 }))
 vi.mock("@/contexts/tab-context", () => ({
@@ -439,5 +441,7 @@ describe("KeptAskTabs", () => {
         name: enMessages.Folder.askConversations.openInSplitTab,
       })
     ).toBeInTheDocument()
+    expect((initialProps.retainQueueOnUnmount as () => boolean)()).toBe(true)
+    expect(mocks.isAskTabOpen).toHaveBeenCalledWith(draftTab.id)
   })
 })
