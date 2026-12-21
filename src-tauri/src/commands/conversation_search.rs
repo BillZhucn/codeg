@@ -463,36 +463,40 @@ fn escape_like_term(term: &str) -> String {
 }
 
 #[derive(Debug, FromQueryResult)]
+struct TermHistoryMatch {
+    doc_id: i32,
+    ref_id: i32,
+    part: String,
+    at: DateTime<Utc>,
+}
+
 struct GroupedHistoryMatch {
     doc_id: i32,
     ref_id: i32,
-    match_count: i64,
+    match_count: u32,
 }
 
-async fn query_tier1_matches(
+/// Strip the `#k` chunk suffix appended by `personal_agent::history::split`
+/// so multi-term queries match across pieces belonging to the same turn.
+fn base_turn_part(part: &str) -> &str {
+    if let Some((prefix, suffix)) = part.rsplit_once('#') {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return prefix;
+        }
+    }
+    part
+}
+
+async fn query_tier1_term_matches(
     conn: &sea_orm::DatabaseConnection,
-    terms: &[String],
+    term: &str,
     folder_ids: Option<&[i32]>,
     agent_type: Option<AgentType>,
     include_children: bool,
-) -> Vec<GroupedHistoryMatch> {
-    let mut long = Vec::new();
-    let mut short = Vec::new();
-    for term in terms {
-        if term.chars().count() >= 3 {
-            long.push(term.clone());
-        } else {
-            short.push(term.clone());
-        }
-    }
-
+) -> Vec<TermHistoryMatch> {
     let mut values: Vec<Value> = Vec::new();
-    let (from_clause, mut where_clause) = if !long.is_empty() {
-        let expr = long
-            .iter()
-            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" ");
+    let (from_clause, mut where_clause) = if term.chars().count() >= 3 {
+        let expr = format!("\"{}\"", term.replace('"', "\"\""));
         values.push(expr.into());
         (
             "FROM personal_agent_history_fts \
@@ -501,10 +505,11 @@ async fn query_tier1_matches(
             "WHERE personal_agent_history_fts MATCH ?".to_string(),
         )
     } else {
+        values.push(escape_like_term(term).into());
         (
             "FROM personal_agent_history_doc d \
              JOIN conversation c ON c.id = d.ref_id",
-            "WHERE 1=1".to_string(),
+            "WHERE d.body LIKE ? ESCAPE '\\'".to_string(),
         )
     };
 
@@ -532,21 +537,14 @@ async fn query_tier1_matches(
         }
         where_clause.push(')');
     }
-    for term in &short {
-        where_clause.push_str(" AND d.body LIKE ? ESCAPE '\\'");
-        values.push(escape_like_term(term).into());
-    }
 
-    // Group by conversation with no premature LIMIT so excluded conversations,
-    // other agent types, title docs, or chatty conversations cannot crowd out
-    // eligible fresh-indexed matches. SQLite guarantees bare `d.id` comes from
-    // the row attaining `MAX(d.at)`.
+    // No premature LIMIT so excluded conversations, other agent types, title
+    // docs, or chatty conversations cannot crowd out eligible fresh-indexed
+    // matches.
     let sql = format!(
-        "SELECT d.id AS doc_id, d.ref_id, COUNT(*) AS match_count, MAX(d.at) AS latest_at \
-         {from_clause} {where_clause} \
-         GROUP BY d.ref_id"
+        "SELECT d.id AS doc_id, d.ref_id, d.part, d.at {from_clause} {where_clause}"
     );
-    GroupedHistoryMatch::find_by_statement(Statement::from_sql_and_values(
+    TermHistoryMatch::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         sql,
         values,
@@ -554,6 +552,87 @@ async fn query_tier1_matches(
     .all(conn)
     .await
     .unwrap_or_default()
+}
+
+async fn query_tier1_matches(
+    conn: &sea_orm::DatabaseConnection,
+    terms: &[String],
+    fresh_indexed_ids: &HashSet<i32>,
+    folder_ids: Option<&[i32]>,
+    agent_type: Option<AgentType>,
+    include_children: bool,
+) -> Vec<GroupedHistoryMatch> {
+    if terms.is_empty() || fresh_indexed_ids.is_empty() {
+        return Vec::new();
+    }
+
+    // Query FTS-eligible terms (>= 3 chars) before short LIKE terms so rare
+    // indexed terms narrow the candidate set early.
+    let mut ordered_terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+    ordered_terms.sort_by_key(|t| usize::from(t.chars().count() < 3));
+
+    // Map `ref_id -> (base_turn_part -> newest (at, doc_id))` across chunks of
+    // the same turn so terms separated by >4,000 chars still match after
+    // `personal_agent::history::split`.
+    let mut matched: HashMap<i32, HashMap<String, (DateTime<Utc>, i32)>> = HashMap::new();
+    for (idx, term) in ordered_terms.into_iter().enumerate() {
+        let rows =
+            query_tier1_term_matches(conn, term, folder_ids, agent_type, include_children).await;
+        if idx == 0 {
+            for row in rows {
+                if !fresh_indexed_ids.contains(&row.ref_id) {
+                    continue;
+                }
+                let turn_key = base_turn_part(&row.part);
+                let turns = matched.entry(row.ref_id).or_default();
+                let stamp = (row.at, row.doc_id);
+                if let Some(prev) = turns.get_mut(turn_key) {
+                    if stamp > *prev {
+                        *prev = stamp;
+                    }
+                } else {
+                    turns.insert(turn_key.to_string(), stamp);
+                }
+            }
+        } else {
+            let mut next: HashMap<i32, HashMap<String, (DateTime<Utc>, i32)>> = HashMap::new();
+            for row in rows {
+                let Some(prev_turns) = matched.get(&row.ref_id) else {
+                    continue;
+                };
+                let turn_key = base_turn_part(&row.part);
+                let Some(&prev_stamp) = prev_turns.get(turn_key) else {
+                    continue;
+                };
+                let best = prev_stamp.max((row.at, row.doc_id));
+                let turns = next.entry(row.ref_id).or_default();
+                if let Some(cur) = turns.get_mut(turn_key) {
+                    if best > *cur {
+                        *cur = best;
+                    }
+                } else {
+                    turns.insert(turn_key.to_string(), best);
+                }
+            }
+            matched = next;
+        }
+        if matched.is_empty() {
+            return Vec::new();
+        }
+    }
+
+    matched
+        .into_iter()
+        .filter_map(|(ref_id, turns)| {
+            let match_count = u32::try_from(turns.len()).unwrap_or(u32::MAX);
+            let (_, doc_id) = turns.into_values().max()?;
+            Some(GroupedHistoryMatch {
+                doc_id,
+                ref_id,
+                match_count,
+            })
+        })
+        .collect()
 }
 
 struct PendingHit {
@@ -638,16 +717,13 @@ pub(crate) async fn search_conversation_contents_core(
         let mut grouped = query_tier1_matches(
             conn,
             &terms,
+            &fresh_indexed_ids,
             options.folder_ids.as_deref(),
             options.agent_type,
             options.include_children,
         )
         .await;
-        grouped.retain(|row| {
-            fresh_indexed_ids.contains(&row.ref_id)
-                && !excluded.contains(&row.ref_id)
-                && summary_by_id.contains_key(&row.ref_id)
-        });
+        grouped.retain(|row| summary_by_id.contains_key(&row.ref_id));
         grouped.sort_by(|a, b| {
             let a_ts = summary_by_id.get(&a.ref_id).map(|s| s.updated_at);
             let b_ts = summary_by_id.get(&b.ref_id).map(|s| s.updated_at);
@@ -681,7 +757,7 @@ pub(crate) async fn search_conversation_contents_core(
                         conversation: summary,
                         excerpt: build_excerpt(&doc.body, &terms),
                         role: normalize_fts_role(&doc.role),
-                        match_count: row.match_count.clamp(1, i64::from(u32::MAX)) as u32,
+                        match_count: row.match_count.max(1),
                     },
                 );
             }
@@ -1375,5 +1451,132 @@ mod tests {
             top2.hits.iter().map(|h| h.conversation.id).collect::<Vec<_>>(),
             vec![newest.id, mid.id]
         );
+    }
+
+    #[tokio::test]
+    async fn tier1_matches_query_terms_across_chunks_of_same_turn() {
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let folder = folder_service::add_folder(conn, "/tmp/search-chunks")
+            .await
+            .unwrap();
+        let same_turn = conversation_service::create(
+            conn,
+            folder.id,
+            AgentType::Codex,
+            Some("Long single turn".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let diff_turns = conversation_service::create(
+            conn,
+            folder.id,
+            AgentType::Codex,
+            Some("Separate turns".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        replace_session(
+            conn,
+            same_turn.id,
+            same_turn.updated_at,
+            vec![
+                NewDoc {
+                    source: SESSION,
+                    ref_id: same_turn.id,
+                    part: "0:t0".into(),
+                    role: "assistant",
+                    bot_id: None,
+                    peer_bot_id: None,
+                    folder_id: Some(folder.id),
+                    agent_type: Some("codex".into()),
+                    title: Some("Long single turn".into()),
+                    body: "alphachunk opening text".into(),
+                    weight: 1,
+                    at: same_turn.updated_at,
+                    row_id: None,
+                    conversation_id: Some(same_turn.id),
+                },
+                NewDoc {
+                    source: SESSION,
+                    ref_id: same_turn.id,
+                    part: "0:t0#1".into(),
+                    role: "assistant",
+                    bot_id: None,
+                    peer_bot_id: None,
+                    folder_id: Some(folder.id),
+                    agent_type: Some("codex".into()),
+                    title: Some("Long single turn".into()),
+                    body: "betachunk closing text".into(),
+                    weight: 1,
+                    at: same_turn.updated_at + chrono::Duration::seconds(1),
+                    row_id: None,
+                    conversation_id: Some(same_turn.id),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        replace_session(
+            conn,
+            diff_turns.id,
+            diff_turns.updated_at,
+            vec![
+                NewDoc {
+                    source: SESSION,
+                    ref_id: diff_turns.id,
+                    part: "0:t0".into(),
+                    role: "assistant",
+                    bot_id: None,
+                    peer_bot_id: None,
+                    folder_id: Some(folder.id),
+                    agent_type: Some("codex".into()),
+                    title: Some("Separate turns".into()),
+                    body: "alphachunk in first turn".into(),
+                    weight: 1,
+                    at: diff_turns.updated_at,
+                    row_id: None,
+                    conversation_id: Some(diff_turns.id),
+                },
+                NewDoc {
+                    source: SESSION,
+                    ref_id: diff_turns.id,
+                    part: "1:t1".into(),
+                    role: "assistant",
+                    bot_id: None,
+                    peer_bot_id: None,
+                    folder_id: Some(folder.id),
+                    agent_type: Some("codex".into()),
+                    title: Some("Separate turns".into()),
+                    body: "betachunk in second turn".into(),
+                    weight: 1,
+                    at: diff_turns.updated_at + chrono::Duration::seconds(1),
+                    row_id: None,
+                    conversation_id: Some(diff_turns.id),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        let res = search_conversation_contents_core(
+            conn,
+            SearchConversationContentsOptions {
+                query: "alphachunk betachunk".into(),
+                folder_ids: Some(vec![folder.id]),
+                include_children: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].conversation.id, same_turn.id);
+        assert_eq!(res.hits[0].match_count, 1);
+        assert!(res.hits[0].excerpt.contains("\u{2}betachunk\u{3}"));
     }
 }
