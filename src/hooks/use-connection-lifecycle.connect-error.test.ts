@@ -34,20 +34,21 @@ vi.mock("@/contexts/task-context", () => {
 const conn = vi.hoisted(() => ({
   status: null as string | null,
   connectError: null as ConnectErrorInfo | null,
+  loadError: null as string | null,
+  connect: vi.fn().mockResolvedValue(undefined),
 }))
 
 vi.mock("@/hooks/use-connection", () => {
-  // A parked request: the call resolves without saying how the request did.
-  const connect = vi.fn().mockResolvedValue(undefined)
   const noop = vi.fn().mockResolvedValue(undefined)
   return {
     useConnection: () => ({
       status: conn.status,
       agentType: null,
       connectError: conn.connectError,
+      loadError: conn.loadError,
       selectorsReady: false,
       hasCachedSelectors: false,
-      connect,
+      connect: conn.connect,
       disconnect: noop,
       sendPrompt: noop,
       setMode: noop,
@@ -82,6 +83,8 @@ describe("useConnectionLifecycle autoConnectError", () => {
   beforeEach(() => {
     conn.status = null
     conn.connectError = null
+    conn.loadError = null
+    conn.connect.mockClear()
   })
 
   it("reports the published failure of a request that was parked", async () => {
@@ -132,5 +135,32 @@ describe("useConnectionLifecycle autoConnectError", () => {
     }
     const { result } = renderDraft()
     expect(result.current.autoConnectError).toBeNull()
+  })
+
+  it("pauses auto-connect and focus reconnect while loadError is set, then retries once cleared", () => {
+    conn.status = "disconnected"
+    conn.loadError = "This session is open elsewhere."
+    const { result, rerender } = renderHook(
+      ({ isActive }: { isActive: boolean }) =>
+        useConnectionLifecycle({
+          contextKey: "draft-tab",
+          agentType: "codex",
+          isActive,
+          workingDir: "/tmp/proj",
+        }),
+      { initialProps: { isActive: true } }
+    )
+    expect(conn.connect).not.toHaveBeenCalled()
+
+    rerender({ isActive: false })
+    rerender({ isActive: true })
+    expect(conn.connect).not.toHaveBeenCalled()
+
+    result.current.handleFocus()
+    expect(conn.connect).not.toHaveBeenCalled()
+
+    conn.loadError = null
+    rerender({ isActive: true })
+    expect(conn.connect).toHaveBeenCalledTimes(1)
   })
 })
