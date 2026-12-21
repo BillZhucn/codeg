@@ -2719,7 +2719,14 @@
       "typeToSearch": "اكتب للبحث في المحادثات",
       "typeToSearchFiles": "اكتب للبحث في الملفات أو المجلدات",
       "noResults": "لم يتم العثور على نتائج.",
-      "untitledConversation": "محادثة بدون عنوان"
+      "untitledConversation": "محادثة بدون عنوان",
+      "titleMatchesHeading": "تطابق العناوين",
+      "contentMatchesHeading": "تطابق محتوى الرسائل",
+      "searchingContent": "جارٍ البحث في الرسائل...",
+      "contentTruncatedHint": "يتم عرض أحدث النتائج — اكتب المزيد لتضييق البحث",
+      "matchCount": "{count} تطابق",
+      "roleUser": "أنت",
+      "roleAssistant": "الوكيل"
     },
     "folderTitleBar": {
       "showSidebar": "إظهار الشريط الجانبي",
@@ -4770,6 +4777,7 @@
       "codegMcpTool": {
         "getSessionInfo": "قراءة المحادثة {session}",
         "getSessionInfoNoId": "قراءة محادثة",
+        "openSessionTarget": "فتح الجلسة {session}",
         "listSessions": "سرد الجلسات",
         "listSessionsWithFilter": "سرد الجلسات ({filter})",
         "sendSessionMessage": "إرسال رسالة إلى الجلسة {session}",

@@ -24,6 +24,7 @@ import type {
   FolderLinkPlan,
   FolderLinkRequestItem,
   DbConversationSummary,
+  ConversationContentSearchResult,
   ImportResult,
   OpenedTab,
   OpenedTabsSnapshot,
@@ -563,6 +564,24 @@ export async function listChildConversations(
 ): Promise<DbConversationSummary[]> {
   return invoke("list_child_conversations", {
     parentConversationId,
+  })
+}
+
+export async function searchConversationContents(params: {
+  query: string
+  folder_ids?: number[] | null
+  agent_type?: AgentType | null
+  include_children?: boolean | null
+  exclude_conversation_ids?: number[] | null
+  limit?: number | null
+}): Promise<ConversationContentSearchResult> {
+  return invoke("search_conversation_contents", {
+    query: params.query,
+    folderIds: params.folder_ids ?? null,
+    agentType: params.agent_type ?? null,
+    includeChildren: params.include_children ?? null,
+    excludeConversationIds: params.exclude_conversation_ids ?? null,
+    limit: params.limit ?? null,
   })
 }
 

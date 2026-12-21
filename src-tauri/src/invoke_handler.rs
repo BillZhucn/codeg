@@ -148,6 +148,7 @@ mod group_02 {
         crate::commands::conversations::get_antigravity_teamwork_board,
         crate::commands::conversations::list_all_conversations,
         crate::commands::conversations::list_child_conversations,
+        crate::commands::conversation_search::search_conversation_contents,
         crate::commands::conversations::list_opened_tabs,
         crate::commands::conversations::save_opened_tabs,
         crate::commands::conversations::import_local_conversations,

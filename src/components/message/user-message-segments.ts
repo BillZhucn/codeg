@@ -4,6 +4,7 @@ import {
   INVOCATION_TOKEN_RE,
   type KnownInvocations,
 } from "@/lib/invocation-token"
+import { ALL_AGENT_TYPES, type AgentType } from "@/lib/types"
 import {
   tokenizeReferenceLinks,
   unescapeReferenceLabel,
@@ -24,6 +25,80 @@ export type UserMessageSegment =
  * are always inserted via the `@`·`/`·`$` menus and serialize to `file:`/`codeg:`).
  */
 const REFERENCE_SCHEME = /^(?:file:|codeg:)/i
+const MAX_SESSION_ID = 0x7fff_ffff
+const SESSION_MESSAGE_HEADER_RE =
+  /\[Message from codeg:\/\/session\/([1-9]\d{0,9})(?: \(([^\]\r\n]*)\))?\]/g
+
+function parseSessionHeaderReference(
+  id: string,
+  rawMeta: string | undefined
+): ReferenceAttrs | null {
+  const numericId = Number(id)
+  if (
+    !Number.isSafeInteger(numericId) ||
+    numericId <= 0 ||
+    numericId > MAX_SESSION_ID
+  ) {
+    return null
+  }
+  const meta = rawMeta?.trim() ?? ""
+  let agentType: AgentType | null = null
+  let label = `#${id}`
+  if (meta) {
+    const sepIdx = meta.indexOf(" · ")
+    if (sepIdx > 0) {
+      const maybeAgent = meta.slice(0, sepIdx)
+      const restTitle = meta.slice(sepIdx + 3).trim()
+      if ((ALL_AGENT_TYPES as readonly string[]).includes(maybeAgent)) {
+        agentType = maybeAgent as AgentType
+        label = restTitle ? `#${id} · ${restTitle}` : `#${id} · ${maybeAgent}`
+      } else {
+        label = `#${id} · ${meta}`
+      }
+    } else if ((ALL_AGENT_TYPES as readonly string[]).includes(meta)) {
+      agentType = meta as AgentType
+      label = `#${id} · ${meta}`
+    } else {
+      label = `#${id} · ${meta}`
+    }
+  }
+  return {
+    refType: "session",
+    id,
+    label,
+    uri: `codeg://session/${id}`,
+    meta: agentType ? { agentType } : null,
+  }
+}
+
+/**
+ * Split cross-session message envelope headers (`[Message from
+ * codeg://session/<id> (...)]`) into clickable session reference badges while
+ * leaving the surrounding prose and bracket framing intact.
+ */
+function pushTextWithSessionHeaders(
+  value: string,
+  out: UserMessageSegment[],
+  known: KnownInvocations | undefined
+): void {
+  SESSION_MESSAGE_HEADER_RE.lastIndex = 0
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = SESSION_MESSAGE_HEADER_RE.exec(value)) !== null) {
+    const attrs = parseSessionHeaderReference(match[1], match[2])
+    if (!attrs) continue
+    if (match.index > lastIndex) {
+      pushProseSegments(value.slice(lastIndex, match.index), out, known)
+    }
+    out.push({ kind: "text", text: "[Message from " })
+    out.push({ kind: "reference", attrs })
+    out.push({ kind: "text", text: "]" })
+    lastIndex = SESSION_MESSAGE_HEADER_RE.lastIndex
+  }
+  if (lastIndex < value.length) {
+    pushProseSegments(value.slice(lastIndex), out, known)
+  }
+}
 
 /**
  * Split a plain-prose run into literal text and bare `/slug`·`$slug` skill
@@ -125,7 +200,7 @@ export function parseUserMessageSegments(
       out.push({ kind: "text", text: token.raw })
       continue
     }
-    pushProseSegments(token.value, out, known)
+    pushTextWithSessionHeaders(token.value, out, known)
   }
   return out
 }

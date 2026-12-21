@@ -10,17 +10,32 @@ import enMessages from "@/i18n/messages/en.json"
 // only render once the folder holds more than one agent type.
 const workspace = vi.hoisted(() => ({
   activeFolderId: null as number | null,
-  conversations: [] as { folder_id: number; agent_type: string }[],
+  conversations: [] as {
+    id?: number
+    folder_id: number
+    agent_type: string
+    title?: string | null
+  }[],
+}))
+
+const apiMocks = vi.hoisted(() => ({
+  listAllConversations: vi.fn(async () => []),
+  searchConversationContents: vi.fn(async () => ({
+    hits: [],
+    truncated: false,
+  })),
+  openTab: vi.fn(),
 }))
 
 vi.mock("@/components/agent-icon", () => ({ AgentIcon: () => null }))
 
 vi.mock("@/lib/api", () => ({
-  listAllConversations: vi.fn(async () => []),
+  listAllConversations: apiMocks.listAllConversations,
+  searchConversationContents: apiMocks.searchConversationContents,
 }))
 
 vi.mock("@/contexts/tab-context", () => ({
-  useTabActions: () => ({ openTab: vi.fn() }),
+  useTabActions: () => ({ openTab: apiMocks.openTab }),
 }))
 
 vi.mock("@/contexts/workbench-route-context", () => ({
@@ -72,6 +87,11 @@ describe("SearchCommandDialog focus", () => {
     workspace.activeFolderId = null
     workspace.conversations = []
     fileTree.reset.mockReset()
+    apiMocks.listAllConversations.mockReset().mockResolvedValue([])
+    apiMocks.searchConversationContents
+      .mockReset()
+      .mockResolvedValue({ hits: [], truncated: false })
+    apiMocks.openTab.mockReset()
   })
 
   it("opens with the cursor in the search box, so typing searches", async () => {
@@ -154,5 +174,82 @@ describe("SearchCommandDialog focus", () => {
     fileTree.reset.mockClear()
     rerender(dialog(false))
     expect(fileTree.reset).toHaveBeenCalledExactlyOnceWith(true)
+  })
+
+  it("searches child conversations and chat content title-first without cmdk filtering out content hits", async () => {
+    workspace.activeFolderId = 1
+    workspace.conversations = [
+      { id: 10, folder_id: 1, agent_type: "claude_code", title: "Parent Chat" },
+    ]
+    apiMocks.listAllConversations.mockResolvedValue([
+      {
+        id: 11,
+        folder_id: 1,
+        agent_type: "codex",
+        status: "completed",
+        title: "Needle sub-session",
+        parent_id: 10,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ])
+    apiMocks.searchConversationContents.mockResolvedValue({
+      hits: [
+        {
+          conversation: {
+            id: 22,
+            folder_id: 1,
+            agent_type: "claude_code",
+            status: "completed",
+            title: "Completely different heading",
+            parent_id: 10,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+          excerpt: "discussed \u0002needle\u0003 inside message",
+          role: "assistant",
+          match_count: 3,
+          parent_title: "Parent Chat",
+        },
+      ],
+      truncated: false,
+    })
+
+    const user = userEvent.setup()
+    renderDialog()
+    await user.keyboard("needle")
+
+    expect(await screen.findByText("Needle sub-session")).toBeInTheDocument()
+    expect(
+      await screen.findByText("Completely different heading")
+    ).toBeInTheDocument()
+    expect(apiMocks.listAllConversations).toHaveBeenCalledWith(
+      expect.objectContaining({
+        folder_ids: [1],
+        search: "needle",
+        include_children: true,
+      })
+    )
+    expect(apiMocks.searchConversationContents).toHaveBeenCalledWith(
+      expect.objectContaining({
+        query: "needle",
+        folder_ids: [1],
+        include_children: true,
+        exclude_conversation_ids: [11],
+      })
+    )
+    expect(
+      screen.getByText(enMessages.Folder.search.titleMatchesHeading)
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(enMessages.Folder.search.contentMatchesHeading)
+    ).toBeInTheDocument()
+    expect(screen.getAllByText("↳ Parent Chat")).toHaveLength(2)
+    expect(screen.getByText("3 matches")).toBeInTheDocument()
+    const mark = document.querySelector("mark")
+    expect(mark?.textContent).toBe("needle")
+
+    await user.click(screen.getByText("Completely different heading"))
+    expect(apiMocks.openTab).toHaveBeenCalledWith(1, 22, "claude_code", true)
   })
 })

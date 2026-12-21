@@ -39,6 +39,7 @@ pub mod computer;
 pub mod computer_tools;
 pub mod config_sync;
 pub use codeg_core::commands::conversation_ops;
+pub mod conversation_search;
 pub mod conversation_tags;
 pub mod conversations;
 #[cfg(test)]

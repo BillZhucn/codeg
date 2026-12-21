@@ -2719,7 +2719,14 @@
       "typeToSearch": "Tapez pour rechercher des conversations",
       "typeToSearchFiles": "Tapez pour rechercher des fichiers ou répertoires",
       "noResults": "Aucun résultat trouvé.",
-      "untitledConversation": "Conversation sans titre"
+      "untitledConversation": "Conversation sans titre",
+      "titleMatchesHeading": "Titres correspondants",
+      "contentMatchesHeading": "Correspondances dans les messages",
+      "searchingContent": "Recherche dans les messages...",
+      "contentTruncatedHint": "Affichage des résultats récents — précisez la recherche",
+      "matchCount": "{count} correspondances",
+      "roleUser": "Vous",
+      "roleAssistant": "Agent"
     },
     "folderTitleBar": {
       "showSidebar": "Afficher la barre latérale",
@@ -4770,6 +4777,7 @@
       "codegMcpTool": {
         "getSessionInfo": "Lecture de la session {session}",
         "getSessionInfoNoId": "Lecture d’une session",
+        "openSessionTarget": "Ouvrir la session {session}",
         "listSessions": "Liste des sessions",
         "listSessionsWithFilter": "Liste des sessions ({filter})",
         "sendSessionMessage": "Message vers la session {session}",
