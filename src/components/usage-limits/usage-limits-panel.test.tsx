@@ -600,9 +600,11 @@ describe("ComposerUsageLimits with the session's own report", () => {
     useUsageViewPrefs.setState({ readout: "used" })
   })
 
-  it("shows the report the session draws on", () => {
+  it("shows the report the session draws on with a pacing tick and no pacing row", () => {
     renderFor([])
     expect(screen.getByTestId("composer-usage-limits")).toBeInTheDocument()
+    expect(screen.getByTestId("usage-window-pace-marker")).toBeInTheDocument()
+    expect(screen.queryByTestId("usage-window-pacing")).not.toBeInTheDocument()
   })
 
   it("shows nothing for an agent whose reads are switched off", () => {

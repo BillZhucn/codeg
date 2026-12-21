@@ -52,7 +52,9 @@ import {
   computeWindowPacing,
   formatPaceRate,
   formatPaceSpan,
+  paceMarkerPercent,
   type PacingStatus,
+  type WindowPacing,
 } from "@/lib/usage-limits/pacing"
 import type { LimitsReadout } from "@/lib/usage-limits/view-prefs"
 import { cn } from "@/lib/utils"
@@ -246,6 +248,17 @@ export function useResetText() {
   }
 }
 
+export function usePaceMarkerTitle() {
+  const t = useTranslations("UsageLimits")
+  const locale = useLocale()
+  return (pacing: WindowPacing): string =>
+    t("pacing.markerTitle", {
+      elapsed: Math.round(pacing.elapsedPercent),
+      baseline: formatPaceRate(pacing.baselinePerUnit, locale),
+      unit: pacing.unit === "day" ? t("pacing.unitDay") : t("pacing.unitHour"),
+    })
+}
+
 function useWindowPeriodBadge() {
   const t = useTranslations("UsageLimits")
   return (window: UsageWindow): { text: string; className: string } | null => {
@@ -289,6 +302,7 @@ export function WindowBar({
   now,
   meta,
   showPacing = false,
+  showPaceMarker = showPacing,
 }: {
   window: UsageWindow
   readout: LimitsReadout
@@ -297,28 +311,26 @@ export function WindowBar({
   meta?: string | null
   /** Shows the elapsed-time marker and burn-rate / budget line on the main page. */
   showPacing?: boolean
+  /** Shows only the elapsed-time reference tick on the progress bar (defaults to `showPacing`). */
+  showPaceMarker?: boolean
 }) {
   const t = useTranslations("UsageLimits")
   const locale = useLocale()
   const label = useWindowLabel()
   const periodBadge = useWindowPeriodBadge()(window)
   const resetText = useResetText()
+  const paceMarkerTitle = usePaceMarkerTitle()
   const tone = usageTone(window.used_percent)
   const pct = shownPercent(window.used_percent, readout)
   const trailing = meta ?? resetText(window.resets_at, now)
-  const pacing = showPacing ? computeWindowPacing(window, now) : null
-  const markerPct = pacing
-    ? readout === "used"
-      ? pacing.elapsedPercent
-      : 100 - pacing.elapsedPercent
-    : null
-  const unitText = pacing
-    ? pacing.unit === "day"
-      ? t("pacing.unitDay")
-      : t("pacing.unitHour")
-    : ""
+  const pacing =
+    showPacing || showPaceMarker ? computeWindowPacing(window, now) : null
+  const markerPct =
+    showPaceMarker && pacing
+      ? paceMarkerPercent(pacing.elapsedPercent, readout)
+      : null
   const shortfallText = (() => {
-    if (!pacing?.projectedExhaustion) return null
+    if (!showPacing || !pacing?.projectedExhaustion) return null
     const span = formatPaceSpan(pacing.projectedExhaustion.shortfallMs)
     if (span.kind === "days") return t("pacing.spanDays", { count: span.days })
     if (span.kind === "hours")
@@ -371,17 +383,13 @@ export function WindowBar({
         {pacing && markerPct !== null ? (
           <span
             data-testid="usage-window-pace-marker"
-            className="pointer-events-auto absolute top-1/2 h-3 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-foreground/60 ring-1 ring-card"
-            style={{ left: `${markerPct}%` }}
-            title={t("pacing.markerTitle", {
-              elapsed: Math.round(pacing.elapsedPercent),
-              baseline: formatPaceRate(pacing.baselinePerUnit, locale),
-              unit: unitText,
-            })}
+            className="pointer-events-auto absolute top-1/2 h-3 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-foreground/60 ring-1 ring-card rtl:translate-x-1/2"
+            style={{ insetInlineStart: `${markerPct}%` }}
+            title={paceMarkerTitle(pacing)}
           />
         ) : null}
       </div>
-      {pacing ? (
+      {showPacing && pacing ? (
         <div
           data-testid="usage-window-pacing"
           className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.6875rem] leading-tight text-muted-foreground tabular-nums"

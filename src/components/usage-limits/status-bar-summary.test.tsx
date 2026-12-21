@@ -435,4 +435,52 @@ describe("UsageLimitsStatusSummary", () => {
     expect(account).toHaveTextContent("Showing figures from 2 minutes ago.")
     expect(account).not.toHaveTextContent("20 minutes ago")
   })
+
+  it("shows pacing reference ticks in status bar and popover and flips them with readout mode", async () => {
+    const resetsAt = new Date(Date.now() + 225 * 60_000).toISOString()
+    const timedSnap: UsageLimitsSnapshot = {
+      ...snapshotWith(true),
+      reports: [
+        report("codex:1", "codex", [
+          { ...win("five_hour", 40), resets_at: resetsAt },
+          { ...win("weekly", 15), kind: "weekly", resets_at: null },
+        ]),
+      ],
+    }
+    h.snapshot.mockResolvedValue(timedSnap)
+    h.refresh.mockResolvedValue(timedSnap)
+    renderSummary()
+
+    const summary = await screen.findByTestId("usage-limits-status-summary")
+    const barMarkers = await screen.findAllByTestId("status-bar-pace-marker")
+    expect(barMarkers).toHaveLength(1)
+    expect(parseFloat(barMarkers[0].style.insetInlineStart)).toBeCloseTo(25, 0)
+    expect(barMarkers[0].parentElement?.getAttribute("title")).toMatch(
+      /Time elapsed: 25%/
+    )
+
+    await userEvent.click(summary)
+    const popoverMarkers = screen.getAllByTestId("usage-window-pace-marker")
+    expect(popoverMarkers).toHaveLength(1)
+    expect(parseFloat(popoverMarkers[0].style.insetInlineStart)).toBeCloseTo(
+      25,
+      0
+    )
+    expect(popoverMarkers[0].getAttribute("title")).toMatch(/Time elapsed: 25%/)
+    expect(screen.queryByTestId("usage-window-pacing")).not.toBeInTheDocument()
+
+    await userEvent.click(
+      screen.getByTestId("usage-limits-summary-readout-toggle")
+    )
+    expect(
+      parseFloat(
+        screen.getByTestId("status-bar-pace-marker").style.insetInlineStart
+      )
+    ).toBeCloseTo(75, 0)
+    expect(
+      parseFloat(
+        screen.getByTestId("usage-window-pace-marker").style.insetInlineStart
+      )
+    ).toBeCloseTo(75, 0)
+  })
 })

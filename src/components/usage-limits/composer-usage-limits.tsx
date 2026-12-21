@@ -119,7 +119,7 @@ export function ComposerUsageLimits({
       {windows.length > 0 ? (
         <div
           className={cn(
-            "mt-2 space-y-1.5",
+            "mt-2 space-y-2",
             report.state.kind === "unavailable" && "opacity-60"
           )}
         >
@@ -130,6 +130,7 @@ export function ComposerUsageLimits({
               readout={readout}
               now={now}
               meta=""
+              showPaceMarker
             />
           ))}
         </div>
