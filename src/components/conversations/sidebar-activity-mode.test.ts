@@ -123,11 +123,12 @@ describe("selectActivityConversationsWithReuse", () => {
       []
     )
 
+    // Tier -1 (pinned): 2 (pinned_at 12:00)
     // Tier 0 (awaiting): 5 (07:00), 9 (06:00)
     // Tier 1 (running): 4 (11:00), 3 (08:00)
-    // Tier 2 (rest, sorted by updated_at desc, including pinned + chat): 7 (13:00), 2 (12:00), 1 (10:00)
+    // Tier 2 (rest, sorted by updated_at desc, including chat): 7 (13:00), 1 (10:00)
     // Excluded: 6 (closed folder), 8 (completed and not active)
-    expect(selected.map((c) => c.id)).toEqual([5, 9, 4, 3, 7, 2, 1])
+    expect(selected.map((c) => c.id)).toEqual([2, 5, 9, 4, 3, 7, 1])
     expect(isConversationActive(awaitingCompleted, attention)).toBe(true)
     expect(isConversationActive(idleOld, attention)).toBe(false)
 
@@ -158,6 +159,68 @@ describe("selectActivityConversationsWithReuse", () => {
       []
     )
     expect(withCompleted.map((c) => c.id)).toEqual([8, 1])
+  })
+
+  it("sorts pinned conversations by pinned_at desc (id desc tie-break), keeps completed pinned items visible, and excludes closed folders", () => {
+    const pinnedOldUpdatedNew = conv(1, 10, {
+      status: "in_progress",
+      updated_at: "2026-01-10T12:00:00.000Z",
+      pinned_at: "2026-01-01T10:00:00.000Z",
+    })
+    const pinnedCompletedNewest = conv(2, 10, {
+      status: "completed",
+      updated_at: "2026-01-01T01:00:00.000Z",
+      pinned_at: "2026-01-05T10:00:00.000Z",
+    })
+    const pinnedTieLow = conv(3, 10, {
+      status: "pending_review",
+      updated_at: "2026-01-09T01:00:00.000Z",
+      pinned_at: "2026-01-03T10:00:00.000Z",
+    })
+    const pinnedTieHighChat = conv(4, 500, {
+      kind: "chat",
+      status: "completed",
+      updated_at: "2026-01-01T02:00:00.000Z",
+      pinned_at: "2026-01-03T10:00:00.000Z",
+    })
+    const pinnedClosedFolder = conv(5, 99, {
+      status: "in_progress",
+      updated_at: "2026-01-10T15:00:00.000Z",
+      pinned_at: "2026-01-09T10:00:00.000Z",
+    })
+    const unpinnedCompleted = conv(6, 10, {
+      status: "completed",
+      updated_at: "2026-01-10T14:00:00.000Z",
+    })
+    const unpinnedAwaiting = conv(7, 10, {
+      status: "in_progress",
+      updated_at: "2026-01-01T05:00:00.000Z",
+    })
+
+    const attention: AttentionIndex = new Map([
+      [1, "permission"],
+      [7, "question"],
+    ])
+    const selected = selectActivityConversationsWithReuse(
+      [
+        pinnedOldUpdatedNew,
+        pinnedCompletedNewest,
+        pinnedTieLow,
+        pinnedTieHighChat,
+        pinnedClosedFolder,
+        unpinnedCompleted,
+        unpinnedAwaiting,
+      ],
+      false,
+      new Set([10]),
+      attention,
+      []
+    )
+
+    // Pinned tier (-1) sorted by pinned_at desc, id desc tie-break: 2, 4, 3, 1
+    // Then awaiting unpinned: 7
+    // Excluded: 5 (closed folder), 6 (unpinned completed)
+    expect(selected.map((c) => c.id)).toEqual([2, 4, 3, 1, 7])
   })
 })
 
@@ -505,6 +568,135 @@ describe("buildActivityRows", () => {
     expect(groups.map((g) => g.groupId)).toEqual([
       "today",
       `weekday:${new Date(2026, 11, 13, 0, 0, 0, 0).getTime()}`,
+    ])
+  })
+
+  it("places pinned conversations exclusively in the first pinned group and expands their sub-sessions", () => {
+    const pinnedAwaiting = conv(1, 10, {
+      status: "in_progress",
+      updated_at: dayIso(10, 10),
+      pinned_at: dayIso(0, 14),
+      child_count: 1,
+    })
+    const pinnedChild = conv(11, 10, {
+      parent_id: 1,
+      status: "pending_review",
+    })
+    const pinnedRunning = conv(2, 10, {
+      status: "in_progress",
+      updated_at: dayIso(0, 12),
+      pinned_at: dayIso(1, 10),
+    })
+    const pinnedUnchecked = conv(3, 10, {
+      status: "pending_review",
+      updated_at: dayIso(2, 10),
+      pinned_at: dayIso(2, 10),
+    })
+    const unpinnedRunning = conv(4, 10, {
+      status: "in_progress",
+      updated_at: dayIso(0, 9),
+    })
+    const unpinnedToday = conv(5, 10, {
+      status: "pending_review",
+      updated_at: dayIso(0, 11),
+    })
+
+    const attention: AttentionIndex = new Map([[1, "permission"]])
+    const uncheckedIds = new Set([3])
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [1, [pinnedChild]],
+    ])
+
+    expect(
+      classifyActivityConversation(pinnedAwaiting, attention, NOW)
+    ).toEqual({ groupId: "pinned" })
+    expect(classifyActivityConversation(pinnedRunning, null, NOW)).toEqual({
+      groupId: "pinned",
+    })
+    expect(
+      classifyActivityConversation(
+        pinnedUnchecked,
+        null,
+        NOW,
+        childrenByParent,
+        new Set(),
+        new Map(),
+        uncheckedIds
+      )
+    ).toEqual({ groupId: "pinned" })
+
+    const selected = selectActivityConversationsWithReuse(
+      [
+        unpinnedToday,
+        unpinnedRunning,
+        pinnedUnchecked,
+        pinnedRunning,
+        pinnedAwaiting,
+      ],
+      false,
+      new Set([10]),
+      attention,
+      [],
+      childrenByParent,
+      new Set(),
+      new Map(),
+      uncheckedIds
+    )
+
+    const rows = buildActivityRows({
+      conversations: selected,
+      attention,
+      uncheckedIds,
+      conversationExpanded: new Set([1]),
+      childrenByParent,
+      currentTime: NOW,
+    })
+
+    const groups = rows.filter(
+      (r): r is ActivityGroupRow => r.kind === "activity-group"
+    )
+    expect(groups).toEqual([
+      { kind: "activity-group", groupId: "pinned", count: 3, isFirst: true },
+      { kind: "activity-group", groupId: "priorities", count: 1 },
+      { kind: "activity-group", groupId: "today", count: 1 },
+    ])
+
+    expect(
+      rows.map((r) =>
+        r.kind === "activity-group"
+          ? `group:${r.groupId}:${r.count}`
+          : r.kind === "conversation"
+            ? `conv:${r.conversation.id}@${r.depth}:${Boolean(r.activity)}`
+            : r.kind
+      )
+    ).toEqual([
+      "group:pinned:3",
+      "conv:1@0:true",
+      "conv:11@1:true",
+      "conv:2@0:true",
+      "conv:3@0:true",
+      "group:priorities:1",
+      "conv:4@0:true",
+      "group:today:1",
+      "conv:5@0:true",
+    ])
+
+    // When nothing is pinned, pinned group is omitted and priorities becomes isFirst.
+    const unpinnedRows = buildActivityRows({
+      conversations: [unpinnedRunning, unpinnedToday],
+      currentTime: NOW,
+    })
+    const unpinnedGroups = unpinnedRows.filter(
+      (r): r is ActivityGroupRow => r.kind === "activity-group"
+    )
+    expect(unpinnedGroups).toEqual([
+      {
+        kind: "activity-group",
+        groupId: "priorities",
+        count: 1,
+        isFirst: true,
+      },
+      { kind: "activity-group", groupId: "today", count: 1 },
     ])
   })
 })

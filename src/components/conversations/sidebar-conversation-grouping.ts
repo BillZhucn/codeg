@@ -1417,6 +1417,7 @@ export interface SubsessionLoadingRow {
 }
 
 export type ActivityGroupId =
+  | "pinned"
   | "priorities"
   | "today"
   | "yesterday"
@@ -1974,10 +1975,11 @@ function activityTier(
 
 /**
  * Select and sort every reachable conversation for the flat Codex-style
- * "Activity" timeline: awaiting (tier 0) > running (tier 1) > unchecked
- * finished (tier 2) > remaining (tier 3), each ordered by `updated_at` desc.
- * Pinned sessions stay inline so no active or unchecked work is hidden, while
- * closed folders remain excluded.
+ * "Activity" timeline: pinned (tier -1, ordered by `pinned_at` desc) >
+ * awaiting (tier 0) > running (tier 1) > unchecked finished (tier 2) >
+ * remaining (tier 3), with non-pinned tiers ordered by `updated_at` desc.
+ * Pinned sessions stay visible even when `showCompleted` is off (matching
+ * Grouped mode), while closed folders remain excluded.
  */
 export function selectActivityConversationsWithReuse(
   conversations: readonly DbConversationSummary[],
@@ -1997,6 +1999,7 @@ export function selectActivityConversationsWithReuse(
   for (const conv of conversations) {
     const isChat = conv.kind === "chat"
     if (!isChat && !openFolderIds.has(conv.folder_id)) continue
+    const isPinned = conv.pinned_at != null
     const priority = isConversationPriority(
       conv,
       attention,
@@ -2005,7 +2008,14 @@ export function selectActivityConversationsWithReuse(
       parentByConversationId,
       uncheckedIds
     )
-    if (!showCompleted && conv.status === "completed" && !priority) continue
+    if (
+      !showCompleted &&
+      conv.status === "completed" &&
+      !priority &&
+      !isPinned
+    ) {
+      continue
+    }
     next.push(conv)
   }
   if (next.length > 1) {
@@ -2013,20 +2023,25 @@ export function selectActivityConversationsWithReuse(
     for (const conv of next) {
       tiers.set(
         conv.id,
-        activityTier(
-          conv,
-          attention,
-          childrenByParent,
-          childrenLoading,
-          parentByConversationId,
-          uncheckedIds
-        )
+        conv.pinned_at != null
+          ? -1
+          : activityTier(
+              conv,
+              attention,
+              childrenByParent,
+              childrenLoading,
+              parentByConversationId,
+              uncheckedIds
+            )
       )
     }
     const { updated, created } = buildSortKeyMaps(next, childrenByParent)
     next.sort((left, right) => {
-      const tierDiff = (tiers.get(left.id) ?? 2) - (tiers.get(right.id) ?? 2)
+      const leftTier = tiers.get(left.id) ?? 3
+      const rightTier = tiers.get(right.id) ?? 3
+      const tierDiff = leftTier - rightTier
       if (tierDiff !== 0) return tierDiff
+      if (leftTier === -1) return compareByPinnedAtDesc(left, right)
       const updatedDiff =
         (updated.get(right.id) ?? 0) - (updated.get(left.id) ?? 0)
       if (updatedDiff !== 0) return updatedDiff
@@ -2041,9 +2056,9 @@ export function selectActivityConversationsWithReuse(
 
 /**
  * Classify an Activity-mode root conversation into Codex-style chronological
- * sections: Priorities (awaiting/in-progress/unchecked finished, including
- * active or unchecked sub-session trees) → Today → Yesterday → individual
- * calendar weekdays (2–6 days ago) → Previous 30 Days → Older.
+ * sections: Pinned → Priorities (awaiting/in-progress/unchecked finished,
+ * including active or unchecked sub-session trees) → Today → Yesterday →
+ * individual calendar weekdays (2–6 days ago) → Previous 30 Days → Older.
  */
 export function classifyActivityConversation(
   conv: DbConversationSummary,
@@ -2058,6 +2073,9 @@ export function classifyActivityConversation(
   uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED,
   boundaries?: LocalDayBoundaries
 ): { groupId: ActivityGroupId; dayStartMs?: number } {
+  if (conv.pinned_at != null) {
+    return { groupId: "pinned" }
+  }
   if (
     isConversationPriority(
       conv,
@@ -2087,8 +2105,8 @@ export function classifyActivityConversation(
 
 /**
  * Build the flat virtualizer row list for "Activity" mode, grouped into
- * Codex-style sections (Priorities / Today / Yesterday / Weekday / Previous
- * 30 Days / Older), omitting empty buckets.
+ * Codex-style sections (Pinned / Priorities / Today / Yesterday / Weekday /
+ * Previous 30 Days / Older), omitting empty buckets.
  */
 export function buildActivityRows(args: {
   conversations: readonly DbConversationSummary[]
@@ -2144,6 +2162,7 @@ export function buildActivityRows(args: {
     groupId: ActivityGroupId
     dayStartMs?: number
   }> = [
+    { groupId: "pinned" },
     { groupId: "priorities" },
     { groupId: "today" },
     { groupId: "yesterday" },

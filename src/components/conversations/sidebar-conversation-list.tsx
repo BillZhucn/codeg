@@ -2012,10 +2012,22 @@ export function SidebarConversationList({
     [uncheckedIds, childrenByParent, parentByConversationId]
   )
 
-  const activityUncheckedIds = useMemo(
+  const activityPinnedUncheckedIds = useMemo(
     () =>
       listMode === "activity"
-        ? collectScopedUncheckedIds(activityConversations)
+        ? collectScopedUncheckedIds(
+            activityConversations.filter((conv) => conv.pinned_at != null)
+          )
+        : [],
+    [listMode, collectScopedUncheckedIds, activityConversations]
+  )
+
+  const activityPrioritiesUncheckedIds = useMemo(
+    () =>
+      listMode === "activity"
+        ? collectScopedUncheckedIds(
+            activityConversations.filter((conv) => conv.pinned_at == null)
+          )
         : [],
     [listMode, collectScopedUncheckedIds, activityConversations]
   )
@@ -2990,11 +3002,17 @@ export function SidebarConversationList({
     useConversationUncheckedStore.getState().markChecked(id)
   }, [])
 
-  const handleMarkActivityAllChecked = useCallback(() => {
+  const handleMarkActivityPinnedAllChecked = useCallback(() => {
     useConversationUncheckedStore
       .getState()
-      .markManyChecked(activityUncheckedIds)
-  }, [activityUncheckedIds])
+      .markManyChecked(activityPinnedUncheckedIds)
+  }, [activityPinnedUncheckedIds])
+
+  const handleMarkActivityPrioritiesAllChecked = useCallback(() => {
+    useConversationUncheckedStore
+      .getState()
+      .markManyChecked(activityPrioritiesUncheckedIds)
+  }, [activityPrioritiesUncheckedIds])
 
   const handleMarkRecentAllChecked = useCallback(() => {
     useConversationUncheckedStore.getState().markManyChecked(recentUncheckedIds)
@@ -4030,20 +4048,27 @@ export function SidebarConversationList({
     }
     if (row.kind === "activity-group") {
       const label =
-        row.groupId === "priorities"
-          ? t("activityPrioritiesGroup")
-          : row.groupId === "today"
-            ? t("timeGroupToday")
-            : row.groupId === "yesterday"
-              ? t("timeGroupYesterday")
-              : row.groupId === "previous30Days"
-                ? t("timeGroupPrevious30Days")
-                : row.groupId === "older"
-                  ? t("timeGroupOlder")
-                  : row.dayStartMs !== undefined
-                    ? formatActivityWeekdayLabel(row.dayStartMs, locale)
-                    : ""
+        row.groupId === "pinned"
+          ? t("sectionPinned")
+          : row.groupId === "priorities"
+            ? t("activityPrioritiesGroup")
+            : row.groupId === "today"
+              ? t("timeGroupToday")
+              : row.groupId === "yesterday"
+                ? t("timeGroupYesterday")
+                : row.groupId === "previous30Days"
+                  ? t("timeGroupPrevious30Days")
+                  : row.groupId === "older"
+                    ? t("timeGroupOlder")
+                    : row.dayStartMs !== undefined
+                      ? formatActivityWeekdayLabel(row.dayStartMs, locale)
+                      : ""
+      const isPinnedGroup = row.groupId === "pinned"
       const isPriorities = row.groupId === "priorities"
+      const showCount = isPinnedGroup || isPriorities
+      const showMarkAllChecked =
+        (isPinnedGroup && activityPinnedUncheckedIds.length > 0) ||
+        (isPriorities && activityPrioritiesUncheckedIds.length > 0)
       return (
         <div
           data-activity-group={row.groupId}
@@ -4051,16 +4076,20 @@ export function SidebarConversationList({
         >
           <div className="flex h-[1.75rem] items-center gap-1.5 px-[0.5rem] text-[0.75rem] font-medium text-muted-foreground/75 select-none">
             <span className="truncate">{label}</span>
-            {isPriorities && (
+            {showCount && (
               <span className="shrink-0 text-[0.6875rem] font-normal tabular-nums text-muted-foreground/60">
                 {row.count}
               </span>
             )}
-            {isPriorities && activityUncheckedIds.length > 0 && (
+            {showMarkAllChecked && (
               <button
                 type="button"
                 data-mark-all-checked=""
-                onClick={handleMarkActivityAllChecked}
+                onClick={
+                  isPinnedGroup
+                    ? handleMarkActivityPinnedAllChecked
+                    : handleMarkActivityPrioritiesAllChecked
+                }
                 title={t("markAllChecked")}
                 aria-label={t("markAllChecked")}
                 className="ml-auto flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-[0.3125rem] text-muted-foreground/80 outline-none transition-colors hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
