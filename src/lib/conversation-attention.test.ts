@@ -142,3 +142,36 @@ describe("sameAttentionIndex", () => {
     expect(sameAttentionIndex(one, EMPTY_ATTENTION_INDEX)).toBe(false)
   })
 })
+
+describe("buildAttentionIndex with remoteMarks", () => {
+  it("merges remote marks and preserves shared EMPTY_ATTENTION_INDEX when empty", () => {
+    expect(buildAttentionIndex([], [])).toBe(EMPTY_ATTENTION_INDEX)
+    const index = buildAttentionIndex(
+      [],
+      [
+        { conversationId: 12, kind: "permission" },
+        { conversationId: 0, kind: "question" },
+        { conversationId: -3, kind: "plan" },
+      ]
+    )
+    expect(index.size).toBe(1)
+    expect(index.get(12)).toBe("permission")
+  })
+
+  it("applies RANK precedence (permission > question > plan) across local and remote marks", () => {
+    const index = buildAttentionIndex(
+      [
+        { conversationId: 1, prompts: prompts({ planApproval: PLAN }) },
+        { conversationId: 2, prompts: prompts({ permission: PERMISSION }) },
+      ],
+      [
+        { conversationId: 1, kind: "permission" },
+        { conversationId: 2, kind: "plan" },
+        { conversationId: 3, kind: "question" },
+      ]
+    )
+    expect(index.get(1)).toBe("permission")
+    expect(index.get(2)).toBe("permission")
+    expect(index.get(3)).toBe("question")
+  })
+})

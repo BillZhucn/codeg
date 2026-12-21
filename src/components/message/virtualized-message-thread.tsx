@@ -423,6 +423,7 @@ function VirtualizedMessageThreadImpl<T>({
   const itemsRef = useRef({ items, getItemKey })
   const isSurfaceHiddenRef = useRef(isSurfaceHidden)
   const prevSurfaceHiddenRef = useRef(isSurfaceHidden)
+  const collapsedWhileHiddenRef = useRef(false)
   const scrollRestoreKeyRef = useRef(scrollRestoreKey)
   const prevRestoreKeyRef = useRef(scrollRestoreKey)
   const stickStateRef = useRef(stickState)
@@ -696,6 +697,15 @@ function VirtualizedMessageThreadImpl<T>({
       if (!wasHidden) {
         refreshCachedVirtualizerSnapshot()
       }
+      const viewport = scrollRef.current
+      if (
+        viewport &&
+        (viewport.clientHeight === 0 ||
+          ((lastKnownScrollRef.current?.scrollTop ?? 0) > 0 &&
+            viewport.scrollTop === 0))
+      ) {
+        collapsedWhileHiddenRef.current = true
+      }
       cancelPendingRestoreFrames()
       pendingRestoreRef.current = null
       clearAnchorRestoreGuard()
@@ -704,6 +714,7 @@ function VirtualizedMessageThreadImpl<T>({
 
     let target: SavedScrollState | null = null
     if (isInitialMount || keyChanged) {
+      collapsedWhileHiddenRef.current = false
       clearAnchorRestoreGuard()
       const cached =
         scrollRestoreKey != null
@@ -712,11 +723,24 @@ function VirtualizedMessageThreadImpl<T>({
       lastKnownScrollRef.current = cached
       target = cached
     } else if (wasHidden) {
-      target =
+      const viewport = scrollRef.current
+      const saved =
         lastKnownScrollRef.current ??
         (scrollRestoreKey != null
           ? (tabScrollCache.get(scrollRestoreKey) ?? null)
           : null)
+      const geometryLost =
+        viewport != null &&
+        (viewport.clientHeight === 0 ||
+          (saved != null &&
+            !saved.isAtBottom &&
+            saved.scrollTop > 0 &&
+            viewport.scrollTop === 0))
+      const didCollapse = collapsedWhileHiddenRef.current || geometryLost
+      collapsedWhileHiddenRef.current = false
+      if (didCollapse) {
+        target = saved
+      }
     }
 
     if (target) {
@@ -729,6 +753,7 @@ function VirtualizedMessageThreadImpl<T>({
   }, [
     isSurfaceHidden,
     scrollRestoreKey,
+    scrollRef,
     stopScroll,
     refreshCachedVirtualizerSnapshot,
     clearAnchorRestoreGuard,
@@ -773,6 +798,14 @@ function VirtualizedMessageThreadImpl<T>({
       if (event.target !== viewport) return
       const handle = virtualizerHandleRef.current
       if (isSurfaceHiddenRef.current || (handle && handle.viewportSize <= 0)) {
+        if (
+          isSurfaceHiddenRef.current &&
+          (viewport.clientHeight === 0 ||
+            ((lastKnownScrollRef.current?.scrollTop ?? 0) > 0 &&
+              viewport.scrollTop === 0))
+        ) {
+          collapsedWhileHiddenRef.current = true
+        }
         event.stopImmediatePropagation()
       }
     }

@@ -20,7 +20,10 @@ import {
   type ReactNode,
 } from "react"
 import { useTranslations } from "next-intl"
-import { subscribe, getEventStream } from "@/lib/platform"
+import { subscribe, getEventStream, onTransportReconnect } from "@/lib/platform"
+import { listActivePetSessions } from "@/lib/pet/api"
+import type { PetSessionsPayload } from "@/lib/pet/types"
+import type { BlockingPromptKind } from "@/lib/blocking-prompts"
 import type { Origin } from "@/lib/extensions/types.gen"
 import { toErrorMessage } from "@/lib/app-error"
 import type {
@@ -1281,6 +1284,64 @@ const selectorsCache = new Map<
     configOptions: SessionConfigOptionInfo[] | null
   }
 >()
+
+export interface RemoteAttentionEntry {
+  connectionId: string
+  conversationId: number
+  kind: BlockingPromptKind
+}
+
+export function extractRemoteAttentionEntries(
+  payload: PetSessionsPayload | null | undefined
+): RemoteAttentionEntry[] {
+  if (!payload || !Array.isArray(payload.sessions)) return []
+  const parentByConversationId = new Map<number, number>()
+  for (const entry of payload.sessions) {
+    if (
+      entry.parent &&
+      entry.conversationId > 0 &&
+      entry.parent.conversationId > 0
+    ) {
+      parentByConversationId.set(
+        entry.conversationId,
+        entry.parent.conversationId
+      )
+    }
+  }
+  const out: RemoteAttentionEntry[] = []
+  for (const entry of payload.sessions) {
+    if (entry.status === "disconnected" || entry.status === "error") continue
+    const kind: BlockingPromptKind | null =
+      entry.pending != null
+        ? "permission"
+        : entry.ask?.kind === "question"
+          ? "question"
+          : entry.ask?.kind === "plan"
+            ? "plan"
+            : null
+    if (!kind) continue
+    let conversationId = entry.parent
+      ? entry.parent.conversationId
+      : entry.conversationId
+    if (entry.parent && conversationId > 0) {
+      const seen = new Set<number>([entry.conversationId])
+      while (!seen.has(conversationId)) {
+        seen.add(conversationId)
+        const nextParentId = parentByConversationId.get(conversationId)
+        if (nextParentId == null || nextParentId <= 0 || seen.has(nextParentId))
+          break
+        conversationId = nextParentId
+      }
+    }
+    if (conversationId == null || conversationId <= 0) continue
+    out.push({
+      connectionId: entry.connectionId,
+      conversationId,
+      kind,
+    })
+  }
+  return out
+}
 
 export function getCachedSelectors(agentType: string) {
   return selectorsCache.get(agentType) ?? null
@@ -4581,6 +4642,21 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
 
   // Guard against concurrent connect() calls
   const connectingKeysRef = useRef(new Set<string>())
+  const attachOnlyInFlightRef = useRef(new Set<string>())
+  const attachOnlyGenRef = useRef(new Map<string, number>())
+  const activeViewerTokenRef = useRef(new Map<string, number>())
+  const pendingAttachOnlyViewersRef = useRef(
+    new Map<string, { viewerToken: number; connectionId: string }>()
+  )
+  const remoteAttentionEntriesRef = useRef<RemoteAttentionEntry[]>([])
+  const remoteAttentionSyncGenRef = useRef(0)
+  const invalidateAttachOnly = useCallback((contextKey: string) => {
+    attachOnlyGenRef.current.set(
+      contextKey,
+      (attachOnlyGenRef.current.get(contextKey) ?? 0) + 1
+    )
+    attachOnlyInFlightRef.current.delete(contextKey)
+  }, [])
   const pendingConnectRequestsRef = useRef(new Map<string, ConnectRequest>())
   // Last params `connect()` was called with, per contextKey — kept AFTER the
   // connection is gone (teardown removes the store entry entirely, so a
@@ -4658,6 +4734,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
     }
     const candidates: AttentionCandidate[] = []
+    const localHydratedConnectionIds = new Set<string>()
     for (const [key, conn] of store.connections) {
       // A connection known to be gone can no longer be answered. Leaving a turn
       // clears the question and plan cards, but a permission survives the
@@ -4665,19 +4742,21 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // alone), and marking it would point the user at a prompt that is dead.
       if (conn.status === "disconnected" || conn.status === "error") continue
       const prompts = blockingPrompts(conn)
+      const isHydrated = conn.lastAppliedSeq > 0 || prompts != null
       let ownerKey: string | undefined = key
       if (conn.isDelegationChild) {
-        // A sub-agent's prompt is answered from the PARENT conversation's
-        // delegation card (the live-runs chip already reads it as "awaiting
-        // you"), so it marks the parent's row. Skip the walk when the child
-        // waits on nobody — the common case on every dispatch.
-        if (!prompts) continue
         // A self-parented child is a work-task transcript VIEWER, not a
         // sub-agent: it answers to no parent row, and when a tab shares its
         // connection the tab's own entry already carries the prompt. Its
         // copy is also never settled by the liveness sweep, so routing it
         // through the tab could revive a mark the tab's settle just dropped.
+        // It must also never suppress a backend remote attention mark.
         if (conn.parentConnectionId === conn.connectionId) continue
+        // A sub-agent's prompt is answered from the PARENT conversation's
+        // delegation card (the live-runs chip already reads it as "awaiting
+        // you"), so it marks the parent's row. Skip the walk when the child
+        // is neither waiting nor hydrated — the common case on every dispatch.
+        if (!prompts && !isHydrated) continue
         // Nested delegations chain child → child → root; the guard only stops
         // a malformed cycle from spinning.
         let cursor: ConnectionState = conn
@@ -4708,13 +4787,23 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           continue
         }
       }
+      const conversationId =
+        lastConnectParamsRef.current.get(ownerKey)?.conversationId
+      // Only let a local connection supersede a backend remote attention mark
+      // when this window actually resolved it to a persisted conversation row.
+      if (isHydrated && conversationId != null && conversationId > 0) {
+        localHydratedConnectionIds.add(conn.connectionId)
+      }
+      if (!prompts) continue
       candidates.push({
-        conversationId:
-          lastConnectParamsRef.current.get(ownerKey)?.conversationId,
+        conversationId,
         prompts,
       })
     }
-    const next = buildAttentionIndex(candidates)
+    const remoteMarks = remoteAttentionEntriesRef.current.filter(
+      (entry) => !localHydratedConnectionIds.has(entry.connectionId)
+    )
+    const next = buildAttentionIndex(candidates, remoteMarks)
     if (sameAttentionIndex(store.attention, next)) return
     store.attention = next
     for (const cb of store.attentionListeners) cb()
@@ -5097,8 +5186,18 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         // Internal seq-dedup cursor only (`useConnection` already ignores
         // `lastAppliedSeq`): it cannot delete keys, touch attention, or change
         // any rendered snapshot. Skip the prev-key scan, the attention walk
-        // and the per-token subscriber fan-out.
+        // and the per-token subscriber fan-out — except on the one-time
+        // `0 -> >0` hydration transition so `localHydratedConnectionIds`
+        // immediately supersedes any stale remote attention mark.
+        const wasUnhydrated =
+          (prev.get(action.contextKey)?.lastAppliedSeq ?? 0) === 0
         storeRef.current.connections = next
+        if (
+          wasUnhydrated &&
+          (next.get(action.contextKey)?.lastAppliedSeq ?? 0) > 0
+        ) {
+          refreshAttention()
+        }
         return
       }
 
@@ -5142,6 +5241,25 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // no prompt (the deltas touch prose, not the cards), so the two hot paths
       // skip the walk; every other accepted action may have added, moved or
       // cleared one.
+      if (action.type === "REMOVE_ALL") {
+        remoteAttentionEntriesRef.current = []
+        remoteAttentionSyncGenRef.current += 1
+        for (const key of attachOnlyGenRef.current.keys()) {
+          attachOnlyGenRef.current.set(
+            key,
+            (attachOnlyGenRef.current.get(key) ?? 0) + 1
+          )
+        }
+        for (const key of attachOnlyInFlightRef.current) {
+          attachOnlyGenRef.current.set(
+            key,
+            (attachOnlyGenRef.current.get(key) ?? 0) + 1
+          )
+        }
+        attachOnlyInFlightRef.current.clear()
+        pendingAttachOnlyViewersRef.current.clear()
+        activeViewerTokenRef.current.clear()
+      }
       if (
         action.type !== "STREAM_BATCH" &&
         action.type !== "BATCH_TOOL_CALL_UPDATES"
@@ -7886,6 +8004,88 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     // `handleMappedEventRef` so a changing closure can't churn the listener.
   }, [bufferUnmappedEvent, dispatch, resolveListenerReadyWaiters])
 
+  // Keep global attention marks in sync with the backend for sessions this
+  // client is not locally attached to (especially mobile/web clients where
+  // global `acp://event` is disabled).
+  useEffect(() => {
+    let cancelled = false
+    let inFlight = false
+    let pendingRefresh = false
+    let unlistenAsks: (() => void) | null = null
+
+    const runSync = () => {
+      if (cancelled) return
+      if (inFlight) {
+        pendingRefresh = true
+        return
+      }
+      inFlight = true
+      const gen = remoteAttentionSyncGenRef.current
+      let promise: Promise<PetSessionsPayload | null | undefined>
+      try {
+        promise = Promise.resolve(listActivePetSessions())
+      } catch {
+        inFlight = false
+        return
+      }
+      promise
+        .then((payload) => {
+          if (cancelled || gen !== remoteAttentionSyncGenRef.current) return
+          remoteAttentionEntriesRef.current =
+            extractRemoteAttentionEntries(payload)
+          refreshAttention()
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false
+          if (!cancelled && pendingRefresh) {
+            pendingRefresh = false
+            runSync()
+          }
+        })
+    }
+
+    runSync()
+
+    if (typeof subscribe === "function") {
+      Promise.resolve(subscribe("activity://asks", () => runSync()))
+        .then((fn) => {
+          if (cancelled) {
+            fn?.()
+          } else {
+            unlistenAsks = fn ?? null
+          }
+        })
+        .catch(() => {})
+    }
+
+    const offReconnect =
+      typeof onTransportReconnect === "function"
+        ? onTransportReconnect(() => runSync())
+        : undefined
+
+    const onVisibilityChange = () => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible"
+      ) {
+        runSync()
+      }
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange)
+    }
+
+    return () => {
+      cancelled = true
+      unlistenAsks?.()
+      offReconnect?.()
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange)
+      }
+    }
+  }, [refreshAttention])
+
   // Drop every armed window on unmount. Its own effect, because the listener
   // effect above returns early on web / remote-desktop transports — before it
   // registers any cleanup — and those transports stream through the attach
@@ -8256,8 +8456,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       connectionId: string,
       agentType: AgentType,
       workingDir: string | null,
-      isStale?: () => boolean
+      isStale?: () => boolean,
+      isAttachOnly = false
     ): Promise<boolean> => {
+      const viewerToken =
+        (activeViewerTokenRef.current.get(contextKey) ?? 0) + 1
+      activeViewerTokenRef.current.set(contextKey, viewerToken)
       dispatch({
         type: "CONNECTION_CREATED",
         contextKey,
@@ -8289,6 +8493,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // state under this id — i.e. the connection is definitively gone, not
       // merely unreachable.
       let connectionGone = false
+      if (isAttachOnly) {
+        pendingAttachOnlyViewersRef.current.set(contextKey, {
+          viewerToken,
+          connectionId,
+        })
+      }
       try {
         const snapshot = await Promise.race([
           acpGetSessionSnapshot(connectionId),
@@ -8303,13 +8513,22 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           connectionId,
           e
         )
+      } finally {
+        if (
+          isAttachOnly &&
+          pendingAttachOnlyViewersRef.current.get(contextKey)?.viewerToken ===
+            viewerToken
+        ) {
+          pendingAttachOnlyViewersRef.current.delete(contextKey)
+        }
       }
       backlog.stop()
       if (backlog.cancelled) return true
       if (isStale?.()) {
         if (
+          activeViewerTokenRef.current.get(contextKey) === viewerToken &&
           storeRef.current.connections.get(contextKey)?.connectionId ===
-          connectionId
+            connectionId
         ) {
           releaseConnectionRoute(connectionId, contextKey)
           pendingUnmappedEventsRef.current.delete(connectionId)
@@ -8324,8 +8543,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // delegations, or installing firehose routing — otherwise we'd hydrate /
       // seed child streams / route for a viewer no one is watching anymore.
       if (
+        activeViewerTokenRef.current.get(contextKey) !== viewerToken ||
         storeRef.current.connections.get(contextKey)?.connectionId !==
-        connectionId
+          connectionId
       ) {
         return true
       }
@@ -8377,6 +8597,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // connect on it starts now instead of after a spawn that may never answer.
   const preemptInFlightConnect = useCallback(
     (contextKey: string): boolean => {
+      invalidateAttachOnly(contextKey)
       if (!connectingKeysRef.current.has(contextKey)) return false
       connectAttemptRef.current.set(
         contextKey,
@@ -8393,7 +8614,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       }
       return true
     },
-    [setConnectPending]
+    [invalidateAttachOnly, setConnectPending]
   )
 
   const connect = useCallback(
@@ -8406,23 +8627,153 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       opts?: { attachOnly?: boolean }
     ) => {
       const attachOnly = opts?.attachOnly === true
+      if (attachOnly) {
+        if (conversationId == null || conversationId <= 0) return
+        if (
+          connectingKeysRef.current.has(contextKey) ||
+          attachOnlyInFlightRef.current.has(contextKey)
+        ) {
+          return
+        }
+        const existingAttach = storeRef.current.connections.get(contextKey)
+        if (
+          existingAttach &&
+          existingAttach.status !== "disconnected" &&
+          existingAttach.status !== "error"
+        ) {
+          return
+        }
+        const attachGen = (attachOnlyGenRef.current.get(contextKey) ?? 0) + 1
+        attachOnlyGenRef.current.set(contextKey, attachGen)
+        attachOnlyInFlightRef.current.add(contextKey)
+        const isAttachStale = () =>
+          connectingKeysRef.current.has(contextKey) ||
+          attachOnlyGenRef.current.get(contextKey) !== attachGen
+        try {
+          let discovered: ConversationConnectionInfo | null = null
+          try {
+            discovered = await acpFindConnectionForConversation(
+              conversationId,
+              sessionId,
+              agentType
+            )
+          } catch (e) {
+            console.warn(
+              "[acp-context] attach-only connection discovery failed for conversation",
+              conversationId,
+              e
+            )
+            return
+          }
+          if (isAttachStale()) return
+          const liveNow = storeRef.current.connections.get(contextKey)
+          if (
+            liveNow &&
+            liveNow.status !== "disconnected" &&
+            liveNow.status !== "error"
+          ) {
+            return
+          }
+          if (!discovered) return
+          const localOwnerKey = localOwnerKeyOf(discovered.connection_id)
+          if (localOwnerKey === contextKey) return
+          // Record conversation identity BEFORE hydrating the viewer so
+          // `refreshAttention()` can map the hydrated local connection back to
+          // this conversation row instead of dropping the remote attention mark.
+          const prevParams = lastConnectParamsRef.current.get(contextKey)
+          lastConnectParamsRef.current.set(contextKey, {
+            agentType: prevParams?.agentType ?? agentType,
+            workingDir: prevParams?.workingDir ?? workingDir,
+            sessionId: prevParams?.sessionId ?? sessionId,
+            conversationId,
+          })
+          await connectAsViewer(
+            contextKey,
+            discovered.connection_id,
+            agentType,
+            workingDir ?? null,
+            isAttachStale,
+            true
+          )
+        } finally {
+          if (attachOnlyGenRef.current.get(contextKey) === attachGen) {
+            attachOnlyInFlightRef.current.delete(contextKey)
+          }
+        }
+        return
+      }
+      invalidateAttachOnly(contextKey)
+      const pendingAttachViewer =
+        pendingAttachOnlyViewersRef.current.get(contextKey)
+      if (pendingAttachViewer) {
+        pendingAttachOnlyViewersRef.current.delete(contextKey)
+        const liveViewer = storeRef.current.connections.get(contextKey)
+        if (
+          liveViewer &&
+          liveViewer.isViewer &&
+          liveViewer.connectionId === pendingAttachViewer.connectionId &&
+          liveViewer.status === "connecting" &&
+          activeViewerTokenRef.current.get(contextKey) ===
+            pendingAttachViewer.viewerToken
+        ) {
+          activeViewerTokenRef.current.set(
+            contextKey,
+            pendingAttachViewer.viewerToken + 1
+          )
+          releaseConnectionRoute(pendingAttachViewer.connectionId, contextKey)
+          pendingUnmappedEventsRef.current.delete(
+            pendingAttachViewer.connectionId
+          )
+          lastActivityRef.current.delete(contextKey)
+          dispatch({ type: "CONNECTION_REMOVED", contextKey })
+        }
+      }
       const request: ConnectRequest = {
         agentType,
         workingDir,
         sessionId,
         conversationId,
-        ...(attachOnly ? { attachOnly: true } : {}),
       }
-      if (!attachOnly) {
-        // Remember BEFORE the in-flight early return and before the preflight
-        // can throw: a connect that never produced a store entry is precisely
-        // when `reconnect()` has nothing else to go on.
-        lastConnectParamsRef.current.set(contextKey, request)
-        connectAttemptsRef.current.set(
-          contextKey,
-          (connectAttemptsRef.current.get(contextKey) ?? 0) + 1
-        )
+      if (!connectingKeysRef.current.has(contextKey)) {
+        const existingFast = storeRef.current.connections.get(contextKey)
+        if (
+          existingFast &&
+          existingFast.status === "connected" &&
+          existingFast.agentType === agentType &&
+          existingFast.workingDir === (workingDir ?? null)
+        ) {
+          const prevParams = lastConnectParamsRef.current.get(contextKey)
+          lastConnectParamsRef.current.set(contextKey, {
+            ...request,
+            sessionId:
+              request.sessionId ??
+              existingFast.sessionId ??
+              prevParams?.sessionId,
+            conversationId:
+              request.conversationId ?? prevParams?.conversationId,
+          })
+          connectAttemptsRef.current.set(
+            contextKey,
+            (connectAttemptsRef.current.get(contextKey) ?? 0) + 1
+          )
+          if (
+            request.conversationId != null &&
+            request.conversationId !== prevParams?.conversationId
+          ) {
+            refreshAttention()
+          }
+          lastActivityRef.current.set(contextKey, Date.now())
+          return
+        }
       }
+      // Remember BEFORE the in-flight early return and before the preflight can
+      // throw: a connect that never produced a store entry is precisely when
+      // `reconnect()` has nothing else to go on.
+      lastConnectParamsRef.current.set(contextKey, request)
+      connectAttemptsRef.current.set(
+        contextKey,
+        (connectAttemptsRef.current.get(contextKey) ?? 0) + 1
+      )
       if (connectingKeysRef.current.has(contextKey)) {
         if (attachOnly) return
         const inFlight = inFlightConnectRequestsRef.current.get(contextKey)
@@ -9111,12 +9462,14 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       consumeBufferedEvents,
       dispatch,
       flushStreamingQueue,
+      invalidateAttachOnly,
       isConnectionLiveOnBackend,
       isConnectionReferencedLocally,
       localOwnerKeyOf,
       markConnectionGone,
       notifyConnectError,
       preemptInFlightConnect,
+      refreshAttention,
       releaseConnectionRoute,
       resolveConnectBlockState,
       seedDelegationsFromSnapshot,
@@ -9145,6 +9498,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // once: a connect that hangs on a stuck spawn no longer holds the next
       // one — a switch, a reopen, a Reconnect — hostage for minutes.
       preemptInFlightConnect(contextKey)
+      invalidateAttachOnly(contextKey)
       const conn = storeRef.current.connections.get(contextKey)
       if (!conn) {
         return true
@@ -9218,6 +9572,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     [
       captureIdentityBeforeRemoval,
       dispatch,
+      invalidateAttachOnly,
       preemptInFlightConnect,
       releaseConnectionRoute,
       retireTurnFailures,
@@ -9436,6 +9791,21 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     const promises: Promise<void>[] = []
     cancelAllHydrationEchoes()
     pendingConnectRequestsRef.current.clear()
+    for (const key of attachOnlyGenRef.current.keys()) {
+      attachOnlyGenRef.current.set(
+        key,
+        (attachOnlyGenRef.current.get(key) ?? 0) + 1
+      )
+    }
+    for (const key of attachOnlyInFlightRef.current) {
+      attachOnlyGenRef.current.set(
+        key,
+        (attachOnlyGenRef.current.get(key) ?? 0) + 1
+      )
+    }
+    attachOnlyInFlightRef.current.clear()
+    pendingAttachOnlyViewersRef.current.clear()
+    activeViewerTokenRef.current.clear()
     for (const [contextKey, conn] of storeRef.current.connections) {
       // Viewers attach to a connection another client owns — detach our
       // read-only subscription but never acpDisconnect (that would kill the

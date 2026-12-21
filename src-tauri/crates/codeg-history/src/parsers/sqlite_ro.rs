@@ -301,12 +301,31 @@ fn fingerprint_wal(db_path: &Path) -> Option<WalFingerprint> {
     }
 
     let shm_index_hdr = read_wal_index_header(&shm_path(db_path), &wal_header, num_frames)?;
+    let mx_frame = u32::from_ne_bytes(
+        shm_index_hdr[SHM_MX_FRAME_OFFSET..SHM_MX_FRAME_OFFSET + 4]
+            .try_into()
+            .ok()?,
+    );
 
     let mut hasher = Sha256::new();
+    hasher.update(wal_header);
+    hasher.update(shm_index_hdr);
+    hasher.update(num_frames.to_le_bytes());
+    hasher.update(mx_frame.to_le_bytes());
     let mut frame_hdr = [0u8; WAL_FRAME_HEADER_BYTES];
-    for i in 0..num_frames {
-        let offset = WAL_HEADER_BYTES as u64 + i * frame_stride;
-        wal_file.seek(SeekFrom::Start(offset)).ok()?;
+    if mx_frame > 0 {
+        wal_file.seek(SeekFrom::Start(WAL_HEADER_BYTES as u64)).ok()?;
+        wal_file.read_exact(&mut frame_hdr).ok()?;
+        hasher.update(frame_hdr);
+        if mx_frame > 1 {
+            let last_offset =
+                WAL_HEADER_BYTES as u64 + (u64::from(mx_frame) - 1) * frame_stride;
+            wal_file.seek(SeekFrom::Start(last_offset)).ok()?;
+            wal_file.read_exact(&mut frame_hdr).ok()?;
+            hasher.update(frame_hdr);
+        }
+    } else if num_frames > 0 {
+        wal_file.seek(SeekFrom::Start(WAL_HEADER_BYTES as u64)).ok()?;
         wal_file.read_exact(&mut frame_hdr).ok()?;
         hasher.update(frame_hdr);
     }
@@ -544,10 +563,24 @@ fn fingerprint_wal_fp(db_path: &Path) -> Option<WalFingerprint> {
     }
     let shm_index_hdr: [u8; SHM_INDEX_HDR_BYTES] = copy1.try_into().ok()?;
     let mut hasher = Sha256::new();
+    hasher.update(wal_header);
+    hasher.update(shm_index_hdr);
+    hasher.update(num_frames.to_le_bytes());
+    hasher.update(mx_frame.to_le_bytes());
     let mut frame_hdr = [0u8; WAL_FRAME_HEADER_BYTES];
-    for i in 0..num_frames {
-        let offset = WAL_HEADER_BYTES as u64 + i * frame_stride;
-        wal_file.seek(SeekFrom::Start(offset)).ok()?;
+    if mx_frame > 0 {
+        wal_file.seek(SeekFrom::Start(WAL_HEADER_BYTES as u64)).ok()?;
+        wal_file.read_exact(&mut frame_hdr).ok()?;
+        hasher.update(frame_hdr);
+        if mx_frame > 1 {
+            let last_offset =
+                WAL_HEADER_BYTES as u64 + (u64::from(mx_frame) - 1) * frame_stride;
+            wal_file.seek(SeekFrom::Start(last_offset)).ok()?;
+            wal_file.read_exact(&mut frame_hdr).ok()?;
+            hasher.update(frame_hdr);
+        }
+    } else if num_frames > 0 {
+        wal_file.seek(SeekFrom::Start(WAL_HEADER_BYTES as u64)).ok()?;
         wal_file.read_exact(&mut frame_hdr).ok()?;
         hasher.update(frame_hdr);
     }

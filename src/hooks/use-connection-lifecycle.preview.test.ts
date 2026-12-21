@@ -65,7 +65,7 @@ import {
   useConnectionLifecycle,
 } from "@/hooks/use-connection-lifecycle"
 
-describe("useConnectionLifecycle preview tab debounce", () => {
+describe("useConnectionLifecycle preview tab immediate connect", () => {
   beforeEach(() => {
     vi.useFakeTimers()
     connState.status = null
@@ -79,36 +79,11 @@ describe("useConnectionLifecycle preview tab debounce", () => {
     vi.useRealTimers()
   })
 
-  it("abandons a cold preview tab switched away before 250ms with zero connects", () => {
-    const { rerender } = renderHook(
-      (props: { isActive: boolean; isPreviewTab: boolean }) =>
-        useConnectionLifecycle({
-          contextKey: "tab-preview-1",
-          agentType: "codex",
-          isActive: props.isActive,
-          isPreviewTab: props.isPreviewTab,
-          workingDir: "/repo",
-        }),
-      { initialProps: { isActive: true, isPreviewTab: true } }
-    )
-
-    expect(connState.connect).not.toHaveBeenCalled()
-    act(() => {
-      vi.advanceTimersByTime(PREVIEW_TAB_CONNECT_DEBOUNCE_MS - 1)
-    })
-    expect(connState.connect).not.toHaveBeenCalled()
-
-    rerender({ isActive: false, isPreviewTab: true })
-    act(() => {
-      vi.advanceTimersByTime(PREVIEW_TAB_CONNECT_DEBOUNCE_MS * 2)
-    })
-    expect(connState.connect).not.toHaveBeenCalled()
-  })
-
-  it("connects a cold preview tab once at 250ms", () => {
+  it("connects cold preview tabs immediately with zero debounce gap", () => {
+    expect(PREVIEW_TAB_CONNECT_DEBOUNCE_MS).toBe(0)
     renderHook(() =>
       useConnectionLifecycle({
-        contextKey: "tab-preview-2",
+        contextKey: "tab-preview-immediate",
         agentType: "codex",
         isActive: true,
         isPreviewTab: true,
@@ -116,10 +91,6 @@ describe("useConnectionLifecycle preview tab debounce", () => {
       })
     )
 
-    expect(connState.connect).not.toHaveBeenCalled()
-    act(() => {
-      vi.advanceTimersByTime(PREVIEW_TAB_CONNECT_DEBOUNCE_MS)
-    })
     expect(connState.connect).toHaveBeenCalledTimes(1)
   })
 
@@ -149,8 +120,8 @@ describe("useConnectionLifecycle preview tab debounce", () => {
     expect(connState.connect).toHaveBeenCalledTimes(1)
   })
 
-  it("flushes pending preview debounce once on explicit pinTab and no-ops when connecting/connected", () => {
-    const { rerender } = renderHook(
+  it("does not fire duplicate connects on pinTab when already connecting or connected", () => {
+    const cold = renderHook(
       (props: { isPreviewTab: boolean }) =>
         useConnectionLifecycle({
           contextKey: "tab-pin-cold",
@@ -161,17 +132,10 @@ describe("useConnectionLifecycle preview tab debounce", () => {
         }),
       { initialProps: { isPreviewTab: true } }
     )
-
-    expect(connState.connect).not.toHaveBeenCalled()
-    rerender({ isPreviewTab: false })
     expect(connState.connect).toHaveBeenCalledTimes(1)
-    act(() => {
-      vi.advanceTimersByTime(PREVIEW_TAB_CONNECT_DEBOUNCE_MS * 2)
-    })
+    cold.rerender({ isPreviewTab: false })
     expect(connState.connect).toHaveBeenCalledTimes(1)
 
-    // Pinning while already connecting -> 0 extra connects.
-    connState.connect.mockClear()
     connState.status = "connecting"
     const connecting = renderHook(
       (props: { isPreviewTab: boolean }) =>
@@ -188,7 +152,6 @@ describe("useConnectionLifecycle preview tab debounce", () => {
     connecting.rerender({ isPreviewTab: false })
     expect(connState.connect).not.toHaveBeenCalled()
 
-    // First-send pinTab while already connected -> 0 extra connects.
     connState.status = "connected"
     const connected = renderHook(
       (props: { isPreviewTab: boolean }) =>
@@ -206,7 +169,7 @@ describe("useConnectionLifecycle preview tab debounce", () => {
     expect(connState.connect).not.toHaveBeenCalled()
   })
 
-  it("flushes pending debounce once on handleUserInteraction and ignores programmatic focus", () => {
+  it("ignores programmatic focus after disconnect and connects on user focus", async () => {
     const { result } = renderHook(() =>
       useConnectionLifecycle({
         contextKey: "tab-interact",
@@ -216,6 +179,9 @@ describe("useConnectionLifecycle preview tab debounce", () => {
         workingDir: "/repo",
       })
     )
+    expect(connState.connect).toHaveBeenCalledTimes(1)
+    await act(async () => {})
+    connState.connect.mockClear()
 
     act(() => {
       result.current.handleFocus("programmatic")
@@ -225,18 +191,17 @@ describe("useConnectionLifecycle preview tab debounce", () => {
 
     act(() => {
       result.current.handleUserInteraction()
-      result.current.handleUserInteraction()
     })
-    expect(connState.connect).toHaveBeenCalledTimes(1)
+    expect(connState.connect).not.toHaveBeenCalled()
 
     act(() => {
-      vi.advanceTimersByTime(PREVIEW_TAB_CONNECT_DEBOUNCE_MS * 2)
+      result.current.handleFocus("user")
     })
     expect(connState.connect).toHaveBeenCalledTimes(1)
   })
 
-  it("flushes pending debounce on user focus and starts debounce once workingDir resolves", () => {
-    const { result, rerender } = renderHook(
+  it("waits until workingDir resolves before connecting immediately", () => {
+    const { rerender } = renderHook(
       (props: { workingDir?: string }) =>
         useConnectionLifecycle({
           contextKey: "tab-dir",
@@ -248,17 +213,8 @@ describe("useConnectionLifecycle preview tab debounce", () => {
       { initialProps: { workingDir: undefined as string | undefined } }
     )
 
-    act(() => {
-      vi.advanceTimersByTime(PREVIEW_TAB_CONNECT_DEBOUNCE_MS * 2)
-    })
     expect(connState.connect).not.toHaveBeenCalled()
-
     rerender({ workingDir: "/repo" })
-    expect(connState.connect).not.toHaveBeenCalled()
-
-    act(() => {
-      result.current.handleFocus("user")
-    })
     expect(connState.connect).toHaveBeenCalledTimes(1)
   })
 

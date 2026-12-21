@@ -1239,4 +1239,93 @@ describe("VirtualizedMessageThread hidden collapse and scroll restoration", () =
     await waitFor(() => expect(secondViewport.scrollTop).toBe(1_230))
     expect(testState.virtuaScrollToIndex).not.toHaveBeenCalled()
   })
+
+  it("skips scroll restore and anchor guard on warm hide/reveal when geometry stays intact", async () => {
+    const view = render(
+      <OverlayHostHiddenProvider hidden={false}>
+        <VirtualizedMessageThread
+          items={items}
+          getItemKey={(item) => item.id}
+          renderItem={() => null}
+          scrollRestoreKey="warm-tab"
+        />
+      </OverlayHostHiddenProvider>
+    )
+
+    const viewport = screen.getByTestId("viewport")
+    setViewportBox(viewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 1_230,
+    })
+    testState.stickState.isAtBottom = false
+    act(() => {
+      viewport.dispatchEvent(new Event("scroll"))
+    })
+
+    testState.stopScroll.mockClear()
+    testState.scrollToBottom.mockClear()
+    testState.virtuaScrollToIndex.mockClear()
+
+    // Hide WITHOUT collapsing viewport geometry (opacity: 0 keeps layout warm).
+    view.rerender(
+      <OverlayHostHiddenProvider hidden>
+        <VirtualizedMessageThread
+          items={items}
+          getItemKey={(item) => item.id}
+          renderItem={() => null}
+          scrollRestoreKey="warm-tab"
+        />
+      </OverlayHostHiddenProvider>
+    )
+
+    // Reveal with identical layout geometry intact.
+    view.rerender(
+      <OverlayHostHiddenProvider hidden={false}>
+        <VirtualizedMessageThread
+          items={items}
+          getItemKey={(item) => item.id}
+          renderItem={() => null}
+          scrollRestoreKey="warm-tab"
+        />
+      </OverlayHostHiddenProvider>
+    )
+
+    expect(testState.stopScroll).not.toHaveBeenCalled()
+    expect(testState.scrollToBottom).not.toHaveBeenCalled()
+    expect(testState.virtuaScrollToIndex).not.toHaveBeenCalled()
+    expect(viewport.scrollTop).toBe(1_230)
+
+    // Scrolling immediately after warm reveal must NOT be blocked by the 250ms anchor guard.
+    setViewportBox(viewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 1_800,
+    })
+    act(() => {
+      viewport.dispatchEvent(new Event("scroll"))
+    })
+    view.unmount()
+
+    render(
+      <VirtualizedMessageThread
+        items={items}
+        getItemKey={(item) => item.id}
+        renderItem={() => null}
+        scrollRestoreKey="warm-tab"
+      />
+    )
+    const remountViewport = screen.getByTestId("viewport")
+    setViewportBox(remountViewport, {
+      clientHeight: 500,
+      scrollHeight: 5_000,
+      scrollTop: 0,
+    })
+    await waitFor(() =>
+      expect(testState.virtuaScrollToIndex).toHaveBeenCalledWith(18, {
+        align: "start",
+        offset: 0,
+      })
+    )
+  })
 })

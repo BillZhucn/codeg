@@ -74,12 +74,13 @@ describe("ConversationDetailPanel new conversation layout", () => {
     expect(welcomeBranch).toContain("tall")
   })
 
-  it("snaps the hidden keep-alive tab and skips subtree layout/paint without a universal `*` selector", () => {
+  it("snaps the hidden keep-alive tab and preserves laid-out geometry without a universal `*` selector", () => {
     // Inactive tabs stay mounted and hide with `conversation-tab-hidden` next
-    // to `invisible`. Using `content-visibility: hidden` + `contain: layout
-    // style paint` skips subtree layout/style/paint work immediately without
-    // a `.conversation-tab-hidden *` universal selector, and
-    // `transition-property: none !important` snaps the wrapper itself.
+    // to `invisible`. Using `opacity: 0 !important` + `contain: layout style
+    // paint` prevents `transition-all` descendants from ghosting over the
+    // newly active tab without a `.conversation-tab-hidden *` universal
+    // selector, while keeping layout geometry and scroll positions warm
+    // (avoiding `content-visibility: hidden` re-layout stalls on tab switch).
     expect(source).toContain(
       '"conversation-tab-hidden absolute inset-0 invisible pointer-events-none"'
     )
@@ -90,7 +91,8 @@ describe("ConversationDetailPanel new conversation layout", () => {
       ruleStart,
       globalsCssSource.indexOf("}", ruleStart) + 1
     )
-    expect(rule).toContain("content-visibility: hidden")
+    expect(rule).toContain("opacity: 0 !important")
+    expect(rule).not.toContain("content-visibility: hidden")
     expect(rule).toContain("contain: layout style paint")
     expect(rule).toContain("transition-property: none !important")
   })

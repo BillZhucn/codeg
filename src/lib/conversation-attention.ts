@@ -42,12 +42,20 @@ export interface AttentionCandidate {
   prompts: BlockingPrompts | null
 }
 
+/** A remote/backend-reported blocking prompt (e.g. from `pet_list_active_sessions`)
+ *  for a conversation this client is not locally attached to. */
+export interface RemoteAttentionMark {
+  conversationId: number
+  kind: BlockingPromptKind
+}
+
 const RANK = new Map<BlockingPromptKind, number>(
   BLOCKING_PRIORITY.map((kind, index) => [kind, index])
 )
 
 /**
- * Fold every connection's blocking state into one index.
+ * Fold every connection's blocking state (plus optional backend-reported remote
+ * marks for unattached sessions) into one index.
  *
  * Two connections can serve the same conversation (an owner in one window and a
  * viewer in another, or a stale entry the idle sweep has not reclaimed yet), so
@@ -60,19 +68,28 @@ const RANK = new Map<BlockingPromptKind, number>(
  * identity for `useSyncExternalStore`.
  */
 export function buildAttentionIndex(
-  candidates: Iterable<AttentionCandidate>
+  candidates: Iterable<AttentionCandidate>,
+  remoteMarks?: Iterable<RemoteAttentionMark>
 ): AttentionIndex {
   let out: Map<number, BlockingPromptKind> | null = null
-  for (const candidate of candidates) {
-    const conversationId = candidate.conversationId
+  const record = (
+    conversationId: number | null | undefined,
+    kind: BlockingPromptKind | null
+  ) => {
     // A non-positive id is a client-side draft key, not a row the sidebar lists.
-    if (conversationId == null || conversationId <= 0) continue
-    const kind = blockingPromptKind(candidate.prompts)
-    if (!kind) continue
+    if (conversationId == null || conversationId <= 0 || !kind) return
     if (!out) out = new Map()
     const existing = out.get(conversationId)
     if (existing === undefined || RANK.get(kind)! < RANK.get(existing)!) {
       out.set(conversationId, kind)
+    }
+  }
+  for (const candidate of candidates) {
+    record(candidate.conversationId, blockingPromptKind(candidate.prompts))
+  }
+  if (remoteMarks) {
+    for (const mark of remoteMarks) {
+      record(mark.conversationId, mark.kind)
     }
   }
   return out ?? EMPTY_ATTENTION_INDEX

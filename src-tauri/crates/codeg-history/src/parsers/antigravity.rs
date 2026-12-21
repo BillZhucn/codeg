@@ -4329,47 +4329,38 @@ impl AgentParser for AntigravityParser {
 
         #[cfg(not(unix))]
         if let super::detail_cache::DependencyState::Verified(ref fp_live) = primary_before {
-            if let Some((mut detail, base_has_cwd, base_title)) =
-                super::detail_cache::global_detail_cache_lookup::<AgyDetailCacheMeta, _, _>(
-                    &cache_key,
-                    |entry| {
-                        let meta = &entry.metadata;
-                        if meta.primary_fp != *fp_live {
-                            return None;
-                        }
-                        if !validate_agy_detail_cache_meta(self, meta) {
-                            return None;
-                        }
-                        Some((
-                            entry.detail.clone(),
-                            meta.base_has_cwd,
-                            meta.base_title.clone(),
-                        ))
-                    },
-                )
+            if let Some(entry) =
+                super::detail_cache::global_detail_cache_get::<AgyDetailCacheMeta>(&cache_key)
             {
-                let cwd_summary_db = self.summary_db_path();
-                let title_summary_db = summary_db_beside(&db_path);
-                let (idx_cwd, idx_title) = load_summary_overlay_win(
-                    &cwd_summary_db,
-                    title_summary_db.as_deref(),
-                    conversation_id,
-                    !base_has_cwd,
-                );
-                if !base_has_cwd {
-                    let cwd = idx_cwd.or_else(|| {
-                        self.resolve_meta(conversation_id)
-                            .and_then(|p| read_sidecar_cwd(&p))
-                    });
-                    detail.summary.folder_name = cwd.as_deref().map(folder_name_from_path);
-                    detail.summary.folder_path = cwd;
+                let meta = &entry.metadata;
+                if meta.primary_fp == *fp_live && validate_agy_detail_cache_meta(self, meta) {
+                    let mut detail = entry.detail.clone();
+                    let base_has_cwd = meta.base_has_cwd;
+                    let base_title = meta.base_title.clone();
+                    let cwd_summary_db = self.summary_db_path();
+                    let title_summary_db = summary_db_beside(&db_path);
+                    let (idx_cwd, idx_title) = load_summary_overlay(
+                        &cwd_summary_db,
+                        title_summary_db.as_deref(),
+                        conversation_id,
+                        !base_has_cwd,
+                    );
+                    if !base_has_cwd {
+                        let cwd = idx_cwd.or_else(|| {
+                            self.resolve_meta(conversation_id)
+                                .and_then(|p| read_sidecar_cwd(&p))
+                        });
+                        detail.summary.folder_name = cwd.as_deref().map(folder_name_from_path);
+                        detail.summary.folder_path = cwd;
+                    }
+                    if let Some(title) = idx_title {
+                        detail.summary.title = Some(title);
+                    } else {
+                        detail.summary.title = base_title;
+                    }
+                    return Ok(detail);
                 }
-                if let Some(title) = idx_title {
-                    detail.summary.title = Some(title);
-                } else {
-                    detail.summary.title = base_title;
-                }
-                return Ok(detail);
+                super::detail_cache::global_detail_cache_remove(&cache_key);
             }
         }
 
@@ -4545,15 +4536,7 @@ impl AgentParser for AntigravityParser {
         // OUTSIDE `detail_cache`.
         let cwd_summary_db = self.summary_db_path();
         let title_summary_db = summary_db_beside(&db_path);
-        #[cfg(unix)]
-        let (idx_cwd, idx_title) = load_summary_overlay_unix(
-            &cwd_summary_db,
-            title_summary_db.as_deref(),
-            conversation_id,
-            !base_has_cwd,
-        );
-        #[cfg(not(unix))]
-        let (idx_cwd, idx_title) = load_summary_overlay_win(
+        let (idx_cwd, idx_title) = load_summary_overlay(
             &cwd_summary_db,
             title_summary_db.as_deref(),
             conversation_id,
@@ -4596,13 +4579,15 @@ struct AgyDetailCacheMeta {
 #[cfg(not(unix))]
 fn validate_agy_detail_cache_meta(parser: &AntigravityParser, meta: &AgyDetailCacheMeta) -> bool {
     for (p, expected) in &meta.meta_deps {
-        if expected.is_unverifiable() || super::detail_cache::strong_file_token_exact(p) != *expected
+        if expected.is_unverifiable()
+            || !super::detail_cache::fast_meta_matches_token_state(p, expected)
         {
             return false;
         }
     }
     for (p, expected) in &meta.upload_deps {
-        if expected.is_unverifiable() || super::detail_cache::strong_file_token_exact(p) != *expected
+        if expected.is_unverifiable()
+            || !super::detail_cache::fast_meta_matches_token_state(p, expected)
         {
             return false;
         }
@@ -4624,8 +4609,7 @@ fn validate_agy_detail_cache_meta(parser: &AntigravityParser, meta: &AgyDetailCa
     true
 }
 
-#[cfg(unix)]
-fn load_summary_overlay_unix(
+fn load_summary_overlay(
     cwd_db: &Path,
     title_db: Option<&Path>,
     conversation_id: &str,
@@ -4681,30 +4665,6 @@ fn load_summary_overlay_unix(
     } else {
         (None, None)
     }
-}
-
-#[cfg(not(unix))]
-fn load_summary_overlay_win(
-    cwd_db: &Path,
-    title_db: Option<&Path>,
-    conversation_id: &str,
-    want_cwd: bool,
-) -> (Option<String>, Option<String>) {
-    let cwd = if want_cwd {
-        load_summary_index_checked_win(cwd_db)
-            .cwds
-            .get(conversation_id)
-            .cloned()
-    } else {
-        None
-    };
-    let title = title_db.and_then(|tdb| {
-        load_summary_index_checked_win(tdb)
-            .titles
-            .get(conversation_id)
-            .cloned()
-    });
-    (cwd, title)
 }
 
 // ---------------------------------------------------------------------------
@@ -5425,62 +5385,6 @@ fn load_summary_index_opt(summary_db: &Path) -> Option<SummaryIndex> {
     })
 }
 
-#[cfg(not(unix))]
-fn load_summary_index_checked_win(summary_db: &Path) -> Arc<SummaryIndex> {
-    let fp_before = super::sqlite_ro::strict_header_fingerprint(summary_db);
-    let cache_fp = match fp_before {
-        super::detail_cache::DependencyState::Absent => {
-            return Arc::new(SummaryIndex::default());
-        }
-        super::detail_cache::DependencyState::Verified(fp) => {
-            if let Ok(cache) = summary_index_cache().lock() {
-                if let Some(entry) = cache.get(summary_db) {
-                    if entry.fingerprint == fp {
-                        return Arc::clone(&entry.index);
-                    }
-                }
-            }
-            Some(fp)
-        }
-        // Treat an unverifiable fingerprint (e.g. >4096 WAL frames or missing
-        // `-shm`) as a cache bypass and still perform an uncached SQLite read.
-        super::detail_cache::DependencyState::Unverifiable => None,
-    };
-    let outcome = super::detail_cache::with_reader_tag(
-        super::detail_cache::ReaderTag::SummarySqlite,
-        || {
-            super::sqlite_ro::with_read_tx_tracked(summary_db, probe_summary_db, |conn| {
-                SummaryIndex {
-                    cwds: load_summary_cwds(conn),
-                    titles: load_summary_titles(conn),
-                }
-            })
-        },
-    );
-    let Some(loaded) = outcome.value else {
-        return Arc::new(SummaryIndex::default());
-    };
-    let index = Arc::new(loaded);
-    if let Some(fp) = cache_fp {
-        if outcome.tx_completed
-            && !outcome.had_open_or_probe_failure
-            && super::sqlite_ro::strict_header_fingerprint(summary_db)
-                == super::detail_cache::DependencyState::Verified(fp.clone())
-        {
-            if let Ok(mut cache) = summary_index_cache().lock() {
-                cache.insert(
-                    summary_db.to_path_buf(),
-                    CachedSummaryIndex {
-                        fingerprint: fp,
-                        index: Arc::clone(&index),
-                    },
-                );
-            }
-        }
-    }
-    index
-}
-
 fn load_summary_index_cached(summary_db: &Path) -> Arc<SummaryIndex> {
     if !summary_db.is_file() {
         return Arc::new(SummaryIndex::default());
@@ -5818,17 +5722,17 @@ fn read_saved_upload_checked(
             .and_then(|mut g| g.get(&canon).map(|(tok, _)| tok.clone()));
         let mut can_store = true;
         if let Some(cached_tok) = cached_tok {
-            match super::detail_cache::strong_file_token_exact(&canon) {
-                super::detail_cache::DependencyState::Verified(live_tok)
-                    if live_tok == cached_tok =>
+            match super::detail_cache::fast_file_meta(&canon) {
+                super::detail_cache::DependencyState::Verified(live_meta)
+                    if live_meta == cached_tok.fast_meta() =>
                 {
                     if let Ok(mut g) = cache.lock() {
                         if let Some((tok, bytes)) = g.get(&canon) {
-                            if *tok == live_tok {
+                            if tok.fast_meta() == live_meta {
                                 return (
                                     Some(bytes.clone()),
                                     Some(canon),
-                                    super::detail_cache::DependencyState::Verified(live_tok),
+                                    super::detail_cache::DependencyState::Verified(tok.clone()),
                                 );
                             }
                         }
@@ -11324,56 +11228,6 @@ mod tests {
             super::super::detail_cache::test_hooks::snapshot_counters()
                 .primary_sqlite_open_attempts,
             0
-        );
-    }
-
-    #[cfg(not(unix))]
-    #[test]
-    fn load_summary_index_checked_win_falls_back_to_uncached_read_when_unverifiable() {
-        let dir = tempfile::tempdir().unwrap();
-        let sum_db = dir.path().join(SUMMARY_DB_NAME);
-        let conn = Connection::open(&sum_db).unwrap();
-        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-        conn.execute(
-            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT, title TEXT)",
-            [],
-        )
-        .unwrap();
-        let workspace_dir = dir.path().join("workspace");
-        std::fs::create_dir_all(&workspace_dir).unwrap();
-        let workspace_uri = url::Url::from_directory_path(&workspace_dir)
-            .unwrap()
-            .to_string();
-        let expected_cwd = file_uri_to_path(&workspace_uri).unwrap();
-        let workspace_uris_json = serde_json::to_string(&[&workspace_uri]).unwrap();
-        conn.execute(
-            "INSERT INTO conversation_summaries VALUES ('c1', ?1, 'Live Title')",
-            [&workspace_uris_json],
-        )
-        .unwrap();
-        drop(conn);
-        let wal = super::super::sqlite_ro::wal_path(&sum_db);
-        std::fs::write(&wal, b"bad").unwrap();
-        assert!(super::super::sqlite_ro::strict_header_fingerprint(&sum_db).is_unverifiable());
-        std::fs::remove_file(&wal).unwrap();
-
-        let _guard = super::super::detail_cache::test_hooks::install();
-        super::super::detail_cache::test_hooks::inject_fault(
-            &wal,
-            super::super::detail_cache::test_hooks::FaultOp::PathMetadata,
-            1,
-            std::io::ErrorKind::PermissionDenied,
-        );
-        let index = load_summary_index_checked_win(&sum_db);
-        assert_eq!(index.titles.get("c1").map(String::as_str), Some("Live Title"));
-        assert_eq!(
-            index.cwds.get("c1").map(String::as_str),
-            Some(expected_cwd.as_str())
-        );
-        assert_eq!(
-            super::super::detail_cache::test_hooks::snapshot_counters()
-                .summary_sqlite_open_attempts,
-            1
         );
     }
 

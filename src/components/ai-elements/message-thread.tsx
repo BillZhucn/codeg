@@ -58,6 +58,7 @@ const StickThroughViewportResize = ({
   const isSurfaceHidden = !isVisible || hostHidden
   const isSurfaceHiddenRef = useRef(isSurfaceHidden)
   const wasHiddenRef = useRef(isSurfaceHidden)
+  const collapsedWhileHiddenRef = useRef(false)
   const lastVisibleAtBottomRef = useRef(state.isAtBottom)
 
   useLayoutEffect(() => {
@@ -66,22 +67,37 @@ const StickThroughViewportResize = ({
     isSurfaceHiddenRef.current = isSurfaceHidden
 
     if (!wasHidden && isSurfaceHidden) {
-      // Shield `useStickToBottom`'s deferred 1ms scroll timeout against any
-      // 0-clamped scroll event emitted as `content-visibility: hidden`
-      // collapses the viewport.
-      setStickResizeDifference(state, 1)
+      if ((scrollRef.current?.clientHeight ?? 0) === 0) {
+        // Shield `useStickToBottom`'s deferred 1ms scroll timeout against any
+        // 0-clamped scroll event emitted when the viewport actually collapses.
+        collapsedWhileHiddenRef.current = true
+        setStickResizeDifference(state, 1)
+      }
+      return
+    }
+
+    if (isSurfaceHidden) {
+      if ((scrollRef.current?.clientHeight ?? 0) === 0) {
+        collapsedWhileHiddenRef.current = true
+      }
       return
     }
 
     if (wasHidden && !isSurfaceHidden) {
-      if (state.resizeDifference === 1) {
-        setStickResizeDifference(state, 0)
-      }
-      if (!lastVisibleAtBottomRef.current) {
-        // `useStickToBottom`'s content ResizeObserver may have flipped
-        // `state.isAtBottom = true` when content height collapsed to 0;
-        // release the lock synchronously before reveal ResizeObservers fire.
-        stopScroll()
+      const wasCollapsed =
+        collapsedWhileHiddenRef.current ||
+        (scrollRef.current?.clientHeight ?? 0) === 0
+      collapsedWhileHiddenRef.current = false
+      if (wasCollapsed) {
+        if (state.resizeDifference === 1) {
+          setStickResizeDifference(state, 0)
+        }
+        if (!lastVisibleAtBottomRef.current) {
+          // `useStickToBottom`'s content ResizeObserver may have flipped
+          // `state.isAtBottom = true` when content height collapsed to 0;
+          // release the lock synchronously before reveal ResizeObservers fire.
+          stopScroll()
+        }
       }
       return
     }
@@ -99,6 +115,10 @@ const StickThroughViewportResize = ({
     const onScrollCapture = (event: Event) => {
       if (event.target !== viewport) return
       if (isSurfaceHiddenRef.current || viewport.clientHeight === 0) {
+        if (isSurfaceHiddenRef.current && viewport.clientHeight === 0) {
+          collapsedWhileHiddenRef.current = true
+          setStickResizeDifference(state, 1)
+        }
         event.stopImmediatePropagation()
       }
     }

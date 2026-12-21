@@ -210,6 +210,7 @@ const platformEvents = vi.hoisted(() => {
 vi.mock(import("@/lib/platform"), async (importOriginal) => ({
   ...(await importOriginal()),
   subscribe: vi.fn(platformEvents.subscribe) as never,
+  onTransportReconnect: () => () => {},
   getEventStream: () => ({
     attach: () => ({ subscriptionId: "mobile-stream", detach: () => {} }),
   }),

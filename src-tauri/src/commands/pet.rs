@@ -233,10 +233,30 @@ pub async fn pet_list_active_sessions_core(
                 if !entry.is_waiting() {
                     continue;
                 }
-                // A parent row we can't read leaves `parent` unset: the row
-                // still renders (and stays answerable) as a plain session
-                // rather than vanishing over a missing title.
-                if let Ok(parent) = conversation_service::get_by_id(db, parent_id).await {
+                // Walk delegation ancestors up to the root conversation so nested
+                // grandchild prompts still point at the visible root row/tab (both
+                // for PetPanel's jump target and for remote attention attribution).
+                // Guard against malformed cycles and keep the highest readable row.
+                let mut current_parent_id = parent_id;
+                let mut seen = std::collections::HashSet::new();
+                seen.insert(summary.id);
+                let mut resolved_parent = None;
+                while seen.insert(current_parent_id) {
+                    let Ok(parent) = conversation_service::get_by_id(db, current_parent_id).await
+                    else {
+                        break;
+                    };
+                    let next_parent_id = parent.parent_id.filter(|_| {
+                        parent.kind
+                            == crate::db::entities::conversation::ConversationKind::Delegate
+                    });
+                    resolved_parent = Some(parent);
+                    let Some(next_id) = next_parent_id else {
+                        break;
+                    };
+                    current_parent_id = next_id;
+                }
+                if let Some(parent) = resolved_parent {
                     entry.parent = Some(PetParentRef {
                         conversation_id: parent.id,
                         folder_id: parent.folder_id,
@@ -823,6 +843,75 @@ mod tests {
 
         // Precedence: the blocked child lands in `waiting`, never in `running`.
         assert_eq!(payload.running_count, 1, "only the parent is running");
+        assert_eq!(payload.waiting_count, 1);
+        assert_eq!(payload.error_count, 0);
+    }
+
+    #[tokio::test]
+    async fn pet_list_active_sessions_attributes_nested_delegation_grandchild_to_root() {
+        use crate::acp::delegation::spawner::DelegationLink;
+        use crate::acp::session_state::PendingPermissionState;
+        use crate::acp::types::ConnectionStatus;
+        use crate::models::agent::AgentType;
+        use crate::web::event_bridge::EventEmitter;
+
+        let (db, manager, parent_id, child_id, folder_id) =
+            seed_parent_and_delegation_child().await;
+        let grandchild = conversation_service::create_with_delegation(
+            &db.conn,
+            folder_id,
+            AgentType::Codex,
+            Some("Grandchild".into()),
+            None,
+            Some(DelegationLink {
+                parent_conversation_id: child_id,
+                parent_tool_use_id: "tu-2".into(),
+                delegation_call_id: "call-2".into(),
+                assistant: None,
+            }),
+        )
+        .await
+        .expect("create grandchild");
+
+        manager
+            .insert_test_connection("conn-grandchild", AgentType::Codex, None, EventEmitter::Noop)
+            .await;
+        {
+            let state = manager.get_state("conn-grandchild").await.expect("state");
+            let mut s = state.write().await;
+            s.conversation_id = Some(grandchild.id);
+            s.folder_id = Some(folder_id);
+            s.status = ConnectionStatus::Prompting;
+            s.pending_permission = Some(PendingPermissionState {
+                request_id: "req-grandchild".into(),
+                tool_call_id: "tc-grandchild".into(),
+                tool_call: serde_json::json!({ "title": "nested prompt" }),
+                options: vec![],
+                created_at: chrono::Utc::now(),
+                queued: 0,
+            });
+        }
+
+        let payload = pet_list_active_sessions_core(&manager, &db.conn)
+            .await
+            .expect("payload");
+
+        assert_eq!(payload.sessions.len(), 2, "root parent + blocked grandchild");
+        let grandchild_row = payload
+            .sessions
+            .iter()
+            .find(|s| s.conversation_id == grandchild.id)
+            .expect("the blocked grandchild must be listed");
+        assert_eq!(grandchild_row.connection_id, "conn-grandchild");
+        let parent_ref = grandchild_row
+            .parent
+            .as_ref()
+            .expect("grandchild row names its root parent");
+        assert_eq!(parent_ref.conversation_id, parent_id);
+        assert_eq!(parent_ref.folder_id, folder_id);
+        assert_eq!(parent_ref.agent_type, AgentType::ClaudeCode);
+        assert_eq!(parent_ref.title, "Parent");
+        assert_eq!(payload.running_count, 1);
         assert_eq!(payload.waiting_count, 1);
         assert_eq!(payload.error_count, 0);
     }

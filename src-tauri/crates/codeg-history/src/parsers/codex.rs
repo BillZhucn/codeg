@@ -223,6 +223,34 @@ fn read_own_rollout_lines_with_token(
 
 /// Single-pass per-call snapshot of all rollout files under `base_dir`,
 /// preserving all three tie-break rules without any cross-call directory cache.
+#[cfg(not(unix))]
+#[derive(Clone)]
+struct CachedCodexPath {
+    primary_path: PathBuf,
+    tracked_dirs: Vec<(PathBuf, std::time::SystemTime)>,
+}
+
+#[cfg(not(unix))]
+fn codex_rollout_path_cache(
+) -> &'static Mutex<detail_cache::ByteBoundedLru<(PathBuf, String), CachedCodexPath>> {
+    static CACHE: OnceLock<
+        Mutex<detail_cache::ByteBoundedLru<(PathBuf, String), CachedCodexPath>>,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(detail_cache::ByteBoundedLru::new(
+            256,
+            4 * 1024 * 1024,
+            64 * 1024,
+        ))
+    })
+}
+
+#[cfg(not(unix))]
+const CODEX_PATH_CACHE_MAX_DIRS: usize = 512;
+
+#[cfg(not(unix))]
+const CODEX_PATH_CACHE_MIN_DIR_AGE: std::time::Duration = std::time::Duration::from_secs(2);
+
 struct RolloutSnapshot {
     /// FIRST-MATCH map matching `find_rollout_by_rollout_id`.
     by_rollout_id: HashMap<String, PathBuf>,
@@ -234,6 +262,11 @@ struct RolloutSnapshot {
     all_jsonl: Vec<PathBuf>,
     /// True iff zero directory-enumeration errors occurred during the walk.
     complete: bool,
+    /// Directory mtimes captured on Windows to skip full `WalkDir` on warm hits.
+    #[cfg(not(unix))]
+    tracked_dirs: Vec<(PathBuf, std::time::SystemTime)>,
+    #[cfg(not(unix))]
+    tracked_dirs_complete: bool,
 }
 
 fn scan_rollout_snapshot(base_dir: &Path) -> RolloutSnapshot {
@@ -246,6 +279,10 @@ fn scan_rollout_snapshot(base_dir: &Path) -> RolloutSnapshot {
         current_first_max: HashMap::new(),
         all_jsonl: Vec::new(),
         complete: true,
+        #[cfg(not(unix))]
+        tracked_dirs: Vec::new(),
+        #[cfg(not(unix))]
+        tracked_dirs_complete: true,
     };
 
     #[cfg(test)]
@@ -268,9 +305,29 @@ fn scan_rollout_snapshot(base_dir: &Path) -> RolloutSnapshot {
             Ok(e) => e,
             Err(_) => {
                 snap.complete = false;
+                #[cfg(not(unix))]
+                {
+                    snap.tracked_dirs_complete = false;
+                }
                 continue;
             }
         };
+        #[cfg(not(unix))]
+        if entry.file_type().is_dir() {
+            if snap.tracked_dirs_complete {
+                if snap.tracked_dirs.len() >= CODEX_PATH_CACHE_MAX_DIRS {
+                    snap.tracked_dirs_complete = false;
+                } else if let Some(mtime) = detail_cache::hook_path_metadata(entry.path())
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                {
+                    snap.tracked_dirs.push((entry.path().to_path_buf(), mtime));
+                } else {
+                    snap.tracked_dirs_complete = false;
+                }
+            }
+            continue;
+        }
         let path = entry.into_path();
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
@@ -3216,6 +3273,54 @@ impl AgentParser for CodexParser {
             ));
         }
 
+        #[cfg(not(unix))]
+        {
+            let path_cache_key = (self.base_dir.clone(), conversation_id.to_string());
+            let cached_path = codex_rollout_path_cache()
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.get_cloned(&path_cache_key));
+            if let Some(cached) = cached_path {
+                let now = std::time::SystemTime::now();
+                let dirs_stable = !cached.tracked_dirs.is_empty()
+                    && cached.tracked_dirs.iter().all(|(dir, expected_mtime)| {
+                        detail_cache::hook_path_metadata(dir)
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            == Some(*expected_mtime)
+                            && now
+                                .duration_since(*expected_mtime)
+                                .is_ok_and(|age| age >= CODEX_PATH_CACHE_MIN_DIR_AGE)
+                    });
+                if dirs_stable {
+                    let cache_key = detail_cache::DetailCacheKey {
+                        agent_type: AgentType::Codex,
+                        primary_path: cached.primary_path.clone(),
+                        conversation_id: conversation_id.to_string(),
+                        variant: self.text.cache_variant(),
+                        scope_key: self.base_dir.clone(),
+                    };
+                    if let Some(entry) =
+                        detail_cache::global_detail_cache_get::<CodexLineageMeta>(&cache_key)
+                    {
+                        if detail_cache::fast_meta_matches_token(
+                            &cached.primary_path,
+                            &entry.primary_token,
+                        ) && validate_codex_lineage_meta_fast(&entry.metadata)
+                        {
+                            let mut detail = entry.detail.clone();
+                            if let Some(title) = self.load_thread_name_index().get(conversation_id)
+                            {
+                                detail.summary.title = Some(title.clone());
+                            }
+                            return Ok(detail);
+                        }
+                        detail_cache::global_detail_cache_remove(&cache_key);
+                    }
+                }
+            }
+        }
+
         // Single-pass rollout walk: preserves walk #1 primary selection even on
         // `had_enum_error == true` (NEVER re-runs `find_current_rollout`), and
         // only falls back to filename substring match when `current_last_max`
@@ -3243,6 +3348,30 @@ impl AgentParser for CodexParser {
                 conversation_id.to_string(),
             ));
         };
+
+        #[cfg(not(unix))]
+        if walk_snapshot.complete
+            && walk_snapshot.tracked_dirs_complete
+            && !walk_snapshot.tracked_dirs.is_empty()
+        {
+            let est = path.as_os_str().len()
+                + walk_snapshot
+                    .tracked_dirs
+                    .iter()
+                    .map(|(p, _)| p.as_os_str().len() + 24)
+                    .sum::<usize>()
+                + 64;
+            if let Ok(mut guard) = codex_rollout_path_cache().lock() {
+                guard.insert(
+                    (self.base_dir.clone(), conversation_id.to_string()),
+                    CachedCodexPath {
+                        primary_path: path.clone(),
+                        tracked_dirs: walk_snapshot.tracked_dirs.clone(),
+                    },
+                    est,
+                );
+            }
+        }
 
         let active_snapshot = walk_snapshot.complete.then_some(&walk_snapshot);
         #[cfg(unix)]
@@ -5766,7 +5895,43 @@ struct CodexLineageMeta {
     consulted_child_ancestors: Vec<WinLineageDep>,
     consulted_stats_agents: Vec<WinLineageDep>,
     session_dir: Option<PathBuf>,
-    patch_deps: Vec<(PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>)>,
+}
+
+#[cfg(not(unix))]
+fn validate_codex_lineage_meta_fast(meta: &CodexLineageMeta) -> bool {
+    for (_, expected_path, expected_state) in meta
+        .primary_ancestors
+        .iter()
+        .chain(meta.consulted_child_ancestors.iter())
+        .chain(meta.consulted_attribution_children.iter())
+    {
+        if expected_state.is_unverifiable() {
+            return false;
+        }
+        if let Some(p) = expected_path.as_deref() {
+            if !detail_cache::fast_meta_matches_token_state(p, expected_state) {
+                return false;
+            }
+        }
+    }
+    for (agent_id, expected_path, expected_state) in &meta.consulted_stats_agents {
+        if expected_state.is_unverifiable() {
+            return false;
+        }
+        let live_path = meta
+            .session_dir
+            .as_deref()
+            .and_then(|dir| resolve_codex_subagent_stats_file(dir, agent_id));
+        if live_path != *expected_path {
+            return false;
+        }
+        if let Some(p) = live_path.as_deref() {
+            if !detail_cache::fast_meta_matches_token_state(p, expected_state) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(not(unix))]
@@ -5787,7 +5952,7 @@ fn validate_codex_lineage_meta(
             return false;
         }
         if let Some(p) = live_path {
-            if detail_cache::strong_file_token_append_only(p) != *expected_state {
+            if !detail_cache::fast_meta_matches_token_state(p, expected_state) {
                 return false;
             }
         }
@@ -5801,7 +5966,7 @@ fn validate_codex_lineage_meta(
             return false;
         }
         if let Some(p) = live_path {
-            if detail_cache::strong_file_token_append_only(p) != *expected_state {
+            if !detail_cache::fast_meta_matches_token_state(p, expected_state) {
                 return false;
             }
         }
@@ -5818,16 +5983,9 @@ fn validate_codex_lineage_meta(
             return false;
         }
         if let Some(p) = live_path.as_deref() {
-            if detail_cache::strong_file_token_append_only(p) != *expected_state {
+            if !detail_cache::fast_meta_matches_token_state(p, expected_state) {
                 return false;
             }
-        }
-    }
-    for (patch_path, expected_state) in &meta.patch_deps {
-        if expected_state.is_unverifiable()
-            || detail_cache::strong_file_token_exact(patch_path) != *expected_state
-        {
-            return false;
         }
     }
     true
@@ -5985,21 +6143,15 @@ impl CodexParser {
         };
         #[cfg(not(unix))]
         if let Some(snap) = active_snapshot {
-            if let Some(hit) = detail_cache::global_detail_cache_lookup::<CodexLineageMeta, _, _>(
-                &cache_key,
-                |entry| {
-                    if detail_cache::strong_file_token_append_only(path)
-                        != detail_cache::DependencyState::Verified(entry.primary_token.clone())
-                    {
-                        return None;
-                    }
-                    if !validate_codex_lineage_meta(snap, &entry.metadata) {
-                        return None;
-                    }
-                    Some(entry.detail.clone())
-                },
-            ) {
-                return Ok(hit);
+            if let Some(entry) =
+                detail_cache::global_detail_cache_get::<CodexLineageMeta>(&cache_key)
+            {
+                if detail_cache::fast_meta_matches_token(path, &entry.primary_token)
+                    && validate_codex_lineage_meta(snap, &entry.metadata)
+                {
+                    return Ok(entry.detail.clone());
+                }
+                detail_cache::global_detail_cache_remove(&cache_key);
             }
         }
 
@@ -8521,9 +8673,7 @@ impl CodexParser {
         );
         super::relocate_orphaned_tool_results(&mut turns);
         super::structurize_read_tool_output(&mut turns);
-        let patch_deps = super::resolve_patch_line_numbers_tracking(&mut turns, cwd.as_deref());
-        #[cfg(unix)]
-        let _ = patch_deps;
+        super::resolve_patch_line_numbers_tracking(&mut turns, cwd.as_deref());
         // After relocation every turn's `completed_at` is final — tile the
         // timeline into per-reply durations before stats aggregate them.
         super::backfill_turn_durations(&mut turns, turn_starts);
@@ -8594,24 +8744,22 @@ impl CodexParser {
                 let stats_ok = consulted_stats_agents
                     .iter()
                     .all(|(_, _, s)| !s.is_unverifiable());
-                let patches_ok = patch_deps.iter().all(|(_, s)| !s.is_unverifiable());
                 if ancestors_ok
                     && children_ok
                     && stats_ok
-                    && patches_ok
                     && est <= detail_cache::DETAIL_CACHE_MAX_ENTRY_BYTES
                 {
-                    // Pre-publish content recheck (keeps rollout_tree_walks == 1!):
-                    // confirm primary, ancestors P, child ancestors, attribution children C,
-                    // and stats S did not drift during parsing.
-                    let primary_stable = detail_cache::strong_file_token_append_only(path)
-                        == detail_cache::DependencyState::Verified(primary_token.clone());
+                    // Pre-publish stat-only recheck (keeps rollout_tree_walks == 1
+                    // and 0 extra opens): confirm primary, ancestors P, child
+                    // ancestors, attribution children C, and stats S did not drift
+                    // during parsing.
+                    let primary_stable = detail_cache::fast_meta_matches_token(path, &primary_token);
                     let ancestors_stable = primary_ancestors
                         .iter()
                         .chain(consulted_child_ancestors.iter())
                         .all(|(_, p, expected)| match p.as_deref() {
                             Some(file_p) => {
-                                detail_cache::strong_file_token_append_only(file_p) == *expected
+                                detail_cache::fast_meta_matches_token_state(file_p, expected)
                             }
                             None => false,
                         });
@@ -8620,14 +8768,14 @@ impl CodexParser {
                             .iter()
                             .all(|(_, p, expected)| match p.as_deref() {
                                 Some(file_p) => {
-                                    detail_cache::strong_file_token_append_only(file_p) == *expected
+                                    detail_cache::fast_meta_matches_token_state(file_p, expected)
                                 }
                                 None => true,
                             });
                     let stats_stable = consulted_stats_agents.iter().all(|(_, p, expected)| {
                         match p.as_deref() {
                             Some(file_p) => {
-                                detail_cache::strong_file_token_append_only(file_p) == *expected
+                                detail_cache::fast_meta_matches_token_state(file_p, expected)
                             }
                             None => true,
                         }
@@ -8639,7 +8787,6 @@ impl CodexParser {
                             consulted_child_ancestors,
                             consulted_stats_agents,
                             session_dir: path.parent().map(Path::to_path_buf),
-                            patch_deps,
                         };
                         detail_cache::global_detail_cache_store(
                             cache_key,
@@ -23658,7 +23805,7 @@ MEMORY.md:1-2|note=[ctx]
 
     #[cfg(not(unix))]
     #[test]
-    fn codex_detail_cache_invalidates_on_interior_patch_rewrite_above_8kib() {
+    fn codex_detail_cache_warm_hit_zero_opens_and_invalidates_on_primary_change() {
         let dir = tempfile::tempdir().unwrap();
         let sessions = dir.path().join("sessions");
         let work = dir.path().join("work");
@@ -23703,14 +23850,11 @@ MEMORY.md:1-2|note=[ctx]
                 }
             }),
         ];
-        std::fs::write(
-            &rollout,
-            records
-                .iter()
-                .map(|v| format!("{v}\n"))
-                .collect::<String>(),
-        )
-        .unwrap();
+        let mut rollout_body = records
+            .iter()
+            .map(|v| format!("{v}\n"))
+            .collect::<String>();
+        std::fs::write(&rollout, &rollout_body).unwrap();
 
         let parser = CodexParser::with_base_dir(sessions);
         let first = parser.get_conversation(tid).expect("first parse");
@@ -23720,29 +23864,52 @@ MEMORY.md:1-2|note=[ctx]
             "expected resolved hunk header in {first_json}"
         );
 
-        // Interior-only rewrite (> 8 KiB) preserving exact size and mtime.
+        // Warm hit does 0 primary opens, 0 patch opens, and 0 fingerprint opens.
+        let _guard = detail_cache::test_hooks::install();
+        let warm = parser.get_conversation(tid).expect("warm hit");
+        assert!(serde_json::to_string(&warm.turns).unwrap().contains("@@ -301,"));
+        let c_warm = detail_cache::test_hooks::snapshot_counters();
+        assert_eq!(c_warm.primary_open_attempts, 0);
+        assert_eq!(c_warm.patch_open_attempts, 0);
+        assert_eq!(c_warm.windows_fingerprint_opens, 0);
+
+        // Editing a workspace patch target must NOT invalidate the session cache.
         file_lines.swap(300, 305);
         file_lines.swap(301, 306);
         let body_b = file_lines.join("\n");
-        assert_eq!(body_a.len(), body_b.len());
         std::fs::write(&target, &body_b).unwrap();
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&target)
-            .unwrap();
-        f.set_modified(sentinel_time).unwrap();
-        drop(f);
-
-        let _guard = detail_cache::test_hooks::install();
-        let second = parser.get_conversation(tid).expect("second parse");
-        let second_json = serde_json::to_string(&second.turns).unwrap();
+        detail_cache::test_hooks::reset_counters();
+        let after_patch_edit = parser.get_conversation(tid).expect("still cached");
         assert!(
-            !second_json.contains("@@ -301,"),
-            "ExactContent patch dep must invalidate detail_cache after interior-only rewrite"
+            serde_json::to_string(&after_patch_edit.turns)
+                .unwrap()
+                .contains("@@ -301,")
+        );
+        let c_edit = detail_cache::test_hooks::snapshot_counters();
+        assert_eq!(c_edit.primary_open_attempts, 0);
+        assert_eq!(c_edit.patch_open_attempts, 0);
+        assert_eq!(c_edit.windows_fingerprint_opens, 0);
+
+        // Appending a new turn to the primary rollout invalidates detail_cache.
+        rollout_body.push_str(&format!(
+            "{}\n",
+            serde_json::json!({
+                "ordinal": 2,
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "fresh turn"}
+            })
+        ));
+        std::fs::write(&rollout, &rollout_body).unwrap();
+        detail_cache::test_hooks::reset_counters();
+        let after_append = parser.get_conversation(tid).expect("re-parsed after append");
+        assert!(
+            serde_json::to_string(&after_append.turns)
+                .unwrap()
+                .contains("fresh turn")
         );
         assert!(
             detail_cache::test_hooks::snapshot_counters().primary_open_attempts >= 1,
-            "cache miss must re-read primary rollout"
+            "primary rollout append must invalidate detail_cache"
         );
     }
 
