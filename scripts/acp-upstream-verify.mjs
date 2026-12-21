@@ -119,6 +119,18 @@ export function compareSemver(a, b) {
   return 0
 }
 
+export function incrementPatchSemver(version, delta = 1) {
+  const match =
+    typeof version === "string" ? version.trim().match(STABLE_SEMVER_RE) : null
+  if (!match) {
+    throw new Error(`Invalid stable semver version: ${version}`)
+  }
+  if (!Number.isInteger(delta) || delta < 1) {
+    throw new Error(`Invalid semver patch delta: ${delta}`)
+  }
+  return `${match[1]}.${match[2]}.${Number(match[3]) + delta}`
+}
+
 export function extractNodeFloor(enginesNode) {
   if (typeof enginesNode !== "string") return null
   const match = enginesNode.match(/>=\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?/)
@@ -2036,6 +2048,172 @@ function replaceExactOnce(text, pattern, replacer, label) {
   return next
 }
 
+function updateAntigravityLatestReleaseOfferTest(latestText, latestVersion) {
+  const fnSignature =
+    "fn a_github_release_is_offered_only_with_this_platforms_archive()"
+  const fnStart = latestText.indexOf(fnSignature)
+  if (fnStart === -1 || latestText.lastIndexOf(fnSignature) !== fnStart) {
+    throw new Error(
+      "Expected exactly 1 occurrence of a_github_release_is_offered_only_with_this_platforms_archive"
+    )
+  }
+  const openBraceIdx = latestText.indexOf("{", fnStart)
+  if (openBraceIdx === -1) {
+    throw new Error(
+      "Missing opening brace for a_github_release_is_offered_only_with_this_platforms_archive"
+    )
+  }
+  let depth = 0
+  let inString = false
+  let escaped = false
+  let fnEnd = -1
+  for (let i = openBraceIdx; i < latestText.length; i += 1) {
+    const ch = latestText[i]
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === "\\") {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      continue
+    }
+    if (ch === "{") {
+      depth += 1
+    } else if (ch === "}") {
+      depth -= 1
+      if (depth === 0) {
+        fnEnd = i + 1
+        break
+      }
+    }
+  }
+  if (depth !== 0 || fnEnd === -1) {
+    throw new Error(
+      "Unbalanced braces in a_github_release_is_offered_only_with_this_platforms_archive"
+    )
+  }
+
+  let block = latestText.slice(fnStart, fnEnd)
+  const oldNextMatch = block.match(
+    /let\s+next\s*=\s*apply_custom_version_to_url\(\s*pinned_url\s*,\s*pin\s*,\s*"([^"]+)"\s*\);/
+  )
+  const oldNext = oldNextMatch?.[1] ?? ""
+  if (!isStableSemver(oldNext)) {
+    throw new Error(
+      `Could not extract valid next version from latest_release offer test: ${oldNext}`
+    )
+  }
+  const oldMismatchMatch = block.match(
+    /github_offer\(\s*pin\s*,\s*pinned_url\s*,\s*&github_release\(\s*"([^"]+)"\s*,\s*&\[&next\]\s*\)\s*\)/
+  )
+  const oldMismatch = oldMismatchMatch?.[1] ?? ""
+  if (!isStableSemver(oldMismatch) || oldMismatch === oldNext) {
+    throw new Error(
+      `Could not extract distinct valid mismatch version from latest_release offer test: ${oldMismatch}`
+    )
+  }
+
+  const nextVer = incrementPatchSemver(latestVersion, 1)
+  const mismatchVer = incrementPatchSemver(latestVersion, 2)
+
+  block = replaceExactOnce(
+    block,
+    new RegExp(
+      `(let\\s+next\\s*=\\s*apply_custom_version_to_url\\(\\s*pinned_url\\s*,\\s*pin\\s*,\\s*")${escapeRegExp(oldNext)}("\\s*\\);)`
+    ),
+    (_m, pre, post) => `${pre}${nextVer}${post}`,
+    "latest_release offer test next URL"
+  )
+  block = replaceExactOnce(
+    block,
+    new RegExp(
+      `("https://github\\.com/google-antigravity/antigravity-cli/releases/download/)${escapeRegExp(oldNext)}(/agy_cli_other_platform\\.zip")`
+    ),
+    (_m, pre, post) => `${pre}${nextVer}${post}`,
+    "latest_release offer test other platform URL"
+  )
+  block = replaceExactOnce(
+    block,
+    new RegExp(
+      `(&github_release\\(\\s*")${escapeRegExp(oldNext)}(",\\s*&\\[other,\\s*&next\\]\\s*\\))`
+    ),
+    (_m, pre, post) => `${pre}${nextVer}${post}`,
+    "latest_release offer test matching release"
+  )
+  block = replaceExactOnce(
+    block,
+    new RegExp(`(offer\\(\\s*")${escapeRegExp(oldNext)}("\\s*\\))`),
+    (_m, pre, post) => `${pre}${nextVer}${post}`,
+    "latest_release offer test expected offer"
+  )
+  block = replaceExactOnce(
+    block,
+    new RegExp(
+      `(&github_release\\(\\s*")${escapeRegExp(oldNext)}(",\\s*&\\[other\\]\\s*\\))`
+    ),
+    (_m, pre, post) => `${pre}${nextVer}${post}`,
+    "latest_release offer test missing platform archive"
+  )
+  block = replaceExactOnce(
+    block,
+    new RegExp(
+      `(github_offer\\(\\s*pin\\s*,\\s*pinned_url\\s*,\\s*&github_release\\(\\s*")${escapeRegExp(oldMismatch)}(",\\s*&\\[&next\\]\\s*\\)\\s*\\))`
+    ),
+    (_m, pre, post) => `${pre}${mismatchVer}${post}`,
+    "latest_release offer test mismatched tag"
+  )
+  block = replaceExactOnce(
+    block,
+    new RegExp(
+      `(let\\s+mut\\s+pre\\s*=\\s*github_release\\(\\s*")${escapeRegExp(oldNext)}(",\\s*&\\[&next\\]\\s*\\);)`
+    ),
+    (_m, pre, post) => `${pre}${nextVer}${post}`,
+    "latest_release offer test prerelease"
+  )
+  block = replaceExactOnce(
+    block,
+    new RegExp(
+      `(let\\s+mut\\s+draft\\s*=\\s*github_release\\(\\s*")${escapeRegExp(oldNext)}(",\\s*&\\[&next\\]\\s*\\);)`
+    ),
+    (_m, pre, post) => `${pre}${nextVer}${post}`,
+    "latest_release offer test draft"
+  )
+
+  if (
+    compareSemver(nextVer, latestVersion) <= 0 ||
+    compareSemver(mismatchVer, nextVer) <= 0
+  ) {
+    throw new Error(
+      `Post-edit version ordering failed: ${latestVersion} < ${nextVer} < ${mismatchVer}`
+    )
+  }
+  if (oldNext !== nextVer && oldNext !== mismatchVer) {
+    if (
+      block.includes(`"${oldNext}"`) ||
+      block.includes(`/download/${oldNext}/`)
+    ) {
+      throw new Error(
+        `Stale next version '${oldNext}' remained in latest_release offer test`
+      )
+    }
+  }
+  if (oldMismatch !== nextVer && oldMismatch !== mismatchVer) {
+    if (block.includes(`"${oldMismatch}"`)) {
+      throw new Error(
+        `Stale mismatch version '${oldMismatch}' remained in latest_release offer test`
+      )
+    }
+  }
+
+  return latestText.slice(0, fnStart) + block + latestText.slice(fnEnd)
+}
+
 export function applyBumpToRepo({
   agent,
   entry,
@@ -2138,6 +2316,10 @@ export function applyBumpToRepo({
       ),
       (_m, pre, post) => `${pre}${latestVersion}${post}`,
       "latest_release pinned_url assertion"
+    )
+    latestText = updateAntigravityLatestReleaseOfferTest(
+      latestText,
+      latestVersion
     )
 
     const reparsed = parsePinnedRegistry(registryText)

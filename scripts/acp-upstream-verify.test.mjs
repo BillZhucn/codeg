@@ -14,6 +14,7 @@ import {
   compareSmokeResults,
   extractCodexNestedVersion,
   extractNodeFloor,
+  incrementPatchSemver,
   isStableSemver,
   parsePinnedRegistry,
   renderPrBody,
@@ -90,6 +91,14 @@ test("version, node floor, nested version, and branch helpers behave strictly", 
   assert.equal(compareSemver("1.6.1", "1.5.32"), 1)
   assert.equal(compareSemver("1.5.32", "1.6.1"), -1)
   assert.equal(compareSemver("v2.16.1", "2.16.1"), 0)
+
+  assert.equal(incrementPatchSemver("1.6.1"), "1.6.2")
+  assert.equal(incrementPatchSemver("1.6.1", 2), "1.6.3")
+  assert.equal(incrementPatchSemver("v1.5.32", 1), "1.5.33")
+  assert.throws(() => incrementPatchSemver("1.6.1-rc.1"))
+  assert.throws(() => incrementPatchSemver("latest"))
+  assert.throws(() => incrementPatchSemver("1.6.1", 0))
+  assert.throws(() => incrementPatchSemver("1.6.1", 1.5))
 
   assert.equal(extractNodeFloor(">=22"), "22.0.0")
   assert.equal(extractNodeFloor(">=20.3.0"), "20.3.0")
@@ -351,12 +360,65 @@ test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and 
       assert.equal(reparsed.codex.nestedVersionFallback, "0.999.0")
       assert.equal(reparsed.claude.version, "9.2.0")
 
-      const latestText = fs.readFileSync(
-        path.join(fixture, LATEST_RELEASE_REL),
-        "utf8"
+      const latestBuf = fs.readFileSync(path.join(fixture, LATEST_RELEASE_REL))
+      assert.notDeepEqual(
+        [latestBuf[0], latestBuf[1], latestBuf[2]],
+        [0xef, 0xbb, 0xbf]
       )
+      const latestText = latestBuf.toString("utf8")
+      if (eol === "\r\n") {
+        assert.ok(latestText.includes("\r\n"))
+        assert.equal(latestText.replace(/\r\n/g, "").includes("\n"), false)
+      } else {
+        assert.equal(latestText.includes("\r\n"), false)
+      }
       assert.match(latestText, /assert_eq!\(pin, "9\.9\.9"\);/)
       assert.match(latestText, /releases\/download\/9\.9\.9\//)
+
+      const offerStart = latestText.indexOf(
+        "fn a_github_release_is_offered_only_with_this_platforms_archive()"
+      )
+      const offerEnd = latestText.indexOf(
+        "fn parses_a_github_release_payload()"
+      )
+      const offerBlock = latestText.slice(offerStart, offerEnd)
+      const prevNext = incrementPatchSemver(
+        initialPinned.antigravity.version,
+        1
+      )
+      const prevMismatch = incrementPatchSemver(
+        initialPinned.antigravity.version,
+        2
+      )
+      assert.equal(offerBlock.includes(`"${prevNext}"`), false)
+      assert.equal(offerBlock.includes(`/download/${prevNext}/`), false)
+      assert.equal(offerBlock.includes(`"${prevMismatch}"`), false)
+      assert.match(
+        offerBlock,
+        /let next = apply_custom_version_to_url\(pinned_url, pin, "9\.9\.10"\);/
+      )
+      assert.match(
+        offerBlock,
+        /releases\/download\/9\.9\.10\/agy_cli_other_platform\.zip/
+      )
+      assert.match(
+        offerBlock,
+        /&github_release\("9\.9\.10", &\[other, &next\]\)/
+      )
+      assert.match(offerBlock, /offer\("9\.9\.10"\)/)
+      assert.match(offerBlock, /&github_release\("9\.9\.10", &\[other\]\)/)
+      assert.match(
+        offerBlock,
+        /github_offer\(pin, pinned_url, &github_release\("9\.9\.11", &\[&next\]\)\)/
+      )
+      assert.match(
+        offerBlock,
+        /let mut pre = github_release\("9\.9\.10", &\[&next\]\);/
+      )
+      assert.match(
+        offerBlock,
+        /let mut draft = github_release\("9\.9\.10", &\[&next\]\);/
+      )
 
       const preflightText = fs.readFileSync(
         path.join(fixture, PREFLIGHT_REL),
@@ -428,6 +490,109 @@ test("applyBumpToRepo updates antigravity, codex, and claude preserving EOL and 
     } finally {
       fs.rmSync(fixture, { recursive: true, force: true })
     }
+  }
+})
+
+test("applyBumpToRepo handles +0.0.1 Antigravity patch bump without fixture collisions", () => {
+  const fixture = makeFixtureRepo("\n")
+  try {
+    const initialPinned = parsePinnedRegistry(
+      fs.readFileSync(path.join(fixture, REGISTRY_REL), "utf8")
+    )
+    const nextPin = incrementPatchSemver(initialPinned.antigravity.version, 1)
+    const expectedNext = incrementPatchSemver(nextPin, 1)
+    const expectedMismatch = incrementPatchSemver(nextPin, 2)
+    const agyPlatforms = {}
+    ANTIGRAVITY_PLATFORMS.forEach((spec, idx) => {
+      agyPlatforms[spec.platform] = {
+        platform: spec.platform,
+        url: `https://github.com/google-antigravity/antigravity-cli/releases/download/${nextPin}/${spec.asset}`,
+        sha256: makeFakeDigest(String(idx)),
+      }
+    })
+    applyBumpToRepo({
+      agent: "antigravity",
+      repoRoot: fixture,
+      entry: {
+        agent: "antigravity",
+        pinnedVersion: initialPinned.antigravity.version,
+        updateAvailable: true,
+        latestVersion: nextPin,
+        platforms: agyPlatforms,
+      },
+    })
+
+    const latestText = fs.readFileSync(
+      path.join(fixture, LATEST_RELEASE_REL),
+      "utf8"
+    )
+    const offerStart = latestText.indexOf(
+      "fn a_github_release_is_offered_only_with_this_platforms_archive()"
+    )
+    const offerEnd = latestText.indexOf("fn parses_a_github_release_payload()")
+    const offerBlock = latestText.slice(offerStart, offerEnd)
+    const nextCount = (
+      offerBlock.match(new RegExp(expectedNext.replaceAll(".", "\\."), "g")) ??
+      []
+    ).length
+    const mismatchCount = (
+      offerBlock.match(
+        new RegExp(expectedMismatch.replaceAll(".", "\\."), "g")
+      ) ?? []
+    ).length
+    assert.equal(nextCount, 7)
+    assert.equal(mismatchCount, 1)
+    assert.equal(offerBlock.includes(`"${nextPin}"`), false)
+    assert.equal(offerBlock.includes(`/download/${nextPin}/`), false)
+  } finally {
+    fs.rmSync(fixture, { recursive: true, force: true })
+  }
+})
+
+test("applyBumpToRepo fails closed and leaves files untouched when offer test assertion is missing", () => {
+  const fixture = makeFixtureRepo("\n")
+  try {
+    const regAbs = path.join(fixture, REGISTRY_REL)
+    const latestAbs = path.join(fixture, LATEST_RELEASE_REL)
+    const origReg = fs.readFileSync(regAbs, "utf8")
+    const initialPinned = parsePinnedRegistry(origReg)
+    const origLatest = fs.readFileSync(latestAbs, "utf8")
+    const corruptedLatest = origLatest.replace(
+      /let mut draft = github_release\("[^"]+", &\[&next\]\);/,
+      "let mut draft = github_release(pin, &[&next]);"
+    )
+    assert.notEqual(corruptedLatest, origLatest)
+    fs.writeFileSync(latestAbs, corruptedLatest, "utf8")
+
+    const agyPlatforms = {}
+    ANTIGRAVITY_PLATFORMS.forEach((spec, idx) => {
+      agyPlatforms[spec.platform] = {
+        platform: spec.platform,
+        url: `https://github.com/google-antigravity/antigravity-cli/releases/download/9.9.9/${spec.asset}`,
+        sha256: makeFakeDigest(String(idx)),
+      }
+    })
+
+    assert.throws(
+      () =>
+        applyBumpToRepo({
+          agent: "antigravity",
+          repoRoot: fixture,
+          entry: {
+            agent: "antigravity",
+            pinnedVersion: initialPinned.antigravity.version,
+            updateAvailable: true,
+            latestVersion: "9.9.9",
+            platforms: agyPlatforms,
+          },
+        }),
+      /Expected exactly 1 match for latest_release offer test draft/
+    )
+
+    assert.equal(fs.readFileSync(regAbs, "utf8"), origReg)
+    assert.equal(fs.readFileSync(latestAbs, "utf8"), corruptedLatest)
+  } finally {
+    fs.rmSync(fixture, { recursive: true, force: true })
   }
 })
 
