@@ -12028,6 +12028,78 @@ describe("warm connect fast-path, remote attention sync, and attachOnly", () => 
     ])
   })
 
+  it("extractRemoteAttentionEntries walks nested parent chains to the root and stops on cycles", () => {
+    const entries = extractRemoteAttentionEntries({
+      runningCount: 0,
+      waitingCount: 3,
+      errorCount: 0,
+      sessions: [
+        {
+          connectionId: "c-mid",
+          conversationId: 20,
+          folderId: 1,
+          agentType: "codex",
+          title: "Child",
+          status: "prompting",
+          parent: {
+            conversationId: 10,
+            folderId: 1,
+            agentType: "claude_code",
+            title: "Root",
+          },
+        },
+        {
+          connectionId: "c-grand",
+          conversationId: 30,
+          folderId: 1,
+          agentType: "codex",
+          title: "Grandchild",
+          status: "prompting",
+          pending: { requestId: "rg", toolCall: {}, options: [] },
+          parent: {
+            conversationId: 20,
+            folderId: 1,
+            agentType: "codex",
+            title: "Child",
+          },
+        },
+        {
+          connectionId: "c-cyc-a",
+          conversationId: 40,
+          folderId: 1,
+          agentType: "codex",
+          title: "CycleA",
+          status: "prompting",
+          ask: { kind: "plan", text: "Approve?" },
+          parent: {
+            conversationId: 41,
+            folderId: 1,
+            agentType: "codex",
+            title: "CycleB",
+          },
+        },
+        {
+          connectionId: "c-cyc-b",
+          conversationId: 41,
+          folderId: 1,
+          agentType: "codex",
+          title: "CycleB",
+          status: "prompting",
+          parent: {
+            conversationId: 40,
+            folderId: 1,
+            agentType: "codex",
+            title: "CycleA",
+          },
+        },
+      ],
+    })
+    expect(entries).toEqual([
+      { connectionId: "c-grand", conversationId: 10, kind: "permission" },
+      { connectionId: "c-cyc-a", conversationId: 41, kind: "plan" },
+    ])
+  })
+
   it("syncs remote attention on mount, activity://asks, reconnect, and visibilitychange, and lets hydrated local state override stale remote marks", async () => {
     h.listActivePetSessions.mockResolvedValue({
       runningCount: 0,

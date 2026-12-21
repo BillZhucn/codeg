@@ -1295,6 +1295,19 @@ export function extractRemoteAttentionEntries(
   payload: PetSessionsPayload | null | undefined
 ): RemoteAttentionEntry[] {
   if (!payload || !Array.isArray(payload.sessions)) return []
+  const parentByConversationId = new Map<number, number>()
+  for (const entry of payload.sessions) {
+    if (
+      entry.parent &&
+      entry.conversationId > 0 &&
+      entry.parent.conversationId > 0
+    ) {
+      parentByConversationId.set(
+        entry.conversationId,
+        entry.parent.conversationId
+      )
+    }
+  }
   const out: RemoteAttentionEntry[] = []
   for (const entry of payload.sessions) {
     if (entry.status === "disconnected" || entry.status === "error") continue
@@ -1307,9 +1320,19 @@ export function extractRemoteAttentionEntries(
             ? "plan"
             : null
     if (!kind) continue
-    const conversationId = entry.parent
+    let conversationId = entry.parent
       ? entry.parent.conversationId
       : entry.conversationId
+    if (entry.parent && conversationId > 0) {
+      const seen = new Set<number>([entry.conversationId])
+      while (!seen.has(conversationId)) {
+        seen.add(conversationId)
+        const nextParentId = parentByConversationId.get(conversationId)
+        if (nextParentId == null || nextParentId <= 0 || seen.has(nextParentId))
+          break
+        conversationId = nextParentId
+      }
+    }
     if (conversationId == null || conversationId <= 0) continue
     out.push({
       connectionId: entry.connectionId,
