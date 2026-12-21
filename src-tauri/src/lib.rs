@@ -58,6 +58,7 @@ mod invoke_handler;
 pub use codeg_core::keyring_store;
 pub use codeg_core::logging;
 pub use codeg_core::models;
+pub mod model_fingerprint;
 pub use codeg_core::network;
 pub use codeg_core::office_watch;
 pub use codeg_acp::parsers;

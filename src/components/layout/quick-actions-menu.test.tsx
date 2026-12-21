@@ -100,6 +100,10 @@ vi.mock("./remote-workspace-manage-dialog", () => ({
   RemoteWorkspaceManageDialog: ({ open }: { open: boolean }) =>
     open ? <div>REMOTE-MANAGE-DIALOG</div> : null,
 }))
+vi.mock("@/components/model-fingerprint/model-fingerprint-dialog", () => ({
+  ModelFingerprintDialog: ({ open }: { open: boolean }) =>
+    open ? <div>MODEL-FINGERPRINT-DIALOG</div> : null,
+}))
 
 // The account above the quick actions: signed out, and still.
 vi.mock("@/lib/srn-account/source", () => ({
@@ -234,6 +238,7 @@ describe("Quick actions, in the status bar's account menu", () => {
       "Open remote workspace",
       "Open browser tab",
       "Show pet",
+      "Model fingerprint",
       "—",
       "Sign in to SRN",
     ])
@@ -426,6 +431,7 @@ describe("Quick actions, in the status bar's account menu", () => {
       HARNESS_ROW,
       "—",
       "Open project",
+      "Model fingerprint",
       "—",
       "Sign in to SRN",
     ])
@@ -459,6 +465,7 @@ describe("Quick actions, in the status bar's account menu", () => {
       "Open local workspace",
       "Open browser tab",
       "Show pet",
+      "Model fingerprint",
       "Sign in to SRN",
     ])
     const local = screen.getByRole("menuitem", { name: "Open local workspace" })
@@ -624,6 +631,13 @@ describe("Quick actions, in the status bar's account menu", () => {
     await clickItem("Clone Repository")
     expect(screen.queryByRole("menu")).toBeNull()
     expect(await screen.findByText("CLONE-DIALOG")).toBeVisible()
+  })
+
+  it("opens the model fingerprint dialog once the menu has closed", async () => {
+    await mountAndOpen()
+    await clickItem("Model fingerprint")
+    expect(screen.queryByRole("menu")).toBeNull()
+    expect(await screen.findByText("MODEL-FINGERPRINT-DIALOG")).toBeVisible()
   })
 
   it("on a window with room, a submenu opens beside its menu", async () => {

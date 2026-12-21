@@ -808,6 +808,7 @@ mod group_18 {
         crate::commands::token_usage::token_usage_status,
         crate::commands::token_usage::token_usage_sync,
         crate::commands::usage_limits::usage_limits_snapshot,
+        crate::commands::usage_limits::usage_limits_history,
         crate::commands::usage_limits::usage_limits_refresh,
         crate::commands::usage_limits::usage_limits_save_settings,
         crate::commands::usage_limits::usage_limits_codex_reset_status,
@@ -1028,6 +1029,11 @@ mod group_23 {
         crate::commands::model_provider::update_model_provider,
         crate::commands::model_provider::delete_model_provider,
         crate::commands::model_provider::list_provider_models,
+        crate::commands::model_fingerprint::model_fingerprint_bank_status,
+        crate::commands::model_fingerprint::model_fingerprint_generate_challenges,
+        crate::commands::model_fingerprint::model_fingerprint_detect,
+        crate::commands::model_fingerprint::model_fingerprint_cancel,
+        crate::commands::model_fingerprint::model_fingerprint_analyze,
     }
 }
 

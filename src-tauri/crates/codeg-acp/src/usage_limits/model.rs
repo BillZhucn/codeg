@@ -345,3 +345,56 @@ pub struct UsageLimitsSnapshot {
     pub reports: Vec<UsageReport>,
     pub agents: Vec<AgentUsageRow>,
 }
+
+/// One window's utilization sample in the persisted history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageHistoryWindowPoint {
+    pub id: String,
+    pub kind: WindowKind,
+    pub used_percent: f64,
+    pub resets_at: Option<DateTime<Utc>>,
+    pub duration_mins: Option<u32>,
+}
+
+/// One balance/credits sample in the persisted history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageHistoryBalancePoint {
+    pub id: String,
+    pub label: String,
+    pub unit: BalanceUnit,
+    pub used: Option<f64>,
+    pub remaining: Option<f64>,
+    pub limit: Option<f64>,
+}
+
+/// One timestamped observation for a report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageHistoryPoint {
+    pub at: DateTime<Utc>,
+    #[serde(default)]
+    pub windows: Vec<UsageHistoryWindowPoint>,
+    #[serde(default)]
+    pub balances: Vec<UsageHistoryBalancePoint>,
+    #[serde(default)]
+    pub reset_credits: Option<u32>,
+}
+
+/// History series for a single report, stripped of any credential fingerprint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageReportHistory {
+    pub report_id: String,
+    pub source: UsageSource,
+    #[serde(default)]
+    pub provider_name: Option<String>,
+    #[serde(default)]
+    pub account_label: Option<String>,
+    #[serde(default)]
+    pub points: Vec<UsageHistoryPoint>,
+}
+
+/// History snapshot sent to the frontend for quota and credits trend charts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageLimitsHistorySnapshot {
+    #[serde(default)]
+    pub reports: Vec<UsageReportHistory>,
+}

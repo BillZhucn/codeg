@@ -41,6 +41,7 @@
 import { useCallback, useState } from "react"
 import {
   DraftingCompass,
+  Fingerprint,
   FolderGit2,
   FolderOpen,
   FolderOpenDot,
@@ -81,6 +82,7 @@ import { openPetWindow } from "@/lib/pet/api"
 import { isRemoteDesktopWindow } from "@/lib/platform"
 import { openLocalWorkspace } from "@/lib/remote-workspace"
 import { cn } from "@/lib/utils"
+import { ModelFingerprintDialog } from "@/components/model-fingerprint/model-fingerprint-dialog"
 import { CloneDialog } from "./clone-dialog"
 import { RemoteWorkspaceManageDialog } from "./remote-workspace-manage-dialog"
 import { WorkspaceFolderDialog } from "./workspace-folder-dialog"
@@ -106,6 +108,7 @@ export function useQuickActions() {
   const [folderDialogOpen, setFolderDialogOpen] = useState(false)
   const [cloneOpen, setCloneOpen] = useState(false)
   const [remoteManageOpen, setRemoteManageOpen] = useState(false)
+  const [fingerprintOpen, setFingerprintOpen] = useState(false)
 
   // Remote connections are only reachable on the desktop runtime (a web client
   // can't spawn another window bound to a different server), so their whole
@@ -177,6 +180,8 @@ export function useQuickActions() {
     setCloneOpen,
     remoteManageOpen,
     setRemoteManageOpen,
+    fingerprintOpen,
+    setFingerprintOpen,
   }
 }
 
@@ -208,6 +213,7 @@ export function QuickActionsItems({ actions }: { actions: QuickActions }) {
     setFolderDialogOpen,
     setCloneOpen,
     setRemoteManageOpen,
+    setFingerprintOpen,
   } = actions
   const browserRow = browserAvailable && openBrowserTab !== null
 
@@ -372,6 +378,11 @@ export function QuickActionsItems({ actions }: { actions: QuickActions }) {
           onSelect={handleShowPet}
         />
       )}
+      <MenuRow
+        icon={<Fingerprint />}
+        label={t("modelFingerprint")}
+        onSelect={() => setFingerprintOpen(true)}
+      />
     </>
   )
 }
@@ -387,6 +398,8 @@ export function QuickActionsDialogs({ actions }: { actions: QuickActions }) {
     setCloneOpen,
     remoteManageOpen,
     setRemoteManageOpen,
+    fingerprintOpen,
+    setFingerprintOpen,
   } = actions
   return (
     <>
@@ -395,6 +408,10 @@ export function QuickActionsDialogs({ actions }: { actions: QuickActions }) {
         onOpenChange={setFolderDialogOpen}
       />
       <CloneDialog open={cloneOpen} onOpenChange={setCloneOpen} />
+      <ModelFingerprintDialog
+        open={fingerprintOpen}
+        onOpenChange={setFingerprintOpen}
+      />
       {/* Mounted only where its submenu exists, so web builds don't carry a
           dialog nothing can ever open. */}
       {desktop && (

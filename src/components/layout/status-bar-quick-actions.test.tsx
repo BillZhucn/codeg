@@ -88,6 +88,10 @@ vi.mock("./remote-workspace-manage-dialog", () => ({
   RemoteWorkspaceManageDialog: () => null,
 }))
 
+vi.mock("@/components/model-fingerprint/model-fingerprint-dialog", () => ({
+  ModelFingerprintDialog: () => null,
+}))
+
 import enMessages from "@/i18n/messages/en.json"
 import { StatusBarQuickActions } from "./status-bar-quick-actions"
 

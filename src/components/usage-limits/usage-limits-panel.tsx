@@ -1,6 +1,6 @@
 "use client"
 
-import { Gauge, RefreshCw, SlidersHorizontal } from "lucide-react"
+import { Fingerprint, Gauge, RefreshCw, SlidersHorizontal } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 import { useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
@@ -27,9 +27,11 @@ import {
   CodexResetTrackerSection,
   codexResetWaitMs,
 } from "./codex-reset-tracker"
+import { ModelFingerprintDialog } from "@/components/model-fingerprint/model-fingerprint-dialog"
 import { useNotApplicableText } from "./not-applicable"
 import { UsageLimitCard } from "./usage-limit-card"
 import { UsageLimitsSettingsDialog } from "./usage-limits-settings-dialog"
+import { UsageLimitsTrendsSection } from "./usage-limits-trends"
 
 /**
  * The Subscription limits page's body: one card per account the
@@ -53,6 +55,7 @@ export function UsageLimitsPanel() {
   const { agents } = useAcpAgents()
   const notApplicableText = useNotApplicableText()
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [fingerprintOpen, setFingerprintOpen] = useState(false)
   const now = useNow(30_000)
 
   useEffect(() => watch(), [watch])
@@ -178,6 +181,15 @@ export function UsageLimitsPanel() {
             type="button"
             variant="ghost"
             className="h-8 rounded-full bg-muted/70 px-3 text-[0.8125rem] text-muted-foreground hover:bg-muted hover:text-foreground"
+            onClick={() => setFingerprintOpen(true)}
+          >
+            <Fingerprint />
+            {t("fingerprintQuickTest")}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            className="h-8 rounded-full bg-muted/70 px-3 text-[0.8125rem] text-muted-foreground hover:bg-muted hover:text-foreground"
             disabled={!snapshot.settings.enabled || reports.length === 0}
             onClick={() => refresh()}
           >
@@ -245,6 +257,14 @@ export function UsageLimitsPanel() {
             </div>
           )}
 
+          {snapshot.settings.enabled && reports.length > 0 ? (
+            <UsageLimitsTrendsSection
+              reports={reports}
+              readout={readout}
+              now={now}
+            />
+          ) : null}
+
           {codexResetEnabled ? (
             <CodexResetTrackerSection
               status={codexResetStatus}
@@ -264,6 +284,10 @@ export function UsageLimitsPanel() {
         onOpenChange={setSettingsOpen}
         snapshot={snapshot}
         rows={rows}
+      />
+      <ModelFingerprintDialog
+        open={fingerprintOpen}
+        onOpenChange={setFingerprintOpen}
       />
     </div>
   )

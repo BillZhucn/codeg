@@ -2815,7 +2815,8 @@
         "title": "빠른 작업",
         "openProject": "프로젝트 열기",
         "browserTab": "브라우저 탭 열기",
-        "showPet": "펫 표시"
+        "showPet": "펫 표시",
+        "modelFingerprint": "모델 지문 테스트"
       },
       "mcp": {
         "title": "codeg-mcp 서비스",
@@ -5758,7 +5759,8 @@
     "endpointRequired": "기본 URL이 입력된 엔드포인트가 하나 이상 필요합니다.",
     "endpointInUse": "이 변경 후 {agents}은(는) 이 공급자에서 사용할 수 있는 메시지 형식이 없어집니다. 먼저 {agents} 설정에서 다른 공급자로 바꾸세요.",
     "filterByProtocol": "메시지 형식으로 필터",
-    "usedBy": "사용 중"
+    "usedBy": "사용 중",
+    "fingerprintTest": "모델 지문 테스트"
   },
   "SkillMatrix": {
     "loading": "불러오는 중…",
@@ -14667,7 +14669,28 @@
     "masterTitle": "구독 한도 확인",
     "masterHint": "이 기기에 에이전트가 저장한 로그인을 읽어 각 공급업체에 한도를 묻습니다. 자격 증명은 이 기기의 codeg 백엔드에서만 사용되며 저장하거나 업로드하지 않습니다.",
     "intervalTitle": "자동 새로 고침 간격",
-    "intervalHint": "한도 탭이나 상태 표시줄 요약이 보일 때만 자동으로 새로 고칩니다. Claude 한도 API는 요청 제한이 엄격해 최소 15분 간격입니다.",
+    "intervalHint": "한도 탭이나 상태 표시줄 요약이 보일 때만 자동으로 새로 고칩니다. Claude 한도 API는 요청 제한이 엄격해 최소 30분 간격이며, Claude Code 실행 중에는 자동 확인을 일시 중지합니다.",
+    "fingerprintQuickTest": "모델 지문 테스트",
+    "trends": {
+      "title": "한도 및 크레딧 추세",
+      "fiveHourRangeBadge": "5시간 구간 강조",
+      "rangeLabel": "기간 선택",
+      "range5h": "5시간",
+      "range24h": "24시간",
+      "range7d": "7일",
+      "range30d": "30일",
+      "accountSelectorLabel": "계정 선택",
+      "quotaTitle": "한도 추세",
+      "creditsTitle": "크레딧 및 잔액 추세",
+      "windowFiveHour": "5시간 한도",
+      "preFiveHour": "5시간 구간 이전",
+      "resetCreditsSeries": "리셋 크레딧",
+      "loading": "추세 기록을 불러오는 중…",
+      "noQuotaData": "이 기간에 기록된 한도 기록이 없습니다.",
+      "noCreditsData": "이 계정의 크레딧 또는 잔액 기록이 아직 없습니다.",
+      "noCreditsInRange": "이 기간의 크레딧 또는 잔액 데이터가 없습니다.",
+      "switchToAccount": "{name} 보기"
+    },
     "intervalOption": "{minutes}분",
     "agentsTitle": "에이전트별",
     "agentsHint": "꺼진 에이전트는 자격 증명을 읽지도, 한도를 확인하지도 않습니다.",
@@ -15536,5 +15559,70 @@
         "nameTaken": "codeg-extension-authoring이라는 사용자 스킬이 막고 있습니다. 기본 제공 스킬을 쓰려면 스킬 › Codeg 관리에서 이름을 바꾸세요."
       }
     }
+  },
+  "ModelFingerprint": {
+    "title": "모델 지문 빠른 테스트",
+    "subtitle": "lm.ikale.io (lmfpd) 호환. 의미 없는 정수 과제 3개를 보내 공개 참조 뱅크와 비교합니다.",
+    "bankReady": "참조 모델 {count}개 준비됨",
+    "bankLoading": "참조 뱅크 불러오는 중…",
+    "bankNotLoaded": "참조 뱅크 미다운로드",
+    "refreshBank": "뱅크 새로 고침",
+    "openSite": "lm.ikale.io",
+    "modeLabel": "테스트 모드",
+    "tabApi": "API 빠른 테스트",
+    "tabManual": "수동 붙여넣기",
+    "providerLabel": "공급자",
+    "customProvider": "사용자 지정 엔드포인트",
+    "apiFormatLabel": "API 형식",
+    "apis": {
+      "responses": "OpenAI Responses",
+      "chat_completions": "Chat Completions",
+      "messages": "Anthropic Messages",
+      "gemini": "Gemini generateContent"
+    },
+    "baseUrlLabel": "기본 URL",
+    "apiKeyLabel": "API 키",
+    "usingSavedKey": "백엔드에 저장된 공급자 키를 사용합니다",
+    "apiKeyPlaceholder": "API 키 입력(저장되지 않음)",
+    "modelLabel": "모델 ID",
+    "startDetect": "빠른 테스트 실행",
+    "cancelRun": "취소",
+    "detectHint": "짧은 과제 3개를 병렬로 전송하고 진행 상황을 실시간으로 표시합니다.",
+    "sampleTitle": "샘플 {index}",
+    "sampleStates": {
+      "queued": "대기열",
+      "waiting": "응답 대기",
+      "streaming": "스트리밍 중",
+      "complete": "완료",
+      "truncated": "잘림(충족)",
+      "failed": "실패"
+    },
+    "manualHint": "아래 프롬프트 3개를 아무 채팅 화면에나 복사한 뒤 응답을 붙여넣어 로컬에서 채점하세요.",
+    "regeneratePrompts": "프롬프트 다시 생성",
+    "promptTitle": "과제 {index}(정수 {count}개)",
+    "copyPrompt": "복사",
+    "copied": "복사됨",
+    "copyFailed": "프롬프트를 복사하지 못했습니다.",
+    "replyPlaceholder": "여기에 모델 응답을 붙여넣으세요…",
+    "scoreReplies": "응답 채점",
+    "validationModelRequired": "모델 ID를 입력하세요.",
+    "validationEndpointRequired": "기본 URL과 API 키를 모두 입력하세요.",
+    "validationReplyRequired": "채점 전에 최소 하나의 모델 응답을 붙여넣으세요.",
+    "predictionLabel": "최고 일치 모델",
+    "unscorable": "미채점",
+    "familyLabel": "계열: {family}",
+    "decisions": {
+      "scored": "채점됨",
+      "partial": "부분 채점",
+      "unscorable": "채점 불가",
+      "not_model": "모델 응답 아님"
+    },
+    "topCandidates": "상위 후보",
+    "autocorrelation": "자기상관: {value}",
+    "smallStepShare": "작은 이동 비율: {value}",
+    "modelLike": "모델 유사성: {value}",
+    "yes": "예",
+    "no": "아니요",
+    "disclaimer": "결과는 lm.ikale.io 참조 뱅크 내의 폐쇄 집합 확률 추정치입니다. 미수록 모델이나 크게 변형된 배포는 가장 가까운 기존 모델로 매핑될 수 있습니다."
   }
 }

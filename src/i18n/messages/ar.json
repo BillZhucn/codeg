@@ -2815,7 +2815,8 @@
         "title": "إجراءات سريعة",
         "openProject": "فتح مشروع",
         "browserTab": "فتح علامة تبويب المتصفح",
-        "showPet": "إظهار الحيوان الأليف"
+        "showPet": "إظهار الحيوان الأليف",
+        "modelFingerprint": "بصمة النموذج"
       },
       "mcp": {
         "title": "خدمة codeg-mcp",
@@ -5758,7 +5759,8 @@
     "endpointRequired": "يلزم وجود نقطة وصول واحدة على الأقل بعنوان URL أساسي.",
     "endpointInUse": "بعد هذا التغيير لن يبقى لـ {agents} أي صيغة رسائل يمكنه استخدامها لدى هذا المزوّد. اربطه أولًا بمزوّد آخر من إعداداته.",
     "filterByProtocol": "التصفية حسب صيغة الرسائل",
-    "usedBy": "قيد الاستخدام لدى"
+    "usedBy": "قيد الاستخدام لدى",
+    "fingerprintTest": "بصمة النموذج"
   },
   "SkillMatrix": {
     "loading": "جارٍ التحميل…",
@@ -14667,7 +14669,28 @@
     "masterTitle": "التحقق من حدود الاشتراك",
     "masterHint": "يقرأ تسجيلات الدخول التي تحفظها الوكلاء على هذا الجهاز ويسأل كل مزوّد عن الحدود. لا تُستخدم بيانات الاعتماد إلا في خادم codeg على هذا الجهاز، ولا تُخزَّن ولا تُرفع.",
     "intervalTitle": "التحديث كل",
-    "intervalHint": "يتم التحديث تلقائيًا فقط أثناء ظهور علامة تبويب الحدود أو ملخص شريط الحالة. واجهة حدود Claude مقيدة بصرامة، لذا تُقرأ كل 15 دقيقة على الأقل.",
+    "intervalHint": "يتم التحديث تلقائيًا فقط أثناء ظهور علامة تبويب الحدود أو ملخص شريط الحالة. واجهة حدود Claude مقيدة بصرامة، لذا تُقرأ كل 30 دقيقة على الأقل وتتوقف مؤقتًا تلقائيًا أثناء تشغيل Claude Code.",
+    "fingerprintQuickTest": "بصمة النموذج",
+    "trends": {
+      "title": "اتجاهات الحدود والأرصدة",
+      "fiveHourRangeBadge": "تم تمييز نافذة 5 ساعات",
+      "rangeLabel": "نطاق الاتجاه",
+      "range5h": "5س",
+      "range24h": "24س",
+      "range7d": "7ي",
+      "range30d": "30ي",
+      "accountSelectorLabel": "تحديد الحساب",
+      "quotaTitle": "اتجاه الحصة",
+      "creditsTitle": "اتجاه النقاط والرصيد",
+      "windowFiveHour": "نافذة 5 ساعات",
+      "preFiveHour": "قبل نافذة 5 ساعات",
+      "resetCreditsSeries": "أرصدة إعادة التعيين",
+      "loading": "جارٍ تحميل سجل الاتجاهات…",
+      "noQuotaData": "لا يوجد سجل حصص مسجل في هذا النطاق بعد.",
+      "noCreditsData": "لا يوجد سجل نقاط أو أرصدة لهذا الحساب بعد.",
+      "noCreditsInRange": "لا توجد نقاط أو أرصدة ضمن هذا النطاق.",
+      "switchToAccount": "عرض {name}"
+    },
     "intervalOption": "{minutes} د",
     "agentsTitle": "لكل وكيل",
     "agentsHint": "الوكيل المعطّل لا تُقرأ بيانات اعتماده ولا يُتحقق من حدوده.",
@@ -15536,5 +15559,70 @@
         "nameTaken": "مهارة لك باسم codeg-extension-authoring تعترض الطريق. أعد تسميتها في المهارات › يديرها Codeg لتستخدم المهارة المدمجة."
       }
     }
+  },
+  "ModelFingerprint": {
+    "title": "اختبار سريع لبصمة النموذج",
+    "subtitle": "متوافق مع lm.ikale.io (lmfpd). يرسل 3 تحديات أعداد صحيحة غير دلالية لمقارنتها بقاعدة المرجع المنشورة.",
+    "bankReady": "{count} نموذج مرجعي جاهز",
+    "bankLoading": "جارٍ تحميل القاعدة…",
+    "bankNotLoaded": "لم يتم تنزيل القاعدة بعد",
+    "refreshBank": "تحديث القاعدة",
+    "openSite": "lm.ikale.io",
+    "modeLabel": "وضع الاختبار",
+    "tabApi": "اختبار API سريع",
+    "tabManual": "لصق يدوي",
+    "providerLabel": "المزوّد",
+    "customProvider": "نقطة نهاية مخصصة",
+    "apiFormatLabel": "صيغة API",
+    "apis": {
+      "responses": "OpenAI Responses",
+      "chat_completions": "Chat Completions",
+      "messages": "Anthropic Messages",
+      "gemini": "Gemini generateContent"
+    },
+    "baseUrlLabel": "الرابط الأساسي",
+    "apiKeyLabel": "مفتاح API",
+    "usingSavedKey": "يستخدم مفتاح المزوّد المحفوظ في الخلفية",
+    "apiKeyPlaceholder": "أدخل مفتاح API (لن يُحفظ)",
+    "modelLabel": "معرّف النموذج",
+    "startDetect": "تشغيل الاختبار السريع",
+    "cancelRun": "إلغاء",
+    "detectHint": "يرسل 3 تحديات قصيرة بالتوازي ويعرض التقدم مباشرة.",
+    "sampleTitle": "عينة {index}",
+    "sampleStates": {
+      "queued": "في الانتظار",
+      "waiting": "بانتظار الرد",
+      "streaming": "بث مباشر",
+      "complete": "مكتمل",
+      "truncated": "مقتطع",
+      "failed": "فشل"
+    },
+    "manualHint": "انسخ هذه المطالبات الثلاث إلى أي واجهة محادثة، ثم الصق الردود أدناه للتقييم محليًا.",
+    "regeneratePrompts": "إعادة توليد المطالبات",
+    "promptTitle": "المطالبة {index} ({count} عددًا صحيحًا)",
+    "copyPrompt": "نسخ",
+    "copied": "تم النسخ",
+    "copyFailed": "فشل نسخ المطالبة.",
+    "replyPlaceholder": "الصق رد النموذج هنا…",
+    "scoreReplies": "تقييم الردود",
+    "validationModelRequired": "أدخل معرّف النموذج.",
+    "validationEndpointRequired": "أدخل الرابط الأساسي ومفتاح API معًا.",
+    "validationReplyRequired": "الصق ردًا واحدًا على الأقل قبل التقييم.",
+    "predictionLabel": "أفضل تطابق",
+    "unscorable": "غير مُقيَّم",
+    "familyLabel": "العائلة: {family}",
+    "decisions": {
+      "scored": "مُقيَّم",
+      "partial": "جزئي",
+      "unscorable": "غير قابل للتقييم",
+      "not_model": "ليس رد نموذج"
+    },
+    "topCandidates": "أبرز المرشحين",
+    "autocorrelation": "الارتباط الذاتي: {value}",
+    "smallStepShare": "نسبة الخطوات الصغيرة: {value}",
+    "modelLike": "يشبه النموذج: {value}",
+    "yes": "نعم",
+    "no": "لا",
+    "disclaimer": "النتائج تقديرات ضمن مجموعة مغلقة في قاعدة مرجع lm.ikale.io. قد تُطابق النماذج غير المدرجة أو المعدلة بشدة مع أقرب نموذج معروف."
   }
 }

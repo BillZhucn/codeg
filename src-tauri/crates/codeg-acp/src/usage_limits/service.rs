@@ -23,10 +23,11 @@ use crate::models::agent::AgentType;
 use crate::web::event_bridge::{emit_event, EventEmitter};
 
 use super::backoff::Gate;
+use super::history::{self, PersistedUsageHistory, USAGE_HISTORY_KEY};
 use super::model::{
     AgentUsageRow, AgentUsageStatus, ExtensionUsageOrigin, LimitHit, NotApplicable, RefreshMode,
-    UsageFigures, UsageLimitsSettings, UsageLimitsSnapshot, UsageProblem, UsageReport, UsageSource,
-    UsageState,
+    UsageBalance, UsageFigures, UsageLimitsHistorySnapshot, UsageLimitsSettings,
+    UsageLimitsSnapshot, UsageProblem, UsageReport, UsageSource, UsageState,
 };
 use super::ownership::{self, BindingView, DiskFacts, EffectiveEnv, Ownership, ProviderTarget};
 use super::passive::{merge_window, PassiveBinding, REJECTIONS_KEPT};
@@ -41,13 +42,24 @@ use super::sources::{
 /// so usage-limits background refresh does not race its CLI over `.credentials.json`.
 static ACTIVE_CLAUDE_SESSIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+/// Unix timestamp (seconds) when the last active Claude Code connection exited.
+static LAST_CLAUDE_SESSION_ENDED_AT: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+/// Quiet period after a Claude Code session exits before background polls resume.
+const CLAUDE_POST_SESSION_QUIET_SECS: i64 = 120;
 
 #[derive(Debug)]
 pub struct ClaudeSessionGuard;
 
 impl Drop for ClaudeSessionGuard {
     fn drop(&mut self) {
-        ACTIVE_CLAUDE_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        let prev = ACTIVE_CLAUDE_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 1 {
+            LAST_CLAUDE_SESSION_ENDED_AT.store(
+                Utc::now().timestamp(),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
     }
 }
 
@@ -58,6 +70,18 @@ pub fn register_claude_session() -> ClaudeSessionGuard {
 
 pub fn has_active_claude_session() -> bool {
     ACTIVE_CLAUDE_SESSIONS.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+pub(in crate::usage_limits) fn claude_session_is_busy(now: DateTime<Utc>) -> bool {
+    if has_active_claude_session() {
+        return true;
+    }
+    let ended = LAST_CLAUDE_SESSION_ENDED_AT.load(std::sync::atomic::Ordering::Acquire);
+    if ended <= 0 {
+        return false;
+    }
+    let elapsed = now.timestamp() - ended;
+    (0..CLAUDE_POST_SESSION_QUIET_SECS).contains(&elapsed)
 }
 
 pub const UPDATED_EVENT: &str = "usage-limits://updated";
@@ -73,6 +97,8 @@ const MIN_INTERVAL_SECS: i64 = 60;
 const STASH_LIMIT: usize = 32;
 
 static CLAUDE_CACHE_WRITE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+static USAGE_HISTORY_WRITE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +181,10 @@ pub(in crate::usage_limits) struct Entry {
     /// only those (`apply_attempt`), not every window it would otherwise
     /// replace.
     passive_windows: HashMap<String, DateTime<Utc>>,
+    /// When a session of this login last reported each balance, changed
+    /// figures or not, by balance id: an in-flight read folds those back
+    /// instead of overwriting them with older values.
+    passive_balances: HashMap<String, DateTime<Utc>>,
     /// When a session last changed each window (`merge_window == true`), by
     /// window id: reset-triggered refreshes check per window rather than letting
     /// a single-window stream update mask another window's reset.
@@ -203,6 +233,7 @@ impl Entry {
             fetch_started: None,
             prev_last_attempt: None,
             passive_windows: HashMap::new(),
+            passive_balances: HashMap::new(),
             passive_window_updates: HashMap::new(),
             listing: 0,
             extension_accounts: Vec::new(),
@@ -219,6 +250,7 @@ impl Entry {
         self.report.plan_label = None;
         self.report.rejections.clear();
         self.passive_windows.clear();
+        self.passive_balances.clear();
         self.passive_window_updates.clear();
         self.fingerprint = None;
         self.extension_accounts.clear();
@@ -295,6 +327,12 @@ pub(in crate::usage_limits) struct State {
     last_persisted_claude_cache_json: Option<String>,
     /// Monotonic sequence to avoid out-of-order async DB writes.
     claude_cache_write_seq: u64,
+    /// Bounded non-secret quota and balance history persisted in `app_metadata`.
+    usage_history: PersistedUsageHistory,
+    /// Last persisted history JSON string to skip redundant SSD writes.
+    last_persisted_usage_history_json: Option<String>,
+    /// Monotonic sequence to avoid out-of-order async history DB writes.
+    usage_history_write_seq: u64,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
@@ -771,7 +809,18 @@ fn has_unrefreshed_window_reset(entry: &Entry, now: DateTime<Utc>) -> bool {
 
 /// Whether `entry` should be read now. `manual` skips only the schedule —
 /// never the minimum interval or a wait (plan §7).
+#[cfg(test)]
 fn due(entry: &Entry, settings: &UsageLimitsSettings, now: DateTime<Utc>, manual: bool) -> bool {
+    due_with_claude_activity(entry, settings, now, manual, false)
+}
+
+fn due_with_claude_activity(
+    entry: &Entry,
+    settings: &UsageLimitsSettings,
+    now: DateTime<Utc>,
+    manual: bool,
+    claude_busy: bool,
+) -> bool {
     let allowed = if manual {
         entry
             .gate
@@ -780,6 +829,9 @@ fn due(entry: &Entry, settings: &UsageLimitsSettings, now: DateTime<Utc>, manual
         entry.gate.may_attempt(now, min_interval(&entry.target))
     };
     if !entry.listed || entry.report.fetching || !allowed {
+        return false;
+    }
+    if !manual && entry.target.is_claude() && claude_busy {
         return false;
     }
     if manual {
@@ -793,7 +845,7 @@ fn due(entry: &Entry, settings: &UsageLimitsSettings, now: DateTime<Utc>, manual
         Some(succeeded_at) => {
             has_full_only_figures(entry) && now - succeeded_at >= refresh_interval
         }
-        None => true,
+        None => entry.report.live_at.is_none(),
     };
     if full_due || has_unrefreshed_window_reset(entry, now) {
         return true;
@@ -870,6 +922,25 @@ fn apply_attempt(
                             continue;
                         }
                         merge_window(&mut fetched.figures, window, now);
+                    }
+                    for balance in previous.balances.clone() {
+                        let reported = entry
+                            .passive_balances
+                            .get(&balance.id)
+                            .is_some_and(|at| *at >= started);
+                        if !reported {
+                            continue;
+                        }
+                        if let Some(existing) = fetched
+                            .figures
+                            .balances
+                            .iter_mut()
+                            .find(|b| b.id == balance.id)
+                        {
+                            *existing = balance;
+                        } else {
+                            fetched.figures.balances.push(balance);
+                        }
                     }
                 }
             }
@@ -1078,6 +1149,254 @@ fn apply_passive(
     changed || rejected
 }
 
+fn hydrate_claude_local_meta(
+    state: &mut State,
+    live_metas: &HashMap<String, sources::claude::LocalClaudeMeta>,
+) {
+    for (id, meta) in live_metas {
+        let Some(entry) = state.entries.get_mut(id) else {
+            continue;
+        };
+        if !entry.target.is_claude() {
+            continue;
+        }
+        let Some(live_fp) = meta.fingerprint.as_deref() else {
+            continue;
+        };
+        if entry.fingerprint.is_none() {
+            entry.fingerprint = Some(live_fp.to_string());
+        }
+        if entry.fingerprint.as_deref() == Some(live_fp) {
+            if entry.report.account_label.is_none() && meta.account_label.is_some() {
+                entry.report.account_label = meta.account_label.clone();
+            }
+            if entry.report.plan_label.is_none() && meta.plan_label.is_some() {
+                entry.report.plan_label = meta.plan_label.clone();
+            }
+        }
+    }
+}
+
+fn apply_local_claude_metadata(
+    state: &mut State,
+    id: &str,
+    listing: u64,
+    meta: sources::claude::LocalClaudeMeta,
+    now: DateTime<Utc>,
+) -> bool {
+    let active_endpoint = active_claude_endpoint_until(state, now);
+    let Some(entry) = state.entries.get_mut(id) else {
+        return false;
+    };
+    if !entry.listed || entry.listing != listing || !matches!(entry.target, Target::Claude(_)) {
+        return false;
+    }
+    let Some(fp) = meta.fingerprint else {
+        return false;
+    };
+    let mut changed = false;
+    if entry.fingerprint.as_deref() != Some(fp.as_str()) {
+        entry.forget_figures();
+        entry.fingerprint = Some(fp);
+        changed = true;
+    }
+    if meta.account_label.is_some() && entry.report.account_label != meta.account_label {
+        entry.report.account_label = meta.account_label;
+        changed = true;
+    }
+    if meta.plan_label.is_some() && entry.report.plan_label != meta.plan_label {
+        entry.report.plan_label = meta.plan_label;
+        changed = true;
+    }
+    if meta.token_valid
+        && matches!(
+            entry.report.state,
+            UsageState::Unavailable {
+                problem: UsageProblem::Expired { .. },
+                ..
+            }
+        )
+    {
+        let next_state = match &mut entry.report.state {
+            UsageState::Unavailable {
+                last: Some(figures),
+                ..
+            } => UsageState::Available(std::mem::take(figures)),
+            _ => UsageState::NotFetched,
+        };
+        entry.report.state = next_state;
+        entry.gate.succeeded();
+        entry.report.retry_at = None;
+        if let Some(until) = active_endpoint {
+            entry.gate.enforce_retry_at(until);
+            entry.report.retry_at = entry.gate.retry_at;
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn apply_passive_balances(
+    state: &mut State,
+    binding: &PassiveBinding,
+    balances: Vec<UsageBalance>,
+    now: DateTime<Utc>,
+) -> bool {
+    if balances.is_empty() {
+        return false;
+    }
+    let Some(entry) = state.entries.get_mut(&binding.report_id) else {
+        return false;
+    };
+    match (entry.fingerprint.as_deref(), binding.fingerprint.as_deref()) {
+        (Some(known), Some(session)) if known == session => {}
+        _ => return false,
+    }
+    let figures = match &mut entry.report.state {
+        UsageState::Available(figures) => figures,
+        UsageState::Unavailable { last, .. } => last.get_or_insert_with(UsageFigures::default),
+        UsageState::NotFetched => {
+            entry.report.state = UsageState::Available(UsageFigures::default());
+            match &mut entry.report.state {
+                UsageState::Available(figures) => figures,
+                _ => return false,
+            }
+        }
+    };
+    let mut changed = false;
+    let mut observed = Vec::with_capacity(balances.len());
+    for incoming in balances {
+        observed.push(incoming.id.clone());
+        if let Some(existing) = figures.balances.iter_mut().find(|b| b.id == incoming.id) {
+            if *existing != incoming {
+                *existing = incoming;
+                changed = true;
+            }
+        } else {
+            figures.balances.push(incoming);
+            changed = true;
+        }
+    }
+    for balance_id in observed {
+        entry.passive_balances.insert(balance_id, now);
+    }
+    if changed {
+        entry.report.live_at = Some(now);
+    }
+    changed
+}
+
+fn record_entry_history(state: &mut State, id: &str, now: DateTime<Utc>) -> bool {
+    let (fingerprint, reports) = {
+        let Some(entry) = state.entries.get(id) else {
+            return false;
+        };
+        (entry.fingerprint.clone(), entry.reports())
+    };
+    let mut changed = false;
+    for report in reports {
+        let UsageState::Available(figures) = &report.state else {
+            continue;
+        };
+        changed |= history::record_sample(
+            &mut state.usage_history,
+            &report.id,
+            report.source,
+            report.provider_name.as_deref(),
+            report.account_label.as_deref(),
+            fingerprint.as_deref(),
+            figures,
+            now,
+        );
+    }
+    changed
+}
+
+fn active_history_reports(state: &State) -> Vec<(String, Option<String>)> {
+    state
+        .entries
+        .values()
+        .filter(|entry| entry.listed)
+        .flat_map(|entry| {
+            let fingerprint = entry.fingerprint.clone();
+            entry
+                .reports()
+                .into_iter()
+                .map(move |report| (report.id, fingerprint.clone()))
+        })
+        .collect()
+}
+
+fn persist_usage_history_if_changed(
+    state: &mut State,
+) -> Option<(sea_orm::DatabaseConnection, String, u64)> {
+    let conn = state.db_conn.clone()?;
+    let json = serde_json::to_string(&state.usage_history).ok()?;
+    if state.last_persisted_usage_history_json.as_deref() == Some(json.as_str()) {
+        return None;
+    }
+    state.last_persisted_usage_history_json = Some(json.clone());
+    state.usage_history_write_seq = state.usage_history_write_seq.saturating_add(1);
+    let seq = state.usage_history_write_seq;
+    Some((conn, json, seq))
+}
+
+fn spawn_persist_usage_history(task: Option<(sea_orm::DatabaseConnection, String, u64)>) {
+    let Some((conn, json, seq)) = task else {
+        return;
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = USAGE_HISTORY_WRITE_LOCK.lock().await;
+        if seq < lock().usage_history_write_seq {
+            return;
+        }
+        if let Err(err) =
+            crate::db::service::app_metadata_service::upsert_value(&conn, USAGE_HISTORY_KEY, &json)
+                .await
+        {
+            tracing::warn!(
+                target: "codeg_lib::usage_limits::service",
+                error = %err,
+                "failed to persist usage-limits history"
+            );
+            let mut state = lock();
+            if state.usage_history_write_seq == seq {
+                state.last_persisted_usage_history_json = None;
+            }
+        }
+    });
+}
+
+async fn load_usage_history(
+    conn: &sea_orm::DatabaseConnection,
+) -> (PersistedUsageHistory, Option<String>) {
+    match crate::db::service::app_metadata_service::get_value(conn, USAGE_HISTORY_KEY).await {
+        Ok(Some(raw)) => match serde_json::from_str::<PersistedUsageHistory>(&raw) {
+            Ok(parsed) => (parsed, Some(raw)),
+            Err(err) => {
+                tracing::warn!(
+                    target: "codeg_lib::usage_limits::service",
+                    error = %err,
+                    "ignoring unreadable persisted usage-limits history"
+                );
+                (PersistedUsageHistory::default(), None)
+            }
+        },
+        Ok(None) => (PersistedUsageHistory::default(), None),
+        Err(err) => {
+            tracing::warn!(
+                target: "codeg_lib::usage_limits::service",
+                error = %err,
+                "failed to load persisted usage-limits history"
+            );
+            (PersistedUsageHistory::default(), None)
+        }
+    }
+}
+
 /// Every agent of a report is switched off: its location is not read.
 fn all_off(agents: &[AgentType], settings: &UsageLimitsSettings) -> bool {
     !agents.is_empty()
@@ -1105,7 +1424,7 @@ pub async fn snapshot(db: &AppDatabase, data_dir: &Path) -> UsageLimitsSnapshot 
     } else {
         (Vec::new(), Vec::new())
     };
-    let cold_claude_targets: Vec<(String, Target)> = {
+    let (cold_claude_targets, cold_codex_targets) = {
         let mut state = lock();
         // Settings were saved while this looked: what it found follows the old
         // ones, and the save publishes its own.
@@ -1115,24 +1434,56 @@ pub async fn snapshot(db: &AppDatabase, data_dir: &Path) -> UsageLimitsSnapshot 
         if state.db_conn.is_none() {
             state.db_conn = Some(db.conn.clone());
         }
-        found
+        let claude: Vec<(String, Target)> = found
             .iter()
             .filter(|item| {
                 item.target.is_claude()
-                    && !state.entries.contains_key(&item.id)
-                    && state.claude_cache.entries.contains_key(&item.id)
+                    && (!state.entries.contains_key(&item.id)
+                        || state
+                            .entries
+                            .get(&item.id)
+                            .is_some_and(|e| e.fingerprint.is_none()))
             })
             .map(|item| (item.id.clone(), item.target.clone()))
-            .collect()
+            .collect();
+        let codex: Vec<(String, CodexLocation)> = found
+            .iter()
+            .filter_map(|item| {
+                let Target::Codex(location) = &item.target else {
+                    return None;
+                };
+                let needs_fp = !state.entries.contains_key(&item.id)
+                    || state
+                        .entries
+                        .get(&item.id)
+                        .is_some_and(|e| e.fingerprint.is_none());
+                needs_fp.then(|| (item.id.clone(), location.clone()))
+            })
+            .collect();
+        (claude, codex)
     };
+    let now = Utc::now();
     let mut live_fingerprints: HashMap<String, Option<String>> = HashMap::new();
+    let mut live_metas: HashMap<String, sources::claude::LocalClaudeMeta> = HashMap::new();
     for (id, target) in cold_claude_targets {
-        let fp = match &target {
-            Target::Claude(location) => sources::claude::current_fingerprint(location).await,
-            Target::Pi { location, .. } => sources::pi::current_fingerprint(location).await,
-            _ => None,
-        };
-        live_fingerprints.insert(id, fp);
+        match &target {
+            Target::Claude(location) => {
+                let meta = sources::claude::read_local_metadata(location, now).await;
+                live_fingerprints.insert(id.clone(), meta.fingerprint.clone());
+                live_metas.insert(id, meta);
+            }
+            Target::Pi { location, .. } => {
+                let fp = sources::pi::current_fingerprint(location).await;
+                live_fingerprints.insert(id, fp);
+            }
+            _ => {}
+        }
+    }
+    let mut codex_fingerprints: HashMap<String, String> = HashMap::new();
+    for (id, location) in cold_codex_targets {
+        if let Some(fp) = sources::codex::current_fingerprint(&location).await {
+            codex_fingerprints.insert(id, fp);
+        }
     }
     let mut state = lock();
     // Settings were saved while this looked: what it found follows the old
@@ -1144,9 +1495,35 @@ pub async fn snapshot(db: &AppDatabase, data_dir: &Path) -> UsageLimitsSnapshot 
         state.db_conn = Some(db.conn.clone());
     }
     state.settings = Some(settings);
-    sync_entries_with_cache(&mut state, found, &live_fingerprints, Utc::now());
+    sync_entries_with_cache(&mut state, found, &live_fingerprints, now);
+    hydrate_claude_local_meta(&mut state, &live_metas);
+    for (id, fp) in codex_fingerprints {
+        if let Some(entry) = state.entries.get_mut(&id) {
+            if matches!(entry.target, Target::Codex(_)) && entry.fingerprint.is_none() {
+                entry.fingerprint = Some(fp);
+            }
+        }
+    }
     state.agents = rows;
     snapshot_of(&mut state)
+}
+
+/// Non-secret quota and balance history for the currently listed reports,
+/// optionally trimmed to the last `range_hours`.
+#[codeg_macros::boxed_async]
+pub async fn history(
+    db: &AppDatabase,
+    data_dir: &Path,
+    range_hours: Option<u32>,
+) -> UsageLimitsHistorySnapshot {
+    let empty = lock().entries.is_empty();
+    if empty {
+        let _ = snapshot(db, data_dir).await;
+    }
+    let range_secs = range_hours.map(|h| i64::from(h.clamp(1, 24 * 365)) * 3600);
+    let state = lock();
+    let active = active_history_reports(&state);
+    history::snapshot_for(&state.usage_history, &active, range_secs, Utc::now())
 }
 
 /// Read every due location (or only `ids`), in the background; answers at
@@ -1162,7 +1539,10 @@ pub async fn refresh(
 ) -> UsageLimitsSnapshot {
     let snapshot_before = snapshot(db, data_dir).await;
     let now = Utc::now();
-    let (settings, started): (UsageLimitsSettings, Vec<(String, Target, u64)>) = {
+    let claude_busy = claude_session_is_busy(now);
+    let active_claude_session = has_active_claude_session();
+    let bulk_manual = ids.is_none() && manual;
+    let (settings, started): (UsageLimitsSettings, Vec<(String, Target, u64, bool)>) = {
         let mut state = lock();
         let settings = state.settings.clone().unwrap_or_default();
         if !settings.enabled {
@@ -1178,20 +1558,41 @@ pub async fn refresh(
             }) {
                 continue;
             }
-            if !due(entry, &settings, now, manual) || all_off(&entry.report.agents, &settings) {
+            // Bulk "Refresh All" should not disturb an active Claude session
+            // that already has figures on screen; clicking refresh on the
+            // Claude card directly (`ids.is_some()`) still forces a read.
+            if bulk_manual
+                && active_claude_session
+                && entry.target.is_claude()
+                && entry.report.state.figures().is_some()
+            {
                 continue;
             }
+            if !due_with_claude_activity(entry, &settings, now, manual, claude_busy)
+                || all_off(&entry.report.agents, &settings)
+            {
+                continue;
+            }
+            let has_figures = entry.report.state.figures().is_some();
             entry.prev_last_attempt = entry.gate.last_attempt;
             entry.gate.started(now);
             entry.fetch_started = Some(now);
             entry.report.fetching = true;
-            started.push((id.clone(), entry.target.clone(), entry.listing));
+            started.push((id.clone(), entry.target.clone(), entry.listing, has_figures));
         }
         (settings, started)
     };
     let started_any = !started.is_empty();
-    for (id, target, listing) in started {
-        spawn_read(id, target, listing, settings.clone(), emitter.clone());
+    for (id, target, listing, has_figures) in started {
+        spawn_read(
+            id,
+            target,
+            listing,
+            manual,
+            has_figures,
+            settings.clone(),
+            emitter.clone(),
+        );
     }
     if started_any {
         emit(emitter);
@@ -1203,10 +1604,30 @@ fn spawn_read(
     id: String,
     target: Target,
     listing: u64,
+    manual: bool,
+    has_figures: bool,
     settings: UsageLimitsSettings,
     emitter: EventEmitter,
 ) {
     tokio::spawn(async move {
+        if target.is_claude() && !manual {
+            let defer = claude_session_is_busy(Utc::now())
+                || (has_figures && sources::claude::has_running_claude_process().await);
+            if defer {
+                {
+                    let mut state = lock();
+                    if let Some(entry) = state.entries.get_mut(&id) {
+                        if entry.listing == listing {
+                            entry.report.fetching = false;
+                            entry.fetch_started = None;
+                            entry.gate.last_attempt = entry.prev_last_attempt.take();
+                        }
+                    }
+                }
+                emit(&emitter);
+                return;
+            }
+        }
         // An extension's answer counts only while the activation asked
         // is still current (extensions plan §8.5): taken now, checked
         // where the answer is folded in.
@@ -1282,15 +1703,26 @@ pub fn notify_antigravity_turn_completed(
         (entry.target.clone(), entry.listing, settings)
     };
     emit(emitter);
-    spawn_read(id, start.0, start.1, start.2, emitter.clone());
+    spawn_read(id, start.0, start.1, false, false, start.2, emitter.clone());
 }
 
+#[cfg(test)]
 fn should_refresh_claude_after_turn(
     entry: &Entry,
     settings: &UsageLimitsSettings,
     now: DateTime<Utc>,
 ) -> bool {
-    if !settings.enabled
+    should_refresh_claude_after_turn_with_activity(entry, settings, now, false)
+}
+
+fn should_refresh_claude_after_turn_with_activity(
+    entry: &Entry,
+    settings: &UsageLimitsSettings,
+    now: DateTime<Utc>,
+    claude_busy: bool,
+) -> bool {
+    if claude_busy
+        || !settings.enabled
         || !entry.listed
         || entry.report.fetching
         || all_off(&entry.report.agents, settings)
@@ -1310,29 +1742,109 @@ fn should_refresh_claude_after_turn(
         .may_attempt_after_local_failure(now, min_interval(&entry.target))
 }
 
+fn needs_local_claude_recheck(
+    entry: &Entry,
+    binding: &PassiveBinding,
+    settings: &UsageLimitsSettings,
+) -> bool {
+    if !settings.enabled
+        || !entry.listed
+        || all_off(&entry.report.agents, settings)
+        || !matches!(entry.target, Target::Claude(_))
+    {
+        return false;
+    }
+    let login_mismatch = binding.fingerprint.is_some() && entry.fingerprint != binding.fingerprint;
+    entry.fingerprint.is_none()
+        || login_mismatch
+        || matches!(
+            entry.report.state,
+            UsageState::Unavailable {
+                problem: UsageProblem::Expired { .. },
+                ..
+            }
+        )
+}
+
 /// Re-read Claude credentials immediately after a Claude Code turn ends when
-/// the report is still stuck at `Expired` or `NotFetched`, so a token the CLI
-/// renewed mid-turn clears the warning right away.
+/// the report is still stuck at `Expired` or `NotFetched`. While a Claude
+/// session is still live/cooling down, perform a local-only metadata check so
+/// we never collide with the CLI on `/api/oauth/usage`.
 pub fn notify_claude_turn_completed(binding: &PassiveBinding, emitter: &EventEmitter) {
     let id = binding.report_id.clone();
     let now = Utc::now();
-    let start = {
+    let claude_busy = claude_session_is_busy(now);
+    enum Action {
+        None,
+        LocalOnly(ClaudeLocation, u64),
+        Fetch(Target, u64, bool, UsageLimitsSettings),
+    }
+    let action = {
         let mut state = lock();
         let settings = state.settings.clone().unwrap_or_default();
         let Some(entry) = state.entries.get_mut(&id) else {
             return;
         };
-        if !should_refresh_claude_after_turn(entry, &settings, now) {
-            return;
+        if claude_busy {
+            match (
+                &entry.target,
+                needs_local_claude_recheck(entry, binding, &settings),
+            ) {
+                (Target::Claude(location), true) => {
+                    Action::LocalOnly(location.clone(), entry.listing)
+                }
+                _ => Action::None,
+            }
+        } else if should_refresh_claude_after_turn_with_activity(entry, &settings, now, false) {
+            let has_figures = entry.report.state.figures().is_some();
+            entry.prev_last_attempt = entry.gate.last_attempt;
+            entry.gate.started(now);
+            entry.fetch_started = Some(now);
+            entry.report.fetching = true;
+            Action::Fetch(entry.target.clone(), entry.listing, has_figures, settings)
+        } else if needs_local_claude_recheck(entry, binding, &settings) {
+            match &entry.target {
+                Target::Claude(location) => Action::LocalOnly(location.clone(), entry.listing),
+                _ => Action::None,
+            }
+        } else {
+            Action::None
         }
-        entry.prev_last_attempt = entry.gate.last_attempt;
-        entry.gate.started(now);
-        entry.fetch_started = Some(now);
-        entry.report.fetching = true;
-        (entry.target.clone(), entry.listing, settings)
     };
-    emit(emitter);
-    spawn_read(id, start.0, start.1, start.2, emitter.clone());
+    match action {
+        Action::None => {}
+        Action::LocalOnly(location, listing) => {
+            let emitter = emitter.clone();
+            tokio::spawn(async move {
+                let check_now = Utc::now();
+                let meta = sources::claude::read_local_metadata(&location, check_now).await;
+                let (changed, cache_task) = {
+                    let mut state = lock();
+                    let changed = apply_local_claude_metadata(
+                        &mut state,
+                        &id,
+                        listing,
+                        meta,
+                        check_now,
+                    );
+                    let cache_task = if changed {
+                        persist_claude_cache_if_changed(&mut state)
+                    } else {
+                        None
+                    };
+                    (changed, cache_task)
+                };
+                spawn_persist_claude_cache(cache_task);
+                if changed {
+                    emit(&emitter);
+                }
+            });
+        }
+        Action::Fetch(target, listing, has_figures, settings) => {
+            emit(emitter);
+            spawn_read(id, target, listing, false, has_figures, settings, emitter.clone());
+        }
+    }
 }
 
 /// What a read produced: the attempt and an extension source's accounts, or
@@ -1719,15 +2231,27 @@ fn fold_read(
     settings: &UsageLimitsSettings,
 ) {
     let now = Utc::now();
-    let persist_task = {
+    let (persist_task, history_task) = {
         let mut state = lock();
-        if apply_fold_read(&mut state, id, target, listing, outcome, settings, now) {
+        let cache_dirty = apply_fold_read(&mut state, id, target, listing, outcome, settings, now);
+        let cache_task = if cache_dirty {
             persist_claude_cache_if_changed(&mut state)
         } else {
             None
-        }
+        };
+        let succeeded = state
+            .entries
+            .get(id)
+            .is_some_and(|e| e.report.succeeded_at == Some(now));
+        let history_task = if succeeded && record_entry_history(&mut state, id, now) {
+            persist_usage_history_if_changed(&mut state)
+        } else {
+            None
+        };
+        (cache_task, history_task)
     };
     spawn_persist_claude_cache(persist_task);
+    spawn_persist_usage_history(history_task);
 }
 
 /// Fold a finished read into its entry. `current`: the entry is still the
@@ -1788,6 +2312,7 @@ async fn read(target: &Target) -> ReadOutcome {
 pub async fn init(conn: &sea_orm::DatabaseConnection) {
     let settings = settings::load(conn).await;
     let (claude_cache, raw_cache) = load_claude_cache(conn).await;
+    let (usage_history, raw_history) = load_usage_history(conn).await;
     let now = Utc::now();
     let mut state = lock();
     state.settings = Some(settings);
@@ -1807,6 +2332,8 @@ pub async fn init(conn: &sea_orm::DatabaseConnection) {
         });
     state.claude_cache = claude_cache;
     state.last_persisted_claude_cache_json = raw_cache;
+    state.usage_history = usage_history;
+    state.last_persisted_usage_history_json = raw_history;
 }
 
 #[codeg_macros::boxed_async]
@@ -1942,11 +2469,20 @@ pub fn observe_claude(
     info: &Value,
     emitter: &EventEmitter,
 ) {
-    let (changed, persist_task) = {
+    let now = Utc::now();
+    let (changed, persist_task, history_task) = {
         let mut state = lock();
-        apply_observe_claude(&mut state, binding, conversation_id, info, Utc::now())
+        let (changed, persist_task) =
+            apply_observe_claude(&mut state, binding, conversation_id, info, now);
+        let history_task = if changed && record_entry_history(&mut state, &binding.report_id, now) {
+            persist_usage_history_if_changed(&mut state)
+        } else {
+            None
+        };
+        (changed, persist_task, history_task)
     };
     spawn_persist_claude_cache(persist_task);
+    spawn_persist_usage_history(history_task);
     if changed {
         emit(emitter);
     }
@@ -1958,7 +2494,12 @@ pub fn observe_claude(
 /// spent window there is a state, not a turn that was turned away, which the
 /// failed prompt reports on its own.
 pub fn observe_claude_quota(binding: &PassiveBinding, status: &Value, emitter: &EventEmitter) {
-    observe_quota(binding, sources::claude::quota_windows(status), emitter);
+    let mut windows = sources::claude::quota_windows(status);
+    let (balances, spend_window) = sources::claude::quota_balances(status);
+    if let Some(win) = spend_window {
+        windows.push(win);
+    }
+    observe_quota(binding, windows, balances, emitter);
 }
 
 /// A Codex session's `quota/status_update` (codex-acp 2.14.0+, #865): the
@@ -1975,7 +2516,8 @@ pub fn observe_claude_quota(binding: &PassiveBinding, status: &Value, emitter: &
 /// figures would land on the card of the first until its next read.
 pub async fn observe_codex_quota(binding: &PassiveBinding, status: &Value, emitter: &EventEmitter) {
     let windows = sources::codex::quota_windows(status);
-    if windows.is_empty() {
+    let balances = sources::codex::quota_balances(status);
+    if windows.is_empty() && balances.is_empty() {
         return;
     }
     let location = {
@@ -1989,18 +2531,19 @@ pub async fn observe_codex_quota(binding: &PassiveBinding, status: &Value, emitt
     if sources::codex::current_fingerprint(&location).await != binding.fingerprint {
         return;
     }
-    observe_quota(binding, windows, emitter);
+    observe_quota(binding, windows, balances, emitter);
 }
 
 fn observe_quota(
     binding: &PassiveBinding,
     windows: Vec<super::model::UsageWindow>,
+    balances: Vec<UsageBalance>,
     emitter: &EventEmitter,
 ) {
-    if windows.is_empty() {
+    if windows.is_empty() && balances.is_empty() {
         return;
     }
-    let (changed, persist_task) = {
+    let (changed, persist_task, history_task) = {
         let mut state = lock();
         if !state
             .settings
@@ -2017,10 +2560,17 @@ fn observe_quota(
             };
             changed |= apply_passive(&mut state, binding, window, None, true, now);
         }
+        changed |= apply_passive_balances(&mut state, binding, balances, now);
         let persist_task = maybe_persist_claude_cache_for_binding(&mut state, binding, changed);
-        (changed, persist_task)
+        let history_task = if changed && record_entry_history(&mut state, &binding.report_id, now) {
+            persist_usage_history_if_changed(&mut state)
+        } else {
+            None
+        };
+        (changed, persist_task, history_task)
     };
     spawn_persist_claude_cache(persist_task);
+    spawn_persist_usage_history(history_task);
     if changed {
         emit(emitter);
     }
@@ -4184,5 +4734,357 @@ mod tests {
                 .map(|w| w.used_percent),
             Some(50.0)
         );
+    }
+
+    #[test]
+    fn claude_auto_refresh_defers_while_session_busy_and_live_at_suppresses_empty_full_due() {
+        let settings = UsageLimitsSettings::default();
+        let mut entry = claude_entry();
+        // Cold start without succeeded_at or live_at: due when idle, deferred when busy.
+        assert!(due_with_claude_activity(&entry, &settings, at(0), false, false));
+        assert!(!due_with_claude_activity(&entry, &settings, at(0), false, true));
+        // Explicit manual refresh still proceeds when busy.
+        assert!(due_with_claude_activity(&entry, &settings, at(0), true, true));
+
+        // Passive live_at populated without succeeded_at suppresses repeated full_due.
+        entry.fingerprint = Some("fp-1".into());
+        entry.report.state = UsageState::Available(UsageFigures {
+            windows: vec![window("five_hour", 20.0)],
+            ..UsageFigures::default()
+        });
+        entry.report.live_at = Some(at(100));
+        assert!(!due_with_claude_activity(&entry, &settings, at(200), false, false));
+        assert!(due_with_claude_activity(&entry, &settings, at(1900), false, false));
+        assert!(!due_with_claude_activity(&entry, &settings, at(1900), false, true));
+    }
+
+    #[test]
+    fn post_turn_claude_refresh_is_suppressed_while_busy() {
+        let settings = UsageLimitsSettings::default();
+        let mut entry = claude_entry();
+        entry.report.state = UsageState::Unavailable {
+            problem: UsageProblem::Expired {
+                expires_at: Some(at(-10)),
+                refreshed_by: AgentType::ClaudeCode,
+            },
+            last: None,
+        };
+        assert!(should_refresh_claude_after_turn_with_activity(
+            &entry,
+            &settings,
+            at(0),
+            false
+        ));
+        assert!(!should_refresh_claude_after_turn_with_activity(
+            &entry,
+            &settings,
+            at(0),
+            true
+        ));
+    }
+
+    #[test]
+    fn local_claude_metadata_clears_expired_while_keeping_endpoint_cooldown() {
+        let settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+        let mut entry = claude_entry();
+        entry.fingerprint = Some("fp-1".into());
+        entry.gate.started(at(0));
+        apply_attempt(
+            &mut entry,
+            Attempt {
+                fingerprint: Some("fp-1".into()),
+                result: Err(Failure::new(UsageProblem::Expired {
+                    expires_at: Some(at(-5)),
+                    refreshed_by: AgentType::ClaudeCode,
+                })),
+            },
+            &settings,
+            at(0),
+        );
+        state.entries.insert("claude:1".into(), entry);
+        state.claude_endpoint_cooldown = Some(ClaudeEndpointCooldown {
+            until: at(900),
+            set_at: at(0),
+            source_id: Some("claude:1".into()),
+            source_fingerprint: Some("fp-1".into()),
+        });
+
+        let meta = sources::claude::LocalClaudeMeta {
+            fingerprint: Some("fp-1".into()),
+            account_label: Some("user@example.com".into()),
+            plan_label: Some("Max 5x".into()),
+            token_valid: true,
+        };
+        assert!(apply_local_claude_metadata(
+            &mut state,
+            "claude:1",
+            0,
+            meta,
+            at(10)
+        ));
+        let updated = &state.entries["claude:1"];
+        assert_eq!(updated.report.state, UsageState::NotFetched);
+        assert_eq!(updated.report.account_label.as_deref(), Some("user@example.com"));
+        assert_eq!(updated.report.plan_label.as_deref(), Some("Max 5x"));
+        assert_eq!(updated.report.retry_at, Some(at(900)));
+        assert_eq!(updated.gate.retry_at, Some(at(900)));
+    }
+
+    #[test]
+    fn cold_claude_local_metadata_hydrates_fingerprint_for_passive_updates() {
+        let mut state = State::default();
+        state.entries.insert("claude:1".into(), claude_entry());
+        let mut metas = HashMap::new();
+        metas.insert(
+            "claude:1".into(),
+            sources::claude::LocalClaudeMeta {
+                fingerprint: Some("fp-cold".into()),
+                account_label: Some("cold@example.com".into()),
+                plan_label: Some("Pro".into()),
+                token_valid: true,
+            },
+        );
+        hydrate_claude_local_meta(&mut state, &metas);
+        assert_eq!(state.entries["claude:1"].fingerprint.as_deref(), Some("fp-cold"));
+
+        let binding = PassiveBinding {
+            agent: AgentType::ClaudeCode,
+            report_id: "claude:1".into(),
+            fingerprint: Some("fp-cold".into()),
+        };
+        assert!(apply_passive(
+            &mut state,
+            &binding,
+            window("five_hour", 18.0),
+            None,
+            true,
+            at(20)
+        ));
+        assert!(matches!(
+            state.entries["claude:1"].report.state,
+            UsageState::Available(_)
+        ));
+    }
+
+    #[test]
+    fn passive_balances_update_matching_login_only() {
+        let mut state = State::default();
+        let mut entry = codex_entry();
+        entry.fingerprint = Some("codex-fp".into());
+        entry.report.state = UsageState::Available(UsageFigures::default());
+        state.entries.insert("codex:1".into(), entry);
+
+        let mut credits = crate::usage_limits::model::UsageBalance::new(
+            "credits",
+            "Credits",
+            crate::usage_limits::model::BalanceUnit::Credits,
+        );
+        credits.remaining = Some(42.5);
+
+        let wrong = PassiveBinding {
+            agent: AgentType::Codex,
+            report_id: "codex:1".into(),
+            fingerprint: Some("other".into()),
+        };
+        assert!(!apply_passive_balances(
+            &mut state,
+            &wrong,
+            vec![credits.clone()],
+            at(10)
+        ));
+
+        let right = PassiveBinding {
+            fingerprint: Some("codex-fp".into()),
+            ..wrong
+        };
+        assert!(apply_passive_balances(
+            &mut state,
+            &right,
+            vec![credits.clone()],
+            at(15)
+        ));
+        assert_eq!(
+            state.entries["codex:1"].report.state.figures().unwrap().balances[0].remaining,
+            Some(42.5)
+        );
+        // Same reading again -> unchanged.
+        assert!(!apply_passive_balances(
+            &mut state,
+            &right,
+            vec![credits],
+            at(20)
+        ));
+    }
+
+    #[test]
+    fn records_and_returns_history_for_extension_account_reports() {
+        let mut state = State::default();
+        let mut entry = codex_entry();
+        entry.report.id = "ext:demo:usage".into();
+        entry.report.source = UsageSource::Extension;
+        entry.fingerprint = Some("ext:demo:usage".into());
+        entry.report.state = UsageState::Available(UsageFigures::default());
+        entry.report.succeeded_at = Some(at(10));
+        entry.extension_accounts = vec![
+            ExtensionAccount {
+                id: "acct-a".into(),
+                label: Some("Account A".into()),
+                plan: None,
+                figures: UsageFigures {
+                    windows: vec![window("ext:five_hour", 32.0)],
+                    ..UsageFigures::default()
+                },
+            },
+            ExtensionAccount {
+                id: "acct-b".into(),
+                label: Some("Account B".into()),
+                plan: None,
+                figures: UsageFigures {
+                    windows: vec![window("ext:daily", 64.0)],
+                    ..UsageFigures::default()
+                },
+            },
+        ];
+        state.entries.insert("ext:demo:usage".into(), entry);
+
+        assert!(record_entry_history(&mut state, "ext:demo:usage", at(10)));
+        let active = active_history_reports(&state);
+        let snap = history::snapshot_for(&state.usage_history, &active, Some(3600), at(20));
+        assert_eq!(snap.reports.len(), 2);
+        assert_eq!(snap.reports[0].report_id, "ext:demo:usage#acct-a");
+        assert_eq!(snap.reports[0].points[0].windows[0].used_percent, 32.0);
+        assert_eq!(snap.reports[1].report_id, "ext:demo:usage#acct-b");
+        assert_eq!(snap.reports[1].points[0].windows[0].used_percent, 64.0);
+    }
+
+    #[test]
+    fn in_flight_read_preserves_newer_passive_balance_update() {
+        let settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+        let mut entry = codex_entry();
+        entry.fingerprint = Some("codex-fp".into());
+        entry.fetch_started = Some(at(10));
+        entry.report.state = UsageState::Available(UsageFigures::default());
+        state.entries.insert("codex:1".into(), entry);
+
+        let mut live_credits = crate::usage_limits::model::UsageBalance::new(
+            "credits",
+            "Credits",
+            crate::usage_limits::model::BalanceUnit::Credits,
+        );
+        live_credits.remaining = Some(42.5);
+        let binding = PassiveBinding {
+            agent: AgentType::Codex,
+            report_id: "codex:1".into(),
+            fingerprint: Some("codex-fp".into()),
+        };
+        assert!(apply_passive_balances(
+            &mut state,
+            &binding,
+            vec![live_credits],
+            at(15)
+        ));
+
+        let mut stale_credits = crate::usage_limits::model::UsageBalance::new(
+            "credits",
+            "Credits",
+            crate::usage_limits::model::BalanceUnit::Credits,
+        );
+        stale_credits.remaining = Some(50.0);
+        let attempt = Attempt {
+            fingerprint: Some("codex-fp".into()),
+            result: Ok(Fetched {
+                figures: UsageFigures {
+                    windows: vec![window("five_hour", 20.0)],
+                    balances: vec![stale_credits],
+                    reset_credits: None,
+                },
+                account_label: Some("a@example.com".into()),
+                plan_label: None,
+            }),
+        };
+        apply_attempt(
+            state.entries.get_mut("codex:1").unwrap(),
+            attempt,
+            &settings,
+            at(20),
+        );
+        assert_eq!(
+            state.entries["codex:1"]
+                .report
+                .state
+                .figures()
+                .unwrap()
+                .balances[0]
+                .remaining,
+            Some(42.5)
+        );
+    }
+
+    #[test]
+    fn local_claude_recheck_triggers_on_login_fingerprint_mismatch() {
+        let settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+        let mut entry = claude_entry();
+        entry.listed = true;
+        entry.fingerprint = Some("fp-old".into());
+        entry.report.state = UsageState::Available(UsageFigures {
+            windows: vec![window("five_hour", 35.0)],
+            ..UsageFigures::default()
+        });
+        state.entries.insert("claude:1".into(), entry);
+
+        let same_login = PassiveBinding {
+            agent: AgentType::ClaudeCode,
+            report_id: "claude:1".into(),
+            fingerprint: Some("fp-old".into()),
+        };
+        let invisible_login = PassiveBinding {
+            fingerprint: None,
+            ..same_login.clone()
+        };
+        let switched_login = PassiveBinding {
+            fingerprint: Some("fp-new".into()),
+            ..same_login.clone()
+        };
+
+        assert!(!needs_local_claude_recheck(
+            &state.entries["claude:1"],
+            &same_login,
+            &settings
+        ));
+        assert!(!needs_local_claude_recheck(
+            &state.entries["claude:1"],
+            &invisible_login,
+            &settings
+        ));
+        assert!(needs_local_claude_recheck(
+            &state.entries["claude:1"],
+            &switched_login,
+            &settings
+        ));
+
+        let listing = state.entries["claude:1"].listing;
+        assert!(apply_local_claude_metadata(
+            &mut state,
+            "claude:1",
+            listing,
+            sources::claude::LocalClaudeMeta {
+                fingerprint: Some("fp-new".into()),
+                account_label: Some("new@example.com".into()),
+                plan_label: Some("Pro".into()),
+                token_valid: true,
+            },
+            at(30),
+        ));
+        assert_eq!(
+            state.entries["claude:1"].fingerprint.as_deref(),
+            Some("fp-new")
+        );
+        assert!(matches!(
+            state.entries["claude:1"].report.state,
+            UsageState::NotFetched
+        ));
     }
 }

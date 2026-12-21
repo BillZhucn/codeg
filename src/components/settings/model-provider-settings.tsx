@@ -1,7 +1,14 @@
 "use client"
 
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Loader2, Pencil, Plus, Server, Trash2 } from "lucide-react"
+import {
+  Fingerprint,
+  Loader2,
+  Pencil,
+  Plus,
+  Server,
+  Trash2,
+} from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
@@ -40,6 +47,7 @@ import {
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
 import { findPreset } from "@/lib/provider-presets"
+import { ModelFingerprintDialog } from "@/components/model-fingerprint/model-fingerprint-dialog"
 import { ModelProviderDialog, usePresetLabel } from "./model-provider-dialog"
 
 export function ModelProviderSettings() {
@@ -53,6 +61,10 @@ export function ModelProviderSettings() {
   const [deleteTarget, setDeleteTarget] = useState<ModelProviderInfo | null>(
     null
   )
+  const [fingerprintOpen, setFingerprintOpen] = useState(false)
+  const [fingerprintProviderId, setFingerprintProviderId] = useState<
+    number | null
+  >(null)
 
   const loadProviders = useCallback(async () => {
     try {
@@ -136,17 +148,31 @@ export function ModelProviderSettings() {
               ))}
             </SelectContent>
           </Select>
-          <Button
-            size="sm"
-            className="h-8 text-xs"
-            onClick={() => {
-              setEditTarget(null)
-              setDialogOpen(true)
-            }}
-          >
-            <Plus className="h-3.5 w-3.5 mr-1" />
-            {t("addProvider")}
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 text-xs"
+              onClick={() => {
+                setFingerprintProviderId(null)
+                setFingerprintOpen(true)
+              }}
+            >
+              <Fingerprint className="h-3.5 w-3.5 mr-1" />
+              {t("fingerprintTest")}
+            </Button>
+            <Button
+              size="sm"
+              className="h-8 text-xs"
+              onClick={() => {
+                setEditTarget(null)
+                setDialogOpen(true)
+              }}
+            >
+              <Plus className="h-3.5 w-3.5 mr-1" />
+              {t("addProvider")}
+            </Button>
+          </div>
         </div>
 
         {loading ? (
@@ -223,6 +249,19 @@ export function ModelProviderSettings() {
                         variant="ghost"
                         className="h-7 w-7"
                         onClick={() => {
+                          setFingerprintProviderId(p.id)
+                          setFingerprintOpen(true)
+                        }}
+                        aria-label={t("fingerprintTest")}
+                        title={t("fingerprintTest")}
+                      >
+                        <Fingerprint className="h-3.5 w-3.5" />
+                      </Button>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="h-7 w-7"
+                        onClick={() => {
                           setEditTarget(p)
                           setDialogOpen(true)
                         }}
@@ -256,6 +295,15 @@ export function ModelProviderSettings() {
           if (!open) setEditTarget(null)
         }}
         onSaved={loadProviders}
+      />
+
+      <ModelFingerprintDialog
+        open={fingerprintOpen}
+        onOpenChange={(open) => {
+          setFingerprintOpen(open)
+          if (!open) setFingerprintProviderId(null)
+        }}
+        initialProviderId={fingerprintProviderId}
       />
 
       <AlertDialog
