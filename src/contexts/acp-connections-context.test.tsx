@@ -12319,6 +12319,79 @@ describe("warm connect fast-path, remote attention sync, and attachOnly", () => 
 
     expect(h.store!.getAttention().get(88)).toBe("permission")
   })
+
+  it("retires an unhydrated attachOnly viewer on normal connect so a late snapshot cannot remove the active tab connection", async () => {
+    const TAB_RACE = "tab-attach-normal-race"
+    const SHARED_CONN = "shared-viewer-conn"
+    h.eventStreamValue = null
+    h.acpFindConnectionForConversation.mockResolvedValue({
+      connection_id: SHARED_CONN,
+      event_seq: 4,
+    })
+    h.denormalizeSnapshot.mockImplementation((snap) => ({
+      ...snapshotBase(),
+      connectionId: SHARED_CONN,
+      status: "connected",
+      eventSeq: (snap as { event_seq: number }).event_seq,
+    }))
+    let resolveAttachSnapshot: (
+      value: Record<string, unknown> | null
+    ) => void = () => {}
+    h.acpGetSessionSnapshot
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveAttachSnapshot = resolve
+          })
+      )
+      .mockResolvedValueOnce({
+        connection_id: SHARED_CONN,
+        event_seq: 5,
+      })
+
+    await mountProvider()
+
+    let attachPromise!: Promise<void>
+    act(() => {
+      attachPromise = h.actions!.connect(
+        TAB_RACE,
+        "claude_code",
+        "/tmp/x",
+        "sess-race",
+        101,
+        { attachOnly: true }
+      )
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(h.store!.getConnection(TAB_RACE)?.status).toBe("connecting")
+    expect(h.acpGetSessionSnapshot).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await h.actions!.connect(
+        TAB_RACE,
+        "claude_code",
+        "/tmp/x",
+        "sess-race",
+        101
+      )
+    })
+    expect(h.acpGetSessionSnapshot).toHaveBeenCalledTimes(2)
+    expect(h.store!.getConnection(TAB_RACE)?.status).toBe("connected")
+    expect(h.store!.getConnection(TAB_RACE)?.lastAppliedSeq).toBe(5)
+
+    // The superseded attachOnly snapshot resolving late must not tear down
+    // the normal connect()'s viewer connection sharing the same connectionId.
+    await act(async () => {
+      resolveAttachSnapshot({ connection_id: SHARED_CONN, event_seq: 4 })
+      await attachPromise
+    })
+    expect(h.store!.getConnection(TAB_RACE)?.connectionId).toBe(SHARED_CONN)
+    expect(h.store!.getConnection(TAB_RACE)?.status).toBe("connected")
+    expect(h.store!.getConnection(TAB_RACE)?.lastAppliedSeq).toBe(5)
+  })
 })
 
 describe("AcpConnectionsProvider live pendingUserMessage and attachOnly", () => {

@@ -4621,6 +4621,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const connectingKeysRef = useRef(new Set<string>())
   const attachOnlyInFlightRef = useRef(new Set<string>())
   const attachOnlyGenRef = useRef(new Map<string, number>())
+  const activeViewerTokenRef = useRef(new Map<string, number>())
+  const pendingAttachOnlyViewersRef = useRef(
+    new Map<string, { viewerToken: number; connectionId: string }>()
+  )
   const remoteAttentionEntriesRef = useRef<RemoteAttentionEntry[]>([])
   const remoteAttentionSyncGenRef = useRef(0)
   const invalidateAttachOnly = useCallback((contextKey: string) => {
@@ -5230,6 +5234,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           )
         }
         attachOnlyInFlightRef.current.clear()
+        pendingAttachOnlyViewersRef.current.clear()
+        activeViewerTokenRef.current.clear()
       }
       if (
         action.type !== "STREAM_BATCH" &&
@@ -8427,8 +8433,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       connectionId: string,
       agentType: AgentType,
       workingDir: string | null,
-      isStale?: () => boolean
+      isStale?: () => boolean,
+      isAttachOnly = false
     ): Promise<boolean> => {
+      const viewerToken =
+        (activeViewerTokenRef.current.get(contextKey) ?? 0) + 1
+      activeViewerTokenRef.current.set(contextKey, viewerToken)
       dispatch({
         type: "CONNECTION_CREATED",
         contextKey,
@@ -8460,6 +8470,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // state under this id — i.e. the connection is definitively gone, not
       // merely unreachable.
       let connectionGone = false
+      if (isAttachOnly) {
+        pendingAttachOnlyViewersRef.current.set(contextKey, {
+          viewerToken,
+          connectionId,
+        })
+      }
       try {
         const snapshot = await Promise.race([
           acpGetSessionSnapshot(connectionId),
@@ -8474,13 +8490,22 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           connectionId,
           e
         )
+      } finally {
+        if (
+          isAttachOnly &&
+          pendingAttachOnlyViewersRef.current.get(contextKey)?.viewerToken ===
+            viewerToken
+        ) {
+          pendingAttachOnlyViewersRef.current.delete(contextKey)
+        }
       }
       backlog.stop()
       if (backlog.cancelled) return true
       if (isStale?.()) {
         if (
+          activeViewerTokenRef.current.get(contextKey) === viewerToken &&
           storeRef.current.connections.get(contextKey)?.connectionId ===
-          connectionId
+            connectionId
         ) {
           releaseConnectionRoute(connectionId, contextKey)
           pendingUnmappedEventsRef.current.delete(connectionId)
@@ -8495,8 +8520,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // delegations, or installing firehose routing — otherwise we'd hydrate /
       // seed child streams / route for a viewer no one is watching anymore.
       if (
+        activeViewerTokenRef.current.get(contextKey) !== viewerToken ||
         storeRef.current.connections.get(contextKey)?.connectionId !==
-        connectionId
+          connectionId
       ) {
         return true
       }
@@ -8643,7 +8669,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             discovered.connection_id,
             agentType,
             workingDir ?? null,
-            isAttachStale
+            isAttachStale,
+            true
           )
         } finally {
           if (attachOnlyGenRef.current.get(contextKey) === attachGen) {
@@ -8653,6 +8680,31 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         return
       }
       invalidateAttachOnly(contextKey)
+      const pendingAttachViewer =
+        pendingAttachOnlyViewersRef.current.get(contextKey)
+      if (pendingAttachViewer) {
+        pendingAttachOnlyViewersRef.current.delete(contextKey)
+        const liveViewer = storeRef.current.connections.get(contextKey)
+        if (
+          liveViewer &&
+          liveViewer.isViewer &&
+          liveViewer.connectionId === pendingAttachViewer.connectionId &&
+          liveViewer.status === "connecting" &&
+          activeViewerTokenRef.current.get(contextKey) ===
+            pendingAttachViewer.viewerToken
+        ) {
+          activeViewerTokenRef.current.set(
+            contextKey,
+            pendingAttachViewer.viewerToken + 1
+          )
+          releaseConnectionRoute(pendingAttachViewer.connectionId, contextKey)
+          pendingUnmappedEventsRef.current.delete(
+            pendingAttachViewer.connectionId
+          )
+          lastActivityRef.current.delete(contextKey)
+          dispatch({ type: "CONNECTION_REMOVED", contextKey })
+        }
+      }
       const request: ConnectRequest = {
         agentType,
         workingDir,
@@ -9729,6 +9781,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       )
     }
     attachOnlyInFlightRef.current.clear()
+    pendingAttachOnlyViewersRef.current.clear()
+    activeViewerTokenRef.current.clear()
     for (const [contextKey, conn] of storeRef.current.connections) {
       // Viewers attach to a connection another client owns — detach our
       // read-only subscription but never acpDisconnect (that would kill the
