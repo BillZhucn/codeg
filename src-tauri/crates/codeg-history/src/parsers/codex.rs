@@ -2791,10 +2791,7 @@ impl CodexParser {
                                     .get("message")
                                     .and_then(|m| m.as_str())
                                     .unwrap_or("");
-                                if matches!(
-                                    super::codex_heartbeat::strip_heartbeat_block(raw_text),
-                                    std::borrow::Cow::Owned(ref visible) if visible.is_empty()
-                                ) {
+                                if is_empty_after_display_strips(raw_text) {
                                     pending_heartbeat_only_agent = true;
                                     pending_heartbeat_promotion_idx = None;
                                 } else {
@@ -2967,12 +2964,8 @@ impl CodexParser {
                                         is_promotable_assistant_text(&text)
                                     };
                                     if promotable {
-                                        let hb_only = !is_user
-                                            && matches!(
-                                                super::codex_heartbeat::strip_heartbeat_block(&text),
-                                                std::borrow::Cow::Owned(ref visible)
-                                                    if visible.is_empty()
-                                            );
+                                        let hb_only =
+                                            !is_user && is_empty_after_display_strips(&text);
                                         promotion.push_candidate(record_ordinal, is_user, &text);
                                         pending_promotions.push((
                                             is_user,
@@ -8478,6 +8471,7 @@ impl CodexParser {
         // ahead of the merge below; after the promotion and dedupe passes,
         // which compare the raw text of a record's twins.
         if matches!(self.text, CodexText::Display) {
+            drop_memory_citations(&mut messages);
             drop_heartbeat_blocks(&mut messages);
         }
         // After every pass that drops messages, so it sees every pair of cards
@@ -9072,6 +9066,49 @@ fn render_agent_message_citations(messages: &mut [UnifiedMessage], cwd: &str) {
             }
         }
     }
+}
+
+/// True when stripping Codex's hidden display blocks (memory citations and
+/// trailing automation heartbeat) leaves `text` empty, matching the
+/// message-drop passes in `parse_conversation_detail`.
+fn is_empty_after_display_strips(text: &str) -> bool {
+    let after_mem = super::codex_memory_citations::strip_memory_citations(text);
+    let after_hb = super::codex_heartbeat::strip_heartbeat_block(after_mem.as_ref());
+    let stripped = matches!(after_mem, std::borrow::Cow::Owned(_))
+        || matches!(after_hb, std::borrow::Cow::Owned(_));
+    stripped && after_hb.is_empty()
+}
+
+/// Codex's internal `<oai-mem-citation>` metadata blocks, stripped on display
+/// ([`super::codex_memory_citations`]) on the same prose messages as file
+/// citations and heartbeats. A message that was nothing but the block (and
+/// carries no usage) goes altogether.
+fn drop_memory_citations(messages: &mut Vec<UnifiedMessage>) {
+    messages.retain_mut(|message| {
+        if !matches!(message.role, MessageRole::Assistant)
+            || !is_agent_prose_message_id(&message.id)
+        {
+            return true;
+        }
+        let mut stripped = false;
+        for block in &mut message.content {
+            if let ContentBlock::Text { text } = block {
+                if let std::borrow::Cow::Owned(visible) =
+                    super::codex_memory_citations::strip_memory_citations(text)
+                {
+                    *text = visible;
+                    stripped = true;
+                }
+            }
+        }
+        if !stripped {
+            return true;
+        }
+        message
+            .content
+            .retain(|block| !matches!(block, ContentBlock::Text { text } if text.is_empty()));
+        !message.content.is_empty() || message.usage.is_some()
+    });
 }
 
 /// The Codex App automation's heartbeat block at the end of an agent message,
@@ -21688,6 +21725,195 @@ mod tests {
         ]);
         let detail = parse_rollout("hb-usage", &content, "hb-usage-1");
         let summary = summary_of("hb-usage-sum", &content);
+        assert_eq!(detail.turns.len(), 2);
+        assert_eq!(summary.message_count, 2);
+    }
+
+    #[test]
+    fn a_reloaded_answer_drops_codex_memory_citations() {
+        const MEM: &str = "\
+<oai-mem-citation>
+<citation_entries>
+MEMORY.md:152-165|note=[prior Codeg fork and relay review context for version revalidation]
+MEMORY.md:179-181|note=[prior web transport customizations and Tailscale context]
+</citation_entries>
+<rollout_ids>
+01a28b99-913c-7cf3-b1a0-d843473f487e
+</rollout_ids>
+</oai-mem-citation>";
+        const HB: &str = "<heartbeat>\n<automation_id>daily-work-monitor</automation_id>\n\
+            <decision>DONT_NOTIFY</decision>\n<message>Nothing needs your attention.</message>\n\
+            </heartbeat>";
+        let fenced = format!("```xml\n{MEM}\n```");
+
+        let content = jsonl(&[
+            record(
+                "2026-12-10T10:00:00Z",
+                "session_meta",
+                serde_json::json!({"id": "mem-1", "cwd": "/repo"}),
+            ),
+            record(
+                "2026-12-10T10:00:01Z",
+                "event_msg",
+                serde_json::json!({"type": "user_message", "message": format!("echo {MEM}")}),
+            ),
+            record(
+                "2026-12-10T10:00:02Z",
+                "event_msg",
+                serde_json::json!({"type": "agent_message", "message": format!("All checks passed.\n\n{MEM}\n")}),
+            ),
+            record(
+                "2026-12-10T10:00:03Z",
+                "event_msg",
+                serde_json::json!({"type": "user_message", "message": "quote"}),
+            ),
+            record(
+                "2026-12-10T10:00:04Z",
+                "event_msg",
+                serde_json::json!({"type": "agent_message", "message": fenced}),
+            ),
+            record(
+                "2026-12-10T10:00:05Z",
+                "event_msg",
+                serde_json::json!({"type": "user_message", "message": "both1"}),
+            ),
+            record(
+                "2026-12-10T10:00:06Z",
+                "event_msg",
+                serde_json::json!({"type": "agent_message", "message": format!("Done.\n\n{HB}\n\n{MEM}")}),
+            ),
+            record(
+                "2026-12-10T10:00:07Z",
+                "event_msg",
+                serde_json::json!({"type": "user_message", "message": "both2"}),
+            ),
+            record(
+                "2026-12-10T10:00:08Z",
+                "event_msg",
+                serde_json::json!({"type": "agent_message", "message": format!("Done.\n\n{MEM}\n\n{HB}")}),
+            ),
+            record(
+                "2026-12-10T10:00:09Z",
+                "event_msg",
+                serde_json::json!({"type": "agent_message", "message": MEM}),
+            ),
+            record(
+                "2026-12-10T10:00:10Z",
+                "event_msg",
+                serde_json::json!({"type": "agent_message", "message": format!("{HB}\n\n{MEM}")}),
+            ),
+        ]);
+        let detail = parse_rollout("mem", &content, "mem-1");
+        assert_eq!(
+            turn_texts(&detail),
+            vec![
+                ("user", Some(format!("echo {MEM}"))),
+                ("assistant", Some("All checks passed.".into())),
+                ("user", Some("quote".into())),
+                ("assistant", Some(fenced)),
+                ("user", Some("both1".into())),
+                ("assistant", Some("Done.\n\n".into())),
+                ("user", Some("both2".into())),
+                ("assistant", Some("Done.\n\n\n".into())),
+            ]
+        );
+        let summary = summary_of("mem-sum", &content);
+        assert_eq!(summary.message_count, detail.turns.len() as u32);
+
+        // Promoted response_item with both file citation and memory citation.
+        let promoted = jsonl(&[
+            record(
+                "2026-12-10T10:00:00Z",
+                "session_meta",
+                serde_json::json!({"id": "mem-ri-1", "cwd": "/repo"}),
+            ),
+            record(
+                "2026-12-10T10:00:01Z",
+                "event_msg",
+                serde_json::json!({"type": "task_started", "turn_id": "t1"}),
+            ),
+            record(
+                "2026-12-10T10:00:02Z",
+                "response_item",
+                serde_json::json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "where"}]
+                }),
+            ),
+            record(
+                "2026-12-10T10:00:03Z",
+                "response_item",
+                serde_json::json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": format!("See :codex-file-citation{{path=\"src/app.ts\" purpose=\"source\"}}\n\n{MEM}")}]
+                }),
+            ),
+            record(
+                "2026-12-10T10:00:04Z",
+                "event_msg",
+                serde_json::json!({"type": "task_complete", "turn_id": "t1"}),
+            ),
+        ]);
+        let promoted_detail = parse_rollout("mem-ri", &promoted, "mem-ri-1");
+        assert_eq!(
+            turn_texts(&promoted_detail),
+            vec![
+                ("user", Some("where".into())),
+                (
+                    "assistant",
+                    Some(format!("See [src/app.ts]({})", host_joined("/repo", "src/app.ts")))
+                ),
+            ]
+        );
+        let promoted_summary = summary_of("mem-ri-sum", &promoted);
+        assert_eq!(promoted_summary.message_count, promoted_detail.turns.len() as u32);
+    }
+
+    #[test]
+    fn memory_citation_only_agent_message_counts_when_followed_by_token_usage() {
+        const MEM: &str = "\
+<oai-mem-citation>
+<citation_entries>
+MEMORY.md:1-2|note=[ctx]
+</citation_entries>
+<rollout_ids>
+01a28b99-913c-7cf3-b1a0-d843473f487e
+</rollout_ids>
+</oai-mem-citation>";
+        let content = jsonl(&[
+            record(
+                "2026-12-10T10:00:00Z",
+                "session_meta",
+                serde_json::json!({"id": "mem-usage-1", "cwd": "/repo"}),
+            ),
+            record(
+                "2026-12-10T10:00:01Z",
+                "event_msg",
+                serde_json::json!({"type": "user_message", "message": "run check"}),
+            ),
+            record(
+                "2026-12-10T10:00:02Z",
+                "event_msg",
+                serde_json::json!({"type": "agent_message", "message": MEM}),
+            ),
+            record(
+                "2026-12-10T10:00:03Z",
+                "event_msg",
+                serde_json::json!({
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {
+                            "input_tokens": 120,
+                            "output_tokens": 15
+                        }
+                    }
+                }),
+            ),
+        ]);
+        let detail = parse_rollout("mem-usage", &content, "mem-usage-1");
+        let summary = summary_of("mem-usage-sum", &content);
         assert_eq!(detail.turns.len(), 2);
         assert_eq!(summary.message_count, 2);
     }

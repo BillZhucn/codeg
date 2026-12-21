@@ -777,6 +777,278 @@ describe("groupGoalRuns", () => {
   })
 })
 
+describe("adaptMessageTurn codex memory citations", () => {
+  const sampleBlock = [
+    "<oai-mem-citation>",
+    "<citation_entries>",
+    "MEMORY.md:152-165|note=[prior Codeg fork and relay review context for version revalidation]",
+    "MEMORY.md:179-181|note=[prior web transport customizations and Tailscale context]",
+    "</citation_entries>",
+    "<rollout_ids>",
+    "01a28b99-913c-7cf3-b1a0-d843473f487e",
+    "</rollout_ids>",
+    "</oai-mem-citation>",
+  ].join("\n")
+
+  const wrap = (
+    text: string,
+    options: { role?: "assistant" | "user"; streaming?: boolean } = {}
+  ) =>
+    adaptMessageTurn(
+      {
+        id: "mem-turn",
+        role: options.role ?? "assistant",
+        timestamp: "2026-12-21T00:00:00.000Z",
+        blocks: [{ type: "text", text }],
+      },
+      {
+        attachedResources: "Attached resources",
+        toolCallFailed: "Tool failed",
+        pageHandoffName,
+      },
+      options.streaming ?? false
+    )
+
+  it("strips a trailing structured citation block and blank lines", () => {
+    const adapted = wrap(`已修复。\n\n${sampleBlock}\n\n`)
+    expect(adapted.content).toEqual([{ type: "text", text: "已修复。" }])
+  })
+
+  it("strips inline trailing and mid-message citations", () => {
+    expect(
+      wrap("Done.<oai-mem-citation>selected</oai-mem-citation>").content
+    ).toEqual([{ type: "text", text: "Done." }])
+    expect(
+      wrap("Part A.\n<oai-mem-citation>c</oai-mem-citation>\nPart B.").content
+    ).toEqual([{ type: "text", text: "Part A.\nPart B." }])
+  })
+
+  it("drops a pure citation-only assistant block", () => {
+    expect(wrap(sampleBlock).content).toEqual([])
+    expect(wrap(`  \n${sampleBlock}\n  `).content).toEqual([])
+  })
+
+  it("lifts proposed_plan cleanly when followed by a citation block", () => {
+    const adapted = wrap(
+      `<proposed_plan>\n# Plan\n\n- step one\n</proposed_plan>\n\n${sampleBlock}`
+    )
+    expect(adapted.content.map((p) => p.type)).toEqual(["proposed-plan"])
+    expect(JSON.stringify(adapted.content)).not.toContain("oai-mem-citation")
+    expect(JSON.stringify(adapted.content)).not.toContain("MEMORY.md")
+  })
+
+  it("preserves citations quoted in inline code spans and fenced blocks", () => {
+    const inline =
+      "Use `<oai-mem-citation>...</oai-mem-citation>` for tracking."
+    expect(wrap(inline).content).toEqual([{ type: "text", text: inline }])
+
+    const fenced = `\`\`\`xml\n${sampleBlock}\n\`\`\``
+    expect(wrap(fenced).content).toEqual([{ type: "text", text: fenced }])
+
+    const singleLineFence = `Tag: \`\`\`<oai-mem-citation>\`\`\` stays.\n\n${sampleBlock}`
+    expect(wrap(singleLineFence).content).toEqual([
+      { type: "text", text: "Tag: ```<oai-mem-citation>``` stays." },
+    ])
+
+    const lineStartInline = `\`\`\`<oai-mem-citation>x</oai-mem-citation>\`\`\`\n\n${sampleBlock}`
+    expect(wrap(lineStartInline).content).toEqual([
+      { type: "text", text: "```<oai-mem-citation>x</oai-mem-citation>```" },
+    ])
+
+    const quotedLineStart = `> \`\`\`<oai-mem-citation>x</oai-mem-citation>\`\`\`\n\n${sampleBlock}`
+    expect(wrap(quotedLineStart).content).toEqual([
+      { type: "text", text: "> ```<oai-mem-citation>x</oai-mem-citation>```" },
+    ])
+  })
+
+  it("preserves citations in indented code blocks", () => {
+    const indentedBody = sampleBlock
+      .split("\n")
+      .map((line) => `    ${line}`)
+      .join("\n")
+    const indented = `Example:\n\n${indentedBody}`
+    expect(wrap(indented).content).toEqual([{ type: "text", text: indented }])
+    expect(wrap(`${indented}\n\n${sampleBlock}`).content).toEqual([
+      { type: "text", text: indented },
+    ])
+
+    const bqIndented =
+      "Example:\n\n>     <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(bqIndented).content).toEqual([
+      { type: "text", text: bqIndented },
+    ])
+
+    const listIndented =
+      "- Example:\n\n      <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(listIndented).content).toEqual([
+      { type: "text", text: listIndented },
+    ])
+
+    const afterHeading =
+      "# Example\n    <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(afterHeading).content).toEqual([
+      { type: "text", text: afterHeading },
+    ])
+
+    const listMarkerIndented =
+      "-     <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(listMarkerIndented).content).toEqual([
+      { type: "text", text: listMarkerIndented },
+    ])
+
+    const quotedAfterBlank =
+      "Example:\n\n    > <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(quotedAfterBlank).content).toEqual([
+      { type: "text", text: quotedAfterBlank },
+    ])
+
+    expect(
+      wrap("Paragraph\n    <oai-mem-citation>real</oai-mem-citation>").content
+    ).toEqual([{ type: "text", text: "Paragraph" }])
+  })
+
+  it("preserves citations in multiline inline-code spans within one block", () => {
+    const multiline = "Use `<oai-mem-citation>\n</oai-mem-citation>` literally."
+    expect(wrap(multiline).content).toEqual([{ type: "text", text: multiline }])
+    expect(wrap(`${multiline}\n\n${sampleBlock}`).content).toEqual([
+      { type: "text", text: multiline },
+    ])
+
+    const bqMultiline =
+      "> Use `<oai-mem-citation>\n> </oai-mem-citation>` literally."
+    expect(wrap(bqMultiline).content).toEqual([
+      { type: "text", text: bqMultiline },
+    ])
+
+    expect(wrap(`Unclosed \`foo.\n\n${sampleBlock}`).content).toEqual([
+      { type: "text", text: "Unclosed `foo." },
+    ])
+    expect(
+      wrap("\\`<oai-mem-citation>x</oai-mem-citation>\\`").content
+    ).toEqual([{ type: "text", text: "\\`\\`" }])
+    const doubleBackslash = "\\\\`<oai-mem-citation>x</oai-mem-citation>`"
+    expect(wrap(doubleBackslash).content).toEqual([
+      { type: "text", text: doubleBackslash },
+    ])
+    const headingInline =
+      "Unclosed `foo\n# Heading `<oai-mem-citation>x</oai-mem-citation>`"
+    expect(wrap(headingInline).content).toEqual([
+      { type: "text", text: headingInline },
+    ])
+
+    const lazyList =
+      "- Use `<oai-mem-citation>\n</oai-mem-citation>` literally."
+    expect(wrap(lazyList).content).toEqual([{ type: "text", text: lazyList }])
+
+    const lazyBq = "> Use `<oai-mem-citation>\n</oai-mem-citation>` literally."
+    expect(wrap(lazyBq).content).toEqual([{ type: "text", text: lazyBq }])
+
+    const orderedTwo =
+      "Use `<oai-mem-citation>\n2. </oai-mem-citation>` literally."
+    expect(wrap(orderedTwo).content).toEqual([
+      { type: "text", text: orderedTwo },
+    ])
+
+    const thematicThenCode =
+      "- item\n- - -\n    <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(thematicThenCode).content).toEqual([
+      { type: "text", text: thematicThenCode },
+    ])
+
+    const setextThenCode =
+      "Title\n===\n    <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(setextThenCode).content).toEqual([
+      { type: "text", text: setextThenCode },
+    ])
+  })
+
+  it("preserves citations inside nested blockquote and list fences", () => {
+    const quotedBody = sampleBlock
+      .split("\n")
+      .map((line) => `> ${line}`)
+      .join("\n")
+    const bqTilde = `> ~~~xml\n${quotedBody}\n> ~~~`
+    expect(wrap(bqTilde).content).toEqual([{ type: "text", text: bqTilde }])
+    expect(wrap(`${bqTilde}\n\n${sampleBlock}`).content).toEqual([
+      { type: "text", text: bqTilde },
+    ])
+
+    const bqUnclosed = `> ~~~xml\n> <oai-mem-citation>quoted</oai-mem-citation>\n\n${sampleBlock}`
+    expect(wrap(bqUnclosed).content).toEqual([
+      {
+        type: "text",
+        text: "> ~~~xml\n> <oai-mem-citation>quoted</oai-mem-citation>",
+      },
+    ])
+
+    const listBody = sampleBlock
+      .split("\n")
+      .map((line) => `    ${line}`)
+      .join("\n")
+    const orderedList = `10. Example:\n\n    \`\`\`xml\n${listBody}\n    \`\`\``
+    expect(wrap(orderedList).content).toEqual([
+      { type: "text", text: orderedList },
+    ])
+
+    const nestedBody = sampleBlock
+      .split("\n")
+      .map((line) => `>   ${line}`)
+      .join("\n")
+    const nested = `> - Example:\n>   ~~~xml\n${nestedBody}\n>   ~~~`
+    expect(wrap(`${nested}\n\n${sampleBlock}`).content).toEqual([
+      { type: "text", text: nested },
+    ])
+  })
+
+  it("preserves unclosed bare prose mentions and strips later real blocks", () => {
+    const prose = "The <oai-mem-citation> tag is internal."
+    expect(wrap(prose).content).toEqual([{ type: "text", text: prose }])
+    expect(wrap(`${prose}\n\n${sampleBlock}`).content).toEqual([
+      { type: "text", text: prose },
+    ])
+  })
+
+  it("strips unclosed truncated structured citation blocks", () => {
+    expect(
+      wrap("Done.\n\n<oai-mem-citation>\n<citation_entries>\nMEMORY.md:1-2")
+        .content
+    ).toEqual([{ type: "text", text: "Done." }])
+    expect(wrap("Done.\n\n<oai-mem-citation>\n<cit").content).toEqual([
+      { type: "text", text: "Done." },
+    ])
+  })
+
+  it("holds back partial opening tags while streaming unless inside code", () => {
+    expect(wrap("Done.\n\n<oai-", { streaming: true }).content).toEqual([
+      { type: "text", text: "Done." },
+    ])
+    expect(wrap("Done.\n\n<oai-mem-cit", { streaming: true }).content).toEqual([
+      { type: "text", text: "Done." },
+    ])
+    expect(
+      wrap("Done.\n\n<oai-mem-citation>\n<cit", { streaming: true }).content
+    ).toEqual([{ type: "text", text: "Done." }])
+    expect(
+      wrap("Done.\n\n<oai-mem-citation>\n<citation_entries>\nMEMORY.md:1-2", {
+        streaming: true,
+      }).content
+    ).toEqual([{ type: "text", text: "Done." }])
+    expect(wrap("Done.\n\n<oai-other>", { streaming: true }).content).toEqual([
+      { type: "text", text: "Done.\n\n<oai-other>" },
+    ])
+    expect(wrap("See `<oai-mem", { streaming: true }).content).toEqual([
+      { type: "text", text: "See `<oai-mem" },
+    ])
+  })
+
+  it("never strips citations from user messages", () => {
+    const userText = `echo ${sampleBlock}`
+    expect(wrap(userText, { role: "user" }).content).toEqual([
+      { type: "text", text: userText },
+    ])
+  })
+})
+
 describe("adaptMessageTurn proposed plan", () => {
   const wrap = (text: string, streaming = false) =>
     adaptMessageTurn(
