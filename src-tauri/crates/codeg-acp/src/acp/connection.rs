@@ -4047,11 +4047,7 @@ pub async fn spawn_agent_connection(
     // An extension's agent is left out: its declaration's own env (which can
     // name another login) is applied inside `ext_agent`, out of sight here,
     // and the usage page lists no extension agents anyway.
-    let claude_session_guard = (!agent_type.is_extension_agent()
-        && (agent_type == AgentType::ClaudeCode
-            || (matches!(agent_type, AgentType::Custom(_))
-                && prompt_usage_mode
-                    != crate::acp::reported_usage::PromptUsageMode::Unsupported)))
+    let claude_session_guard = is_claude_rate_limit_agent(agent_type, prompt_usage_mode)
         .then(crate::usage_limits::register_claude_session);
     let reports_rate_limits = agent_type == AgentType::ClaudeCode
         || agent_type == AgentType::Codex
@@ -21574,12 +21570,14 @@ async fn run_conversation_loop(
                                     );
                                 }
                             }
-                            if agent_type == AgentType::ClaudeCode
-                                && (reason_str == "end_turn" || probe.saw_agent_output)
-                            {
-                                if let Some(binding) =
-                                    state.read().await.usage_limits_binding.clone()
-                                {
+                            if reason_str == "end_turn" || probe.saw_agent_output {
+                                let claude_binding = {
+                                    let st = state.read().await;
+                                    is_claude_rate_limit_agent(agent_type, st.prompt_usage_mode)
+                                        .then(|| st.usage_limits_binding.clone())
+                                        .flatten()
+                                };
+                                if let Some(binding) = claude_binding {
                                     crate::usage_limits::notify_claude_turn_completed(
                                         &binding,
                                         emitter,
@@ -29154,6 +29152,17 @@ struct QuotaStatusUpdateNotification {
 /// the extension reports another account. A session with no binding (a key, a
 /// gateway, the page switched off, or a push before the binding settled) takes
 /// nothing; the next push carries the whole snapshot again.
+fn is_claude_rate_limit_agent(
+    agent_type: AgentType,
+    prompt_usage_mode: crate::acp::reported_usage::PromptUsageMode,
+) -> bool {
+    !agent_type.is_extension_agent()
+        && (agent_type == AgentType::ClaudeCode
+            || (matches!(agent_type, AgentType::Custom(_))
+                && prompt_usage_mode
+                    != crate::acp::reported_usage::PromptUsageMode::Unsupported))
+}
+
 async fn handle_quota_status_update(
     agent_type: AgentType,
     state: &Arc<RwLock<SessionState>>,
