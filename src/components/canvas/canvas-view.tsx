@@ -33,6 +33,10 @@ import { toPng } from "html-to-image"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useTabActions } from "@/contexts/tab-context"
 import {
+  discardRetainedMessageQueue,
+  surfaceQueueRetainKey,
+} from "@/hooks/use-message-queue"
+import {
   useAcpActions,
   useConnectionStore,
 } from "@/contexts/acp-connections-context"
@@ -314,6 +318,10 @@ function CanvasFlow({
   const [surfaceKeys, setSurfaceKeys] = useState<
     ReadonlyMap<number, CanvasSurfaceKey>
   >(() => loadCanvasSurfaceKeys(boardId))
+  const surfaceKeysRef = useRef(surfaceKeys)
+  useEffect(() => {
+    surfaceKeysRef.current = surfaceKeys
+  }, [surfaceKeys])
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(
     () => new Set()
   )
@@ -641,6 +649,10 @@ function CanvasFlow({
     (ids: readonly number[]) => {
       if (ids.length === 0) return
       const gone = new Set(ids)
+      for (const id of ids) {
+        const key = surfaceKeysRef.current.get(id)?.key ?? pinSurfaceKey(id)
+        discardRetainedMessageQueue(surfaceQueueRetainKey(key))
+      }
       setDetailCardsPersisted((prev) => {
         const next = new Set([...prev].filter((id) => !gone.has(id)))
         return next.size === prev.size ? prev : next
