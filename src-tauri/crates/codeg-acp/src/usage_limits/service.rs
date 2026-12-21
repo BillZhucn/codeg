@@ -1742,6 +1742,30 @@ fn should_refresh_claude_after_turn_with_activity(
         .may_attempt_after_local_failure(now, min_interval(&entry.target))
 }
 
+fn needs_local_claude_recheck(
+    entry: &Entry,
+    binding: &PassiveBinding,
+    settings: &UsageLimitsSettings,
+) -> bool {
+    if !settings.enabled
+        || !entry.listed
+        || all_off(&entry.report.agents, settings)
+        || !matches!(entry.target, Target::Claude(_))
+    {
+        return false;
+    }
+    let login_mismatch = binding.fingerprint.is_some() && entry.fingerprint != binding.fingerprint;
+    entry.fingerprint.is_none()
+        || login_mismatch
+        || matches!(
+            entry.report.state,
+            UsageState::Unavailable {
+                problem: UsageProblem::Expired { .. },
+                ..
+            }
+        )
+}
+
 /// Re-read Claude credentials immediately after a Claude Code turn ends when
 /// the report is still stuck at `Expired` or `NotFetched`. While a Claude
 /// session is still live/cooling down, perform a local-only metadata check so
@@ -1762,18 +1786,10 @@ pub fn notify_claude_turn_completed(binding: &PassiveBinding, emitter: &EventEmi
             return;
         };
         if claude_busy {
-            let needs_local = settings.enabled
-                && entry.listed
-                && !all_off(&entry.report.agents, &settings)
-                && (entry.fingerprint.is_none()
-                    || matches!(
-                        entry.report.state,
-                        UsageState::Unavailable {
-                            problem: UsageProblem::Expired { .. },
-                            ..
-                        }
-                    ));
-            match (&entry.target, needs_local) {
+            match (
+                &entry.target,
+                needs_local_claude_recheck(entry, binding, &settings),
+            ) {
                 (Target::Claude(location), true) => {
                     Action::LocalOnly(location.clone(), entry.listing)
                 }
@@ -1786,6 +1802,11 @@ pub fn notify_claude_turn_completed(binding: &PassiveBinding, emitter: &EventEmi
             entry.fetch_started = Some(now);
             entry.report.fetching = true;
             Action::Fetch(entry.target.clone(), entry.listing, has_figures, settings)
+        } else if needs_local_claude_recheck(entry, binding, &settings) {
+            match &entry.target {
+                Target::Claude(location) => Action::LocalOnly(location.clone(), entry.listing),
+                _ => Action::None,
+            }
         } else {
             Action::None
         }
@@ -4999,5 +5020,71 @@ mod tests {
                 .remaining,
             Some(42.5)
         );
+    }
+
+    #[test]
+    fn local_claude_recheck_triggers_on_login_fingerprint_mismatch() {
+        let settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+        let mut entry = claude_entry();
+        entry.listed = true;
+        entry.fingerprint = Some("fp-old".into());
+        entry.report.state = UsageState::Available(UsageFigures {
+            windows: vec![window("five_hour", 35.0)],
+            ..UsageFigures::default()
+        });
+        state.entries.insert("claude:1".into(), entry);
+
+        let same_login = PassiveBinding {
+            agent: AgentType::ClaudeCode,
+            report_id: "claude:1".into(),
+            fingerprint: Some("fp-old".into()),
+        };
+        let invisible_login = PassiveBinding {
+            fingerprint: None,
+            ..same_login.clone()
+        };
+        let switched_login = PassiveBinding {
+            fingerprint: Some("fp-new".into()),
+            ..same_login.clone()
+        };
+
+        assert!(!needs_local_claude_recheck(
+            &state.entries["claude:1"],
+            &same_login,
+            &settings
+        ));
+        assert!(!needs_local_claude_recheck(
+            &state.entries["claude:1"],
+            &invisible_login,
+            &settings
+        ));
+        assert!(needs_local_claude_recheck(
+            &state.entries["claude:1"],
+            &switched_login,
+            &settings
+        ));
+
+        let listing = state.entries["claude:1"].listing;
+        assert!(apply_local_claude_metadata(
+            &mut state,
+            "claude:1",
+            listing,
+            sources::claude::LocalClaudeMeta {
+                fingerprint: Some("fp-new".into()),
+                account_label: Some("new@example.com".into()),
+                plan_label: Some("Pro".into()),
+                token_valid: true,
+            },
+            at(30),
+        ));
+        assert_eq!(
+            state.entries["claude:1"].fingerprint.as_deref(),
+            Some("fp-new")
+        );
+        assert!(matches!(
+            state.entries["claude:1"].report.state,
+            UsageState::NotFetched
+        ));
     }
 }
