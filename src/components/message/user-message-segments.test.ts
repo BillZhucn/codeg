@@ -134,6 +134,44 @@ describe("parseUserMessageSegments", () => {
         },
       })
 
+      const bracketed = parseUserMessageSegments(
+        "[Message from codeg://session/12 (codex · Fix [parser] (v2))]\nhi"
+      )
+      expect(bracketed).toEqual([
+        { kind: "text", text: "[Message from " },
+        {
+          kind: "reference",
+          attrs: {
+            refType: "session",
+            id: "12",
+            label: "#12 · Fix [parser] (v2)",
+            uri: "codeg://session/12",
+            meta: { agentType: "codex" },
+          },
+        },
+        { kind: "text", text: "]" },
+        { kind: "text", text: "\nhi" },
+      ])
+
+      const withEmbeddedLink = parseUserMessageSegments(
+        "[Message from codeg://session/12 (codex · Review [app.ts](file:///repo/app.ts))]\r\nhi"
+      )
+      expect(withEmbeddedLink).toEqual([
+        { kind: "text", text: "[Message from " },
+        {
+          kind: "reference",
+          attrs: {
+            refType: "session",
+            id: "12",
+            label: "#12 · Review [app.ts](file:///repo/app.ts)",
+            uri: "codeg://session/12",
+            meta: { agentType: "codex" },
+          },
+        },
+        { kind: "text", text: "]" },
+        { kind: "text", text: "\r\nhi" },
+      ])
+
       expect(
         parseUserMessageSegments("[Message from codeg://session/unknown]\nhi")
       ).toEqual([

@@ -26,8 +26,8 @@ export type UserMessageSegment =
  */
 const REFERENCE_SCHEME = /^(?:file:|codeg:)/i
 const MAX_SESSION_ID = 0x7fff_ffff
-const SESSION_MESSAGE_HEADER_RE =
-  /\[Message from codeg:\/\/session\/([1-9]\d{0,9})(?: \(([^\]\r\n]*)\))?\]/g
+const SESSION_HEADER_LINE_RE =
+  /^\[Message from codeg:\/\/session\/([1-9]\d{0,9})(?: \((.*)\))?\]$/
 
 function parseSessionHeaderReference(
   id: string,
@@ -72,31 +72,32 @@ function parseSessionHeaderReference(
 }
 
 /**
- * Split cross-session message envelope headers (`[Message from
- * codeg://session/<id> (...)]`) into clickable session reference badges while
- * leaving the surrounding prose and bracket framing intact.
+ * Tokenize a non-header chunk for `[label](dest)` reference links and bare
+ * `/slug`·`$slug` invocation tokens.
  */
-function pushTextWithSessionHeaders(
+function pushTokenizedSegments(
   value: string,
   out: UserMessageSegment[],
   known: KnownInvocations | undefined
 ): void {
-  SESSION_MESSAGE_HEADER_RE.lastIndex = 0
-  let lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = SESSION_MESSAGE_HEADER_RE.exec(value)) !== null) {
-    const attrs = parseSessionHeaderReference(match[1], match[2])
-    if (!attrs) continue
-    if (match.index > lastIndex) {
-      pushProseSegments(value.slice(lastIndex, match.index), out, known)
+  for (const token of tokenizeReferenceLinks(value)) {
+    if (token.type === "link") {
+      const destination = unwrapReferenceDestination(token.destination)
+      if (REFERENCE_SCHEME.test(destination)) {
+        const attrs = parseCodegReferenceUri(
+          destination,
+          unescapeReferenceLabel(token.label)
+        )
+        if (attrs) {
+          out.push({ kind: "reference", attrs })
+          continue
+        }
+      }
+      // Not a recognized reference link: keep its raw source verbatim.
+      out.push({ kind: "text", text: token.raw })
+      continue
     }
-    out.push({ kind: "text", text: "[Message from " })
-    out.push({ kind: "reference", attrs })
-    out.push({ kind: "text", text: "]" })
-    lastIndex = SESSION_MESSAGE_HEADER_RE.lastIndex
-  }
-  if (lastIndex < value.length) {
-    pushProseSegments(value.slice(lastIndex), out, known)
+    pushProseSegments(token.value, out, known)
   }
 }
 
@@ -183,24 +184,35 @@ export function parseUserMessageSegments(
 ): UserMessageSegment[] {
   const known = options?.knownInvocations
   const out: UserMessageSegment[] = []
-  for (const token of tokenizeReferenceLinks(text)) {
-    if (token.type === "link") {
-      const destination = unwrapReferenceDestination(token.destination)
-      if (REFERENCE_SCHEME.test(destination)) {
-        const attrs = parseCodegReferenceUri(
-          destination,
-          unescapeReferenceLabel(token.label)
-        )
-        if (attrs) {
-          out.push({ kind: "reference", attrs })
-          continue
+  let chunkStart = 0
+  let lineStart = 0
+  // Match envelope header lines (`[Message from codeg://session/<id> (...)]`)
+  // before reference-link tokenization so bracketed titles and embedded
+  // Markdown links stay intact inside one session badge.
+  while (lineStart <= text.length) {
+    const nl = text.indexOf("\n", lineStart)
+    const rawEnd = nl === -1 ? text.length : nl
+    const lineEnd =
+      rawEnd > lineStart && text[rawEnd - 1] === "\r" ? rawEnd - 1 : rawEnd
+    const line = text.slice(lineStart, lineEnd)
+    const match = SESSION_HEADER_LINE_RE.exec(line)
+    if (match) {
+      const attrs = parseSessionHeaderReference(match[1], match[2])
+      if (attrs) {
+        if (lineStart > chunkStart) {
+          pushTokenizedSegments(text.slice(chunkStart, lineStart), out, known)
         }
+        out.push({ kind: "text", text: "[Message from " })
+        out.push({ kind: "reference", attrs })
+        out.push({ kind: "text", text: "]" })
+        chunkStart = lineEnd
       }
-      // Not a recognized reference link: keep its raw source verbatim.
-      out.push({ kind: "text", text: token.raw })
-      continue
     }
-    pushTextWithSessionHeaders(token.value, out, known)
+    if (nl === -1) break
+    lineStart = nl + 1
+  }
+  if (chunkStart < text.length) {
+    pushTokenizedSegments(text.slice(chunkStart), out, known)
   }
   return out
 }
