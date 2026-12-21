@@ -11,20 +11,23 @@
 //!     through `get_folder_conversation_core`, reusing its `detail_cache` and
 //!     `sqlite_ro::with_read_tx` guardrails.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+    ColumnTrait, DbBackend, EntityTrait, FromQueryResult, QueryFilter, Statement, Value,
+};
 use serde::Serialize;
 
 use crate::app_error::AppCommandError;
 use crate::db::entities::conversation;
 use crate::db::entities::personal_agent_history_cursor as history_cursor;
-use crate::db::service::personal_agent_history_service::{self, Filter, Found, SESSION};
+use crate::db::entities::personal_agent_history_doc as history_doc;
 use crate::db::service::conversation_service;
+use crate::db::service::personal_agent_history_service::SESSION;
 #[cfg(feature = "tauri-runtime")]
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
@@ -43,8 +46,6 @@ const MAX_ON_DEMAND_CANDIDATES: usize = 120;
 const ON_DEMAND_TIME_BUDGET: Duration = Duration::from_secs(2);
 /// Number of conversations parsed concurrently per batch during Tier 2.
 const PARSE_CONCURRENCY: usize = 4;
-/// Maximum FTS/scan rows requested from Tier 1 before grouping by conversation.
-const FTS_CANDIDATE_LIMIT: u64 = 300;
 /// Per-turn character limit stored in the in-memory text cache.
 const MAX_CACHED_TURN_CHARS: usize = 8_000;
 /// Per-conversation byte limit stored in the in-memory text cache.
@@ -101,25 +102,33 @@ struct SearchTextCache {
     next_seq: u64,
     total_bytes: usize,
     entries: HashMap<CacheKey, CacheEntry>,
-    order: VecDeque<(CacheKey, u64)>,
+    lru: BTreeMap<u64, CacheKey>,
 }
 
 impl SearchTextCache {
+    fn entry_bytes(key: &CacheKey, turns: &[CachedTurnText]) -> usize {
+        let turns_bytes: usize = turns.iter().map(|t| t.text.len() + 16).sum();
+        let key_bytes = key.2.as_ref().map_or(0, String::len) + 64;
+        turns_bytes.saturating_add(key_bytes)
+    }
+
     fn get(&mut self, key: &CacheKey) -> Option<Arc<Vec<CachedTurnText>>> {
         let entry = self.entries.get_mut(key)?;
+        self.lru.remove(&entry.seq);
         self.next_seq = self.next_seq.wrapping_add(1);
         let seq = self.next_seq;
         entry.seq = seq;
-        self.order.push_back((key.clone(), seq));
+        self.lru.insert(seq, key.clone());
         Some(Arc::clone(&entry.turns))
     }
 
     fn insert(&mut self, key: CacheKey, turns: Arc<Vec<CachedTurnText>>) {
-        let bytes: usize = turns.iter().map(|t| t.text.len() + 16).sum();
+        let bytes = Self::entry_bytes(&key, &turns);
         if bytes > SEARCH_TEXT_CACHE_MAX_BYTES {
             return;
         }
         if let Some(old) = self.entries.remove(&key) {
+            self.lru.remove(&old.seq);
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
         }
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -133,31 +142,18 @@ impl SearchTextCache {
                 seq,
             },
         );
-        self.order.push_back((key, seq));
+        self.lru.insert(seq, key);
         self.evict_over_budget();
     }
 
     fn evict_over_budget(&mut self) {
         while self.total_bytes > SEARCH_TEXT_CACHE_MAX_BYTES {
-            let Some((oldest_key, oldest_seq)) = self.order.pop_front() else {
+            let Some((_, oldest_key)) = self.lru.pop_first() else {
                 break;
             };
-            let is_live_seq = self
-                .entries
-                .get(&oldest_key)
-                .is_some_and(|entry| entry.seq == oldest_seq);
-            if !is_live_seq {
-                continue;
-            }
             if let Some(removed) = self.entries.remove(&oldest_key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
             }
-        }
-        // Periodically compact stale sequence entries if the queue grows large.
-        if self.order.len() > self.entries.len().saturating_mul(4).saturating_add(64) {
-            self.order.retain(|(k, seq)| {
-                self.entries.get(k).is_some_and(|entry| entry.seq == *seq)
-            });
         }
     }
 }
@@ -443,21 +439,117 @@ fn normalize_fts_role(role: &str) -> &'static str {
     }
 }
 
-fn normalize_whitespace(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+fn escape_like_term(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() + 2);
+    out.push('%');
+    for ch in term.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+#[derive(Debug, FromQueryResult)]
+struct GroupedHistoryMatch {
+    doc_id: i32,
+    ref_id: i32,
+    match_count: i64,
+}
+
+async fn query_tier1_matches(
+    conn: &sea_orm::DatabaseConnection,
+    terms: &[String],
+    folder_ids: Option<&[i32]>,
+    agent_type: Option<AgentType>,
+    include_children: bool,
+) -> Vec<GroupedHistoryMatch> {
+    let mut long = Vec::new();
+    let mut short = Vec::new();
+    for term in terms {
+        if term.chars().count() >= 3 {
+            long.push(term.clone());
+        } else {
+            short.push(term.clone());
+        }
+    }
+
+    let mut values: Vec<Value> = Vec::new();
+    let (from_clause, mut where_clause) = if !long.is_empty() {
+        let expr = long
+            .iter()
+            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        values.push(expr.into());
+        (
+            "FROM personal_agent_history_fts \
+             JOIN personal_agent_history_doc d ON d.id = personal_agent_history_fts.rowid \
+             JOIN conversation c ON c.id = d.ref_id",
+            "WHERE personal_agent_history_fts MATCH ?".to_string(),
+        )
+    } else {
+        (
+            "FROM personal_agent_history_doc d \
+             JOIN conversation c ON c.id = d.ref_id",
+            "WHERE 1=1".to_string(),
+        )
+    };
+
+    where_clause.push_str(
+        " AND d.source = 'session' \
+          AND d.role != 'title' \
+          AND c.deleted_at IS NULL \
+          AND c.kind NOT IN ('personal', 'loop')",
+    );
+    if !include_children {
+        where_clause.push_str(" AND c.parent_id IS NULL");
+    }
+    if let Some(at) = agent_type {
+        where_clause.push_str(" AND c.agent_type = ?");
+        values.push(at.as_wire().into_owned().into());
+    }
+    if let Some(ids) = folder_ids.filter(|ids| !ids.is_empty()) {
+        where_clause.push_str(" AND c.folder_id IN (");
+        for (idx, id) in ids.iter().enumerate() {
+            if idx > 0 {
+                where_clause.push_str(", ");
+            }
+            where_clause.push('?');
+            values.push((*id).into());
+        }
+        where_clause.push(')');
+    }
+    for term in &short {
+        where_clause.push_str(" AND d.body LIKE ? ESCAPE '\\'");
+        values.push(escape_like_term(term).into());
+    }
+
+    // Group by conversation with no premature LIMIT so excluded conversations,
+    // other agent types, title docs, or chatty conversations cannot crowd out
+    // eligible fresh-indexed matches. SQLite guarantees bare `d.id` comes from
+    // the row attaining `MAX(d.at)`.
+    let sql = format!(
+        "SELECT d.id AS doc_id, d.ref_id, COUNT(*) AS match_count, MAX(d.at) AS latest_at \
+         {from_clause} {where_clause} \
+         GROUP BY d.ref_id"
+    );
+    GroupedHistoryMatch::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        sql,
+        values,
+    ))
+    .all(conn)
+    .await
+    .unwrap_or_default()
 }
 
 struct PendingHit {
     conversation: DbConversationSummary,
     excerpt: String,
     role: &'static str,
-    match_count: u32,
-}
-
-struct FtsGroupBest {
-    at: DateTime<Utc>,
-    rank: f64,
-    found: Found,
     match_count: u32,
 }
 
@@ -519,88 +611,56 @@ pub(crate) async fn search_conversation_contents_core(
 
     let mut tier1_hits: HashMap<i32, PendingHit> = HashMap::new();
     if !fresh_indexed_ids.is_empty() {
-        let mut long = Vec::new();
-        let mut short = Vec::new();
-        for term in &terms {
-            if term.chars().count() >= 3 {
-                long.push(term.clone());
-            } else {
-                short.push(term.clone());
-            }
-        }
-        let filter = Filter {
-            sources: vec![SESSION],
-            since: None,
-            folders: options.folder_ids.clone().filter(|ids| !ids.is_empty()),
-        };
-        let found_rows = if !long.is_empty() {
-            personal_agent_history_service::search_index(
-                conn,
-                &long,
-                &short,
-                &filter,
-                FTS_CANDIDATE_LIMIT,
-            )
-            .await
-        } else {
-            personal_agent_history_service::search_scan(conn, &short, &filter, FTS_CANDIDATE_LIMIT)
+        let mut grouped = query_tier1_matches(
+            conn,
+            &terms,
+            options.folder_ids.as_deref(),
+            options.agent_type,
+            options.include_children,
+        )
+        .await;
+        grouped.retain(|row| {
+            fresh_indexed_ids.contains(&row.ref_id)
+                && !excluded.contains(&row.ref_id)
+                && summary_by_id.contains_key(&row.ref_id)
+        });
+        grouped.sort_by(|a, b| {
+            let a_ts = summary_by_id.get(&a.ref_id).map(|s| s.updated_at);
+            let b_ts = summary_by_id.get(&b.ref_id).map(|s| s.updated_at);
+            b_ts.cmp(&a_ts)
+                .then_with(|| b.match_count.cmp(&a.match_count))
+                .then_with(|| b.ref_id.cmp(&a.ref_id))
+        });
+        grouped.truncate(limit);
+
+        let doc_ids: Vec<i32> = grouped.iter().map(|row| row.doc_id).collect();
+        if !doc_ids.is_empty() {
+            let docs_by_id: HashMap<i32, history_doc::Model> = history_doc::Entity::find()
+                .filter(history_doc::Column::Id.is_in(doc_ids))
+                .all(conn)
                 .await
-        }
-        .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .map(|doc| (doc.id, doc))
+                .collect();
 
-        let mut grouped: HashMap<i32, FtsGroupBest> = HashMap::new();
-        for found in found_rows {
-            if found.role == "title" {
-                continue;
+            for row in grouped {
+                let Some(summary) = summary_by_id.get(&row.ref_id).cloned() else {
+                    continue;
+                };
+                let Some(doc) = docs_by_id.get(&row.doc_id) else {
+                    continue;
+                };
+                tier1_hits.insert(
+                    row.ref_id,
+                    PendingHit {
+                        conversation: summary,
+                        excerpt: build_excerpt(&doc.body, &terms),
+                        role: normalize_fts_role(&doc.role),
+                        match_count: row.match_count.clamp(1, i64::from(u32::MAX)) as u32,
+                    },
+                );
             }
-            if !fresh_indexed_ids.contains(&found.ref_id) || excluded.contains(&found.ref_id) {
-                continue;
-            }
-            if !summary_by_id.contains_key(&found.ref_id) {
-                continue;
-            }
-            match grouped.get_mut(&found.ref_id) {
-                Some(best) => {
-                    best.match_count = best.match_count.saturating_add(1);
-                    let better = found.at > best.at
-                        || (found.at == best.at && found.rank < best.rank);
-                    if better {
-                        best.at = found.at;
-                        best.rank = found.rank;
-                        best.found = found;
-                    }
-                }
-                None => {
-                    grouped.insert(
-                        found.ref_id,
-                        FtsGroupBest {
-                            at: found.at,
-                            rank: found.rank,
-                            found,
-                            match_count: 1,
-                        },
-                    );
-                }
-            }
-        }
-
-        for (conv_id, best) in grouped {
-            let Some(summary) = summary_by_id.get(&conv_id).cloned() else {
-                continue;
-            };
-            let excerpt = match best.found.excerpt.as_deref() {
-                Some(e) if !e.trim().is_empty() => normalize_whitespace(e),
-                _ => build_excerpt(&best.found.body, &terms),
-            };
-            tier1_hits.insert(
-                conv_id,
-                PendingHit {
-                    conversation: summary,
-                    excerpt,
-                    role: normalize_fts_role(&best.found.role),
-                    match_count: best.match_count,
-                },
-            );
         }
     }
 
@@ -960,5 +1020,109 @@ mod tests {
         .await
         .unwrap();
         assert!(excluded.hits.is_empty());
+    }
+
+    #[test]
+    fn search_text_cache_keeps_lru_index_bounded_across_repeated_hits() {
+        let mut cache = SearchTextCache::default();
+        let key: CacheKey = (1, 100, Some("ext-1".into()));
+        let turns = Arc::new(vec![CachedTurnText {
+            role: "user",
+            text: "hello world".into(),
+        }]);
+        cache.insert(key.clone(), turns);
+        for _ in 0..200 {
+            assert!(cache.get(&key).is_some());
+            assert_eq!(cache.lru.len(), cache.entries.len());
+        }
+        assert_eq!(cache.lru.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn excluded_conversation_with_many_matching_docs_does_not_hide_eligible_hits() {
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let folder = folder_service::add_folder(conn, "/tmp/search-crowd")
+            .await
+            .unwrap();
+        let noisy = conversation_service::create(
+            conn,
+            folder.id,
+            AgentType::Codex,
+            Some("Noisy thread".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let target = conversation_service::create(
+            conn,
+            folder.id,
+            AgentType::Codex,
+            Some("Target thread".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let noisy_docs: Vec<NewDoc> = (0i64..320)
+            .map(|idx| NewDoc {
+                source: SESSION,
+                ref_id: noisy.id,
+                part: format!("{idx}:t{idx}"),
+                role: "owner",
+                bot_id: None,
+                peer_bot_id: None,
+                folder_id: Some(folder.id),
+                agent_type: Some("codex".into()),
+                title: Some("Noisy thread".into()),
+                body: format!("crowdedneedle entry {idx}"),
+                weight: 1,
+                at: noisy.updated_at + chrono::Duration::seconds(idx),
+                row_id: None,
+                conversation_id: Some(noisy.id),
+            })
+            .collect();
+        replace_session(conn, noisy.id, noisy.updated_at, noisy_docs)
+            .await
+            .unwrap();
+        replace_session(
+            conn,
+            target.id,
+            target.updated_at,
+            vec![NewDoc {
+                source: SESSION,
+                ref_id: target.id,
+                part: "0:t0".into(),
+                role: "assistant",
+                bot_id: None,
+                peer_bot_id: None,
+                folder_id: Some(folder.id),
+                agent_type: Some("codex".into()),
+                title: Some("Target thread".into()),
+                body: "found crowdedneedle in target".into(),
+                weight: 1,
+                at: target.updated_at,
+                row_id: None,
+                conversation_id: Some(target.id),
+            }],
+        )
+        .await
+        .unwrap();
+
+        let res = search_conversation_contents_core(
+            conn,
+            SearchConversationContentsOptions {
+                query: "crowdedneedle".into(),
+                include_children: true,
+                exclude_conversation_ids: vec![noisy.id],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].conversation.id, target.id);
+        assert_eq!(res.hits[0].role, "assistant");
+        assert!(res.hits[0].excerpt.contains("\u{2}crowdedneedle\u{3}"));
     }
 }
