@@ -2449,10 +2449,10 @@ function connectionsReducer(
         action.patch.promptCapabilities ?? current.promptCapabilities
       const mergedSnapshotFeedbackToolAvailable =
         (current.snapshotFeedbackToolAvailable ?? false) ||
-        action.patch.feedbackToolAvailable
+        action.patch.feedbackToolAvailable === true
       const mergedSnapshotNativeSteeringAvailable =
         (current.snapshotNativeSteeringAvailable ?? false) ||
-        action.patch.nativeSteeringAvailable
+        action.patch.nativeSteeringAvailable === true
       // Latched like `selectorsReady`: a turn that ran stays run, however old
       // the snapshot that reports it.
       const mergedHasPrompted = action.patch.hasPrompted || current.hasPrompted
@@ -2602,11 +2602,12 @@ function connectionsReducer(
         steeredMessageIds: EMPTY_STEERED_MESSAGE_IDS,
         snapshotSyncRev: (current.snapshotSyncRev ?? 0) + 1,
         snapshotFeedback:
-          action.patch.feedback.length > 0
+          action.patch.feedback && action.patch.feedback.length > 0
             ? action.patch.feedback
             : EMPTY_FEEDBACK_ITEMS,
         snapshotFeedbackToolAvailable: mergedSnapshotFeedbackToolAvailable,
-        snapshotNativeSteeringAvailable: action.patch.nativeSteeringAvailable,
+        snapshotNativeSteeringAvailable:
+          action.patch.nativeSteeringAvailable === true,
         pendingPermission: hydratedPendingPermission,
         pendingAskQuestion: action.patch.pendingAskQuestion,
         pendingPlanApproval: action.patch.pendingPlanApproval,

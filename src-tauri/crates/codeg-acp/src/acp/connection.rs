@@ -65945,7 +65945,20 @@ mod tests {
             matches!(lp.steer("later").await, Ok(SteerOutcome::Submitted)),
             "once the follow-up starts streaming output, steering must resume natively"
         );
-        lp.close_turn().await;
+        // Both the follow-up prompt and the accepted mid-turn steer wait on
+        // `lp.respond`; keep waking waiters until both settle and close the turn.
+        let respond = Arc::clone(&lp.respond);
+        let release = tokio::spawn(async move {
+            loop {
+                respond.notify_waiters();
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+        lp.until("the turn end", |e| {
+            matches!(e, AcpEvent::TurnComplete { .. })
+        })
+        .await;
+        release.abort();
         lp.shutdown().await;
     }
 

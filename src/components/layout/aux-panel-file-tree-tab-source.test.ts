@@ -427,4 +427,10 @@ describe("aux file tree invalidates descendants and keeps pagination keyboard-ac
       /await readFilePreview\([\s\S]{0,160}canceled \|\| cacheGen !== gitignoreCacheGenRef\.current[\s\S]{0,200}gitignoreCacheRef\.current\.set\(/
     )
   })
+
+  it("clears gitignore cache on untargeted/overflow envelopes with empty changed_paths", () => {
+    expect(auxSource).toMatch(
+      /kind === "resync_hint"[\s\S]{0,160}changed_paths\.length === 0[\s\S]{0,160}gitignoreCacheRef\.current\.clear\(\)[\s\S]{0,80}gitignoreCacheGenRef\.current \+= 1/
+    )
+  })
 })

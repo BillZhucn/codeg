@@ -1825,7 +1825,13 @@ export function FileTreeTab() {
 
     const unsubscribe = subscribeWorkspaceEnvelopes(
       ({ kind, changed_paths }) => {
-        if (kind === "resync" || kind === "overflow") {
+        const isUntargeted =
+          kind === "resync" ||
+          kind === "resync_hint" ||
+          kind === "overflow" ||
+          !changed_paths ||
+          changed_paths.length === 0
+        if (isUntargeted) {
           gitignoreCacheRef.current.clear()
           gitignoreCacheGenRef.current += 1
           setGitignoreCacheVersion((v) => v + 1)
