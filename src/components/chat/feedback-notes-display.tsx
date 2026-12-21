@@ -78,6 +78,7 @@ export function FeedbackNotesDisplay({
       <div className="flex flex-col gap-0.5">
         {ordered.map((note) => {
           const delivered = note.status === "delivered"
+          const sent = note.status === "sent"
           const failed = note.status === "failed"
           const recoverable = expired || failed
           return (
@@ -96,6 +97,11 @@ export function FeedbackNotesDisplay({
               ) : delivered ? (
                 <Check
                   className="h-3 w-3 shrink-0 text-emerald-500"
+                  aria-hidden
+                />
+              ) : sent ? (
+                <Check
+                  className="h-3 w-3 shrink-0 text-sky-500/80"
                   aria-hidden
                 />
               ) : (
@@ -137,9 +143,25 @@ export function FeedbackNotesDisplay({
                   </button>
                 </>
               ) : (
-                <span className="shrink-0 text-muted-foreground">
-                  {delivered ? t("delivered") : t("pending")}
-                </span>
+                <>
+                  <span className="shrink-0 text-muted-foreground">
+                    {delivered
+                      ? t("delivered")
+                      : sent
+                        ? t("sent")
+                        : t("pending")}
+                  </span>
+                  {(delivered || sent) && onDismiss ? (
+                    <button
+                      type="button"
+                      onClick={() => onDismiss(note.id)}
+                      className="shrink-0 rounded-sm p-0.5 text-muted-foreground hover:bg-muted-foreground/15"
+                      title={t("dismiss")}
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  ) : null}
+                </>
               )}
             </div>
           )

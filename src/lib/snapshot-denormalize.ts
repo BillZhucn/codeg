@@ -7,6 +7,7 @@ import type {
   AvailableCommandInfo,
   ConfigStaleKind,
   ConnectionStatus,
+  FeedbackItem,
   LiveContentBlock as WireLiveContentBlock,
   LiveMessage as WireLiveMessage,
   LiveSessionSnapshot,
@@ -135,6 +136,14 @@ export interface SnapshotPatch {
   /** Child connection ids of every running codeg delegation — the parent's
    *  busy signal (`ConnectionState.delegatedChildren`). `[]` when absent. */
   delegatedChildren: string[]
+  /** Turn-scoped live-feedback notes carried by the snapshot, so reconnecting
+   *  clients reconcile consumed or cleared notes instead of leaving stale
+   *  strips above the composer. */
+  feedback: FeedbackItem[]
+  /** Whether this agent exposes `check_user_feedback`. */
+  feedbackToolAvailable: boolean
+  /** Whether this session supports native mid-turn steering. */
+  nativeSteeringAvailable: boolean
 }
 
 const DEFAULT_PROMPT_CAPS: PromptCapabilitiesInfo = {
@@ -225,6 +234,9 @@ export function denormalizeSnapshot(wire: LiveSessionSnapshot): SnapshotPatch {
     eventSeq: wire.event_seq,
     activeDelegations: wire.active_delegations ?? [],
     delegatedChildren: wire.delegated_children ?? [],
+    feedback: wire.feedback ?? [],
+    feedbackToolAvailable: wire.feedback_tool_available === true,
+    nativeSteeringAvailable: wire.native_steering_available === true,
   }
 }
 

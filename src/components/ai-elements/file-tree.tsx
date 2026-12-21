@@ -584,3 +584,49 @@ export const FileTreeActions = ({
     {children}
   </div>
 )
+
+export interface FileTreeShowMoreRowProps {
+  path: string
+  depth?: number
+  onActivate: () => void
+  children: ReactNode
+}
+
+export const FileTreeShowMoreRow = ({
+  path,
+  depth,
+  onActivate,
+  children,
+}: FileTreeShowMoreRowProps) => {
+  const { selectedPath, treeId, keyboardNavigation } =
+    useContext(FileTreeContext)
+  const inheritedDepth = useContext(FileTreeDepthContext)
+  const rowDepth = depth ?? inheritedDepth
+  const isSelected = selectedPath === path
+
+  return (
+    <button
+      type="button"
+      id={fileTreeRowElementId(treeId, path)}
+      role="treeitem"
+      aria-selected={isSelected}
+      data-tree-row-path={path}
+      tabIndex={keyboardNavigation ? -1 : 0}
+      onClick={onActivate}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.stopPropagation()
+        }
+      }}
+      className={cn(
+        "flex w-max min-w-full items-center rounded py-1 pr-2 text-left text-2xs text-muted-foreground transition-colors",
+        isSelected
+          ? "bg-muted-foreground/20 text-foreground"
+          : "hover:bg-muted/50 hover:text-foreground"
+      )}
+      style={fileTreeRowIndentStyle(rowDepth)}
+    >
+      {children}
+    </button>
+  )
+}

@@ -1,6 +1,6 @@
 "use client"
 
-import { useMemo } from "react"
+import { useCallback, useLayoutEffect, useMemo, useRef } from "react"
 import {
   OverlayScrollbarsComponent,
   type OverlayScrollbarsComponentRef,
@@ -29,6 +29,11 @@ type ScrollAreaProps = {
    * at its right edge and counts down into negatives).
    */
   dir?: "ltr" | "rtl"
+  /**
+   * Optional OverlayScrollbars `update.ignoreMutation` filter. Stored in a ref
+   * so inline callbacks never recreate the OverlayScrollbars instance.
+   */
+  ignoreMutation?: (mutation: MutationRecord) => boolean
   /**
    * Initialize when the browser is idle (the default: cheap for many
    * instances), or right after mount — for a view that must scroll somewhere
@@ -71,17 +76,39 @@ export function ScrollArea({
   onScroll,
   onViewportRef,
   dir,
+  ignoreMutation,
   defer = true,
   ref,
 }: ScrollAreaProps) {
-  const options = useMemo<OverlayScrollbarsComponentProps["options"]>(
-    () => ({
+  const ignoreMutationRef = useRef(ignoreMutation)
+  useLayoutEffect(() => {
+    ignoreMutationRef.current = ignoreMutation
+  })
+  const hasIgnoreMutation = ignoreMutation !== undefined
+  const stableIgnoreMutation = useCallback(
+    (mutation: MutationRecord) =>
+      ignoreMutationRef.current?.(mutation) ?? false,
+    []
+  )
+
+  const options = useMemo<OverlayScrollbarsComponentProps["options"]>(() => {
+    const skipFlowCheck = x === "hidden" || dir === "ltr"
+    const update =
+      skipFlowCheck || hasIgnoreMutation
+        ? {
+            ...(skipFlowCheck ? SKIP_FLOW_DIRECTION_CHECK : {}),
+            ...(hasIgnoreMutation
+              ? { ignoreMutation: stableIgnoreMutation }
+              : {}),
+          }
+        : undefined
+    return {
       ...BASE_OPTIONS,
       overflow: { x, y },
-      ...(x === "hidden" ? { update: SKIP_FLOW_DIRECTION_CHECK } : {}),
-    }),
-    [x, y]
-  )
+      // eslint-disable-next-line react-hooks/refs -- `ignoreMutationRef` is only read inside OverlayScrollbars' MutationObserver callback, never during render
+      ...(update ? { update } : {}),
+    }
+  }, [x, y, dir, hasIgnoreMutation, stableIgnoreMutation])
 
   const events = useMemo<OverlayScrollbarsComponentProps["events"]>(
     () => ({

@@ -19,7 +19,7 @@ import {
 import { getActiveRemoteConnectionId, getTransport } from "@/lib/transport"
 import { randomUUID } from "@/lib/utils"
 import { getCurrentWindowLabel } from "@/lib/browser/window-label"
-import { isRelayEmbedded } from "@/lib/relay/embedded"
+import { currentPageId, UUID_V4 } from "@/lib/page-id"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useShortcutSettings } from "@/hooks/use-shortcut-settings"
 import { matchShortcutEvent } from "@/lib/keyboard-shortcuts"
@@ -46,11 +46,8 @@ const MAX_HEIGHT = 600
 const TERMINAL_SETTINGS_UPDATED_EVENT = "app://terminal-settings-updated"
 
 const TERMINAL_SESSION_KEY = "codeg:terminal-session:v1"
-const PAGE_NAME_PREFIX = "codeg-terminal-page:"
 const MAX_STORED_TITLE_LENGTH = 256
 const DEFAULT_TITLE = /^Terminal (\d+)$/
-const UUID_V4 =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
 /** `commandId` is judged on its own: a bad one costs the tab its link to a
  *  launcher command, not its way back to its PTY. */
@@ -122,37 +119,6 @@ function terminalScope(): string {
     getCurrentWindowLabel(),
     getActiveRemoteConnectionId(),
   ])
-}
-
-/**
- * The window whose name carries the page id. Inside the relay Shell this
- * frame's own name is the Shell's (it marks the frame as the app), so the id
- * goes on the Shell's tab instead: same origin, so readable and writable, and
- * the tab is what a reload or a duplicate is made of.
- */
-function pageNameHolder(): Window {
-  return isRelayEmbedded() ? window.parent : window
-}
-
-/**
- * sessionStorage is a discovery hint, not permission to use a PTY. A tab opened
- * with window.opener can inherit a copy of that storage; window.name belongs to
- * the browsing context and survives reload, but is not cloned into the new tab.
- */
-function currentPageId(): string | null {
-  if (typeof window === "undefined") return null
-  try {
-    const holder = pageNameHolder()
-    // Do not overwrite a host/application-assigned window name. Those windows
-    // keep their normal terminal behavior, but opt out of reload recovery.
-    if (!holder.name) holder.name = `${PAGE_NAME_PREFIX}${randomUUID()}`
-    if (!holder.name.startsWith(PAGE_NAME_PREFIX)) return null
-    const id = holder.name.slice(PAGE_NAME_PREFIX.length)
-    return UUID_V4.test(id) ? id : null
-  } catch {
-    // A parent on another origin cannot be read: no reload recovery.
-    return null
-  }
 }
 
 function readTerminalSession(): {

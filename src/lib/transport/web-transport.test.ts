@@ -691,7 +691,7 @@ describe("WebTransport keepalive, lag resync, wakeup, and proxy auth", () => {
     t.destroy()
   })
 
-  it("probes an OPEN socket quiet >10s on visibilitychange and tears down if no frame arrives in 5s", async () => {
+  it("probes an OPEN socket quiet >10s on visibilitychange and tears down if no frame arrives in 8s", async () => {
     const { t, ws } = connectReady()
     fetchMock.mockResolvedValue(ok200())
 
@@ -703,8 +703,11 @@ describe("WebTransport keepalive, lag resync, wakeup, and proxy auth", () => {
     document.dispatchEvent(new Event("visibilitychange"))
 
     expect(ws.sent).toContain(JSON.stringify({ action: "ping" }))
-    // No pong arrives within 5s (half-open Tailscale / mobile socket).
+    // Still waiting before 8s elapses (Tailscale DERP / mobile wake latency).
     await vi.advanceTimersByTimeAsync(5_000)
+    expect(ws.readyState).toBe(MockWebSocket.OPEN)
+    // No pong arrives within 8s (half-open Tailscale / mobile socket).
+    await vi.advanceTimersByTimeAsync(3_000)
 
     expect(ws.readyState).toBe(MockWebSocket.CLOSED)
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -716,7 +719,7 @@ describe("WebTransport keepalive, lag resync, wakeup, and proxy auth", () => {
     t.destroy()
   })
 
-  it("keeps an OPEN socket alive on visibilitychange when pong arrives within 5s", async () => {
+  it("keeps an OPEN socket alive on visibilitychange when pong arrives within 8s", async () => {
     const { t, ws } = connectReady()
 
     await vi.advanceTimersByTimeAsync(15_000)
@@ -727,13 +730,58 @@ describe("WebTransport keepalive, lag resync, wakeup, and proxy auth", () => {
     document.dispatchEvent(new Event("visibilitychange"))
     expect(ws.sent).toContain(JSON.stringify({ action: "ping" }))
 
-    await vi.advanceTimersByTimeAsync(2_000)
+    await vi.advanceTimersByTimeAsync(6_000)
     ws.onmessage?.({ data: JSON.stringify({ type: "pong" }) })
-    await vi.advanceTimersByTimeAsync(5_000)
+    await vi.advanceTimersByTimeAsync(8_000)
 
     expect(ws.readyState).toBe(MockWebSocket.OPEN)
     expect(t.getConnectionSnapshot()).toBe("connected")
     expect(fetchMock).not.toHaveBeenCalled()
+    t.destroy()
+  })
+
+  it("does not tear down a CONNECTING reconnect socket on non-force reconnectNow", async () => {
+    const { t, ws } = connectReady()
+    fetchMock.mockResolvedValue(ok200())
+
+    ws.drop()
+    await vi.advanceTimersByTimeAsync(1_000)
+    const ws2 = lastWs()
+    expect(ws2).not.toBe(ws)
+    expect(ws2.readyState).toBe(MockWebSocket.CONNECTING)
+
+    t.reconnectNow()
+    expect(ws2.readyState).toBe(MockWebSocket.CONNECTING)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    t.reconnectNow({ force: true })
+    expect(ws2.readyState).toBe(MockWebSocket.CLOSED)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    t.destroy()
+  })
+
+  it("defers silence timeout while document is hidden and probes on return to visible", async () => {
+    const { t, ws } = connectReady()
+    fetchMock.mockResolvedValue(ok200())
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    })
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(ws.readyState).toBe(MockWebSocket.OPEN)
+    expect(t.getConnectionSnapshot()).toBe("connected")
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    })
+    document.dispatchEvent(new Event("visibilitychange"))
+    expect(ws.sent).toContain(JSON.stringify({ action: "ping" }))
+
+    await vi.advanceTimersByTimeAsync(8_000)
+    expect(ws.readyState).toBe(MockWebSocket.CLOSED)
+    expect(t.getConnectionSnapshot()).toBe("reconnecting")
     t.destroy()
   })
 

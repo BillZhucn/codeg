@@ -164,6 +164,12 @@ export const DirectoryBrowser = forwardRef<
   const newFolderInputRef = useRef<HTMLInputElement>(null)
 
   const initialized = useRef(false)
+  const inFlightRef = useRef(
+    new Map<
+      string,
+      { gen: number; promise: Promise<DirectoryEntry[] | null> }
+    >()
+  )
   // Monotonic session id, bumped synchronously on every real show/hide
   // transition. Async flows capture it before awaiting and discard their writes
   // when it changes, so a slow request from a previous session can't clobber —
@@ -176,6 +182,7 @@ export const DirectoryBrowser = forwardRef<
     if (prevActive.current !== active) {
       prevActive.current = active
       sessionGen.current += 1
+      inFlightRef.current.clear()
     }
   }, [active])
   // A host can also unmount the panel without ever flipping `active`: the
@@ -218,33 +225,47 @@ export const DirectoryBrowser = forwardRef<
   }, [confirming, creatingFolder])
 
   const loadEntries = useCallback(
-    async (path: string): Promise<DirectoryEntry[] | null> => {
+    (path: string): Promise<DirectoryEntry[] | null> => {
       // Already cached
-      if (entries.has(path)) return entries.get(path)!
-
+      if (entries.has(path)) return Promise.resolve(entries.get(path)!)
       const gen = sessionGen.current
+      const existing = inFlightRef.current.get(path)
+      if (existing && existing.gen === gen) return existing.promise
+
       setLoading((prev) => new Set(prev).add(path))
       setError(null)
-      try {
-        const result = await listDirectoryEntries(path)
-        // Skip writes if a hide/show happened mid-flight — they belong to a
-        // session that no longer exists and would surface stale data.
-        if (gen === sessionGen.current) {
-          setEntries((prev) => new Map(prev).set(path, result))
-        }
-        return result
-      } catch {
-        if (gen === sessionGen.current) setError(t("errorLoadingDir"))
-        return null
-      } finally {
-        if (gen === sessionGen.current) {
-          setLoading((prev) => {
-            const next = new Set(prev)
-            next.delete(path)
-            return next
-          })
-        }
-      }
+      const promise: Promise<DirectoryEntry[] | null> = new Promise<
+        DirectoryEntry[]
+      >((resolve) => {
+        resolve(listDirectoryEntries(path))
+      })
+        .then((result) => {
+          // Skip writes if a hide/show happened mid-flight — they belong to a
+          // session that no longer exists and would surface stale data.
+          if (gen === sessionGen.current) {
+            setEntries((prev) => new Map(prev).set(path, result))
+          }
+          return result
+        })
+        .catch(() => {
+          if (gen === sessionGen.current) setError(t("errorLoadingDir"))
+          return null
+        })
+        .finally(() => {
+          const current = inFlightRef.current.get(path)
+          if (current?.gen === gen && current.promise === promise) {
+            inFlightRef.current.delete(path)
+          }
+          if (gen === sessionGen.current) {
+            setLoading((prev) => {
+              const next = new Set(prev)
+              next.delete(path)
+              return next
+            })
+          }
+        })
+      inFlightRef.current.set(path, { gen, promise })
+      return promise
     },
     [entries, t]
   )
@@ -344,11 +365,18 @@ export const DirectoryBrowser = forwardRef<
         return
       }
       const gen = sessionGen.current
-      await loadEntries(path)
-      if (gen !== sessionGen.current) return
-      // Functional update so two folders expanded concurrently compose instead
-      // of overwriting each other with a stale snapshot.
+      // Optimistically expand so the loading spinner is visible immediately.
       setExpandedPaths((prev) => new Set(prev).add(path))
+      const result = await loadEntries(path)
+      if (gen !== sessionGen.current) return
+      if (result === null) {
+        setExpandedPaths((prev) => {
+          if (!prev.has(path)) return prev
+          const next = new Set(prev)
+          next.delete(path)
+          return next
+        })
+      }
     },
     [expandedPaths, loadEntries]
   )

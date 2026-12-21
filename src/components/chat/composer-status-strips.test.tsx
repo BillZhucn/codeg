@@ -169,4 +169,26 @@ describe("ComposerStatusStrips", () => {
       expect(screen.getByRole("status")).toHaveTextContent(/^retrying 2\/5$/)
     })
   })
+
+  describe("web reconnect strip", () => {
+    it("shows a warning status strip while reconnecting and hides it otherwise", () => {
+      const { rerender } = renderStrips({ webReconnecting: true })
+      const line = screen.getByRole("status")
+      expect(line).toHaveTextContent(
+        enMessages.WebConnection.reconnectingInline
+      )
+      expect(line.className).toContain("bg-amber-500/10")
+
+      rerender(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <ComposerStatusStrips
+            status="prompting"
+            claudeApiRetry={null}
+            webReconnecting={false}
+          />
+        </NextIntlClientProvider>
+      )
+      expect(screen.queryByRole("status")).toBeNull()
+    })
+  })
 })

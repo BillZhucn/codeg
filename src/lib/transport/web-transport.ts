@@ -71,9 +71,9 @@ const WS_PING_INTERVAL_MS = 20_000
 const WS_SILENCE_LIMIT_MS = 55_000
 // Foreground / network wakeup thresholds (iOS unlock, Mac lid open over
 // Tailscale): if an OPEN socket has been quiet >10s, send `{ action: "ping" }`
-// immediately and require an inbound frame within 5s or tear down & reconnect.
+// immediately and require an inbound frame within 8s or tear down & reconnect.
 const WS_WAKEUP_QUIET_MS = 10_000
-const WS_WAKEUP_ACK_TIMEOUT_MS = 5_000
+const WS_WAKEUP_ACK_TIMEOUT_MS = 8_000
 // `WebSocket.OPEN`, without reaching for the global: the socket may be one the
 // relay Shell carries, and the value is fixed by the standard.
 const WS_OPEN = 1
@@ -446,9 +446,21 @@ export class WebTransport implements Transport {
    * Manual "Reconnect now": cancel any pending backoff, drop the stale
    * socket, reset the backoff counter so the next cadence starts short, and
    * fire an immediate health probe. Safe to call from any state.
+   *
+   * Automatic wakeup nudges omit `force` so they never tear down a health
+   * probe or freshly-opened CONNECTING/OPEN reconnect socket mid-handshake.
    */
-  reconnectNow(): void {
+  reconnectNow(options?: { force?: boolean }): void {
     if (this.destroyed) return
+    if (!options?.force && this.connState === "reconnecting") {
+      if (this.healthProbeInFlight) return
+      if (
+        this.ws &&
+        (this.ws.readyState === 0 || this.ws.readyState === WS_OPEN)
+      ) {
+        return
+      }
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
@@ -633,6 +645,15 @@ export class WebTransport implements Transport {
       }
       this.wsSilenceTimer = setTimeout(() => {
         this.wsSilenceTimer = null
+        // iOS freezes background timers and suspends socket reads while the
+        // tab is hidden. Defer teardown until `handleWakeupSignal()` probes on
+        // return to `"visible"` so brief lock/app-switch pauses do not churn.
+        if (
+          typeof document !== "undefined" &&
+          document.visibilityState === "hidden"
+        ) {
+          return
+        }
         this.handleWsSilenceTimeout()
       }, WS_SILENCE_LIMIT_MS)
     }

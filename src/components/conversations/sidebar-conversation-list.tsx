@@ -1101,6 +1101,27 @@ export interface SidebarConversationListProps {
   listMode?: SidebarListMode
 }
 
+// Ignore OverlayScrollbars MutationObserver callbacks for per-row mutations
+// (hover highlights, spinners, status badges) and Virtua item repositioning
+// styles so scrolling or streaming never triggers synchronous layout reads per
+// row; outer Virtualizer container height updates and drag surface stay observed.
+function ignoreSidebarItemMutation(mutation: MutationRecord): boolean {
+  const el =
+    mutation.target instanceof Element
+      ? mutation.target
+      : mutation.target.parentElement
+  if (!el) return false
+  if (el.closest("[data-sidebar-virt-item]")) return true
+  if (
+    mutation.type === "attributes" &&
+    mutation.attributeName === "style" &&
+    el.querySelector(":scope > [data-sidebar-virt-item]") !== null
+  ) {
+    return true
+  }
+  return false
+}
+
 export function SidebarConversationList({
   ref,
   showCompleted = true,
@@ -2712,7 +2733,15 @@ export function SidebarConversationList({
         return changed ? next : prev
       })
     }
-    const unsubWorkspace = useAppWorkspaceStore.subscribe(syncActiveSubtrees)
+    const unsubWorkspace = useAppWorkspaceStore.subscribe((state, prev) => {
+      if (
+        state.conversations === prev.conversations &&
+        state.parentByConversationId === prev.parentByConversationId
+      ) {
+        return
+      }
+      syncActiveSubtrees()
+    })
     const unsubUnchecked =
       useConversationUncheckedStore.subscribe(syncActiveSubtrees)
     return () => {
@@ -4398,6 +4427,7 @@ export function SidebarConversationList({
             <div className="flex-1 min-h-0 relative overflow-hidden">
               <ScrollArea
                 onViewportRef={handleViewportRef}
+                ignoreMutation={ignoreSidebarItemMutation}
                 className={cn(
                   "h-full min-h-0 px-1.5 pb-1.5",
                   "[overflow-anchor:none]",
@@ -4503,7 +4533,9 @@ export function SidebarConversationList({
                     onScroll={handleVirtuaScroll}
                   >
                     {(row: SidebarRow) => (
-                      <div key={rowKey(row)}>{renderRow(row)}</div>
+                      <div key={rowKey(row)} data-sidebar-virt-item="">
+                        {renderRow(row)}
+                      </div>
                     )}
                   </Virtualizer>
                 ) : (

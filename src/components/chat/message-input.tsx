@@ -713,9 +713,26 @@ export function MessageInput({
   }, [flushDraftSave])
 
   // Flush any pending debounced draft before React detaches child `editorRef`
-  // during unmount (layout cleanups on parent run prior to child ref detach).
+  // during unmount (layout cleanups on parent run prior to child ref detach),
+  // and immediately when the page hides or the mobile browser is backgrounded.
   useLayoutEffect(() => {
+    const flushNow = () => flushDraftSaveRef.current()
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") flushNow()
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", flushNow)
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange)
+    }
     return () => {
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pagehide", flushNow)
+      }
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange)
+      }
       flushDraftSaveRef.current()
       if (draftSaveTimerRef.current != null && typeof window !== "undefined") {
         window.clearTimeout(draftSaveTimerRef.current)
@@ -882,20 +899,21 @@ export function MessageInput({
     const raf = requestAnimationFrame(() => {
       const handle = editorRef.current
       if ("handBack" in payload) {
-        // Added after whatever the composer holds, never in its place. The
-        // restore's edits reach `handleComposerChange` like typing does, so
-        // the stored draft the send cleared is written again too.
+        // Added after whatever the composer holds, never in its place. If the
+        // editor is not ready yet, leave `injectContent` pending instead of
+        // consuming and dropping the handed-back draft. Write immediately so
+        // a lock/reload right after hand-back never loses it to the debounce.
         const editor = handle?.getEditor()
-        if (editor) {
-          hydrateFromBlocks(
-            editor,
-            payload.handBack,
-            knownInvocationsRef.current,
-            { append: true, focus: false }
-          )
-          setComposerEmpty(isComposerEmpty(editor))
-          handle?.focusProgrammatic("end")
-        }
+        if (!editor) return
+        hydrateFromBlocks(
+          editor,
+          payload.handBack,
+          knownInvocationsRef.current,
+          { append: true, focus: false }
+        )
+        setComposerEmpty(isComposerEmpty(editor))
+        writeDraftNow()
+        handle?.focusProgrammatic("end")
       } else if (handle) {
         if (payload.mode === "append") {
           // Land at the end of whatever is already drafted, separated by a blank
@@ -949,6 +967,7 @@ export function MessageInput({
     skillPrefix,
     onInjectConsumed,
     hydrateFromBlocks,
+    writeDraftNow,
   ])
 
   // Drafts extensions ask for (`requestComposerDraft`, plan deltas D51): only

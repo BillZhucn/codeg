@@ -139,14 +139,15 @@ const WS_LAGGED_CHANNEL: &str = "__lagged__";
 const WS_MAX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Bound every `socket.send(...)` so a half-open mobile / Tailscale TCP flow
-/// with a full send window cannot wedge `handle_ws_connection` indefinitely.
-const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// with a full send window cannot wedge `handle_ws_connection` indefinitely,
+/// while allowing large mid-turn snapshots over DERP/cellular links to flush.
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Periodic server-initiated WS Ping cadence and dead-peer silence ceiling.
 /// Keeps NAT / reverse-proxy / Tailscale idle mappings warm (<60 s) and tears
 /// down half-open sockets when a mobile browser suspends without sending FIN.
 const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
-const WS_SILENCE_LIMIT: Duration = Duration::from_secs(65);
+const WS_SILENCE_LIMIT: Duration = Duration::from_secs(90);
 
 async fn send_ws_frame(socket: &mut WebSocket, msg: Message) -> Result<(), &'static str> {
     match tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(msg)).await {
