@@ -470,6 +470,15 @@ struct TermHistoryMatch {
     at: DateTime<Utc>,
 }
 
+#[derive(Debug, FromQueryResult)]
+struct TermHistoryMatchWithBody {
+    doc_id: i32,
+    ref_id: i32,
+    part: String,
+    at: DateTime<Utc>,
+    body: String,
+}
+
 struct GroupedHistoryMatch {
     doc_id: i32,
     ref_id: i32,
@@ -487,32 +496,14 @@ fn base_turn_part(part: &str) -> &str {
     part
 }
 
-async fn query_tier1_term_matches(
-    conn: &sea_orm::DatabaseConnection,
-    term: &str,
+fn push_tier1_common_filters(
+    where_clause: &mut String,
+    values: &mut Vec<Value>,
     folder_ids: Option<&[i32]>,
     agent_type: Option<AgentType>,
     include_children: bool,
-) -> Vec<TermHistoryMatch> {
-    let mut values: Vec<Value> = Vec::new();
-    let (from_clause, mut where_clause) = if term.chars().count() >= 3 {
-        let expr = format!("\"{}\"", term.replace('"', "\"\""));
-        values.push(expr.into());
-        (
-            "FROM personal_agent_history_fts \
-             JOIN personal_agent_history_doc d ON d.id = personal_agent_history_fts.rowid \
-             JOIN conversation c ON c.id = d.ref_id",
-            "WHERE personal_agent_history_fts MATCH ?".to_string(),
-        )
-    } else {
-        values.push(escape_like_term(term).into());
-        (
-            "FROM personal_agent_history_doc d \
-             JOIN conversation c ON c.id = d.ref_id",
-            "WHERE d.body LIKE ? ESCAPE '\\'".to_string(),
-        )
-    };
-
+    restrict_ref_ids: Option<&[i32]>,
+) {
     where_clause.push_str(
         " AND d.source = 'session' \
           AND d.role != 'title' \
@@ -537,6 +528,140 @@ async fn query_tier1_term_matches(
         }
         where_clause.push(')');
     }
+    if let Some(ids) = restrict_ref_ids.filter(|ids| !ids.is_empty()) {
+        where_clause.push_str(" AND c.id IN (");
+        for (idx, id) in ids.iter().enumerate() {
+            if idx > 0 {
+                where_clause.push_str(", ");
+            }
+            where_clause.push('?');
+            values.push((*id).into());
+        }
+        where_clause.push(')');
+    }
+}
+
+async fn query_tier1_short_unicode_matches(
+    conn: &sea_orm::DatabaseConnection,
+    term: &str,
+    fresh_indexed_ids: &HashSet<i32>,
+    folder_ids: Option<&[i32]>,
+    agent_type: Option<AgentType>,
+    include_children: bool,
+    restrict_ref_ids: Option<&[i32]>,
+) -> Vec<TermHistoryMatch> {
+    const PAGE_SIZE: i64 = 500;
+    let needle = fold_term(term);
+    if needle.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut last_doc_id = 0i32;
+    loop {
+        let mut values: Vec<Value> = vec![last_doc_id.into()];
+        let mut where_clause = "WHERE d.id > ?".to_string();
+        push_tier1_common_filters(
+            &mut where_clause,
+            &mut values,
+            folder_ids,
+            agent_type,
+            include_children,
+            restrict_ref_ids,
+        );
+        values.push(PAGE_SIZE.into());
+        let sql = format!(
+            "SELECT d.id AS doc_id, d.ref_id, d.part, d.at, d.body \
+             FROM personal_agent_history_doc d \
+             JOIN conversation c ON c.id = d.ref_id \
+             {where_clause} \
+             ORDER BY d.id ASC \
+             LIMIT ?"
+        );
+        let page = TermHistoryMatchWithBody::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            sql,
+            values,
+        ))
+        .all(conn)
+        .await
+        .unwrap_or_default();
+        let fetched = page.len() as i64;
+        if fetched == 0 {
+            break;
+        }
+        for row in page {
+            last_doc_id = row.doc_id;
+            if !fresh_indexed_ids.contains(&row.ref_id) {
+                continue;
+            }
+            if FoldedText::new(&row.body).contains(&needle) {
+                out.push(TermHistoryMatch {
+                    doc_id: row.doc_id,
+                    ref_id: row.ref_id,
+                    part: row.part,
+                    at: row.at,
+                });
+            }
+        }
+        if fetched < PAGE_SIZE {
+            break;
+        }
+    }
+    out
+}
+
+async fn query_tier1_term_matches(
+    conn: &sea_orm::DatabaseConnection,
+    term: &str,
+    fresh_indexed_ids: &HashSet<i32>,
+    folder_ids: Option<&[i32]>,
+    agent_type: Option<AgentType>,
+    include_children: bool,
+    restrict_ref_ids: Option<&[i32]>,
+) -> Vec<TermHistoryMatch> {
+    if term.chars().count() < 3 && !term.is_ascii() {
+        // SQLite's default LIKE folds only ASCII case; match short non-ASCII
+        // terms with `FoldedText` in paged scans for parity with Tier 2.
+        return query_tier1_short_unicode_matches(
+            conn,
+            term,
+            fresh_indexed_ids,
+            folder_ids,
+            agent_type,
+            include_children,
+            restrict_ref_ids,
+        )
+        .await;
+    }
+
+    let mut values: Vec<Value> = Vec::new();
+    let (from_clause, mut where_clause) = if term.chars().count() >= 3 {
+        let expr = format!("\"{}\"", term.replace('"', "\"\""));
+        values.push(expr.into());
+        (
+            "FROM personal_agent_history_fts \
+             JOIN personal_agent_history_doc d ON d.id = personal_agent_history_fts.rowid \
+             JOIN conversation c ON c.id = d.ref_id",
+            "WHERE personal_agent_history_fts MATCH ?".to_string(),
+        )
+    } else {
+        values.push(escape_like_term(term).into());
+        (
+            "FROM personal_agent_history_doc d \
+             JOIN conversation c ON c.id = d.ref_id",
+            "WHERE d.body LIKE ? ESCAPE '\\'".to_string(),
+        )
+    };
+
+    push_tier1_common_filters(
+        &mut where_clause,
+        &mut values,
+        folder_ids,
+        agent_type,
+        include_children,
+        restrict_ref_ids,
+    );
 
     // No premature LIMIT so excluded conversations, other agent types, title
     // docs, or chatty conversations cannot crowd out eligible fresh-indexed
@@ -566,18 +691,39 @@ async fn query_tier1_matches(
         return Vec::new();
     }
 
-    // Query FTS-eligible terms (>= 3 chars) before short LIKE terms so rare
-    // indexed terms narrow the candidate set early.
+    // Order FTS-eligible terms (>= 3 chars) before ASCII short LIKE terms and
+    // short non-ASCII FoldedText scans so cheap indexed terms narrow first.
     let mut ordered_terms: Vec<&str> = terms.iter().map(String::as_str).collect();
-    ordered_terms.sort_by_key(|t| usize::from(t.chars().count() < 3));
+    ordered_terms.sort_by_key(|t| {
+        if t.chars().count() >= 3 {
+            0usize
+        } else if t.is_ascii() {
+            1usize
+        } else {
+            2usize
+        }
+    });
 
     // Map `ref_id -> (base_turn_part -> newest (at, doc_id))` across chunks of
     // the same turn so terms separated by >4,000 chars still match after
     // `personal_agent::history::split`.
     let mut matched: HashMap<i32, HashMap<String, (DateTime<Utc>, i32)>> = HashMap::new();
     for (idx, term) in ordered_terms.into_iter().enumerate() {
-        let rows =
-            query_tier1_term_matches(conn, term, folder_ids, agent_type, include_children).await;
+        let restrict_ids: Option<Vec<i32>> = if idx > 0 && matched.len() <= 500 {
+            Some(matched.keys().copied().collect())
+        } else {
+            None
+        };
+        let rows = query_tier1_term_matches(
+            conn,
+            term,
+            fresh_indexed_ids,
+            folder_ids,
+            agent_type,
+            include_children,
+            restrict_ids.as_deref(),
+        )
+        .await;
         if idx == 0 {
             for row in rows {
                 if !fresh_indexed_ids.contains(&row.ref_id) {
@@ -1578,5 +1724,68 @@ mod tests {
         assert_eq!(res.hits[0].conversation.id, same_turn.id);
         assert_eq!(res.hits[0].match_count, 1);
         assert!(res.hits[0].excerpt.contains("\u{2}betachunk\u{3}"));
+    }
+
+    #[tokio::test]
+    async fn tier1_matches_short_unicode_terms_case_insensitively() {
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let folder = folder_service::add_folder(conn, "/tmp/search-unicode")
+            .await
+            .unwrap();
+        let conv = conversation_service::create(
+            conn,
+            folder.id,
+            AgentType::Codex,
+            Some("German notes".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        replace_session(
+            conn,
+            conv.id,
+            conv.updated_at,
+            vec![NewDoc {
+                source: SESSION,
+                ref_id: conv.id,
+                part: "0:t0".into(),
+                role: "assistant",
+                bot_id: None,
+                peer_bot_id: None,
+                folder_id: Some(folder.id),
+                agent_type: Some("codex".into()),
+                title: Some("German notes".into()),
+                body: "Go Ölwechsel geplant für morgen".into(),
+                weight: 1,
+                at: conv.updated_at,
+                row_id: None,
+                conversation_id: Some(conv.id),
+            }],
+        )
+        .await
+        .unwrap();
+
+        for query in ["öl", "morgen öl", "go öl"] {
+            let res = search_conversation_contents_core(
+                conn,
+                SearchConversationContentsOptions {
+                    query: query.into(),
+                    folder_ids: Some(vec![folder.id]),
+                    include_children: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.hits.len(), 1, "expected hit for query {query:?}");
+            assert_eq!(res.hits[0].conversation.id, conv.id);
+            assert!(
+                res.hits[0].excerpt.contains("\u{2}Öl\u{3}"),
+                "expected highlighted Öl in excerpt for {query:?}, got {:?}",
+                res.hits[0].excerpt
+            );
+        }
     }
 }
