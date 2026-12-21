@@ -536,4 +536,33 @@ describe("useMessageQueue localStorage persistence", () => {
     expect(reloadedB.result.current.queue).toEqual([])
     reloadedB.unmount()
   })
+
+  it("renews ownership lease while queued messages wait behind a long turn", () => {
+    vi.useFakeTimers()
+    try {
+      const storageKey = trackStorage("conv:long-turn")
+      const keyA = ownerKey(storageKey, "win-a")
+
+      setWindowOwner("win-a")
+      const winA = renderHook(() => useMessageQueue({ storageKey }))
+      act(() => {
+        winA.result.current.enqueue(draft("waiting behind long turn"), null)
+      })
+      expect(window.localStorage.getItem(keyA)).not.toBeNull()
+
+      // Advance past the 5-minute lease while win-a stays mounted and active.
+      act(() => {
+        vi.advanceTimersByTime(6 * 60_000)
+      })
+
+      setWindowOwner("win-b")
+      const winB = renderHook(() => useMessageQueue({ storageKey }))
+      expect(winB.result.current.queue).toEqual([])
+      expect(window.localStorage.getItem(keyA)).not.toBeNull()
+      winB.unmount()
+      winA.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

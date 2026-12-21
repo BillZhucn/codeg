@@ -18,7 +18,8 @@ const retainedEditingItemIds = new Map<string, string>()
 
 const QUEUE_STORAGE_PREFIX = "codeg:message-queue:v1:"
 const QUEUE_OWNER_SESSION_KEY = "codeg:message-queue:owner-id"
-const QUEUE_OWNER_LEASE_MS = 60_000
+const QUEUE_OWNER_LEASE_MS = 5 * 60_000
+const QUEUE_OWNER_RENEW_INTERVAL_MS = 60_000
 
 let fallbackWindowOwnerId: string | null = null
 
@@ -428,9 +429,19 @@ export function useMessageQueue(
     return ownerIdRef.current
   }, [])
   const [queue, setQueue] = useState<QueuedMessage[]>(() => {
-    const retained = retainKey ? retainedQueues.get(retainKey) : undefined
-    if (retained) return retained
     const ownerId = getWindowQueueOwnerId()
+    const retained = retainKey ? retainedQueues.get(retainKey) : undefined
+    if (retained) {
+      if (storageKey && typeof window !== "undefined") {
+        const myKey = ownerQueueStorageKey(storageKey, ownerId)
+        if (window.localStorage.getItem(myKey) === null) {
+          retainedQueues.delete(retainKey!)
+          return []
+        }
+        writePersistedQueue(storageKey, retained, ownerId)
+      }
+      return retained
+    }
     return readAndClaimPersistedQueue(storageKey, ownerId)
   })
   const [editingItemId, setEditingItemId] = useState<string | null>(() => {
@@ -544,7 +555,8 @@ export function useMessageQueue(
       }
       const myOwnerId = getOwnerId()
       const myKey = ownerQueueStorageKey(storageKeyRef.current, myOwnerId)
-      if (window.localStorage.getItem(myKey) === null) return
+      const record = parsePersistedRecord(window.localStorage.getItem(myKey))
+      if (!record || record.ownerId !== myOwnerId) return
       writePersistedQueue(storageKeyRef.current, queueRef.current, myOwnerId)
     }
     window.addEventListener("storage", handleStorage)
@@ -558,6 +570,21 @@ export function useMessageQueue(
       document.removeEventListener("visibilitychange", handleVisibilityChange)
     }
   }, [storageKey, getOwnerId])
+  const hasQueuedItems = queue.length > 0
+  useEffect(() => {
+    if (!storageKey || !hasQueuedItems || typeof window === "undefined") return
+    const timer = window.setInterval(() => {
+      if (!storageKeyRef.current || queueRef.current.length === 0) return
+      const myOwnerId = getOwnerId()
+      const myKey = ownerQueueStorageKey(storageKeyRef.current, myOwnerId)
+      const record = parsePersistedRecord(window.localStorage.getItem(myKey))
+      if (!record || record.ownerId !== myOwnerId) return
+      writePersistedQueue(storageKeyRef.current, queueRef.current, myOwnerId)
+    }, QUEUE_OWNER_RENEW_INTERVAL_MS)
+    return () => {
+      window.clearInterval(timer)
+    }
+  }, [storageKey, hasQueuedItems, getOwnerId])
   useEffect(() => {
     const key = retainKeyRef.current
     return () => {
