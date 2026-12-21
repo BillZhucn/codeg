@@ -861,6 +861,52 @@ describe("adaptMessageTurn codex memory citations", () => {
     ])
   })
 
+  it("preserves citations in indented code blocks", () => {
+    const indentedBody = sampleBlock
+      .split("\n")
+      .map((line) => `    ${line}`)
+      .join("\n")
+    const indented = `Example:\n\n${indentedBody}`
+    expect(wrap(indented).content).toEqual([{ type: "text", text: indented }])
+    expect(wrap(`${indented}\n\n${sampleBlock}`).content).toEqual([
+      { type: "text", text: indented },
+    ])
+
+    const bqIndented =
+      "Example:\n\n>     <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(bqIndented).content).toEqual([
+      { type: "text", text: bqIndented },
+    ])
+
+    const listIndented =
+      "- Example:\n\n      <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(listIndented).content).toEqual([
+      { type: "text", text: listIndented },
+    ])
+
+    const afterHeading =
+      "# Example\n    <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(afterHeading).content).toEqual([
+      { type: "text", text: afterHeading },
+    ])
+
+    const listMarkerIndented =
+      "-     <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(listMarkerIndented).content).toEqual([
+      { type: "text", text: listMarkerIndented },
+    ])
+
+    const quotedAfterBlank =
+      "Example:\n\n    > <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(quotedAfterBlank).content).toEqual([
+      { type: "text", text: quotedAfterBlank },
+    ])
+
+    expect(
+      wrap("Paragraph\n    <oai-mem-citation>real</oai-mem-citation>").content
+    ).toEqual([{ type: "text", text: "Paragraph" }])
+  })
+
   it("preserves citations inside nested blockquote and list fences", () => {
     const quotedBody = sampleBlock
       .split("\n")

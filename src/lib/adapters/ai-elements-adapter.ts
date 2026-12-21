@@ -614,6 +614,47 @@ function parseListMarker(cursor: LineCursor): number | null {
   return indent + markerWidth + 1
 }
 
+function hasFourSpaceIndent(cursor: LineCursor): boolean {
+  const probe = cloneCursor(cursor)
+  return consumeSpaces(probe, 4) === 4
+}
+
+function isAtxHeading(cursor: LineCursor): boolean {
+  const probe = cloneCursor(cursor)
+  consumeSpaces(probe, 3)
+  const start = probe.idx
+  let pos = start
+  while (pos < probe.line.length && probe.line[pos] === "#") {
+    pos += 1
+  }
+  const hashes = pos - start
+  return (
+    hashes >= 1 &&
+    hashes <= 6 &&
+    (pos === probe.line.length ||
+      probe.line[pos] === " " ||
+      probe.line[pos] === "\t")
+  )
+}
+
+function isThematicBreak(cursor: LineCursor): boolean {
+  const probe = cloneCursor(cursor)
+  consumeSpaces(probe, 3)
+  if (peekIsSpace(probe)) return false
+  const marker = peekChar(probe)
+  if (marker !== "-" && marker !== "_" && marker !== "*") return false
+  let count = 0
+  for (let i = probe.idx; i < probe.line.length; i += 1) {
+    const ch = probe.line[i]
+    if (ch === marker) {
+      count += 1
+    } else if (ch !== " " && ch !== "\t") {
+      return false
+    }
+  }
+  return count >= 3
+}
+
 function parseFenceMarker(
   cursor: LineCursor
 ): { char: string; length: number; rest: string } | null {
@@ -643,8 +684,8 @@ function parseFenceMarker(
 
 /**
  * The spans of `text` that markdown renders as literal code: fenced blocks
- * (including fences nested inside blockquotes and list items) and inline code
- * spans.
+ * (including fences nested inside blockquotes and list items), indented code
+ * blocks, and inline code spans.
  *
  * `<proposed_plan>` is matched as a bare substring, so an assistant that merely
  * *writes about* the tag hits the same detector codex's real plans do — and any
@@ -666,6 +707,7 @@ function markdownCodeSpans(text: string): TextRange[] {
     start: number
     depth: number
   } | null = null
+  let inParagraph = false
   let lineStart = 0
   let prevLineEnd = 0
 
@@ -699,8 +741,9 @@ function markdownCodeSpans(text: string): TextRange[] {
       spans.push([fence.start, prevLineEnd])
       fence = null
     }
-    if (!fence) {
+    if (!fence && matched < containers.length) {
       containers.length = matched
+      inParagraph = false
     }
 
     if (fence) {
@@ -715,29 +758,49 @@ function markdownCodeSpans(text: string): TextRange[] {
       ) {
         spans.push([fence.start, lineEnd])
         fence = null
+        inParagraph = false
       }
+    } else if (isCursorBlank(cursor)) {
+      inParagraph = false
     } else {
-      while (!isCursorBlank(cursor)) {
+      for (;;) {
+        if (!inParagraph && hasFourSpaceIndent(cursor)) break
         if (consumeBlockquote(cursor)) {
           containers.push({ kind: "blockquote" })
+          inParagraph = false
         } else {
           const needed = parseListMarker(cursor)
           if (needed === null) break
           containers.push({ kind: "list", indent: needed })
+          inParagraph = false
         }
       }
       const beforeFence = cloneCursor(cursor)
-      const marker = parseFenceMarker(cursor)
-      if (marker && (marker.char === "~" || !marker.rest.includes("`"))) {
-        fence = {
-          char: marker.char,
-          length: marker.length,
-          start: lineStart,
-          depth: containers.length,
-        }
+      if (isCursorBlank(cursor)) {
+        inParagraph = false
+      } else if (!inParagraph && hasFourSpaceIndent(cursor)) {
+        spans.push([lineStart, lineEnd])
+        inParagraph = false
       } else {
-        Object.assign(cursor, beforeFence)
-        collectInlineCodeSpans(text, lineStart + cursor.idx, contentEnd, spans)
+        const marker = parseFenceMarker(cursor)
+        if (marker && (marker.char === "~" || !marker.rest.includes("`"))) {
+          fence = {
+            char: marker.char,
+            length: marker.length,
+            start: lineStart,
+            depth: containers.length,
+          }
+          inParagraph = false
+        } else {
+          Object.assign(cursor, beforeFence)
+          collectInlineCodeSpans(
+            text,
+            lineStart + cursor.idx,
+            contentEnd,
+            spans
+          )
+          inParagraph = !isAtxHeading(cursor) && !isThematicBreak(cursor)
+        }
       }
     }
 

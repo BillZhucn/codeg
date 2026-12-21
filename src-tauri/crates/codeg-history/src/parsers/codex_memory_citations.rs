@@ -9,7 +9,8 @@
 //!
 //! This helper preserves:
 //! - quoted mentions inside Markdown fenced code blocks (including fences
-//!   nested inside blockquotes and list items) and inline code spans,
+//!   nested inside blockquotes and list items), indented code blocks, and
+//!   inline code spans,
 //! - unclosed bare prose mentions (only truncated structured citation blocks
 //!   starting with `<citation_entries>` or `<rollout_ids>` consume to EOF),
 //! - and all surrounding bytes (except absorbing one line-ending seam when a
@@ -268,6 +269,44 @@ impl<'a> LineCursor<'a> {
         }
     }
 
+    fn has_four_space_indent(&self) -> bool {
+        let mut probe = *self;
+        probe.consume_spaces(4) == 4
+    }
+
+    fn is_atx_heading(&self) -> bool {
+        let mut probe = *self;
+        probe.consume_spaces(3);
+        let bytes = probe.line.as_bytes();
+        let start = probe.idx;
+        let mut pos = start;
+        while bytes.get(pos) == Some(&b'#') {
+            pos += 1;
+        }
+        let hashes = pos - start;
+        (1..=6).contains(&hashes) && matches!(bytes.get(pos), None | Some(b' ' | b'\t'))
+    }
+
+    fn is_thematic_break(&self) -> bool {
+        let mut probe = *self;
+        probe.consume_spaces(3);
+        if probe.peek_is_space() {
+            return false;
+        }
+        let Some(marker) = probe.peek_byte().filter(|b| matches!(b, b'-' | b'_' | b'*')) else {
+            return false;
+        };
+        let mut count = 0;
+        for &b in &probe.line.as_bytes()[probe.idx..] {
+            if b == marker {
+                count += 1;
+            } else if b != b' ' && b != b'\t' {
+                return false;
+            }
+        }
+        count >= 3
+    }
+
     fn parse_fence_marker(&mut self) -> Option<(u8, usize, &'a str)> {
         let saved = *self;
         self.consume_spaces(3);
@@ -296,13 +335,15 @@ impl<'a> LineCursor<'a> {
 }
 
 /// Byte spans of Markdown fenced code blocks (including fences nested inside
-/// blockquotes and list items) and single-line inline backtick code spans.
-/// All delimiters are ASCII, so every boundary is UTF-8 valid.
+/// blockquotes and list items), indented code blocks, and single-line inline
+/// backtick code spans. All delimiters are ASCII, so every boundary is UTF-8
+/// valid.
 fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
     let mut containers: Vec<Container> = Vec::new();
     let mut fence: Option<(u8, usize, usize, usize)> = None;
+    let mut in_paragraph = false;
     let mut line_start = 0;
     let mut prev_line_end = 0;
 
@@ -334,8 +375,9 @@ fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
             spans.push((fence_start, prev_line_end));
             fence = None;
         }
-        if fence.is_none() {
+        if fence.is_none() && matched < containers.len() {
             containers.truncate(matched);
+            in_paragraph = false;
         }
 
         if let Some((fence_char, fence_len, fence_start, _)) = fence {
@@ -344,26 +386,41 @@ fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
             }) {
                 spans.push((fence_start, line_end));
                 fence = None;
+                in_paragraph = false;
             }
+        } else if cursor.is_blank() {
+            in_paragraph = false;
         } else {
-            while !cursor.is_blank() {
+            loop {
+                if !in_paragraph && cursor.has_four_space_indent() {
+                    break;
+                }
                 if cursor.consume_blockquote() {
                     containers.push(Container::Blockquote);
+                    in_paragraph = false;
                 } else if let Some(needed) = cursor.parse_list_marker() {
                     containers.push(Container::ListItem(needed));
+                    in_paragraph = false;
                 } else {
                     break;
                 }
             }
             let before_fence = cursor;
-            if let Some((ch, run_len, _)) = cursor
+            if cursor.is_blank() {
+                in_paragraph = false;
+            } else if !in_paragraph && cursor.has_four_space_indent() {
+                spans.push((line_start, line_end));
+                in_paragraph = false;
+            } else if let Some((ch, run_len, _)) = cursor
                 .parse_fence_marker()
                 .filter(|&(ch, _, rest)| ch == b'~' || !rest.as_bytes().contains(&b'`'))
             {
                 fence = Some((ch, run_len, line_start, containers.len()));
+                in_paragraph = false;
             } else {
                 cursor = before_fence;
                 collect_inline_code_spans(bytes, line_start + cursor.idx, content_end, &mut spans);
+                in_paragraph = !cursor.is_atx_heading() && !cursor.is_thematic_break();
             }
         }
 
@@ -553,6 +610,48 @@ MEMORY.md:179-181|note=[prior web transport customizations and Tailscale context
                 .join("\n")
         );
         assert_eq!(strip_memory_citations(&nested_bq_list), expected_nested);
+    }
+
+    #[test]
+    fn preserves_citations_in_indented_code_blocks() {
+        let indented = format!(
+            "Example:\n\n{}",
+            SAMPLE_BLOCK
+                .lines()
+                .map(|line| format!("    {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(matches!(strip_memory_citations(&indented), Cow::Borrowed(_)));
+        assert_eq!(
+            strip_memory_citations(&format!("{indented}\n\n{SAMPLE_BLOCK}")),
+            indented
+        );
+
+        let bq_indented = "Example:\n\n>     <oai-mem-citation>quoted</oai-mem-citation>";
+        assert!(matches!(strip_memory_citations(bq_indented), Cow::Borrowed(_)));
+
+        let list_indented =
+            "- Example:\n\n      <oai-mem-citation>quoted</oai-mem-citation>";
+        assert!(matches!(strip_memory_citations(list_indented), Cow::Borrowed(_)));
+
+        let after_heading =
+            "# Example\n    <oai-mem-citation>quoted</oai-mem-citation>";
+        assert!(matches!(strip_memory_citations(after_heading), Cow::Borrowed(_)));
+
+        let list_marker_indented = "-     <oai-mem-citation>quoted</oai-mem-citation>";
+        assert!(matches!(
+            strip_memory_citations(list_marker_indented),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            strip_memory_citations("Example:\n\n    > <oai-mem-citation>quoted</oai-mem-citation>"),
+            "Example:\n\n    > <oai-mem-citation>quoted</oai-mem-citation>"
+        );
+        assert_eq!(
+            strip_memory_citations("Paragraph\n    <oai-mem-citation>real</oai-mem-citation>"),
+            "Paragraph"
+        );
     }
 
     #[test]
