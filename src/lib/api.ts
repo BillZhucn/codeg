@@ -5362,10 +5362,16 @@ export async function usageLimitsCodexResetStatus(
 
 // Model fingerprint (lm.ikale.io / lmfpd)
 
+const MODEL_FINGERPRINT_BANK_TIMEOUT_MS = 5 * 60_000
+
 export async function modelFingerprintBankStatus(
   refresh = false
 ): Promise<FingerprintBankStatus> {
-  return getTransport().call("model_fingerprint_bank_status", { refresh })
+  return getTransport().call(
+    "model_fingerprint_bank_status",
+    { refresh },
+    { timeoutMs: MODEL_FINGERPRINT_BANK_TIMEOUT_MS }
+  )
 }
 
 export async function modelFingerprintGenerateChallenges(
@@ -5444,7 +5450,11 @@ export async function modelFingerprintAnalyze(
   outputs: FingerprintOutput[],
   strict = false
 ): Promise<FingerprintAnalysis> {
-  return getTransport().call("model_fingerprint_analyze", { outputs, strict })
+  return getTransport().call(
+    "model_fingerprint_analyze",
+    { outputs, strict },
+    { timeoutMs: MODEL_FINGERPRINT_BANK_TIMEOUT_MS }
+  )
 }
 
 // Automations

@@ -8,7 +8,11 @@ vi.mock("@/lib/transport", () => ({
   }),
 }))
 
-import { modelFingerprintDetect } from "@/lib/api"
+import {
+  modelFingerprintAnalyze,
+  modelFingerprintBankStatus,
+  modelFingerprintDetect,
+} from "@/lib/api"
 
 describe("modelFingerprintDetect", () => {
   beforeEach(() => {
@@ -106,5 +110,23 @@ describe("modelFingerprintDetect", () => {
     ).rejects.toEqual(err)
 
     expect(callMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("uses a 5-minute transport timeout for bank status and manual analysis", async () => {
+    callMock.mockResolvedValueOnce({ ready: true })
+    await modelFingerprintBankStatus(true)
+    expect(callMock).toHaveBeenCalledWith(
+      "model_fingerprint_bank_status",
+      { refresh: true },
+      { timeoutMs: 300_000 }
+    )
+
+    callMock.mockResolvedValueOnce({ decision: "scored" })
+    await modelFingerprintAnalyze([{ text: "1, 2", expectedCount: 2 }], false)
+    expect(callMock).toHaveBeenLastCalledWith(
+      "model_fingerprint_analyze",
+      { outputs: [{ text: "1, 2", expectedCount: 2 }], strict: false },
+      { timeoutMs: 300_000 }
+    )
   })
 })
