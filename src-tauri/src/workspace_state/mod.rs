@@ -19,15 +19,18 @@ use crate::web::event_bridge::{emit_event, EventEmitter};
 
 pub const WORKSPACE_STATE_PROTOCOL_VERSION: u16 = 1;
 
-const WATCH_IGNORED_DIRS: &[&str] = &[
-    "__pycache__",
+const WATCH_IGNORED_DIRS: &[&str] = &["__pycache__"];
+/// Heavy dependency/cache directories whose descendants should not trigger
+/// expensive tree/git/search rescans, while still emitting bounded
+/// `changed_paths` notifications for open editor tabs.
+const WATCH_HEAVY_SCAN_EXCLUDED_DIRS: &[&str] = &[
     "node_modules",
-    "target",
     ".next",
     ".turbo",
     ".cache",
     ".venv",
 ];
+const WATCH_MAX_HEAVY_CHANGED_PATHS: usize = 256;
 const WATCH_DEBOUNCE_MS: u64 = 300;
 const WATCH_MAX_BATCH_WINDOW_MS: u64 = 1_500;
 const WATCH_MAX_CHANGED_PATHS: usize = 2_000;
@@ -297,22 +300,42 @@ struct WatchEventBatch {
     // Subset created, removed or renamed (anything but a content/metadata
     // change), for workspace file search.
     structural_paths: HashSet<String>,
+    // Descendants under heavy dependency/cache/build dirs: emitted for open
+    // editor tabs, but excluded from tree/git/search rescans.
+    heavy_changed_paths: HashSet<String>,
+    heavy_roots: HashSet<String>,
+    heavy_overflowed: bool,
     has_create: bool,
     has_remove: bool,
     overflowed: bool,
 }
 
 impl WatchEventBatch {
+    fn mark_overflowed(&mut self) {
+        self.overflowed = true;
+        self.changed_paths.clear();
+        self.structural_paths.clear();
+        self.heavy_changed_paths.clear();
+        self.heavy_roots.clear();
+        self.heavy_overflowed = false;
+    }
+
     fn clear(&mut self) {
         self.changed_paths.clear();
         self.structural_paths.clear();
+        self.heavy_changed_paths.clear();
+        self.heavy_roots.clear();
+        self.heavy_overflowed = false;
         self.has_create = false;
         self.has_remove = false;
         self.overflowed = false;
     }
 
     fn is_empty(&self) -> bool {
-        !self.overflowed && self.changed_paths.is_empty()
+        !self.overflowed
+            && self.changed_paths.is_empty()
+            && self.heavy_changed_paths.is_empty()
+            && self.heavy_roots.is_empty()
     }
 
     fn ingest_event(
@@ -325,9 +348,7 @@ impl WatchEventBatch {
         // must-scan-subdirs): notify reports that as a successful event with
         // the rescan flag, usually of kind `Other`, so check before filtering.
         if event.need_rescan() {
-            self.overflowed = true;
-            self.changed_paths.clear();
-            self.structural_paths.clear();
+            self.mark_overflowed();
             return;
         }
 
@@ -343,26 +364,45 @@ impl WatchEventBatch {
             event.kind,
             EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
         );
-        let mut has_relevant_path = false;
+        let mut has_normal_path = false;
         for path in event.paths {
             let Some(relative) = classify_watch_path(&path, root_canonical, git_watch_dirs) else {
                 continue;
             };
 
+            let heavy_root = if is_git_metadata_rel_path(&relative) {
+                None
+            } else {
+                heavy_scan_excluded_root(Path::new(&relative), root_canonical)
+            };
+            if let Some(heavy_root) = heavy_root {
+                self.heavy_roots.insert(heavy_root);
+                if self.heavy_roots.len() > WATCH_MAX_CHANGED_PATHS {
+                    self.mark_overflowed();
+                    break;
+                }
+                if !self.heavy_overflowed {
+                    self.heavy_changed_paths.insert(relative);
+                    if self.heavy_changed_paths.len() > WATCH_MAX_HEAVY_CHANGED_PATHS {
+                        self.heavy_overflowed = true;
+                        self.heavy_changed_paths.clear();
+                    }
+                }
+                continue;
+            }
+
             if structural {
                 self.structural_paths.insert(relative.clone());
             }
             self.changed_paths.insert(relative);
-            has_relevant_path = true;
+            has_normal_path = true;
             if self.changed_paths.len() > WATCH_MAX_CHANGED_PATHS {
-                self.overflowed = true;
-                self.changed_paths.clear();
-                self.structural_paths.clear();
+                self.mark_overflowed();
                 break;
             }
         }
 
-        if !has_relevant_path {
+        if !has_normal_path {
             return;
         }
 
@@ -647,6 +687,49 @@ fn is_ignored_watch_path(path: &Path, root: &Path) -> bool {
             .iter()
             .any(|ignored| *ignored == component_name.as_ref())
     })
+}
+
+fn is_build_target_dir(parent_abs: &Path, target_abs: &Path) -> bool {
+    target_abs.join("CACHEDIR.TAG").is_file()
+        || parent_abs.join("Cargo.toml").is_file()
+        || parent_abs.join("pom.xml").is_file()
+        || parent_abs.join("build.sbt").is_file()
+}
+
+fn heavy_scan_excluded_root(relative: &Path, root_canonical: &Path) -> Option<String> {
+    let mut prefix = PathBuf::new();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        // Only descendants strictly inside a heavy directory are scan-excluded;
+        // creating or deleting the directory entry itself stays normal so the
+        // depth-2 tree reflects it.
+        if components.peek().is_none() {
+            break;
+        }
+        let component_name = name.to_string_lossy();
+        let name_str = component_name.as_ref();
+        if WATCH_HEAVY_SCAN_EXCLUDED_DIRS.contains(&name_str) {
+            prefix.push(name);
+            return Some(normalize_slash_path(&prefix));
+        }
+        if name_str == "target" {
+            let parent_abs = if prefix.as_os_str().is_empty() {
+                root_canonical.to_path_buf()
+            } else {
+                root_canonical.join(&prefix)
+            };
+            prefix.push(name);
+            if is_build_target_dir(&parent_abs, &root_canonical.join(&prefix)) {
+                return Some(normalize_slash_path(&prefix));
+            }
+            continue;
+        }
+        prefix.push(name);
+    }
+    None
 }
 
 /// A directory outside the working tree that holds git metadata for a linked
@@ -938,19 +1021,38 @@ async fn flush_watch_batch(
         return;
     }
 
-    crate::commands::workspace_file_search::watch_changed(
-        root_canonical,
-        &batch.changed_paths,
-        &batch.structural_paths,
-        batch.overflowed,
-    );
+    if batch.overflowed || !batch.changed_paths.is_empty() {
+        crate::commands::workspace_file_search::watch_changed(
+            root_canonical,
+            &batch.changed_paths,
+            &batch.structural_paths,
+            batch.overflowed,
+        );
+    }
 
     let event_kind_hint = batch.kind(root_canonical);
-    let changed_paths = if batch.overflowed {
+    let normal_changed_paths = if batch.overflowed {
         Vec::new()
     } else {
         let mut paths = batch.changed_paths.iter().cloned().collect::<Vec<_>>();
         paths.sort();
+        paths
+    };
+    let event_changed_paths = if batch.overflowed {
+        Vec::new()
+    } else {
+        let heavy_paths = if batch.heavy_overflowed {
+            &batch.heavy_roots
+        } else {
+            &batch.heavy_changed_paths
+        };
+        let mut paths: Vec<String> = normal_changed_paths
+            .iter()
+            .chain(heavy_paths.iter())
+            .cloned()
+            .collect();
+        paths.sort();
+        paths.dedup();
         paths
     };
 
@@ -962,12 +1064,15 @@ async fn flush_watch_batch(
     // mid-stream upgrades the very next batch.
     let wants_tree_git = full_subscribers.load(Ordering::Acquire) > 0;
 
-    let should_refresh_tree =
-        wants_tree_git && (batch.overflowed || event_kind_hint != "modify");
+    let should_refresh_tree = wants_tree_git
+        && (batch.overflowed
+            || (!normal_changed_paths.is_empty() && event_kind_hint != "modify"));
     let is_git = wants_tree_git && is_git_repo(root_canonical);
     let should_refresh_git = is_git
         && (batch.overflowed
-            || should_refresh_git_status_for_paths(root_display, &changed_paths).await);
+            || (!normal_changed_paths.is_empty()
+                && should_refresh_git_status_for_paths(root_display, &normal_changed_paths)
+                    .await));
 
     let mut payload = Vec::new();
     let mut refreshed_tree: Option<Vec<FileTreeNode>> = None;
@@ -1051,7 +1156,7 @@ async fn flush_watch_batch(
         // lazy-loaded overrides and reconcile open file tabs. An overflowed
         // batch must also get through with EMPTY changed_paths — consumers
         // treat that as "cannot enumerate, sweep everything".
-        if payload.is_empty() && (!changed_paths.is_empty() || batch.overflowed) {
+        if payload.is_empty() && (!event_changed_paths.is_empty() || batch.overflowed) {
             payload.push(WorkspaceDelta::Meta {
                 reason: "fs_events".to_string(),
             });
@@ -1075,7 +1180,7 @@ async fn flush_watch_batch(
             "meta".to_string()
         };
 
-        guard.append_event(kind, payload, git_presence_changed, changed_paths)
+        guard.append_event(kind, payload, git_presence_changed, event_changed_paths)
     };
 
     emit_event(emitter, "folder://workspace-state-event", event);
@@ -2517,24 +2622,105 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn heavy_dir_descendants_skip_tree_and_git_scans_but_emit_changed_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).expect("mkdir node_modules");
+        std::fs::write(root.join("node_modules/pkg/index.js"), b"x").expect("write nm");
+        std::fs::create_dir_all(root.join("src-tauri/target/debug")).expect("mkdir target");
+        std::fs::write(root.join("src-tauri/Cargo.toml"), b"[package]\n").expect("write cargo");
+        std::fs::write(root.join("src-tauri/target/debug/out.log"), b"y").expect("write out");
+        std::fs::create_dir_all(root.join("src/target")).expect("mkdir src target");
+        std::fs::write(root.join("src/target/app.ts"), b"z").expect("write app");
+
+        assert!(is_ignored_watch_path(&root.join("__pycache__/mod.pyc"), root));
+        assert!(!is_ignored_watch_path(
+            &root.join("node_modules/pkg/index.js"),
+            root
+        ));
+
+        let create_event = |rel: &str| {
+            notify::Event::new(EventKind::Create(notify::event::CreateKind::File))
+                .add_path(root.join(rel))
+        };
+
+        let mut heavy_batch = WatchEventBatch::default();
+        heavy_batch.ingest_event(root, &[], create_event("node_modules/pkg/index.js"));
+        heavy_batch.ingest_event(root, &[], create_event("src-tauri/target/debug/out.log"));
+        assert!(heavy_batch.changed_paths.is_empty());
+        assert!(heavy_batch.structural_paths.is_empty());
+        assert!(!heavy_batch.has_create);
+
+        let root_display = root.to_string_lossy().to_string();
+        let state = Arc::new(Mutex::new(WorkspaceStateCore::new(
+            root_display.clone(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        )));
+        let full_subscribers = AtomicUsize::new(1);
+        flush_watch_batch(
+            &state,
+            &test_emitter(),
+            &root_display,
+            root,
+            &full_subscribers,
+            &heavy_batch,
+        )
+        .await;
+
+        let guard = state.lock().expect("state lock");
+        assert!(
+            guard.tree_snapshot.is_empty(),
+            "heavy-dir descendants must not trigger a tree scan"
+        );
+        let event = guard.recent_events.back().expect("recent event");
+        assert_eq!(event.kind, "meta");
+        assert_eq!(
+            event.changed_paths,
+            vec![
+                "node_modules/pkg/index.js".to_string(),
+                "src-tauri/target/debug/out.log".to_string(),
+            ]
+        );
+        drop(guard);
+
+        let mut normal_batch = WatchEventBatch::default();
+        normal_batch.ingest_event(root, &[], create_event("src/target/app.ts"));
+        normal_batch.ingest_event(
+            root,
+            &[],
+            notify::Event::new(EventKind::Create(notify::event::CreateKind::Folder))
+                .add_path(root.join("node_modules")),
+        );
+        assert!(normal_batch.heavy_changed_paths.is_empty());
+        assert!(normal_batch.has_create);
+        assert!(normal_batch.changed_paths.contains("src/target/app.ts"));
+        assert!(normal_batch.changed_paths.contains("node_modules"));
+    }
+
     #[test]
-    fn watch_ignores_heavy_build_and_dependency_dirs() {
-        let root = Path::new("/repo");
-        for rel in [
-            "node_modules/pkg/index.js",
-            "web/node_modules/a/b.js",
-            "src-tauri/target/debug/codeg",
-            ".next/static/chunks/app.js",
-            ".turbo/cache/hash",
-            ".cache/tool/entry",
-            ".venv/lib/site-packages/foo.py",
-            "__pycache__/mod.cpython-312.pyc",
-        ] {
-            assert!(
-                is_ignored_watch_path(&root.join(rel), root),
-                "expected {rel} to be ignored"
+    fn heavy_dir_burst_collapses_to_heavy_roots_without_overflowing_batch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).expect("mkdir node_modules");
+
+        let mut batch = WatchEventBatch::default();
+        for i in 0..(WATCH_MAX_HEAVY_CHANGED_PATHS + 10) {
+            batch.ingest_event(
+                root,
+                &[],
+                notify::Event::new(EventKind::Create(notify::event::CreateKind::File))
+                    .add_path(root.join(format!("node_modules/pkg/f{i}.js"))),
             );
         }
-        assert!(!is_ignored_watch_path(&root.join("src/main.rs"), root));
+
+        assert!(!batch.overflowed);
+        assert!(batch.heavy_overflowed);
+        assert!(batch.heavy_changed_paths.is_empty());
+        assert!(batch.changed_paths.is_empty());
+        assert!(!batch.has_create);
+        assert!(batch.heavy_roots.contains("node_modules"));
     }
 }
