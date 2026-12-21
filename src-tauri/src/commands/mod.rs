@@ -94,6 +94,7 @@ pub use codeg_acp::commands::mcp;
 /// writer of those files takes.
 pub use codeg_acp::commands::mcp_engine;
 pub mod mcp_service;
+pub mod model_fingerprint;
 pub use codeg_acp::commands::model_provider;
 pub use codeg_harness::commands::office_tools;
 pub use codeg_core::commands::officecli;

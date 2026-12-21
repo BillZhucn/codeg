@@ -5986,6 +5986,198 @@ export interface UsageLimitsSnapshot {
   agents: AgentUsageRow[]
 }
 
+export interface UsageHistoryWindowPoint {
+  id: string
+  kind: UsageWindowKind
+  used_percent: number
+  resets_at: string | null
+  duration_mins: number | null
+}
+
+export interface UsageHistoryBalancePoint {
+  id: string
+  label: string
+  unit: BalanceUnit
+  used: number | null
+  remaining: number | null
+  limit: number | null
+}
+
+export interface UsageHistoryPoint {
+  at: string
+  windows: UsageHistoryWindowPoint[]
+  balances: UsageHistoryBalancePoint[]
+  reset_credits: number | null
+}
+
+export interface UsageReportHistory {
+  report_id: string
+  source: UsageSource
+  provider_name: string | null
+  account_label: string | null
+  points: UsageHistoryPoint[]
+}
+
+export interface UsageLimitsHistorySnapshot {
+  reports: UsageReportHistory[]
+}
+
+// ─── Model fingerprint (src-tauri/src/model_fingerprint/mod.rs) ─────────
+
+export type FingerprintApi =
+  | "responses"
+  | "chat_completions"
+  | "messages"
+  | "gemini"
+
+export interface FingerprintBankModelSummary {
+  id: string
+  displayName: string
+  family: string
+  familyName: string
+}
+
+export interface FingerprintBankStatus {
+  ready: boolean
+  builtAt: string | null
+  detectorSha256: string | null
+  modelCount: number
+  models: FingerprintBankModelSummary[]
+  sourceUrl: string | null
+  checkedAt: string | null
+  error: string | null
+}
+
+export interface FingerprintChallenge {
+  id: string
+  expectedCount: number
+  prompt: string
+}
+
+export interface FingerprintOutput {
+  text: string
+  expectedCount: number
+}
+
+export type FingerprintDecision =
+  | "scored"
+  | "partial"
+  | "unscorable"
+  | "not_model"
+
+export type FingerprintProbabilityStatus =
+  | "unavailable"
+  | "reference_calibrated"
+
+export interface FingerprintAnalysisResult {
+  model: string
+  displayName: string
+  family: string
+  familyName: string
+  score: number
+  probability: number | null
+}
+
+export interface FingerprintCalibration {
+  method: string
+  run: string
+  tau: number
+  sha256: string | null
+}
+
+export interface FingerprintDiagnostic {
+  index: number
+  parsedNumbers: number
+  minimumNumbers: number
+  accepted: boolean
+  rawOutOfRangeCount: number
+}
+
+export interface FingerprintSequence {
+  autocorrelation: number
+  smallStepShare: number
+  modelLike: boolean
+}
+
+export interface FingerprintEvidence {
+  insufficient: boolean
+  label: string
+  reason: string
+  threshold: number | null
+  method: string
+}
+
+export interface FingerprintAnalysis {
+  decision: FingerprintDecision
+  prediction: string
+  predictionName: string
+  familyPrediction: string
+  familyPredictionName: string
+  results: FingerprintAnalysisResult[]
+  rankingScore: number | null
+  probability: number | null
+  probabilityStatus: FingerprintProbabilityStatus
+  probabilityScope: string | null
+  calibration: FingerprintCalibration | null
+  usedOutputs: number
+  diagnostics: FingerprintDiagnostic[]
+  sequence: FingerprintSequence | null
+  method: string
+  modelVersion: { baseSha256: string }
+  evidence: FingerprintEvidence
+}
+
+export type FingerprintSampleState =
+  | "queued"
+  | "waiting"
+  | "streaming"
+  | "complete"
+  | "truncated"
+  | "failed"
+
+export interface FingerprintSample {
+  state: FingerprintSampleState
+  text: string
+  rawText: string
+  count: number
+  expectedCount: number
+  firstByteMs: number | null
+  responseModel: string | null
+  responseId: string | null
+  error: string | null
+}
+
+export interface FingerprintDetectParams {
+  providerId?: number | null
+  baseUrl?: string | null
+  apiKey?: string | null
+  model: string
+  api?: FingerprintApi | null
+  effort?: string | null
+  serviceTier?: string | null
+  stream?: boolean
+  strict?: boolean
+  count?: number
+  parallel?: number
+  timeoutSecs?: number
+  runId?: string | null
+}
+
+export interface FingerprintDetectResult {
+  runId: string
+  challenges: FingerprintChallenge[]
+  samples: FingerprintSample[]
+  analysis: FingerprintAnalysis | null
+  error: string | null
+}
+
+export interface FingerprintProgressEvent {
+  runId: string
+  index: number
+  challenge: FingerprintChallenge
+  sample: FingerprintSample
+}
+
 export interface TokenUsageSyncStatus {
   total_conversations: number
   synced_conversations: number

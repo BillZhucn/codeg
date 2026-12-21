@@ -24,6 +24,7 @@ import { UsageLimitsPanel } from "./usage-limits-panel"
 
 const h = vi.hoisted(() => ({
   snapshot: vi.fn(),
+  history: vi.fn(),
   refresh: vi.fn(),
   save: vi.fn(),
   codexReset: vi.fn(),
@@ -35,9 +36,25 @@ vi.mock("sonner", () => ({ toast: { info: h.info, error: h.error } }))
 
 vi.mock("@/lib/api", () => ({
   usageLimitsSnapshot: h.snapshot,
+  usageLimitsHistory: h.history,
   usageLimitsRefresh: h.refresh,
   usageLimitsSaveSettings: h.save,
   usageLimitsCodexResetStatus: h.codexReset,
+  listModelProviders: vi.fn().mockResolvedValue([]),
+  modelFingerprintBankStatus: vi.fn().mockResolvedValue({
+    ready: false,
+    builtAt: null,
+    detectorSha256: null,
+    modelCount: 0,
+    models: [],
+    sourceUrl: null,
+    checkedAt: null,
+    error: null,
+  }),
+  modelFingerprintGenerateChallenges: vi.fn().mockResolvedValue([]),
+  modelFingerprintDetect: vi.fn(),
+  modelFingerprintCancel: vi.fn(),
+  modelFingerprintAnalyze: vi.fn(),
 }))
 vi.mock("@/lib/platform", () => ({
   subscribe: async () => () => {},
@@ -131,6 +148,7 @@ describe("UsageLimitsPanel", () => {
     useCodexResetStore.setState({ status: null, lang: null, loading: false })
     useUsageViewPrefs.setState({ readout: "used" })
     h.snapshot.mockResolvedValue(snapshot)
+    h.history.mockResolvedValue({ reports: [] })
     h.refresh.mockResolvedValue(snapshot)
     h.codexReset.mockResolvedValue({
       state: {

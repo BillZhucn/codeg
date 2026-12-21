@@ -2369,6 +2369,27 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             "/list_provider_models",
             post(handlers::model_provider::list_provider_models),
         )
+        // ─── Model Fingerprint (lm.ikale.io) ───
+        .route(
+            "/model_fingerprint_bank_status",
+            post(handlers::model_fingerprint::model_fingerprint_bank_status),
+        )
+        .route(
+            "/model_fingerprint_generate_challenges",
+            post(handlers::model_fingerprint::model_fingerprint_generate_challenges),
+        )
+        .route(
+            "/model_fingerprint_detect",
+            post(handlers::model_fingerprint::model_fingerprint_detect),
+        )
+        .route(
+            "/model_fingerprint_cancel",
+            post(handlers::model_fingerprint::model_fingerprint_cancel),
+        )
+        .route(
+            "/model_fingerprint_analyze",
+            post(handlers::model_fingerprint::model_fingerprint_analyze),
+        )
         // ─── Quick Messages ───
         .route(
             "/quick_messages_list",
@@ -2453,6 +2474,10 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
         .route(
             "/usage_limits_snapshot",
             post(handlers::usage_limits::usage_limits_snapshot),
+        )
+        .route(
+            "/usage_limits_history",
+            post(handlers::usage_limits::usage_limits_history),
         )
         .route(
             "/usage_limits_refresh",

@@ -2783,7 +2783,8 @@
         "title": "Quick actions",
         "openProject": "Open project",
         "browserTab": "Open browser tab",
-        "showPet": "Show pet"
+        "showPet": "Show pet",
+        "modelFingerprint": "Model fingerprint"
       },
       "mcp": {
         "title": "codeg-mcp service",
@@ -5742,7 +5743,8 @@
     "endpointRequired": "At least one endpoint with a base URL is required.",
     "endpointInUse": "After this change {agents} would have no message format it can use on this provider. Bind it to another provider in its settings first.",
     "filterByProtocol": "Filter by message format",
-    "usedBy": "Used by"
+    "usedBy": "Used by",
+    "fingerprintTest": "Model fingerprint"
   },
   "SkillMatrix": {
     "loading": "Loading…",
@@ -14631,7 +14633,28 @@
     "masterTitle": "Check subscription limits",
     "masterHint": "Reads the sign-ins the agents keep on this machine and asks each vendor for the limits. Credentials are only used by codeg's backend on this machine — never stored or uploaded.",
     "intervalTitle": "Refresh every",
-    "intervalHint": "Only while the limits page or the status bar summary is on screen. Claude's endpoint is strictly rate limited, so it refreshes every 15 minutes at most.",
+    "intervalHint": "Only while the limits page or the status bar summary is on screen. Claude's endpoint is strictly rate limited, so it refreshes every 30 minutes at most and pauses automatically while Claude Code is active.",
+    "fingerprintQuickTest": "Model fingerprint",
+    "trends": {
+      "title": "Usage & credits trends",
+      "fiveHourRangeBadge": "5h window highlighted",
+      "rangeLabel": "Trend range",
+      "range5h": "5h",
+      "range24h": "24h",
+      "range7d": "7d",
+      "range30d": "30d",
+      "accountSelectorLabel": "Account selector",
+      "quotaTitle": "Quota trend",
+      "creditsTitle": "Credits & balance trend",
+      "windowFiveHour": "5h window",
+      "preFiveHour": "Before 5h window",
+      "resetCreditsSeries": "Reset credits",
+      "loading": "Loading trend history…",
+      "noQuotaData": "No quota history recorded in this range yet.",
+      "noCreditsData": "No credits or balance history recorded for this account yet.",
+      "noCreditsInRange": "No credits or balance points in this range.",
+      "switchToAccount": "View {name}"
+    },
     "intervalOption": "{minutes} min",
     "agentsTitle": "Per agent",
     "agentsHint": "An agent turned off has neither its credentials read nor its limits checked.",
@@ -15500,5 +15523,70 @@
         "nameTaken": "A skill of yours named codeg-extension-authoring is in the way. Rename it in Skills › Codeg-managed to use the built-in one."
       }
     }
+  },
+  "ModelFingerprint": {
+    "title": "Model fingerprint quick test",
+    "subtitle": "Compatible with lm.ikale.io (lmfpd). Runs 3 non-semantic integer challenges against the published reference bank.",
+    "bankReady": "{count} reference models ready",
+    "bankLoading": "Loading bank…",
+    "bankNotLoaded": "Bank not downloaded yet",
+    "refreshBank": "Refresh bank",
+    "openSite": "lm.ikale.io",
+    "modeLabel": "Test mode",
+    "tabApi": "API quick test",
+    "tabManual": "Manual paste",
+    "providerLabel": "Provider",
+    "customProvider": "Custom endpoint",
+    "apiFormatLabel": "API format",
+    "apis": {
+      "responses": "OpenAI Responses",
+      "chat_completions": "Chat Completions",
+      "messages": "Anthropic Messages",
+      "gemini": "Gemini generateContent"
+    },
+    "baseUrlLabel": "Base URL",
+    "apiKeyLabel": "API key",
+    "usingSavedKey": "Using saved provider key on backend",
+    "apiKeyPlaceholder": "Enter API key (not stored)",
+    "modelLabel": "Model ID",
+    "startDetect": "Run quick test",
+    "cancelRun": "Cancel",
+    "detectHint": "Sends 3 short challenges concurrently and streams live progress.",
+    "sampleTitle": "Sample {index}",
+    "sampleStates": {
+      "queued": "Queued",
+      "waiting": "Waiting",
+      "streaming": "Streaming",
+      "complete": "Complete",
+      "truncated": "Truncated",
+      "failed": "Failed"
+    },
+    "manualHint": "Copy these 3 prompts into any chat interface, then paste the replies below to score locally.",
+    "regeneratePrompts": "Regenerate prompts",
+    "promptTitle": "Prompt {index} ({count} integers)",
+    "copyPrompt": "Copy",
+    "copied": "Copied",
+    "copyFailed": "Failed to copy prompt.",
+    "replyPlaceholder": "Paste the model's reply here…",
+    "scoreReplies": "Score replies",
+    "validationModelRequired": "Enter a model ID.",
+    "validationEndpointRequired": "Enter both a base URL and an API key.",
+    "validationReplyRequired": "Paste at least one model reply before scoring.",
+    "predictionLabel": "Top match",
+    "unscorable": "Not scored",
+    "familyLabel": "Family: {family}",
+    "decisions": {
+      "scored": "Scored",
+      "partial": "Partial",
+      "unscorable": "Unscorable",
+      "not_model": "Not model-like"
+    },
+    "topCandidates": "Top candidates",
+    "autocorrelation": "Autocorrelation: {value}",
+    "smallStepShare": "Small-step share: {value}",
+    "modelLike": "Model-like: {value}",
+    "yes": "Yes",
+    "no": "No",
+    "disclaimer": "Results are closed-set estimates within the lm.ikale.io reference bank. Models not in the bank or heavily modified deployments may map to the closest known model."
   }
 }

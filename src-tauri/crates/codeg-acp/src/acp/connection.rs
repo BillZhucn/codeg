@@ -4047,9 +4047,12 @@ pub async fn spawn_agent_connection(
     // An extension's agent is left out: its declaration's own env (which can
     // name another login) is applied inside `ext_agent`, out of sight here,
     // and the usage page lists no extension agents anyway.
-    let claude_session_guard =
-        (!agent_type.is_extension_agent() && agent_type == AgentType::ClaudeCode)
-            .then(crate::usage_limits::register_claude_session);
+    let claude_session_guard = (!agent_type.is_extension_agent()
+        && (agent_type == AgentType::ClaudeCode
+            || (matches!(agent_type, AgentType::Custom(_))
+                && prompt_usage_mode
+                    != crate::acp::reported_usage::PromptUsageMode::Unsupported)))
+        .then(crate::usage_limits::register_claude_session);
     let reports_rate_limits = agent_type == AgentType::ClaudeCode
         || agent_type == AgentType::Codex
         || prompt_usage_mode != crate::acp::reported_usage::PromptUsageMode::Unsupported;

@@ -317,8 +317,15 @@ import type {
   TokenUsageSyncResult,
   TokenUsageSyncStatus,
   CodexResetStatus,
+  UsageLimitsHistorySnapshot,
   UsageLimitsSettings,
   UsageLimitsSnapshot,
+  FingerprintAnalysis,
+  FingerprintBankStatus,
+  FingerprintChallenge,
+  FingerprintDetectParams,
+  FingerprintDetectResult,
+  FingerprintOutput,
 } from "./types"
 
 export async function listConversations(params?: {
@@ -5316,6 +5323,15 @@ export async function usageLimitsSnapshot(): Promise<UsageLimitsSnapshot> {
   return getTransport().call("usage_limits_snapshot")
 }
 
+/** Bounded local quota and balance history for trend charts. */
+export async function usageLimitsHistory(
+  rangeHours?: number
+): Promise<UsageLimitsHistorySnapshot> {
+  return getTransport().call("usage_limits_history", {
+    rangeHours: rangeHours ?? null,
+  })
+}
+
 /** Read the due reports (or only `ids`) in the background; answers with the
  *  state the reads start from, then `usage-limits://updated` as each ends.
  *  `manual` skips only the schedule, never a wait. */
@@ -5342,6 +5358,41 @@ export async function usageLimitsCodexResetStatus(
     lang: options.lang ?? null,
     manual: options.manual ?? false,
   })
+}
+
+// Model fingerprint (lm.ikale.io / lmfpd)
+
+export async function modelFingerprintBankStatus(
+  refresh = false
+): Promise<FingerprintBankStatus> {
+  return getTransport().call("model_fingerprint_bank_status", { refresh })
+}
+
+export async function modelFingerprintGenerateChallenges(
+  count = 3
+): Promise<FingerprintChallenge[]> {
+  return getTransport().call("model_fingerprint_generate_challenges", { count })
+}
+
+export async function modelFingerprintDetect(
+  params: FingerprintDetectParams
+): Promise<FingerprintDetectResult> {
+  return getTransport().call(
+    "model_fingerprint_detect",
+    { params },
+    { timeoutMs: 180_000 }
+  )
+}
+
+export async function modelFingerprintCancel(runId: string): Promise<boolean> {
+  return getTransport().call("model_fingerprint_cancel", { runId })
+}
+
+export async function modelFingerprintAnalyze(
+  outputs: FingerprintOutput[],
+  strict = false
+): Promise<FingerprintAnalysis> {
+  return getTransport().call("model_fingerprint_analyze", { outputs, strict })
 }
 
 // Automations

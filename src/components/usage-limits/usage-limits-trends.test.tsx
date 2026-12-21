@@ -1,0 +1,153 @@
+import { render, screen, waitFor } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
+import { NextIntlClientProvider } from "next-intl"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+
+import en from "@/i18n/messages/en.json"
+import type { UsageLimitsHistorySnapshot, UsageReport } from "@/lib/types"
+import { UsageLimitsTrendsSection } from "./usage-limits-trends"
+
+const h = vi.hoisted(() => ({
+  history: vi.fn(),
+}))
+
+vi.mock("@/lib/api", () => ({
+  usageLimitsHistory: h.history,
+}))
+
+vi.mock("@/hooks/use-element-width", () => ({
+  useElementWidth: () => [{ current: null }, 520] as const,
+}))
+
+const NOW = Date.now()
+const iso = (ms: number) => new Date(ms).toISOString()
+
+const claudeReport: UsageReport = {
+  id: "claude:1",
+  source: "claude",
+  provider_name: null,
+  account_label: "alice@example.com",
+  plan_label: "Max 5x",
+  agents: ["claude_code"],
+  state: { kind: "not_fetched" },
+  checked_at: null,
+  succeeded_at: iso(NOW),
+  live_at: null,
+  refresh: "auto",
+  retry_at: null,
+  next_read_at: null,
+  fetching: false,
+  rejections: [],
+}
+
+const codexReport: UsageReport = {
+  ...claudeReport,
+  id: "codex:1",
+  source: "codex",
+  account_label: "bob@example.com",
+  plan_label: "Plus",
+  agents: ["codex"],
+}
+
+const historyFixture: UsageLimitsHistorySnapshot = {
+  reports: [
+    {
+      report_id: "claude:1",
+      source: "claude",
+      provider_name: null,
+      account_label: "alice@example.com",
+      points: [
+        {
+          at: iso(NOW - 7 * 3600_000),
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session",
+              used_percent: 60,
+              resets_at: iso(NOW - 3 * 3600_000),
+              duration_mins: 300,
+            },
+          ],
+          balances: [],
+          reset_credits: null,
+        },
+        {
+          at: iso(NOW - 3600_000),
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session",
+              used_percent: 25,
+              resets_at: iso(NOW + 2 * 3600_000),
+              duration_mins: 300,
+            },
+          ],
+          balances: [],
+          reset_credits: null,
+        },
+      ],
+    },
+    {
+      report_id: "codex:1",
+      source: "codex",
+      provider_name: null,
+      account_label: "bob@example.com",
+      points: [
+        {
+          at: iso(NOW - 2 * 3600_000),
+          windows: [],
+          balances: [
+            {
+              id: "credits",
+              label: "Credits",
+              unit: { kind: "credits" },
+              used: null,
+              remaining: 42.5,
+              limit: null,
+            },
+          ],
+          reset_credits: 1,
+        },
+      ],
+    },
+  ],
+}
+
+describe("UsageLimitsTrendsSection", () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    h.history.mockResolvedValue(historyFixture)
+  })
+
+  it("highlights the 5h window segment separately and offers quick switch to credits accounts", async () => {
+    const user = userEvent.setup()
+    render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <UsageLimitsTrendsSection
+          reports={[claudeReport, codexReport]}
+          readout="used"
+          now={NOW}
+        />
+      </NextIntlClientProvider>
+    )
+
+    await waitFor(() =>
+      expect(screen.getByTestId("five-hour-range-band")).toBeInTheDocument()
+    )
+    const quotaCard = screen.getByTestId("usage-quota-trend-card")
+    expect(
+      quotaCard.querySelector('[data-five-hour-segment="outside"]')
+    ).not.toBeNull()
+    expect(
+      quotaCard.querySelector('[data-five-hour-segment="inside"]')
+    ).not.toBeNull()
+
+    const switchBtn = screen.getByRole("button", { name: /Codex/i })
+    await user.click(switchBtn)
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("usage-credits-trend-card").querySelector("svg")
+      ).not.toBeNull()
+    )
+  })
+})

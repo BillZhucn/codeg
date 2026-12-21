@@ -621,6 +621,36 @@ pub fn quota_windows(status: &Value) -> Vec<UsageWindow> {
     windows
 }
 
+/// Credit balance carried inside the `credits` pool of a Codex ACP
+/// `quota/status_update`.
+pub fn quota_balances(status: &Value) -> Vec<UsageBalance> {
+    let mut balances = Vec::new();
+    let Some(pools) = status.get("pools").and_then(Value::as_array) else {
+        return balances;
+    };
+    for pool in pools {
+        if pool.get("poolId").and_then(Value::as_str) != Some("credits") {
+            continue;
+        }
+        for meter in pool
+            .get("meters")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if meter.get("meterId").and_then(Value::as_str) != Some("balance") {
+                continue;
+            }
+            if let Some(remaining) = number(meter.get("remaining")) {
+                let mut entry = UsageBalance::new("credits", "Credits", BalanceUnit::Credits);
+                entry.remaining = Some(remaining);
+                balances.push(entry);
+            }
+        }
+    }
+    balances
+}
+
 /// Minutes in the ISO 8601 durations the adapter writes for a window length:
 /// whole days (`P7D`), hours (`PT5H`) or minutes (`PT90M`).
 fn iso_duration_mins(text: &str) -> Option<f64> {
@@ -952,5 +982,21 @@ mod tests {
         let b = r#"{"tokens":{"access_token":"b","account_id":"ws-b"}}"#;
         std::fs::write(dir.path().join("auth.json"), b).unwrap();
         assert_ne!(current_fingerprint(&location).await, first);
+    }
+
+    #[test]
+    fn quota_balances_parses_credits_balance() {
+        let status = json!({"pools": [
+            {"poolId": "credits", "label": "Credits", "state": "available", "meters": [
+                {"meterId": "balance", "unit": "credits", "remaining": 12.5},
+                {"meterId": "spend_cap", "used": 25, "limit": 100, "unit": "USD"}
+            ]}
+        ]});
+        let balances = quota_balances(&status);
+        assert_eq!(balances.len(), 1);
+        assert_eq!(balances[0].id, "credits");
+        assert_eq!(balances[0].unit, BalanceUnit::Credits);
+        assert_eq!(balances[0].remaining, Some(12.5));
+        assert!(quota_balances(&json!({"pools": []})).is_empty());
     }
 }
