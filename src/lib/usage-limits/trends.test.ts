@@ -157,4 +157,56 @@ describe("usage-limits trends helpers", () => {
     expect(credits.series[0].points.map((p) => p.value)).toEqual([50, 42.5])
     expect(credits.series[1].points.map((p) => p.value)).toEqual([2, 1])
   })
+
+  it("separates remaining and used observations for the same balance id into distinct series", () => {
+    const history: UsageReportHistory = {
+      report_id: "claude:1",
+      source: "claude",
+      provider_name: null,
+      account_label: "a@example.com",
+      points: [
+        {
+          at: iso(NOW - 2 * 3600_000),
+          windows: [],
+          balances: [
+            {
+              id: "extra_usage",
+              label: "Extra usage",
+              unit: { kind: "currency", code: "USD" },
+              used: 20,
+              remaining: 80,
+              limit: 100,
+            },
+          ],
+          reset_credits: null,
+        },
+        {
+          at: iso(NOW - 3600_000),
+          windows: [],
+          balances: [
+            {
+              id: "extra_usage",
+              label: "Extra usage",
+              unit: { kind: "currency", code: "USD" },
+              used: 25,
+              remaining: null,
+              limit: null,
+            },
+          ],
+          reset_credits: null,
+        },
+      ],
+    }
+
+    const credits = buildCreditsTrendModel(history, "24h", NOW)
+    expect(credits.series).toHaveLength(2)
+    expect(credits.series.map((s) => s.key)).toEqual([
+      "extra_usage:remaining:USD",
+      "extra_usage:used:USD",
+    ])
+    expect(credits.series[0].mode).toBe("remaining")
+    expect(credits.series[0].points.map((p) => p.value)).toEqual([80])
+    expect(credits.series[1].mode).toBe("used")
+    expect(credits.series[1].points.map((p) => p.value)).toEqual([25])
+  })
 })

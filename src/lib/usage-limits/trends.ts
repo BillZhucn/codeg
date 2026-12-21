@@ -382,6 +382,7 @@ export function buildCreditsTrendModel(
   const buckets = new Map<
     string,
     {
+      key: string
       id: string
       label: string
       unitLabel: string
@@ -400,16 +401,19 @@ export function buildCreditsTrendModel(
       const value = hasRemaining
         ? (balance.remaining as number)
         : (balance.used as number)
-      let bucket = buckets.get(balance.id)
+      const unitLabel = unitText(balance)
+      const key = `${balance.id}:${mode}:${unitLabel}`
+      let bucket = buckets.get(key)
       if (!bucket) {
         bucket = {
+          key,
           id: balance.id,
           label: balance.label,
-          unitLabel: unitText(balance),
+          unitLabel,
           mode,
           points: [],
         }
-        buckets.set(balance.id, bucket)
+        buckets.set(key, bucket)
       }
       bucket.points.push({
         ms,
@@ -424,6 +428,7 @@ export function buildCreditsTrendModel(
       let bucket = buckets.get(key)
       if (!bucket) {
         bucket = {
+          key,
           id: key,
           label: "Reset credits",
           unitLabel: "credits",
@@ -450,7 +455,7 @@ export function buildCreditsTrendModel(
   ]
   const series: CreditsSeries[] = Array.from(buckets.values()).map(
     (entry, idx) => ({
-      key: entry.id,
+      key: entry.key,
       id: entry.id,
       label: entry.label,
       unitLabel: entry.unitLabel,

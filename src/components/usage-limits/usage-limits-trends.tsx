@@ -811,13 +811,16 @@ function CreditsTrendCard({
     setHoverMs(findNearestTimestamp(allTimestamps, targetMs))
   }
 
-  const labelForCredits = (series: CreditsSeries) => {
-    if (series.id === "reset_credits") return t("trends.resetCreditsSeries")
-    if (series.mode === "used") {
-      return `${series.label} · ${t("readoutUsed")}`
-    }
-    return `${series.label} · ${t("readoutLeft")}`
-  }
+  const labelForCredits = useCallback(
+    (series: CreditsSeries) => {
+      if (series.id === "reset_credits") return t("trends.resetCreditsSeries")
+      if (series.mode === "used") {
+        return `${series.label} · ${t("readoutUsed")}`
+      }
+      return `${series.label} · ${t("readoutLeft")}`
+    },
+    [t]
+  )
 
   const hoverRows = useMemo(() => {
     if (hoverMs === null) return []
@@ -827,14 +830,13 @@ function CreditsTrendCard({
         if (!pt) return null
         return {
           key: s.key,
-          label:
-            s.id === "reset_credits" ? t("trends.resetCreditsSeries") : s.label,
+          label: labelForCredits(s),
           color: s.color,
           valueText: formatCreditsValue(pt.value, s.unitLabel, locale),
         }
       })
       .filter((row): row is NonNullable<typeof row> => row !== null)
-  }, [hoverMs, model.series, t, locale])
+  }, [hoverMs, model.series, labelForCredits, locale])
 
   const hoverX =
     hoverMs !== null && plotWidth > 0
