@@ -685,7 +685,7 @@ function parseFenceMarker(
 /**
  * The spans of `text` that markdown renders as literal code: fenced blocks
  * (including fences nested inside blockquotes and list items), indented code
- * blocks, and inline code spans.
+ * blocks, and inline code spans matched across lines within the same block.
  *
  * `<proposed_plan>` is matched as a bare substring, so an assistant that merely
  * *writes about* the tag hits the same detector codex's real plans do — and any
@@ -694,12 +694,13 @@ function parseFenceMarker(
  * whole rest of the message into a plan card. Anything the reader will see as
  * literal code is quoting the tag, never emitting it, so it is skipped here.
  *
- * Inline spans are matched within a single line only. A stray unbalanced
- * backtick then marks nothing, where a document-wide search could mark a real
- * plan as "quoted" and suppress its card — the failure worth avoiding.
+ * Inline spans are matched within a single Markdown block only. A stray
+ * unbalanced backtick then stops at the block boundary instead of marking the
+ * rest of the document as quoted.
  */
 function markdownCodeSpans(text: string): TextRange[] {
   const spans: TextRange[] = []
+  const inlineBlock: TextRange[] = []
   const containers: MarkdownContainer[] = []
   let fence: {
     char: string
@@ -742,6 +743,7 @@ function markdownCodeSpans(text: string): TextRange[] {
       fence = null
     }
     if (!fence && matched < containers.length) {
+      flushInlineBlock(text, inlineBlock, spans)
       containers.length = matched
       inParagraph = false
     }
@@ -761,29 +763,35 @@ function markdownCodeSpans(text: string): TextRange[] {
         inParagraph = false
       }
     } else if (isCursorBlank(cursor)) {
+      flushInlineBlock(text, inlineBlock, spans)
       inParagraph = false
     } else {
       for (;;) {
         if (!inParagraph && hasFourSpaceIndent(cursor)) break
         if (consumeBlockquote(cursor)) {
+          flushInlineBlock(text, inlineBlock, spans)
           containers.push({ kind: "blockquote" })
           inParagraph = false
         } else {
           const needed = parseListMarker(cursor)
           if (needed === null) break
+          flushInlineBlock(text, inlineBlock, spans)
           containers.push({ kind: "list", indent: needed })
           inParagraph = false
         }
       }
       const beforeFence = cloneCursor(cursor)
       if (isCursorBlank(cursor)) {
+        flushInlineBlock(text, inlineBlock, spans)
         inParagraph = false
       } else if (!inParagraph && hasFourSpaceIndent(cursor)) {
+        flushInlineBlock(text, inlineBlock, spans)
         spans.push([lineStart, lineEnd])
         inParagraph = false
       } else {
         const marker = parseFenceMarker(cursor)
         if (marker && (marker.char === "~" || !marker.rest.includes("`"))) {
+          flushInlineBlock(text, inlineBlock, spans)
           fence = {
             char: marker.char,
             length: marker.length,
@@ -793,13 +801,19 @@ function markdownCodeSpans(text: string): TextRange[] {
           inParagraph = false
         } else {
           Object.assign(cursor, beforeFence)
-          collectInlineCodeSpans(
-            text,
-            lineStart + cursor.idx,
-            contentEnd,
-            spans
-          )
-          inParagraph = !isAtxHeading(cursor) && !isThematicBreak(cursor)
+          const slice: TextRange = [lineStart + cursor.idx, contentEnd]
+          if (isAtxHeading(cursor)) {
+            flushInlineBlock(text, inlineBlock, spans)
+            inlineBlock.push(slice)
+            flushInlineBlock(text, inlineBlock, spans)
+            inParagraph = false
+          } else if (isThematicBreak(cursor)) {
+            flushInlineBlock(text, inlineBlock, spans)
+            inParagraph = false
+          } else {
+            inlineBlock.push(slice)
+            inParagraph = true
+          }
         }
       }
     }
@@ -809,60 +823,84 @@ function markdownCodeSpans(text: string): TextRange[] {
     lineStart = newline + 1
   }
 
+  flushInlineBlock(text, inlineBlock, spans)
   // An unclosed fence runs to the end of the block, which is also how the
   // renderer shows it.
   if (fence) spans.push([fence.start, text.length])
   return spans
 }
 
+function isEscapedByBackslash(text: string, index: number): boolean {
+  let backslashes = 0
+  let i = index
+  while (i > 0 && text[i - 1] === "\\") {
+    backslashes += 1
+    i -= 1
+  }
+  return backslashes % 2 === 1
+}
+
 /**
- * Append the inline code spans of `text[lineStart, lineEnd)` to `spans`. A run
- * of N backticks opens a span that only a later run of *exactly* N backticks
- * closes (CommonMark); an unmatched run is ordinary text.
+ * Match inline backtick code spans across the content slices of one Markdown
+ * block. A run of N backticks opens a span that only a later run of *exactly*
+ * N backticks in the same block closes (CommonMark); an unmatched run is
+ * ordinary text.
  */
-function collectInlineCodeSpans(
+function flushInlineBlock(
   text: string,
-  lineStart: number,
-  lineEnd: number,
+  slices: TextRange[],
   spans: TextRange[]
 ): void {
-  const runEnd = (from: number) => {
-    let end = from
-    while (end < lineEnd && text[end] === "`") end += 1
-    return end
-  }
+  if (slices.length === 0) return
 
-  let index = lineStart
-  while (index < lineEnd) {
-    if (text[index] !== "`") {
-      index += 1
-      continue
-    }
-    const openEnd = runEnd(index)
-    const width = openEnd - index
-
-    let close = -1
-    let scan = openEnd
-    while (scan < lineEnd) {
-      if (text[scan] !== "`") {
-        scan += 1
+  const runs: Array<[number, number]> = []
+  for (const [start, end] of slices) {
+    let i = start
+    while (i < end) {
+      if (text[i] !== "`") {
+        i += 1
         continue
       }
-      const end = runEnd(scan)
-      if (end - scan === width) {
-        close = end
-        break
-      }
-      scan = end
+      let runEnd = i
+      while (runEnd < end && text[runEnd] === "`") runEnd += 1
+      runs.push([i, runEnd])
+      i = runEnd
     }
+  }
 
-    if (close === -1) {
-      index = openEnd
+  const unmatchedWidths = new Set<number>()
+  let r = 0
+  while (r < runs.length) {
+    const [openStart, openEnd] = runs[r]
+    if (isEscapedByBackslash(text, openStart)) {
+      if (openEnd - openStart > 1) {
+        runs[r] = [openStart + 1, openEnd]
+        continue
+      }
+      r += 1
       continue
     }
-    spans.push([index, close])
-    index = close
+    const width = openEnd - openStart
+    if (unmatchedWidths.has(width)) {
+      r += 1
+      continue
+    }
+    let close = -1
+    for (let scan = r + 1; scan < runs.length; scan += 1) {
+      if (runs[scan][1] - runs[scan][0] === width) {
+        close = scan
+        break
+      }
+    }
+    if (close !== -1) {
+      spans.push([openStart, runs[close][1]])
+      r = close + 1
+    } else {
+      unmatchedWidths.add(width)
+      r += 1
+    }
   }
+  slices.length = 0
 }
 
 function isWithin(index: number, ranges: readonly TextRange[]): boolean {

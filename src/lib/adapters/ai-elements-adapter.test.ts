@@ -907,6 +907,36 @@ describe("adaptMessageTurn codex memory citations", () => {
     ).toEqual([{ type: "text", text: "Paragraph" }])
   })
 
+  it("preserves citations in multiline inline-code spans within one block", () => {
+    const multiline = "Use `<oai-mem-citation>\n</oai-mem-citation>` literally."
+    expect(wrap(multiline).content).toEqual([{ type: "text", text: multiline }])
+    expect(wrap(`${multiline}\n\n${sampleBlock}`).content).toEqual([
+      { type: "text", text: multiline },
+    ])
+
+    const bqMultiline =
+      "> Use `<oai-mem-citation>\n> </oai-mem-citation>` literally."
+    expect(wrap(bqMultiline).content).toEqual([
+      { type: "text", text: bqMultiline },
+    ])
+
+    expect(wrap(`Unclosed \`foo.\n\n${sampleBlock}`).content).toEqual([
+      { type: "text", text: "Unclosed `foo." },
+    ])
+    expect(
+      wrap("\\`<oai-mem-citation>x</oai-mem-citation>\\`").content
+    ).toEqual([{ type: "text", text: "\\`\\`" }])
+    const doubleBackslash = "\\\\`<oai-mem-citation>x</oai-mem-citation>`"
+    expect(wrap(doubleBackslash).content).toEqual([
+      { type: "text", text: doubleBackslash },
+    ])
+    const headingInline =
+      "Unclosed `foo\n# Heading `<oai-mem-citation>x</oai-mem-citation>`"
+    expect(wrap(headingInline).content).toEqual([
+      { type: "text", text: headingInline },
+    ])
+  })
+
   it("preserves citations inside nested blockquote and list fences", () => {
     const quotedBody = sampleBlock
       .split("\n")

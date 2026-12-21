@@ -17,6 +17,7 @@
 //!   block occupied its own line, and trailing whitespace when nothing follows).
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 const OPEN: &str = "<oai-mem-citation>";
 const CLOSE: &str = "</oai-mem-citation>";
@@ -335,12 +336,13 @@ impl<'a> LineCursor<'a> {
 }
 
 /// Byte spans of Markdown fenced code blocks (including fences nested inside
-/// blockquotes and list items), indented code blocks, and single-line inline
-/// backtick code spans. All delimiters are ASCII, so every boundary is UTF-8
-/// valid.
+/// blockquotes and list items), indented code blocks, and inline backtick code
+/// spans matched across lines within the same Markdown block. All delimiters
+/// are ASCII, so every boundary is UTF-8 valid.
 fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
+    let mut inline_block: Vec<(usize, usize)> = Vec::new();
     let mut containers: Vec<Container> = Vec::new();
     let mut fence: Option<(u8, usize, usize, usize)> = None;
     let mut in_paragraph = false;
@@ -376,6 +378,7 @@ fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
             fence = None;
         }
         if fence.is_none() && matched < containers.len() {
+            flush_inline_block(bytes, &mut inline_block, &mut spans);
             containers.truncate(matched);
             in_paragraph = false;
         }
@@ -389,6 +392,7 @@ fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
                 in_paragraph = false;
             }
         } else if cursor.is_blank() {
+            flush_inline_block(bytes, &mut inline_block, &mut spans);
             in_paragraph = false;
         } else {
             loop {
@@ -396,9 +400,11 @@ fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
                     break;
                 }
                 if cursor.consume_blockquote() {
+                    flush_inline_block(bytes, &mut inline_block, &mut spans);
                     containers.push(Container::Blockquote);
                     in_paragraph = false;
                 } else if let Some(needed) = cursor.parse_list_marker() {
+                    flush_inline_block(bytes, &mut inline_block, &mut spans);
                     containers.push(Container::ListItem(needed));
                     in_paragraph = false;
                 } else {
@@ -407,20 +413,34 @@ fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
             }
             let before_fence = cursor;
             if cursor.is_blank() {
+                flush_inline_block(bytes, &mut inline_block, &mut spans);
                 in_paragraph = false;
             } else if !in_paragraph && cursor.has_four_space_indent() {
+                flush_inline_block(bytes, &mut inline_block, &mut spans);
                 spans.push((line_start, line_end));
                 in_paragraph = false;
             } else if let Some((ch, run_len, _)) = cursor
                 .parse_fence_marker()
                 .filter(|&(ch, _, rest)| ch == b'~' || !rest.as_bytes().contains(&b'`'))
             {
+                flush_inline_block(bytes, &mut inline_block, &mut spans);
                 fence = Some((ch, run_len, line_start, containers.len()));
                 in_paragraph = false;
             } else {
                 cursor = before_fence;
-                collect_inline_code_spans(bytes, line_start + cursor.idx, content_end, &mut spans);
-                in_paragraph = !cursor.is_atx_heading() && !cursor.is_thematic_break();
+                let slice = (line_start + cursor.idx, content_end);
+                if cursor.is_atx_heading() {
+                    flush_inline_block(bytes, &mut inline_block, &mut spans);
+                    inline_block.push(slice);
+                    flush_inline_block(bytes, &mut inline_block, &mut spans);
+                    in_paragraph = false;
+                } else if cursor.is_thematic_break() {
+                    flush_inline_block(bytes, &mut inline_block, &mut spans);
+                    in_paragraph = false;
+                } else {
+                    inline_block.push(slice);
+                    in_paragraph = true;
+                }
             }
         }
 
@@ -431,48 +451,82 @@ fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
         line_start = line_end + 1;
     }
 
+    flush_inline_block(bytes, &mut inline_block, &mut spans);
     if let Some((_, _, fence_start, _)) = fence {
         spans.push((fence_start, bytes.len()));
     }
     spans
 }
 
-fn collect_inline_code_spans(
+fn is_escaped_by_backslash(bytes: &[u8], mut index: usize) -> bool {
+    let mut backslashes = 0usize;
+    while index > 0 && bytes[index - 1] == b'\\' {
+        backslashes += 1;
+        index -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn flush_inline_block(
     bytes: &[u8],
-    line_start: usize,
-    line_end: usize,
+    slices: &mut Vec<(usize, usize)>,
     spans: &mut Vec<(usize, usize)>,
 ) {
-    let mut index = line_start;
-    while index < line_end {
-        if bytes[index] != b'`' {
-            index += 1;
-            continue;
-        }
-        let open_end = backtick_run_end(bytes, index, line_end);
-        let width = open_end - index;
-        let mut close = None;
-        let mut scan = open_end;
-        while scan < line_end {
-            if bytes[scan] != b'`' {
-                scan += 1;
+    if slices.is_empty() {
+        return;
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &(start, end) in slices.iter() {
+        let mut i = start;
+        while i < end {
+            if bytes[i] != b'`' {
+                i += 1;
                 continue;
             }
-            let end = backtick_run_end(bytes, scan, line_end);
-            if end - scan == width {
-                close = Some(end);
-                break;
-            }
-            scan = end;
-        }
-        match close {
-            Some(end) => {
-                spans.push((index, end));
-                index = end;
-            }
-            None => index = open_end,
+            let run_end = backtick_run_end(bytes, i, end);
+            runs.push((i, run_end));
+            i = run_end;
         }
     }
+
+    let mut unmatched_widths: HashSet<usize> = HashSet::new();
+    let mut r = 0;
+    while r < runs.len() {
+        let (open_start, open_end) = runs[r];
+        if is_escaped_by_backslash(bytes, open_start) {
+            if open_end - open_start > 1 {
+                runs[r] = (open_start + 1, open_end);
+                continue;
+            }
+            r += 1;
+            continue;
+        }
+        let width = open_end - open_start;
+        if unmatched_widths.contains(&width) {
+            r += 1;
+            continue;
+        }
+        let mut close = None;
+        let mut scan = r + 1;
+        while scan < runs.len() {
+            if runs[scan].1 - runs[scan].0 == width {
+                close = Some(scan);
+                break;
+            }
+            scan += 1;
+        }
+        match close {
+            Some(c) => {
+                spans.push((open_start, runs[c].1));
+                r = c + 1;
+            }
+            None => {
+                unmatched_widths.insert(width);
+                r += 1;
+            }
+        }
+    }
+    slices.clear();
 }
 
 fn backtick_run_end(bytes: &[u8], mut index: usize, line_end: usize) -> usize {
@@ -652,6 +706,40 @@ MEMORY.md:179-181|note=[prior web transport customizations and Tailscale context
             strip_memory_citations("Paragraph\n    <oai-mem-citation>real</oai-mem-citation>"),
             "Paragraph"
         );
+    }
+
+    #[test]
+    fn preserves_citations_in_multiline_inline_code_spans() {
+        let multiline = "Use `<oai-mem-citation>\n</oai-mem-citation>` literally.";
+        assert!(matches!(strip_memory_citations(multiline), Cow::Borrowed(_)));
+        assert_eq!(
+            strip_memory_citations(&format!("{multiline}\n\n{SAMPLE_BLOCK}")),
+            multiline
+        );
+
+        let bq_multiline = "> Use `<oai-mem-citation>\n> </oai-mem-citation>` literally.";
+        assert!(matches!(
+            strip_memory_citations(bq_multiline),
+            Cow::Borrowed(_)
+        ));
+
+        let stray_then_real = format!("Unclosed `foo.\n\n{SAMPLE_BLOCK}");
+        assert_eq!(strip_memory_citations(&stray_then_real), "Unclosed `foo.");
+
+        let escaped = "\\`<oai-mem-citation>x</oai-mem-citation>\\`";
+        assert_eq!(strip_memory_citations(escaped), "\\`\\`");
+
+        let double_backslash = "\\\\`<oai-mem-citation>x</oai-mem-citation>`";
+        assert!(matches!(
+            strip_memory_citations(double_backslash),
+            Cow::Borrowed(_)
+        ));
+
+        let heading_inline = "Unclosed `foo\n# Heading `<oai-mem-citation>x</oai-mem-citation>`";
+        assert!(matches!(
+            strip_memory_citations(heading_inline),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]
