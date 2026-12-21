@@ -12162,4 +12162,305 @@ describe("warm connect fast-path, remote attention sync, and attachOnly", () => 
     expect(h.store!.getConnection(TAB)?.isViewer).toBe(true)
     expect(h.store!.getConnection(TAB)?.connectionId).toBe("other-owner-conn")
   })
+
+  it("remembers conversationId on attachOnly so local hydration preserves pending permission attention until resolved", async () => {
+    const TAB_ATTACH = "tab-attach-perm"
+    h.listActivePetSessions.mockResolvedValue({
+      runningCount: 0,
+      waitingCount: 1,
+      errorCount: 0,
+      sessions: [
+        {
+          connectionId: "remote-perm-42",
+          conversationId: 42,
+          folderId: 1,
+          agentType: "claude_code",
+          title: "Waiting",
+          status: "prompting",
+          pending: { requestId: "rp-42", toolCall: {}, options: [] },
+        },
+      ],
+    })
+    h.denormalizeSnapshot.mockReturnValue({
+      ...snapshotBase(),
+      connectionId: "remote-perm-42",
+      status: "prompting",
+      eventSeq: 5,
+      pendingPermission: {
+        request_id: "rp-42",
+        tool_call: { toolCallId: "tc-42" },
+        options: [],
+      },
+    })
+    h.acpFindConnectionForConversation.mockResolvedValue({
+      connection_id: "remote-perm-42",
+      event_seq: 5,
+    })
+    await mountProvider()
+    expect(h.store!.getAttention().get(42)).toBe("permission")
+
+    await act(async () => {
+      await h.actions!.connect(
+        TAB_ATTACH,
+        "claude_code",
+        "/tmp/x",
+        "sess-42",
+        42,
+        { attachOnly: true }
+      )
+    })
+    const handlers = h.attach.mock.calls[0]?.[2] as AttachHandlers | undefined
+    act(() => {
+      handlers?.onSnapshot(
+        {
+          connection_id: "remote-perm-42",
+          event_seq: 5,
+        } as LiveSessionSnapshot,
+        5
+      )
+    })
+    expect(h.store!.getAttention().get(42)).toBe("permission")
+
+    act(() => {
+      handlers?.onEvent({
+        seq: 6,
+        connection_id: "remote-perm-42",
+        type: "permission_resolved",
+        request_id: "rp-42",
+      } as EventEnvelope)
+    })
+    expect(h.store!.getAttention().get(42)).toBeUndefined()
+  })
+
+  it("cancels pending attachOnly discovery on disconnect so closed tabs never leak a viewer subscription", async () => {
+    const TAB_CANCEL = "tab-attach-cancel"
+    let resolveDiscovery: (
+      value: { connection_id: string; event_seq: number } | null
+    ) => void = () => {}
+    h.acpFindConnectionForConversation.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDiscovery = resolve
+        })
+    )
+    await mountProvider()
+
+    let attachPromise!: Promise<void>
+    act(() => {
+      attachPromise = h.actions!.connect(
+        TAB_CANCEL,
+        "claude_code",
+        "/tmp/x",
+        "sess-cancel",
+        99,
+        { attachOnly: true }
+      )
+    })
+    await act(async () => {
+      await h.actions!.disconnect(TAB_CANCEL)
+    })
+    await act(async () => {
+      resolveDiscovery({ connection_id: "late-owner-conn", event_seq: 2 })
+      await attachPromise
+    })
+
+    expect(h.store!.getConnection(TAB_CANCEL)).toBeUndefined()
+    expect(h.attach).not.toHaveBeenCalled()
+  })
+})
+
+describe("AcpConnectionsProvider live pendingUserMessage and attachOnly", () => {
+  const TAB = "tab-live-user-msg"
+  const CONN = "conn-live-user-msg"
+
+  function firehose() {
+    return vi.mocked(subscribe).mock.calls[0]![1] as (
+      envelope: EventEnvelope
+    ) => void
+  }
+
+  beforeEach(() => {
+    h.eventStreamValue = null
+    vi.mocked(subscribe).mockClear()
+    h.acpConnect.mockResolvedValue(CONN)
+    h.acpGetSessionSnapshot.mockResolvedValue({
+      connection_id: CONN,
+      event_seq: 0,
+    })
+    h.denormalizeSnapshot.mockReturnValue({
+      ...snapshotBase(),
+      connectionId: CONN,
+      status: "connected",
+      eventSeq: 0,
+    })
+    h.acpFindConnectionForConversation.mockResolvedValue(null)
+  })
+
+  afterEach(() => {
+    h.denormalizeSnapshot.mockReset()
+  })
+
+  it("populates pendingUserMessage from live user_message events and clears it on turn end or disconnect", async () => {
+    render(
+      <AcpConnectionsProvider>
+        <Probe />
+      </AcpConnectionsProvider>
+    )
+    await act(async () => {})
+    await act(async () => {
+      await h.actions!.connect(TAB, "codex", "/tmp/x", "sess-1", 42)
+    })
+
+    act(() => {
+      firehose()({
+        seq: 1,
+        connection_id: CONN,
+        type: "status_changed",
+        status: "prompting",
+      } as EventEnvelope)
+      firehose()({
+        seq: 2,
+        connection_id: CONN,
+        type: "user_message",
+        message_id: "msg-271",
+        blocks: [{ type: "text", text: "from #271" }],
+        origin: { kind: "extension", instance: "ext.demo" },
+      } as EventEnvelope)
+    })
+
+    expect(h.store!.getConnection(TAB)?.pendingUserMessage).toEqual({
+      messageId: "msg-271",
+      blocks: [{ type: "text", text: "from #271" }],
+      origin: { kind: "extension", instance: "ext.demo" },
+    })
+
+    act(() => {
+      firehose()({
+        seq: 3,
+        connection_id: CONN,
+        type: "status_changed",
+        status: "connected",
+      } as EventEnvelope)
+    })
+    expect(h.store!.getConnection(TAB)?.pendingUserMessage).toBeNull()
+
+    act(() => {
+      firehose()({
+        seq: 4,
+        connection_id: CONN,
+        type: "user_message",
+        message_id: "msg-272",
+        blocks: [{ type: "text", text: "second" }],
+      } as EventEnvelope)
+      firehose()({
+        seq: 5,
+        connection_id: CONN,
+        type: "status_changed",
+        status: "disconnected",
+      } as EventEnvelope)
+    })
+    expect(h.store!.getConnection(TAB)?.pendingUserMessage).toBeNull()
+  })
+
+  it("populates pendingUserMessage on echo replay while hydrating a second surface", async () => {
+    const TAB_VIEWER = "tab-viewer-echo"
+    h.acpFindConnectionForConversation.mockResolvedValue({
+      connection_id: CONN,
+      event_seq: 0,
+    })
+    let releaseSnapshot: () => void = () => {}
+    h.acpGetSessionSnapshot.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseSnapshot = () =>
+            resolve({
+              connection_id: CONN,
+              event_seq: 0,
+            })
+        })
+    )
+    render(
+      <AcpConnectionsProvider>
+        <Probe />
+      </AcpConnectionsProvider>
+    )
+    await act(async () => {})
+    h.acpGetSessionSnapshot.mockResolvedValueOnce({
+      connection_id: CONN,
+      event_seq: 0,
+    })
+    await act(async () => {
+      await h.actions!.connect(TAB, "codex", "/tmp/x", "sess-1", 42)
+    })
+
+    // Start viewer attach whose snapshot is held while `user_message` arrives.
+    let attachPromise!: Promise<void>
+    act(() => {
+      attachPromise = h.actions!.connect(
+        TAB_VIEWER,
+        "codex",
+        "/tmp/x",
+        "sess-1",
+        42,
+        { attachOnly: true }
+      )
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    act(() => {
+      firehose()({
+        seq: 1,
+        connection_id: CONN,
+        type: "user_message",
+        message_id: "msg-echo",
+        blocks: [{ type: "text", text: "echoed" }],
+      } as EventEnvelope)
+    })
+    await act(async () => {
+      releaseSnapshot()
+      await attachPromise
+    })
+
+    expect(h.store!.getConnection(TAB_VIEWER)?.isViewer).toBe(true)
+    expect(h.store!.getConnection(TAB_VIEWER)?.pendingUserMessage).toEqual({
+      messageId: "msg-echo",
+      blocks: [{ type: "text", text: "echoed" }],
+    })
+  })
+
+  it("attachOnly discovers a live connection without spawning when none exists", async () => {
+    render(
+      <AcpConnectionsProvider>
+        <Probe />
+      </AcpConnectionsProvider>
+    )
+    await act(async () => {})
+
+    h.acpFindConnectionForConversation.mockResolvedValueOnce(null)
+    await act(async () => {
+      await h.actions!.connect(TAB, "codex", "/tmp/x", "sess-1", 42, {
+        attachOnly: true,
+      })
+    })
+    expect(h.acpFindConnectionForConversation).toHaveBeenCalledWith(
+      42,
+      "sess-1",
+      "codex"
+    )
+    expect(h.acpConnect).not.toHaveBeenCalled()
+    expect(h.store!.getConnection(TAB)).toBeUndefined()
+
+    h.acpFindConnectionForConversation.mockResolvedValueOnce({
+      connection_id: CONN,
+      event_seq: 0,
+    })
+    await act(async () => {
+      await h.actions!.connect(TAB, "codex", "/tmp/x", "sess-1", 42, {
+        attachOnly: true,
+      })
+    })
+    expect(h.acpConnect).not.toHaveBeenCalled()
+    expect(h.store!.getConnection(TAB)?.isViewer).toBe(true)
+  })
 })
