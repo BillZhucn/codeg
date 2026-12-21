@@ -330,13 +330,11 @@ fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
             matched += 1;
         }
 
-        if let Some((_, _, fence_start, fence_depth)) = fence {
-            if matched < fence_depth {
-                spans.push((fence_start, prev_line_end));
-                fence = None;
-                containers.truncate(matched);
-            }
-        } else {
+        if let Some((_, _, fence_start, _)) = fence.filter(|&(_, _, _, depth)| matched < depth) {
+            spans.push((fence_start, prev_line_end));
+            fence = None;
+        }
+        if fence.is_none() {
             containers.truncate(matched);
         }
 
@@ -357,12 +355,14 @@ fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
                     break;
                 }
             }
+            let before_fence = cursor;
             if let Some((ch, run_len, _)) = cursor
                 .parse_fence_marker()
                 .filter(|&(ch, _, rest)| ch == b'~' || !rest.as_bytes().contains(&b'`'))
             {
                 fence = Some((ch, run_len, line_start, containers.len()));
             } else {
+                cursor = before_fence;
                 collect_inline_code_spans(bytes, line_start + cursor.idx, content_end, &mut spans);
             }
         }
@@ -561,6 +561,20 @@ MEMORY.md:179-181|note=[prior web transport customizations and Tailscale context
         assert_eq!(
             strip_memory_citations(&input),
             "Tag: ```<oai-mem-citation>``` is internal."
+        );
+
+        let line_start =
+            format!("```<oai-mem-citation>x</oai-mem-citation>```\n\n{SAMPLE_BLOCK}");
+        assert_eq!(
+            strip_memory_citations(&line_start),
+            "```<oai-mem-citation>x</oai-mem-citation>```"
+        );
+
+        let quoted_line_start =
+            format!("> ```<oai-mem-citation>x</oai-mem-citation>```\n\n{SAMPLE_BLOCK}");
+        assert_eq!(
+            strip_memory_citations(&quoted_line_start),
+            "> ```<oai-mem-citation>x</oai-mem-citation>```"
         );
     }
 

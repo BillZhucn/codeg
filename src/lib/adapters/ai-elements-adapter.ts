@@ -726,6 +726,7 @@ function markdownCodeSpans(text: string): TextRange[] {
           containers.push({ kind: "list", indent: needed })
         }
       }
+      const beforeFence = cloneCursor(cursor)
       const marker = parseFenceMarker(cursor)
       if (marker && (marker.char === "~" || !marker.rest.includes("`"))) {
         fence = {
@@ -735,6 +736,7 @@ function markdownCodeSpans(text: string): TextRange[] {
           depth: containers.length,
         }
       } else {
+        Object.assign(cursor, beforeFence)
         collectInlineCodeSpans(text, lineStart + cursor.idx, contentEnd, spans)
       }
     }

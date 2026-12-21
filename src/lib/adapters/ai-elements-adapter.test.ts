@@ -849,6 +849,16 @@ describe("adaptMessageTurn codex memory citations", () => {
     expect(wrap(singleLineFence).content).toEqual([
       { type: "text", text: "Tag: ```<oai-mem-citation>``` stays." },
     ])
+
+    const lineStartInline = `\`\`\`<oai-mem-citation>x</oai-mem-citation>\`\`\`\n\n${sampleBlock}`
+    expect(wrap(lineStartInline).content).toEqual([
+      { type: "text", text: "```<oai-mem-citation>x</oai-mem-citation>```" },
+    ])
+
+    const quotedLineStart = `> \`\`\`<oai-mem-citation>x</oai-mem-citation>\`\`\`\n\n${sampleBlock}`
+    expect(wrap(quotedLineStart).content).toEqual([
+      { type: "text", text: "> ```<oai-mem-citation>x</oai-mem-citation>```" },
+    ])
   })
 
   it("preserves citations inside nested blockquote and list fences", () => {
