@@ -639,11 +639,10 @@ async fn query_tier1_short_unicode_matches(
     let deadline = Instant::now() + limits.short_budget;
     let mut out = Vec::new();
     let mut matched_convs: HashMap<i32, DateTime<Utc>> = HashMap::new();
-    let mut convs_scanned = 0usize;
     let mut docs_scanned = 0usize;
     let mut stopped_at: Option<DateTime<Utc>> = None;
 
-    for &(conv_id, conv_ts) in target_convs {
+    for (convs_scanned, &(conv_id, conv_ts)) in target_convs.iter().enumerate() {
         if early_stop_limit
             .and_then(|lim| nth_conv_updated_at(&matched_convs, lim))
             .is_some_and(|ts| conv_ts < ts)
@@ -689,7 +688,6 @@ async fn query_tier1_short_unicode_matches(
             }
         }
         docs_scanned += slice_len;
-        convs_scanned += 1;
         if hit_doc_cap {
             stopped_at = Some(conv_ts);
             break;
