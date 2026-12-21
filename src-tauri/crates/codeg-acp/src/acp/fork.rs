@@ -745,7 +745,8 @@ mod tests {
         let parser = CodexParser::with_base_dir(dir.path().to_owned());
         let display = parser.get_conversation("fork-test").unwrap();
         assert!(turn_text(&display.turns[0]).contains("[src/main.rs]"));
-        assert!(turn_text(&display.turns[0]).contains("<oai-mem-citation>selected"));
+        assert!(!turn_text(&display.turns[0]).contains("<oai-mem-citation>"));
+        assert!(!turn_text(&display.turns[0]).contains("selected"));
         let native = parser
             .with_text(CodexText::Fork)
             .get_conversation("fork-test")
