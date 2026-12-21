@@ -456,7 +456,7 @@ pub async fn read_credentials(location: &ClaudeLocation) -> Option<ClaudeCredent
 }
 
 #[cfg(target_os = "windows")]
-async fn has_running_claude_process() -> bool {
+pub(crate) async fn has_running_claude_process() -> bool {
     let mut cmd = crate::process::tokio_command("tasklist");
     cmd.args(["/FI", "IMAGENAME eq claude.exe", "/FO", "CSV", "/NH"])
         .stdout(std::process::Stdio::piped())
@@ -473,7 +473,7 @@ async fn has_running_claude_process() -> bool {
 }
 
 #[cfg(unix)]
-async fn has_running_claude_process() -> bool {
+pub(crate) async fn has_running_claude_process() -> bool {
     let mut cmd = crate::process::tokio_command("pgrep");
     cmd.args(["-x", "claude"])
         .stdout(std::process::Stdio::null())
@@ -486,7 +486,7 @@ async fn has_running_claude_process() -> bool {
 }
 
 #[cfg(not(any(target_os = "windows", unix)))]
-async fn has_running_claude_process() -> bool {
+pub(crate) async fn has_running_claude_process() -> bool {
     true
 }
 
@@ -856,6 +856,36 @@ pub fn fingerprint_of(credentials: &ClaudeCredentials, account: &ClaudeAccount) 
                 .as_deref()
                 .unwrap_or(&credentials.access_token),
         ]),
+    }
+}
+
+/// Local-only metadata read from disk/keychain without sending any HTTP request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalClaudeMeta {
+    pub fingerprint: Option<String>,
+    pub account_label: Option<String>,
+    pub plan_label: Option<String>,
+    pub token_valid: bool,
+}
+
+/// Reads the login fingerprint, labels, and token expiry locally so passive
+/// session streams can hydrate cold reports without calling `/api/oauth/usage`.
+pub async fn read_local_metadata(
+    location: &ClaudeLocation,
+    now: DateTime<Utc>,
+) -> LocalClaudeMeta {
+    let Some(credentials) = read_credentials(location).await else {
+        return LocalClaudeMeta::default();
+    };
+    let account = read_account(&location.global_config).await;
+    LocalClaudeMeta {
+        fingerprint: Some(fingerprint_of(&credentials, &account)),
+        account_label: account.email,
+        plan_label: plan_label(
+            credentials.subscription_type.as_deref(),
+            credentials.rate_limit_tier.as_deref(),
+        ),
+        token_valid: credentials.expires_at.is_none_or(|at| at > now),
     }
 }
 
@@ -1454,6 +1484,77 @@ pub fn quota_windows(status: &Value) -> Vec<UsageWindow> {
         }
     }
     windows
+}
+
+/// Balances and optional `monthly_spend` window carried inside the
+/// `extra_usage` pool of a Claude ACP `quota/status_update`.
+pub fn quota_balances(status: &Value) -> (Vec<UsageBalance>, Option<UsageWindow>) {
+    let mut balances = Vec::new();
+    let mut spend_window = None;
+    for pool in status
+        .get("pools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if pool.get("poolId").and_then(Value::as_str) != Some("extra_usage") {
+            continue;
+        }
+        for meter in pool
+            .get("meters")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if meter.get("meterId").and_then(Value::as_str) != Some("monthly_cap") {
+                continue;
+            }
+            let used = number(meter.get("used"));
+            let limit = number(meter.get("limit"));
+            let unit = meter
+                .get("unit")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "USD".to_string());
+            if used.is_some() || limit.is_some() {
+                let mut balance =
+                    UsageBalance::new("extra_usage", "Extra usage", BalanceUnit::Currency(unit));
+                balance.used = used;
+                balance.limit = limit;
+                balance.remaining = match (used, limit) {
+                    (Some(u), Some(l)) => Some((l - u).max(0.0)),
+                    _ => None,
+                };
+                balances.push(balance);
+            }
+            let exceeded = meter.get("status").and_then(Value::as_str) == Some("exceeded");
+            let pct = match (number(meter.get("usedPercent")), used, limit) {
+                (Some(p), _, _) => Some(if exceeded { p.max(100.0) } else { p }),
+                (None, Some(u), Some(l)) if l > 0.0 => {
+                    let p = u / l * 100.0;
+                    Some(if exceeded { p.max(100.0) } else { p })
+                }
+                (None, _, _) if exceeded => Some(100.0),
+                _ => None,
+            };
+            if let Some(pct) = pct {
+                if limit.is_none_or(|l| l > 0.0) || exceeded {
+                    spend_window = Some(UsageWindow {
+                        id: "monthly_spend".into(),
+                        kind: WindowKind::Monthly,
+                        label: "Monthly spend".into(),
+                        scope_label: None,
+                        used_percent: clamp_percent(pct),
+                        resets_at: time(meter.get("resetsAt")),
+                        duration_mins: Some(43_200),
+                        model_scope: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+    (balances, spend_window)
 }
 
 #[cfg(test)]
@@ -2163,5 +2264,27 @@ mod tests {
         drop(guard_b);
         assert!(!lock_dir.exists(), "current holder drop cleans up its own lock");
         assert!(!owner_file.exists(), "current holder drop cleans up its own owner file");
+    }
+
+    #[test]
+    fn quota_balances_parses_extra_usage_monthly_cap() {
+        let status = json!({"pools": [
+            {"poolId": "extra_usage", "label": "Extra usage", "state": "available", "meters": [
+                {"meterId": "monthly_cap", "label": "Monthly spend limit", "usedPercent": 24.8,
+                 "used": 12.4, "limit": 50, "unit": "usd"}
+            ]}
+        ]});
+        let (balances, spend_win) = quota_balances(&status);
+        assert_eq!(balances.len(), 1);
+        assert_eq!(balances[0].id, "extra_usage");
+        assert_eq!(balances[0].unit, BalanceUnit::Currency("USD".into()));
+        assert_eq!(balances[0].used, Some(12.4));
+        assert_eq!(balances[0].limit, Some(50.0));
+        assert!((balances[0].remaining.unwrap() - 37.6).abs() < 1e-9);
+        let win = spend_win.expect("monthly_spend window");
+        assert_eq!(win.id, "monthly_spend");
+        assert!((win.used_percent - 24.8).abs() < 1e-9);
+        assert_eq!(quota_balances(&json!({"pools": []})).0.len(), 0);
+        assert!(quota_balances(&json!({"pools": []})).1.is_none());
     }
 }

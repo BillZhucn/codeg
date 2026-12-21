@@ -2815,7 +2815,8 @@
         "title": "クイック操作",
         "openProject": "プロジェクトを開く",
         "browserTab": "ブラウザータブを開く",
-        "showPet": "ペットを表示"
+        "showPet": "ペットを表示",
+        "modelFingerprint": "モデル指紋テスト"
       },
       "mcp": {
         "title": "codeg-mcp サービス",
@@ -5758,7 +5759,8 @@
     "endpointRequired": "ベース URL を入力したエンドポイントが少なくとも 1 つ必要です。",
     "endpointInUse": "この変更後、{agents} はこのプロバイダーで使えるメッセージ形式がなくなります。先に {agents} の設定で別のプロバイダーに切り替えてください。",
     "filterByProtocol": "メッセージ形式で絞り込む",
-    "usedBy": "使用中"
+    "usedBy": "使用中",
+    "fingerprintTest": "モデル指紋テスト"
   },
   "SkillMatrix": {
     "loading": "読み込み中…",
@@ -14667,7 +14669,28 @@
     "masterTitle": "サブスクリプション上限を確認",
     "masterHint": "このマシンで各エージェントが保存しているログインを読み取り、各ベンダーに上限を問い合わせます。認証情報はこのマシンの codeg バックエンドでのみ使用し、保存もアップロードもしません。",
     "intervalTitle": "自動更新の間隔",
-    "intervalHint": "利用枠タブかステータスバーの概要が表示されている間だけ自動更新します。Claude の利用枠 API はレート制限が厳しいため、最短 15 分です。",
+    "intervalHint": "利用枠タブかステータスバーの概要が表示されている間だけ自動更新します。Claude の利用枠 API はレート制限が厳しいため、最短 30 分で、Claude Code の実行中は自動確認を一時停止します。",
+    "fingerprintQuickTest": "モデル指紋テスト",
+    "trends": {
+      "title": "利用枠・クレジット推移",
+      "fiveHourRangeBadge": "5時間枠を強調表示",
+      "rangeLabel": "表示期間",
+      "range5h": "5時間",
+      "range24h": "24時間",
+      "range7d": "7日",
+      "range30d": "30日",
+      "accountSelectorLabel": "アカウント選択",
+      "quotaTitle": "利用枠の推移",
+      "creditsTitle": "クレジット・残高の推移",
+      "windowFiveHour": "5時間枠",
+      "preFiveHour": "5時間枠以前",
+      "resetCreditsSeries": "リセットクレジット",
+      "loading": "履歴を読み込み中…",
+      "noQuotaData": "この期間の利用枠履歴はまだありません。",
+      "noCreditsData": "このアカウントのクレジット・残高履歴はまだありません。",
+      "noCreditsInRange": "この期間のクレジット・残高データはありません。",
+      "switchToAccount": "{name} を表示"
+    },
     "intervalOption": "{minutes} 分",
     "agentsTitle": "エージェントごと",
     "agentsHint": "オフにしたエージェントは、認証情報の読み取りも上限の確認も行いません。",
@@ -15536,5 +15559,70 @@
         "nameTaken": "あなたの codeg-extension-authoring という名前のスキルが邪魔をしています。内蔵のものを使うには、スキル › Codeg 管理 でその名前を変えてください。"
       }
     }
+  },
+  "ModelFingerprint": {
+    "title": "モデル指紋クイックテスト",
+    "subtitle": "lm.ikale.io (lmfpd) 互換。無意味な整数課題を 3 件送信し、公開参照バンクと照合します。",
+    "bankReady": "参照モデル {count} 件準備完了",
+    "bankLoading": "参照バンクを読み込み中…",
+    "bankNotLoaded": "参照バンク未取得",
+    "refreshBank": "バンクを更新",
+    "openSite": "lm.ikale.io",
+    "modeLabel": "テストモード",
+    "tabApi": "API クイックテスト",
+    "tabManual": "手動貼り付け",
+    "providerLabel": "プロバイダー",
+    "customProvider": "カスタムエンドポイント",
+    "apiFormatLabel": "API 形式",
+    "apis": {
+      "responses": "OpenAI Responses",
+      "chat_completions": "Chat Completions",
+      "messages": "Anthropic Messages",
+      "gemini": "Gemini generateContent"
+    },
+    "baseUrlLabel": "ベース URL",
+    "apiKeyLabel": "API キー",
+    "usingSavedKey": "バックエンドに保存済みのプロバイダーキーを使用します",
+    "apiKeyPlaceholder": "API キーを入力（保存されません）",
+    "modelLabel": "モデル ID",
+    "startDetect": "クイックテストを実行",
+    "cancelRun": "キャンセル",
+    "detectHint": "3 件の短い課題を並列送信し、進捗をリアルタイム表示します。",
+    "sampleTitle": "サンプル {index}",
+    "sampleStates": {
+      "queued": "待機列",
+      "waiting": "応答待ち",
+      "streaming": "ストリーミング中",
+      "complete": "完了",
+      "truncated": "上限到達",
+      "failed": "失敗"
+    },
+    "manualHint": "下の 3 つのプロンプトを任意のチャット画面へコピーし、応答を貼り付けてローカルで採点します。",
+    "regeneratePrompts": "プロンプトを再生成",
+    "promptTitle": "課題 {index}（整数 {count} 個）",
+    "copyPrompt": "コピー",
+    "copied": "コピーしました",
+    "copyFailed": "プロンプトのコピーに失敗しました。",
+    "replyPlaceholder": "ここにモデルの応答を貼り付け…",
+    "scoreReplies": "応答を採点",
+    "validationModelRequired": "モデル ID を入力してください。",
+    "validationEndpointRequired": "ベース URL と API キーの両方を入力してください。",
+    "validationReplyRequired": "採点前に少なくとも 1 つの応答を貼り付けてください。",
+    "predictionLabel": "最有力一致",
+    "unscorable": "未採点",
+    "familyLabel": "ファミリー：{family}",
+    "decisions": {
+      "scored": "採点済み",
+      "partial": "部分採点",
+      "unscorable": "採点不可",
+      "not_model": "モデル応答ではない"
+    },
+    "topCandidates": "上位候補",
+    "autocorrelation": "自己相関：{value}",
+    "smallStepShare": "小幅変化率：{value}",
+    "modelLike": "モデルらしさ：{value}",
+    "yes": "はい",
+    "no": "いいえ",
+    "disclaimer": "結果は lm.ikale.io 参照バンク内の閉集合確率推定です。未収録モデルや大きく調整された環境は最も近い既知モデルに分類される場合があります。"
   }
 }

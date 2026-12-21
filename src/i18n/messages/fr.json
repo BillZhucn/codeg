@@ -2815,7 +2815,8 @@
         "title": "Actions rapides",
         "openProject": "Ouvrir un projet",
         "browserTab": "Nouvel onglet de navigateur",
-        "showPet": "Afficher la mascotte"
+        "showPet": "Afficher la mascotte",
+        "modelFingerprint": "Empreinte du modèle"
       },
       "mcp": {
         "title": "Service codeg-mcp",
@@ -5758,7 +5759,8 @@
     "endpointRequired": "Au moins un point de terminaison avec une URL de base est requis.",
     "endpointInUse": "Après cette modification, {agents} n'aurait plus aucun format de message utilisable chez ce fournisseur. Associez-le d'abord à un autre fournisseur dans ses réglages.",
     "filterByProtocol": "Filtrer par format de messages",
-    "usedBy": "Utilisé par"
+    "usedBy": "Utilisé par",
+    "fingerprintTest": "Empreinte du modèle"
   },
   "SkillMatrix": {
     "loading": "Chargement…",
@@ -14667,7 +14669,28 @@
     "masterTitle": "Vérifier les limites d’abonnement",
     "masterHint": "Lit les connexions que les agents gardent sur cette machine et demande les limites à chaque fournisseur. Les identifiants ne servent qu’au backend de codeg sur cette machine : ni enregistrés ni envoyés.",
     "intervalTitle": "Actualiser toutes les",
-    "intervalHint": "Actualisation automatique uniquement quand l’onglet Limites ou le résumé de la barre d’état est visible. L’endpoint de limites de Claude est strictement limité : au plus toutes les 15 minutes.",
+    "intervalHint": "Actualisation automatique uniquement quand l’onglet Limites ou le résumé de la barre d’état est visible. L’endpoint de limites de Claude est strictement limité : au plus toutes les 30 minutes, et en pause automatiquement tant que Claude Code est actif.",
+    "fingerprintQuickTest": "Empreinte du modèle",
+    "trends": {
+      "title": "Tendances quota et crédits",
+      "fiveHourRangeBadge": "Fenêtre de 5 h mise en évidence",
+      "rangeLabel": "Plage",
+      "range5h": "5h",
+      "range24h": "24h",
+      "range7d": "7j",
+      "range30d": "30j",
+      "accountSelectorLabel": "Sélecteur de compte",
+      "quotaTitle": "Tendance des quotas",
+      "creditsTitle": "Tendance des crédits et du solde",
+      "windowFiveHour": "Fenêtre de 5 h",
+      "preFiveHour": "Avant la fenêtre de 5 h",
+      "resetCreditsSeries": "Crédits de réinitialisation",
+      "loading": "Chargement de l’historique…",
+      "noQuotaData": "Aucun historique de quota sur cette plage pour le moment.",
+      "noCreditsData": "Aucun historique de crédits ou de solde pour ce compte.",
+      "noCreditsInRange": "Aucun point de crédits ou de solde sur cette plage.",
+      "switchToAccount": "Voir {name}"
+    },
     "intervalOption": "{minutes} min",
     "agentsTitle": "Par agent",
     "agentsHint": "Pour un agent désactivé, ni ses identifiants ne sont lus ni ses limites vérifiées.",
@@ -15536,5 +15559,70 @@
         "nameTaken": "Une compétence à vous nommée codeg-extension-authoring bloque. Renommez-la dans Compétences › Gérées par Codeg pour utiliser celle qui est intégrée."
       }
     }
+  },
+  "ModelFingerprint": {
+    "title": "Test rapide d’empreinte de modèle",
+    "subtitle": "Compatible avec lm.ikale.io (lmfpd). Exécute 3 défis d’entiers sans sémantique face à la base de référence publiée.",
+    "bankReady": "{count} modèles de référence prêts",
+    "bankLoading": "Chargement de la base…",
+    "bankNotLoaded": "Base non téléchargée",
+    "refreshBank": "Actualiser la base",
+    "openSite": "lm.ikale.io",
+    "modeLabel": "Mode de test",
+    "tabApi": "Test rapide API",
+    "tabManual": "Collage manuel",
+    "providerLabel": "Fournisseur",
+    "customProvider": "Endpoint personnalisé",
+    "apiFormatLabel": "Format API",
+    "apis": {
+      "responses": "OpenAI Responses",
+      "chat_completions": "Chat Completions",
+      "messages": "Anthropic Messages",
+      "gemini": "Gemini generateContent"
+    },
+    "baseUrlLabel": "URL de base",
+    "apiKeyLabel": "Clé API",
+    "usingSavedKey": "Utilise la clé du fournisseur enregistrée côté backend",
+    "apiKeyPlaceholder": "Saisir la clé API (non enregistrée)",
+    "modelLabel": "ID du modèle",
+    "startDetect": "Lancer le test rapide",
+    "cancelRun": "Annuler",
+    "detectHint": "Envoie 3 défis courts en parallèle avec progression en direct.",
+    "sampleTitle": "Échantillon {index}",
+    "sampleStates": {
+      "queued": "En file",
+      "waiting": "En attente",
+      "streaming": "Diffusion",
+      "complete": "Terminé",
+      "truncated": "Tronqué",
+      "failed": "Échec"
+    },
+    "manualHint": "Copiez ces 3 prompts dans n’importe quel chat, puis collez les réponses ci-dessous pour les noter localement.",
+    "regeneratePrompts": "Régénérer les prompts",
+    "promptTitle": "Prompt {index} ({count} entiers)",
+    "copyPrompt": "Copier",
+    "copied": "Copié",
+    "copyFailed": "Impossible de copier le prompt.",
+    "replyPlaceholder": "Collez ici la réponse du modèle…",
+    "scoreReplies": "Noter les réponses",
+    "validationModelRequired": "Saisissez un ID de modèle.",
+    "validationEndpointRequired": "Saisissez l’URL de base et la clé API.",
+    "validationReplyRequired": "Collez au moins une réponse avant de noter.",
+    "predictionLabel": "Meilleure correspondance",
+    "unscorable": "Non noté",
+    "familyLabel": "Famille : {family}",
+    "decisions": {
+      "scored": "Noté",
+      "partial": "Partiel",
+      "unscorable": "Non noté",
+      "not_model": "Hors profil modèle"
+    },
+    "topCandidates": "Meilleurs candidats",
+    "autocorrelation": "Autocorrélation : {value}",
+    "smallStepShare": "Part de petits écarts : {value}",
+    "modelLike": "Profil modèle : {value}",
+    "yes": "Oui",
+    "no": "Non",
+    "disclaimer": "Les résultats sont des estimations en ensemble fermé dans la base lm.ikale.io. Les modèles absents ou fortement modifiés peuvent correspondre au modèle connu le plus proche."
   }
 }

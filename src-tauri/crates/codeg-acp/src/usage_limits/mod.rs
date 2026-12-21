@@ -7,6 +7,7 @@
 
 pub mod backoff;
 pub mod codex_reset;
+pub mod history;
 pub mod http;
 pub mod model;
 pub mod ownership;

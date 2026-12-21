@@ -2815,7 +2815,8 @@
         "title": "快捷操作",
         "openProject": "打开项目",
         "browserTab": "打开浏览器",
-        "showPet": "显示宠物"
+        "showPet": "显示宠物",
+        "modelFingerprint": "模型指纹速测"
       },
       "mcp": {
         "title": "codeg-mcp 服务",
@@ -5778,7 +5779,8 @@
     "endpointRequired": "至少需要一个填写了 Base URL 的端点。",
     "endpointInUse": "改动后，{agents} 在这个供应商上就没有能用的消息格式了。请先在 {agents} 的设置里改绑到其他供应商。",
     "filterByProtocol": "按消息格式筛选",
-    "usedBy": "使用中"
+    "usedBy": "使用中",
+    "fingerprintTest": "模型指纹速测"
   },
   "SkillMatrix": {
     "loading": "加载中…",
@@ -14667,7 +14669,28 @@
     "masterTitle": "查询订阅额度",
     "masterHint": "读取本机各 agent 已登录的凭证，向对应厂商查询额度。凭证只在本机后端使用，不保存、不上传。",
     "intervalTitle": "自动刷新间隔",
-    "intervalHint": "只在额度页或状态栏摘要可见时自动刷新。Claude 的额度接口限流严格，最短 15 分钟。",
+    "intervalHint": "只在额度页或状态栏摘要可见时自动刷新。Claude 的额度接口限流严格，最短 30 分钟，且 Claude Code 运行中时会自动暂停后台轮询。",
+    "fingerprintQuickTest": "模型指纹速测",
+    "trends": {
+      "title": "额度与点数趋势",
+      "fiveHourRangeBadge": "已高亮 5 小时窗口",
+      "rangeLabel": "趋势范围",
+      "range5h": "5小时",
+      "range24h": "24小时",
+      "range7d": "7天",
+      "range30d": "30天",
+      "accountSelectorLabel": "账号切换",
+      "quotaTitle": "额度趋势",
+      "creditsTitle": "额度点数 / 余额趋势",
+      "windowFiveHour": "5 小时窗口",
+      "preFiveHour": "5 小时窗口前",
+      "resetCreditsSeries": "重置点数",
+      "loading": "正在加载趋势历史…",
+      "noQuotaData": "当前时间范围内暂无额度历史记录。",
+      "noCreditsData": "当前账号暂无点数或余额历史记录。",
+      "noCreditsInRange": "当前时间范围内暂无点数或余额采样。",
+      "switchToAccount": "查看 {name}"
+    },
     "intervalOption": "{minutes} 分钟",
     "agentsTitle": "按 agent",
     "agentsHint": "关掉的 agent 不读它的凭证，也不查它的额度。",
@@ -15536,5 +15559,70 @@
         "nameTaken": "你有一项名为 codeg-extension-authoring 的技能挡着。在 技能 › Codeg 管理的 中把它改名后，才能使用内置的这一项。"
       }
     }
+  },
+  "ModelFingerprint": {
+    "title": "模型指纹速测",
+    "subtitle": "兼容 lm.ikale.io（lmfpd）。发送 3 组无语义随机整数题目，与公开参考指纹库比对。",
+    "bankReady": "已加载 {count} 个参考模型",
+    "bankLoading": "正在加载指纹库…",
+    "bankNotLoaded": "尚未下载参考库",
+    "refreshBank": "刷新参考库",
+    "openSite": "lm.ikale.io",
+    "modeLabel": "测试模式",
+    "tabApi": "API 速测",
+    "tabManual": "手动粘贴评分",
+    "providerLabel": "模型供应商",
+    "customProvider": "自定义接口",
+    "apiFormatLabel": "接口协议",
+    "apis": {
+      "responses": "OpenAI Responses",
+      "chat_completions": "Chat Completions",
+      "messages": "Anthropic Messages",
+      "gemini": "Gemini generateContent"
+    },
+    "baseUrlLabel": "接口地址 (Base URL)",
+    "apiKeyLabel": "API 密钥",
+    "usingSavedKey": "将在后端直接使用已保存的供应商密钥",
+    "apiKeyPlaceholder": "输入 API 密钥（不会落盘保存）",
+    "modelLabel": "模型 ID",
+    "startDetect": "开始速测",
+    "cancelRun": "取消",
+    "detectHint": "并发发送 3 次短采样，并实时流式展示进度。",
+    "sampleTitle": "采样 {index}",
+    "sampleStates": {
+      "queued": "排队中",
+      "waiting": "等待首字节",
+      "streaming": "流式输出中",
+      "complete": "完成",
+      "truncated": "已截断达标",
+      "failed": "失败"
+    },
+    "manualHint": "将以下 3 段提示词复制到任意对话界面，再粘贴模型回复到本地进行指纹评分。",
+    "regeneratePrompts": "重新生成题目",
+    "promptTitle": "题目 {index}（{count} 个整数）",
+    "copyPrompt": "复制",
+    "copied": "已复制",
+    "copyFailed": "复制提示词失败。",
+    "replyPlaceholder": "在此粘贴模型回复…",
+    "scoreReplies": "开始评分",
+    "validationModelRequired": "请输入模型 ID。",
+    "validationEndpointRequired": "请输入接口地址与 API 密钥。",
+    "validationReplyRequired": "请至少粘贴一条模型回复后再评分。",
+    "predictionLabel": "最匹配模型",
+    "unscorable": "未评分",
+    "familyLabel": "模型家族：{family}",
+    "decisions": {
+      "scored": "已评分",
+      "partial": "部分采样",
+      "unscorable": "无法评分",
+      "not_model": "非模型输出"
+    },
+    "topCandidates": "候选排名",
+    "autocorrelation": "自相关：{value}",
+    "smallStepShare": "小步占比：{value}",
+    "modelLike": "符合模型特征：{value}",
+    "yes": "是",
+    "no": "否",
+    "disclaimer": "结果为 lm.ikale.io 参考指纹库内的闭集概率估计；未收录模型或经微调/后处理的部署可能被映射到最接近的已知模型。"
   }
 }

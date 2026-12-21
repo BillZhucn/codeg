@@ -5,7 +5,9 @@ use std::path::Path;
 use crate::app_error::AppCommandError;
 use crate::db::AppDatabase;
 use crate::usage_limits::codex_reset::{self, CodexResetStatus};
-use crate::usage_limits::model::{UsageLimitsSettings, UsageLimitsSnapshot};
+use crate::usage_limits::model::{
+    UsageLimitsHistorySnapshot, UsageLimitsSettings, UsageLimitsSnapshot,
+};
 use crate::usage_limits::service;
 use crate::web::event_bridge::EventEmitter;
 
@@ -19,6 +21,14 @@ pub async fn usage_limits_codex_reset_status_core(
 
 pub async fn usage_limits_snapshot_core(db: &AppDatabase, data_dir: &Path) -> UsageLimitsSnapshot {
     service::snapshot(db, data_dir).await
+}
+
+pub async fn usage_limits_history_core(
+    db: &AppDatabase,
+    data_dir: &Path,
+    range_hours: Option<u32>,
+) -> UsageLimitsHistorySnapshot {
+    service::history(db, data_dir, range_hours).await
 }
 
 /// `manual`: the user pressed refresh, which skips only the schedule.
@@ -60,6 +70,16 @@ pub async fn usage_limits_snapshot(
     db: tauri::State<'_, AppDatabase>,
 ) -> Result<UsageLimitsSnapshot, AppCommandError> {
     Ok(usage_limits_snapshot_core(&db, &app_data_dir(&app)).await)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn usage_limits_history(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, AppDatabase>,
+    range_hours: Option<u32>,
+) -> Result<UsageLimitsHistorySnapshot, AppCommandError> {
+    Ok(usage_limits_history_core(&db, &app_data_dir(&app), range_hours).await)
 }
 
 #[cfg(feature = "tauri-runtime")]

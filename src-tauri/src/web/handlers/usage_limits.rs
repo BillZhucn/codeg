@@ -6,11 +6,20 @@ use serde::Deserialize;
 use crate::app_error::AppCommandError;
 use crate::app_state::AppState;
 use crate::commands::usage_limits::{
-    usage_limits_codex_reset_status_core, usage_limits_refresh_core,
+    usage_limits_codex_reset_status_core, usage_limits_history_core, usage_limits_refresh_core,
     usage_limits_save_settings_core, usage_limits_snapshot_core,
 };
 use crate::usage_limits::codex_reset::CodexResetStatus;
-use crate::usage_limits::model::{UsageLimitsSettings, UsageLimitsSnapshot};
+use crate::usage_limits::model::{
+    UsageLimitsHistorySnapshot, UsageLimitsSettings, UsageLimitsSnapshot,
+};
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLimitsHistoryParams {
+    #[serde(default)]
+    pub range_hours: Option<u32>,
+}
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +50,15 @@ pub async fn usage_limits_snapshot(
 ) -> Result<Json<UsageLimitsSnapshot>, AppCommandError> {
     Ok(Json(
         usage_limits_snapshot_core(&state.db, &state.data_dir).await,
+    ))
+}
+
+pub async fn usage_limits_history(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<UsageLimitsHistoryParams>,
+) -> Result<Json<UsageLimitsHistorySnapshot>, AppCommandError> {
+    Ok(Json(
+        usage_limits_history_core(&state.db, &state.data_dir, params.range_hours).await,
     ))
 }
 
