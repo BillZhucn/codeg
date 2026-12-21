@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { describe, expect, it, vi } from "vitest"
 
+import { SessionLinkOpenerContext } from "@/components/ai-elements/session-link-opener"
 import { CodegMcpToolCard } from "./codeg-mcp-tool-card"
 import enMessages from "@/i18n/messages/en.json"
 
@@ -660,18 +661,25 @@ describe("CodegMcpToolCard", () => {
     ).toBeInTheDocument()
     unmount()
 
+    const openSession = vi.fn()
     renderWithIntl(
-      <CodegMcpToolCard
-        tool="send_session_message"
-        input={JSON.stringify({ session_id: 214, message: "check build" })}
-        output={envelope("Message delivered to session #214.", { ok: true })}
-        state="output-available"
-      />
+      <SessionLinkOpenerContext.Provider value={openSession}>
+        <CodegMcpToolCard
+          tool="send_session_message"
+          input={JSON.stringify({ session_id: 214, message: "check build" })}
+          output={envelope("Message delivered to session #214.", { ok: true })}
+          state="output-available"
+        />
+      </SessionLinkOpenerContext.Provider>
     )
     expect(
       screen.getByText("Messaging session #214: check build")
     ).toBeInTheDocument()
     fireEvent.click(screen.getByRole("button"))
     expect(screen.getAllByTestId("markdown-response")).toHaveLength(2)
+    const targetBtn = document.querySelector("[data-session-link='214']")
+    expect(targetBtn).not.toBeNull()
+    fireEvent.click(targetBtn!)
+    expect(openSession).toHaveBeenCalledWith(214)
   })
 })

@@ -24,6 +24,7 @@ import { useOptionalWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useVisibleRuntimeSession } from "@/hooks/use-visible-runtime-session"
 import { useDocumentVisible } from "@/lib/document-visibility"
 import { isWindowedDetail } from "@/lib/turn-window"
+import { parseSessionMessageEnvelope } from "@/lib/session-message-envelope"
 import { CompletedTurnContent } from "./completed-turn-content"
 import { ContextCompactionCard } from "./context-compaction-card"
 import { CollapsibleUserMessage } from "./collapsible-user-message"
@@ -1434,7 +1435,9 @@ const UserMessageCopyButton = memo(function UserMessageCopyButton({
     // path `C:\…` became `C:\\…`); the transcript renders it back through a
     // Markdown renderer, so the copy must reverse that escaping to match what
     // the user sees. Assistant copies (TurnStats below) keep the raw Markdown.
-    const text = unescapeComposerText(extractTextFromParts(parts))
+    const raw = extractTextFromParts(parts)
+    const envelope = parseSessionMessageEnvelope(raw)
+    const text = envelope ? envelope.body : unescapeComposerText(raw)
     if (!text) return
     const ok = await copyTextToClipboard(text)
     if (!ok) return
@@ -1467,10 +1470,11 @@ const UserMessageTaskButton = memo(function UserMessageTaskButton({
   parts: AdaptedContentPart[]
 }) {
   const t = useTranslations("Tasks")
-  const getText = useCallback(
-    () => unescapeComposerText(extractTextFromParts(parts)),
-    [parts]
-  )
+  const getText = useCallback(() => {
+    const raw = extractTextFromParts(parts)
+    const envelope = parseSessionMessageEnvelope(raw)
+    return envelope ? envelope.body : unescapeComposerText(raw)
+  }, [parts])
   const createTask = useCreateTaskFromMessage(getText)
   return (
     <MessageAction

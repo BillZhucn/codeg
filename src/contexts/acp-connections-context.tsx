@@ -21,6 +21,7 @@ import {
 } from "react"
 import { useTranslations } from "next-intl"
 import { subscribe, getEventStream } from "@/lib/platform"
+import type { Origin } from "@/lib/extensions/types.gen"
 import { toErrorMessage } from "@/lib/app-error"
 import type {
   AttachHandlers,
@@ -258,6 +259,8 @@ export interface PendingPermission {
 export interface PendingUserMessage {
   messageId: string
   blocks: UserMessageBlock[]
+  /** Present when the prompt was sent by an extension (from live `user_message`). */
+  origin?: Origin | null
 }
 
 export interface PendingQuestion {
@@ -664,13 +667,17 @@ type ConnectRequest = {
   // (sessionId already distinguishes), but carried so a re-fired pending
   // request still runs discovery.
   conversationId?: number
+  // When true, only discover and attach as viewer to an existing live
+  // connection; never spawn a new agent process.
+  attachOnly?: boolean
 }
 
 function sameConnectRequest(a: ConnectRequest, b: ConnectRequest) {
   return (
     a.agentType === b.agentType &&
     (a.workingDir ?? null) === (b.workingDir ?? null) &&
-    (a.sessionId ?? null) === (b.sessionId ?? null)
+    (a.sessionId ?? null) === (b.sessionId ?? null) &&
+    (a.attachOnly === true) === (b.attachOnly === true)
   )
 }
 
@@ -695,6 +702,11 @@ type Action =
   | { type: "CONNECTION_REMOVED"; contextKey: string }
   | { type: "REMOVE_ALL" }
   | { type: "REKEY_CONNECTION"; fromKey: string; toKey: string }
+  | {
+      type: "USER_MESSAGE"
+      contextKey: string
+      message: PendingUserMessage
+    }
   | {
       type: "STATUS_CHANGED"
       contextKey: string
@@ -1242,6 +1254,7 @@ const LIFECYCLE_EVENT_TYPES: ReadonlySet<string> = new Set([
   "session_config_options",
   "mode_changed",
   "status_changed",
+  "user_message",
   "turn_complete",
   "session_load_failed",
   "error",
@@ -2680,6 +2693,17 @@ function connectionsReducer(
       return next
     }
 
+    case "USER_MESSAGE": {
+      const conn = state.get(action.contextKey)
+      if (!conn) return state
+      const next = new Map(state)
+      next.set(action.contextKey, {
+        ...conn,
+        pendingUserMessage: action.message,
+      })
+      return next
+    }
+
     case "STATUS_CHANGED": {
       const conn = state.get(action.contextKey)
       if (!conn) return state
@@ -2695,6 +2719,7 @@ function connectionsReducer(
         updated.pendingPermission = null
         updated.pendingAskQuestion = null
         updated.pendingPlanApproval = null
+        updated.pendingUserMessage = null
       }
       if (action.status === "prompting") {
         updated.hasPrompted = true
@@ -2705,6 +2730,7 @@ function connectionsReducer(
           startedAt: Date.now(),
         }
         updated.pendingQuestion = null
+        updated.pendingUserMessage = null
         updated.claudeApiRetry = null
         updated.error = null
         // Steering adoptions belong to the turn whose stream they split.
@@ -2727,6 +2753,9 @@ function connectionsReducer(
       } else if (conn.status === "prompting") {
         // Prompt cycle ended: clear in-flight Claude API retry banner.
         updated.claudeApiRetry = null
+        // Mirror `SessionState::apply_event` on `TurnComplete`: clear the
+        // in-flight user prompt so later re-mounts don't replay a finished turn.
+        updated.pendingUserMessage = null
         // AIR failures deliberately NOT settled here: leaving `prompting`
         // covers error/cancel exits too, where the incident did not recover —
         // settling on any exit painted a still-dead connection as a recovered
@@ -3984,7 +4013,8 @@ export interface AcpActionsValue {
     agentType: AgentType,
     workingDir?: string,
     sessionId?: string,
-    conversationId?: number
+    conversationId?: number,
+    opts?: { attachOnly?: boolean }
   ): Promise<void>
   /**
    * Release the connection for `contextKey`. The LOCAL entry always goes away
@@ -6121,6 +6151,18 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             retireTurnFailures(turnConn?.connectionId ?? contextKey)
           }
           dispatch({ type: "STATUS_CHANGED", contextKey, status: e.status })
+          break
+        case "user_message":
+          flushStreamingQueue(contextKey)
+          dispatch({
+            type: "USER_MESSAGE",
+            contextKey,
+            message: {
+              messageId: e.message_id,
+              blocks: e.blocks,
+              ...(e.origin ? { origin: e.origin } : {}),
+            },
+          })
           break
         case "content_delta":
           settleRetryIncidentsOnProgress(contextKey)
@@ -8360,23 +8402,29 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       agentType: AgentType,
       workingDir?: string,
       sessionId?: string,
-      conversationId?: number
+      conversationId?: number,
+      opts?: { attachOnly?: boolean }
     ) => {
+      const attachOnly = opts?.attachOnly === true
       const request: ConnectRequest = {
         agentType,
         workingDir,
         sessionId,
         conversationId,
+        ...(attachOnly ? { attachOnly: true } : {}),
       }
-      // Remember BEFORE the in-flight early return and before the preflight can
-      // throw: a connect that never produced a store entry is precisely when
-      // `reconnect()` has nothing else to go on.
-      lastConnectParamsRef.current.set(contextKey, request)
-      connectAttemptsRef.current.set(
-        contextKey,
-        (connectAttemptsRef.current.get(contextKey) ?? 0) + 1
-      )
+      if (!attachOnly) {
+        // Remember BEFORE the in-flight early return and before the preflight
+        // can throw: a connect that never produced a store entry is precisely
+        // when `reconnect()` has nothing else to go on.
+        lastConnectParamsRef.current.set(contextKey, request)
+        connectAttemptsRef.current.set(
+          contextKey,
+          (connectAttemptsRef.current.get(contextKey) ?? 0) + 1
+        )
+      }
       if (connectingKeysRef.current.has(contextKey)) {
+        if (attachOnly) return
         const inFlight = inFlightConnectRequestsRef.current.get(contextKey)
         if (
           inFlight &&
@@ -8446,8 +8494,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       })
       // A new attempt retires the last one's failure: the heart gives way to
       // the `connecting` state and turns red again only if THIS attempt fails
-      // too.
-      setConnectError(contextKey, null)
+      // too. Background `attachOnly` probes leave any existing error intact.
+      if (!attachOnly) {
+        setConnectError(contextKey, null)
+      }
       // Publish THIS attempt's failure — unless the surface let go of the
       // attempt meanwhile (`disconnect()` marks it abandoned) or parked a
       // different request behind it: a late rejection must not report a
@@ -8466,6 +8516,57 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       let configuredAgent: AcpAgentStatus | null = null
 
       try {
+        if (attachOnly) {
+          const existingAttach = storeRef.current.connections.get(contextKey)
+          if (
+            existingAttach &&
+            existingAttach.status !== "disconnected" &&
+            existingAttach.status !== "error"
+          ) {
+            return
+          }
+          if (conversationId == null || conversationId <= 0) {
+            return
+          }
+          let discovered: ConversationConnectionInfo | null = null
+          try {
+            discovered = await acpFindConnectionForConversation(
+              conversationId,
+              sessionId,
+              agentType
+            )
+          } catch (e) {
+            console.warn(
+              "[acp-context] attach-only connection discovery failed for conversation",
+              conversationId,
+              e
+            )
+            return
+          }
+          if (isStale()) return
+          const pendingAfterDiscovery =
+            pendingConnectRequestsRef.current.get(contextKey)
+          if (
+            pendingAfterDiscovery &&
+            !sameConnectRequest(pendingAfterDiscovery, request)
+          ) {
+            return
+          }
+          const localOwnerKey = discovered
+            ? localOwnerKeyOf(discovered.connection_id)
+            : null
+          if (discovered && localOwnerKey !== contextKey) {
+            await connectAsViewer(
+              contextKey,
+              discovered.connection_id,
+              agentType,
+              workingDir ?? null,
+              isStale
+            )
+          }
+          return
+        }
+
         // Preflight: read agent status and block if the SDK / binary is
         // not installed. The session page must never trigger a download
         // or install — if the agent is not ready, prompt the user to
@@ -8992,7 +9093,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
                     pendingRequest.agentType,
                     pendingRequest.workingDir,
                     pendingRequest.sessionId,
-                    pendingRequest.conversationId
+                    pendingRequest.conversationId,
+                    pendingRequest.attachOnly ? { attachOnly: true } : undefined
                   )
                   .catch(() => {})
               })
