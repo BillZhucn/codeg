@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react"
+import { AlertCircle, Check, Copy, Loader2, RefreshCw } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 import { AgentSelector } from "@/components/chat/agent-selector"
@@ -81,7 +82,7 @@ import type {
   PromptReroute,
   QuestionAnswer,
 } from "@/lib/types"
-import { cn, randomUUID } from "@/lib/utils"
+import { cn, copyTextToClipboard, randomUUID } from "@/lib/utils"
 import { userPromptHistory } from "@/lib/composer-history"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import {
@@ -271,6 +272,7 @@ export function CanvasConversationSurface({
   const sharedT = useTranslations("Folder.chat.shared")
   const tAsyncTasks = useTranslations("Folder.chat.asyncTasks")
   const tComposer = useTranslations("Folder.chat.messageInput")
+  const tMessageList = useTranslations("Folder.chat.messageList")
   const tExt = useTranslations("extensions.X3")
   const acpActions = useAcpActions()
   const {
@@ -588,6 +590,107 @@ export function CanvasConversationSurface({
     ? (getCachedSelectors(agentType)?.configOptions ?? null)
     : conn.configOptions
   const connectionCommands = connIsForOtherAgent ? null : conn.availableCommands
+  const isDraft = dbConversationId == null
+  const surfaceAcpLoadError =
+    !isDraft && !connIsForOtherAgent ? (conn.loadError ?? null) : null
+  const recoveryCommand =
+    !isDraft && !connIsForOtherAgent ? (conn.loadErrorCommand ?? null) : null
+  const messageListAcpLoadError =
+    connStatus === "connected" || connStatus === "prompting"
+      ? null
+      : (surfaceAcpLoadError ?? acpLoadError)
+  const handleReloadDetail = useCallback(() => {
+    if (dbConversationId == null) return
+    if (conn.loadError) {
+      acpActions.clearAcpLoadError(contextKey)
+    }
+    void refetchDetail(effectiveConversationId)
+  }, [
+    acpActions,
+    conn.loadError,
+    contextKey,
+    dbConversationId,
+    effectiveConversationId,
+    refetchDetail,
+  ])
+  const [commandCopied, setCommandCopied] = useState(false)
+  const copiedResetRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(
+    () => () => {
+      if (copiedResetRef.current) clearTimeout(copiedResetRef.current)
+    },
+    []
+  )
+  const handleCopyRecoveryCommand = useCallback(async () => {
+    if (!recoveryCommand) return
+    const ok = await copyTextToClipboard(recoveryCommand)
+    if (!ok) return
+    setCommandCopied(true)
+    if (copiedResetRef.current) clearTimeout(copiedResetRef.current)
+    copiedResetRef.current = setTimeout(() => setCommandCopied(false), 1500)
+  }, [recoveryCommand])
+  const acpLoadErrorBanner = useMemo(
+    () =>
+      surfaceAcpLoadError ? (
+        <div
+          role="alert"
+          className="flex w-full flex-wrap items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+        >
+          <AlertCircle aria-hidden="true" className="h-4 w-4 shrink-0" />
+          <span
+            className="min-w-40 flex-1 break-words"
+            title={surfaceAcpLoadError}
+          >
+            {surfaceAcpLoadError}
+          </span>
+          {recoveryCommand && (
+            <button
+              type="button"
+              onClick={handleCopyRecoveryCommand}
+              title={recoveryCommand}
+              className="flex shrink-0 items-center gap-1 rounded border border-destructive/40 px-2 py-0.5 font-medium transition-colors hover:bg-destructive/10"
+            >
+              {commandCopied ? (
+                <Check aria-hidden="true" className="h-3 w-3" />
+              ) : (
+                <Copy aria-hidden="true" className="h-3 w-3" />
+              )}
+              {commandCopied
+                ? tMessageList("errorActionCommandCopied")
+                : tMessageList("errorActionCopyCommand")}
+            </button>
+          )}
+          {dbConversationId != null && (
+            <button
+              type="button"
+              onClick={handleReloadDetail}
+              disabled={detailLoading}
+              aria-busy={detailLoading}
+              className="flex shrink-0 items-center gap-1 rounded border border-destructive/40 px-2 py-0.5 font-medium transition-colors hover:bg-destructive/10 disabled:pointer-events-none disabled:opacity-50"
+            >
+              {detailLoading ? (
+                <span aria-hidden="true" className="inline-flex animate-spin">
+                  <Loader2 className="h-3 w-3" />
+                </span>
+              ) : (
+                <RefreshCw aria-hidden="true" className="h-3 w-3" />
+              )}
+              {tMessageList("errorActionReload")}
+            </button>
+          )}
+        </div>
+      ) : null,
+    [
+      commandCopied,
+      dbConversationId,
+      detailLoading,
+      handleCopyRecoveryCommand,
+      handleReloadDetail,
+      recoveryCommand,
+      surfaceAcpLoadError,
+      tMessageList,
+    ]
+  )
   const connectionModes = useMemo(
     () => effectiveModes?.available_modes ?? [],
     [effectiveModes]
@@ -1508,8 +1611,6 @@ export function CanvasConversationSurface({
     [effectiveConversationId]
   )
 
-  const isDraft = dbConversationId == null
-
   return (
     <div className={cn("flex h-full min-h-0 w-full flex-col", className)}>
       {/* `nowheel` keeps the transcript's own scroll from being eaten by the
@@ -1558,6 +1659,8 @@ export function CanvasConversationSurface({
           availableCommands={connectionCommands ?? []}
           promptSuggestion={connIsForOtherAgent ? null : conn.promptSuggestion}
           draftStorageKey={`canvas-draft:${contextKey}`}
+          hideInput={Boolean(surfaceAcpLoadError)}
+          composerBanner={acpLoadErrorBanner}
           injectContent={composerHandBacks[0] ?? null}
           onInjectConsumed={handleComposerHandBackConsumed}
           getSentHistory={getSentHistory}
@@ -1623,7 +1726,8 @@ export function CanvasConversationSurface({
             sendSignal={sendSignal}
             detailLoading={detailLoading}
             detailError={detailError}
-            acpLoadError={acpLoadError}
+            acpLoadError={messageListAcpLoadError}
+            onReload={dbConversationId != null ? handleReloadDetail : undefined}
             hideEmptyState={isDraft}
             onSaveNoteSelection={onSaveSelectionAsNote}
             checksOpenInDrawer={checksOpenInDrawer}

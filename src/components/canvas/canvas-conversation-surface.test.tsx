@@ -12,7 +12,7 @@
  * The heavy children (shell, transcript, picker) are stubbed; the card's own
  * wiring is real.
  */
-import { act, cleanup, render } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { AcpAgentInfo, PromptDraft } from "@/lib/types"
 
@@ -26,7 +26,12 @@ const shell = vi.hoisted(() => ({
 vi.mock("@/components/chat/conversation-shell", () => ({
   ConversationShell: (props: Record<string, unknown>) => {
     shell.props = props
-    return <>{props.children as React.ReactNode}</>
+    return (
+      <>
+        {props.composerBanner as React.ReactNode}
+        {props.children as React.ReactNode}
+      </>
+    )
   },
 }))
 
@@ -40,10 +45,23 @@ vi.mock("@/components/chat/agent-selector", () => ({
   },
 }))
 
+const messageList = vi.hoisted(() => ({
+  props: null as Record<string, unknown> | null,
+}))
 vi.mock("@/components/message/message-list-view", () => ({
-  MessageListView: () => null,
+  MessageListView: (props: Record<string, unknown>) => {
+    messageList.props = props
+    return null
+  },
 }))
 
+const acpActions = vi.hoisted(() => ({
+  registerLiveMessageSink: () => () => {},
+  answerQuestion: vi.fn(),
+  answerPlanApproval: vi.fn(),
+  dismissSessionFailures: vi.fn(),
+  clearAcpLoadError: vi.fn(),
+}))
 const cachedSelectors = vi.hoisted(
   () =>
     new Map<
@@ -52,16 +70,8 @@ const cachedSelectors = vi.hoisted(
     >()
 )
 vi.mock("@/contexts/acp-connections-context", () => {
-  // One identity for the card's whole life, like the real provider's actions:
-  // the live-message sink effect depends on it.
-  const actions = {
-    registerLiveMessageSink: () => () => {},
-    answerQuestion: vi.fn(),
-    answerPlanApproval: vi.fn(),
-    dismissSessionFailures: vi.fn(),
-  }
   return {
-    useAcpActions: () => actions,
+    useAcpActions: () => acpActions,
     getCachedSelectors: (agentType: string) =>
       cachedSelectors.get(agentType) ?? null,
   }
@@ -153,13 +163,14 @@ vi.mock("@/hooks/use-connection-lifecycle", () => ({
   }),
 }))
 
+const detailState = vi.hoisted(() => ({
+  detail: null as unknown,
+  loading: false,
+  error: null as string | null,
+  acpLoadError: null as string | null,
+}))
 vi.mock("@/hooks/use-conversation-detail", () => ({
-  useConversationDetail: () => ({
-    detail: null,
-    loading: false,
-    error: null,
-    acpLoadError: null,
-  }),
+  useConversationDetail: () => detailState,
 }))
 
 const registry = vi.hoisted(() => ({ agents: [] as AcpAgentInfo[] }))
@@ -180,6 +191,17 @@ const api = vi.hoisted(() => ({
 vi.mock("@/lib/api", () => api)
 
 vi.mock("@/lib/notify", () => ({ notify: vi.fn() }))
+
+const utilsMock = vi.hoisted(() => ({
+  copyTextToClipboard: vi.fn().mockResolvedValue(true),
+}))
+vi.mock("@/lib/utils", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/utils")>()
+  return {
+    ...actual,
+    copyTextToClipboard: utilsMock.copyTextToClipboard,
+  }
+})
 
 const prefs = vi.hoisted(() => ({
   getSavedModeId: vi.fn((): string | null => null),
@@ -254,6 +276,8 @@ function connection(agentType: string, status: string) {
     configOptions: agentType === "claude_code" ? CLAUDE_CONFIG : null,
     availableCommands:
       agentType === "claude_code" ? [{ name: "review", description: "" }] : [],
+    loadError: null as string | null,
+    loadErrorCommand: null as string | null,
     steeredMessageIds: [],
     composerModeId: null,
     selectorsLocked: false,
@@ -858,5 +882,112 @@ describe("CanvasConversationSurface live-feedback steering and message queue", (
     expect(api.createConversation).not.toHaveBeenCalled()
     expect(lifecycle.handleSend).toHaveBeenCalledTimes(1)
     expect(lifecycle.handleSend.mock.calls[0]?.[2]?.conversationId).toBe(88)
+  })
+})
+
+describe("session load error banner and reload", () => {
+  beforeEach(() => {
+    shell.props = null
+    messageList.props = null
+    cachedSelectors.clear()
+    registry.agents = [agent("claude_code", "1.0.0"), agent("codex", "2.0.0")]
+    detailState.detail = null
+    detailState.loading = false
+    detailState.error = null
+    detailState.acpLoadError = null
+    acpActions.clearAcpLoadError.mockReset()
+    utilsMock.copyTextToClipboard.mockReset()
+    utilsMock.copyTextToClipboard.mockResolvedValue(true)
+    resetConversationRuntimeStore()
+  })
+  afterEach(() => {
+    vi.restoreAllMocks()
+    cleanup()
+  })
+
+  it("hides the composer and shows the loadError banner with Reload on a persisted surface", () => {
+    const busyMsg = "This session is open elsewhere."
+    const refetchSpy = vi
+      .spyOn(useConversationRuntimeStore.getState().actions, "refetchDetail")
+      .mockResolvedValue(undefined)
+    lifecycle.conn = {
+      ...connection("codex", "disconnected"),
+      loadError: busyMsg,
+    }
+    render(
+      <CanvasConversationSurface
+        contextKey="canvas-conv-5"
+        conversationId={5}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        isActive
+      />
+    )
+
+    expect(shell.props?.hideInput).toBe(true)
+    expect(messageList.props?.acpLoadError).toBe(busyMsg)
+    expect(screen.getByRole("alert")).toHaveTextContent(busyMsg)
+
+    fireEvent.click(screen.getByRole("button", { name: "errorActionReload" }))
+    expect(acpActions.clearAcpLoadError).toHaveBeenCalledWith("canvas-conv-5")
+    expect(refetchSpy).toHaveBeenCalledWith(5)
+  })
+
+  it("shows and copies the recovery command when loadErrorCommand is set", async () => {
+    const cmd = "codex unarchive 01a28e8e-014a-7493-a72b-2192038c4735"
+    lifecycle.conn = {
+      ...connection("codex", "disconnected"),
+      loadError: "Archived session",
+      loadErrorCommand: cmd,
+    }
+    render(
+      <CanvasConversationSurface
+        contextKey="canvas-conv-6"
+        conversationId={6}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        isActive
+      />
+    )
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "errorActionCopyCommand" })
+      )
+    })
+    expect(utilsMock.copyTextToClipboard).toHaveBeenCalledWith(cmd)
+    expect(
+      screen.getByRole("button", { name: "errorActionCommandCopied" })
+    ).toBeInTheDocument()
+  })
+
+  it("ignores the previous agent's loadError on a draft card mid-switch", () => {
+    lifecycle.conn = {
+      ...connection("claude_code", "disconnected"),
+      loadError: "Old agent failed to load",
+    }
+    renderDraftCard()
+
+    expect(shell.props?.hideInput).toBe(false)
+    expect(shell.props?.composerBanner).toBeNull()
+    expect(messageList.props?.acpLoadError).toBeNull()
+  })
+
+  it("ignores a stale runtime-store acpLoadError while the surface is connected", () => {
+    detailState.acpLoadError = "Stale session load error"
+    lifecycle.conn = connection("codex", "connected")
+    render(
+      <CanvasConversationSurface
+        contextKey="canvas-conv-7"
+        conversationId={7}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        isActive
+      />
+    )
+
+    expect(shell.props?.hideInput).toBe(false)
+    expect(shell.props?.composerBanner).toBeNull()
+    expect(messageList.props?.acpLoadError).toBeNull()
   })
 })

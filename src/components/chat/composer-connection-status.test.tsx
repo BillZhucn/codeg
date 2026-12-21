@@ -16,6 +16,9 @@ const fake = vi.hoisted(() => {
     // a disconnected composer — teardown REMOVES the entry, it doesn't park a
     // "disconnected" one.
     conn: undefined as ConnectionState | undefined,
+    connectPending: undefined as
+      | { agentType: string; workingDir: string | null }
+      | undefined,
     /** Why the last connect failed (the store's side table). */
     connectError: undefined as ConnectErrorInfo | undefined,
     reconnectInfo: null as {
@@ -35,7 +38,7 @@ const fake = vi.hoisted(() => {
     // `getConnection` must return a stable reference for useSyncExternalStore.
     store: {
       getConnection: () => state.conn,
-      getConnectPending: () => undefined,
+      getConnectPending: () => state.connectPending,
       getConnectError: () => state.connectError,
       getActiveKey: () => null,
       subscribeKey: (_key: string, cb: () => void) => {
@@ -71,6 +74,7 @@ function connected(over: Partial<ConnectionState> = {}): ConnectionState {
     sessionId: "sess-abc-123",
     status: "connected",
     error: null,
+    loadError: null,
     isViewer: false,
     backgroundOutstanding: 0,
     backgroundTasks: [],
@@ -109,6 +113,7 @@ describe("ComposerConnectionStatus", () => {
   beforeEach(() => {
     vi.clearAllMocks()
     fake.state.conn = connected()
+    fake.state.connectPending = undefined
     fake.state.connectError = undefined
     fake.state.reconnectInfo = {
       agentType: "claude_code",
@@ -289,6 +294,76 @@ describe("ComposerConnectionStatus", () => {
         name: `${copy.title}: ${copy.connected}`,
       })
     ).toBeInTheDocument()
+  })
+
+  it("surfaces a session loadError on a disconnected entry as an error", async () => {
+    const busyMsg = "This session is open elsewhere."
+    fake.state.conn = connected({
+      agentType: "codex",
+      status: "disconnected",
+      error: null,
+      loadError: busyMsg,
+    })
+    renderStatus()
+
+    const trigger = screen.getByRole("button", {
+      name: `${copy.title}: ${copy.error}`,
+    })
+    expect(trigger).toHaveAttribute("title", `Codex - ${busyMsg}`)
+
+    await openPopover()
+    expect(await screen.findByText(copy.error)).toBeInTheDocument()
+    const errorBox = screen.getByText(busyMsg)
+    expect(errorBox).toBeInTheDocument()
+    expect(errorBox.className).toContain("bg-destructive/10")
+    expect(screen.getByRole("button", { name: copy.reconnect })).toBeEnabled()
+  })
+
+  it("shows connecting and hides stale loadError while retrying from a terminal entry", async () => {
+    const busyMsg = "This session is open elsewhere."
+    fake.state.conn = connected({
+      agentType: "claude_code",
+      workingDir: "/old/dir",
+      status: "disconnected",
+      error: null,
+      loadError: busyMsg,
+    })
+    fake.state.connectPending = {
+      agentType: "codex",
+      workingDir: "/new/dir",
+    }
+    renderStatus()
+
+    expect(
+      screen.getByRole("button", {
+        name: `${copy.title}: ${copy.connecting}`,
+      })
+    ).toBeInTheDocument()
+
+    await openPopover()
+    expect(await findAgentLabel("Codex")).toBeInTheDocument()
+    expect(screen.getByText("/new/dir")).toBeInTheDocument()
+    expect(screen.getByText(copy.connecting)).toBeInTheDocument()
+    expect(screen.queryByText(busyMsg)).not.toBeInTheDocument()
+  })
+
+  it("ignores a lingering loadError once the entry is connected", async () => {
+    const busyMsg = "This session is open elsewhere."
+    fake.state.conn = connected({
+      status: "connected",
+      error: null,
+      loadError: busyMsg,
+    })
+    renderStatus()
+
+    expect(
+      screen.getByRole("button", {
+        name: `${copy.title}: ${copy.connected}`,
+      })
+    ).toBeInTheDocument()
+
+    await openPopover()
+    expect(screen.queryByText(busyMsg)).not.toBeInTheDocument()
   })
 
   it("disables the button when there is no reconnect target", async () => {

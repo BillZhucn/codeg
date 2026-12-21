@@ -216,4 +216,20 @@ describe("useConnection in-flight connect", () => {
     act(() => fake.setPending(null))
     expect(result.current.status).toBeNull()
   })
+
+  it("reports `connecting` when retrying over a terminal entry, while live entries still win", () => {
+    fake.reset()
+    fake.setConn(makeConn({ status: "disconnected" }))
+    const { result } = renderHook(() => useConnection("k"))
+    expect(result.current.status).toBe("disconnected")
+
+    act(() => fake.setPending({ agentType: "codex", workingDir: "/w" }))
+    expect(result.current.status).toBe("connecting")
+
+    act(() => fake.setConn(makeConn({ status: "error" })))
+    expect(result.current.status).toBe("connecting")
+
+    act(() => fake.setConn(makeConn({ status: "connected" })))
+    expect(result.current.status).toBe("connected")
+  })
 })

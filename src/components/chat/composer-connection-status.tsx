@@ -151,22 +151,34 @@ export function ComposerConnectionStatus({ tabId }: { tabId: string | null }) {
     getConnectErrorSnapshot
   )
   const failedConnect = !conn && !connectPending ? connectError : undefined
-  const status =
-    conn?.status ??
-    (connectPending ? "connecting" : failedConnect ? "error" : null)
-  // What went wrong, in one line: the live connection's error, or why the
-  // last connect attempt failed.
-  const errorText =
-    conn?.error ??
-    (failedConnect
-      ? failedConnect.detail
-        ? `${failedConnect.title} · ${failedConnect.detail}`
-        : failedConnect.title
-      : null)
+  const connIsTerminal =
+    conn?.status === "disconnected" || conn?.status === "error"
+  const hasLoadError = Boolean(conn?.loadError) && connIsTerminal
+  const retryingFromTerminal = Boolean(connectPending) && connIsTerminal
+  const status = retryingFromTerminal
+    ? "connecting"
+    : hasLoadError
+      ? "error"
+      : (conn?.status ??
+        (connectPending ? "connecting" : failedConnect ? "error" : null))
+  // What went wrong, in one line: the live connection's error, a session-load
+  // failure retained on a terminal connection, or why the last connect attempt
+  // failed. Cleared while retrying from that terminal state so stale failure
+  // copy does not sit under a "connecting" status.
+  const errorText = retryingFromTerminal
+    ? null
+    : (conn?.error ??
+      (hasLoadError ? (conn?.loadError ?? null) : null) ??
+      (failedConnect
+        ? failedConnect.detail
+          ? `${failedConnect.title} · ${failedConnect.detail}`
+          : failedConnect.title
+        : null))
 
   const statusKey = toConnStatus(status)
   const statusLabel = t(statusKey)
   const agentType =
+    (retryingFromTerminal ? connectPending?.agentType : null) ??
     conn?.agentType ??
     connectPending?.agentType ??
     failedConnect?.agentType ??
@@ -191,6 +203,7 @@ export function ComposerConnectionStatus({ tabId }: { tabId: string | null }) {
     : null
   const detailStatusKey = toDetailStatus(status)
   const workingDir =
+    (retryingFromTerminal ? connectPending?.workingDir : null) ??
     conn?.workingDir ??
     connectPending?.workingDir ??
     reconnectInfo?.workingDir ??
