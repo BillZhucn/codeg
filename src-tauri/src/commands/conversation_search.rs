@@ -101,10 +101,16 @@ struct CachedTurnText {
     text: String,
 }
 
+#[derive(Debug, Clone)]
+struct CachedConversationText {
+    turns: Vec<CachedTurnText>,
+    truncated: bool,
+}
+
 type CacheKey = (i32, i64, Option<String>);
 
 struct CacheEntry {
-    turns: Arc<Vec<CachedTurnText>>,
+    cached: Arc<CachedConversationText>,
     bytes: usize,
     seq: u64,
 }
@@ -118,24 +124,24 @@ struct SearchTextCache {
 }
 
 impl SearchTextCache {
-    fn entry_bytes(key: &CacheKey, turns: &[CachedTurnText]) -> usize {
-        let turns_bytes: usize = turns.iter().map(|t| t.text.len() + 16).sum();
+    fn entry_bytes(key: &CacheKey, cached: &CachedConversationText) -> usize {
+        let turns_bytes: usize = cached.turns.iter().map(|t| t.text.len() + 16).sum();
         let key_bytes = key.2.as_ref().map_or(0, String::len) + 64;
         turns_bytes.saturating_add(key_bytes)
     }
 
-    fn get(&mut self, key: &CacheKey) -> Option<Arc<Vec<CachedTurnText>>> {
+    fn get(&mut self, key: &CacheKey) -> Option<Arc<CachedConversationText>> {
         let entry = self.entries.get_mut(key)?;
         self.lru.remove(&entry.seq);
         self.next_seq = self.next_seq.wrapping_add(1);
         let seq = self.next_seq;
         entry.seq = seq;
         self.lru.insert(seq, key.clone());
-        Some(Arc::clone(&entry.turns))
+        Some(Arc::clone(&entry.cached))
     }
 
-    fn insert(&mut self, key: CacheKey, turns: Arc<Vec<CachedTurnText>>) {
-        let bytes = Self::entry_bytes(&key, &turns);
+    fn insert(&mut self, key: CacheKey, cached: Arc<CachedConversationText>) {
+        let bytes = Self::entry_bytes(&key, &cached);
         if bytes > SEARCH_TEXT_CACHE_MAX_BYTES {
             return;
         }
@@ -149,7 +155,7 @@ impl SearchTextCache {
         self.entries.insert(
             key.clone(),
             CacheEntry {
-                turns,
+                cached,
                 bytes,
                 seq,
             },
@@ -175,25 +181,28 @@ fn search_text_cache() -> &'static Mutex<SearchTextCache> {
     CACHE.get_or_init(|| Mutex::new(SearchTextCache::default()))
 }
 
-fn cache_get(key: &CacheKey) -> Option<Arc<Vec<CachedTurnText>>> {
+fn cache_get(key: &CacheKey) -> Option<Arc<CachedConversationText>> {
     search_text_cache().lock().ok()?.get(key)
 }
 
-fn cache_insert(key: CacheKey, turns: Arc<Vec<CachedTurnText>>) {
+fn cache_insert(key: CacheKey, cached: Arc<CachedConversationText>) {
     if let Ok(mut cache) = search_text_cache().lock() {
-        cache.insert(key, turns);
+        cache.insert(key, cached);
     }
 }
 
-fn truncate_chars_in_place(text: &mut String, max_chars: usize) {
+fn truncate_chars_in_place(text: &mut String, max_chars: usize) -> bool {
     if let Some((byte_idx, _)) = text.char_indices().nth(max_chars) {
         text.truncate(byte_idx);
+        return true;
     }
+    false
 }
 
-fn extract_cached_turns(turns: &[MessageTurn]) -> Vec<CachedTurnText> {
+fn extract_cached_turns(turns: &[MessageTurn]) -> CachedConversationText {
     let mut kept = Vec::new();
     let mut total_bytes = 0usize;
+    let mut truncated = false;
     // Walk newest-first so large transcripts retain their most recent turns.
     for turn in turns.iter().rev() {
         let (role, mut text) = match turn.role {
@@ -211,7 +220,7 @@ fn extract_cached_turns(turns: &[MessageTurn]) -> Vec<CachedTurnText> {
                         combined.push_str(trimmed);
                     }
                 }
-                truncate_chars_in_place(&mut combined, MAX_CACHED_TURN_CHARS);
+                truncated |= truncate_chars_in_place(&mut combined, MAX_CACHED_TURN_CHARS);
                 ("user", combined)
             }
             // Match `personal_agent::history::session_docs`, which indexes
@@ -219,7 +228,7 @@ fn extract_cached_turns(turns: &[MessageTurn]) -> Vec<CachedTurnText> {
             // consistent before and after background indexing.
             TurnRole::Assistant => {
                 let mut answer = crate::personal_agent::history::last_answer(turn);
-                truncate_chars_in_place(&mut answer, MAX_CACHED_TURN_CHARS);
+                truncated |= truncate_chars_in_place(&mut answer, MAX_CACHED_TURN_CHARS);
                 ("assistant", answer)
             }
             TurnRole::System => continue,
@@ -229,6 +238,7 @@ fn extract_cached_turns(turns: &[MessageTurn]) -> Vec<CachedTurnText> {
         }
         let next_bytes = total_bytes.saturating_add(text.len());
         if next_bytes > MAX_CACHED_CONV_BYTES {
+            truncated = true;
             if kept.is_empty() {
                 let budget = MAX_CACHED_CONV_BYTES.min(text.len());
                 let mut safe = budget;
@@ -246,7 +256,10 @@ fn extract_cached_turns(turns: &[MessageTurn]) -> Vec<CachedTurnText> {
         kept.push(CachedTurnText { role, text });
     }
     kept.reverse();
-    kept
+    CachedConversationText {
+        turns: kept,
+        truncated,
+    }
 }
 
 fn query_terms(raw: &str) -> Vec<String> {
@@ -1134,6 +1147,7 @@ async fn search_conversation_contents_with_limits(
     }
 
     let mut truncated = false;
+    let mut tier2_omitted_text_at: Option<DateTime<Utc>> = None;
     if !remaining.is_empty() {
         let first_uncapped_updated_at = remaining
             .get(MAX_ON_DEMAND_CANDIDATES)
@@ -1166,52 +1180,65 @@ async fn search_conversation_contents_with_limits(
                 break;
             }
             let terms_ref = &terms;
-            let batch_results: Vec<Option<PendingHit>> = stream::iter(eligible_chunk)
-                .map(|summary| async move {
-                    let key = (
-                        summary.id,
-                        summary.updated_at.timestamp_millis(),
-                        summary.external_id.clone(),
-                    );
-                    let turns = match cache_get(&key) {
-                        Some(cached) => cached,
-                        None => {
-                            if summary
-                                .external_id
-                                .as_deref()
-                                .is_none_or(|id| id.trim().is_empty())
-                            {
-                                return None;
+            let batch_results: Vec<(Option<PendingHit>, Option<DateTime<Utc>>)> =
+                stream::iter(eligible_chunk)
+                    .map(|summary| async move {
+                        let key = (
+                            summary.id,
+                            summary.updated_at.timestamp_millis(),
+                            summary.external_id.clone(),
+                        );
+                        let cached = match cache_get(&key) {
+                            Some(cached) => cached,
+                            None => {
+                                if summary
+                                    .external_id
+                                    .as_deref()
+                                    .is_none_or(|id| id.trim().is_empty())
+                                {
+                                    return (None, None);
+                                }
+                                let Ok((detail, _)) =
+                                    crate::commands::conversation_ops::get_folder_conversation_core(
+                                        conn, summary.id,
+                                    )
+                                    .await
+                                else {
+                                    return (None, None);
+                                };
+                                let extracted = Arc::new(extract_cached_turns(&detail.turns));
+                                cache_insert(key, Arc::clone(&extracted));
+                                extracted
                             }
-                            let Ok((detail, _)) =
-                                crate::commands::conversation_ops::get_folder_conversation_core(
-                                    conn, summary.id,
-                                )
-                                .await
-                            else {
-                                return None;
-                            };
-                            let extracted = Arc::new(extract_cached_turns(&detail.turns));
-                            cache_insert(key, Arc::clone(&extracted));
-                            extracted
+                        };
+                        match match_turns_for_query(&cached.turns, terms_ref) {
+                            Some(matched) => (
+                                Some(PendingHit {
+                                    conversation: summary,
+                                    excerpt: matched.excerpt,
+                                    role: matched.role,
+                                    match_count: matched.match_count,
+                                }),
+                                None,
+                            ),
+                            None => (None, cached.truncated.then_some(summary.updated_at)),
                         }
-                    };
-                    let matched = match_turns_for_query(&turns, terms_ref)?;
-                    Some(PendingHit {
-                        conversation: summary,
-                        excerpt: matched.excerpt,
-                        role: matched.role,
-                        match_count: matched.match_count,
                     })
-                })
-                .buffered(PARSE_CONCURRENCY)
-                .collect()
-                .await;
+                    .buffered(PARSE_CONCURRENCY)
+                    .collect()
+                    .await;
 
             let mut added = false;
-            for item in batch_results.into_iter().flatten() {
-                combined.push(item);
-                added = true;
+            for (hit, omitted_at) in batch_results {
+                if let Some(ts) = omitted_at {
+                    tier2_omitted_text_at = Some(
+                        tier2_omitted_text_at.map_or(ts, |prev| prev.max(ts)),
+                    );
+                }
+                if let Some(item) = hit {
+                    combined.push(item);
+                    added = true;
+                }
             }
             if added {
                 sort_pending_hits(&mut combined);
@@ -1233,7 +1260,9 @@ async fn search_conversation_contents_with_limits(
     let final_cutoff = nth_hit_updated_at(&combined, limit);
     let tier1_omitted_qualifying = tier1_stopped_at
         .is_some_and(|next_ts| final_cutoff.is_none_or(|ts| next_ts >= ts));
-    if tier1_omitted_qualifying {
+    let tier2_omitted_text = tier2_omitted_text_at
+        .is_some_and(|next_ts| final_cutoff.is_none_or(|ts| next_ts >= ts));
+    if tier1_omitted_qualifying || tier2_omitted_text {
         truncated = true;
     }
 
@@ -1505,11 +1534,14 @@ mod tests {
     fn search_text_cache_keeps_lru_index_bounded_across_repeated_hits() {
         let mut cache = SearchTextCache::default();
         let key: CacheKey = (1, 100, Some("ext-1".into()));
-        let turns = Arc::new(vec![CachedTurnText {
-            role: "user",
-            text: "hello world".into(),
-        }]);
-        cache.insert(key.clone(), turns);
+        let cached = Arc::new(CachedConversationText {
+            turns: vec![CachedTurnText {
+                role: "user",
+                text: "hello world".into(),
+            }],
+            truncated: false,
+        });
+        cache.insert(key.clone(), cached);
         for _ in 0..200 {
             assert!(cache.get(&key).is_some());
             assert_eq!(cache.lru.len(), cache.entries.len());
@@ -1668,13 +1700,14 @@ mod tests {
         ];
 
         let extracted = extract_cached_turns(&turns);
-        assert_eq!(extracted.len(), 3);
-        assert_eq!(extracted[0].role, "user");
-        assert_eq!(extracted[0].text, "part one\npart two");
-        assert_eq!(extracted[1].role, "assistant");
-        assert_eq!(extracted[1].text, "final answer");
-        assert_eq!(extracted[2].role, "assistant");
-        assert_eq!(extracted[2].text, "before tool only");
+        assert!(!extracted.truncated);
+        assert_eq!(extracted.turns.len(), 3);
+        assert_eq!(extracted.turns[0].role, "user");
+        assert_eq!(extracted.turns[0].text, "part one\npart two");
+        assert_eq!(extracted.turns[1].role, "assistant");
+        assert_eq!(extracted.turns[1].text, "final answer");
+        assert_eq!(extracted.turns[2].role, "assistant");
+        assert_eq!(extracted.turns[2].text, "before tool only");
     }
 
     #[tokio::test]
@@ -1754,10 +1787,13 @@ mod tests {
 
         cache_insert(
             (mid.id, t_mid.timestamp_millis(), mid.external_id.clone()),
-            Arc::new(vec![CachedTurnText {
-                role: "assistant",
-                text: "recencyneedle mid".into(),
-            }]),
+            Arc::new(CachedConversationText {
+                turns: vec![CachedTurnText {
+                    role: "assistant",
+                    text: "recencyneedle mid".into(),
+                }],
+                truncated: false,
+            }),
         );
         cache_insert(
             (
@@ -1765,10 +1801,13 @@ mod tests {
                 t_new.timestamp_millis(),
                 newest.external_id.clone(),
             ),
-            Arc::new(vec![CachedTurnText {
-                role: "assistant",
-                text: "recencyneedle new".into(),
-            }]),
+            Arc::new(CachedConversationText {
+                turns: vec![CachedTurnText {
+                    role: "assistant",
+                    text: "recencyneedle new".into(),
+                }],
+                truncated: false,
+            }),
         );
 
         let top1 = search_conversation_contents_core(
@@ -2228,5 +2267,75 @@ mod tests {
             assert_eq!(res.hits[0].conversation.id, conv.id);
             assert!(res.hits[0].excerpt.contains("\u{2}İstanbul\u{3}"));
         }
+    }
+
+    #[tokio::test]
+    async fn tier2_reports_truncation_when_cached_transcript_exceeds_limits() {
+        let now = Utc::now();
+        let make_user_turn = |id: &str, text: String| MessageTurn {
+            id: id.into(),
+            role: TurnRole::User,
+            blocks: vec![ContentBlock::Text { text }],
+            timestamp: now,
+            usage: None,
+            duration_ms: None,
+            model: None,
+            completed_at: None,
+            agent_message_id: None,
+            send_id: None,
+            extension_appended: Vec::new(),
+        };
+
+        // Turn character cap.
+        let long_text = format!("{}tailneedle", "a".repeat(MAX_CACHED_TURN_CHARS + 50));
+        let clipped_turn = extract_cached_turns(&[make_user_turn("t1", long_text)]);
+        assert!(clipped_turn.truncated);
+        assert!(!clipped_turn.turns[0].text.contains("tailneedle"));
+
+        // Per-conversation byte cap.
+        let chunk = "b".repeat(MAX_CACHED_TURN_CHARS);
+        let turns: Vec<MessageTurn> = (0..10)
+            .map(|i| make_user_turn(&format!("t{i}"), chunk.clone()))
+            .collect();
+        let clipped_conv = extract_cached_turns(&turns);
+        assert!(clipped_conv.truncated);
+
+        // Cached truncated non-matching unindexed conversation must surface `truncated: true`.
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let folder = folder_service::add_folder(conn, "/tmp/search-tier2-trunc")
+            .await
+            .unwrap();
+        let conv = conversation_service::create(
+            conn,
+            folder.id,
+            AgentType::Codex,
+            Some("Huge unindexed".into()),
+            Some("ext-tier2-trunc".into()),
+        )
+        .await
+        .unwrap();
+        cache_insert(
+            (
+                conv.id,
+                conv.updated_at.timestamp_millis(),
+                conv.external_id.clone(),
+            ),
+            Arc::new(clipped_turn),
+        );
+
+        let res = search_conversation_contents_core(
+            conn,
+            SearchConversationContentsOptions {
+                query: "tailneedle".into(),
+                folder_ids: Some(vec![folder.id]),
+                include_children: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(res.hits.is_empty());
+        assert!(res.truncated);
     }
 }
