@@ -777,6 +777,129 @@ describe("groupGoalRuns", () => {
   })
 })
 
+describe("adaptMessageTurn codex memory citations", () => {
+  const sampleBlock = [
+    "<oai-mem-citation>",
+    "<citation_entries>",
+    "MEMORY.md:152-165|note=[prior Codeg fork and relay review context for version revalidation]",
+    "MEMORY.md:179-181|note=[prior web transport customizations and Tailscale context]",
+    "</citation_entries>",
+    "<rollout_ids>",
+    "01a28b99-913c-7cf3-b1a0-d843473f487e",
+    "</rollout_ids>",
+    "</oai-mem-citation>",
+  ].join("\n")
+
+  const wrap = (
+    text: string,
+    options: { role?: "assistant" | "user"; streaming?: boolean } = {}
+  ) =>
+    adaptMessageTurn(
+      {
+        id: "mem-turn",
+        role: options.role ?? "assistant",
+        timestamp: "2026-12-21T00:00:00.000Z",
+        blocks: [{ type: "text", text }],
+      },
+      {
+        attachedResources: "Attached resources",
+        toolCallFailed: "Tool failed",
+        pageHandoffName,
+      },
+      options.streaming ?? false
+    )
+
+  it("strips a trailing structured citation block and blank lines", () => {
+    const adapted = wrap(`已修复。\n\n${sampleBlock}\n\n`)
+    expect(adapted.content).toEqual([{ type: "text", text: "已修复。" }])
+  })
+
+  it("strips inline trailing and mid-message citations", () => {
+    expect(
+      wrap("Done.<oai-mem-citation>selected</oai-mem-citation>").content
+    ).toEqual([{ type: "text", text: "Done." }])
+    expect(
+      wrap("Part A.\n<oai-mem-citation>c</oai-mem-citation>\nPart B.").content
+    ).toEqual([{ type: "text", text: "Part A.\nPart B." }])
+  })
+
+  it("drops a pure citation-only assistant block", () => {
+    expect(wrap(sampleBlock).content).toEqual([])
+    expect(wrap(`  \n${sampleBlock}\n  `).content).toEqual([])
+  })
+
+  it("lifts proposed_plan cleanly when followed by a citation block", () => {
+    const adapted = wrap(
+      `<proposed_plan>\n# Plan\n\n- step one\n</proposed_plan>\n\n${sampleBlock}`
+    )
+    expect(adapted.content.map((p) => p.type)).toEqual(["proposed-plan"])
+    expect(JSON.stringify(adapted.content)).not.toContain("oai-mem-citation")
+    expect(JSON.stringify(adapted.content)).not.toContain("MEMORY.md")
+  })
+
+  it("preserves citations quoted in inline code spans and fenced blocks", () => {
+    const inline =
+      "Use `<oai-mem-citation>...</oai-mem-citation>` for tracking."
+    expect(wrap(inline).content).toEqual([{ type: "text", text: inline }])
+
+    const fenced = `\`\`\`xml\n${sampleBlock}\n\`\`\``
+    expect(wrap(fenced).content).toEqual([{ type: "text", text: fenced }])
+
+    const singleLineFence = `Tag: \`\`\`<oai-mem-citation>\`\`\` stays.\n\n${sampleBlock}`
+    expect(wrap(singleLineFence).content).toEqual([
+      { type: "text", text: "Tag: ```<oai-mem-citation>``` stays." },
+    ])
+  })
+
+  it("preserves unclosed bare prose mentions and strips later real blocks", () => {
+    const prose = "The <oai-mem-citation> tag is internal."
+    expect(wrap(prose).content).toEqual([{ type: "text", text: prose }])
+    expect(wrap(`${prose}\n\n${sampleBlock}`).content).toEqual([
+      { type: "text", text: prose },
+    ])
+  })
+
+  it("strips unclosed truncated structured citation blocks", () => {
+    expect(
+      wrap("Done.\n\n<oai-mem-citation>\n<citation_entries>\nMEMORY.md:1-2")
+        .content
+    ).toEqual([{ type: "text", text: "Done." }])
+    expect(wrap("Done.\n\n<oai-mem-citation>\n<cit").content).toEqual([
+      { type: "text", text: "Done." },
+    ])
+  })
+
+  it("holds back partial opening tags while streaming unless inside code", () => {
+    expect(wrap("Done.\n\n<oai-", { streaming: true }).content).toEqual([
+      { type: "text", text: "Done." },
+    ])
+    expect(wrap("Done.\n\n<oai-mem-cit", { streaming: true }).content).toEqual([
+      { type: "text", text: "Done." },
+    ])
+    expect(
+      wrap("Done.\n\n<oai-mem-citation>\n<cit", { streaming: true }).content
+    ).toEqual([{ type: "text", text: "Done." }])
+    expect(
+      wrap("Done.\n\n<oai-mem-citation>\n<citation_entries>\nMEMORY.md:1-2", {
+        streaming: true,
+      }).content
+    ).toEqual([{ type: "text", text: "Done." }])
+    expect(wrap("Done.\n\n<oai-other>", { streaming: true }).content).toEqual([
+      { type: "text", text: "Done.\n\n<oai-other>" },
+    ])
+    expect(wrap("See `<oai-mem", { streaming: true }).content).toEqual([
+      { type: "text", text: "See `<oai-mem" },
+    ])
+  })
+
+  it("never strips citations from user messages", () => {
+    const userText = `echo ${sampleBlock}`
+    expect(wrap(userText, { role: "user" }).content).toEqual([
+      { type: "text", text: userText },
+    ])
+  })
+})
+
 describe("adaptMessageTurn proposed plan", () => {
   const wrap = (text: string, streaming = false) =>
     adaptMessageTurn(

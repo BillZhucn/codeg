@@ -465,6 +465,13 @@ function parseInlineToolResultPayload(payload: string): {
 
 const PROPOSED_PLAN_OPEN = "<proposed_plan>"
 const PROPOSED_PLAN_CLOSE = "</proposed_plan>"
+const MEMORY_CITATION_OPEN = "<oai-mem-citation>"
+const MEMORY_CITATION_CLOSE = "</oai-mem-citation>"
+const MEMORY_CITATION_STREAM_PREFIX = "<oai-"
+const MEMORY_CITATION_CHILD_OPENERS = [
+  "<citation_entries>",
+  "<rollout_ids>",
+] as const
 
 /** A `[start, end)` slice of an assistant text block. */
 type TextRange = readonly [number, number]
@@ -513,7 +520,7 @@ function markdownCodeSpans(text: string): TextRange[] {
         spans.push([fence.start, lineEnd])
         fence = null
       }
-    } else if (marker) {
+    } else if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
       fence = { char: marker[1][0], length: marker[1].length, start: lineStart }
     } else {
       collectInlineCodeSpans(text, lineStart, contentEnd, spans)
@@ -613,6 +620,152 @@ function opensOwnLine(text: string, index: number): boolean {
   // CommonMark advances a tab to the next multiple-of-4 column, so a single
   // leading tab is already past the threshold on its own.
   return lead.replace(/\t/g, "    ").length <= 3
+}
+
+function isUnclosedStructuredMemoryCitation(afterOpen: string): boolean {
+  const trimmed = afterOpen.trimStart()
+  return (
+    trimmed.length === 0 ||
+    MEMORY_CITATION_CHILD_OPENERS.some(
+      (tag) => trimmed.startsWith(tag) || tag.startsWith(trimmed)
+    )
+  )
+}
+
+function hasUnclosedInlineCodeBefore(text: string, index: number): boolean {
+  const lineStart = text.lastIndexOf("\n", index - 1) + 1
+  let openWidth: number | null = null
+  let i = lineStart
+  while (i < index) {
+    if (text[i] !== "`") {
+      i += 1
+      continue
+    }
+    let end = i
+    while (end < index && text[end] === "`") end += 1
+    const width = end - i
+    if (openWidth === null) {
+      openWidth = width
+    } else if (width === openWidth) {
+      openWidth = null
+    }
+    i = end
+  }
+  return openWidth !== null
+}
+
+function findTrailingPartialMemoryCitationOpen(
+  text: string,
+  minIndex: number,
+  codeSpans: readonly TextRange[]
+): number {
+  for (
+    let len = MEMORY_CITATION_OPEN.length - 1;
+    len >= MEMORY_CITATION_STREAM_PREFIX.length;
+    len -= 1
+  ) {
+    const start = text.length - len
+    if (
+      start >= minIndex &&
+      text.slice(start) === MEMORY_CITATION_OPEN.slice(0, len) &&
+      !isWithin(start, codeSpans) &&
+      !hasUnclosedInlineCodeBefore(text, start)
+    ) {
+      return start
+    }
+  }
+  return -1
+}
+
+/**
+ * Strip Codex `<oai-mem-citation>…</oai-mem-citation>` internal memory
+ * citation blocks from assistant prose outside literal Markdown code spans.
+ * Mirrors `codex_memory_citations::strip_memory_citations` in Rust so live
+ * streaming, replay, and reloaded transcripts stay aligned.
+ */
+function stripCodexMemoryCitations(text: string, isStreaming: boolean): string {
+  const gate = isStreaming
+    ? MEMORY_CITATION_STREAM_PREFIX
+    : MEMORY_CITATION_OPEN
+  if (!text.includes(gate)) return text
+
+  const codeSpans = markdownCodeSpans(text)
+  let searchFrom = 0
+  let copiedFrom = 0
+  let out = ""
+  let changed = false
+
+  for (;;) {
+    const open = indexOfOutsideCode(
+      text,
+      MEMORY_CITATION_OPEN,
+      searchFrom,
+      codeSpans
+    )
+    if (open === -1) break
+    const bodyStart = open + MEMORY_CITATION_OPEN.length
+    const close = indexOfOutsideCode(
+      text,
+      MEMORY_CITATION_CLOSE,
+      bodyStart,
+      codeSpans
+    )
+    if (close !== -1) {
+      // Keep an earlier unclosed prose mention from swallowing text up to the
+      // closing tag of a later real citation block.
+      const nextOpen = indexOfOutsideCode(
+        text,
+        MEMORY_CITATION_OPEN,
+        bodyStart,
+        codeSpans
+      )
+      if (nextOpen !== -1 && nextOpen < close) {
+        searchFrom = nextOpen
+        continue
+      }
+      changed = true
+      out += text.slice(copiedFrom, open)
+      let after = close + MEMORY_CITATION_CLOSE.length
+      if (open === 0 || text[open - 1] === "\n") {
+        if (text.startsWith("\r\n", after)) {
+          after += 2
+        } else if (text[after] === "\n") {
+          after += 1
+        }
+      }
+      copiedFrom = after
+      searchFrom = after
+    } else {
+      if (isUnclosedStructuredMemoryCitation(text.slice(bodyStart))) {
+        changed = true
+        out += text.slice(copiedFrom, open)
+        copiedFrom = text.length
+        break
+      }
+      searchFrom = bodyStart
+    }
+  }
+
+  if (isStreaming) {
+    const partialStart = findTrailingPartialMemoryCitationOpen(
+      text,
+      copiedFrom,
+      codeSpans
+    )
+    if (partialStart !== -1) {
+      changed = true
+      out += text.slice(copiedFrom, partialStart)
+      copiedFrom = text.length
+    }
+  }
+
+  if (!changed) return text
+
+  const remainder = text.slice(copiedFrom)
+  if (remainder.trim().length === 0) {
+    return out.trimEnd()
+  }
+  return out + remainder
 }
 
 /**
@@ -2532,8 +2685,13 @@ export function adaptMessageTurn(
     const block = turn.blocks[index]
 
     if (turn.role === "assistant" && block.type === "text") {
+      const visibleText = stripCodexMemoryCitations(block.text, isStreaming)
+      if (visibleText.length === 0 && block.text.length > 0) {
+        continue
+      }
+
       const goalExpandedParts = expandGoalUpdateText(
-        block.text,
+        visibleText,
         turn.id,
         index,
         text.toolCallFailed,
@@ -2545,7 +2703,7 @@ export function adaptMessageTurn(
       }
 
       const expandedParts = expandInlineToolText(
-        block.text,
+        visibleText,
         turn.id,
         index,
         text.toolCallFailed
@@ -2558,9 +2716,14 @@ export function adaptMessageTurn(
       // Codex Plan mode emits its plan as a `<proposed_plan>…</proposed_plan>`
       // block inside the assistant text; render it as a dedicated card instead
       // of raw text with visible tags. Covers live + reload (same adapter).
-      const proposedPlanParts = expandProposedPlanText(block.text, isStreaming)
+      const proposedPlanParts = expandProposedPlanText(visibleText, isStreaming)
       if (proposedPlanParts) {
         adaptedContent.push(...proposedPlanParts)
+        continue
+      }
+
+      if (visibleText !== block.text) {
+        adaptedContent.push({ type: "text", text: visibleText })
         continue
       }
     }
