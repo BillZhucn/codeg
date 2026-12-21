@@ -148,6 +148,10 @@ function writePersistedQueue(
   const fullKey = queueStorageFullKey(storageKey)
   if (next.length === 0) {
     try {
+      const existing = parsePersistedRecord(
+        window.localStorage.getItem(fullKey)
+      )
+      if (existing && existing.ownerId !== ownerId) return
       window.localStorage.removeItem(fullKey)
     } catch {
       /* ignore */
@@ -183,6 +187,22 @@ function writePersistedQueue(
     } catch {
       /* ignore */
     }
+  }
+}
+
+/** Remove the persisted queue for `storageKey` unless another live window owns it. */
+function discardPersistedQueueIfOwned(
+  storageKey: string | undefined,
+  myOwnerId: string
+): void {
+  if (!storageKey || typeof window === "undefined") return
+  try {
+    const fullKey = queueStorageFullKey(storageKey)
+    const record = parsePersistedRecord(window.localStorage.getItem(fullKey))
+    if (!record || record.ownerId !== myOwnerId) return
+    window.localStorage.removeItem(fullKey)
+  } catch {
+    /* ignore */
   }
 }
 
@@ -383,6 +403,7 @@ export function useMessageQueue(
   const editingItemIdRef = useRef<string | null>(editingItemId)
   const retainKeyRef = useRef(retainKey)
   const storageKeyRef = useRef(storageKey)
+  const lastClaimAtRef = useRef(0)
   const retainOnUnmountRef = useRef(options.retainOnUnmount)
   useEffect(() => {
     retainOnUnmountRef.current = options.retainOnUnmount
@@ -394,15 +415,17 @@ export function useMessageQueue(
     const ownerId = getOwnerId()
     if (prevKey && queueRef.current.length > 0) {
       writePersistedQueue(storageKey, queueRef.current, ownerId)
-      discardPersistedMessageQueue(prevKey)
+      lastClaimAtRef.current = Date.now()
+      discardPersistedQueueIfOwned(prevKey, ownerId)
       return
     }
     if (prevKey) {
-      discardPersistedMessageQueue(prevKey)
+      discardPersistedQueueIfOwned(prevKey, ownerId)
     }
     if (queueRef.current.length === 0 && storageKey) {
       const hydrated = readAndClaimPersistedQueue(storageKey, ownerId)
       if (hydrated.length > 0) {
+        lastClaimAtRef.current = Date.now()
         queueRef.current = hydrated
         retainQueue(retainKeyRef.current, hydrated)
         setQueue(hydrated)
@@ -411,24 +434,28 @@ export function useMessageQueue(
   }, [storageKey, getOwnerId])
   useEffect(() => {
     if (!storageKey || typeof window === "undefined") return
+    if (lastClaimAtRef.current === 0 && queueRef.current.length > 0) {
+      lastClaimAtRef.current = Date.now()
+    }
     const fullKey = queueStorageFullKey(storageKey)
     const handleStorage = (event: StorageEvent) => {
       if (event.key !== fullKey) return
       const myOwnerId = getOwnerId()
       const record = parsePersistedRecord(event.newValue)
-      // Another window cleared the queue, or claimed the same hydrated items
-      // (break simultaneous-mount ties deterministically by ownerId).
+      // Another window cleared the queue, took over after lease expiry, or
+      // claimed the same hydrated items simultaneously (break ties by ownerId).
       const currentIds = new Set(queueRef.current.map((item) => item.id))
       const overlapsCurrent =
         record != null && record.items.some((item) => currentIds.has(item.id))
-      const lostOwnership =
-        !record ||
-        record.items.length === 0 ||
-        (overlapsCurrent &&
-          record.ownerId !== null &&
-          record.ownerId !== myOwnerId &&
-          isClaimedByAnotherWindow(record, myOwnerId) &&
+      const anotherOwnerClaimed =
+        overlapsCurrent &&
+        record.ownerId !== null &&
+        record.ownerId !== myOwnerId &&
+        isClaimedByAnotherWindow(record, myOwnerId) &&
+        (record.updatedAt - lastClaimAtRef.current > 1_000 ||
           record.ownerId < myOwnerId)
+      const lostOwnership =
+        !record || record.items.length === 0 || anotherOwnerClaimed
       if (lostOwnership && queueRef.current.length > 0) {
         queueRef.current = []
         retainQueue(retainKeyRef.current, [])
@@ -462,6 +489,7 @@ export function useMessageQueue(
       }
       if (queueRef.current.length > 0) {
         writePersistedQueue(storageKeyRef.current, queueRef.current, myOwnerId)
+        lastClaimAtRef.current = Date.now()
       }
     }
     window.addEventListener("storage", handleStorage)
@@ -489,7 +517,7 @@ export function useMessageQueue(
         retainedQueues.delete(key)
         retainedEditingItemIds.delete(key)
         if (storageKeyRef.current) {
-          discardPersistedMessageQueue(storageKeyRef.current)
+          discardPersistedQueueIfOwned(storageKeyRef.current, getOwnerId())
         }
       }
     }
@@ -503,6 +531,7 @@ export function useMessageQueue(
       queueRef.current = next
       retainQueue(retainKeyRef.current, next)
       writePersistedQueue(storageKeyRef.current, next, getOwnerId())
+      if (next.length > 0) lastClaimAtRef.current = Date.now()
       setQueue(next)
     },
     [getOwnerId]

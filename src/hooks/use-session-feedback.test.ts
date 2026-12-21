@@ -1183,4 +1183,38 @@ describe("useSessionFeedback steered-note strips", () => {
     })
     await waitFor(() => expect(result.current.notes).toHaveLength(0))
   })
+
+  it("preserves feedback submitted while a reconnect snapshot request is in flight", async () => {
+    mockSnapshot.mockResolvedValueOnce(
+      snapshot({ feedback: [note("n-old", "old pending")] })
+    )
+    const { result } = renderHook(() => useSessionFeedback(baseProps))
+    await waitFor(() => expect(result.current.notes).toHaveLength(1))
+
+    let resolveReconnect: (snap: LiveSessionSnapshot) => void = () => {}
+    mockSnapshot.mockReturnValueOnce(
+      new Promise<LiveSessionSnapshot>((resolve) => {
+        resolveReconnect = resolve
+      })
+    )
+    act(() => {
+      capturedReconnect?.()
+    })
+    // A new note arrives after the reconnect snapshot request began.
+    act(() => {
+      capturedHandler?.({
+        type: "feedback_submitted",
+        connection_id: "c1",
+        item: note("n-new", "fresh pending"),
+      } as unknown as EventEnvelope)
+    })
+    await waitFor(() => expect(result.current.notes).toHaveLength(2))
+
+    await act(async () => {
+      resolveReconnect(snapshot({ feedback: [] }))
+    })
+    await waitFor(() =>
+      expect(result.current.notes.map((n) => n.id)).toEqual(["n-new"])
+    )
+  })
 })

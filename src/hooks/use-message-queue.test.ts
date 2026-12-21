@@ -455,4 +455,30 @@ describe("useMessageQueue localStorage persistence", () => {
     resumed.unmount()
     window.sessionStorage.removeItem("codeg:message-queue:owner-id")
   })
+
+  it("does not delete another window's owned queue when a non-owning tab unmounts", () => {
+    const storageKey = trackStorage("conv:shared-close")
+    const retainKey = trackRetain("tab-non-owner")
+    const fullKey = `codeg:message-queue:v1:${storageKey}`
+    const payload = JSON.stringify({
+      v: 2,
+      ownerId: "win-a",
+      updatedAt: Date.now(),
+      items: [{ id: "q1", draft: draft("owned by win-a"), modeId: null }],
+    })
+    window.sessionStorage.setItem("codeg:message-queue:owner-id", "win-b")
+    window.localStorage.setItem(fullKey, payload)
+
+    const viewer = renderHook(() =>
+      useMessageQueue({
+        retainKey,
+        storageKey,
+        retainOnUnmount: () => false,
+      })
+    )
+    expect(viewer.result.current.queue).toEqual([])
+    viewer.unmount()
+
+    expect(window.localStorage.getItem(fullKey)).toBe(payload)
+  })
 })

@@ -108,7 +108,9 @@ function mergeNotes(
 
 function reconcileNotes(
   snapshotNotes: FeedbackItem[],
-  prev: FeedbackItem[]
+  prev: FeedbackItem[],
+  preserveAfterSeq?: number,
+  submittedSeq?: ReadonlyMap<string, number>
 ): FeedbackItem[] {
   const prevById = new Map<string, FeedbackItem>()
   for (const item of prev) prevById.set(item.id, item)
@@ -129,9 +131,14 @@ function reconcileNotes(
     }
   }
   // Failed native prompts outlive turn resets until the user resends or
-  // dismisses them, so never drop them during snapshot reconciliation.
+  // dismisses them, and notes submitted after an in-flight reconnect snapshot
+  // started must not be erased by that older snapshot.
   for (const item of prev) {
-    if (!seen.has(item.id) && item.status === "failed") {
+    if (seen.has(item.id)) continue
+    const createdSeq = submittedSeq?.get(item.id) ?? 0
+    const receivedAfterSnapshot =
+      preserveAfterSeq !== undefined && createdSeq > preserveAfterSeq
+    if (item.status === "failed" || receivedAfterSnapshot) {
       next.push(item)
     }
   }
@@ -339,11 +346,15 @@ export function useSessionFeedback({
   // turn already cleared them, so applying the stale snapshot would resurrect
   // them.
   const turnGenRef = useRef(0)
+  const liveSeqRef = useRef(0)
+  const liveSubmittedSeqRef = useRef(new Map<string, number>())
 
   const isPrompting = connStatus === "prompting"
 
   const rememberNote = useCallback((item: FeedbackItem) => {
     if (dismissedRef.current.has(item.id)) return
+    liveSeqRef.current += 1
+    liveSubmittedSeqRef.current.set(item.id, liveSeqRef.current)
     const reconciled = { ...item, ...settlements.current.get(item.id) }
     setNotes((prev) =>
       prev.some((n) => n.id === item.id) ? prev : [...prev, reconciled]
@@ -359,7 +370,8 @@ export function useSessionFeedback({
         feedback_tool_available?: boolean
         native_steering_available?: boolean
       },
-      mode: "hydrate" | "reconcile"
+      mode: "hydrate" | "reconcile",
+      preserveAfterSeq?: number
     ) => {
       // Tool availability is fixed at launch and only ever upgrades to true.
       if (snap.feedback_tool_available) setToolAvailable(true)
@@ -383,7 +395,14 @@ export function useSessionFeedback({
         setNotes((prev) => mergeNotes(reconciled, prev))
         return
       }
-      setNotes((prev) => reconcileNotes(reconciled, prev))
+      setNotes((prev) =>
+        reconcileNotes(
+          reconciled,
+          prev,
+          preserveAfterSeq,
+          liveSubmittedSeqRef.current
+        )
+      )
     },
     []
   )
@@ -403,6 +422,7 @@ export function useSessionFeedback({
     /* eslint-enable react-hooks/set-state-in-effect */
     steeringDowngradedRef.current = false
     lastReconciledRevRef.current = 0
+    liveSubmittedSeqRef.current.clear()
     settlements.current.clear()
     submittedBlocks.current.clear()
     // `dismissedRef` deliberately survives this reset: note ids are uuids, so a
@@ -475,13 +495,14 @@ export function useSessionFeedback({
     let cancelled = false
     const off = onTransportReconnect(() => {
       const startGen = turnGenRef.current
+      const reqLiveSeq = liveSeqRef.current
       const cid = connectionId
       void acpGetSessionSnapshot(cid)
         .then((snap) => {
           if (cancelled || !snap) return
           if (connectionIdRef.current !== cid) return
           if (turnGenRef.current !== startGen) return
-          applySnapshotFeedback(snap, "reconcile")
+          applySnapshotFeedback(snap, "reconcile", reqLiveSeq)
         })
         .catch(() => {})
     })
@@ -567,6 +588,7 @@ export function useSessionFeedback({
             // message can start this turn before they saw the rejection. It
             // stays here (with its blocks) until resent or dismissed.
             turnGenRef.current += 1
+            liveSubmittedSeqRef.current.clear()
             const failed = new Set(
               [...settlements.current]
                 .filter(([, settlement]) => settlement.status === "failed")
