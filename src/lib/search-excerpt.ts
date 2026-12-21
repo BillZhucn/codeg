@@ -32,7 +32,7 @@ export function excerptParts(
 
 /** Remove highlight markers from an excerpt for plain-text titles/tooltips. */
 export function stripExcerptMarkers(excerpt: string): string {
-  return excerpt.replaceAll(MARK_OPEN, "").replaceAll(MARK_CLOSE, "")
+  return excerpt.split(MARK_OPEN).join("").split(MARK_CLOSE).join("")
 }
 
 /**
