@@ -935,6 +935,31 @@ describe("adaptMessageTurn codex memory citations", () => {
     expect(wrap(headingInline).content).toEqual([
       { type: "text", text: headingInline },
     ])
+
+    const lazyList =
+      "- Use `<oai-mem-citation>\n</oai-mem-citation>` literally."
+    expect(wrap(lazyList).content).toEqual([{ type: "text", text: lazyList }])
+
+    const lazyBq = "> Use `<oai-mem-citation>\n</oai-mem-citation>` literally."
+    expect(wrap(lazyBq).content).toEqual([{ type: "text", text: lazyBq }])
+
+    const orderedTwo =
+      "Use `<oai-mem-citation>\n2. </oai-mem-citation>` literally."
+    expect(wrap(orderedTwo).content).toEqual([
+      { type: "text", text: orderedTwo },
+    ])
+
+    const thematicThenCode =
+      "- item\n- - -\n    <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(thematicThenCode).content).toEqual([
+      { type: "text", text: thematicThenCode },
+    ])
+
+    const setextThenCode =
+      "Title\n===\n    <oai-mem-citation>quoted</oai-mem-citation>"
+    expect(wrap(setextThenCode).content).toEqual([
+      { type: "text", text: setextThenCode },
+    ])
   })
 
   it("preserves citations inside nested blockquote and list fences", () => {

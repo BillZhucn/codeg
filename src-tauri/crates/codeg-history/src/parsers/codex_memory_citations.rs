@@ -215,7 +215,7 @@ impl<'a> LineCursor<'a> {
         }
     }
 
-    fn parse_list_marker(&mut self) -> Option<usize> {
+    fn parse_list_marker(&mut self, in_paragraph: bool) -> Option<usize> {
         let saved = *self;
         let indent = self.consume_spaces(3);
         if self.peek_is_space() {
@@ -241,6 +241,17 @@ impl<'a> LineCursor<'a> {
                     *self = saved;
                     return None;
                 }
+                if in_paragraph {
+                    let num = &bytes[start..pos];
+                    let trimmed = num
+                        .iter()
+                        .position(|&d| d != b'0')
+                        .map_or(&[][..], |nz| &num[nz..]);
+                    if trimmed != b"1" {
+                        *self = saved;
+                        return None;
+                    }
+                }
                 let width = digits + 1;
                 self.idx += width;
                 self.col += width;
@@ -254,6 +265,10 @@ impl<'a> LineCursor<'a> {
 
         let after_marker = *self;
         if self.is_blank() {
+            if in_paragraph {
+                *self = saved;
+                return None;
+            }
             return Some(indent + marker_width + 1);
         }
         let after_spaces = self.consume_spaces(usize::MAX);
@@ -306,6 +321,45 @@ impl<'a> LineCursor<'a> {
             }
         }
         count >= 3
+    }
+
+    fn is_setext_underline(&self) -> bool {
+        let mut probe = *self;
+        probe.consume_spaces(3);
+        if probe.peek_is_space() {
+            return false;
+        }
+        let Some(marker) = probe.peek_byte().filter(|b| matches!(b, b'=' | b'-')) else {
+            return false;
+        };
+        let bytes = probe.line.as_bytes();
+        let mut i = probe.idx;
+        while bytes.get(i) == Some(&marker) {
+            i += 1;
+        }
+        bytes[i..].iter().all(|&b| b == b' ' || b == b'\t')
+    }
+
+    fn is_lazy_continuation(&self) -> bool {
+        if self.is_blank()
+            || self.is_thematic_break()
+            || self.is_atx_heading()
+            || self.is_setext_underline()
+        {
+            return false;
+        }
+        let mut probe = *self;
+        if probe.consume_blockquote() {
+            return false;
+        }
+        probe = *self;
+        if probe.parse_list_marker(true).is_some() {
+            return false;
+        }
+        probe = *self;
+        probe
+            .parse_fence_marker()
+            .is_none_or(|(ch, _, rest)| ch == b'`' && rest.as_bytes().contains(&b'`'))
     }
 
     fn parse_fence_marker(&mut self) -> Option<(u8, usize, &'a str)> {
@@ -373,17 +427,25 @@ fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
             matched += 1;
         }
 
+        let mut handled_lazy = false;
         if let Some((_, _, fence_start, _)) = fence.filter(|&(_, _, _, depth)| matched < depth) {
             spans.push((fence_start, prev_line_end));
             fence = None;
         }
         if fence.is_none() && matched < containers.len() {
-            flush_inline_block(bytes, &mut inline_block, &mut spans);
-            containers.truncate(matched);
-            in_paragraph = false;
+            if in_paragraph && cursor.is_lazy_continuation() {
+                inline_block.push((line_start + cursor.idx, content_end));
+                handled_lazy = true;
+            } else {
+                flush_inline_block(bytes, &mut inline_block, &mut spans);
+                containers.truncate(matched);
+                in_paragraph = false;
+            }
         }
 
-        if let Some((fence_char, fence_len, fence_start, _)) = fence {
+        if handled_lazy {
+            // Continues the active paragraph without closing its containers.
+        } else if let Some((fence_char, fence_len, fence_start, _)) = fence {
             if cursor.parse_fence_marker().is_some_and(|(ch, run_len, rest)| {
                 ch == fence_char && run_len >= fence_len && rest.trim().is_empty()
             }) {
@@ -399,11 +461,14 @@ fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
                 if !in_paragraph && cursor.has_four_space_indent() {
                     break;
                 }
+                if cursor.is_thematic_break() || (in_paragraph && cursor.is_setext_underline()) {
+                    break;
+                }
                 if cursor.consume_blockquote() {
                     flush_inline_block(bytes, &mut inline_block, &mut spans);
                     containers.push(Container::Blockquote);
                     in_paragraph = false;
-                } else if let Some(needed) = cursor.parse_list_marker() {
+                } else if let Some(needed) = cursor.parse_list_marker(in_paragraph) {
                     flush_inline_block(bytes, &mut inline_block, &mut spans);
                     containers.push(Container::ListItem(needed));
                     in_paragraph = false;
@@ -434,7 +499,9 @@ fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
                     inline_block.push(slice);
                     flush_inline_block(bytes, &mut inline_block, &mut spans);
                     in_paragraph = false;
-                } else if cursor.is_thematic_break() {
+                } else if cursor.is_thematic_break()
+                    || (in_paragraph && cursor.is_setext_underline())
+                {
                     flush_inline_block(bytes, &mut inline_block, &mut spans);
                     in_paragraph = false;
                 } else {
@@ -738,6 +805,27 @@ MEMORY.md:179-181|note=[prior web transport customizations and Tailscale context
         let heading_inline = "Unclosed `foo\n# Heading `<oai-mem-citation>x</oai-mem-citation>`";
         assert!(matches!(
             strip_memory_citations(heading_inline),
+            Cow::Borrowed(_)
+        ));
+
+        let lazy_list = "- Use `<oai-mem-citation>\n</oai-mem-citation>` literally.";
+        assert!(matches!(strip_memory_citations(lazy_list), Cow::Borrowed(_)));
+
+        let lazy_bq = "> Use `<oai-mem-citation>\n</oai-mem-citation>` literally.";
+        assert!(matches!(strip_memory_citations(lazy_bq), Cow::Borrowed(_)));
+
+        let ordered_two = "Use `<oai-mem-citation>\n2. </oai-mem-citation>` literally.";
+        assert!(matches!(strip_memory_citations(ordered_two), Cow::Borrowed(_)));
+
+        let thematic_then_code = "- item\n- - -\n    <oai-mem-citation>quoted</oai-mem-citation>";
+        assert!(matches!(
+            strip_memory_citations(thematic_then_code),
+            Cow::Borrowed(_)
+        ));
+
+        let setext_then_code = "Title\n===\n    <oai-mem-citation>quoted</oai-mem-citation>";
+        assert!(matches!(
+            strip_memory_citations(setext_then_code),
             Cow::Borrowed(_)
         ));
     }

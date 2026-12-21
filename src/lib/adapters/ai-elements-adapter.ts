@@ -561,7 +561,10 @@ function consumeListIndent(cursor: LineCursor, needed: number): boolean {
   return false
 }
 
-function parseListMarker(cursor: LineCursor): number | null {
+function parseListMarker(
+  cursor: LineCursor,
+  inParagraph: boolean
+): number | null {
   const saved = cloneCursor(cursor)
   const indent = consumeSpaces(cursor, 3)
   if (peekIsSpace(cursor)) {
@@ -589,6 +592,13 @@ function parseListMarker(cursor: LineCursor): number | null {
       Object.assign(cursor, saved)
       return null
     }
+    if (
+      inParagraph &&
+      cursor.line.slice(cursor.idx, pos).replace(/^0+/, "") !== "1"
+    ) {
+      Object.assign(cursor, saved)
+      return null
+    }
     markerWidth = digits + 1
     cursor.idx += markerWidth
     cursor.col += markerWidth
@@ -599,6 +609,10 @@ function parseListMarker(cursor: LineCursor): number | null {
 
   const afterMarker = cloneCursor(cursor)
   if (isCursorBlank(cursor)) {
+    if (inParagraph) {
+      Object.assign(cursor, saved)
+      return null
+    }
     return indent + markerWidth + 1
   }
   const afterSpaces = consumeSpaces(cursor, Number.POSITIVE_INFINITY)
@@ -653,6 +667,41 @@ function isThematicBreak(cursor: LineCursor): boolean {
     }
   }
   return count >= 3
+}
+
+function isSetextUnderline(cursor: LineCursor): boolean {
+  const probe = cloneCursor(cursor)
+  consumeSpaces(probe, 3)
+  if (peekIsSpace(probe)) return false
+  const marker = peekChar(probe)
+  if (marker !== "=" && marker !== "-") return false
+  let pos = probe.idx
+  while (pos < probe.line.length && probe.line[pos] === marker) {
+    pos += 1
+  }
+  for (let i = pos; i < probe.line.length; i += 1) {
+    const ch = probe.line[i]
+    if (ch !== " " && ch !== "\t") return false
+  }
+  return true
+}
+
+function isLazyContinuation(cursor: LineCursor): boolean {
+  if (
+    isCursorBlank(cursor) ||
+    isThematicBreak(cursor) ||
+    isAtxHeading(cursor) ||
+    isSetextUnderline(cursor)
+  ) {
+    return false
+  }
+  let probe = cloneCursor(cursor)
+  if (consumeBlockquote(probe)) return false
+  probe = cloneCursor(cursor)
+  if (parseListMarker(probe, true) !== null) return false
+  probe = cloneCursor(cursor)
+  const marker = parseFenceMarker(probe)
+  return marker === null || (marker.char === "`" && marker.rest.includes("`"))
 }
 
 function parseFenceMarker(
@@ -738,17 +787,25 @@ function markdownCodeSpans(text: string): TextRange[] {
       matched += 1
     }
 
+    let handledLazy = false
     if (fence && matched < fence.depth) {
       spans.push([fence.start, prevLineEnd])
       fence = null
     }
     if (!fence && matched < containers.length) {
-      flushInlineBlock(text, inlineBlock, spans)
-      containers.length = matched
-      inParagraph = false
+      if (inParagraph && isLazyContinuation(cursor)) {
+        inlineBlock.push([lineStart + cursor.idx, contentEnd])
+        handledLazy = true
+      } else {
+        flushInlineBlock(text, inlineBlock, spans)
+        containers.length = matched
+        inParagraph = false
+      }
     }
 
-    if (fence) {
+    if (handledLazy) {
+      // Continues the active paragraph without closing its containers.
+    } else if (fence) {
       // A closing fence repeats the opener's character at least as many times,
       // with nothing but whitespace after it.
       const marker = parseFenceMarker(cursor)
@@ -768,12 +825,18 @@ function markdownCodeSpans(text: string): TextRange[] {
     } else {
       for (;;) {
         if (!inParagraph && hasFourSpaceIndent(cursor)) break
+        if (
+          isThematicBreak(cursor) ||
+          (inParagraph && isSetextUnderline(cursor))
+        ) {
+          break
+        }
         if (consumeBlockquote(cursor)) {
           flushInlineBlock(text, inlineBlock, spans)
           containers.push({ kind: "blockquote" })
           inParagraph = false
         } else {
-          const needed = parseListMarker(cursor)
+          const needed = parseListMarker(cursor, inParagraph)
           if (needed === null) break
           flushInlineBlock(text, inlineBlock, spans)
           containers.push({ kind: "list", indent: needed })
@@ -807,7 +870,10 @@ function markdownCodeSpans(text: string): TextRange[] {
             inlineBlock.push(slice)
             flushInlineBlock(text, inlineBlock, spans)
             inParagraph = false
-          } else if (isThematicBreak(cursor)) {
+          } else if (
+            isThematicBreak(cursor) ||
+            (inParagraph && isSetextUnderline(cursor))
+          ) {
             flushInlineBlock(text, inlineBlock, spans)
             inParagraph = false
           } else {
