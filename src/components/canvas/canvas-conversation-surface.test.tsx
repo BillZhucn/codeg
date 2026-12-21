@@ -738,6 +738,7 @@ describe("CanvasConversationSurface live-feedback steering and message queue", (
   })
 
   it("steers permission rejection notes natively while prompting and queues otherwise", async () => {
+    vi.useFakeTimers()
     feedback.steer.mockResolvedValue({ id: "n1", text: "nope", status: "sent" })
     const { rerender } = renderSurface("prompting")
     const reject = shell.props?.onRejectPermissionWithNote as (
@@ -826,5 +827,36 @@ describe("CanvasConversationSurface live-feedback steering and message queue", (
       />
     )
     expect(shell.props?.queue as QueuedMessage[]).toHaveLength(0)
+  })
+
+  it("adopts a late-arriving conversationId without re-creating the conversation", async () => {
+    api.createConversation.mockReset()
+    const { rerender } = render(
+      <CanvasConversationSurface
+        contextKey="file-ask-new-late"
+        conversationId={null}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        isActive
+      />
+    )
+
+    rerender(
+      <CanvasConversationSurface
+        contextKey="file-ask-new-late"
+        conversationId={88}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        isActive
+      />
+    )
+
+    await act(async () => {
+      ;(shell.props?.onSend as (d: PromptDraft) => void)(draft)
+    })
+
+    expect(api.createConversation).not.toHaveBeenCalled()
+    expect(lifecycle.handleSend).toHaveBeenCalledTimes(1)
+    expect(lifecycle.handleSend.mock.calls[0]?.[2]?.conversationId).toBe(88)
   })
 })

@@ -435,7 +435,7 @@ describe("KeptAskTabs", () => {
     })
 
     expect(screen.getByTestId("ask-surface-file-ask-new-d1")).toBe(surface)
-    expect(mocks.surfaceProps["file-ask-new-d1"].conversationId).toBeNull()
+    expect(mocks.surfaceProps["file-ask-new-d1"].conversationId).toBe(88)
     expect(
       screen.getByRole("button", {
         name: enMessages.Folder.askConversations.openInSplitTab,

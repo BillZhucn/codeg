@@ -349,6 +349,16 @@ export function CanvasConversationSurface({
     )
   }, [contextKey, conversationId, effectiveConversationId, migrateConversation])
 
+  // Adopt a late-arriving database id on a draft surface (e.g. after a
+  // desktop/mobile layout remount while `createAskConversation` was in flight)
+  // without re-keying its runtime session.
+  useEffect(() => {
+    if (conversationId == null || effectiveConversationId === conversationId) {
+      return
+    }
+    setDbConversationId(effectiveConversationId, conversationId)
+  }, [conversationId, effectiveConversationId, setDbConversationId])
+
   // Drafts only (codeg#1179): a persisted conversation keeps no local mode
   // pick — its composer reads the connection's recorded pick, else the mode
   // the backend restored from the conversation's own stored selection.
@@ -885,7 +895,11 @@ export function CanvasConversationSurface({
       // the composer cleared itself when the message left — hand the draft back
       // so a flaky link never costs the user what they wrote.
       const onSendFailed = () => {
-        rollBack()
+        removeOptimisticTurn(effectiveConversationId, optimisticTurn.id)
+        const persistedId = dbConversationIdRef.current
+        if (persistedId != null && persistedId !== effectiveConversationId) {
+          removeOptimisticTurn(persistedId, optimisticTurn.id)
+        }
         handBack()
       }
       // No connection to send on by the time the send reached it. Return

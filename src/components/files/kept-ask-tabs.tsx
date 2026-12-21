@@ -193,9 +193,9 @@ const KeptAskTabView = memo(function KeptAskTabView({
     workingDir,
   } = tab.ask
   const contextKey = askTabContextKey(tab)
-  // Fixed at mount so a draft ask tab that creates its database row keeps its
-  // runtime session and streaming surface mounted without re-keying.
-  const [mountConversationId] = useState(conversationId)
+  // Keep `initialSend` pinned at mount so a consumed first message never
+  // re-fires, while letting `conversationId` flow through so a remounted
+  // surface adopts a late-resolving `createAskConversation` row id.
   const [initialSend] = useState(tab.ask.initialSend ?? null)
 
   const asks = useLinkedConversations(parentConversationId, kind)
@@ -337,7 +337,7 @@ const KeptAskTabView = memo(function KeptAskTabView({
         </div>
         <CanvasConversationSurface
           contextKey={contextKey}
-          conversationId={mountConversationId}
+          conversationId={conversationId}
           agentType={agentType}
           draftTarget={draftTarget}
           createDraftConversation={
