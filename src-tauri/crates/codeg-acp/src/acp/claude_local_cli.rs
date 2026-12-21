@@ -8,7 +8,7 @@
 //! settings delivery).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
@@ -143,6 +143,108 @@ pub fn detect_install_kind_on_disk(path: &Path) -> ClaudeLocalCliInstallKind {
         Ok(resolved) => detect_install_kind(&resolved),
         Err(_) => kind,
     }
+}
+
+/// Infer the global npm prefix owning `path` when it matches a standard
+/// global npm layout for `@anthropic-ai/claude-code`:
+/// - Unix/macOS: `<prefix>/lib/node_modules/@anthropic-ai/claude-code/...`
+/// - Windows: `<prefix>/claude.cmd` (with `<prefix>/node_modules/@anthropic-ai/claude-code`)
+///   or `<prefix>/node_modules/@anthropic-ai/claude-code/...` when `<prefix>/claude.cmd` exists.
+///
+/// Returns `None` for project-local installs (`<proj>/node_modules/.bin/...`)
+/// or unrecognized layouts so auto-update never mutates an unrelated global prefix.
+pub fn infer_npm_global_prefix_on_disk(path: &Path) -> Option<PathBuf> {
+    if let Some(prefix) = infer_windows_global_shim_prefix(path) {
+        return Some(prefix);
+    }
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        if let Some(prefix) = infer_unix_global_prefix(&resolved) {
+            return Some(prefix);
+        }
+        if let Some(prefix) = infer_windows_global_shim_prefix(&resolved) {
+            return Some(prefix);
+        }
+    }
+    infer_unix_global_prefix(path)
+}
+
+fn infer_unix_global_prefix(path: &Path) -> Option<PathBuf> {
+    let comps: Vec<Component<'_>> = path.components().collect();
+    for i in 0..comps.len() {
+        let is_lib = comps[i]
+            .as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("lib"));
+        if !is_lib {
+            continue;
+        }
+        let is_node_modules = comps
+            .get(i + 1)
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("node_modules"));
+        let is_scope = comps
+            .get(i + 2)
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("@anthropic-ai"));
+        let is_pkg = comps
+            .get(i + 3)
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("claude-code"));
+        if is_node_modules && is_scope && is_pkg && i > 0 {
+            let mut prefix = PathBuf::new();
+            for comp in &comps[..i] {
+                prefix.push(comp.as_os_str());
+            }
+            return Some(prefix);
+        }
+    }
+    None
+}
+
+fn has_claude_npm_pkg_under(prefix: &Path) -> bool {
+    prefix
+        .join("node_modules")
+        .join("@anthropic-ai")
+        .join("claude-code")
+        .is_dir()
+}
+
+fn infer_windows_global_shim_prefix(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    // A shim directly in `<prefix>/claude.{cmd,ps1}` alongside
+    // `<prefix>/node_modules/@anthropic-ai/claude-code` is a global Windows prefix.
+    // Project-local `<proj>/node_modules/.bin/claude.cmd` fails because
+    // `.bin/node_modules/@anthropic-ai/claude-code` does not exist.
+    if has_claude_npm_pkg_under(parent) {
+        return Some(parent.to_path_buf());
+    }
+    // Or a direct script path `<prefix>/node_modules/@anthropic-ai/claude-code/...`
+    // where `<prefix>/claude.cmd` or `<prefix>/claude.ps1` exists.
+    let comps: Vec<Component<'_>> = path.components().collect();
+    for i in 0..comps.len() {
+        let is_node_modules = comps[i]
+            .as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("node_modules"));
+        let is_scope = comps
+            .get(i + 1)
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("@anthropic-ai"));
+        let is_pkg = comps
+            .get(i + 2)
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("claude-code"));
+        if is_node_modules && is_scope && is_pkg && i > 0 {
+            let mut prefix = PathBuf::new();
+            for comp in &comps[..i] {
+                prefix.push(comp.as_os_str());
+            }
+            if prefix.join("claude.cmd").is_file() || prefix.join("claude.ps1").is_file() {
+                return Some(prefix);
+            }
+        }
+    }
+    None
 }
 
 fn find_non_blank_var_ci(map: &BTreeMap<String, String>, name: &str) -> Option<String> {
@@ -327,6 +429,67 @@ mod tests {
             )),
             ClaudeLocalCliInstallKind::Npm
         );
+    }
+
+    #[test]
+    fn infer_npm_global_prefix_targets_only_recognized_global_layouts() {
+        assert_eq!(
+            infer_unix_global_prefix(Path::new(
+                "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"
+            )),
+            Some(PathBuf::from("/opt/homebrew"))
+        );
+        assert_eq!(
+            infer_unix_global_prefix(Path::new(
+                "/home/alice/.nvm/versions/node/v22.14.0/lib/node_modules/@anthropic-ai/claude-code/cli.js"
+            )),
+            Some(PathBuf::from("/home/alice/.nvm/versions/node/v22.14.0"))
+        );
+        assert_eq!(
+            infer_unix_global_prefix(Path::new(
+                "/opt/node/lib/node_modules/other-pkg/cli.js"
+            )),
+            None
+        );
+        assert_eq!(
+            infer_unix_global_prefix(Path::new(
+                "/workspace/project/node_modules/@anthropic-ai/claude-code/cli.js"
+            )),
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir
+            .path()
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        let shim = dir.path().join("claude.cmd");
+        std::fs::write(&shim, "@echo off\n").unwrap();
+        assert_eq!(
+            infer_npm_global_prefix_on_disk(&shim),
+            Some(dir.path().to_path_buf())
+        );
+        assert_eq!(
+            infer_npm_global_prefix_on_disk(&pkg_dir.join("cli.js")),
+            Some(dir.path().to_path_buf())
+        );
+
+        // Project-local node_modules/.bin/claude.cmd must NOT match a global prefix.
+        let proj = tempfile::tempdir().unwrap();
+        let bin_dir = proj.path().join("node_modules").join(".bin");
+        let proj_pkg = proj
+            .path()
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&proj_pkg).unwrap();
+        let local_shim = bin_dir.join("claude.cmd");
+        std::fs::write(&local_shim, "@echo off\n").unwrap();
+        assert_eq!(infer_npm_global_prefix_on_disk(&local_shim), None);
+        assert_eq!(infer_npm_global_prefix_on_disk(&proj_pkg.join("cli.js")), None);
     }
 
     #[test]

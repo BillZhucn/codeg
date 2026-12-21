@@ -17253,7 +17253,9 @@ pub async fn acp_update_claude_local_cli_core(
     db: &AppDatabase,
     emitter: &EventEmitter,
 ) -> Result<crate::acp::claude_local_cli::ClaudeLocalCliStatus, AcpError> {
-    use crate::acp::claude_local_cli::{ClaudeLocalCliInstallKind, CLAUDE_CODE_NPM_PACKAGE};
+    use crate::acp::claude_local_cli::{
+        self, ClaudeLocalCliInstallKind, CLAUDE_CODE_NPM_PACKAGE,
+    };
 
     emit_agent_install_event(emitter, &task_id, AgentInstallEventKind::Started, "");
 
@@ -17267,24 +17269,39 @@ pub async fn acp_update_claude_local_cli_core(
 
         let npm_pkg_latest = format!("{CLAUDE_CODE_NPM_PACKAGE}@latest");
         let npm_registry_arg = format!("--registry={NPM_OFFICIAL_REGISTRY}");
-        let npm_bin = if status.install_kind == Some(ClaudeLocalCliInstallKind::Npm) {
-            resolve_command_on_path("npm")
-        } else {
-            None
-        };
+        let cli_path = Path::new(effective_path);
 
-        let (success, stderr) = if let Some(npm_path) = npm_bin.as_deref() {
-            let args = ["install", "-g", npm_pkg_latest.as_str(), npm_registry_arg.as_str()];
+        let (success, stderr) = if status.install_kind == Some(ClaudeLocalCliInstallKind::Npm) {
+            let Some(npm_path) = resolve_command_on_path("npm") else {
+                return Err(AcpError::protocol(
+                    "npm was not found on PATH; cannot auto-update this npm Claude Code CLI installation.",
+                ));
+            };
+            let Some(prefix) = claude_local_cli::infer_npm_global_prefix_on_disk(cli_path) else {
+                return Err(AcpError::protocol(format!(
+                    "Cannot auto-update npm Claude Code CLI at {}: its global npm prefix could not be determined (project-local or custom layout). Please update it with your package manager.",
+                    cli_path.display()
+                )));
+            };
+            let prefix_str = prefix.to_string_lossy().to_string();
+            let args = [
+                "install",
+                "-g",
+                "--prefix",
+                prefix_str.as_str(),
+                npm_pkg_latest.as_str(),
+                npm_registry_arg.as_str(),
+            ];
             emit_agent_install_event(
                 emitter,
                 &task_id,
                 AgentInstallEventKind::Log,
                 format!("$ {} {}", npm_path.display(), args.join(" ")),
             );
-            run_streaming_command(npm_path, &args, &task_id, emitter, SYSTEM_UPDATE_TIMEOUT).await?
+            run_streaming_command(&npm_path, &args, &task_id, emitter, SYSTEM_UPDATE_TIMEOUT)
+                .await?
         } else {
             let args = ["update"];
-            let cli_path = Path::new(effective_path);
             emit_agent_install_event(
                 emitter,
                 &task_id,
