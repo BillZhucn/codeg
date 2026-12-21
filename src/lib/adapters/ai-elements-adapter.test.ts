@@ -851,6 +851,44 @@ describe("adaptMessageTurn codex memory citations", () => {
     ])
   })
 
+  it("preserves citations inside nested blockquote and list fences", () => {
+    const quotedBody = sampleBlock
+      .split("\n")
+      .map((line) => `> ${line}`)
+      .join("\n")
+    const bqTilde = `> ~~~xml\n${quotedBody}\n> ~~~`
+    expect(wrap(bqTilde).content).toEqual([{ type: "text", text: bqTilde }])
+    expect(wrap(`${bqTilde}\n\n${sampleBlock}`).content).toEqual([
+      { type: "text", text: bqTilde },
+    ])
+
+    const bqUnclosed = `> ~~~xml\n> <oai-mem-citation>quoted</oai-mem-citation>\n\n${sampleBlock}`
+    expect(wrap(bqUnclosed).content).toEqual([
+      {
+        type: "text",
+        text: "> ~~~xml\n> <oai-mem-citation>quoted</oai-mem-citation>",
+      },
+    ])
+
+    const listBody = sampleBlock
+      .split("\n")
+      .map((line) => `    ${line}`)
+      .join("\n")
+    const orderedList = `10. Example:\n\n    \`\`\`xml\n${listBody}\n    \`\`\``
+    expect(wrap(orderedList).content).toEqual([
+      { type: "text", text: orderedList },
+    ])
+
+    const nestedBody = sampleBlock
+      .split("\n")
+      .map((line) => `>   ${line}`)
+      .join("\n")
+    const nested = `> - Example:\n>   ~~~xml\n${nestedBody}\n>   ~~~`
+    expect(wrap(`${nested}\n\n${sampleBlock}`).content).toEqual([
+      { type: "text", text: nested },
+    ])
+  })
+
   it("preserves unclosed bare prose mentions and strips later real blocks", () => {
     const prose = "The <oai-mem-citation> tag is internal."
     expect(wrap(prose).content).toEqual([{ type: "text", text: prose }])

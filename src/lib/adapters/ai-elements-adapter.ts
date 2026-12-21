@@ -476,9 +476,175 @@ const MEMORY_CITATION_CHILD_OPENERS = [
 /** A `[start, end)` slice of an assistant text block. */
 type TextRange = readonly [number, number]
 
+type MarkdownContainer =
+  | { kind: "blockquote" }
+  | { kind: "list"; indent: number }
+
+interface LineCursor {
+  line: string
+  idx: number
+  col: number
+  tabRem: number
+}
+
+function peekChar(cursor: LineCursor): string | null {
+  if (cursor.tabRem > 0) return " "
+  return cursor.idx < cursor.line.length ? cursor.line[cursor.idx] : null
+}
+
+function peekIsSpace(cursor: LineCursor): boolean {
+  const ch = peekChar(cursor)
+  return ch === " " || ch === "\t"
+}
+
+function isCursorBlank(cursor: LineCursor): boolean {
+  for (let i = cursor.idx; i < cursor.line.length; i += 1) {
+    const ch = cursor.line[i]
+    if (ch !== " " && ch !== "\t") return false
+  }
+  return true
+}
+
+function consumeSpaces(cursor: LineCursor, max: number): number {
+  let consumed = 0
+  while (consumed < max) {
+    if (cursor.tabRem > 0) {
+      const take = Math.min(cursor.tabRem, max - consumed)
+      cursor.tabRem -= take
+      cursor.col += take
+      consumed += take
+    } else if (cursor.idx < cursor.line.length) {
+      const ch = cursor.line[cursor.idx]
+      if (ch === " ") {
+        cursor.idx += 1
+        cursor.col += 1
+        consumed += 1
+      } else if (ch === "\t") {
+        const width = 4 - (cursor.col % 4)
+        const take = Math.min(width, max - consumed)
+        cursor.idx += 1
+        cursor.col += take
+        cursor.tabRem = width - take
+        consumed += take
+      } else {
+        break
+      }
+    } else {
+      break
+    }
+  }
+  return consumed
+}
+
+function cloneCursor(cursor: LineCursor): LineCursor {
+  return { ...cursor }
+}
+
+function consumeBlockquote(cursor: LineCursor): boolean {
+  const saved = cloneCursor(cursor)
+  consumeSpaces(cursor, 3)
+  if (peekChar(cursor) !== ">") {
+    Object.assign(cursor, saved)
+    return false
+  }
+  cursor.idx += 1
+  cursor.col += 1
+  consumeSpaces(cursor, 1)
+  return true
+}
+
+function consumeListIndent(cursor: LineCursor, needed: number): boolean {
+  if (isCursorBlank(cursor)) return true
+  const saved = cloneCursor(cursor)
+  if (consumeSpaces(cursor, needed) === needed) return true
+  Object.assign(cursor, saved)
+  return false
+}
+
+function parseListMarker(cursor: LineCursor): number | null {
+  const saved = cloneCursor(cursor)
+  const indent = consumeSpaces(cursor, 3)
+  if (peekIsSpace(cursor)) {
+    Object.assign(cursor, saved)
+    return null
+  }
+  const ch = peekChar(cursor)
+  let markerWidth = 0
+  if (ch === "-" || ch === "*" || ch === "+") {
+    cursor.idx += 1
+    cursor.col += 1
+    markerWidth = 1
+  } else if (ch !== null && ch >= "0" && ch <= "9") {
+    let pos = cursor.idx
+    while (
+      pos < cursor.line.length &&
+      cursor.line[pos] >= "0" &&
+      cursor.line[pos] <= "9"
+    ) {
+      pos += 1
+    }
+    const digits = pos - cursor.idx
+    const delim = pos < cursor.line.length ? cursor.line[pos] : null
+    if (digits > 9 || (delim !== "." && delim !== ")")) {
+      Object.assign(cursor, saved)
+      return null
+    }
+    markerWidth = digits + 1
+    cursor.idx += markerWidth
+    cursor.col += markerWidth
+  } else {
+    Object.assign(cursor, saved)
+    return null
+  }
+
+  const afterMarker = cloneCursor(cursor)
+  if (isCursorBlank(cursor)) {
+    return indent + markerWidth + 1
+  }
+  const afterSpaces = consumeSpaces(cursor, Number.POSITIVE_INFINITY)
+  if (afterSpaces === 0) {
+    Object.assign(cursor, saved)
+    return null
+  }
+  if (afterSpaces <= 4) {
+    return indent + markerWidth + afterSpaces
+  }
+  Object.assign(cursor, afterMarker)
+  consumeSpaces(cursor, 1)
+  return indent + markerWidth + 1
+}
+
+function parseFenceMarker(
+  cursor: LineCursor
+): { char: string; length: number; rest: string } | null {
+  const saved = cloneCursor(cursor)
+  consumeSpaces(cursor, 3)
+  if (peekIsSpace(cursor)) {
+    Object.assign(cursor, saved)
+    return null
+  }
+  const ch = peekChar(cursor)
+  if (ch !== "`" && ch !== "~") {
+    Object.assign(cursor, saved)
+    return null
+  }
+  const runStart = cursor.idx
+  while (cursor.idx < cursor.line.length && cursor.line[cursor.idx] === ch) {
+    cursor.idx += 1
+    cursor.col += 1
+  }
+  const length = cursor.idx - runStart
+  if (length < 3) {
+    Object.assign(cursor, saved)
+    return null
+  }
+  return { char: ch, length, rest: cursor.line.slice(cursor.idx) }
+}
+
 /**
- * The spans of `text` that markdown renders as literal code: fenced blocks and
- * inline code spans.
+ * The spans of `text` that markdown renders as literal code: fenced blocks
+ * (including fences nested inside blockquotes and list items) and inline code
+ * spans.
  *
  * `<proposed_plan>` is matched as a bare substring, so an assistant that merely
  * *writes about* the tag hits the same detector codex's real plans do — and any
@@ -493,8 +659,15 @@ type TextRange = readonly [number, number]
  */
 function markdownCodeSpans(text: string): TextRange[] {
   const spans: TextRange[] = []
-  let fence: { char: string; length: number; start: number } | null = null
+  const containers: MarkdownContainer[] = []
+  let fence: {
+    char: string
+    length: number
+    start: number
+    depth: number
+  } | null = null
   let lineStart = 0
+  let prevLineEnd = 0
 
   for (;;) {
     const newline = text.indexOf("\n", lineStart)
@@ -504,29 +677,70 @@ function markdownCodeSpans(text: string): TextRange[] {
     // on Windows-style text, which would quietly disable the guard below.
     const contentEnd =
       lineEnd > lineStart && text[lineEnd - 1] === "\r" ? lineEnd - 1 : lineEnd
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(
-      text.slice(lineStart, contentEnd)
-    )
+    const cursor: LineCursor = {
+      line: text.slice(lineStart, contentEnd),
+      idx: 0,
+      col: 0,
+      tabRem: 0,
+    }
+
+    let matched = 0
+    while (matched < containers.length) {
+      const container = containers[matched]
+      const ok =
+        container.kind === "blockquote"
+          ? consumeBlockquote(cursor)
+          : consumeListIndent(cursor, container.indent)
+      if (!ok) break
+      matched += 1
+    }
+
+    if (fence && matched < fence.depth) {
+      spans.push([fence.start, prevLineEnd])
+      fence = null
+    }
+    if (!fence) {
+      containers.length = matched
+    }
 
     if (fence) {
       // A closing fence repeats the opener's character at least as many times,
       // with nothing but whitespace after it.
+      const marker = parseFenceMarker(cursor)
       if (
         marker &&
-        marker[1][0] === fence.char &&
-        marker[1].length >= fence.length &&
-        marker[2].trim().length === 0
+        marker.char === fence.char &&
+        marker.length >= fence.length &&
+        marker.rest.trim().length === 0
       ) {
         spans.push([fence.start, lineEnd])
         fence = null
       }
-    } else if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
-      fence = { char: marker[1][0], length: marker[1].length, start: lineStart }
     } else {
-      collectInlineCodeSpans(text, lineStart, contentEnd, spans)
+      while (!isCursorBlank(cursor)) {
+        if (consumeBlockquote(cursor)) {
+          containers.push({ kind: "blockquote" })
+        } else {
+          const needed = parseListMarker(cursor)
+          if (needed === null) break
+          containers.push({ kind: "list", indent: needed })
+        }
+      }
+      const marker = parseFenceMarker(cursor)
+      if (marker && (marker.char === "~" || !marker.rest.includes("`"))) {
+        fence = {
+          char: marker.char,
+          length: marker.length,
+          start: lineStart,
+          depth: containers.length,
+        }
+      } else {
+        collectInlineCodeSpans(text, lineStart + cursor.idx, contentEnd, spans)
+      }
     }
 
     if (newline === -1) break
+    prevLineEnd = lineEnd
     lineStart = newline + 1
   }
 

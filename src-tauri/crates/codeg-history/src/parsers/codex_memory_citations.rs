@@ -8,7 +8,8 @@
 //! their text concatenated into the reply.
 //!
 //! This helper preserves:
-//! - quoted mentions inside Markdown fenced code blocks and inline code spans,
+//! - quoted mentions inside Markdown fenced code blocks (including fences
+//!   nested inside blockquotes and list items) and inline code spans,
 //! - unclosed bare prose mentions (only truncated structured citation blocks
 //!   starting with `<citation_entries>` or `<rollout_ids>` consume to EOF),
 //! - and all surrounding bytes (except absorbing one line-ending seam when a
@@ -111,13 +112,199 @@ fn index_of_outside_code(
     None
 }
 
-/// Byte spans of Markdown fenced code blocks and single-line inline backtick
-/// code spans. All delimiters are ASCII, so every boundary is UTF-8 valid.
+#[derive(Clone, Copy)]
+enum Container {
+    Blockquote,
+    ListItem(usize),
+}
+
+#[derive(Clone, Copy)]
+struct LineCursor<'a> {
+    line: &'a str,
+    idx: usize,
+    col: usize,
+    tab_rem: usize,
+}
+
+impl<'a> LineCursor<'a> {
+    fn new(line: &'a str) -> Self {
+        Self {
+            line,
+            idx: 0,
+            col: 0,
+            tab_rem: 0,
+        }
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        if self.tab_rem > 0 {
+            Some(b' ')
+        } else {
+            self.line.as_bytes().get(self.idx).copied()
+        }
+    }
+
+    fn peek_is_space(&self) -> bool {
+        matches!(self.peek_byte(), Some(b' ' | b'\t'))
+    }
+
+    fn is_blank(&self) -> bool {
+        self.line.as_bytes()[self.idx..]
+            .iter()
+            .all(|&b| b == b' ' || b == b'\t')
+    }
+
+    fn consume_spaces(&mut self, max: usize) -> usize {
+        let bytes = self.line.as_bytes();
+        let mut consumed = 0;
+        while consumed < max {
+            if self.tab_rem > 0 {
+                let take = self.tab_rem.min(max - consumed);
+                self.tab_rem -= take;
+                self.col += take;
+                consumed += take;
+            } else if let Some(&b) = bytes.get(self.idx) {
+                match b {
+                    b' ' => {
+                        self.idx += 1;
+                        self.col += 1;
+                        consumed += 1;
+                    }
+                    b'\t' => {
+                        let width = 4 - (self.col % 4);
+                        let take = width.min(max - consumed);
+                        self.idx += 1;
+                        self.col += take;
+                        self.tab_rem = width - take;
+                        consumed += take;
+                    }
+                    _ => break,
+                }
+            } else {
+                break;
+            }
+        }
+        consumed
+    }
+
+    fn consume_blockquote(&mut self) -> bool {
+        let saved = *self;
+        self.consume_spaces(3);
+        if self.peek_byte() != Some(b'>') {
+            *self = saved;
+            return false;
+        }
+        self.idx += 1;
+        self.col += 1;
+        self.consume_spaces(1);
+        true
+    }
+
+    fn consume_list_indent(&mut self, needed: usize) -> bool {
+        if self.is_blank() {
+            return true;
+        }
+        let saved = *self;
+        if self.consume_spaces(needed) == needed {
+            true
+        } else {
+            *self = saved;
+            false
+        }
+    }
+
+    fn parse_list_marker(&mut self) -> Option<usize> {
+        let saved = *self;
+        let indent = self.consume_spaces(3);
+        if self.peek_is_space() {
+            *self = saved;
+            return None;
+        }
+        let bytes = self.line.as_bytes();
+        let marker_width = match self.peek_byte()? {
+            b'-' | b'*' | b'+' => {
+                self.idx += 1;
+                self.col += 1;
+                1
+            }
+            b if b.is_ascii_digit() => {
+                let start = self.idx;
+                let mut pos = start;
+                while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+                    pos += 1;
+                }
+                let digits = pos - start;
+                let delim = bytes.get(pos).copied();
+                if digits > 9 || !matches!(delim, Some(b'.' | b')')) {
+                    *self = saved;
+                    return None;
+                }
+                let width = digits + 1;
+                self.idx += width;
+                self.col += width;
+                width
+            }
+            _ => {
+                *self = saved;
+                return None;
+            }
+        };
+
+        let after_marker = *self;
+        if self.is_blank() {
+            return Some(indent + marker_width + 1);
+        }
+        let after_spaces = self.consume_spaces(usize::MAX);
+        if after_spaces == 0 {
+            *self = saved;
+            return None;
+        }
+        if after_spaces <= 4 {
+            Some(indent + marker_width + after_spaces)
+        } else {
+            *self = after_marker;
+            self.consume_spaces(1);
+            Some(indent + marker_width + 1)
+        }
+    }
+
+    fn parse_fence_marker(&mut self) -> Option<(u8, usize, &'a str)> {
+        let saved = *self;
+        self.consume_spaces(3);
+        if self.peek_is_space() {
+            *self = saved;
+            return None;
+        }
+        let ch = self.peek_byte()?;
+        if ch != b'`' && ch != b'~' {
+            *self = saved;
+            return None;
+        }
+        let bytes = self.line.as_bytes();
+        let run_start = self.idx;
+        while bytes.get(self.idx) == Some(&ch) {
+            self.idx += 1;
+            self.col += 1;
+        }
+        let run_len = self.idx - run_start;
+        if run_len < 3 {
+            *self = saved;
+            return None;
+        }
+        Some((ch, run_len, &self.line[self.idx..]))
+    }
+}
+
+/// Byte spans of Markdown fenced code blocks (including fences nested inside
+/// blockquotes and list items) and single-line inline backtick code spans.
+/// All delimiters are ASCII, so every boundary is UTF-8 valid.
 fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
-    let mut fence: Option<(u8, usize, usize)> = None;
+    let mut containers: Vec<Container> = Vec::new();
+    let mut fence: Option<(u8, usize, usize, usize)> = None;
     let mut line_start = 0;
+    let mut prev_line_end = 0;
 
     loop {
         let line_end = bytes[line_start..]
@@ -129,54 +316,68 @@ fn markdown_code_spans(text: &str) -> Vec<(usize, usize)> {
         } else {
             line_end
         };
-        let marker = parse_fence_marker(&text[line_start..content_end]);
+        let mut cursor = LineCursor::new(&text[line_start..content_end]);
 
-        if let Some((fence_char, fence_len, fence_start)) = fence {
-            if marker.is_some_and(|(ch, run_len, rest)| {
+        let mut matched = 0;
+        while matched < containers.len() {
+            let ok = match containers[matched] {
+                Container::Blockquote => cursor.consume_blockquote(),
+                Container::ListItem(needed) => cursor.consume_list_indent(needed),
+            };
+            if !ok {
+                break;
+            }
+            matched += 1;
+        }
+
+        if let Some((_, _, fence_start, fence_depth)) = fence {
+            if matched < fence_depth {
+                spans.push((fence_start, prev_line_end));
+                fence = None;
+                containers.truncate(matched);
+            }
+        } else {
+            containers.truncate(matched);
+        }
+
+        if let Some((fence_char, fence_len, fence_start, _)) = fence {
+            if cursor.parse_fence_marker().is_some_and(|(ch, run_len, rest)| {
                 ch == fence_char && run_len >= fence_len && rest.trim().is_empty()
             }) {
                 spans.push((fence_start, line_end));
                 fence = None;
             }
-        } else if let Some((ch, run_len, _)) =
-            marker.filter(|&(ch, _, rest)| ch == b'~' || !rest.as_bytes().contains(&b'`'))
-        {
-            fence = Some((ch, run_len, line_start));
         } else {
-            collect_inline_code_spans(bytes, line_start, content_end, &mut spans);
+            while !cursor.is_blank() {
+                if cursor.consume_blockquote() {
+                    containers.push(Container::Blockquote);
+                } else if let Some(needed) = cursor.parse_list_marker() {
+                    containers.push(Container::ListItem(needed));
+                } else {
+                    break;
+                }
+            }
+            if let Some((ch, run_len, _)) = cursor
+                .parse_fence_marker()
+                .filter(|&(ch, _, rest)| ch == b'~' || !rest.as_bytes().contains(&b'`'))
+            {
+                fence = Some((ch, run_len, line_start, containers.len()));
+            } else {
+                collect_inline_code_spans(bytes, line_start + cursor.idx, content_end, &mut spans);
+            }
         }
 
         if line_end == bytes.len() {
             break;
         }
+        prev_line_end = line_end;
         line_start = line_end + 1;
     }
 
-    if let Some((_, _, fence_start)) = fence {
+    if let Some((_, _, fence_start, _)) = fence {
         spans.push((fence_start, bytes.len()));
     }
     spans
-}
-
-fn parse_fence_marker(line: &str) -> Option<(u8, usize, &str)> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
-        i += 1;
-    }
-    let ch = *bytes.get(i)?;
-    if ch != b'`' && ch != b'~' {
-        return None;
-    }
-    let run_start = i;
-    while i < bytes.len() && bytes[i] == ch {
-        i += 1;
-    }
-    let run_len = i - run_start;
-    if run_len < 3 {
-        return None;
-    }
-    Some((ch, run_len, &line[i..]))
 }
 
 fn collect_inline_code_spans(
@@ -305,6 +506,53 @@ MEMORY.md:179-181|note=[prior web transport customizations and Tailscale context
             strip_memory_citations(&mixed),
             format!("```xml\n{SAMPLE_BLOCK}\n```\n\nDone ✅")
         );
+    }
+
+    #[test]
+    fn preserves_citations_in_nested_blockquote_and_list_fences() {
+        let quoted_body = SAMPLE_BLOCK
+            .lines()
+            .map(|line| format!("> {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bq_tilde = format!("> ~~~xml\n{quoted_body}\n> ~~~");
+        assert!(matches!(strip_memory_citations(&bq_tilde), Cow::Borrowed(_)));
+
+        let bq_backtick_with_tail = format!("{bq_tilde}\n\n{SAMPLE_BLOCK}");
+        assert_eq!(strip_memory_citations(&bq_backtick_with_tail), bq_tilde);
+
+        let bq_unclosed_exits_at_blank =
+            format!("> ~~~xml\n> <oai-mem-citation>quoted</oai-mem-citation>\n\n{SAMPLE_BLOCK}");
+        assert_eq!(
+            strip_memory_citations(&bq_unclosed_exits_at_blank),
+            "> ~~~xml\n> <oai-mem-citation>quoted</oai-mem-citation>"
+        );
+
+        let list_body = SAMPLE_BLOCK
+            .lines()
+            .map(|line| format!("    {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ordered_list = format!("10. Example:\n\n    ```xml\n{list_body}\n    ```");
+        assert!(matches!(strip_memory_citations(&ordered_list), Cow::Borrowed(_)));
+
+        let nested_bq_list = format!(
+            "> - Example:\n>   ~~~xml\n{}\n>   ~~~\n\n{SAMPLE_BLOCK}",
+            SAMPLE_BLOCK
+                .lines()
+                .map(|line| format!(">   {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let expected_nested = format!(
+            "> - Example:\n>   ~~~xml\n{}\n>   ~~~",
+            SAMPLE_BLOCK
+                .lines()
+                .map(|line| format!(">   {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert_eq!(strip_memory_citations(&nested_bq_list), expected_nested);
     }
 
     #[test]
