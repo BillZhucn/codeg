@@ -100,6 +100,92 @@ describe("parseUserMessageSegments", () => {
       expect(attrs.uri).toBe("codeg://session/42")
     })
 
+    it("parses cross-session message envelope headers into session references", () => {
+      const withMeta = parseUserMessageSegments(
+        "[Message from codeg://session/12 (antigravity · Main chat)]\nhi"
+      )
+      expect(withMeta).toEqual([
+        { kind: "text", text: "[Message from " },
+        {
+          kind: "reference",
+          attrs: {
+            refType: "session",
+            id: "12",
+            label: "#12 · Main chat",
+            uri: "codeg://session/12",
+            meta: { agentType: "antigravity" },
+          },
+        },
+        { kind: "text", text: "]" },
+        { kind: "text", text: "\nhi" },
+      ])
+
+      const noMeta = parseUserMessageSegments(
+        "[Message from codeg://session/12]\nhi"
+      )
+      expect(noMeta[1]).toEqual({
+        kind: "reference",
+        attrs: {
+          refType: "session",
+          id: "12",
+          label: "#12",
+          uri: "codeg://session/12",
+          meta: null,
+        },
+      })
+
+      const bracketed = parseUserMessageSegments(
+        "[Message from codeg://session/12 (codex · Fix [parser] (v2))]\nhi"
+      )
+      expect(bracketed).toEqual([
+        { kind: "text", text: "[Message from " },
+        {
+          kind: "reference",
+          attrs: {
+            refType: "session",
+            id: "12",
+            label: "#12 · Fix [parser] (v2)",
+            uri: "codeg://session/12",
+            meta: { agentType: "codex" },
+          },
+        },
+        { kind: "text", text: "]" },
+        { kind: "text", text: "\nhi" },
+      ])
+
+      const withEmbeddedLink = parseUserMessageSegments(
+        "[Message from codeg://session/12 (codex · Review [app.ts](file:///repo/app.ts))]\r\nhi"
+      )
+      expect(withEmbeddedLink).toEqual([
+        { kind: "text", text: "[Message from " },
+        {
+          kind: "reference",
+          attrs: {
+            refType: "session",
+            id: "12",
+            label: "#12 · Review [app.ts](file:///repo/app.ts)",
+            uri: "codeg://session/12",
+            meta: { agentType: "codex" },
+          },
+        },
+        { kind: "text", text: "]" },
+        { kind: "text", text: "\r\nhi" },
+      ])
+
+      expect(
+        parseUserMessageSegments("[Message from codeg://session/unknown]\nhi")
+      ).toEqual([
+        { kind: "text", text: "[Message from codeg://session/unknown]\nhi" },
+      ])
+      expect(
+        parseUserMessageSegments(
+          "[Message from codeg://session/9999999999]\nhi"
+        )
+      ).toEqual([
+        { kind: "text", text: "[Message from codeg://session/9999999999]\nhi" },
+      ])
+    })
+
     it("parses a commit link", () => {
       const attrs = onlyReference(
         "[a1b2c3d](codeg://commit/%2Frepo@a1b2c3ddeadbeef)"

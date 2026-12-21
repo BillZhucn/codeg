@@ -675,11 +675,51 @@ describe("CodegMcpToolCard", () => {
     expect(
       screen.getByText("Messaging session #214: check build")
     ).toBeInTheDocument()
-    fireEvent.click(screen.getByRole("button"))
+    fireEvent.click(screen.getByRole("button", { expanded: false }))
     expect(screen.getAllByTestId("markdown-response")).toHaveLength(2)
-    const targetBtn = document.querySelector("[data-session-link='214']")
-    expect(targetBtn).not.toBeNull()
-    fireEvent.click(targetBtn!)
+    const links = document.querySelectorAll("[data-session-link='214']")
+    expect(links).toHaveLength(2)
+    fireEvent.click(links[1]!)
     expect(openSession).toHaveBeenCalledWith(214)
+  })
+
+  it("renders a clickable target session button for send_session_message in card and timeline layouts without toggling expansion", () => {
+    const open = vi.fn()
+    const { unmount } = renderWithIntl(
+      <SessionLinkOpenerContext.Provider value={open}>
+        <CodegMcpToolCard
+          tool="send_session_message"
+          input={JSON.stringify({ session_id: 214, message: "check build" })}
+          output={envelope("Message delivered to session #214.", { ok: true })}
+          state="output-available"
+        />
+      </SessionLinkOpenerContext.Provider>
+    )
+    const cardLink = screen.getByRole("button", { name: "Open session #214" })
+    expect(cardLink).toHaveAttribute("data-session-link", "214")
+    fireEvent.click(cardLink)
+    expect(open).toHaveBeenCalledWith(214)
+    expect(screen.queryByTestId("markdown-response")).toBeNull()
+    unmount()
+
+    open.mockClear()
+    renderWithIntl(
+      <SessionLinkOpenerContext.Provider value={open}>
+        <CodegMcpToolCard
+          tool="send_session_message"
+          layout="timeline"
+          input={JSON.stringify({ session_id: 214, message: "check build" })}
+          output={envelope("Message delivered to session #214.", { ok: true })}
+          state="output-available"
+        />
+      </SessionLinkOpenerContext.Provider>
+    )
+    const timelineLink = screen.getByRole("button", {
+      name: "Open session #214",
+    })
+    expect(timelineLink).toHaveAttribute("data-session-link", "214")
+    fireEvent.click(timelineLink)
+    expect(open).toHaveBeenCalledWith(214)
+    expect(screen.queryByTestId("markdown-response")).toBeNull()
   })
 })

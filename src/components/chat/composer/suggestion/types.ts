@@ -6,6 +6,8 @@ export interface SuggestionItem {
   reference: ReferenceAttrs
   /** Secondary line under the label (path, branch, commit message, …). */
   detail?: string | null
+  /** Optional highlighted chat excerpt (`\u{2}...\u{3}` markers) shown as a compact second line. */
+  excerpt?: string | null
   /** Extra text matched against the query, in addition to the label. */
   keywords?: string
 }

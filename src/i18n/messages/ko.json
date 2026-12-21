@@ -2719,7 +2719,14 @@
       "typeToSearch": "입력하여 대화를 검색하세요",
       "typeToSearchFiles": "입력하여 파일 또는 디렉토리를 검색하세요",
       "noResults": "검색 결과가 없습니다.",
-      "untitledConversation": "제목 없는 대화"
+      "untitledConversation": "제목 없는 대화",
+      "titleMatchesHeading": "제목 일치",
+      "contentMatchesHeading": "메시지 내용 일치",
+      "searchingContent": "메시지 내용 검색 중...",
+      "contentTruncatedHint": "최근 결과만 표시합니다. 검색어를 더 입력하세요",
+      "matchCount": "{count}건 일치",
+      "roleUser": "나",
+      "roleAssistant": "에이전트"
     },
     "folderTitleBar": {
       "showSidebar": "사이드바 표시",
@@ -4772,6 +4779,7 @@
       "codegMcpTool": {
         "getSessionInfo": "세션 {session} 읽는 중",
         "getSessionInfoNoId": "세션 읽는 중",
+        "openSessionTarget": "세션 {session} 열기",
         "listSessions": "세션 목록 조회",
         "listSessionsWithFilter": "세션 목록 조회 ({filter})",
         "sendSessionMessage": "세션 {session}에 메시지 전송",

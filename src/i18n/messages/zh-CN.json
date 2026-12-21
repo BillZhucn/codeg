@@ -2719,7 +2719,14 @@
       "typeToSearch": "输入关键词搜索会话",
       "typeToSearchFiles": "输入关键词搜索文件或目录",
       "noResults": "未找到结果。",
-      "untitledConversation": "未命名会话"
+      "untitledConversation": "未命名会话",
+      "titleMatchesHeading": "标题匹配",
+      "contentMatchesHeading": "消息内容匹配",
+      "searchingContent": "正在搜索消息内容...",
+      "contentTruncatedHint": "仅显示近期匹配，输入更具体的关键词可缩小范围",
+      "matchCount": "{count} 处匹配",
+      "roleUser": "你",
+      "roleAssistant": "智能体"
     },
     "folderTitleBar": {
       "showSidebar": "显示侧边栏",
@@ -4772,6 +4779,7 @@
       "codegMcpTool": {
         "getSessionInfo": "读取会话 {session}",
         "getSessionInfoNoId": "读取会话",
+        "openSessionTarget": "打开会话 {session}",
         "listSessions": "正在查看会话列表",
         "listSessionsWithFilter": "正在查看会话列表（{filter}）",
         "sendSessionMessage": "给会话 {session} 发消息",

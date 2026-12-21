@@ -57,6 +57,37 @@ pub async fn list_child_conversations(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchConversationContentsParams {
+    pub query: String,
+    pub folder_ids: Option<Vec<i32>>,
+    pub agent_type: Option<AgentType>,
+    pub include_children: Option<bool>,
+    pub exclude_conversation_ids: Option<Vec<i32>>,
+    pub limit: Option<usize>,
+}
+
+pub async fn search_conversation_contents(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<SearchConversationContentsParams>,
+) -> Result<Json<crate::commands::conversation_search::ConversationContentSearchResult>, AppCommandError> {
+    Ok(Json(
+        crate::commands::conversation_search::search_conversation_contents_core(
+            &state.db.conn,
+            crate::commands::conversation_search::SearchConversationContentsOptions {
+                query: params.query,
+                folder_ids: params.folder_ids,
+                agent_type: params.agent_type,
+                include_children: params.include_children.unwrap_or(true),
+                exclude_conversation_ids: params.exclude_conversation_ids.unwrap_or_default(),
+                limit: params.limit,
+            },
+        )
+        .await?,
+    ))
+}
+
 pub async fn list_opened_tabs(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Result<Json<OpenedTabsSnapshot>, AppCommandError> {

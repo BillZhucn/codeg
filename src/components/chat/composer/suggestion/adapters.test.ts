@@ -101,12 +101,40 @@ describe("sessionToSuggestion", () => {
       title: "[README.md](file:///repo/README.md) fix the bug",
     })
     expect(item.reference.label).toBe("README.md fix the bug")
-    expect(item.keywords).toBe("README.md fix the bug codex")
+    expect(item.keywords).toBe("README.md fix the bug #123 codex")
   })
   it("falls back to #id when the title is only whitespace", () => {
     expect(sessionToSuggestion({ ...base, title: "   " }).reference.label).toBe(
       "#123"
     )
+  })
+  it("shows parent hierarchy in detail and enriches keywords for child conversations", () => {
+    const withParent = sessionToSuggestion(
+      {
+        ...base,
+        id: 456,
+        title: "Investigate timeout",
+        parent_id: 10,
+        kind: "delegate",
+      },
+      { parentTitle: "Parent chat", excerpt: "hit \u0002timeout\u0003 here" }
+    )
+    expect(withParent.detail).toBe("↳ Parent chat · main")
+    expect(withParent.excerpt).toBe("hit \u0002timeout\u0003 here")
+    expect(withParent.keywords).toBe(
+      "Investigate timeout #456 codex Parent chat delegate"
+    )
+
+    const fallbackParent = sessionToSuggestion({
+      ...base,
+      id: 457,
+      title: "Ask follow-up",
+      parent_id: 10,
+      git_branch: null,
+      status: "completed",
+      kind: "ask",
+    })
+    expect(fallbackParent.detail).toBe("↳ #10 · completed")
   })
 })
 

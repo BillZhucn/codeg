@@ -279,5 +279,23 @@ describe("PlainTextWithBadges", () => {
         view.unmount()
       }
     })
+
+    it("renders a clickable session badge for incoming cross-session message envelopes", () => {
+      const open = vi.fn()
+      render(
+        <SessionLinkOpenerContext.Provider value={open}>
+          <PlainTextWithBadges
+            text={
+              "[Message from codeg://session/12 (antigravity · Main chat)]\nhi"
+            }
+          />
+        </SessionLinkOpenerContext.Provider>
+      )
+      const button = screen.getByRole("button")
+      expect(button).toHaveAttribute("data-session-link", "12")
+      expect(button.textContent).toContain("#12 · Main chat")
+      fireEvent.click(button)
+      expect(open).toHaveBeenCalledWith(12)
+    })
   })
 })

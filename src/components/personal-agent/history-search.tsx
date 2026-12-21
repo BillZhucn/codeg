@@ -42,6 +42,7 @@ import type {
   PersonalAgentHistoryResults,
   PersonalAgentHistoryScope,
 } from "@/lib/types"
+import { excerptParts } from "@/lib/search-excerpt"
 import { cn } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useRoster } from "@/stores/personal-agent-roster-store"
@@ -62,32 +63,7 @@ const SCOPES: PersonalAgentHistoryScope[] = [
   "messages",
 ]
 
-const MARK_OPEN = "\u0002"
-const MARK_CLOSE = "\u0003"
-
-/** The excerpt's parts: plain, and each match marked. */
-export function excerptParts(
-  excerpt: string
-): { text: string; mark: boolean }[] {
-  const out: { text: string; mark: boolean }[] = []
-  let rest = excerpt
-  while (rest.length > 0) {
-    const open = rest.indexOf(MARK_OPEN)
-    if (open < 0) {
-      out.push({ text: rest, mark: false })
-      break
-    }
-    if (open > 0) out.push({ text: rest.slice(0, open), mark: false })
-    const close = rest.indexOf(MARK_CLOSE, open + 1)
-    if (close < 0) {
-      out.push({ text: rest.slice(open + 1), mark: true })
-      break
-    }
-    out.push({ text: rest.slice(open + 1, close), mark: true })
-    rest = rest.slice(close + 1)
-  }
-  return out.filter((p) => p.text.length > 0)
-}
+export { excerptParts }
 
 /** The search button by the page's title. */
 export function HistorySearchButton() {

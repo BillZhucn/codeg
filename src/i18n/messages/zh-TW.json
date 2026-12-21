@@ -2719,7 +2719,14 @@
       "typeToSearch": "輸入關鍵字搜尋會話",
       "typeToSearchFiles": "輸入關鍵字搜尋檔案或目錄",
       "noResults": "找不到結果。",
-      "untitledConversation": "未命名會話"
+      "untitledConversation": "未命名會話",
+      "titleMatchesHeading": "標題符合",
+      "contentMatchesHeading": "訊息內容符合",
+      "searchingContent": "正在搜尋訊息內容...",
+      "contentTruncatedHint": "僅顯示近期符合結果，輸入更具體的關鍵字可縮小範圍",
+      "matchCount": "{count} 處符合",
+      "roleUser": "你",
+      "roleAssistant": "智慧體"
     },
     "folderTitleBar": {
       "showSidebar": "顯示側邊欄",
@@ -4772,6 +4779,7 @@
       "codegMcpTool": {
         "getSessionInfo": "讀取會話 {session}",
         "getSessionInfoNoId": "讀取會話",
+        "openSessionTarget": "開啟會話 {session}",
         "listSessions": "正在檢視會話清單",
         "listSessionsWithFilter": "正在檢視會話清單（{filter}）",
         "sendSessionMessage": "傳訊息給會話 {session}",

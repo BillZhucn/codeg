@@ -409,6 +409,59 @@ describe("buildReferenceGroups", () => {
     expect(sessions[0].reference.uri).toBe("codeg://session/7")
   })
 
+  it("resolves parent titles for sub-sessions, matches #id/parent queries, and orders title hits before deduped content hits", () => {
+    const parent = makeConversation(10, "Auth migration")
+    const child = {
+      ...makeConversation(11, "Fix token refresh"),
+      parent_id: 10,
+      kind: "delegate",
+    } as DbConversationSummary
+    const bodyOnly = makeConversation(12, "Unrelated title")
+
+    const byParent = buildReferenceGroups(
+      "auth migration",
+      emptySources({ sessions: [parent, child] })
+    )
+    const parentSessions = itemsOf(byParent, "session")
+    expect(parentSessions.map((i) => i.reference.id)).toEqual(["10", "11"])
+    expect(parentSessions[1].detail).toContain("↳ Auth migration")
+
+    const byId = buildReferenceGroups(
+      "#11",
+      emptySources({ sessions: [parent, child] })
+    )
+    expect(itemsOf(byId, "session").map((i) => i.reference.id)).toEqual(["11"])
+
+    const merged = buildReferenceGroups(
+      "token",
+      emptySources({
+        sessions: [parent, child],
+        sessionContentHits: [
+          {
+            conversation: child,
+            excerpt: "duplicate \u0002token\u0003 hit",
+            role: "assistant",
+            match_count: 1,
+            parent_title: "Auth migration",
+          },
+          {
+            conversation: bodyOnly,
+            excerpt: "found \u0002token\u0003 in transcript",
+            role: "user",
+            match_count: 2,
+            parent_title: null,
+          },
+        ],
+      })
+    )
+    const mergedSessions = itemsOf(merged, "session")
+    expect(mergedSessions.map((i) => i.reference.id)).toEqual(["11", "12"])
+    expect(mergedSessions[0].excerpt).toBeNull()
+    expect(mergedSessions[1].excerpt).toBe(
+      "found \u0002token\u0003 in transcript"
+    )
+  })
+
   it("omits the commit group when there is no repoKey (R8)", () => {
     const groups = buildReferenceGroups(
       "",
@@ -480,6 +533,7 @@ const mocks = vi.hoisted(() => ({
   agents: [] as AcpAgentInfo[],
   files: { allFiles: [] as FlatFileEntry[], loaded: false },
   listAllConversations: vi.fn(),
+  searchConversationContents: vi.fn(),
   gitLog: vi.fn(),
   searchWorkspaceFiles: vi.fn(),
   prepareWorkspaceFileSearch: vi.fn(),
@@ -521,6 +575,8 @@ vi.mock("@/stores/personal-agent-roster-store", async () => {
 vi.mock("@/lib/api", () => ({
   listAllConversations: (...args: unknown[]) =>
     mocks.listAllConversations(...args),
+  searchConversationContents: (...args: unknown[]) =>
+    mocks.searchConversationContents(...args),
   gitLog: (...args: unknown[]) => mocks.gitLog(...args),
   searchWorkspaceFiles: (...args: unknown[]) =>
     mocks.searchWorkspaceFiles(...args),
@@ -544,6 +600,9 @@ describe("useReferenceSearch", () => {
         : []
     )
     mocks.listAllConversations.mockReset().mockResolvedValue([])
+    mocks.searchConversationContents
+      .mockReset()
+      .mockResolvedValue({ hits: [], truncated: false })
     mocks.gitLog
       .mockReset()
       .mockResolvedValue({ entries: [], has_upstream: false })
@@ -951,5 +1010,92 @@ describe("useReferenceSearch", () => {
     expect(await old).toEqual([])
     expect(oldUpdate).not.toHaveBeenCalled()
     unmount()
+  })
+
+  it("loads child sessions, publishes title hits immediately, and skips content search when empty/short/full", async () => {
+    const titleHit = makeConversation(1, "Needle title")
+    const bodyHit = makeConversation(2, "Other thread")
+    let resolveContent!: (v: {
+      hits: {
+        conversation: DbConversationSummary
+        excerpt: string
+        role: string
+        match_count: number
+        parent_title: string | null
+      }[]
+      truncated: boolean
+    }) => void
+    mocks.listAllConversations.mockResolvedValue([titleHit])
+    mocks.searchConversationContents.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveContent = resolve
+      })
+    )
+
+    const { result } = renderHook(() => useReferenceSearch({ enabled: true }))
+
+    // Empty and single-ASCII queries must not issue content search.
+    await act(async () => {
+      await result.current("", undefined, ["session"])
+      await result.current("a", undefined, ["session"])
+    })
+    expect(mocks.listAllConversations).toHaveBeenCalledWith({
+      include_children: true,
+    })
+    expect(mocks.searchConversationContents).not.toHaveBeenCalled()
+
+    const update = vi.fn()
+    const pending = result.current("needle", undefined, ["session"], update)
+
+    // Title matches publish immediately before content search resolves.
+    await vi.waitFor(() => {
+      const latest = update.mock.lastCall?.[0] as SuggestionGroup[] | undefined
+      expect(latest?.find((g) => g.kind === "session")?.loading).toBeFalsy()
+      expect(
+        itemsOf(latest ?? [], "session").map((i) => i.reference.id)
+      ).toEqual(["1"])
+    })
+
+    await vi.waitFor(() => {
+      expect(mocks.searchConversationContents).toHaveBeenCalledWith({
+        query: "needle",
+        include_children: true,
+        exclude_conversation_ids: [1],
+        limit: 49,
+      })
+    })
+
+    resolveContent({
+      hits: [
+        {
+          conversation: bodyHit,
+          excerpt: "mentions \u0002needle\u0003 inside",
+          role: "assistant",
+          match_count: 1,
+          parent_title: null,
+        },
+      ],
+      truncated: false,
+    })
+    const finalGroups = await pending
+    expect(itemsOf(finalGroups, "session").map((i) => i.reference.id)).toEqual([
+      "1",
+      "2",
+    ])
+    expect(itemsOf(finalGroups, "session")[1].excerpt).toBe(
+      "mentions \u0002needle\u0003 inside"
+    )
+
+    // When title matches already fill MAX_PER_GROUP (50), content search is skipped.
+    mocks.searchConversationContents.mockClear()
+    const many = Array.from({ length: 50 }, (_, idx) =>
+      makeConversation(100 + idx, `match ${idx}`)
+    )
+    mocks.listAllConversations.mockResolvedValue(many)
+    act(() => window.dispatchEvent(new Event("focus")))
+    await act(async () => {
+      await result.current("match", undefined, ["session"])
+    })
+    expect(mocks.searchConversationContents).not.toHaveBeenCalled()
   })
 })
