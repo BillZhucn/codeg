@@ -516,7 +516,7 @@ export function SearchCommandDialog({
                 <span>{t("searchingContent")}</span>
               </div>
             )}
-            {contentTruncated && contentHits.length > 0 && (
+            {contentTruncated && (
               <div className="px-3 py-1.5 text-xs italic text-muted-foreground">
                 {t("contentTruncatedHint")}
               </div>

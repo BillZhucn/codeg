@@ -252,4 +252,21 @@ describe("SearchCommandDialog focus", () => {
     await user.click(screen.getByText("Completely different heading"))
     expect(apiMocks.openTab).toHaveBeenCalledWith(1, 22, "claude_code", true)
   })
+
+  it("shows the content truncation warning even when no content hits were found", async () => {
+    workspace.activeFolderId = 1
+    apiMocks.listAllConversations.mockResolvedValue([])
+    apiMocks.searchConversationContents.mockResolvedValue({
+      hits: [],
+      truncated: true,
+    })
+
+    const user = userEvent.setup()
+    renderDialog()
+    await user.keyboard("older")
+
+    expect(
+      await screen.findByText(enMessages.Folder.search.contentTruncatedHint)
+    ).toBeInTheDocument()
+  })
 })

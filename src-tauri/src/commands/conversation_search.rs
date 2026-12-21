@@ -587,6 +587,15 @@ fn needs_unicode_case_fold(term: &str) -> bool {
     })
 }
 
+/// True when a term contains a character whose Unicode case expansion yields
+/// multiple scalar values (e.g. Turkish `İ` -> `i\u{307}`, German `ß` -> `SS`)
+/// or combining dot above (`\u{307}`), which SQLite's trigram tokenizer does
+/// not fold identically to `FoldedText`.
+fn has_unicode_case_expansion(term: &str) -> bool {
+    term.chars()
+        .any(|ch| ch == '\u{307}' || ch.to_lowercase().count() > 1 || ch.to_uppercase().count() > 1)
+}
+
 fn nth_conv_updated_at(
     matched_convs: &HashMap<i32, DateTime<Utc>>,
     limit: usize,
@@ -825,14 +834,14 @@ async fn query_tier1_matches(
         return (Vec::new(), None);
     }
 
-    // Order FTS-eligible terms (>= 3 chars) before short SQL LIKE terms
-    // (ASCII and caseless scripts like CJK) and cased short-Unicode
-    // FoldedText scans so cheap indexed lookups narrow first.
+    // Order FTS-eligible terms (>= 3 chars without multi-char Unicode case
+    // expansions) before short SQL LIKE terms (ASCII and caseless scripts like
+    // CJK) and bounded FoldedText scans so cheap indexed lookups narrow first.
     let mut ordered_terms: Vec<&str> = terms.iter().map(String::as_str).collect();
     ordered_terms.sort_by_key(|t| {
-        if t.chars().count() >= 3 {
+        if t.chars().count() >= 3 && !has_unicode_case_expansion(t) {
             0usize
-        } else if !needs_unicode_case_fold(t) {
+        } else if t.chars().count() < 3 && !needs_unicode_case_fold(t) {
             1usize
         } else {
             2usize
@@ -848,7 +857,10 @@ async fn query_tier1_matches(
     let mut matched: TurnMatchesMap = HashMap::new();
     for (idx, term) in ordered_terms.into_iter().enumerate() {
         let early_stop_limit = (idx + 1 == total_terms).then_some(result_limit);
-        let (rows, term_stopped) = if term.chars().count() >= 3 {
+        let use_fts = term.chars().count() >= 3 && !has_unicode_case_expansion(term);
+        let use_folded =
+            !use_fts && (has_unicode_case_expansion(term) || needs_unicode_case_fold(term));
+        let (rows, term_stopped) = if use_fts {
             let restrict_ids: Option<Vec<i32>> = if idx > 0 && matched.len() <= 500 {
                 Some(matched.keys().copied().collect())
             } else {
@@ -871,7 +883,7 @@ async fn query_tier1_matches(
                 &narrowed
             };
             let prev = (idx > 0).then_some(&matched);
-            if needs_unicode_case_fold(term) {
+            if use_folded {
                 query_tier1_short_unicode_matches(
                     conn,
                     term,
@@ -2154,5 +2166,69 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![newest_id]
         );
+    }
+
+    #[tokio::test]
+    async fn tier1_matches_unicode_expanding_long_terms() {
+        assert!(has_unicode_case_expansion("İstanbul"));
+        assert!(has_unicode_case_expansion("i\u{307}stanbul"));
+        assert!(has_unicode_case_expansion("Straße"));
+        assert!(!has_unicode_case_expansion("köprüsü"));
+
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let folder = folder_service::add_folder(conn, "/tmp/search-turkish-fts")
+            .await
+            .unwrap();
+        let conv = conversation_service::create(
+            conn,
+            folder.id,
+            AgentType::Codex,
+            Some("Turkish notes".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        replace_session(
+            conn,
+            conv.id,
+            conv.updated_at,
+            vec![NewDoc {
+                source: SESSION,
+                ref_id: conv.id,
+                part: "0:t0".into(),
+                role: "assistant",
+                bot_id: None,
+                peer_bot_id: None,
+                folder_id: Some(folder.id),
+                agent_type: Some("codex".into()),
+                title: Some("Turkish notes".into()),
+                body: "İstanbul köprüsü açık".into(),
+                weight: 1,
+                at: conv.updated_at,
+                row_id: None,
+                conversation_id: Some(conv.id),
+            }],
+        )
+        .await
+        .unwrap();
+
+        for query in ["İstanbul", "i\u{307}stanbul", "i\u{307}stanbul köprüsü"] {
+            let res = search_conversation_contents_core(
+                conn,
+                SearchConversationContentsOptions {
+                    query: query.into(),
+                    folder_ids: Some(vec![folder.id]),
+                    include_children: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.hits.len(), 1, "expected hit for query {query:?}");
+            assert_eq!(res.hits[0].conversation.id, conv.id);
+            assert!(res.hits[0].excerpt.contains("\u{2}İstanbul\u{3}"));
+        }
     }
 }
