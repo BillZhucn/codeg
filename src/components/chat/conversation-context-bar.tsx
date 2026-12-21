@@ -32,9 +32,14 @@ import {
   resolvePickerSelectedFolderId,
 } from "@/lib/folder-display"
 import { FolderAliasLabel } from "@/components/conversations/folder-alias-label"
+import {
+  MoveConversationDialog,
+  useMoveTargetFolders,
+  type MovableConversation,
+} from "@/components/conversations/move-conversation-dialog"
 import { FolderOptionItem } from "@/components/shared/folder-select"
 import { BranchDropdown } from "@/components/layout/branch-dropdown"
-import type { FolderDetail } from "@/lib/types"
+import { useTabHibernationHold } from "@/contexts/tab-hibernation-hold-context"
 
 interface ConversationContextBarProps {
   extraContent?: React.ReactNode
@@ -109,8 +114,6 @@ ConversationContextBar.displayName = "ConversationContextBar"
 // beside it here — on desktop it lives in the bottom status bar.
 // ============================================================================
 
-const EMPTY_FOLDERS: FolderDetail[] = []
-
 interface ConversationHeaderFolderPickerProps {
   tabId?: string | null
 }
@@ -163,12 +166,10 @@ export const ConversationHeaderFolderPicker = memo(
     // The header folder is a static, un-themed breadcrumb: folder (and chat-mode)
     // switching now lives in the below-composer picker row, so even a new
     // conversation draft shows a plain label here — never a popover trigger,
-    // never the theme color. Because editable is always false, we skip
-    // subscribing to `s.folders` and pass `EMPTY_FOLDERS`.
+    // never the theme color.
     return (
       <FolderPicker
         variant="header"
-        folders={EMPTY_FOLDERS}
         currentFolderId={pickerSelectedId}
         currentFolderName={displayFolderName}
         alias={displayFolderAlias}
@@ -265,6 +266,11 @@ export const ConversationFolderBranchPicker = memo(
     override,
   }: ConversationFolderBranchPickerProps) {
     const t = useTranslations("Folder.conversationContextBar")
+    const tMove = useTranslations("Folder.moveConversation")
+    const [moveRequest, setMoveRequest] = useState<{
+      conversation: MovableConversation
+      folderId: number
+    } | null>(null)
     const ownTab = useTabStore((s) => {
       if (override) return null
       const lookupId = tabId ?? s.activeTabId
@@ -282,25 +288,37 @@ export const ConversationFolderBranchPicker = memo(
         ? (s.allFolders.find((f) => f.id === ownFolder.parent_id) ?? null)
         : null
     )
+    const boundConversationId = !override
+      ? (ownTab?.conversationId ?? null)
+      : null
+    const canMoveBoundConversation = useAppWorkspaceStore((s) => {
+      if (boundConversationId == null || boundConversationId <= 0) {
+        return false
+      }
+      if (s.parentByConversationId.has(boundConversationId)) return false
+      const conv = s.conversations.find((c) => c.id === boundConversationId)
+      if (!conv) return false
+      return (
+        conv.parent_id == null &&
+        (conv.kind === "regular" || conv.kind === "chat")
+      )
+    })
     const isNewConversation = override
       ? override.editable
       : ownTab?.conversationId == null
-    const folders = useAppWorkspaceStore((s) =>
-      isNewConversation ? s.folders : EMPTY_FOLDERS
+    const isMoveMode = !isNewConversation && canMoveBoundConversation
+    const editable = isNewConversation || isMoveMode
+    const activeMoveRequest =
+      canMoveBoundConversation &&
+      moveRequest &&
+      moveRequest.conversation.id === boundConversationId
+        ? moveRequest
+        : null
+    const moveConversationsList = useMemo(
+      () => (activeMoveRequest ? [activeMoveRequest.conversation] : []),
+      [activeMoveRequest]
     )
-
-    // The folder picker lists only top-level repos — worktree folders
-    // (`parent_id != null`) are reached through the branch picker, not here, so
-    // they're hidden to keep this picker a clean repo switcher. Hidden chat
-    // folders are excluded too (they're a per-conversation implementation
-    // detail, not a switchable repo).
-    const topLevelFolders = useMemo(
-      () =>
-        isNewConversation
-          ? excludeChatFolders(filterTopLevelFolders(folders))
-          : EMPTY_FOLDERS,
-      [folders, isNewConversation]
-    )
+    useTabHibernationHold(activeMoveRequest !== null)
 
     if (!override && !ownTab) return null
     // Chat mode: either a draft flagged `isChat` (no folder yet) or a bound
@@ -318,22 +336,38 @@ export const ConversationFolderBranchPicker = memo(
     const displayFolderName = isChatMode
       ? t("chatModeLabel")
       : resolveFolderDisplayName(ownFolder!, parentFolder ? [parentFolder] : [])
-    // When the conversation lives in a worktree, the picker highlights its
-    // parent repo (the worktree itself isn't listed). Display-only — the tab's
-    // real folder/working dir is untouched. Chat mode has no real folder, so
-    // `-1` (no row) is highlighted.
+    // When the conversation lives in a worktree, the draft picker highlights
+    // its parent repo (the worktree itself isn't listed). In move mode we pass
+    // the conversation's real folder id so a worktree conversation can move
+    // back to its parent repo or to another worktree.
     const pickerSelectedId =
       isChatMode || !ownFolder ? -1 : resolvePickerSelectedFolderId(ownFolder)
 
     return (
       <>
         <FolderPicker
-          folders={topLevelFolders}
-          currentFolderId={pickerSelectedId}
+          mode={isMoveMode ? "move" : "draft"}
+          currentFolderId={
+            isMoveMode ? (ownFolder?.id ?? null) : pickerSelectedId
+          }
           currentFolderName={displayFolderName}
           title={`${t("folderTitle")}: ${displayFolderName}`}
-          editable={isNewConversation}
+          editable={editable}
           onSelect={async (folderId) => {
+            if (isMoveMode) {
+              const conv = useAppWorkspaceStore
+                .getState()
+                .conversations.find((c) => c.id === boundConversationId)
+              if (
+                conv &&
+                conv.parent_id == null &&
+                (conv.kind === "regular" || conv.kind === "chat") &&
+                conv.folder_id !== folderId
+              ) {
+                setMoveRequest({ conversation: conv, folderId })
+              }
+              return
+            }
             const target = useAppWorkspaceStore
               .getState()
               .folders.find((f) => f.id === folderId)
@@ -373,6 +407,8 @@ export const ConversationFolderBranchPicker = memo(
           labelEmpty={t("noFolders")}
           labelSearch={t("searchFolder")}
           labelChatMode={t("chatModeLabel")}
+          labelMoveHeading={tMove("menuLabel")}
+          labelMoveEmpty={tMove("noTargets")}
           isChatMode={isChatMode}
           onSelectChatMode={() => {
             if (override) {
@@ -405,6 +441,17 @@ export const ConversationFolderBranchPicker = memo(
             every tile's chip live; self-hides in chat mode and offers an init
             option for a non-git folder. */}
         <BranchDropdown folder={ownFolder} isChatMode={isChatMode} />
+
+        {activeMoveRequest && (
+          <MoveConversationDialog
+            open
+            onOpenChange={(open) => {
+              if (!open) setMoveRequest(null)
+            }}
+            conversations={moveConversationsList}
+            targetFolderId={activeMoveRequest.folderId}
+          />
+        )}
       </>
     )
   }
@@ -453,8 +500,8 @@ export function useConversationFolderBranchPickerVisible(
 // ============================================================================
 
 interface FolderPickerProps {
-  folders: { id: number; name: string; path: string; alias?: string | null }[]
-  currentFolderId: number
+  mode?: "draft" | "move"
+  currentFolderId: number | null
   currentFolderName: string
   title: string
   editable: boolean
@@ -463,6 +510,10 @@ interface FolderPickerProps {
   labelSearch: string
   /** Label for the pinned "no-folder (chat) mode" item at the bottom. */
   labelChatMode: string
+  /** Heading for the target folder group in move mode. */
+  labelMoveHeading?: string
+  /** Empty-state label when no other open folders exist in move mode. */
+  labelMoveEmpty?: string
   /** Whether the draft is currently in chat mode (shows the check mark). */
   isChatMode: boolean
   /** Select folderless chat mode. */
@@ -478,7 +529,7 @@ interface FolderPickerProps {
 }
 
 const FolderPicker = memo(function FolderPicker({
-  folders,
+  mode = "draft",
   currentFolderId,
   currentFolderName,
   title,
@@ -487,13 +538,13 @@ const FolderPicker = memo(function FolderPicker({
   labelEmpty,
   labelSearch,
   labelChatMode,
+  labelMoveHeading,
+  labelMoveEmpty,
   isChatMode,
   onSelectChatMode,
   variant = "chip",
   alias = null,
 }: FolderPickerProps) {
-  const [open, setOpen] = useState(false)
-
   // Header variant: no icons, `alias [ name ]` inline (matching the sidebar
   // folder header), sized to the neighbouring conversation title. A new/editable
   // conversation renders in the theme color to advertise that it's switchable;
@@ -545,7 +596,9 @@ const FolderPicker = memo(function FolderPicker({
       >
         <Folder className="me-0.5 size-3 shrink-0 text-muted-foreground" />
         <span className="max-w-[8.75rem] truncate">{currentFolderName}</span>
-        <ChevronDown className="size-3 shrink-0 text-muted-foreground/60" />
+        {editable && (
+          <ChevronDown className="size-3 shrink-0 text-muted-foreground/60" />
+        )}
       </Button>
     )
 
@@ -554,57 +607,252 @@ const FolderPicker = memo(function FolderPicker({
   }
 
   return (
+    <EditableFolderPickerPopover
+      trigger={trigger}
+      mode={mode}
+      currentFolderId={currentFolderId}
+      onSelect={onSelect}
+      labelEmpty={labelEmpty}
+      labelSearch={labelSearch}
+      labelChatMode={labelChatMode}
+      labelMoveHeading={labelMoveHeading}
+      labelMoveEmpty={labelMoveEmpty}
+      isChatMode={isChatMode}
+      onSelectChatMode={onSelectChatMode}
+    />
+  )
+})
+
+interface EditableFolderPickerPopoverProps {
+  trigger: React.ReactElement
+  mode: "draft" | "move"
+  currentFolderId: number | null
+  onSelect: (folderId: number) => void | Promise<void>
+  labelEmpty: string
+  labelSearch: string
+  labelChatMode: string
+  labelMoveHeading?: string
+  labelMoveEmpty?: string
+  isChatMode: boolean
+  onSelectChatMode: () => void
+}
+
+function EditableFolderPickerPopover({
+  trigger,
+  mode,
+  currentFolderId,
+  onSelect,
+  labelEmpty,
+  labelSearch,
+  labelChatMode,
+  labelMoveHeading,
+  labelMoveEmpty,
+  isChatMode,
+  onSelectChatMode,
+}: EditableFolderPickerPopoverProps) {
+  const [open, setOpen] = useState(false)
+
+  return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>{trigger}</PopoverTrigger>
-      <PopoverContent align="start" className="p-0 w-72 overflow-hidden">
-        <Command className="rounded-2xl">
-          <CommandInput placeholder={labelSearch} />
-          <CommandList>
-            <CommandEmpty>{labelEmpty}</CommandEmpty>
-            <CommandGroup>
-              {/* Shared row (alias [ name ] over the path, alias included in the
-                  search token) — the Tasks / Automations / Token-usage folder
-                  controls render the very same one. */}
-              {folders.map((f) => (
-                <FolderOptionItem
-                  key={f.id}
-                  folder={f}
-                  selected={f.id === currentFolderId}
-                  onSelect={() => {
-                    setOpen(false)
-                    void onSelect(f.id)
-                  }}
-                />
-              ))}
-            </CommandGroup>
-            {/* Pinned to the bottom as a sticky footer so the folderless
-                "chat mode" entry point stays visible without scrolling past a
-                long folder list. `bg-popover` keeps folders from bleeding
-                through as they scroll underneath; `forceMount` + a stable,
-                plain `value` (no folder name/path) keep it mounted and
-                reachable under any search filter. */}
-            <div className="sticky bottom-0 bg-popover">
-              <CommandSeparator />
-              <CommandGroup forceMount>
-                <CommandItem
-                  value="__chat_mode__ no folder chat mode"
-                  forceMount
-                  onSelect={() => {
-                    setOpen(false)
-                    onSelectChatMode()
-                  }}
-                >
-                  <MessageSquare className="h-4 w-4" />
-                  <span className="flex-1 truncate font-medium">
-                    {labelChatMode}
-                  </span>
-                  {isChatMode && <Check className="h-4 w-4 shrink-0" />}
-                </CommandItem>
-              </CommandGroup>
-            </div>
-          </CommandList>
-        </Command>
+      <PopoverContent align="start" className="w-72 overflow-hidden p-0">
+        {open && (
+          <FolderPickerPopoverBody
+            mode={mode}
+            currentFolderId={currentFolderId}
+            onSelect={onSelect}
+            onClose={() => setOpen(false)}
+            labelEmpty={labelEmpty}
+            labelSearch={labelSearch}
+            labelChatMode={labelChatMode}
+            labelMoveHeading={labelMoveHeading}
+            labelMoveEmpty={labelMoveEmpty}
+            isChatMode={isChatMode}
+            onSelectChatMode={onSelectChatMode}
+          />
+        )}
       </PopoverContent>
     </Popover>
   )
-})
+}
+
+interface FolderPickerPopoverBodyProps {
+  mode: "draft" | "move"
+  currentFolderId: number | null
+  onSelect: (folderId: number) => void | Promise<void>
+  onClose: () => void
+  labelEmpty: string
+  labelSearch: string
+  labelChatMode: string
+  labelMoveHeading?: string
+  labelMoveEmpty?: string
+  isChatMode: boolean
+  onSelectChatMode: () => void
+}
+
+function FolderPickerPopoverBody({
+  mode,
+  currentFolderId,
+  onSelect,
+  onClose,
+  labelEmpty,
+  labelSearch,
+  labelChatMode,
+  labelMoveHeading,
+  labelMoveEmpty,
+  isChatMode,
+  onSelectChatMode,
+}: FolderPickerPopoverBodyProps) {
+  if (mode === "move") {
+    return (
+      <MoveFolderPickerBody
+        currentFolderId={currentFolderId}
+        onSelect={onSelect}
+        onClose={onClose}
+        labelEmpty={labelEmpty}
+        labelSearch={labelSearch}
+        labelMoveHeading={labelMoveHeading}
+        labelMoveEmpty={labelMoveEmpty}
+      />
+    )
+  }
+
+  return (
+    <DraftFolderPickerBody
+      currentFolderId={currentFolderId}
+      onSelect={onSelect}
+      onClose={onClose}
+      labelEmpty={labelEmpty}
+      labelSearch={labelSearch}
+      labelChatMode={labelChatMode}
+      isChatMode={isChatMode}
+      onSelectChatMode={onSelectChatMode}
+    />
+  )
+}
+
+function MoveFolderPickerBody({
+  currentFolderId,
+  onSelect,
+  onClose,
+  labelEmpty,
+  labelSearch,
+  labelMoveHeading,
+  labelMoveEmpty,
+}: {
+  currentFolderId: number | null
+  onSelect: (folderId: number) => void | Promise<void>
+  onClose: () => void
+  labelEmpty: string
+  labelSearch: string
+  labelMoveHeading?: string
+  labelMoveEmpty?: string
+}) {
+  const targets = useMoveTargetFolders(currentFolderId)
+
+  return (
+    <Command className="rounded-2xl">
+      <CommandInput placeholder={labelSearch} />
+      <CommandList>
+        <CommandEmpty>
+          {targets.length === 0 ? (labelMoveEmpty ?? labelEmpty) : labelEmpty}
+        </CommandEmpty>
+        {targets.length > 0 && (
+          <CommandGroup heading={labelMoveHeading}>
+            {targets.map((f) => (
+              <FolderOptionItem
+                key={f.id}
+                folder={f}
+                selected={false}
+                onSelect={() => {
+                  onClose()
+                  void onSelect(f.id)
+                }}
+              />
+            ))}
+          </CommandGroup>
+        )}
+      </CommandList>
+    </Command>
+  )
+}
+
+function DraftFolderPickerBody({
+  currentFolderId,
+  onSelect,
+  onClose,
+  labelEmpty,
+  labelSearch,
+  labelChatMode,
+  isChatMode,
+  onSelectChatMode,
+}: {
+  currentFolderId: number | null
+  onSelect: (folderId: number) => void | Promise<void>
+  onClose: () => void
+  labelEmpty: string
+  labelSearch: string
+  labelChatMode: string
+  isChatMode: boolean
+  onSelectChatMode: () => void
+}) {
+  const folders = useAppWorkspaceStore((s) => s.folders)
+  // The draft picker lists only top-level repos — worktree folders
+  // (`parent_id != null`) are reached through the branch picker, not here, so
+  // they're hidden to keep this picker a clean repo switcher. Hidden chat and
+  // personal folders are excluded too.
+  const topLevelFolders = useMemo(
+    () => excludeChatFolders(filterTopLevelFolders(folders)),
+    [folders]
+  )
+
+  return (
+    <Command className="rounded-2xl">
+      <CommandInput placeholder={labelSearch} />
+      <CommandList>
+        <CommandEmpty>{labelEmpty}</CommandEmpty>
+        <CommandGroup>
+          {/* Shared row (alias [ name ] over the path, alias included in the
+              search token) — the Tasks / Automations / Token-usage folder
+              controls render the very same one. */}
+          {topLevelFolders.map((f) => (
+            <FolderOptionItem
+              key={f.id}
+              folder={f}
+              selected={f.id === currentFolderId}
+              onSelect={() => {
+                onClose()
+                void onSelect(f.id)
+              }}
+            />
+          ))}
+        </CommandGroup>
+        {/* Pinned to the bottom as a sticky footer so the folderless
+            "chat mode" entry point stays visible without scrolling past a
+            long folder list. `bg-popover` keeps folders from bleeding
+            through as they scroll underneath; `forceMount` + a stable,
+            plain `value` (no folder name/path) keep it mounted and
+            reachable under any search filter. */}
+        <div className="sticky bottom-0 bg-popover">
+          <CommandSeparator />
+          <CommandGroup forceMount>
+            <CommandItem
+              value="__chat_mode__ no folder chat mode"
+              forceMount
+              onSelect={() => {
+                onClose()
+                onSelectChatMode()
+              }}
+            >
+              <MessageSquare className="h-4 w-4" />
+              <span className="flex-1 truncate font-medium">
+                {labelChatMode}
+              </span>
+              {isChatMode && <Check className="h-4 w-4 shrink-0" />}
+            </CommandItem>
+          </CommandGroup>
+        </div>
+      </CommandList>
+    </Command>
+  )
+}

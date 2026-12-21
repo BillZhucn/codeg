@@ -8,7 +8,11 @@ import {
   ConversationHeaderFolderPicker,
   useConversationFolderBranchPickerVisible,
 } from "./conversation-context-bar"
-import type { FolderDetail } from "@/lib/types"
+import {
+  TabHibernationHoldProvider,
+  hasTabHibernationHold,
+} from "@/contexts/tab-hibernation-hold-context"
+import type { DbConversationSummary, FolderDetail } from "@/lib/types"
 import {
   resetAppWorkspaceStore,
   useAppWorkspaceStore,
@@ -20,6 +24,11 @@ import {
 // ---------------------------------------------------------------------------
 
 const openNewConversationTab = vi.fn()
+const moveConversationsMock = vi.fn()
+
+vi.mock("@/lib/api", () => ({
+  moveConversations: (...args: unknown[]) => moveConversationsMock(...args),
+}))
 
 vi.mock("next-intl", () => ({
   useTranslations: () => (key: string) => key,
@@ -88,6 +97,28 @@ function mkFolder(p: Partial<FolderDetail> & { id: number }): FolderDetail {
   }
 }
 
+function mkConv(
+  p: Partial<DbConversationSummary> & { id: number; folder_id: number }
+): DbConversationSummary {
+  return {
+    title: `conv-${p.id}`,
+    title_locked: false,
+    agent_type: "claude",
+    status: "idle",
+    kind: "regular",
+    model: null,
+    git_branch: null,
+    external_id: null,
+    message_count: 1,
+    child_count: 0,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+    pinned_at: null,
+    parent_id: null,
+    ...p,
+  }
+}
+
 const repo = mkFolder({
   id: 1,
   name: "repo",
@@ -97,6 +128,8 @@ const repo = mkFolder({
 
 beforeEach(() => {
   openNewConversationTab.mockClear()
+  moveConversationsMock.mockReset()
+  moveConversationsMock.mockResolvedValue({ moved: [], skipped: [] })
   tabStoreRef.setState?.({ tabs: [], activeTabId: null })
   resetAppWorkspaceStore()
   useAppWorkspaceStore.setState({
@@ -263,5 +296,307 @@ describe("selector narrowing for tabId-bound pickers", () => {
     expect(headerRenders).toHaveBeenCalledTimes(3)
     expect(pickerRenders).toHaveBeenCalledTimes(3)
     expect(visibleRenders).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe("ConversationFolderBranchPicker", () => {
+  it("opens draft folder picker with top-level folders and chat mode, and switches via openNewConversationTab", async () => {
+    const other = mkFolder({ id: 2, name: "other-repo", path: "/repo/other" })
+    const worktree = mkFolder({
+      id: 5,
+      name: "repo-wt",
+      path: "/repo-wt",
+      parent_id: 1,
+    })
+    useAppWorkspaceStore.setState({
+      folders: [repo, other, worktree],
+      allFolders: [repo, other, worktree],
+    })
+    tabStoreRef.setState?.({
+      tabs: [{ id: "tab-draft", folderId: 1, conversationId: null }],
+      activeTabId: "tab-draft",
+    })
+
+    const user = userEvent.setup()
+    render(<ConversationFolderBranchPicker tabId="tab-draft" />)
+
+    const trigger = screen.getByRole("button", { name: /repo/ })
+    expect(trigger.querySelector("svg.lucide-chevron-down")).not.toBeNull()
+
+    await user.click(trigger)
+    expect(screen.getByText("other-repo")).toBeTruthy()
+    expect(screen.queryByText("repo-wt")).toBeNull()
+    expect(screen.getByText("chatModeLabel")).toBeTruthy()
+
+    await user.click(screen.getByText("other-repo"))
+    expect(openNewConversationTab).toHaveBeenCalledWith(2, "/repo/other", {
+      inheritFromActive: true,
+      retargetTabId: "tab-draft",
+    })
+    expect(moveConversationsMock).not.toHaveBeenCalled()
+  })
+
+  it("opens move popover for a movable bound conversation and confirms relocation via MoveConversationDialog", async () => {
+    const other = mkFolder({ id: 2, name: "other-repo", path: "/repo/other" })
+    const worktree = mkFolder({
+      id: 5,
+      name: "repo-wt",
+      path: "/repo-wt",
+      parent_id: 1,
+    })
+    const personal = mkFolder({
+      id: 8,
+      name: "Personal",
+      path: "/data/personal",
+      kind: "personal",
+    })
+    moveConversationsMock.mockResolvedValue({ moved: [42], skipped: [] })
+    useAppWorkspaceStore.setState({
+      folders: [repo, other, worktree, personal],
+      allFolders: [repo, other, worktree, personal],
+      conversations: [mkConv({ id: 42, folder_id: 1, title: "[Fork] task" })],
+    })
+    tabStoreRef.setState?.({
+      tabs: [{ id: "tab-42", folderId: 1, conversationId: 42 }],
+      activeTabId: "tab-42",
+    })
+
+    const user = userEvent.setup()
+    render(<ConversationFolderBranchPicker tabId="tab-42" />)
+
+    const trigger = screen.getByRole("button", { name: /repo/ })
+    expect(trigger.querySelector("svg.lucide-chevron-down")).not.toBeNull()
+
+    await user.click(trigger)
+    expect(screen.getByText("menuLabel")).toBeTruthy()
+    expect(screen.getByText("other-repo")).toBeTruthy()
+    expect(screen.getByText("repo-wt")).toBeTruthy()
+    expect(screen.queryByText("Personal")).toBeNull()
+    expect(screen.queryByText("/repo")).toBeNull()
+    expect(screen.queryByText("chatModeLabel")).toBeNull()
+
+    await user.click(screen.getByText("other-repo"))
+    expect(screen.getByRole("dialog")).toBeTruthy()
+    await user.click(screen.getByRole("button", { name: "move" }))
+
+    expect(moveConversationsMock).toHaveBeenCalledWith([42], 2)
+    expect(openNewConversationTab).not.toHaveBeenCalled()
+  })
+
+  it("holds tab hibernation while MoveConversationDialog is open and releases on cancel", async () => {
+    const other = mkFolder({ id: 2, name: "other-repo", path: "/repo/other" })
+    useAppWorkspaceStore.setState({
+      folders: [repo, other],
+      allFolders: [repo, other],
+      conversations: [mkConv({ id: 42, folder_id: 1 })],
+    })
+    tabStoreRef.setState?.({
+      tabs: [{ id: "tab-42", folderId: 1, conversationId: 42 }],
+      activeTabId: "tab-42",
+    })
+
+    const user = userEvent.setup()
+    render(
+      <TabHibernationHoldProvider tabId="tab-42">
+        <ConversationFolderBranchPicker tabId="tab-42" />
+      </TabHibernationHoldProvider>
+    )
+
+    expect(hasTabHibernationHold("tab-42")).toBe(false)
+
+    await user.click(screen.getByRole("button", { name: /repo/ }))
+    await user.click(screen.getByText("other-repo"))
+    expect(screen.getByRole("dialog")).toBeTruthy()
+    expect(hasTabHibernationHold("tab-42")).toBe(true)
+
+    await user.click(screen.getByRole("button", { name: "cancel" }))
+    expect(screen.queryByRole("dialog")).toBeNull()
+    expect(hasTabHibernationHold("tab-42")).toBe(false)
+  })
+
+  it("lets a bound worktree conversation move to its parent repo while excluding its own worktree", async () => {
+    const worktree = mkFolder({
+      id: 5,
+      name: "repo-wt",
+      path: "/repo-wt",
+      parent_id: 1,
+    })
+    useAppWorkspaceStore.setState({
+      folders: [repo, worktree],
+      allFolders: [repo, worktree],
+      conversations: [mkConv({ id: 55, folder_id: 5 })],
+    })
+    tabStoreRef.setState?.({
+      tabs: [{ id: "tab-55", folderId: 5, conversationId: 55 }],
+      activeTabId: "tab-55",
+    })
+
+    const user = userEvent.setup()
+    render(<ConversationFolderBranchPicker tabId="tab-55" />)
+
+    await user.click(screen.getByRole("button", { name: /repo/ }))
+    expect(screen.getByText("/repo")).toBeTruthy()
+    expect(screen.queryByText("/repo-wt")).toBeNull()
+  })
+
+  it("lets a bound chat conversation move to a regular open folder", async () => {
+    const chatFolder = mkFolder({
+      id: 9,
+      name: "Chat",
+      path: "/data/chat/1",
+      kind: "chat",
+    })
+    useAppWorkspaceStore.setState({
+      folders: [repo],
+      allFolders: [repo, chatFolder],
+      conversations: [mkConv({ id: 77, folder_id: 9, kind: "chat" })],
+    })
+    tabStoreRef.setState?.({
+      tabs: [{ id: "tab-77", folderId: 9, conversationId: 77 }],
+      activeTabId: "tab-77",
+    })
+
+    const user = userEvent.setup()
+    render(<ConversationFolderBranchPicker tabId="tab-77" />)
+
+    await user.click(screen.getByRole("button", { name: /chatModeLabel/ }))
+    expect(screen.getByText("menuLabel")).toBeTruthy()
+    await user.click(screen.getByText("repo"))
+    expect(screen.getByRole("dialog")).toBeTruthy()
+  })
+
+  it("shows noTargets when no other open folders exist in move mode", async () => {
+    useAppWorkspaceStore.setState({
+      folders: [repo],
+      allFolders: [repo],
+      conversations: [mkConv({ id: 42, folder_id: 1 })],
+    })
+    tabStoreRef.setState?.({
+      tabs: [{ id: "tab-42", folderId: 1, conversationId: 42 }],
+      activeTabId: "tab-42",
+    })
+
+    const user = userEvent.setup()
+    render(<ConversationFolderBranchPicker tabId="tab-42" />)
+
+    await user.click(screen.getByRole("button", { name: /repo/ }))
+    expect(screen.getByText("noTargets")).toBeTruthy()
+  })
+
+  it.each([
+    {
+      label: "loop conversation",
+      conversation: mkConv({ id: 60, folder_id: 1, kind: "loop" }),
+      parentMap: new Map<number, number>(),
+    },
+    {
+      label: "subsession with parent_id",
+      conversation: mkConv({ id: 61, folder_id: 1, parent_id: 10 }),
+      parentMap: new Map<number, number>(),
+    },
+    {
+      label: "conversation recorded in parentByConversationId",
+      conversation: mkConv({ id: 62, folder_id: 1 }),
+      parentMap: new Map<number, number>([[62, 10]]),
+    },
+  ])(
+    "renders a static chip without chevron for non-movable $label",
+    async ({ conversation, parentMap }) => {
+      const other = mkFolder({ id: 2, name: "other-repo", path: "/repo/other" })
+      useAppWorkspaceStore.setState({
+        folders: [repo, other],
+        allFolders: [repo, other],
+        conversations: [conversation],
+        parentByConversationId: parentMap,
+      })
+      tabStoreRef.setState?.({
+        tabs: [{ id: "tab-nm", folderId: 1, conversationId: conversation.id }],
+        activeTabId: "tab-nm",
+      })
+
+      const user = userEvent.setup()
+      render(<ConversationFolderBranchPicker tabId="tab-nm" />)
+
+      const trigger = screen.getByRole("button", { name: /repo/ })
+      expect(trigger.querySelector("svg.lucide-chevron-down")).toBeNull()
+      await user.click(trigger)
+      expect(screen.queryByText("other-repo")).toBeNull()
+      expect(screen.queryByText("menuLabel")).toBeNull()
+    }
+  )
+
+  it("renders a static chip without chevron when override.editable is false", async () => {
+    const other = mkFolder({ id: 2, name: "other-repo", path: "/repo/other" })
+    useAppWorkspaceStore.setState({
+      folders: [repo, other],
+      allFolders: [repo, other],
+      conversations: [mkConv({ id: 42, folder_id: 1 })],
+    })
+
+    const user = userEvent.setup()
+    render(
+      <ConversationFolderBranchPicker
+        override={{
+          folderId: 1,
+          editable: false,
+          onSelectFolder: vi.fn(),
+          onSelectChatMode: vi.fn(),
+        }}
+      />
+    )
+
+    const trigger = screen.getByRole("button", { name: /repo/ })
+    expect(trigger.querySelector("svg.lucide-chevron-down")).toBeNull()
+    await user.click(trigger)
+    expect(screen.queryByText("other-repo")).toBeNull()
+  })
+
+  it("does not re-render a movable bound picker when folders or unrelated conversations change while closed", () => {
+    const other = mkFolder({ id: 2, name: "other-repo", path: "/repo/other" })
+    const conv42 = mkConv({ id: 42, folder_id: 1 })
+    const conv99 = mkConv({ id: 99, folder_id: 2 })
+    useAppWorkspaceStore.setState({
+      folders: [repo, other],
+      allFolders: [repo, other],
+      conversations: [conv42, conv99],
+    })
+    tabStoreRef.setState?.({
+      tabs: [{ id: "tab-42", folderId: 1, conversationId: 42 }],
+      activeTabId: "tab-42",
+    })
+
+    const pickerRenders = vi.fn()
+    render(
+      <Profiler id="movable-picker" onRender={pickerRenders}>
+        <ConversationFolderBranchPicker tabId="tab-42" />
+      </Profiler>
+    )
+
+    const baseline = pickerRenders.mock.calls.length
+    expect(baseline).toBeGreaterThanOrEqual(1)
+
+    const third = mkFolder({ id: 3, name: "third-repo", path: "/repo/third" })
+    act(() => {
+      useAppWorkspaceStore.setState({
+        folders: [repo, other, third],
+        allFolders: [repo, other, third],
+      })
+    })
+    expect(pickerRenders).toHaveBeenCalledTimes(baseline)
+
+    act(() => {
+      useAppWorkspaceStore.setState({
+        conversations: [conv42, { ...conv99, title: "updated-99" }],
+      })
+    })
+    expect(pickerRenders).toHaveBeenCalledTimes(baseline)
+
+    // Positive control: toggling tab-42's conversation movability re-renders.
+    act(() => {
+      useAppWorkspaceStore.setState({
+        conversations: [{ ...conv42, kind: "loop" }, conv99],
+      })
+    })
+    expect(pickerRenders.mock.calls.length).toBeGreaterThan(baseline)
   })
 })
