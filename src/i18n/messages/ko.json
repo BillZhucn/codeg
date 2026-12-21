@@ -1713,7 +1713,28 @@
       "gatewayDiscoveryAria": "게이트웨이의 Claude 모델을 Claude Code가 나열하게 하기",
       "gatewayDiscoveryHint": "Claude가 API URL을 조회해 “claude” 또는 “anthropic”이 포함된 모델 ID를 남깁니다.",
       "thinkingSummaries": "Claude의 사고 요약 표시",
-      "thinkingSummariesHint": "추가 토큰은 들지 않으며 claude-agent-acp 0.99.0 이상이 필요합니다."
+      "thinkingSummariesHint": "추가 토큰은 들지 않으며 claude-agent-acp 0.99.0 이상이 필요합니다.",
+      "localCli": {
+        "title": "로컬 Claude Code CLI 우선 사용",
+        "description": "CLAUDE_CODE_EXECUTABLE을 설정해 claude-agent-acp가 내장 SDK 바이너리 대신 로컬 claude CLI를 실행하도록 하여 새 모델을 바로 사용할 수 있게 합니다.",
+        "checking": "로컬 CLI 및 최신 버전 확인 중...",
+        "notDetected": "로컬 Claude Code CLI가 감지되지 않았습니다",
+        "installedVersion": "로컬 CLI v{version}",
+        "updateAvailable": "업데이트 가능: v{version}",
+        "upToDate": "최신 버전입니다 (v{version})",
+        "minVersionWarning": "stdin MCP/설정 전달을 위해 Claude Code v{min} 이상이 필요합니다. 먼저 로컬 CLI를 업데이트하세요.",
+        "checkUpdates": "업데이트 확인",
+        "updateButton": "로컬 CLI 업데이트 (v{version})",
+        "updateButtonPlain": "로컬 CLI 업데이트",
+        "updating": "업데이트 중...",
+        "pathLabel": "실행 파일 경로 (CLAUDE_CODE_EXECUTABLE)",
+        "pathPlaceholder": "예: C:\\Users\\you\\.local\\bin\\claude.exe 또는 claude",
+        "useDetectedPath": "감지된 경로 사용",
+        "detectedPathHint": "감지된 로컬 CLI: {path}",
+        "unsavedHint": "변경되었습니다. 새 세션에 적용하려면 아래 '환경 변수 저장'을 클릭하세요.",
+        "externalSettingsHint": "현재 ~/.claude/settings.json에서 외부 지정되어 있습니다 ({path}).",
+        "externalProcessHint": "현재 프로세스 환경 변수에서 외부 지정되어 있습니다 ({path})."
+      }
     },
     "dialogs": {
       "confirmDeleteProvider": "Provider {providerId}를 삭제하시겠습니까?",
@@ -1815,7 +1836,10 @@
       "saveTraeFailed": "TRAE CLI 구성을 저장하지 못했습니다",
       "commandCodeSaved": "Command Code 구성을 저장했습니다",
       "saveCommandCodeFailed": "Command Code 구성을 저장하지 못했습니다",
-      "systemAgentAlreadyLatest": "{name}은(는) 이미 최신 버전입니다({version})"
+      "systemAgentAlreadyLatest": "{name}은(는) 이미 최신 버전입니다({version})",
+      "claudeLocalCliUpdated": "로컬 Claude Code CLI가 업데이트되었습니다",
+      "claudeLocalCliAlreadyLatest": "로컬 Claude Code CLI가 이미 최신 버전입니다 ({version})",
+      "claudeLocalCliUpdateFailed": "로컬 Claude Code CLI 업데이트에 실패했습니다"
     },
     "distribution": {
       "system": "공식 설치 프로그램"
@@ -1848,7 +1872,8 @@
       "missingWithNative": "{nativePath}에서 {nativeLabel}을(를) 찾았지만 ACP를 지원하지 않아 어댑터 {adapterPackage}가 필요합니다. {nativeCmd}는 건드리지 않으며 {configDir}의 로그인과 설정을 공유합니다. 아래에서 설치하세요.",
       "missing": "{nativeLabel}은(는) ACP를 지원하지 않아 어댑터 {adapterPackage}가 필요합니다. 자체 런타임이 있어 {nativeCmd}는 필요 없으며, 있으면 둘은 {configDir}의 같은 로그인과 설정을 사용합니다. 아래에서 설치하세요.",
       "readyWithNative": "어댑터 {adapterCmd} 설치됨. Codeg는 {nativePath}의 {nativeCmd}가 아닌 이것을 실행합니다. 둘은 {configDir}의 같은 로그인과 설정을 사용합니다.",
-      "ready": "어댑터 {adapterCmd} 설치됨. Codeg가 이것을 실행합니다. {nativeLabel}은 필요 없으며, 설치하면 {configDir}를 공유합니다."
+      "ready": "어댑터 {adapterCmd} 설치됨. Codeg가 이것을 실행합니다. {nativeLabel}은 필요 없으며, 설치하면 {configDir}를 공유합니다.",
+      "readyUsingLocalCli": "어댑터 {adapterCmd}이(가) 설치되어 있으며 로컬 {nativeCmd}({nativePath})로 전달하여 실행합니다. 둘 다 {configDir}의 로그인과 설정을 공유합니다."
     },
     "cline": {
       "configDescription": "Cline API 공급자와 자격 증명. ~/.cline/data/에 저장됩니다.",

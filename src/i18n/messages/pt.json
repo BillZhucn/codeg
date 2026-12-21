@@ -1713,7 +1713,28 @@
       "gatewayDiscoveryAria": "Deixar o Claude Code listar os modelos Claude do gateway",
       "gatewayDiscoveryHint": "O Claude consulta a URL da API e mantém os IDs de modelo que contêm “claude” ou “anthropic”.",
       "thinkingSummaries": "Mostrar resumos do raciocínio do Claude",
-      "thinkingSummariesHint": "Não consome tokens extras. Requer claude-agent-acp 0.99.0 ou posterior."
+      "thinkingSummariesHint": "Não consome tokens extras. Requer claude-agent-acp 0.99.0 ou posterior.",
+      "localCli": {
+        "title": "Usar a CLI local do Claude Code",
+        "description": "Define CLAUDE_CODE_EXECUTABLE para que o claude-agent-acp execute sua CLI local claude em vez do binário embutido do SDK, liberando novos modelos imediatamente.",
+        "checking": "Verificando CLI local e versão mais recente...",
+        "notDetected": "Nenhuma CLI local do Claude Code detectada",
+        "installedVersion": "CLI local v{version}",
+        "updateAvailable": "Atualização disponível: v{version}",
+        "upToDate": "Atualizada (v{version})",
+        "minVersionWarning": "Requer Claude Code v{min} ou mais recente para envio de MCP/configurações via stdin. Atualize sua CLI local primeiro.",
+        "checkUpdates": "Verificar atualizações",
+        "updateButton": "Atualizar CLI local (v{version})",
+        "updateButtonPlain": "Atualizar CLI local",
+        "updating": "Atualizando...",
+        "pathLabel": "Caminho do executável (CLAUDE_CODE_EXECUTABLE)",
+        "pathPlaceholder": "ex.: C:\\Users\\you\\.local\\bin\\claude.exe ou claude",
+        "useDetectedPath": "Usar caminho detectado",
+        "detectedPathHint": "CLI local detectada: {path}",
+        "unsavedHint": "Alterado. Clique em \"Salvar variáveis de ambiente\" abaixo para aplicar em novas sessões.",
+        "externalSettingsHint": "Atualmente substituído externamente por ~/.claude/settings.json ({path}).",
+        "externalProcessHint": "Atualmente substituído externamente pelo ambiente do processo ({path})."
+      }
     },
     "dialogs": {
       "confirmDeleteProvider": "Excluir o provedor {providerId}?",
@@ -1815,7 +1836,10 @@
       "saveTraeFailed": "Falha ao salvar a configuração do TRAE CLI",
       "commandCodeSaved": "Configuração do Command Code salva",
       "saveCommandCodeFailed": "Falha ao salvar a configuração do Command Code",
-      "systemAgentAlreadyLatest": "{name} já está atualizado ({version})"
+      "systemAgentAlreadyLatest": "{name} já está atualizado ({version})",
+      "claudeLocalCliUpdated": "CLI local do Claude Code atualizada",
+      "claudeLocalCliAlreadyLatest": "A CLI local do Claude Code já está atualizada ({version})",
+      "claudeLocalCliUpdateFailed": "Falha ao atualizar a CLI local do Claude Code"
     },
     "distribution": {
       "system": "instalador oficial"
@@ -1848,7 +1872,8 @@
       "missingWithNative": "Encontramos {nativeLabel} em {nativePath}, mas ela não fala ACP, então o Codeg precisa do adaptador {adapterPackage}. Ele não altera {nativeCmd} e compartilha o login e as configurações de {configDir}. Instale abaixo.",
       "missing": "A {nativeLabel} não fala ACP, então o Codeg precisa do adaptador {adapterPackage}. Ele traz o próprio runtime, então {nativeCmd} não é necessário; se existir, os dois usam o mesmo login e as mesmas configurações em {configDir}. Instale abaixo.",
       "readyWithNative": "Adaptador {adapterCmd} instalado; o Codeg inicia ele, não a sua {nativeCmd} em {nativePath}. Ambos usam o mesmo login e as mesmas configurações em {configDir}.",
-      "ready": "Adaptador {adapterCmd} instalado; o Codeg inicia ele. A {nativeLabel} não é necessária; se instalada, as duas compartilham {configDir}."
+      "ready": "Adaptador {adapterCmd} instalado; o Codeg inicia ele. A {nativeLabel} não é necessária; se instalada, as duas compartilham {configDir}.",
+      "readyUsingLocalCli": "Adaptador {adapterCmd} instalado; ele encaminha para o seu {nativeCmd} local ({nativePath}). Ambos usam o mesmo login e configurações em {configDir}."
     },
     "cline": {
       "configDescription": "Provedor de API e credenciais do Cline, salvos em ~/.cline/data/.",

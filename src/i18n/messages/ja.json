@@ -1713,7 +1713,28 @@
       "gatewayDiscoveryAria": "ゲートウェイの Claude モデルを Claude Code に一覧させる",
       "gatewayDiscoveryHint": "Claude が API の URL に問い合わせ、「claude」か「anthropic」を含むモデル ID を残します。",
       "thinkingSummaries": "Claude の思考の要約を表示",
-      "thinkingSummariesHint": "追加のトークンは消費しません。claude-agent-acp 0.99.0 以降が必要です。"
+      "thinkingSummariesHint": "追加のトークンは消費しません。claude-agent-acp 0.99.0 以降が必要です。",
+      "localCli": {
+        "title": "ローカルの Claude Code CLI を優先使用",
+        "description": "CLAUDE_CODE_EXECUTABLE を設定し、claude-agent-acp が同梱 SDK ではなくローカルの claude CLI を実行するようにして、新しいモデルをすぐに利用できるようにします。",
+        "checking": "ローカル CLI と最新バージョンを確認中...",
+        "notDetected": "ローカルの Claude Code CLI が見つかりません",
+        "installedVersion": "ローカル CLI v{version}",
+        "updateAvailable": "更新あり: v{version}",
+        "upToDate": "最新です（v{version}）",
+        "minVersionWarning": "stdin 経由の MCP/設定受け渡しには Claude Code v{min} 以降が必要です。先にローカル CLI を更新してください。",
+        "checkUpdates": "更新を確認",
+        "updateButton": "ローカル CLI を更新（v{version}）",
+        "updateButtonPlain": "ローカル CLI を更新",
+        "updating": "更新中...",
+        "pathLabel": "実行ファイルパス（CLAUDE_CODE_EXECUTABLE）",
+        "pathPlaceholder": "例: C:\\Users\\you\\.local\\bin\\claude.exe または claude",
+        "useDetectedPath": "検出パスを使用",
+        "detectedPathHint": "検出されたローカル CLI: {path}",
+        "unsavedHint": "変更されました。新しいセッションに反映するには下の「環境変数を保存」をクリックしてください。",
+        "externalSettingsHint": "現在 ~/.claude/settings.json により外部から指定されています（{path}）。",
+        "externalProcessHint": "現在プロセス環境変数により外部から指定されています（{path}）。"
+      }
     },
     "dialogs": {
       "confirmDeleteProvider": "Provider {providerId} を削除しますか？",
@@ -1815,7 +1836,10 @@
       "saveTraeFailed": "TRAE CLI 設定の保存に失敗しました",
       "commandCodeSaved": "Command Code 設定を保存しました",
       "saveCommandCodeFailed": "Command Code 設定の保存に失敗しました",
-      "systemAgentAlreadyLatest": "{name} は最新です（{version}）"
+      "systemAgentAlreadyLatest": "{name} は最新です（{version}）",
+      "claudeLocalCliUpdated": "ローカルの Claude Code CLI を更新しました",
+      "claudeLocalCliAlreadyLatest": "ローカルの Claude Code CLI は最新です（{version}）",
+      "claudeLocalCliUpdateFailed": "ローカルの Claude Code CLI の更新に失敗しました"
     },
     "distribution": {
       "system": "公式インストーラー"
@@ -1848,7 +1872,8 @@
       "missingWithNative": "{nativeLabel} を {nativePath} で検出しましたが ACP 非対応のため、アダプター {adapterPackage} が必要です。{nativeCmd} は変更せず、{configDir} のログインと設定を共有します。下からインストールしてください。",
       "missing": "{nativeLabel} は ACP 非対応のため、アダプター {adapterPackage} が必要です。ランタイム同梱なので {nativeCmd} は不要。既にあれば両者は {configDir} の同じサインインと設定を使います。下からインストールしてください。",
       "readyWithNative": "アダプター {adapterCmd} はインストール済み。Codeg が起動するのはこちらで、{nativePath} の {nativeCmd} ではありません。両者は {configDir} の同じサインインと設定を使います。",
-      "ready": "アダプター {adapterCmd} はインストール済みで、Codeg はこれを起動します。{nativeLabel} は不要。入れた場合は {configDir} を共有します。"
+      "ready": "アダプター {adapterCmd} はインストール済みで、Codeg はこれを起動します。{nativeLabel} は不要。入れた場合は {configDir} を共有します。",
+      "readyUsingLocalCli": "アダプター {adapterCmd} はインストール済みで、ローカルの {nativeCmd}（{nativePath}）に転送して実行します。どちらも {configDir} のログインと設定を共有します。"
     },
     "cline": {
       "configDescription": "Cline API プロバイダーと認証情報。~/.cline/data/ に保存されます。",

@@ -1713,7 +1713,28 @@
       "gatewayDiscoveryAria": "السماح لـ Claude Code بسرد نماذج Claude في البوابة",
       "gatewayDiscoveryHint": "يستعلم Claude من عنوان API ويُبقي معرّفات النماذج التي تحتوي «claude» أو «anthropic».",
       "thinkingSummaries": "عرض ملخصات تفكير Claude",
-      "thinkingSummariesHint": "لا يستهلك رموزًا إضافية، ويتطلب claude-agent-acp 0.99.0 أو أحدث."
+      "thinkingSummariesHint": "لا يستهلك رموزًا إضافية، ويتطلب claude-agent-acp 0.99.0 أو أحدث.",
+      "localCli": {
+        "title": "استخدام Claude Code CLI المحلي",
+        "description": "يضبط CLAUDE_CODE_EXECUTABLE لتشغيل claude CLI المحلي بدلاً من الملف المضمن في SDK، ما يتيح الوصول الفوري إلى النماذج الجديدة.",
+        "checking": "جارٍ فحص CLI المحلي وأحدث إصدار...",
+        "notDetected": "لم يتم العثور على Claude Code CLI محلي",
+        "installedVersion": "CLI المحلي v{version}",
+        "updateAvailable": "يتوفر تحديث: v{version}",
+        "upToDate": "محدّث (v{version})",
+        "minVersionWarning": "يتطلب Claude Code v{min} أو أحدث لتمرير MCP والإعدادات عبر stdin. يُرجى تحديث CLI المحلي أولاً.",
+        "checkUpdates": "التحقق من التحديثات",
+        "updateButton": "تحديث CLI المحلي (v{version})",
+        "updateButtonPlain": "تحديث CLI المحلي",
+        "updating": "جارٍ التحديث...",
+        "pathLabel": "مسار الملف التنفيذي (CLAUDE_CODE_EXECUTABLE)",
+        "pathPlaceholder": "مثال: C:\\Users\\you\\.local\\bin\\claude.exe أو claude",
+        "useDetectedPath": "استخدام المسار المكتشف",
+        "detectedPathHint": "تم اكتشاف CLI محلي: {path}",
+        "unsavedHint": "تم التعديل. انقر على «حفظ متغيرات البيئة» أدناه لتطبيق التغيير على الجلسات الجديدة.",
+        "externalSettingsHint": "يتم تجاوزه حاليًا خارجيًا عبر ~/.claude/settings.json ({path}).",
+        "externalProcessHint": "يتم تجاوزه حاليًا خارجيًا عبر متغيرات بيئة العملية ({path})."
+      }
     },
     "dialogs": {
       "confirmDeleteProvider": "حذف المزود {providerId}؟",
@@ -1815,7 +1836,10 @@
       "saveTraeFailed": "تعذّر حفظ إعدادات TRAE CLI",
       "commandCodeSaved": "تم حفظ إعدادات Command Code",
       "saveCommandCodeFailed": "تعذّر حفظ إعدادات Command Code",
-      "systemAgentAlreadyLatest": "{name} محدَّث بالفعل ({version})"
+      "systemAgentAlreadyLatest": "{name} محدَّث بالفعل ({version})",
+      "claudeLocalCliUpdated": "تم تحديث Claude Code CLI المحلي",
+      "claudeLocalCliAlreadyLatest": "Claude Code CLI المحلي محدّث بالفعل ({version})",
+      "claudeLocalCliUpdateFailed": "فشل تحديث Claude Code CLI المحلي"
     },
     "distribution": {
       "system": "المثبّت الرسمي"
@@ -1848,7 +1872,8 @@
       "missingWithNative": "تم العثور على {nativeLabel} في {nativePath}، لكنها لا تدعم ACP، لذا يحتاج Codeg إلى المحوّل {adapterPackage}. لا يعدّل {nativeCmd} ويتشارك تسجيل الدخول والإعدادات في {configDir}. ثبّته من الأسفل.",
       "missing": "{nativeLabel} لا تدعم ACP، لذا يحتاج Codeg إلى المحوّل {adapterPackage}. يأتي ببيئة تشغيل خاصة به فلا حاجة إلى {nativeCmd}؛ وإن وُجد فالاثنان يستخدمان تسجيل الدخول والإعدادات نفسها في {configDir}. ثبّته من الأسفل.",
       "readyWithNative": "المحوّل {adapterCmd} مثبّت؛ يشغّله Codeg وليس {nativeCmd} الخاص بك في {nativePath}. كلاهما يستخدم تسجيل الدخول والإعدادات نفسها في {configDir}.",
-      "ready": "المحوّل {adapterCmd} مثبّت ويشغّله Codeg. لا حاجة إلى {nativeLabel}؛ وإن ثبّتها فالاثنان يتشاركان {configDir}."
+      "ready": "المحوّل {adapterCmd} مثبّت ويشغّله Codeg. لا حاجة إلى {nativeLabel}؛ وإن ثبّتها فالاثنان يتشاركان {configDir}.",
+      "readyUsingLocalCli": "المحول {adapterCmd} مثبت؛ وهو يوجه الطلبات إلى {nativeCmd} المحلي ({nativePath}). كلاهما يشترك في تسجيل الدخول والإعدادات داخل {configDir}."
     },
     "cline": {
       "configDescription": "مزود API وبيانات اعتماد Cline، تُحفظ في ~/.cline/data/.",
