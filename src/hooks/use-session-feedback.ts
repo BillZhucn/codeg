@@ -46,6 +46,7 @@ import {
 import { toErrorMessage } from "@/lib/app-error"
 import { heldPromptOf, PromptDeniedError } from "@/lib/extensions/acp-compat"
 import { notify } from "@/lib/notify"
+import { onTransportReconnect } from "@/lib/platform"
 import { isNoActiveTurnRejection } from "@/lib/turn-busy"
 import type {
   ConnectionStatus,
@@ -105,6 +106,51 @@ function mergeNotes(
   return [...byId.values()]
 }
 
+function reconcileNotes(
+  snapshotNotes: FeedbackItem[],
+  prev: FeedbackItem[],
+  preserveAfterSeq?: number,
+  submittedSeq?: ReadonlyMap<string, number>
+): FeedbackItem[] {
+  const prevById = new Map<string, FeedbackItem>()
+  for (const item of prev) prevById.set(item.id, item)
+
+  const next: FeedbackItem[] = []
+  const seen = new Set<string>()
+  for (const snap of snapshotNotes) {
+    seen.add(snap.id)
+    const existing = prevById.get(snap.id)
+    if (
+      existing &&
+      (existing.status === "delivered" || existing.status === "failed") &&
+      (snap.status === "pending" || snap.status === "sent")
+    ) {
+      next.push(existing)
+    } else {
+      next.push(snap)
+    }
+  }
+  // Failed native prompts outlive turn resets until the user resends or
+  // dismisses them, and notes submitted after an in-flight reconnect snapshot
+  // started must not be erased by that older snapshot.
+  for (const item of prev) {
+    if (seen.has(item.id)) continue
+    const createdSeq = submittedSeq?.get(item.id) ?? 0
+    const receivedAfterSnapshot =
+      preserveAfterSeq !== undefined && createdSeq > preserveAfterSeq
+    if (item.status === "failed" || receivedAfterSnapshot) {
+      next.push(item)
+    }
+  }
+  if (
+    next.length === prev.length &&
+    next.every((item, i) => item === prev[i])
+  ) {
+    return prev
+  }
+  return next
+}
+
 const tabsWithRetainedFeedback = new Set<string>()
 
 export function hasRetainedSessionFeedback(tabId: string): boolean {
@@ -150,6 +196,12 @@ export interface UseSessionFeedbackArgs {
    * leave a message showing in neither place.
    */
   steeredMessageIds?: readonly string[]
+  /** Authoritative snapshot revision + feedback fields forwarded from
+   *  `useConnection` so reconnects reconcile consumed or cleared notes. */
+  snapshotSyncRev?: number
+  snapshotFeedback?: readonly FeedbackItem[]
+  snapshotFeedbackToolAvailable?: boolean
+  snapshotNativeSteeringAvailable?: boolean
   /** Reroute a note as an ordinary prompt when the turn ended before it could be
    *  submitted (turn-end race), or when the user resends an unread or failed
    *  one. With a `handle`, the backend holds the prompt (an extension admitted
@@ -229,6 +281,10 @@ export function useSessionFeedback({
   connStatus,
   enabled,
   steeredMessageIds,
+  snapshotSyncRev,
+  snapshotFeedback,
+  snapshotFeedbackToolAvailable,
+  snapshotNativeSteeringAvailable,
   onResendAsPrompt,
   extensionsEnabled = false,
   onResendExchange,
@@ -290,16 +346,66 @@ export function useSessionFeedback({
   // turn already cleared them, so applying the stale snapshot would resurrect
   // them.
   const turnGenRef = useRef(0)
+  const liveSeqRef = useRef(0)
+  const liveSubmittedSeqRef = useRef(new Map<string, number>())
 
   const isPrompting = connStatus === "prompting"
 
   const rememberNote = useCallback((item: FeedbackItem) => {
     if (dismissedRef.current.has(item.id)) return
+    liveSeqRef.current += 1
+    liveSubmittedSeqRef.current.set(item.id, liveSeqRef.current)
     const reconciled = { ...item, ...settlements.current.get(item.id) }
     setNotes((prev) =>
       prev.some((n) => n.id === item.id) ? prev : [...prev, reconciled]
     )
   }, [])
+
+  const lastReconciledRevRef = useRef(0)
+
+  const applySnapshotFeedback = useCallback(
+    (
+      snap: {
+        feedback?: readonly FeedbackItem[]
+        feedback_tool_available?: boolean
+        native_steering_available?: boolean
+      },
+      mode: "hydrate" | "reconcile",
+      preserveAfterSeq?: number
+    ) => {
+      // Tool availability is fixed at launch and only ever upgrades to true.
+      if (snap.feedback_tool_available) setToolAvailable(true)
+      if (snap.native_steering_available && !steeringDowngradedRef.current) {
+        setNativeSteering(true)
+      } else if (
+        mode === "reconcile" &&
+        snap.native_steering_available === false
+      ) {
+        setNativeSteering(false)
+      }
+      const hydrated = (snap.feedback ?? []).filter(
+        (n) => !dismissedRef.current.has(n.id)
+      )
+      const reconciled = hydrated.map((n) => ({
+        ...n,
+        ...settlements.current.get(n.id),
+      }))
+      if (mode === "hydrate") {
+        if (reconciled.length === 0) return
+        setNotes((prev) => mergeNotes(reconciled, prev))
+        return
+      }
+      setNotes((prev) =>
+        reconcileNotes(
+          reconciled,
+          prev,
+          preserveAfterSeq,
+          liveSubmittedSeqRef.current
+        )
+      )
+    },
+    []
+  )
 
   // Reset on connection change, then hydrate from the snapshot: recover pending
   // notes (a refresh / second mid-turn viewer won't get the one-shot
@@ -315,6 +421,8 @@ export function useSessionFeedback({
     setNativeSteering(false)
     /* eslint-enable react-hooks/set-state-in-effect */
     steeringDowngradedRef.current = false
+    lastReconciledRevRef.current = 0
+    liveSubmittedSeqRef.current.clear()
     settlements.current.clear()
     submittedBlocks.current.clear()
     // `dismissedRef` deliberately survives this reset: note ids are uuids, so a
@@ -339,21 +447,70 @@ export function useSessionFeedback({
         // A new turn started while the fetch was in flight — the snapshot holds
         // the previous turn's (already-cleared) notes; drop them.
         if (turnGenRef.current !== startGen) return
-        const hydrated = (snap.feedback ?? []).filter(
-          (n) => !dismissedRef.current.has(n.id)
-        )
-        if (hydrated.length === 0) return
-        const reconciled = hydrated.map((n) => ({
-          ...n,
-          ...settlements.current.get(n.id),
-        }))
-        setNotes((prev) => mergeNotes(reconciled, prev))
+        applySnapshotFeedback(snap, "hydrate")
       })
       .catch(() => {})
     return () => {
       cancelled = true
     }
-  }, [connectionId, enabled])
+  }, [connectionId, enabled, applySnapshotFeedback])
+
+  // Reconcile against fresh snapshot hydrations pushed through ConnectionState
+  // (e.g. WebSocket attach snapshots on reconnect or mid-turn resyncs).
+  useEffect(() => {
+    if (!enabled || !connectionId) return
+    if (snapshotFeedbackToolAvailable) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- monotonic capability sync from fresh connection snapshot
+      setToolAvailable(true)
+    }
+    if (snapshotNativeSteeringAvailable && !steeringDowngradedRef.current) {
+      setNativeSteering(true)
+    }
+    if (!snapshotSyncRev || snapshotSyncRev <= lastReconciledRevRef.current) {
+      return
+    }
+    lastReconciledRevRef.current = snapshotSyncRev
+    applySnapshotFeedback(
+      {
+        feedback: snapshotFeedback,
+        feedback_tool_available: snapshotFeedbackToolAvailable,
+        native_steering_available: snapshotNativeSteeringAvailable,
+      },
+      "reconcile"
+    )
+  }, [
+    enabled,
+    connectionId,
+    snapshotSyncRev,
+    snapshotFeedback,
+    snapshotFeedbackToolAvailable,
+    snapshotNativeSteeringAvailable,
+    applySnapshotFeedback,
+  ])
+
+  // Re-fetch authoritative snapshot feedback after transport reconnect so
+  // notes consumed or cleared during a disconnect never remain stuck.
+  useEffect(() => {
+    if (!enabled || !connectionId) return
+    let cancelled = false
+    const off = onTransportReconnect(() => {
+      const startGen = turnGenRef.current
+      const reqLiveSeq = liveSeqRef.current
+      const cid = connectionId
+      void acpGetSessionSnapshot(cid)
+        .then((snap) => {
+          if (cancelled || !snap) return
+          if (connectionIdRef.current !== cid) return
+          if (turnGenRef.current !== startGen) return
+          applySnapshotFeedback(snap, "reconcile", reqLiveSeq)
+        })
+        .catch(() => {})
+    })
+    return () => {
+      cancelled = true
+      off?.()
+    }
+  }, [enabled, connectionId, applySnapshotFeedback])
 
   // Self-heal capability flags. The hydrate above is keyed on `connectionId`,
   // which appears the moment a NEW conversation's connection is created — while
@@ -431,6 +588,7 @@ export function useSessionFeedback({
             // message can start this turn before they saw the rejection. It
             // stays here (with its blocks) until resent or dismissed.
             turnGenRef.current += 1
+            liveSubmittedSeqRef.current.clear()
             const failed = new Set(
               [...settlements.current]
                 .filter(([, settlement]) => settlement.status === "failed")

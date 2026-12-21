@@ -58,6 +58,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useTabStore } from "@/contexts/tab-context"
 import { useWorkspaceActions } from "@/contexts/workspace-context"
+import { useAuxTabActive } from "@/hooks/use-aux-tab-active"
 import { useWorkspaceStateStore } from "@/hooks/use-workspace-state-store"
 import { useGitQuickActions } from "@/hooks/use-git-quick-actions"
 import { useImeGuard } from "@/hooks/use-ime-guard"
@@ -535,7 +536,48 @@ export function GitChangesTab() {
     return activeTab?.kind === "conversation" ? activeTab.agentType : null
   })
   const { openFilePreview, openWorkingTreeDiff } = useWorkspaceActions()
-  const workspaceState = useWorkspaceStateStore(folder?.path ?? null)
+  const tabActive = useAuxTabActive("changes")
+  const workspaceState = useWorkspaceStateStore(
+    tabActive ? (folder?.path ?? null) : null,
+    "full"
+  )
+  // Keep the last synced snapshot while hidden so returning to this tab never
+  // flashes empty while the `"full"` watch stream restarts.
+  const [cachedWorkspace, setCachedWorkspace] = useState<{
+    rootPath: string | null
+    git: typeof workspaceState.git
+    isGitRepo: boolean
+  }>(() => ({
+    rootPath: folder?.path ?? null,
+    git: workspaceState.git,
+    isGitRepo: workspaceState.isGitRepo,
+  }))
+  useEffect(() => {
+    if (!tabActive) return
+    const nextRoot = folder?.path ?? null
+    setCachedWorkspace((prev) => {
+      if (
+        prev.rootPath === nextRoot &&
+        prev.git === workspaceState.git &&
+        prev.isGitRepo === workspaceState.isGitRepo
+      ) {
+        return prev
+      }
+      return {
+        rootPath: nextRoot,
+        git: workspaceState.git,
+        isGitRepo: workspaceState.isGitRepo,
+      }
+    })
+  }, [tabActive, folder?.path, workspaceState.git, workspaceState.isGitRepo])
+  const effectiveGit =
+    cachedWorkspace.rootPath === (folder?.path ?? null)
+      ? cachedWorkspace.git
+      : workspaceState.git
+  const effectiveIsGitRepo =
+    cachedWorkspace.rootPath === (folder?.path ?? null)
+      ? cachedWorkspace.isGitRepo
+      : workspaceState.isGitRepo
 
   const [expandedTrackedPaths, setExpandedTrackedPaths] = useState<Set<string>>(
     new Set()
@@ -584,7 +626,7 @@ export function GitChangesTab() {
   const canAttachToSession = Boolean(activeSessionTabId && folder?.path)
 
   const changes = useMemo<WorkingTreeChange[]>(() => {
-    return [...workspaceState.git]
+    return [...effectiveGit]
       .map((entry) => ({
         path: entry.path,
         status: entry.status,
@@ -594,7 +636,7 @@ export function GitChangesTab() {
       .sort((left, right) =>
         left.path.localeCompare(right.path, undefined, { sensitivity: "base" })
       )
-  }, [workspaceState.git])
+  }, [effectiveGit])
 
   const loading = useMemo(
     () => workspaceState.health === "resyncing" && workspaceState.seq === 0,
@@ -1826,9 +1868,9 @@ export function GitChangesTab() {
       {workspaceState.degraded && (
         <WorkspaceDegradedBanner onRetry={workspaceState.restart} />
       )}
-      <ScrollArea className="flex-1 min-h-0" x="scroll">
+      <ScrollArea className="flex-1 min-h-0" x="scroll" dir="ltr">
         {trackedChanges.length === 0 && untrackedChanges.length === 0 ? (
-          !workspaceState.isGitRepo ? (
+          !effectiveIsGitRepo ? (
             <div className="flex flex-col items-center justify-center h-full gap-1 p-6 text-center">
               <GitBranch
                 className="size-5 text-muted-foreground/60"

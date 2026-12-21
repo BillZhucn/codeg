@@ -406,3 +406,31 @@ describe("workspace-context divergence-aware save guard", () => {
     )
   })
 })
+
+describe("aux file tree invalidates descendants and keeps pagination keyboard-accessible", () => {
+  it("invalidates cached descendants when an aggregate directory path arrives", () => {
+    expect(auxSource).toMatch(/const descendantPrefix = `\$\{normalized\}\/`/)
+    expect(auxSource).toMatch(
+      /cachedPath\.startsWith\(descendantPrefix\)[\s\S]{0,120}invalidated\.add\(cachedPath\)/
+    )
+  })
+
+  it("renders both subdir and root pagination rows via FileTreeShowMoreRow", () => {
+    expect(auxSource).toMatch(/path=\{showMoreRowPath\(node\.path\)\}/)
+    expect(auxSource).toMatch(/path=\{showMoreRowPath\(FILE_TREE_ROOT_PATH\)\}/)
+    const uses = auxSource.match(/<FileTreeShowMoreRow\b/g) ?? []
+    expect(uses).toHaveLength(2)
+  })
+
+  it("guards async gitignore cache writes against stale folder/invalidation generations", () => {
+    expect(auxSource).toMatch(
+      /await readFilePreview\([\s\S]{0,160}canceled \|\| cacheGen !== gitignoreCacheGenRef\.current[\s\S]{0,200}gitignoreCacheRef\.current\.set\(/
+    )
+  })
+
+  it("clears gitignore cache on untargeted/overflow envelopes with empty changed_paths", () => {
+    expect(auxSource).toMatch(
+      /kind === "resync_hint"[\s\S]{0,160}changed_paths\.length === 0[\s\S]{0,160}gitignoreCacheRef\.current\.clear\(\)[\s\S]{0,80}gitignoreCacheGenRef\.current \+= 1/
+    )
+  })
+})

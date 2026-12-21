@@ -47,10 +47,10 @@ afterEach(() => {
 // Whether a full update of the area arms OverlayScrollbars' scroll block: the
 // capture listener its flow-direction check adds to stop the next scroll event
 // (the only capture `scroll` listener the library adds).
-function updateArmsScrollBlock(x: "scroll" | "hidden") {
+function updateArmsScrollBlock(x: "scroll" | "hidden", dir?: "ltr" | "rtl") {
   const ref = createRef<OverlayScrollbarsComponentRef>()
   render(
-    <ScrollArea ref={ref} x={x}>
+    <ScrollArea ref={ref} x={x} dir={dir}>
       <div />
     </ScrollArea>
   )
@@ -72,7 +72,43 @@ describe("ScrollArea", () => {
     expect(updateArmsScrollBlock("hidden")).toBe(false)
   })
 
+  it("never arms the scroll block in an explicitly LTR scroll area", () => {
+    expect(updateArmsScrollBlock("scroll", "ltr")).toBe(false)
+  })
+
   it("still runs the check where `direction: rtl` can flip the axis", () => {
     expect(updateArmsScrollBlock("scroll")).toBe(true)
+  })
+
+  it("forwards ignoreMutation via a stable ref wrapper without re-init", () => {
+    const firstFilter = vi.fn(() => true)
+    const secondFilter = vi.fn(() => false)
+    const ref = createRef<OverlayScrollbarsComponentRef>()
+    const { rerender } = render(
+      <ScrollArea ref={ref} ignoreMutation={firstFilter}>
+        <div />
+      </ScrollArea>
+    )
+    flushDeferred()
+    const instance = ref.current?.osInstance()
+    if (!instance) throw new Error("OverlayScrollbars did not initialize")
+    const ignoreOpt = instance.options().update.ignoreMutation
+    expect(typeof ignoreOpt).toBe("function")
+    const mutation = {} as MutationRecord
+    if (typeof ignoreOpt === "function") {
+      expect(ignoreOpt(mutation)).toBe(true)
+    }
+    expect(firstFilter).toHaveBeenCalledWith(mutation)
+
+    rerender(
+      <ScrollArea ref={ref} ignoreMutation={secondFilter}>
+        <div />
+      </ScrollArea>
+    )
+    expect(ref.current?.osInstance()).toBe(instance)
+    if (typeof ignoreOpt === "function") {
+      expect(ignoreOpt(mutation)).toBe(false)
+    }
+    expect(secondFilter).toHaveBeenCalledWith(mutation)
   })
 })

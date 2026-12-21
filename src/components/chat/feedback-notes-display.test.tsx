@@ -122,4 +122,24 @@ describe("FeedbackNotesDisplay", () => {
     const { container } = renderList({ notes: [], expired: true })
     expect(container).toBeEmptyDOMElement()
   })
+
+  it("renders sent native notes honestly with dismiss instead of waiting", async () => {
+    const onDismiss = vi.fn()
+    renderList({
+      notes: [
+        {
+          id: "s1",
+          text: "follow up",
+          created_at: "2026-06-07T00:00:01Z",
+          status: "sent",
+        },
+      ],
+      onDismiss,
+    })
+
+    expect(screen.getByText(LF.sent)).toBeInTheDocument()
+    expect(screen.queryByText(LF.pending)).toBeNull()
+    await userEvent.click(screen.getByTitle(LF.dismiss))
+    expect(onDismiss).toHaveBeenCalledWith("s1")
+  })
 })

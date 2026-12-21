@@ -20684,7 +20684,7 @@ async fn run_conversation_loop(
                 // steer that reached the CLI between a refusal and the re-send
                 // would run ahead of the prompt it was meant to steer, so steers
                 // in this turn take the queue fallback and follow it instead.
-                let steer_via_queue = after_antigravity_cancel;
+                let mut steer_via_queue = after_antigravity_cancel;
                 let mut prompt_response: PromptAnswer =
                     if std::mem::take(&mut after_antigravity_cancel) {
                         Box::pin(mid_turn_prompts::prompt_after_antigravity_cancel(
@@ -21026,6 +21026,9 @@ async fn run_conversation_loop(
                                 // completely different fixes.
                                 probe.note_dropped(&e);
                                 log_dropped_update(&mut drop_log_throttle, "turn", &e);
+                            }
+                            if steer_via_queue && probe.saw_agent_output {
+                                steer_via_queue = false;
                             }
                         }
                         Some(completion) = mid_turn.next(), if !mid_turn.is_empty() => {
@@ -65939,10 +65942,23 @@ mod tests {
         );
         lp.until_text("next accepted").await;
         assert!(
-            matches!(lp.steer("later").await, Err(AcpError::NoActiveTurn)),
-            "the CLI never confirms admission, so the whole follow-up queues steers"
+            matches!(lp.steer("later").await, Ok(SteerOutcome::Submitted)),
+            "once the follow-up starts streaming output, steering must resume natively"
         );
-        lp.close_turn().await;
+        // Both the follow-up prompt and the accepted mid-turn steer wait on
+        // `lp.respond`; keep waking waiters until both settle and close the turn.
+        let respond = Arc::clone(&lp.respond);
+        let release = tokio::spawn(async move {
+            loop {
+                respond.notify_waiters();
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+        lp.until("the turn end", |e| {
+            matches!(e, AcpEvent::TurnComplete { .. })
+        })
+        .await;
+        release.abort();
         lp.shutdown().await;
     }
 

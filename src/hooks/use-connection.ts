@@ -18,6 +18,7 @@ import type {
   AvailableCommandInfo,
   ConfigStaleKind,
   ConnectionStatus,
+  FeedbackItem,
   PendingPlanApprovalState,
   PendingQuestionState,
   PromptCapabilitiesInfo,
@@ -45,6 +46,7 @@ const DEFAULT_PROMPT_CAPABILITIES: PromptCapabilitiesInfo = {
 /** Stable empty table so the no-failures common case never re-renders. */
 const EMPTY_SESSION_FAILURES: SessionFailureRecord[] = []
 const EMPTY_STEERED_MESSAGE_IDS: string[] = []
+const EMPTY_FEEDBACK_ITEMS: FeedbackItem[] = []
 // Stable empty reference: a new [] on every render would break the memo below
 // for every connection that has no async tasks — i.e. almost all of them.
 const EMPTY_ASYNC_TASKS: AsyncTaskRecord[] = []
@@ -107,6 +109,14 @@ export interface UseConnectionReturn {
    *  (native steering). The notes list drops their strips so one message shows
    *  in exactly one place. `[]` when nothing was steered. */
   steeredMessageIds: string[]
+  /** Monotonic revision of fresh snapshot hydrations on this connection. */
+  snapshotSyncRev: number
+  /** Authoritative turn-scoped feedback list from the latest fresh snapshot. */
+  snapshotFeedback: FeedbackItem[]
+  /** Whether the latest snapshot reports `check_user_feedback` available. */
+  snapshotFeedbackToolAvailable: boolean
+  /** Whether the latest snapshot reports native mid-turn steering available. */
+  snapshotNativeSteeringAvailable: boolean
   pendingQuestion: PendingQuestion | null
   pendingAskQuestion: PendingQuestionState | null
   pendingPlanApproval: PendingPlanApprovalState | null
@@ -341,6 +351,12 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   const pendingUserMessage = connection?.pendingUserMessage ?? null
   const steeredMessageIds =
     connection?.steeredMessageIds ?? EMPTY_STEERED_MESSAGE_IDS
+  const snapshotSyncRev = connection?.snapshotSyncRev ?? 0
+  const snapshotFeedback = connection?.snapshotFeedback ?? EMPTY_FEEDBACK_ITEMS
+  const snapshotFeedbackToolAvailable =
+    connection?.snapshotFeedbackToolAvailable ?? false
+  const snapshotNativeSteeringAvailable =
+    connection?.snapshotNativeSteeringAvailable ?? false
   const pendingQuestion = connection?.pendingQuestion ?? null
   const pendingAskQuestion = connection?.pendingAskQuestion ?? null
   const pendingPlanApproval = connection?.pendingPlanApproval ?? null
@@ -483,6 +499,10 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       pendingPermission,
       pendingUserMessage,
       steeredMessageIds,
+      snapshotSyncRev,
+      snapshotFeedback,
+      snapshotFeedbackToolAvailable,
+      snapshotNativeSteeringAvailable,
       pendingQuestion,
       pendingAskQuestion,
       pendingPlanApproval,
@@ -538,6 +558,10 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       pendingPermission,
       pendingUserMessage,
       steeredMessageIds,
+      snapshotSyncRev,
+      snapshotFeedback,
+      snapshotFeedbackToolAvailable,
+      snapshotNativeSteeringAvailable,
       pendingQuestion,
       pendingAskQuestion,
       pendingPlanApproval,

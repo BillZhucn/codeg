@@ -13,6 +13,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react"
 import {
   AlertCircle,
@@ -132,6 +133,11 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { usePlatform } from "@/hooks/use-platform"
 import { useZoomLevel } from "@/hooks/use-appearance"
 import { isDesktop, onTransportReconnect } from "@/lib/platform"
+import {
+  getWebConnectionServerSnapshot,
+  getWebConnectionSnapshot,
+  subscribeWebConnection,
+} from "@/lib/transport/web-connection-store"
 import { ChromeReserve } from "@/components/layout/chrome-reserve"
 import { leftChromeReserve, rightChromeReserve } from "@/lib/window-chrome"
 import {
@@ -191,6 +197,7 @@ import {
   useConversationRuntimeActions,
   useConversationRuntimeStore,
   userTurnExtensionFieldsOf,
+  userTurnText,
   type ConversationRuntimeSession,
 } from "@/stores/conversation-runtime-store"
 import { useShallow } from "zustand/react/shallow"
@@ -260,6 +267,8 @@ import {
 } from "./active-session-details"
 import { ConversationDetailHeader } from "./conversation-detail-header"
 import { SessionDetailsDialog } from "./session-details-dialog"
+
+const EMPTY_OPTIMISTIC_TURNS: readonly MessageTurn[] = []
 
 interface ConversationTabViewProps {
   tabId: string
@@ -872,16 +881,20 @@ const ConversationTabView = memo(function ConversationTabView({
   // them actually changes. (message-list-view subscribes to the session's
   // liveMessage separately to render the live stream; the context indicator
   // reads its own session stats from the runtime store directly.)
-  const { externalId: runtimeExternalId, syncState: runtimeSyncState } =
-    useConversationRuntimeStore(
-      useShallow((s) => {
-        const session = s.byConversationId.get(effectiveConversationId)
-        return {
-          externalId: session?.externalId ?? null,
-          syncState: session?.syncState ?? "idle",
-        }
-      })
-    )
+  const {
+    externalId: runtimeExternalId,
+    syncState: runtimeSyncState,
+    optimisticTurns: runtimeOptimisticTurns,
+  } = useConversationRuntimeStore(
+    useShallow((s) => {
+      const session = s.byConversationId.get(effectiveConversationId)
+      return {
+        externalId: session?.externalId ?? null,
+        syncState: session?.syncState ?? "idle",
+        optimisticTurns: session?.optimisticTurns ?? EMPTY_OPTIMISTIC_TURNS,
+      }
+    })
+  )
 
   // Session id passed to acp_connect. `runtimeExternalId` is the single
   // resolution point, NOT a fallback behind `detail`: it is fed by BOTH
@@ -1034,6 +1047,11 @@ const ConversationTabView = memo(function ConversationTabView({
     // Survive a remount of this view while its tab stays open (768px layout
     // swap, split reparent, workbench route): queued messages are kept per tab.
     retainKey: tabId,
+    // useMessageQueue automatically namespaces persisted keys by active backend
+    // (`local` vs `remote-<id>:<baseUrl>`) and skips localStorage persistence
+    // inside relay-embedded frames so shared-origin hosts never mix.
+    storageKey:
+      dbConversationId != null ? `conv:${dbConversationId}` : `tab:${tabId}`,
     retainOnUnmount: () =>
       useTabStore.getState().rawTabs.some((tab) => tab.id === tabId),
   })
@@ -1056,6 +1074,16 @@ const ConversationTabView = memo(function ConversationTabView({
   useEffect(() => {
     connStatusRef.current = connStatus
   }, [connStatus])
+  const webConnState = useSyncExternalStore(
+    subscribeWebConnection,
+    getWebConnectionSnapshot,
+    getWebConnectionServerSnapshot
+  )
+  const webConnOnline = webConnState === "connected"
+  const webConnOnlineRef = useRef(webConnOnline)
+  useEffect(() => {
+    webConnOnlineRef.current = webConnOnline
+  }, [webConnOnline])
   const isViewerRef = useRef(conn.isViewer)
   useEffect(() => {
     isViewerRef.current = conn.isViewer
@@ -1384,6 +1412,7 @@ const ConversationTabView = memo(function ConversationTabView({
     // switched keeps the OLD agent's connection live at the same cwd until the
     // lifecycle reconnects — which, for a not-installed target, never happens.
     if (!connectionReady) return
+    if (!webConnOnline) return
     if (runtimeSyncState === "awaiting_persist") return
     // A row being inserted into the (just-ended) turn is still queued; sending
     // it now would deliver it twice. See `queueSteerInFlight`.
@@ -1396,6 +1425,7 @@ const ConversationTabView = memo(function ConversationTabView({
     const wait = flushRetryDelayMs(Date.now(), lastFlushBounceAtRef.current)
     const timer = setTimeout(() => {
       if (!connectionReadyRef.current) return
+      if (!webConnOnlineRef.current) return
       if (editInFlightRef.current) return
       const next = autoSendQueueRef.current()
       if (next) {
@@ -1420,6 +1450,7 @@ const ConversationTabView = memo(function ConversationTabView({
     // so it is the only connection dependency this effect needs.
   }, [
     connectionReady,
+    webConnOnline,
     runtimeSyncState,
     msgQueue.length,
     resendsPending,
@@ -1712,6 +1743,15 @@ const ConversationTabView = memo(function ConversationTabView({
       if (!hasPersistedConversation && !canAutoConnect) {
         setAgentConnectError(tWelcome("enableAgentFirstPlaceholder"))
         returnUnsent()
+        return
+      }
+      if (!webConnOnlineRef.current && !opts?.fromEdit) {
+        if (fromQueueFlush) {
+          returnUnsent()
+        } else {
+          mqEnqueue(draft, selectedModeIdArg ?? null)
+          toast.info(tCmp("queuedWhileOffline"))
+        }
         return
       }
       // Connected AND the connection's cwd matches this tab's working dir. Bare
@@ -2117,6 +2157,7 @@ const ConversationTabView = memo(function ConversationTabView({
       setSyncState,
       sharedT,
       ownTab,
+      tCmp,
       tWelcome,
       tabId,
       upsertFolder,
@@ -3443,16 +3484,42 @@ const ConversationTabView = memo(function ConversationTabView({
       ) ?? false,
     [detail]
   )
+  const sendingTurnIds = useMemo(() => {
+    if (runtimeOptimisticTurns.length === 0) return null
+    if (
+      sendsPending === 0 &&
+      !(runtimeSyncState === "awaiting_persist" && connStatus !== "prompting")
+    ) {
+      return null
+    }
+    return new Set(runtimeOptimisticTurns.map((t) => t.id))
+  }, [runtimeOptimisticTurns, sendsPending, runtimeSyncState, connStatus])
+  const hasExtensionNotes =
+    (promptTraces.promptRewrites?.size ?? 0) > 0 || hasAppendedText
   const renderUserTurnFooter = useMemo(() => {
-    if (!promptTraces.promptRewrites?.size && !hasAppendedText) return null
-    const renderFooter = (group: ResolvedMessageGroup) => (
-      <UserTurnExtensionNotes
-        conversationId={effectiveConversationId}
-        turnId={group.id}
-      />
-    )
+    if (!hasExtensionNotes && !sendingTurnIds) return null
+    const renderFooter = (group: ResolvedMessageGroup) => {
+      const isSending = sendingTurnIds?.has(group.id) ?? false
+      if (!hasExtensionNotes && !isSending) return null
+      return (
+        <>
+          {isSending && (
+            <div className="mt-1 flex items-center gap-1 text-2xs text-muted-foreground">
+              <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+              <span>{tCmp("sendingMessage")}</span>
+            </div>
+          )}
+          {hasExtensionNotes && (
+            <UserTurnExtensionNotes
+              conversationId={effectiveConversationId}
+              turnId={group.id}
+            />
+          )}
+        </>
+      )
+    }
     return renderFooter
-  }, [promptTraces.promptRewrites, hasAppendedText, effectiveConversationId])
+  }, [hasExtensionNotes, sendingTurnIds, effectiveConversationId, tCmp])
 
   const messageListNode = useMemo(
     () => (
@@ -3613,6 +3680,35 @@ const ConversationTabView = memo(function ConversationTabView({
     },
     [mqEnqueue, selectedModeId]
   )
+  const adoptedOrPersistedSteerIds = useMemo(() => {
+    const base = conn.steeredMessageIds
+    const snapNotes = conn.snapshotFeedback
+    const turns = detail?.turns
+    if (!snapNotes || snapNotes.length === 0 || !turns || turns.length === 0) {
+      return base
+    }
+    let extra: string[] | null = null
+    const baseSet = base.length > 0 ? new Set(base) : null
+    for (const note of snapNotes) {
+      if (note.status !== "sent" && note.status !== "delivered") continue
+      if (baseSet?.has(note.id)) continue
+      const noteText = note.text.split(/\s+/).filter(Boolean).join(" ")
+      if (!noteText) continue
+      const noteTs = Date.parse(note.created_at)
+      if (!Number.isFinite(noteTs)) continue
+      const matched = turns.some((turn) => {
+        if (turn.role !== "user") return false
+        const turnTs = Date.parse(turn.timestamp)
+        if (!Number.isFinite(turnTs) || turnTs < noteTs - 5_000) return false
+        return userTurnText(turn) === noteText
+      })
+      if (matched) {
+        if (!extra) extra = []
+        extra.push(note.id)
+      }
+    }
+    return extra ? [...base, ...extra] : base
+  }, [conn.steeredMessageIds, conn.snapshotFeedback, detail?.turns])
   const feedback = useSessionFeedback({
     retainKey: tabId,
     connectionId: conn.connectionId,
@@ -3620,7 +3716,11 @@ const ConversationTabView = memo(function ConversationTabView({
     enabled: feedbackEnabled,
     // Notes the transcript adopted as mid-turn user turns show as messages,
     // not as strips above the composer.
-    steeredMessageIds: conn.steeredMessageIds,
+    steeredMessageIds: adoptedOrPersistedSteerIds,
+    snapshotSyncRev: conn.snapshotSyncRev,
+    snapshotFeedback: conn.snapshotFeedback,
+    snapshotFeedbackToolAvailable: conn.snapshotFeedbackToolAvailable,
+    snapshotNativeSteeringAvailable: conn.snapshotNativeSteeringAvailable,
     onResendAsPrompt: resendFeedbackAsPrompt,
     extensionsEnabled,
     onResendExchange: handleResendExchange,
@@ -3835,6 +3935,7 @@ const ConversationTabView = memo(function ConversationTabView({
       getSentHistory={getSentHistory}
       topBanner={topBanner}
       status={composerConnStatus}
+      webReconnecting={webConnState === "reconnecting"}
       promptCapabilities={conn.promptCapabilities}
       defaultPath={workingDirForConnection}
       agentName={getAgentLabel(selectedAgent)}
