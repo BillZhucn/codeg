@@ -181,6 +181,10 @@ pub(in crate::usage_limits) struct Entry {
     /// only those (`apply_attempt`), not every window it would otherwise
     /// replace.
     passive_windows: HashMap<String, DateTime<Utc>>,
+    /// When a session of this login last reported each balance, changed
+    /// figures or not, by balance id: an in-flight read folds those back
+    /// instead of overwriting them with older values.
+    passive_balances: HashMap<String, DateTime<Utc>>,
     /// When a session last changed each window (`merge_window == true`), by
     /// window id: reset-triggered refreshes check per window rather than letting
     /// a single-window stream update mask another window's reset.
@@ -229,6 +233,7 @@ impl Entry {
             fetch_started: None,
             prev_last_attempt: None,
             passive_windows: HashMap::new(),
+            passive_balances: HashMap::new(),
             passive_window_updates: HashMap::new(),
             listing: 0,
             extension_accounts: Vec::new(),
@@ -245,6 +250,7 @@ impl Entry {
         self.report.plan_label = None;
         self.report.rejections.clear();
         self.passive_windows.clear();
+        self.passive_balances.clear();
         self.passive_window_updates.clear();
         self.fingerprint = None;
         self.extension_accounts.clear();
@@ -916,6 +922,25 @@ fn apply_attempt(
                         }
                         merge_window(&mut fetched.figures, window, now);
                     }
+                    for balance in previous.balances.clone() {
+                        let reported = entry
+                            .passive_balances
+                            .get(&balance.id)
+                            .is_some_and(|at| *at >= started);
+                        if !reported {
+                            continue;
+                        }
+                        if let Some(existing) = fetched
+                            .figures
+                            .balances
+                            .iter_mut()
+                            .find(|b| b.id == balance.id)
+                        {
+                            *existing = balance;
+                        } else {
+                            fetched.figures.balances.push(balance);
+                        }
+                    }
                 }
             }
             entry.gate.succeeded();
@@ -1238,7 +1263,9 @@ fn apply_passive_balances(
         }
     };
     let mut changed = false;
+    let mut observed = Vec::with_capacity(balances.len());
     for incoming in balances {
+        observed.push(incoming.id.clone());
         if let Some(existing) = figures.balances.iter_mut().find(|b| b.id == incoming.id) {
             if *existing != incoming {
                 *existing = incoming;
@@ -1248,6 +1275,9 @@ fn apply_passive_balances(
             figures.balances.push(incoming);
             changed = true;
         }
+    }
+    for balance_id in observed {
+        entry.passive_balances.insert(balance_id, now);
     }
     if changed {
         entry.report.live_at = Some(now);
@@ -4903,5 +4933,69 @@ mod tests {
         assert_eq!(snap.reports[0].points[0].windows[0].used_percent, 32.0);
         assert_eq!(snap.reports[1].report_id, "ext:demo:usage#acct-b");
         assert_eq!(snap.reports[1].points[0].windows[0].used_percent, 64.0);
+    }
+
+    #[test]
+    fn in_flight_read_preserves_newer_passive_balance_update() {
+        let settings = UsageLimitsSettings::default();
+        let mut state = State::default();
+        let mut entry = codex_entry();
+        entry.fingerprint = Some("codex-fp".into());
+        entry.fetch_started = Some(at(10));
+        entry.report.state = UsageState::Available(UsageFigures::default());
+        state.entries.insert("codex:1".into(), entry);
+
+        let mut live_credits = crate::usage_limits::model::UsageBalance::new(
+            "credits",
+            "Credits",
+            crate::usage_limits::model::BalanceUnit::Credits,
+        );
+        live_credits.remaining = Some(42.5);
+        let binding = PassiveBinding {
+            agent: AgentType::Codex,
+            report_id: "codex:1".into(),
+            fingerprint: Some("codex-fp".into()),
+        };
+        assert!(apply_passive_balances(
+            &mut state,
+            &binding,
+            vec![live_credits],
+            at(15)
+        ));
+
+        let mut stale_credits = crate::usage_limits::model::UsageBalance::new(
+            "credits",
+            "Credits",
+            crate::usage_limits::model::BalanceUnit::Credits,
+        );
+        stale_credits.remaining = Some(50.0);
+        let attempt = Attempt {
+            fingerprint: Some("codex-fp".into()),
+            result: Ok(Fetched {
+                figures: UsageFigures {
+                    windows: vec![window("five_hour", 20.0)],
+                    balances: vec![stale_credits],
+                    reset_credits: None,
+                },
+                account_label: Some("a@example.com".into()),
+                plan_label: None,
+            }),
+        };
+        apply_attempt(
+            state.entries.get_mut("codex:1").unwrap(),
+            attempt,
+            &settings,
+            at(20),
+        );
+        assert_eq!(
+            state.entries["codex:1"]
+                .report
+                .state
+                .figures()
+                .unwrap()
+                .balances[0]
+                .remaining,
+            Some(42.5)
+        );
     }
 }
