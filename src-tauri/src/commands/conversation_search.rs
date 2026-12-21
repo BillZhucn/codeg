@@ -10,6 +10,10 @@
 //!     `(conversation_id, updated_at_millis, external_id)`. Transcript reads go
 //!     through `get_folder_conversation_core`, reusing its `detail_cache` and
 //!     `sqlite_ro::with_read_tx` guardrails.
+//!
+//! Both tiers match the same body contract: all user text blocks plus each
+//! assistant turn's final answer (`personal_agent::history::last_answer`), so
+//! hits stay consistent before and after background indexing.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -184,28 +188,34 @@ fn extract_cached_turns(turns: &[MessageTurn]) -> Vec<CachedTurnText> {
     let mut total_bytes = 0usize;
     // Walk newest-first so large transcripts retain their most recent turns.
     for turn in turns.iter().rev() {
-        let role = match turn.role {
-            TurnRole::User => "user",
-            TurnRole::Assistant => "assistant",
+        let (role, mut text) = match turn.role {
+            TurnRole::User => {
+                let mut combined = String::new();
+                for block in &turn.blocks {
+                    if let ContentBlock::Text { text: part } = block {
+                        let trimmed = part.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if !combined.is_empty() {
+                            combined.push('\n');
+                        }
+                        combined.push_str(trimmed);
+                    }
+                }
+                truncate_chars_in_place(&mut combined, MAX_CACHED_TURN_CHARS);
+                ("user", combined)
+            }
+            // Match `personal_agent::history::session_docs`, which indexes
+            // `last_answer(turn)` for assistant turns, so hits remain
+            // consistent before and after background indexing.
+            TurnRole::Assistant => {
+                let mut answer = crate::personal_agent::history::last_answer(turn);
+                truncate_chars_in_place(&mut answer, MAX_CACHED_TURN_CHARS);
+                ("assistant", answer)
+            }
             TurnRole::System => continue,
         };
-        let mut text = String::new();
-        for block in &turn.blocks {
-            if let ContentBlock::Text { text: part } = block {
-                let trimmed = part.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(trimmed);
-                if text.chars().count() >= MAX_CACHED_TURN_CHARS {
-                    truncate_chars_in_place(&mut text, MAX_CACHED_TURN_CHARS);
-                    break;
-                }
-            }
-        }
         if text.is_empty() {
             continue;
         }
@@ -553,6 +563,20 @@ struct PendingHit {
     match_count: u32,
 }
 
+fn sort_pending_hits(hits: &mut [PendingHit]) {
+    hits.sort_by(|a, b| {
+        b.conversation
+            .updated_at
+            .cmp(&a.conversation.updated_at)
+            .then_with(|| b.match_count.cmp(&a.match_count))
+            .then_with(|| b.conversation.id.cmp(&a.conversation.id))
+    });
+}
+
+fn nth_hit_updated_at(hits: &[PendingHit], limit: usize) -> Option<DateTime<Utc>> {
+    (hits.len() >= limit).then(|| hits[limit - 1].conversation.updated_at)
+}
+
 pub(crate) async fn search_conversation_contents_core(
     conn: &sea_orm::DatabaseConnection,
     options: SearchConversationContentsOptions,
@@ -664,36 +688,61 @@ pub(crate) async fn search_conversation_contents_core(
         }
     }
 
-    // Tier 2: bounded on-demand scan over unindexed/stale candidates, stopping
-    // early once `limit` total hits are gathered or the time budget elapses.
-    let mut tier2_hits: Vec<PendingHit> = Vec::new();
-    let mut truncated = false;
-    let remaining: Vec<DbConversationSummary> = candidates
-        .into_iter()
-        .filter(|c| !fresh_indexed_ids.contains(&c.id) && !tier1_hits.contains_key(&c.id))
-        .collect();
+    let mut combined: Vec<PendingHit> = tier1_hits.into_values().collect();
+    sort_pending_hits(&mut combined);
+    combined.truncate(limit);
 
-    if tier1_hits.len() < limit && !remaining.is_empty() {
-        let candidate_cap_hit = remaining.len() > MAX_ON_DEMAND_CANDIDATES;
+    // Tier 2: bounded on-demand scan over unindexed/stale candidates that are
+    // at least as new as the current `limit`-th hit (or any candidate while we
+    // still have fewer than `limit` hits), so index freshness never hides newer
+    // conversations behind older indexed hits.
+    let mut remaining: Vec<DbConversationSummary> = candidates
+        .into_iter()
+        .filter(|c| !fresh_indexed_ids.contains(&c.id))
+        .collect();
+    remaining.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    if let Some(cutoff) = nth_hit_updated_at(&combined, limit) {
+        remaining.retain(|c| c.updated_at >= cutoff);
+    }
+
+    let mut truncated = false;
+    if !remaining.is_empty() {
+        let first_uncapped_updated_at = remaining
+            .get(MAX_ON_DEMAND_CANDIDATES)
+            .map(|c| c.updated_at);
         let scan_slice: Vec<DbConversationSummary> = remaining
             .into_iter()
             .take(MAX_ON_DEMAND_CANDIDATES)
             .collect();
         let deadline = Instant::now() + ON_DEMAND_TIME_BUDGET;
-        let mut deadline_hit = false;
-        let mut scanned = 0usize;
-        let total_to_scan = scan_slice.len();
+        let mut stopped_by_deadline_at: Option<DateTime<Utc>> = None;
 
         for chunk in scan_slice.chunks(PARSE_CONCURRENCY) {
-            if tier1_hits.len() + tier2_hits.len() >= limit {
+            let cutoff = nth_hit_updated_at(&combined, limit);
+            if cutoff.is_some_and(|ts| chunk[0].updated_at < ts) {
                 break;
             }
             if Instant::now() >= deadline {
-                deadline_hit = true;
+                stopped_by_deadline_at = Some(chunk[0].updated_at);
+                break;
+            }
+            let eligible_chunk: Vec<DbConversationSummary> = match cutoff {
+                Some(ts) => chunk
+                    .iter()
+                    .filter(|c| c.updated_at >= ts)
+                    .cloned()
+                    .collect(),
+                None => chunk.to_vec(),
+            };
+            if eligible_chunk.is_empty() {
                 break;
             }
             let terms_ref = &terms;
-            let batch_results: Vec<Option<PendingHit>> = stream::iter(chunk.iter().cloned())
+            let batch_results: Vec<Option<PendingHit>> = stream::iter(eligible_chunk)
                 .map(|summary| async move {
                     let key = (
                         summary.id,
@@ -735,28 +784,27 @@ pub(crate) async fn search_conversation_contents_core(
                 .collect()
                 .await;
 
-            scanned += chunk.len();
+            let mut added = false;
             for item in batch_results.into_iter().flatten() {
-                tier2_hits.push(item);
+                combined.push(item);
+                added = true;
+            }
+            if added {
+                sort_pending_hits(&mut combined);
+                combined.truncate(limit);
             }
         }
 
-        let total_hits = tier1_hits.len() + tier2_hits.len();
-        if total_hits < limit && (candidate_cap_hit || (deadline_hit && scanned < total_to_scan)) {
+        let final_cutoff = nth_hit_updated_at(&combined, limit);
+        let deadline_omitted_qualifying = stopped_by_deadline_at
+            .is_some_and(|next_ts| final_cutoff.is_none_or(|ts| next_ts >= ts));
+        let cap_omitted_qualifying = stopped_by_deadline_at.is_none()
+            && first_uncapped_updated_at
+                .is_some_and(|next_ts| final_cutoff.is_none_or(|ts| next_ts >= ts));
+        if deadline_omitted_qualifying || cap_omitted_qualifying {
             truncated = true;
         }
     }
-
-    let mut combined: Vec<PendingHit> = tier1_hits.into_values().collect();
-    combined.extend(tier2_hits);
-    combined.sort_by(|a, b| {
-        b.conversation
-            .updated_at
-            .cmp(&a.conversation.updated_at)
-            .then_with(|| b.match_count.cmp(&a.match_count))
-            .then_with(|| b.conversation.id.cmp(&a.conversation.id))
-    });
-    combined.truncate(limit);
 
     // Resolve parent titles: reuse `summary_by_id` first, then batch-fetch any
     // missing parents (e.g. filtered out by `agent_type` or `folder_ids`).
@@ -1124,5 +1172,208 @@ mod tests {
         assert_eq!(res.hits[0].conversation.id, target.id);
         assert_eq!(res.hits[0].role, "assistant");
         assert!(res.hits[0].excerpt.contains("\u{2}crowdedneedle\u{3}"));
+    }
+
+    #[test]
+    fn extract_cached_turns_matches_history_last_answer_for_assistant_turns() {
+        let now = Utc::now();
+        let make_turn = |id: &str, role: TurnRole, blocks: Vec<ContentBlock>| MessageTurn {
+            id: id.into(),
+            role,
+            blocks,
+            timestamp: now,
+            usage: None,
+            duration_ms: None,
+            model: None,
+            completed_at: None,
+            agent_message_id: None,
+            send_id: None,
+            extension_appended: Vec::new(),
+        };
+        let tool_use = || ContentBlock::ToolUse {
+            tool_use_id: Some("t1".into()),
+            tool_name: "read".into(),
+            input_preview: None,
+            status: None,
+            meta: None,
+        };
+
+        let turns = vec![
+            make_turn(
+                "u1",
+                TurnRole::User,
+                vec![
+                    ContentBlock::Text {
+                        text: "part one".into(),
+                    },
+                    ContentBlock::Text {
+                        text: "part two".into(),
+                    },
+                ],
+            ),
+            make_turn(
+                "a1",
+                TurnRole::Assistant,
+                vec![
+                    ContentBlock::Text {
+                        text: "pre-tool narration".into(),
+                    },
+                    tool_use(),
+                    ContentBlock::Text {
+                        text: "final answer".into(),
+                    },
+                ],
+            ),
+            make_turn(
+                "a2",
+                TurnRole::Assistant,
+                vec![
+                    ContentBlock::Text {
+                        text: "before tool only".into(),
+                    },
+                    tool_use(),
+                ],
+            ),
+        ];
+
+        let extracted = extract_cached_turns(&turns);
+        assert_eq!(extracted.len(), 3);
+        assert_eq!(extracted[0].role, "user");
+        assert_eq!(extracted[0].text, "part one\npart two");
+        assert_eq!(extracted[1].role, "assistant");
+        assert_eq!(extracted[1].text, "final answer");
+        assert_eq!(extracted[2].role, "assistant");
+        assert_eq!(extracted[2].text, "before tool only");
+    }
+
+    #[tokio::test]
+    async fn newer_unindexed_matches_outrank_older_indexed_hits_even_at_limit() {
+        use sea_orm::sea_query::Expr;
+
+        let db = fresh_in_memory_db().await;
+        let conn = &db.conn;
+        let folder = folder_service::add_folder(conn, "/tmp/search-recency")
+            .await
+            .unwrap();
+        let older = conversation_service::create(
+            conn,
+            folder.id,
+            AgentType::Codex,
+            Some("Older indexed".into()),
+            Some("ext-recency-old".into()),
+        )
+        .await
+        .unwrap();
+        let mid = conversation_service::create(
+            conn,
+            folder.id,
+            AgentType::Codex,
+            Some("Mid unindexed".into()),
+            Some("ext-recency-mid".into()),
+        )
+        .await
+        .unwrap();
+        let newest = conversation_service::create(
+            conn,
+            folder.id,
+            AgentType::Codex,
+            Some("Newest unindexed".into()),
+            Some("ext-recency-new".into()),
+        )
+        .await
+        .unwrap();
+
+        let now = Utc::now();
+        let t_old = now - chrono::Duration::hours(3);
+        let t_mid = now - chrono::Duration::hours(2);
+        let t_new = now - chrono::Duration::hours(1);
+
+        for (id, ts) in [(older.id, t_old), (mid.id, t_mid), (newest.id, t_new)] {
+            conversation::Entity::update_many()
+                .col_expr(conversation::Column::UpdatedAt, Expr::value(ts))
+                .filter(conversation::Column::Id.eq(id))
+                .exec(conn)
+                .await
+                .unwrap();
+        }
+
+        replace_session(
+            conn,
+            older.id,
+            t_old,
+            vec![NewDoc {
+                source: SESSION,
+                ref_id: older.id,
+                part: "0:t0".into(),
+                role: "assistant",
+                bot_id: None,
+                peer_bot_id: None,
+                folder_id: Some(folder.id),
+                agent_type: Some("codex".into()),
+                title: Some("Older indexed".into()),
+                body: "recencyneedle old".into(),
+                weight: 1,
+                at: t_old,
+                row_id: None,
+                conversation_id: Some(older.id),
+            }],
+        )
+        .await
+        .unwrap();
+
+        cache_insert(
+            (mid.id, t_mid.timestamp_millis(), mid.external_id.clone()),
+            Arc::new(vec![CachedTurnText {
+                role: "assistant",
+                text: "recencyneedle mid".into(),
+            }]),
+        );
+        cache_insert(
+            (
+                newest.id,
+                t_new.timestamp_millis(),
+                newest.external_id.clone(),
+            ),
+            Arc::new(vec![CachedTurnText {
+                role: "assistant",
+                text: "recencyneedle new".into(),
+            }]),
+        );
+
+        let top1 = search_conversation_contents_core(
+            conn,
+            SearchConversationContentsOptions {
+                query: "recencyneedle".into(),
+                folder_ids: Some(vec![folder.id]),
+                include_children: true,
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!top1.truncated);
+        assert_eq!(
+            top1.hits.iter().map(|h| h.conversation.id).collect::<Vec<_>>(),
+            vec![newest.id]
+        );
+
+        let top2 = search_conversation_contents_core(
+            conn,
+            SearchConversationContentsOptions {
+                query: "recencyneedle".into(),
+                folder_ids: Some(vec![folder.id]),
+                include_children: true,
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!top2.truncated);
+        assert_eq!(
+            top2.hits.iter().map(|h| h.conversation.id).collect::<Vec<_>>(),
+            vec![newest.id, mid.id]
+        );
     }
 }
