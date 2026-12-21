@@ -43,8 +43,16 @@ function getWindowQueueOwnerId(): string {
   }
 }
 
-function queueStorageFullKey(storageKey: string): string {
+function legacyQueueStorageKey(storageKey: string): string {
   return `${QUEUE_STORAGE_PREFIX}${storageKey}`
+}
+
+function queueStorageBucketPrefix(storageKey: string): string {
+  return `${QUEUE_STORAGE_PREFIX}${storageKey}::`
+}
+
+function ownerQueueStorageKey(storageKey: string, ownerId: string): string {
+  return `${queueStorageBucketPrefix(storageKey)}${ownerId}`
 }
 
 function isValidQueuedMessage(raw: unknown): raw is QueuedMessage {
@@ -102,13 +110,48 @@ function readAndClaimPersistedQueue(
 ): QueuedMessage[] {
   if (!storageKey || typeof window === "undefined") return []
   try {
-    const record = parsePersistedRecord(
-      window.localStorage.getItem(queueStorageFullKey(storageKey))
-    )
-    if (!record || record.items.length === 0) return []
-    if (isClaimedByAnotherWindow(record, myOwnerId)) return []
-    writePersistedQueue(storageKey, record.items, myOwnerId)
-    return record.items
+    const legacyKey = legacyQueueStorageKey(storageKey)
+    const bucketPrefix = queueStorageBucketPrefix(storageKey)
+    const myKey = ownerQueueStorageKey(storageKey, myOwnerId)
+    const combined: QueuedMessage[] = []
+    const seenIds = new Set<string>()
+    const appendUnique = (items: QueuedMessage[]) => {
+      for (const item of items) {
+        if (seenIds.has(item.id)) continue
+        seenIds.add(item.id)
+        combined.push(item)
+      }
+    }
+
+    const ownRecord = parsePersistedRecord(window.localStorage.getItem(myKey))
+    if (ownRecord && ownRecord.items.length > 0) {
+      appendUnique(ownRecord.items)
+    }
+
+    // Collect matching sibling/legacy keys before mutating localStorage so
+    // removals never shift indices during iteration.
+    const candidateKeys: string[] = []
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i)
+      if (!key || key === myKey) continue
+      if (key === legacyKey || key.startsWith(bucketPrefix)) {
+        candidateKeys.push(key)
+      }
+    }
+    let claimedAnySibling = false
+    for (const key of candidateKeys) {
+      const record = parsePersistedRecord(window.localStorage.getItem(key))
+      if (!record || record.items.length === 0) continue
+      if (isClaimedByAnotherWindow(record, myOwnerId)) continue
+      appendUnique(record.items)
+      window.localStorage.removeItem(key)
+      claimedAnySibling = true
+    }
+
+    if (combined.length > 0 && (ownRecord || claimedAnySibling)) {
+      writePersistedQueue(storageKey, combined, myOwnerId)
+    }
+    return combined
   } catch {
     return []
   }
@@ -120,11 +163,11 @@ function releasePersistedQueueOwner(
 ): void {
   if (!storageKey || typeof window === "undefined") return
   try {
-    const fullKey = queueStorageFullKey(storageKey)
-    const record = parsePersistedRecord(window.localStorage.getItem(fullKey))
+    const myKey = ownerQueueStorageKey(storageKey, myOwnerId)
+    const record = parsePersistedRecord(window.localStorage.getItem(myKey))
     if (!record || record.ownerId !== myOwnerId) return
     if (record.items.length === 0) {
-      window.localStorage.removeItem(fullKey)
+      window.localStorage.removeItem(myKey)
       return
     }
     const released: PersistedQueueRecord = {
@@ -133,7 +176,7 @@ function releasePersistedQueueOwner(
       updatedAt: Date.now(),
       items: record.items,
     }
-    window.localStorage.setItem(fullKey, JSON.stringify(released))
+    window.localStorage.setItem(myKey, JSON.stringify(released))
   } catch {
     /* ignore */
   }
@@ -145,14 +188,10 @@ function writePersistedQueue(
   ownerId: string
 ): void {
   if (!storageKey || typeof window === "undefined") return
-  const fullKey = queueStorageFullKey(storageKey)
+  const myKey = ownerQueueStorageKey(storageKey, ownerId)
   if (next.length === 0) {
     try {
-      const existing = parsePersistedRecord(
-        window.localStorage.getItem(fullKey)
-      )
-      if (existing && existing.ownerId !== ownerId) return
-      window.localStorage.removeItem(fullKey)
+      window.localStorage.removeItem(myKey)
     } catch {
       /* ignore */
     }
@@ -166,7 +205,7 @@ function writePersistedQueue(
     items: serializable,
   }
   try {
-    window.localStorage.setItem(fullKey, JSON.stringify(record))
+    window.localStorage.setItem(myKey, JSON.stringify(record))
   } catch {
     // QuotaExceededError (e.g. large base64 image in a queued draft): fall back
     // to persisting display text so the user's message text is never lost.
@@ -183,34 +222,43 @@ function writePersistedQueue(
       })),
     }
     try {
-      window.localStorage.setItem(fullKey, JSON.stringify(textOnly))
+      window.localStorage.setItem(myKey, JSON.stringify(textOnly))
     } catch {
       /* ignore */
     }
   }
 }
 
-/** Remove the persisted queue for `storageKey` unless another live window owns it. */
-function discardPersistedQueueIfOwned(
+/** Remove only this window's persisted bucket for `storageKey`. */
+function removeOwnPersistedQueue(
   storageKey: string | undefined,
   myOwnerId: string
 ): void {
   if (!storageKey || typeof window === "undefined") return
   try {
-    const fullKey = queueStorageFullKey(storageKey)
-    const record = parsePersistedRecord(window.localStorage.getItem(fullKey))
-    if (!record || record.ownerId !== myOwnerId) return
-    window.localStorage.removeItem(fullKey)
+    window.localStorage.removeItem(ownerQueueStorageKey(storageKey, myOwnerId))
   } catch {
     /* ignore */
   }
 }
 
-/** Remove the persisted queue for `storageKey`. */
+/** Remove all persisted queue buckets (and any legacy key) for `storageKey`. */
 export function discardPersistedMessageQueue(storageKey: string): void {
   if (typeof window === "undefined") return
   try {
-    window.localStorage.removeItem(queueStorageFullKey(storageKey))
+    const legacyKey = legacyQueueStorageKey(storageKey)
+    const bucketPrefix = queueStorageBucketPrefix(storageKey)
+    const toRemove: string[] = []
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i)
+      if (!key) continue
+      if (key === legacyKey || key.startsWith(bucketPrefix)) {
+        toRemove.push(key)
+      }
+    }
+    for (const key of toRemove) {
+      window.localStorage.removeItem(key)
+    }
   } catch {
     /* ignore */
   }
@@ -403,7 +451,6 @@ export function useMessageQueue(
   const editingItemIdRef = useRef<string | null>(editingItemId)
   const retainKeyRef = useRef(retainKey)
   const storageKeyRef = useRef(storageKey)
-  const lastClaimAtRef = useRef(0)
   const retainOnUnmountRef = useRef(options.retainOnUnmount)
   useEffect(() => {
     retainOnUnmountRef.current = options.retainOnUnmount
@@ -415,17 +462,15 @@ export function useMessageQueue(
     const ownerId = getOwnerId()
     if (prevKey && queueRef.current.length > 0) {
       writePersistedQueue(storageKey, queueRef.current, ownerId)
-      lastClaimAtRef.current = Date.now()
-      discardPersistedQueueIfOwned(prevKey, ownerId)
+      removeOwnPersistedQueue(prevKey, ownerId)
       return
     }
     if (prevKey) {
-      discardPersistedQueueIfOwned(prevKey, ownerId)
+      removeOwnPersistedQueue(prevKey, ownerId)
     }
     if (queueRef.current.length === 0 && storageKey) {
       const hydrated = readAndClaimPersistedQueue(storageKey, ownerId)
       if (hydrated.length > 0) {
-        lastClaimAtRef.current = Date.now()
         queueRef.current = hydrated
         retainQueue(retainKeyRef.current, hydrated)
         setQueue(hydrated)
@@ -434,32 +479,39 @@ export function useMessageQueue(
   }, [storageKey, getOwnerId])
   useEffect(() => {
     if (!storageKey || typeof window === "undefined") return
-    if (lastClaimAtRef.current === 0 && queueRef.current.length > 0) {
-      lastClaimAtRef.current = Date.now()
+    const bucketPrefix = queueStorageBucketPrefix(storageKey)
+    const applyDroppedIds = (dropIds: Set<string>) => {
+      if (dropIds.size === 0 || queueRef.current.length === 0) return
+      const remaining = queueRef.current.filter((item) => !dropIds.has(item.id))
+      if (remaining.length === queueRef.current.length) return
+      queueRef.current = remaining
+      retainQueue(retainKeyRef.current, remaining)
+      if (remaining.length > 0 && storageKeyRef.current) {
+        writePersistedQueue(storageKeyRef.current, remaining, getOwnerId())
+      }
+      setQueue(remaining)
     }
-    const fullKey = queueStorageFullKey(storageKey)
     const handleStorage = (event: StorageEvent) => {
-      if (event.key !== fullKey) return
+      if (!event.key) return
       const myOwnerId = getOwnerId()
-      const record = parsePersistedRecord(event.newValue)
-      // Another window cleared the queue, took over after lease expiry, or
-      // claimed the same hydrated items simultaneously (break ties by ownerId).
-      const currentIds = new Set(queueRef.current.map((item) => item.id))
-      const overlapsCurrent =
-        record != null && record.items.some((item) => currentIds.has(item.id))
-      const anotherOwnerClaimed =
-        overlapsCurrent &&
-        record.ownerId !== null &&
-        record.ownerId !== myOwnerId &&
-        isClaimedByAnotherWindow(record, myOwnerId) &&
-        (record.updatedAt - lastClaimAtRef.current > 1_000 ||
-          record.ownerId < myOwnerId)
-      const lostOwnership =
-        !record || record.items.length === 0 || anotherOwnerClaimed
-      if (lostOwnership && queueRef.current.length > 0) {
-        queueRef.current = []
-        retainQueue(retainKeyRef.current, [])
-        setQueue([])
+      const myKey = ownerQueueStorageKey(storageKey, myOwnerId)
+      // Case 1: another window reclaimed our released or lease-expired bucket.
+      if (event.key === myKey && event.newValue === null) {
+        const oldRecord = parsePersistedRecord(event.oldValue)
+        const takenIds = new Set(oldRecord?.items.map((item) => item.id) ?? [])
+        applyDroppedIds(takenIds)
+        return
+      }
+      // Case 2: simultaneous recovery tie-breaker across sibling buckets.
+      if (
+        event.key !== myKey &&
+        event.key.startsWith(bucketPrefix) &&
+        event.newValue != null
+      ) {
+        const other = parsePersistedRecord(event.newValue)
+        if (!other?.ownerId || other.ownerId >= myOwnerId) return
+        const claimedIds = new Set(other.items.map((item) => item.id))
+        applyDroppedIds(claimedIds)
       }
     }
     const handlePageHide = () => {
@@ -468,18 +520,9 @@ export function useMessageQueue(
     const handlePageShow = (event: PageTransitionEvent) => {
       if (!event.persisted || !storageKeyRef.current) return
       const myOwnerId = getOwnerId()
-      const record = parsePersistedRecord(
-        window.localStorage.getItem(queueStorageFullKey(storageKeyRef.current))
-      )
+      const myKey = ownerQueueStorageKey(storageKeyRef.current, myOwnerId)
+      const record = parsePersistedRecord(window.localStorage.getItem(myKey))
       if (!record || record.items.length === 0) {
-        if (queueRef.current.length > 0) {
-          queueRef.current = []
-          retainQueue(retainKeyRef.current, [])
-          setQueue([])
-        }
-        return
-      }
-      if (isClaimedByAnotherWindow(record, myOwnerId)) {
         if (queueRef.current.length > 0) {
           queueRef.current = []
           retainQueue(retainKeyRef.current, [])
@@ -489,16 +532,30 @@ export function useMessageQueue(
       }
       if (queueRef.current.length > 0) {
         writePersistedQueue(storageKeyRef.current, queueRef.current, myOwnerId)
-        lastClaimAtRef.current = Date.now()
       }
+    }
+    const handleVisibilityChange = () => {
+      if (
+        document.visibilityState !== "visible" ||
+        !storageKeyRef.current ||
+        queueRef.current.length === 0
+      ) {
+        return
+      }
+      const myOwnerId = getOwnerId()
+      const myKey = ownerQueueStorageKey(storageKeyRef.current, myOwnerId)
+      if (window.localStorage.getItem(myKey) === null) return
+      writePersistedQueue(storageKeyRef.current, queueRef.current, myOwnerId)
     }
     window.addEventListener("storage", handleStorage)
     window.addEventListener("pagehide", handlePageHide)
     window.addEventListener("pageshow", handlePageShow)
+    document.addEventListener("visibilitychange", handleVisibilityChange)
     return () => {
       window.removeEventListener("storage", handleStorage)
       window.removeEventListener("pagehide", handlePageHide)
       window.removeEventListener("pageshow", handlePageShow)
+      document.removeEventListener("visibilitychange", handleVisibilityChange)
     }
   }, [storageKey, getOwnerId])
   useEffect(() => {
@@ -517,7 +574,7 @@ export function useMessageQueue(
         retainedQueues.delete(key)
         retainedEditingItemIds.delete(key)
         if (storageKeyRef.current) {
-          discardPersistedQueueIfOwned(storageKeyRef.current, getOwnerId())
+          removeOwnPersistedQueue(storageKeyRef.current, getOwnerId())
         }
       }
     }
@@ -531,7 +588,6 @@ export function useMessageQueue(
       queueRef.current = next
       retainQueue(retainKeyRef.current, next)
       writePersistedQueue(storageKeyRef.current, next, getOwnerId())
-      if (next.length > 0) lastClaimAtRef.current = Date.now()
       setQueue(next)
     },
     [getOwnerId]

@@ -237,6 +237,14 @@ describe("useMessageQueue localStorage persistence", () => {
     return key
   }
 
+  function ownerKey(storageKey: string, ownerId = "win-test"): string {
+    return `codeg:message-queue:v1:${storageKey}::${ownerId}`
+  }
+
+  function setWindowOwner(ownerId: string): void {
+    window.sessionStorage.setItem("codeg:message-queue:owner-id", ownerId)
+  }
+
   afterEach(() => {
     vi.restoreAllMocks()
     window.sessionStorage.removeItem("codeg:message-queue:owner-id")
@@ -247,6 +255,7 @@ describe("useMessageQueue localStorage persistence", () => {
   })
 
   it("persists enqueue, edit, and reorder and hydrates on a fresh mount without retainKey", () => {
+    setWindowOwner("win-test")
     const storageKey = trackStorage("conv:persist-1")
     const first = renderHook(() => useMessageQueue({ storageKey }))
     act(() => {
@@ -260,9 +269,7 @@ describe("useMessageQueue localStorage persistence", () => {
     })
     first.unmount()
 
-    const raw = window.localStorage.getItem(
-      `codeg:message-queue:v1:${storageKey}`
-    )
+    const raw = window.localStorage.getItem(ownerKey(storageKey))
     expect(raw).not.toBeNull()
 
     const second = renderHook(() => useMessageQueue({ storageKey }))
@@ -273,6 +280,7 @@ describe("useMessageQueue localStorage persistence", () => {
   })
 
   it("strips server-only promptHandle before persisting to localStorage", () => {
+    setWindowOwner("win-test")
     const storageKey = trackStorage("conv:persist-handle")
     const first = renderHook(() => useMessageQueue({ storageKey }))
     act(() => {
@@ -282,9 +290,7 @@ describe("useMessageQueue localStorage persistence", () => {
     })
     first.unmount()
 
-    const raw = window.localStorage.getItem(
-      `codeg:message-queue:v1:${storageKey}`
-    )
+    const raw = window.localStorage.getItem(ownerKey(storageKey))
     expect(raw).not.toContain("handle-secret-123")
     expect(raw).not.toContain("promptHandle")
 
@@ -295,6 +301,7 @@ describe("useMessageQueue localStorage persistence", () => {
   })
 
   it("migrates persisted queue when storageKey switches from tab draft to conversation", () => {
+    setWindowOwner("win-test")
     const draftKey = trackStorage("tab:draft-1")
     const convKey = trackStorage("conv:42")
     const view = renderHook(
@@ -304,17 +311,11 @@ describe("useMessageQueue localStorage persistence", () => {
     act(() => {
       view.result.current.enqueue(draft("hello"), "agent")
     })
-    expect(
-      window.localStorage.getItem(`codeg:message-queue:v1:${draftKey}`)
-    ).not.toBeNull()
+    expect(window.localStorage.getItem(ownerKey(draftKey))).not.toBeNull()
 
     view.rerender({ storageKey: convKey })
-    expect(
-      window.localStorage.getItem(`codeg:message-queue:v1:${draftKey}`)
-    ).toBeNull()
-    expect(
-      window.localStorage.getItem(`codeg:message-queue:v1:${convKey}`)
-    ).not.toBeNull()
+    expect(window.localStorage.getItem(ownerKey(draftKey))).toBeNull()
+    expect(window.localStorage.getItem(ownerKey(convKey))).not.toBeNull()
     view.unmount()
 
     const reopened = renderHook(() => useMessageQueue({ storageKey: convKey }))
@@ -324,6 +325,7 @@ describe("useMessageQueue localStorage persistence", () => {
   })
 
   it("removes persisted storage when emptied or permanently unmounted", () => {
+    setWindowOwner("win-test")
     const storageKey = trackStorage("conv:persist-clear")
     const retainKey = trackRetain("tab-persist-clear")
     const view = renderHook(() =>
@@ -336,27 +338,19 @@ describe("useMessageQueue localStorage persistence", () => {
     act(() => {
       view.result.current.enqueue(draft("temp"), null)
     })
-    expect(
-      window.localStorage.getItem(`codeg:message-queue:v1:${storageKey}`)
-    ).not.toBeNull()
+    expect(window.localStorage.getItem(ownerKey(storageKey))).not.toBeNull()
 
     act(() => {
       view.result.current.dequeue()
     })
-    expect(
-      window.localStorage.getItem(`codeg:message-queue:v1:${storageKey}`)
-    ).toBeNull()
+    expect(window.localStorage.getItem(ownerKey(storageKey))).toBeNull()
 
     act(() => {
       view.result.current.enqueue(draft("gone-on-close"), null)
     })
-    expect(
-      window.localStorage.getItem(`codeg:message-queue:v1:${storageKey}`)
-    ).not.toBeNull()
+    expect(window.localStorage.getItem(ownerKey(storageKey))).not.toBeNull()
     view.unmount()
-    expect(
-      window.localStorage.getItem(`codeg:message-queue:v1:${storageKey}`)
-    ).toBeNull()
+    expect(window.localStorage.getItem(ownerKey(storageKey))).toBeNull()
 
     const reopened = renderHook(() => useMessageQueue({ storageKey }))
     expect(reopened.result.current.queue).toEqual([])
@@ -364,6 +358,7 @@ describe("useMessageQueue localStorage persistence", () => {
   })
 
   it("falls back to persisting displayText when localStorage quota is exceeded", () => {
+    setWindowOwner("win-test")
     const storageKey = trackStorage("conv:persist-quota")
     const originalSetItem = Storage.prototype.setItem
     let attempts = 0
@@ -372,7 +367,7 @@ describe("useMessageQueue localStorage persistence", () => {
       key: string,
       value: string
     ) {
-      if (key === `codeg:message-queue:v1:${storageKey}` && attempts === 0) {
+      if (key === ownerKey(storageKey) && attempts === 0) {
         attempts += 1
         throw new DOMException("Quota exceeded", "QuotaExceededError")
       }
@@ -406,27 +401,63 @@ describe("useMessageQueue localStorage persistence", () => {
     second.unmount()
   })
 
-  it("does not duplicate a persisted queue already owned by another live window and drops copies on storage claim", () => {
-    const storageKey = trackStorage("conv:cross-window")
-    const fullKey = `codeg:message-queue:v1:${storageKey}`
-    window.sessionStorage.setItem("codeg:message-queue:owner-id", "win-b")
-    window.localStorage.setItem(
-      fullKey,
-      JSON.stringify({
-        v: 2,
-        ownerId: "win-a",
-        updatedAt: Date.now(),
-        items: [{ id: "q1", draft: draft("from win-a"), modeId: null }],
+  it("isolates live queues per window so enqueue, empty, and close never affect another window", () => {
+    const storageKey = trackStorage("conv:multi-live")
+    const keyA = ownerKey(storageKey, "win-a")
+    const keyB = ownerKey(storageKey, "win-b")
+
+    setWindowOwner("win-a")
+    const winA = renderHook(() => useMessageQueue({ storageKey }))
+    act(() => {
+      winA.result.current.enqueue(draft("from win-a"), null)
+    })
+    const snapshotA = window.localStorage.getItem(keyA)
+    expect(snapshotA).not.toBeNull()
+
+    // Window B opens the same conversation, gets its own empty bucket, enqueues,
+    // empties, and permanently closes — Window A's key and in-memory queue stay intact.
+    setWindowOwner("win-b")
+    const winB = renderHook(() =>
+      useMessageQueue({
+        retainKey: trackRetain("tab-win-b"),
+        storageKey,
+        retainOnUnmount: () => false,
       })
     )
+    expect(winB.result.current.queue).toEqual([])
+    act(() => {
+      winB.result.current.enqueue(draft("from win-b"), null)
+    })
+    expect(window.localStorage.getItem(keyB)).not.toBeNull()
+    expect(window.localStorage.getItem(keyA)).toBe(snapshotA)
 
-    const otherWindow = renderHook(() => useMessageQueue({ storageKey }))
-    expect(otherWindow.result.current.queue).toEqual([])
-    otherWindow.unmount()
+    act(() => {
+      winB.result.current.dequeue()
+    })
+    winB.unmount()
+    expect(window.localStorage.getItem(keyB)).toBeNull()
+    expect(window.localStorage.getItem(keyA)).toBe(snapshotA)
 
-    // Once the other window releases ownership (e.g. reload/close), hydration claims it.
+    // Even if Window A receives Window B's storage removal event, A keeps its queue.
+    setWindowOwner("win-a")
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: keyB,
+          newValue: null,
+        })
+      )
+    })
+    expect(texts(winA.result.current.queue)).toEqual(["from win-a"])
+    winA.unmount()
+  })
+
+  it("recovers released sibling queues and breaks simultaneous recovery ties by ownerId", () => {
+    const storageKey = trackStorage("conv:cross-window-recover")
+    const keyA = ownerKey(storageKey, "win-a")
+    const keyB = ownerKey(storageKey, "win-b")
     window.localStorage.setItem(
-      fullKey,
+      keyA,
       JSON.stringify({
         v: 2,
         ownerId: null,
@@ -434,14 +465,23 @@ describe("useMessageQueue localStorage persistence", () => {
         items: [{ id: "q1", draft: draft("from win-a"), modeId: null }],
       })
     )
-    const resumed = renderHook(() => useMessageQueue({ storageKey }))
-    expect(texts(resumed.result.current.queue)).toEqual(["from win-a"])
 
-    // If a lower-id window simultaneously claims the queue, this window drops its copy.
+    setWindowOwner("win-b")
+    const winB = renderHook(() => useMessageQueue({ storageKey }))
+    expect(texts(winB.result.current.queue)).toEqual(["from win-a"])
+    expect(window.localStorage.getItem(keyA)).toBeNull()
+    expect(window.localStorage.getItem(keyB)).not.toBeNull()
+
+    // Window B also enqueues its own unique item.
+    act(() => {
+      winB.result.current.enqueue(draft("local win-b"), null)
+    })
+
+    // A lower-id window simultaneously recovers q1 -> B drops only q1.
     act(() => {
       window.dispatchEvent(
         new StorageEvent("storage", {
-          key: fullKey,
+          key: keyA,
           newValue: JSON.stringify({
             v: 2,
             ownerId: "win-a",
@@ -451,34 +491,7 @@ describe("useMessageQueue localStorage persistence", () => {
         })
       )
     })
-    expect(resumed.result.current.queue).toEqual([])
-    resumed.unmount()
-    window.sessionStorage.removeItem("codeg:message-queue:owner-id")
-  })
-
-  it("does not delete another window's owned queue when a non-owning tab unmounts", () => {
-    const storageKey = trackStorage("conv:shared-close")
-    const retainKey = trackRetain("tab-non-owner")
-    const fullKey = `codeg:message-queue:v1:${storageKey}`
-    const payload = JSON.stringify({
-      v: 2,
-      ownerId: "win-a",
-      updatedAt: Date.now(),
-      items: [{ id: "q1", draft: draft("owned by win-a"), modeId: null }],
-    })
-    window.sessionStorage.setItem("codeg:message-queue:owner-id", "win-b")
-    window.localStorage.setItem(fullKey, payload)
-
-    const viewer = renderHook(() =>
-      useMessageQueue({
-        retainKey,
-        storageKey,
-        retainOnUnmount: () => false,
-      })
-    )
-    expect(viewer.result.current.queue).toEqual([])
-    viewer.unmount()
-
-    expect(window.localStorage.getItem(fullKey)).toBe(payload)
+    expect(texts(winB.result.current.queue)).toEqual(["local win-b"])
+    winB.unmount()
   })
 })
