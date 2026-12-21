@@ -15,6 +15,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { FolderAliasLabel } from "@/components/conversations/folder-alias-label"
+import { excludeChatFolders } from "@/lib/folder-display"
 import { moveConversations } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { formatConversationTitle } from "@/lib/conversation-title"
@@ -34,16 +35,17 @@ export type MovableConversation = Pick<
 
 /**
  * The folders a move may land in: the OPEN regular folders (`folders` already
- * leaves the hidden chat folders out), minus `currentFolderId` — the one the
- * conversations already sit in, when they all share one. Shared by the
- * sidebar's "Move to folder" submenu and Manage conversations' "Move to…".
+ * leaves the hidden chat and personal folders out), minus `currentFolderId` —
+ * the one the conversations already sit in, when they all share one. Shared by
+ * the sidebar's "Move to folder" submenu, Manage conversations' "Move to…",
+ * and the composer folder chip.
  */
 export function useMoveTargetFolders(
   currentFolderId: number | null
 ): FolderDetail[] {
   const folders = useAppWorkspaceStore((s) => s.folders)
   return useMemo(
-    () => folders.filter((f) => f.kind !== "chat" && f.id !== currentFolderId),
+    () => excludeChatFolders(folders).filter((f) => f.id !== currentFolderId),
     [folders, currentFolderId]
   )
 }
@@ -90,8 +92,12 @@ export function MoveConversationDialog({
   // destination any more, and Move disables rather than send a doomed request.
   const target =
     targetFolderId != null
-      ? (folders.find((f) => f.id === targetFolderId && f.kind !== "chat") ??
-        null)
+      ? (folders.find(
+          (f) =>
+            f.id === targetFolderId &&
+            f.kind !== "chat" &&
+            f.kind !== "personal"
+        ) ?? null)
       : null
   const single = conversations.length === 1 ? conversations[0] : null
   const chats = conversations.filter((c) => c.kind === "chat")
