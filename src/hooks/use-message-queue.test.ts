@@ -237,17 +237,22 @@ describe("useMessageQueue localStorage persistence", () => {
     return key
   }
 
-  function ownerKey(storageKey: string, ownerId = "win-test"): string {
+  const WIN_TEST = "00000000-0000-4000-8000-000000000001"
+  const WIN_A = "11111111-1111-4111-8111-111111111111"
+  const WIN_B = "22222222-2222-4222-8222-222222222222"
+
+  function ownerKey(storageKey: string, ownerId = WIN_TEST): string {
     return `codeg:message-queue:v1:${storageKey}::${ownerId}`
   }
 
   function setWindowOwner(ownerId: string): void {
-    window.sessionStorage.setItem("codeg:message-queue:owner-id", ownerId)
+    window.name = `codeg-terminal-page:${ownerId}`
   }
 
   afterEach(() => {
     vi.restoreAllMocks()
-    window.sessionStorage.removeItem("codeg:message-queue:owner-id")
+    window.name = ""
+    window.sessionStorage.clear()
     for (const key of usedStorageKeys) discardPersistedMessageQueue(key)
     usedStorageKeys.clear()
     for (const key of usedRetainKeys) discardRetainedMessageQueue(key)
@@ -255,7 +260,7 @@ describe("useMessageQueue localStorage persistence", () => {
   })
 
   it("persists enqueue, edit, and reorder and hydrates on a fresh mount without retainKey", () => {
-    setWindowOwner("win-test")
+    setWindowOwner(WIN_TEST)
     const storageKey = trackStorage("conv:persist-1")
     const first = renderHook(() => useMessageQueue({ storageKey }))
     act(() => {
@@ -280,7 +285,7 @@ describe("useMessageQueue localStorage persistence", () => {
   })
 
   it("strips server-only promptHandle before persisting to localStorage", () => {
-    setWindowOwner("win-test")
+    setWindowOwner(WIN_TEST)
     const storageKey = trackStorage("conv:persist-handle")
     const first = renderHook(() => useMessageQueue({ storageKey }))
     act(() => {
@@ -301,7 +306,7 @@ describe("useMessageQueue localStorage persistence", () => {
   })
 
   it("migrates persisted queue when storageKey switches from tab draft to conversation", () => {
-    setWindowOwner("win-test")
+    setWindowOwner(WIN_TEST)
     const draftKey = trackStorage("tab:draft-1")
     const convKey = trackStorage("conv:42")
     const view = renderHook(
@@ -325,7 +330,7 @@ describe("useMessageQueue localStorage persistence", () => {
   })
 
   it("removes persisted storage when emptied or permanently unmounted", () => {
-    setWindowOwner("win-test")
+    setWindowOwner(WIN_TEST)
     const storageKey = trackStorage("conv:persist-clear")
     const retainKey = trackRetain("tab-persist-clear")
     const view = renderHook(() =>
@@ -358,7 +363,7 @@ describe("useMessageQueue localStorage persistence", () => {
   })
 
   it("falls back to persisting displayText when localStorage quota is exceeded", () => {
-    setWindowOwner("win-test")
+    setWindowOwner(WIN_TEST)
     const storageKey = trackStorage("conv:persist-quota")
     const originalSetItem = Storage.prototype.setItem
     let attempts = 0
@@ -403,10 +408,10 @@ describe("useMessageQueue localStorage persistence", () => {
 
   it("isolates live queues per window so enqueue, empty, and close never affect another window", () => {
     const storageKey = trackStorage("conv:multi-live")
-    const keyA = ownerKey(storageKey, "win-a")
-    const keyB = ownerKey(storageKey, "win-b")
+    const keyA = ownerKey(storageKey, WIN_A)
+    const keyB = ownerKey(storageKey, WIN_B)
 
-    setWindowOwner("win-a")
+    setWindowOwner(WIN_A)
     const winA = renderHook(() => useMessageQueue({ storageKey }))
     act(() => {
       winA.result.current.enqueue(draft("from win-a"), null)
@@ -416,7 +421,7 @@ describe("useMessageQueue localStorage persistence", () => {
 
     // Window B opens the same conversation, gets its own empty bucket, enqueues,
     // empties, and permanently closes — Window A's key and in-memory queue stay intact.
-    setWindowOwner("win-b")
+    setWindowOwner(WIN_B)
     const winB = renderHook(() =>
       useMessageQueue({
         retainKey: trackRetain("tab-win-b"),
@@ -439,7 +444,7 @@ describe("useMessageQueue localStorage persistence", () => {
     expect(window.localStorage.getItem(keyA)).toBe(snapshotA)
 
     // Even if Window A receives Window B's storage removal event, A keeps its queue.
-    setWindowOwner("win-a")
+    setWindowOwner(WIN_A)
     act(() => {
       window.dispatchEvent(
         new StorageEvent("storage", {
@@ -454,8 +459,8 @@ describe("useMessageQueue localStorage persistence", () => {
 
   it("recovers released sibling queues and breaks simultaneous recovery ties by ownerId", () => {
     const storageKey = trackStorage("conv:cross-window-recover")
-    const keyA = ownerKey(storageKey, "win-a")
-    const keyB = ownerKey(storageKey, "win-b")
+    const keyA = ownerKey(storageKey, WIN_A)
+    const keyB = ownerKey(storageKey, WIN_B)
     window.localStorage.setItem(
       keyA,
       JSON.stringify({
@@ -466,7 +471,7 @@ describe("useMessageQueue localStorage persistence", () => {
       })
     )
 
-    setWindowOwner("win-b")
+    setWindowOwner(WIN_B)
     const winB = renderHook(() => useMessageQueue({ storageKey }))
     expect(texts(winB.result.current.queue)).toEqual(["from win-a"])
     expect(window.localStorage.getItem(keyA)).toBeNull()
@@ -484,7 +489,7 @@ describe("useMessageQueue localStorage persistence", () => {
           key: keyA,
           newValue: JSON.stringify({
             v: 2,
-            ownerId: "win-a",
+            ownerId: WIN_A,
             updatedAt: Date.now(),
             items: [{ id: "q1", draft: draft("from win-a"), modeId: null }],
           }),
@@ -497,8 +502,8 @@ describe("useMessageQueue localStorage persistence", () => {
 
   it("removes the losing window's persisted bucket when recovery drops its last item", () => {
     const storageKey = trackStorage("conv:cross-window-empty")
-    const keyA = ownerKey(storageKey, "win-a")
-    const keyB = ownerKey(storageKey, "win-b")
+    const keyA = ownerKey(storageKey, WIN_A)
+    const keyB = ownerKey(storageKey, WIN_B)
     window.localStorage.setItem(
       keyA,
       JSON.stringify({
@@ -509,7 +514,7 @@ describe("useMessageQueue localStorage persistence", () => {
       })
     )
 
-    setWindowOwner("win-b")
+    setWindowOwner(WIN_B)
     const winB = renderHook(() => useMessageQueue({ storageKey }))
     expect(texts(winB.result.current.queue)).toEqual(["only item"])
     expect(window.localStorage.getItem(keyB)).not.toBeNull()
@@ -521,7 +526,7 @@ describe("useMessageQueue localStorage persistence", () => {
           key: keyA,
           newValue: JSON.stringify({
             v: 2,
-            ownerId: "win-a",
+            ownerId: WIN_A,
             updatedAt: Date.now(),
             items: [{ id: "q-only", draft: draft("only item"), modeId: null }],
           }),
@@ -541,9 +546,9 @@ describe("useMessageQueue localStorage persistence", () => {
     vi.useFakeTimers()
     try {
       const storageKey = trackStorage("conv:long-turn")
-      const keyA = ownerKey(storageKey, "win-a")
+      const keyA = ownerKey(storageKey, WIN_A)
 
-      setWindowOwner("win-a")
+      setWindowOwner(WIN_A)
       const winA = renderHook(() => useMessageQueue({ storageKey }))
       act(() => {
         winA.result.current.enqueue(draft("waiting behind long turn"), null)
@@ -555,7 +560,7 @@ describe("useMessageQueue localStorage persistence", () => {
         vi.advanceTimersByTime(6 * 60_000)
       })
 
-      setWindowOwner("win-b")
+      setWindowOwner(WIN_B)
       const winB = renderHook(() => useMessageQueue({ storageKey }))
       expect(winB.result.current.queue).toEqual([])
       expect(window.localStorage.getItem(keyA)).not.toBeNull()
@@ -564,5 +569,29 @@ describe("useMessageQueue localStorage persistence", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it("assigns a distinct owner when a duplicated tab opens with blank window.name even if sessionStorage was cloned", () => {
+    const storageKey = trackStorage("conv:cloned-tab")
+    const keyA = ownerKey(storageKey, WIN_A)
+
+    setWindowOwner(WIN_A)
+    window.sessionStorage.setItem("cloned-marker", WIN_A)
+    const winA = renderHook(() => useMessageQueue({ storageKey }))
+    act(() => {
+      winA.result.current.enqueue(draft("from win-a"), null)
+    })
+    const snapshotA = window.localStorage.getItem(keyA)
+    expect(snapshotA).not.toBeNull()
+
+    // Duplicated tab inherits sessionStorage, but starts with blank window.name.
+    window.name = ""
+    const cloned = renderHook(() => useMessageQueue({ storageKey }))
+    expect(window.name).toMatch(/^codeg-terminal-page:/)
+    expect(window.name).not.toBe(`codeg-terminal-page:${WIN_A}`)
+    expect(cloned.result.current.queue).toEqual([])
+    expect(window.localStorage.getItem(keyA)).toBe(snapshotA)
+    cloned.unmount()
+    winA.unmount()
   })
 })

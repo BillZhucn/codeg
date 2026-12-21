@@ -1,6 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useRef, useState } from "react"
+import { currentPageId } from "@/lib/page-id"
 import type { PromptDraft, PromptHandle } from "@/lib/types"
 import { randomUUID } from "@/lib/utils"
 
@@ -17,7 +18,6 @@ const retainedQueues = new Map<string, QueuedMessage[]>()
 const retainedEditingItemIds = new Map<string, string>()
 
 const QUEUE_STORAGE_PREFIX = "codeg:message-queue:v1:"
-const QUEUE_OWNER_SESSION_KEY = "codeg:message-queue:owner-id"
 const QUEUE_OWNER_LEASE_MS = 5 * 60_000
 const QUEUE_OWNER_RENEW_INTERVAL_MS = 60_000
 
@@ -32,16 +32,10 @@ interface PersistedQueueRecord {
 
 function getWindowQueueOwnerId(): string {
   if (typeof window === "undefined") return "ssr"
-  try {
-    const existing = window.sessionStorage.getItem(QUEUE_OWNER_SESSION_KEY)
-    if (existing) return existing
-    const created = randomUUID()
-    window.sessionStorage.setItem(QUEUE_OWNER_SESSION_KEY, created)
-    return created
-  } catch {
-    if (!fallbackWindowOwnerId) fallbackWindowOwnerId = randomUUID()
-    return fallbackWindowOwnerId
-  }
+  const pageId = currentPageId()
+  if (pageId) return pageId
+  if (!fallbackWindowOwnerId) fallbackWindowOwnerId = randomUUID()
+  return fallbackWindowOwnerId
 }
 
 function legacyQueueStorageKey(storageKey: string): string {
