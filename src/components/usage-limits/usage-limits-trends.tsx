@@ -14,11 +14,7 @@ import type {
   UsageReport,
   UsageReportHistory,
 } from "@/lib/types"
-import {
-  formatMoney,
-  latestTimestamp,
-  maskAccount,
-} from "@/lib/usage-limits/format"
+import { formatMoney, maskAccount } from "@/lib/usage-limits/format"
 import {
   buildCreditsTrendModel,
   buildQuotaTrendModel,
@@ -40,6 +36,40 @@ const PAD_LEFT = 36
 const PAD_RIGHT = 12
 const PAD_TOP = 16
 const PAD_BOTTOM = 24
+const RECORD_SEP = "\u001e"
+const FIELD_SEP = "\u001f"
+
+function reportHasFigures(report: UsageReport): boolean {
+  return (
+    report.state.kind === "available" ||
+    (report.state.kind === "unavailable" && report.state.last !== null)
+  )
+}
+
+function reportRefreshToken(report: UsageReport): string {
+  return [
+    report.account_label ?? "",
+    report.plan_label ?? "",
+    report.provider_name ?? "",
+    report.state.kind,
+    report.state.kind === "unavailable" && report.state.last !== null
+      ? "1"
+      : "0",
+    report.succeeded_at ?? "",
+    report.live_at ?? "",
+  ].join(FIELD_SEP)
+}
+
+function parseRefreshKey(key: string): Map<string, string> {
+  const map = new Map<string, string>()
+  if (!key) return map
+  for (const entry of key.split(RECORD_SEP)) {
+    const idx = entry.indexOf(FIELD_SEP)
+    if (idx === -1) continue
+    map.set(entry.slice(0, idx), entry.slice(idx + 1))
+  }
+  return map
+}
 
 function formatAxisTime(ms: number, range: TrendRange, locale: string): string {
   const date = new Date(ms)
@@ -141,27 +171,48 @@ export function UsageLimitsTrendsSection({
   const reportTitle = useReportTitle()
   const [range, setRange] = useState<TrendRange>("24h")
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [history, setHistory] = useState<UsageLimitsHistorySnapshot | null>(
-    null
-  )
+  const [historyState, setHistoryState] = useState<{
+    snapshot: UsageLimitsHistorySnapshot
+    tokensById: Map<string, string>
+  } | null>(null)
   const [loading, setLoading] = useState(true)
+
+  const reportMap = useMemo(
+    () => new Map(reports.map((r) => [r.id, r])),
+    [reports]
+  )
+
+  const reportTokens = useMemo(
+    () => new Map(reports.map((r) => [r.id, reportRefreshToken(r)])),
+    [reports]
+  )
 
   const refreshKey = useMemo(
     () =>
-      latestTimestamp(...reports.flatMap((r) => [r.succeeded_at, r.live_at])) ??
-      "",
-    [reports]
+      Array.from(reportTokens.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([id, token]) => `${id}${FIELD_SEP}${token}`)
+        .join(RECORD_SEP),
+    [reportTokens]
   )
 
   useEffect(() => {
     let cancelled = false
     const hours = TREND_RANGE_HOURS[range]
+    const fetchedTokens = parseRefreshKey(refreshKey)
     usageLimitsHistory(hours)
       .then((next) => {
-        if (!cancelled) setHistory(next)
+        if (!cancelled) {
+          setHistoryState({ snapshot: next, tokensById: fetchedTokens })
+        }
       })
       .catch(() => {
-        if (!cancelled) setHistory({ reports: [] })
+        if (!cancelled) {
+          setHistoryState({
+            snapshot: { reports: [] },
+            tokensById: fetchedTokens,
+          })
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false)
@@ -171,10 +222,28 @@ export function UsageLimitsTrendsSection({
     }
   }, [range, refreshKey])
 
-  const reportMap = useMemo(
-    () => new Map(reports.map((r) => [r.id, r])),
-    [reports]
-  )
+  const history: UsageLimitsHistorySnapshot | null = useMemo(() => {
+    if (!historyState) return null
+    const filtered = historyState.snapshot.reports.filter((item) => {
+      const report = reportMap.get(item.report_id)
+      if (!report) return false
+      if (
+        historyState.tokensById.get(item.report_id) ===
+        reportTokens.get(item.report_id)
+      ) {
+        return true
+      }
+      if (
+        !reportHasFigures(report) &&
+        report.succeeded_at === null &&
+        report.live_at === null
+      ) {
+        return false
+      }
+      return item.account_label === report.account_label
+    })
+    return { reports: filtered }
+  }, [historyState, reportMap, reportTokens])
 
   const selectableReports = useMemo(() => {
     if (reports.length > 0) return reports

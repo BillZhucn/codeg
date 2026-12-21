@@ -150,4 +150,70 @@ describe("UsageLimitsTrendsSection", () => {
       ).not.toBeNull()
     )
   })
+
+  it("refetches and drops stale cached history when a non-latest report loses its account identity", async () => {
+    const olderCodexReport: UsageReport = {
+      ...codexReport,
+      succeeded_at: iso(NOW - 3600_000),
+    }
+    let resolveRefetch: ((v: UsageLimitsHistorySnapshot) => void) | null = null
+    const refetchPromise = new Promise<UsageLimitsHistorySnapshot>(
+      (resolve) => {
+        resolveRefetch = resolve
+      }
+    )
+    h.history
+      .mockResolvedValueOnce(historyFixture)
+      .mockReturnValueOnce(refetchPromise)
+
+    const { rerender } = render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <UsageLimitsTrendsSection
+          reports={[claudeReport, olderCodexReport]}
+          readout="used"
+          now={NOW}
+        />
+      </NextIntlClientProvider>
+    )
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Codex/i })).toBeInTheDocument()
+    )
+    expect(h.history).toHaveBeenCalledTimes(1)
+
+    const clearedCodexReport: UsageReport = {
+      ...olderCodexReport,
+      account_label: null,
+      plan_label: null,
+      succeeded_at: null,
+      live_at: null,
+      state: {
+        kind: "unavailable",
+        problem: { kind: "failed", message: "auth failed" },
+        last: null,
+      },
+    }
+    rerender(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <UsageLimitsTrendsSection
+          reports={[claudeReport, clearedCodexReport]}
+          readout="used"
+          now={NOW}
+        />
+      </NextIntlClientProvider>
+    )
+
+    await waitFor(() => expect(h.history).toHaveBeenCalledTimes(2))
+    expect(
+      screen.queryByRole("button", { name: /Codex/i })
+    ).not.toBeInTheDocument()
+
+    resolveRefetch?.({ reports: [historyFixture.reports[0]] })
+    await waitFor(() =>
+      expect(screen.getByTestId("five-hour-range-band")).toBeInTheDocument()
+    )
+    expect(
+      screen.queryByRole("button", { name: /Codex/i })
+    ).not.toBeInTheDocument()
+  })
 })
