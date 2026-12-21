@@ -79,17 +79,22 @@ export function ServerFileBrowserDialog({
 
       setLoading((prev) => new Set(prev).add(path))
       setError(null)
-      const promise = (async () => {
-        try {
-          const result = await listDirectoryWithFiles(path)
+      const promise: Promise<DirectoryItem[] | null> = new Promise<
+        DirectoryItem[]
+      >((resolve) => {
+        resolve(listDirectoryWithFiles(path))
+      })
+        .then((result) => {
           if (gen === sessionGen.current) {
             setEntries((prev) => new Map(prev).set(path, result))
           }
           return result
-        } catch {
+        })
+        .catch(() => {
           if (gen === sessionGen.current) setError(t("errorLoadingDir"))
           return null
-        } finally {
+        })
+        .finally(() => {
           const current = inFlightRef.current.get(path)
           if (current?.gen === gen && current.promise === promise) {
             inFlightRef.current.delete(path)
@@ -101,8 +106,7 @@ export function ServerFileBrowserDialog({
               return next
             })
           }
-        }
-      })()
+        })
       inFlightRef.current.set(path, { gen, promise })
       return promise
     },

@@ -234,19 +234,24 @@ export const DirectoryBrowser = forwardRef<
 
       setLoading((prev) => new Set(prev).add(path))
       setError(null)
-      const promise = (async () => {
-        try {
-          const result = await listDirectoryEntries(path)
+      const promise: Promise<DirectoryEntry[] | null> = new Promise<
+        DirectoryEntry[]
+      >((resolve) => {
+        resolve(listDirectoryEntries(path))
+      })
+        .then((result) => {
           // Skip writes if a hide/show happened mid-flight — they belong to a
           // session that no longer exists and would surface stale data.
           if (gen === sessionGen.current) {
             setEntries((prev) => new Map(prev).set(path, result))
           }
           return result
-        } catch {
+        })
+        .catch(() => {
           if (gen === sessionGen.current) setError(t("errorLoadingDir"))
           return null
-        } finally {
+        })
+        .finally(() => {
           const current = inFlightRef.current.get(path)
           if (current?.gen === gen && current.promise === promise) {
             inFlightRef.current.delete(path)
@@ -258,8 +263,7 @@ export const DirectoryBrowser = forwardRef<
               return next
             })
           }
-        }
-      })()
+        })
       inFlightRef.current.set(path, { gen, promise })
       return promise
     },
