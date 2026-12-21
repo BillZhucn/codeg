@@ -124,7 +124,10 @@ import { TabBar } from "@/components/tabs/tab-bar"
 import { TabDragGhost } from "@/components/tabs/tab-drag-ghost"
 import { useSidebarContext } from "@/contexts/sidebar-context"
 import { useAuxPanelContext } from "@/contexts/aux-panel-context"
-import { useWorkspaceView } from "@/contexts/workspace-context"
+import {
+  useOptionalWorkspaceActions,
+  useWorkspaceView,
+} from "@/contexts/workspace-context"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { usePlatform } from "@/hooks/use-platform"
 import { useZoomLevel } from "@/hooks/use-appearance"
@@ -2994,6 +2997,7 @@ const ConversationTabView = memo(function ConversationTabView({
     [conn.promptCapabilities, connectionCommands]
   )
   const openAskDrawer = useAskConversationDrawerStore((s) => s.openNew)
+  const openNewAskTab = useOptionalWorkspaceActions()?.openNewAskTab ?? null
   const canAskSelection =
     askFolderId != null &&
     workingDirForConnection != null &&
@@ -3015,6 +3019,18 @@ const ConversationTabView = memo(function ConversationTabView({
           defaultPath={workingDirForConnection}
           onClose={close}
           onSubmit={(draft, pick) => {
+            if (openNewAskTab) {
+              openNewAskTab({
+                parentConversationId: dbConversationId,
+                agentType: pick.agentType,
+                folderId: askFolderId,
+                workingDir: workingDirForConnection ?? null,
+                initialSend: { draft, modeId: pick.modeId },
+                configValues: pick.configValues,
+              })
+              close()
+              return true
+            }
             const opened = openAskDrawer({
               parentConversationId: dbConversationId,
               agentType: pick.agentType,
@@ -3038,6 +3054,7 @@ const ConversationTabView = memo(function ConversationTabView({
       askMainTitle,
       dbConversationId,
       openAskDrawer,
+      openNewAskTab,
       selectedAgent,
       tAskConversations,
       workingDirForConnection,

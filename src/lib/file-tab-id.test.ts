@@ -133,4 +133,15 @@ describe("ask tab ids", () => {
     expect(parseFileTabId("ask:abc")).toBeNull()
     expect(parseFileTabId("ask:42:extra")).toBeNull()
   })
+
+  it("round-trips draft ask tab ids and rejects malformed ones", () => {
+    const tabId = buildFileTabId({ kind: "ask-draft", draftId: "draft-abc:1" })
+    expect(parseFileTabId(tabId)).toEqual({
+      kind: "ask-draft",
+      draftId: "draft-abc:1",
+    })
+    expect(tabId.split(":")).toHaveLength(2)
+    expect(parseFileTabId("ask-draft:")).toBeNull()
+    expect(parseFileTabId("ask-draft:a:b")).toBeNull()
+  })
 })

@@ -1281,6 +1281,23 @@ function LinkedConversationsSection({
   }
   const rows = asks ?? []
   const handleOpen = (ask: DbConversationSummary) => {
+    const workingDir =
+      useAppWorkspaceStore
+        .getState()
+        .allFolders.find((folder) => folder.id === ask.folder_id)?.path ?? null
+    if (kind === "ask" && openAskTab) {
+      const title = formatConversationTitle(ask.title) || tSection("untitled")
+      openAskTab({
+        kind,
+        conversationId: ask.id,
+        parentConversationId,
+        agentType: ask.agent_type,
+        folderId: ask.folder_id,
+        workingDir,
+        title,
+      })
+      return
+    }
     const opened = openExisting({
       kind,
       parentConversationId,
@@ -1288,11 +1305,7 @@ function LinkedConversationsSection({
       agentType: ask.agent_type,
       folderId: ask.folder_id,
       // The folder list resolves the cwd by id; this is only its fallback.
-      workingDir:
-        useAppWorkspaceStore
-          .getState()
-          .allFolders.find((folder) => folder.id === ask.folder_id)?.path ??
-        null,
+      workingDir,
     })
     if (opened) revealDrawer()
     else toast.warning(t("pendingFirstMessage"))
@@ -1368,7 +1381,7 @@ function LinkedConversationsSection({
                     {title}
                   </span>
                 </button>
-                {openAskTab && (
+                {openAskTab && kind !== "ask" && (
                   <button
                     type="button"
                     aria-label={t("openBesideFiles")}
@@ -1470,6 +1483,7 @@ function AskThisConversation({
 }) {
   const t = useTranslations("Folder.askConversations")
   const openNew = useAskConversationDrawerStore((s) => s.openNew)
+  const openNewAskTab = useOptionalWorkspaceActions()?.openNewAskTab ?? null
   const revealDrawer = useRevealAskDrawer()
   const [composing, setComposing] = useState(false)
   if (!composing) {
@@ -1506,6 +1520,18 @@ function AskThisConversation({
         placeholder={t("askThisPlaceholder")}
         onClose={() => setComposing(false)}
         onSubmit={(draft, pick) => {
+          if (openNewAskTab) {
+            openNewAskTab({
+              parentConversationId,
+              agentType: pick.agentType,
+              folderId: target.folderId,
+              workingDir: target.workingDir,
+              initialSend: { draft, modeId: pick.modeId },
+              configValues: pick.configValues,
+            })
+            setComposing(false)
+            return true
+          }
           const opened = openNew({
             parentConversationId,
             agentType: pick.agentType,

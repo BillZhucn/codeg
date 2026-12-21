@@ -21,6 +21,7 @@ import {
 import { useCanvasView } from "../canvas-view-context"
 import { CARD_HEADER_BUTTON_CLASS, CardFrame } from "./card-frame"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useCanvasStore } from "@/stores/canvas-store"
 
 export type ConversationDetailFlowNode = Node<
   ConversationCardData,
@@ -86,6 +87,10 @@ export const ConversationDetailNode = memo(function ConversationDetailNode({
     },
     [saveSelectionAsNote, pinDbId]
   )
+  const retainQueueOnUnmount = useCallback(
+    () => pinDbId != null && useCanvasStore.getState().nodes.has(pinDbId),
+    [pinDbId]
+  )
 
   if (!conversation || pinDbId == null) return null
 
@@ -136,6 +141,7 @@ export const ConversationDetailNode = memo(function ConversationDetailNode({
         conversationId={conversation.id}
         agentType={conversation.agent_type}
         isActive={live}
+        retainQueueOnUnmount={retainQueueOnUnmount}
         onSaveSelectionAsNote={saveAsNote}
         // A bound conversation shows its OWN folder and can't be moved — the
         // same rule a tab follows once it has a conversation.

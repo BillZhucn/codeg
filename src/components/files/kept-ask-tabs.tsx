@@ -22,14 +22,25 @@ import {
   type FileWorkspaceTab,
 } from "@/contexts/workspace-context"
 import { useLinkedConversations } from "@/hooks/use-ask-conversations"
+import { createAskConversation } from "@/lib/api"
 import { formatConversationTitle } from "@/lib/conversation-title"
-import type { ConversationStatus } from "@/lib/types"
+import type { AgentType, ConversationStatus } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useAskConversationDrawerStore } from "@/stores/ask-conversation-drawer-store"
 import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 
 const LIVE_SURFACE_SOURCE = "file-ask-tabs"
+
+/** Stable ACP connection key for a docked ask/check tab. */
+export function askTabContextKey(tab: AskWorkspaceTab): string {
+  return (
+    tab.ask.contextKey ??
+    (tab.ask.conversationId != null
+      ? `file-ask-${tab.ask.conversationId}`
+      : `file-ask-${tab.id}`)
+  )
+}
 
 /** Narrow predicate for docked ask/check conversation tabs in the file pane. */
 export function isAskWorkspaceTab(
@@ -86,7 +97,7 @@ export function KeptAskTabs() {
   const liveKeysSig = next
     .map((id) => {
       const tab = askTabs.get(id)
-      return tab ? `file-ask-${tab.ask.conversationId}` : ""
+      return tab ? askTabContextKey(tab) : ""
     })
     .filter(Boolean)
     .join("\u0000")
@@ -94,7 +105,7 @@ export function KeptAskTabs() {
   const activeContextKey = activeId
     ? (() => {
         const tab = askTabs.get(activeId)
-        return tab ? `file-ask-${tab.ask.conversationId}` : null
+        return tab ? askTabContextKey(tab) : null
       })()
     : null
 
@@ -164,7 +175,12 @@ const KeptAskTabView = memo(function KeptAskTabView({
 }) {
   const t = useTranslations("Folder.askConversations")
   const tCheck = useTranslations("Folder.checkConversations")
-  const { closeFileTab } = useWorkspaceActions()
+  const {
+    closeFileTab,
+    updateAskTabCreated,
+    consumeAskTabInitialSend,
+    isAskTabOpen,
+  } = useWorkspaceActions()
   const detach = useDetachAskConversation()
   const attach = useAttachAskConversation()
 
@@ -176,12 +192,21 @@ const KeptAskTabView = memo(function KeptAskTabView({
     folderId,
     workingDir,
   } = tab.ask
-  const contextKey = `file-ask-${conversationId}`
+  const contextKey = askTabContextKey(tab)
+  // Keep `initialSend` pinned at mount so a consumed first message never
+  // re-fires, while letting `conversationId` flow through so a remounted
+  // surface adopts a late-resolving `createAskConversation` row id.
+  const [initialSend] = useState(tab.ask.initialSend ?? null)
 
   const asks = useLinkedConversations(parentConversationId, kind)
-  const listed = asks?.find((row) => row.id === conversationId)
-  const unlinked = useAppWorkspaceStore(
-    (s) => s.conversations.find((row) => row.id === conversationId) ?? null
+  const listed =
+    conversationId != null
+      ? asks?.find((row) => row.id === conversationId)
+      : undefined
+  const unlinked = useAppWorkspaceStore((s) =>
+    conversationId != null
+      ? (s.conversations.find((row) => row.id === conversationId) ?? null)
+      : null
   )
   const summary = listed ?? unlinked ?? null
   const status = summary?.status as ConversationStatus | undefined
@@ -206,7 +231,37 @@ const KeptAskTabView = memo(function KeptAskTabView({
     [runFolderId]
   )
 
+  const createDraftConversation = useCallback(
+    async (agent: AgentType, seed: string | undefined) => {
+      if (parentConversationId == null) {
+        throw new Error("missing parent conversation for draft ask tab")
+      }
+      const created = await createAskConversation(
+        parentConversationId,
+        runFolderId,
+        agent,
+        seed
+      )
+      updateAskTabCreated?.(
+        tab.id,
+        created.conversationId,
+        created.parentConversationId
+      )
+      return created
+    },
+    [parentConversationId, runFolderId, tab.id, updateAskTabCreated]
+  )
+  const handleInitialSendConsumed = useCallback(
+    () => consumeAskTabInitialSend?.(tab.id),
+    [consumeAskTabInitialSend, tab.id]
+  )
+  const retainQueueOnUnmount = useCallback(
+    () => isAskTabOpen?.(tab.id) ?? false,
+    [isAskTabOpen, tab.id]
+  )
+
   const handleOpenInSplitTab = useCallback(() => {
+    if (conversationId == null) return
     const { openTab, splitTab } = useTabStore.getState()
     openTab(runFolderId, conversationId, agentType, true, title || undefined)
     const openedTabId = useTabStore.getState().activeTabId
@@ -240,15 +295,17 @@ const KeptAskTabView = memo(function KeptAskTabView({
           <span className="min-w-0 flex-1 truncate text-sm font-semibold">
             {title || (kind === "check" ? tCheck("untitled") : t("untitled"))}
           </span>
-          <button
-            type="button"
-            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
-            aria-label={t("openInSplitTab")}
-            title={t("openInSplitTab")}
-            onClick={handleOpenInSplitTab}
-          >
-            <Columns2 className="size-4" />
-          </button>
+          {conversationId != null && (
+            <button
+              type="button"
+              className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
+              aria-label={t("openInSplitTab")}
+              title={t("openInSplitTab")}
+              onClick={handleOpenInSplitTab}
+            >
+              <Columns2 className="size-4" />
+            </button>
+          )}
           {listed && (
             <button
               type="button"
@@ -262,6 +319,7 @@ const KeptAskTabView = memo(function KeptAskTabView({
           )}
           {!listed &&
             unlinked &&
+            conversationId != null &&
             parentConversationId != null &&
             kind === "ask" && (
               <button
@@ -282,9 +340,15 @@ const KeptAskTabView = memo(function KeptAskTabView({
           conversationId={conversationId}
           agentType={agentType}
           draftTarget={draftTarget}
+          createDraftConversation={
+            parentConversationId != null ? createDraftConversation : undefined
+          }
+          initialSend={initialSend}
+          onInitialSendConsumed={handleInitialSendConsumed}
           folderPickerOverride={folderPickerOverride}
           checksOpenInDrawer
           isActive={shown}
+          retainQueueOnUnmount={retainQueueOnUnmount}
           className="min-h-0 flex-1"
         />
       </OverlayHostHiddenProvider>

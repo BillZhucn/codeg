@@ -67,10 +67,75 @@ vi.mock("@/contexts/acp-connections-context", () => {
   }
 })
 
+const feedback = vi.hoisted(() => ({
+  enabled: true,
+  extensionsEnabled: false,
+  lastArgs: null as Record<string, unknown> | null,
+  steer: vi.fn(),
+  submit: vi.fn(),
+  openDialog: vi.fn(),
+  closeDialog: vi.fn(),
+  resendNote: vi.fn(),
+  dismissNote: vi.fn(),
+  state: {
+    notes: [] as Array<Record<string, unknown>>,
+    featureEnabled: true,
+    canSubmit: false,
+    channel: "native" as "native" | "pull",
+    steerAvailable: false,
+    showList: false,
+    notesExpired: false,
+    submitting: false,
+    dialogOpen: false,
+  },
+}))
+vi.mock("@/hooks/use-feedback-enabled", () => ({
+  useFeedbackEnabled: () => feedback.enabled,
+}))
+vi.mock("@/lib/extensions/experimental", () => ({
+  useExtensionsEnabled: () => feedback.extensionsEnabled,
+}))
+vi.mock("@/hooks/use-session-feedback", () => ({
+  useSessionFeedback: (args: Record<string, unknown>) => {
+    feedback.lastArgs = args
+    return {
+      ...feedback.state,
+      steer: feedback.steer,
+      submit: feedback.submit,
+      openDialog: feedback.openDialog,
+      closeDialog: feedback.closeDialog,
+      resendNote: feedback.resendNote,
+      dismissNote: feedback.dismissNote,
+    }
+  },
+}))
+const feedbackDialog = vi.hoisted(() => ({
+  props: null as Record<string, unknown> | null,
+}))
+vi.mock("@/components/chat/feedback-dialog", () => ({
+  FeedbackDialog: (props: Record<string, unknown>) => {
+    feedbackDialog.props = props
+    return null
+  },
+}))
+vi.mock("@/components/chat/feedback-notes-display", () => ({
+  FeedbackNotesDisplay: (props: Record<string, unknown>) => (
+    <div data-testid="feedback-notes" data-expired={String(props.expired)} />
+  ),
+}))
+
+const toast = vi.hoisted(() => ({
+  info: vi.fn(),
+  error: vi.fn(),
+  warning: vi.fn(),
+}))
+vi.mock("sonner", () => ({ toast }))
+
 const lifecycle = vi.hoisted(() => ({
   conn: {} as Record<string, unknown>,
   handleSend: vi.fn(),
   handleSetConfigOption: vi.fn(),
+  handleRespondPermissionAsync: vi.fn().mockResolvedValue(undefined),
 }))
 vi.mock("@/hooks/use-connection-lifecycle", () => ({
   useConnectionLifecycle: () => ({
@@ -84,6 +149,7 @@ vi.mock("@/hooks/use-connection-lifecycle", () => ({
     handleSetConfigOption: lifecycle.handleSetConfigOption,
     handleCancel: vi.fn(),
     handleRespondPermission: vi.fn(),
+    handleRespondPermissionAsync: lifecycle.handleRespondPermissionAsync,
   }),
 }))
 
@@ -122,7 +188,10 @@ const prefs = vi.hoisted(() => ({
 vi.mock("@/lib/selector-prefs-storage", () => prefs)
 
 import { CanvasConversationSurface } from "@/components/canvas/canvas-conversation-surface"
+import type { QueuedMessage } from "@/hooks/use-message-queue"
 import { notify } from "@/lib/notify"
+import type { HeldPrompt } from "@/lib/extensions/acp-compat"
+import type { PromptHandle } from "@/lib/types"
 import {
   getTimelineTurns,
   resetConversationRuntimeStore,
@@ -185,6 +254,7 @@ function connection(agentType: string, status: string) {
     configOptions: agentType === "claude_code" ? CLAUDE_CONFIG : null,
     availableCommands:
       agentType === "claude_code" ? [{ name: "review", description: "" }] : [],
+    steeredMessageIds: [],
     composerModeId: null,
     selectorsLocked: false,
     beginFirstSend: () => 1,
@@ -331,9 +401,14 @@ describe("a send the running turn turns away", () => {
     vi.mocked(notify).mockReset()
     resetConversationRuntimeStore()
   })
-  afterEach(() => cleanup())
+  afterEach(() => {
+    vi.useRealTimers()
+    cleanup()
+  })
 
   type SendOpts = {
+    promptHandle?: PromptHandle | null
+    onRerouted?: (held: HeldPrompt) => void
     onTurnInProgress?: () => void
     onSendFailed?: (error: unknown) => void
   }
@@ -366,7 +441,7 @@ describe("a send the running turn turns away", () => {
     })
   }
 
-  it("hands the message back to the composer and says why", async () => {
+  it("queues a bounced message FIFO instead of discarding it", async () => {
     sendEndsIn("turn-in-progress")
     renderPinnedCard()
     const message: PromptDraft = {
@@ -382,18 +457,15 @@ describe("a send the running turn turns away", () => {
     expect(
       useConversationRuntimeStore.getState().byConversationId.get(5)?.syncState
     ).toBe("idle")
-    // ...and back in the composer, whole, with the reason on screen.
-    expect(shell.props?.injectContent).toEqual({ handBack: message.blocks })
-    expect(notify).toHaveBeenCalledWith(
-      expect.objectContaining({ level: "info", title: "heldWhileResponding" })
-    )
-
-    // Handed back once: the composer has it now.
-    act(() => (shell.props?.onInjectConsumed as () => void)())
+    // ...and parked in the surface's message queue instead of bouncing back.
+    const queue = shell.props?.queue as QueuedMessage[]
+    expect(queue).toHaveLength(1)
+    expect(queue[0]?.draft).toEqual(message)
     expect(shell.props?.injectContent).toBeNull()
+    expect(notify).not.toHaveBeenCalled()
   })
 
-  it("offers a second bounced message once the composer has taken the first", async () => {
+  it("preserves FIFO order when a second message is sent while queued", async () => {
     sendEndsIn("turn-in-progress")
     renderPinnedCard()
     const first: PromptDraft = {
@@ -406,20 +478,17 @@ describe("a send the running turn turns away", () => {
     }
 
     await send(first)
-    const offered = shell.props?.injectContent
     await send(second)
 
-    // The first stays on offer, the SAME object: a new one would cancel the
-    // frame the composer scheduled to take it.
-    expect(shell.props?.injectContent).toBe(offered)
-    expect(offered).toEqual({ handBack: first.blocks })
-    act(() => (shell.props?.onInjectConsumed as () => void)())
-    expect(shell.props?.injectContent).toEqual({ handBack: second.blocks })
-    act(() => (shell.props?.onInjectConsumed as () => void)())
-    expect(shell.props?.injectContent).toBeNull()
+    expect(lifecycle.handleSend).toHaveBeenCalledTimes(1)
+    const queue = shell.props?.queue as QueuedMessage[]
+    expect(queue.map((item) => item.draft.displayText)).toEqual([
+      "first",
+      "second",
+    ])
   })
 
-  it("hands back a draft card's first message the same way", async () => {
+  it("queues a draft card's first message when turned away by a running turn", async () => {
     sendEndsIn("turn-in-progress")
     api.createConversation.mockResolvedValue(42)
     renderDraftCard()
@@ -427,7 +496,9 @@ describe("a send the running turn turns away", () => {
     await send(draft)
 
     expect(lifecycle.handleSend).toHaveBeenCalledTimes(1)
-    expect(shell.props?.injectContent).toEqual({ handBack: draft.blocks })
+    const queue = shell.props?.queue as QueuedMessage[]
+    expect(queue).toHaveLength(1)
+    expect(queue[0]?.draft).toEqual(draft)
   })
 
   // Any other failure (a dropped link, a timeout, a 413) already raised its
@@ -446,5 +517,346 @@ describe("a send the running turn turns away", () => {
     ).toBe("idle")
     expect(shell.props?.injectContent).toEqual({ handBack: draft.blocks })
     expect(notify).not.toHaveBeenCalled()
+  })
+})
+
+describe("CanvasConversationSurface live-feedback steering and message queue", () => {
+  beforeEach(() => {
+    shell.props = null
+    feedbackDialog.props = null
+    feedback.enabled = true
+    feedback.extensionsEnabled = false
+    feedback.lastArgs = null
+    feedback.steer.mockReset()
+    feedback.submit.mockReset()
+    feedback.openDialog.mockReset()
+    feedback.closeDialog.mockReset()
+    feedback.state = {
+      notes: [],
+      featureEnabled: true,
+      canSubmit: true,
+      channel: "native",
+      steerAvailable: true,
+      showList: false,
+      notesExpired: false,
+      submitting: false,
+      dialogOpen: false,
+    }
+    lifecycle.handleSend.mockReset()
+    lifecycle.handleRespondPermissionAsync
+      .mockReset()
+      .mockResolvedValue(undefined)
+    toast.info.mockReset()
+    toast.error.mockReset()
+    vi.mocked(notify).mockReset()
+    registry.agents = [agent("claude_code", "1.0.0"), agent("codex", "2.0.0")]
+    lifecycle.conn = {
+      ...connection("codex", "prompting"),
+      connectedWorkingDir: "/tmp/proj",
+    }
+    resetConversationRuntimeStore()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    cleanup()
+  })
+
+  function renderSurface(
+    status = "prompting",
+    agentType: "codex" | "claude_code" = "codex"
+  ) {
+    lifecycle.conn = {
+      ...connection(agentType, status),
+      connectedWorkingDir: "/tmp/proj",
+    }
+    return render(
+      <CanvasConversationSurface
+        contextKey="ask-surface-1"
+        conversationId={5}
+        agentType={agentType}
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        isActive
+      />
+    )
+  }
+
+  it("wires steering, feedback dialog, and queue steer while prompting", () => {
+    feedback.state.showList = true
+    feedback.state.notes = [{ id: "n1", text: "note", status: "pending" }]
+    renderSurface("prompting")
+
+    expect(feedback.lastArgs).toMatchObject({
+      connectionId: "codex-conn",
+      connStatus: "prompting",
+      enabled: true,
+    })
+    expect(typeof shell.props?.onSteer).toBe("function")
+    expect(typeof shell.props?.onQueueSteer).toBe("function")
+    expect(shell.props?.steerChannel).toBe("native")
+    expect(shell.props?.onAddFeedback).toBe(feedback.openDialog)
+    expect(shell.props?.feedbackAddDisabled).toBe(false)
+    expect(shell.props?.feedbackList).not.toBeNull()
+    expect(feedbackDialog.props).toMatchObject({
+      open: false,
+      channel: "native",
+      onSubmit: feedback.submit,
+    })
+  })
+
+  it("omits steering when feedback is disabled, unavailable, or connection belongs to another agent", () => {
+    feedback.state.featureEnabled = false
+    feedback.state.steerAvailable = false
+    const view = renderSurface("prompting")
+    expect(shell.props?.onSteer).toBeUndefined()
+    expect(shell.props?.onQueueSteer).toBeUndefined()
+    expect(shell.props?.onAddFeedback).toBeUndefined()
+    view.unmount()
+
+    feedback.state.featureEnabled = true
+    feedback.state.steerAvailable = true
+    lifecycle.conn = {
+      ...connection("claude_code", "connected"),
+      connectedWorkingDir: "/tmp/proj",
+    }
+    render(
+      <CanvasConversationSurface
+        contextKey="ask-surface-switch"
+        conversationId={null}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        isActive
+      />
+    )
+    expect(feedback.lastArgs?.connectionId).toBeNull()
+    expect(shell.props?.onQueueSteer).toBeUndefined()
+  })
+
+  it("supports enqueue, edit, reorder, delete, and auto-flush with promptHandle on reroute", async () => {
+    vi.useFakeTimers()
+    const reroutedHandle = { id: "h-1" } as unknown as PromptHandle
+    lifecycle.handleSend.mockImplementationOnce(
+      (
+        _draft: PromptDraft,
+        _modeId: unknown,
+        opts: { onRerouted?: (held: HeldPrompt) => void }
+      ) => {
+        opts.onRerouted?.({
+          handle: reroutedHandle,
+          display: {
+            text: "approved text",
+            blocks: [{ type: "text", text: "approved text" }],
+          },
+        })
+      }
+    )
+
+    const { rerender } = renderSurface("prompting")
+    const onEnqueue = shell.props?.onEnqueue as (
+      d: PromptDraft,
+      modeId: string | null
+    ) => void
+
+    act(() => {
+      onEnqueue(
+        { blocks: [{ type: "text", text: "first" }], displayText: "first" },
+        null
+      )
+      onEnqueue(
+        { blocks: [{ type: "text", text: "second" }], displayText: "second" },
+        null
+      )
+    })
+
+    let queue = shell.props?.queue as QueuedMessage[]
+    expect(queue.map((item) => item.draft.displayText)).toEqual([
+      "first",
+      "second",
+    ])
+
+    act(() => {
+      ;(shell.props?.onQueueEdit as (id: string) => void)(queue[0].id)
+    })
+    expect(shell.props?.editingDraftText).toBe("first")
+    act(() => {
+      ;(shell.props?.onSaveQueueEdit as (d: PromptDraft) => void)({
+        blocks: [{ type: "text", text: "first-edited" }],
+        displayText: "first-edited",
+      })
+    })
+    queue = shell.props?.queue as QueuedMessage[]
+    expect(queue[0]?.draft.displayText).toBe("first-edited")
+
+    act(() => {
+      ;(shell.props?.onQueueReorder as (items: QueuedMessage[]) => void)([
+        queue[1],
+        queue[0],
+      ])
+    })
+    queue = shell.props?.queue as QueuedMessage[]
+    expect(queue.map((item) => item.draft.displayText)).toEqual([
+      "second",
+      "first-edited",
+    ])
+
+    act(() => {
+      ;(shell.props?.onQueueDelete as (id: string) => void)(queue[1].id)
+    })
+    queue = shell.props?.queue as QueuedMessage[]
+    expect(queue.map((item) => item.draft.displayText)).toEqual(["second"])
+
+    // Transition to connected so auto-flush sends "second" and receives onRerouted.
+    lifecycle.conn = {
+      ...connection("codex", "connected"),
+      connectedWorkingDir: "/tmp/proj",
+    }
+    rerender(
+      <CanvasConversationSurface
+        contextKey="ask-surface-1"
+        conversationId={5}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        isActive
+      />
+    )
+    await act(async () => {
+      vi.advanceTimersByTime(50)
+    })
+    expect(lifecycle.handleSend).toHaveBeenCalledTimes(1)
+    queue = shell.props?.queue as QueuedMessage[]
+    expect(queue).toHaveLength(1)
+    expect(queue[0]?.promptHandle).toBe(reroutedHandle)
+    expect(queue[0]?.draft.displayText).toBe("approved text")
+
+    // Advance past bounce backoff: flushes again carrying the held promptHandle.
+    await act(async () => {
+      vi.advanceTimersByTime(1050)
+    })
+    expect(lifecycle.handleSend).toHaveBeenCalledTimes(2)
+    expect(lifecycle.handleSend.mock.calls[1]?.[2]?.promptHandle).toBe(
+      reroutedHandle
+    )
+  })
+
+  it("steers permission rejection notes natively while prompting and queues otherwise", async () => {
+    vi.useFakeTimers()
+    feedback.steer.mockResolvedValue({ id: "n1", text: "nope", status: "sent" })
+    const { rerender } = renderSurface("prompting")
+    const reject = shell.props?.onRejectPermissionWithNote as (
+      requestId: string,
+      optionId: string,
+      message: string
+    ) => Promise<void>
+
+    await act(async () => {
+      await reject("req-1", "deny", "  use a different path  ")
+    })
+    expect(lifecycle.handleRespondPermissionAsync).toHaveBeenCalledWith(
+      "req-1",
+      "deny"
+    )
+    expect(feedback.steer).toHaveBeenCalledWith("use a different path")
+    expect(shell.props?.queue).toHaveLength(0)
+
+    lifecycle.conn = {
+      ...connection("codex", "connected"),
+      connectedWorkingDir: "/tmp/proj",
+    }
+    rerender(
+      <CanvasConversationSurface
+        contextKey="ask-surface-1"
+        conversationId={5}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        isActive
+      />
+    )
+    await act(async () => {
+      await reject("req-2", "deny", "follow up later")
+    })
+    const queue = shell.props?.queue as QueuedMessage[]
+    expect(queue).toHaveLength(1)
+    expect(queue[0]?.draft.displayText).toBe("follow up later")
+    expect(toast.info).toHaveBeenCalledWith("steerQueuedInstead")
+  })
+
+  it("retains queued messages across remounts when retainQueueOnUnmount returns true and drops them when false", () => {
+    const view1 = render(
+      <CanvasConversationSurface
+        contextKey="file-ask-retain-1"
+        conversationId={5}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        retainQueueOnUnmount={() => true}
+        isActive
+      />
+    )
+    const onEnqueue = shell.props?.onEnqueue as (
+      d: PromptDraft,
+      modeId: string | null
+    ) => void
+    act(() => {
+      onEnqueue(
+        { blocks: [{ type: "text", text: "keep me" }], displayText: "keep me" },
+        null
+      )
+    })
+    view1.unmount()
+
+    const view2 = render(
+      <CanvasConversationSurface
+        contextKey="file-ask-retain-1"
+        conversationId={5}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        retainQueueOnUnmount={() => false}
+        isActive
+      />
+    )
+    expect(
+      (shell.props?.queue as QueuedMessage[]).map((m) => m.draft.displayText)
+    ).toEqual(["keep me"])
+    view2.unmount()
+
+    render(
+      <CanvasConversationSurface
+        contextKey="file-ask-retain-1"
+        conversationId={5}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        isActive
+      />
+    )
+    expect(shell.props?.queue as QueuedMessage[]).toHaveLength(0)
+  })
+
+  it("adopts a late-arriving conversationId without re-creating the conversation", async () => {
+    api.createConversation.mockReset()
+    const { rerender } = render(
+      <CanvasConversationSurface
+        contextKey="file-ask-new-late"
+        conversationId={null}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        isActive
+      />
+    )
+
+    rerender(
+      <CanvasConversationSurface
+        contextKey="file-ask-new-late"
+        conversationId={88}
+        agentType="codex"
+        draftTarget={{ kind: "folder", folderId: 7, workingDir: "/tmp/proj" }}
+        isActive
+      />
+    )
+
+    await act(async () => {
+      ;(shell.props?.onSend as (d: PromptDraft) => void)(draft)
+    })
+
+    expect(api.createConversation).not.toHaveBeenCalled()
+    expect(lifecycle.handleSend).toHaveBeenCalledTimes(1)
+    expect(lifecycle.handleSend.mock.calls[0]?.[2]?.conversationId).toBe(88)
   })
 })

@@ -269,6 +269,7 @@ vi.mock("@/contexts/aux-panel-context", () => ({
 }))
 
 vi.mock("@/contexts/workspace-context", () => ({
+  useOptionalWorkspaceActions: () => null,
   useWorkspaceView: () => ({
     mode: "conversation",
     conversationMaximized: false,

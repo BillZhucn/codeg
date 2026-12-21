@@ -44,6 +44,7 @@ export type FileTabIdParts =
   // contains ":" so it needs no encoding, but goes through the encoder anyway.
   | { kind: "browser"; id: string }
   | { kind: "ask"; conversationId: number }
+  | { kind: "ask-draft"; draftId: string }
 
 export type FileTabIdKind = FileTabIdParts["kind"]
 
@@ -96,6 +97,8 @@ export function buildFileTabId(parts: FileTabIdParts): string {
       return `browser:${encodeToken(parts.id)}`
     case "ask":
       return `ask:${parts.conversationId}`
+    case "ask-draft":
+      return `ask-draft:${encodeToken(parts.draftId)}`
   }
 }
 
@@ -131,6 +134,11 @@ export function parseFileTabId(id: string): FileTabIdParts | null {
     if (segments.length !== 2 || conversationId == null || conversationId <= 0)
       return null
     return { kind: "ask", conversationId }
+  }
+
+  if (head === "ask-draft") {
+    if (segments.length !== 2 || segments[1] === "") return null
+    return { kind: "ask-draft", draftId: decodeToken(segments[1]) }
   }
 
   if (head !== "diff") return null
