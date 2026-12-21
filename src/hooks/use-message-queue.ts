@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react"
 import { currentPageId } from "@/lib/page-id"
+import { isRelayEmbedded } from "@/lib/relay/embedded"
 import { getActiveRemoteConnectionId, getServerBaseUrl } from "@/lib/transport"
 import type { PromptDraft, PromptHandle } from "@/lib/types"
 import { randomUUID } from "@/lib/utils"
@@ -47,7 +48,12 @@ function getWindowQueueOwnerId(): string {
   return fallbackWindowOwnerId
 }
 
-function getQueueBackendScope(): string {
+function getQueueBackendScope(): string | null {
+  // Embedded relay-shell frames share the relay origin across paired hosts
+  // (including host replacement on self-hosted relays) without exposing a
+  // synchronous host id to the frame; skip localStorage persistence/recovery
+  // there rather than risking cross-host replay.
+  if (isRelayEmbedded()) return null
   const remoteId = getActiveRemoteConnectionId()
   if (remoteId != null) {
     const baseUrl = getServerBaseUrl()
@@ -60,7 +66,7 @@ function getQueueBackendScope(): string {
 
 function legacyQueueStorageKey(
   storageKey: string,
-  backendScope = getQueueBackendScope()
+  backendScope: string
 ): string | null {
   if (backendScope !== "local") return null
   return `${QUEUE_STORAGE_PREFIX}${storageKey}`
@@ -68,7 +74,7 @@ function legacyQueueStorageKey(
 
 function queueStorageBucketPrefix(
   storageKey: string,
-  backendScope = getQueueBackendScope()
+  backendScope: string
 ): string {
   return `${QUEUE_STORAGE_PREFIX}${backendScope}:${storageKey}::`
 }
@@ -76,7 +82,7 @@ function queueStorageBucketPrefix(
 function ownerQueueStorageKey(
   storageKey: string,
   ownerId: string,
-  backendScope = getQueueBackendScope()
+  backendScope: string
 ): string {
   return `${queueStorageBucketPrefix(storageKey, backendScope)}${ownerId}`
 }
@@ -147,6 +153,7 @@ function readAndClaimPersistedQueue(
   }
   try {
     const backendScope = getQueueBackendScope()
+    if (!backendScope) return { items: [], persistedKey: null }
     const legacyKey = legacyQueueStorageKey(storageKey, backendScope)
     const bucketPrefix = queueStorageBucketPrefix(storageKey, backendScope)
     const myKey = ownerQueueStorageKey(storageKey, myOwnerId, backendScope)
@@ -210,8 +217,10 @@ function releasePersistedQueueOwner(
   myOwnerId: string
 ): void {
   if (!storageKey || typeof window === "undefined") return
+  const backendScope = getQueueBackendScope()
+  if (!backendScope) return
   try {
-    const myKey = ownerQueueStorageKey(storageKey, myOwnerId)
+    const myKey = ownerQueueStorageKey(storageKey, myOwnerId, backendScope)
     const record = parsePersistedRecord(window.localStorage.getItem(myKey))
     if (!record || record.ownerId !== myOwnerId) return
     if (record.items.length === 0) {
@@ -236,7 +245,9 @@ function writePersistedQueue(
   ownerId: string
 ): string | null {
   if (!storageKey || typeof window === "undefined") return null
-  const myKey = ownerQueueStorageKey(storageKey, ownerId)
+  const backendScope = getQueueBackendScope()
+  if (!backendScope) return null
+  const myKey = ownerQueueStorageKey(storageKey, ownerId, backendScope)
   if (next.length === 0) {
     try {
       window.localStorage.removeItem(myKey)
@@ -285,8 +296,12 @@ function removeOwnPersistedQueue(
   myOwnerId: string
 ): void {
   if (!storageKey || typeof window === "undefined") return
+  const backendScope = getQueueBackendScope()
+  if (!backendScope) return
   try {
-    window.localStorage.removeItem(ownerQueueStorageKey(storageKey, myOwnerId))
+    window.localStorage.removeItem(
+      ownerQueueStorageKey(storageKey, myOwnerId, backendScope)
+    )
   } catch {
     /* ignore */
   }
@@ -295,8 +310,9 @@ function removeOwnPersistedQueue(
 /** Remove all persisted queue buckets (and any legacy key) for `storageKey`. */
 export function discardPersistedMessageQueue(storageKey: string): void {
   if (typeof window === "undefined") return
+  const backendScope = getQueueBackendScope()
+  if (!backendScope) return
   try {
-    const backendScope = getQueueBackendScope()
     const legacyKey = legacyQueueStorageKey(storageKey, backendScope)
     const bucketPrefix = queueStorageBucketPrefix(storageKey, backendScope)
     const toRemove: string[] = []
@@ -370,7 +386,12 @@ function resolveInitialQueue(
   if (retained) {
     const prevPersistedKey = retainedPersistedKeys.get(retainKey!) ?? null
     if (storageKey && typeof window !== "undefined") {
-      const myKey = ownerQueueStorageKey(storageKey, ownerId)
+      const backendScope = getQueueBackendScope()
+      if (!backendScope) {
+        retainedPersistedKeys.delete(retainKey!)
+        return { initialQueue: retained, initialPersistedKey: null }
+      }
+      const myKey = ownerQueueStorageKey(storageKey, ownerId, backendScope)
       if (prevPersistedKey === myKey) {
         const raw = readLocalStorageItem(myKey)
         if (raw === null) {
@@ -622,7 +643,9 @@ export function useMessageQueue(
   }, [storageKey, getOwnerId])
   useEffect(() => {
     if (!storageKey || typeof window === "undefined") return
-    const bucketPrefix = queueStorageBucketPrefix(storageKey)
+    const backendScope = getQueueBackendScope()
+    if (!backendScope) return
+    const bucketPrefix = queueStorageBucketPrefix(storageKey, backendScope)
     const applyDroppedIds = (dropIds: Set<string>) => {
       if (dropIds.size === 0 || queueRef.current.length === 0) return
       const remaining = queueRef.current.filter((item) => !dropIds.has(item.id))
@@ -637,7 +660,7 @@ export function useMessageQueue(
     const handleStorage = (event: StorageEvent) => {
       if (!event.key) return
       const myOwnerId = getOwnerId()
-      const myKey = ownerQueueStorageKey(storageKey, myOwnerId)
+      const myKey = ownerQueueStorageKey(storageKey, myOwnerId, backendScope)
       // Case 1: another window reclaimed our released or lease-expired bucket.
       if (event.key === myKey && event.newValue === null) {
         const oldRecord = parsePersistedRecord(event.oldValue)
@@ -663,7 +686,11 @@ export function useMessageQueue(
     const handlePageShow = (event: PageTransitionEvent) => {
       if (!event.persisted || !storageKeyRef.current) return
       const myOwnerId = getOwnerId()
-      const myKey = ownerQueueStorageKey(storageKeyRef.current, myOwnerId)
+      const myKey = ownerQueueStorageKey(
+        storageKeyRef.current,
+        myOwnerId,
+        backendScope
+      )
       const raw = readLocalStorageItem(myKey)
       if (raw === undefined) return
       const record = parsePersistedRecord(raw)
@@ -712,7 +739,11 @@ export function useMessageQueue(
         return
       }
       const myOwnerId = getOwnerId()
-      const myKey = ownerQueueStorageKey(storageKeyRef.current, myOwnerId)
+      const myKey = ownerQueueStorageKey(
+        storageKeyRef.current,
+        myOwnerId,
+        backendScope
+      )
       const raw = readLocalStorageItem(myKey)
       if (raw === undefined) return
       const record = parsePersistedRecord(raw)
@@ -738,10 +769,16 @@ export function useMessageQueue(
   const hasQueuedItems = queue.length > 0
   useEffect(() => {
     if (!storageKey || !hasQueuedItems || typeof window === "undefined") return
+    const backendScope = getQueueBackendScope()
+    if (!backendScope) return
     const timer = window.setInterval(() => {
       if (!storageKeyRef.current || queueRef.current.length === 0) return
       const myOwnerId = getOwnerId()
-      const myKey = ownerQueueStorageKey(storageKeyRef.current, myOwnerId)
+      const myKey = ownerQueueStorageKey(
+        storageKeyRef.current,
+        myOwnerId,
+        backendScope
+      )
       const raw = readLocalStorageItem(myKey)
       if (raw === undefined) return
       const record = parsePersistedRecord(raw)

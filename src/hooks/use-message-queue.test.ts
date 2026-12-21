@@ -6,6 +6,7 @@ import {
   discardRetainedMessageQueue,
   useMessageQueue,
 } from "./use-message-queue"
+import { enterRelayShell, leaveRelayShell } from "@/lib/relay/testing"
 import type { PromptDraft } from "@/lib/types"
 
 const mockTransportState = vi.hoisted(() => ({
@@ -744,5 +745,60 @@ describe("useMessageQueue localStorage persistence", () => {
     )
     expect(remounted2.result.current.queue).toEqual([])
     remounted2.unmount()
+  })
+
+  it("skips localStorage persistence and recovery in relay-embedded frames while keeping in-memory retention", () => {
+    const storageKey = trackStorage("conv:42")
+    const retainKey = trackRetain("tab-relay-memory")
+    const legacyKey = `codeg:message-queue:v1:${storageKey}`
+    const localKey = ownerKey(storageKey, WIN_A, "local")
+    const released = (text: string) =>
+      JSON.stringify({
+        v: 2,
+        ownerId: null,
+        updatedAt: Date.now(),
+        items: [{ id: `id-${text}`, draft: draft(text), modeId: null }],
+      })
+
+    window.localStorage.setItem(legacyKey, released("legacy-local"))
+    window.localStorage.setItem(localKey, released("local-msg"))
+    const keysBefore = window.localStorage.length
+
+    enterRelayShell(null)
+    try {
+      const mounted = renderHook(() =>
+        useMessageQueue({
+          retainKey,
+          storageKey,
+          retainOnUnmount: () => true,
+        })
+      )
+      expect(mounted.result.current.queue).toEqual([])
+      expect(window.localStorage.getItem(legacyKey)).not.toBeNull()
+      expect(window.localStorage.getItem(localKey)).not.toBeNull()
+
+      act(() => {
+        mounted.result.current.enqueue(draft("relay-in-memory"), null)
+      })
+      expect(window.localStorage.length).toBe(keysBefore)
+      mounted.unmount()
+
+      const remounted = renderHook(() =>
+        useMessageQueue({
+          retainKey,
+          storageKey,
+          retainOnUnmount: () => false,
+        })
+      )
+      expect(texts(remounted.result.current.queue)).toEqual(["relay-in-memory"])
+      expect(window.localStorage.length).toBe(keysBefore)
+      remounted.unmount()
+
+      const fresh = renderHook(() => useMessageQueue({ storageKey }))
+      expect(fresh.result.current.queue).toEqual([])
+      fresh.unmount()
+    } finally {
+      leaveRelayShell()
+    }
   })
 })

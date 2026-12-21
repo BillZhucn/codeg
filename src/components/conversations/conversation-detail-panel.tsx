@@ -1045,7 +1045,8 @@ const ConversationTabView = memo(function ConversationTabView({
     // swap, split reparent, workbench route): queued messages are kept per tab.
     retainKey: tabId,
     // useMessageQueue automatically namespaces persisted keys by active backend
-    // (`local` vs `remote-<id>:<baseUrl>`) so shared-origin windows never mix.
+    // (`local` vs `remote-<id>:<baseUrl>`) and skips localStorage persistence
+    // inside relay-embedded frames so shared-origin hosts never mix.
     storageKey:
       dbConversationId != null ? `conv:${dbConversationId}` : `tab:${tabId}`,
     retainOnUnmount: () =>
