@@ -1713,7 +1713,28 @@
       "gatewayDiscoveryAria": "讓 Claude Code 列出閘道的 Claude 模型",
       "gatewayDiscoveryHint": "Claude 向 API 位址查詢，保留含「claude」或「anthropic」的模型 ID。",
       "thinkingSummaries": "顯示 Claude 的思考摘要",
-      "thinkingSummariesHint": "不額外消耗 token，需要 claude-agent-acp 0.99.0 或更新版本。"
+      "thinkingSummariesHint": "不額外消耗 token，需要 claude-agent-acp 0.99.0 或更新版本。",
+      "localCli": {
+        "title": "優先使用本機 Claude Code CLI",
+        "description": "寫入 CLAUDE_CODE_EXECUTABLE，讓 claude-agent-acp 直接呼叫本機 claude CLI 而非轉接器內建的舊版 SDK 執行檔，第一時間使用新發布模型。",
+        "checking": "正在檢查本機 CLI 與最新版本…",
+        "notDetected": "未偵測到本機 Claude Code CLI",
+        "installedVersion": "本機 CLI v{version}",
+        "updateAvailable": "發現新版本：v{version}",
+        "upToDate": "已是最新（v{version}）",
+        "minVersionWarning": "需要 Claude Code v{min} 或更新版本以支援 stdin MCP/設定傳入，請先更新本機 CLI。",
+        "checkUpdates": "檢查更新",
+        "updateButton": "更新本機 CLI（v{version}）",
+        "updateButtonPlain": "更新本機 CLI",
+        "updating": "更新中…",
+        "pathLabel": "執行檔路徑（CLAUDE_CODE_EXECUTABLE）",
+        "pathPlaceholder": "例如 C:\\Users\\you\\.local\\bin\\claude.exe 或 claude",
+        "useDetectedPath": "使用自動偵測路徑",
+        "detectedPathHint": "已偵測到本機 CLI：{path}",
+        "unsavedHint": "已修改，點擊下方「儲存環境變數」後對新工作階段生效。",
+        "externalSettingsHint": "目前由 ~/.claude/settings.json 外部指定（{path}）。",
+        "externalProcessHint": "目前由系統程序環境變數外部指定（{path}）。"
+      }
     },
     "dialogs": {
       "confirmDeleteProvider": "確認刪除 Provider {providerId}？",
@@ -1815,7 +1836,10 @@
       "saveTraeFailed": "儲存 TRAE CLI 設定失敗",
       "commandCodeSaved": "Command Code 設定已儲存",
       "saveCommandCodeFailed": "儲存 Command Code 設定失敗",
-      "systemAgentAlreadyLatest": "{name} 已是最新版本（{version}）"
+      "systemAgentAlreadyLatest": "{name} 已是最新版本（{version}）",
+      "claudeLocalCliUpdated": "本機 Claude Code CLI 已更新",
+      "claudeLocalCliAlreadyLatest": "本機 Claude Code CLI 已是最新版本（{version}）",
+      "claudeLocalCliUpdateFailed": "更新本機 Claude Code CLI 失敗"
     },
     "distribution": {
       "system": "官方安裝"
@@ -1848,7 +1872,8 @@
       "missingWithNative": "已偵測到 {nativeLabel}：{nativePath}，但它不支援 ACP，Codeg 需要轉接器 {adapterPackage}。它不會改動 {nativeCmd}，並共用 {configDir} 的登入與設定。點擊下方安裝。",
       "missing": "{nativeLabel} 不支援 ACP，Codeg 需要轉接器 {adapterPackage}。它自帶執行環境，無需 {nativeCmd}；已安裝則兩者使用 {configDir} 中相同的登入與設定。點擊下方安裝。",
       "readyWithNative": "轉接器 {adapterCmd} 已安裝；Codeg 啟動的是它，而非你的 {nativeCmd}（{nativePath}）。兩者使用 {configDir} 中相同的登入與設定。",
-      "ready": "轉接器 {adapterCmd} 已安裝，Codeg 啟動的就是它。無需 {nativeLabel}；若安裝，兩者共用 {configDir}。"
+      "ready": "轉接器 {adapterCmd} 已安裝，Codeg 啟動的就是它。無需 {nativeLabel}；若安裝，兩者共用 {configDir}。",
+      "readyUsingLocalCli": "轉接器 {adapterCmd} 已安裝；目前會轉發至你的本機 {nativeCmd}（{nativePath}）。兩者共用 {configDir} 中的登入與設定。"
     },
     "cline": {
       "configDescription": "Cline API 提供商和憑證，儲存到 ~/.cline/data/。",

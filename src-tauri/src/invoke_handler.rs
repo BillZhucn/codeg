@@ -649,6 +649,8 @@ mod group_14 {
         crate::commands::acp::acp_install_uv_tool,
         crate::commands::acp::acp_detect_agent_local_version,
         crate::commands::acp::acp_fetch_agent_latest_release,
+        crate::commands::acp::acp_inspect_claude_local_cli,
+        crate::commands::acp::acp_update_claude_local_cli,
     }
 }
 

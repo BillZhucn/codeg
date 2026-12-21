@@ -1831,6 +1831,14 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::acp::acp_fetch_agent_latest_release),
         )
         .route(
+            "/acp_inspect_claude_local_cli",
+            post(handlers::acp::acp_inspect_claude_local_cli),
+        )
+        .route(
+            "/acp_update_claude_local_cli",
+            post(handlers::acp::acp_update_claude_local_cli),
+        )
+        .route(
             "/acp_prepare_npx_agent",
             post(handlers::acp::acp_prepare_npx_agent),
         )

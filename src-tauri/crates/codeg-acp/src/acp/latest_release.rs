@@ -353,7 +353,7 @@ fn version_in_templated_url(
 /// equal digits throughout is NOT newer even if a suffix differs (Cursor's
 /// same-day builds differ only by hash). The settings page orders versions by
 /// the same rules (`compareReleaseVersion`).
-fn is_strictly_newer(candidate: &str, pin: &str) -> bool {
+pub(crate) fn is_strictly_newer(candidate: &str, pin: &str) -> bool {
     let candidate = candidate.trim().trim_start_matches(['v', 'V']);
     let pin = pin.trim().trim_start_matches(['v', 'V']);
     if let (Ok(candidate), Ok(pin)) = (
