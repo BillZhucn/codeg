@@ -11147,11 +11147,11 @@ pub struct DbAgentAvailabilityLookup {
 #[async_trait::async_trait]
 impl AgentAvailabilityLookup for DbAgentAvailabilityLookup {
     async fn disabled_agent_wire_slugs(&self) -> Vec<String> {
-        match crate::db::service::agent_setting_service::list(&self.db.conn).await {
+        use crate::db::service::agent_setting_service;
+        match agent_setting_service::list_disabled_agent_types(&self.db.conn).await {
             Ok(rows) => rows
                 .into_iter()
-                .filter(|row| !row.enabled)
-                .filter_map(|row| serde_json::from_str::<AgentType>(&row.agent_type).ok())
+                .filter_map(|agent| serde_json::from_str::<AgentType>(&agent).ok())
                 .map(|agent_type| agent_type.as_wire().into_owned())
                 .collect(),
             Err(e) => {
@@ -11532,7 +11532,7 @@ where
         );
     }
     // Which agents the user switched off, so the companion's advertised enum
-    // tracks the live toggle. One indexed query, skipped outright when
+    // tracks the live toggle. Only fetch disabled identifiers, skipped when
     // delegation is off, and it fails open: the spawn-time disabled check is
     // the hard gate either way.
     // The personal agent never delegates and never writes to the board

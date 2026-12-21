@@ -126,6 +126,19 @@ describe("ChatInput slash-command loading window", () => {
     expect(renderStatus({ status: "connecting" })?.commandsLoading).toBe(true)
   })
 
+  it("allows a welcome draft to wait for live selectors without enabling other actions", () => {
+    const pending = renderStatus({
+      status: "connecting",
+      firstSendState: "waiting",
+    })
+    expect(pending?.firstSendState).toBe("waiting")
+    expect(pending?.disabled).toBe(true)
+    expect(pending?.placeholder).toBe("sendMessage")
+    const history = renderStatus({ status: "connecting" })
+    expect(history?.firstSendState).toBeUndefined()
+    expect(history?.placeholder).toBe("connecting")
+  })
+
   it("keeps loading through session init (connected, selectors not ready)", () => {
     expect(
       renderStatus({ status: "connected", selectorsLoading: true })

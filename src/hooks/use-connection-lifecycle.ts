@@ -22,6 +22,10 @@ import {
 import type { PromptBranchEditTarget, PromptRewindTarget } from "@/lib/api"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import {
+  claimDraftConnection,
+  hasUnclaimedDraftConnection,
+} from "@/stores/draft-connection"
+import {
   type AgentType,
   type PromptDraft,
   type PromptHandle,
@@ -364,13 +368,23 @@ export function useConnectionLifecycle({
       isCancelled?: () => boolean
     ) => {
       previewFlushInFlightRef.current = true
-      connConnectRef
-        .current(
-          targetAgent,
-          targetDir,
-          sessionIdRef.current,
-          conversationIdRef.current
-        )
+      // The tab's early attempt stays cancellable until the picker and all
+      // other auto-connect gates agree the view is ready to take ownership.
+      const launch = claimDraftConnection(contextKeyRef.current)
+      const attempt =
+        launch &&
+        launch.agentType === targetAgent &&
+        launch.workingDir === targetDir &&
+        sessionIdRef.current == null &&
+        conversationIdRef.current == null
+          ? launch.promise
+          : connConnectRef.current(
+              targetAgent,
+              targetDir,
+              sessionIdRef.current,
+              conversationIdRef.current
+            )
+      attempt
         .then(() => {
           if (!isCancelled?.()) {
             setLastAutoConnectError(null)
@@ -451,7 +465,17 @@ export function useConnectionLifecycle({
         clearPreviewDebounceTimer()
       }
     }
-    runAutoConnect(agentType, workingDir, () => cancelled)
+    if (hasUnclaimedDraftConnection(contextKeyRef.current)) {
+      // The process is already starting. Delay only the handoff so a discarded
+      // effect (including Strict Mode's trial mount) cannot take ownership.
+      queueMicrotask(() => {
+        if (!cancelled && hasUnclaimedDraftConnection(contextKeyRef.current)) {
+          runAutoConnect(agentType, workingDir, () => cancelled)
+        }
+      })
+    } else {
+      runAutoConnect(agentType, workingDir, () => cancelled)
+    }
     return () => {
       cancelled = true
       clearPreviewDebounceTimer()
@@ -609,6 +633,8 @@ export function useConnectionLifecycle({
       // necessary: the idle sweep skips viewers, so a viewer left attached
       // here would leak its WS subscription until the whole provider unmounts.
       if (
+        // Before the handoff, the tab's close watcher owns teardown.
+        !hasUnclaimedDraftConnection(contextKeyRef.current) &&
         shouldDisconnectOnUnmount({
           ...liveWorkRef.current,
           status: statusRef.current,
