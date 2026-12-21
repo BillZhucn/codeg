@@ -3015,7 +3015,9 @@ mod tests {
     };
     use crate::models::{MessageTurn, SessionStats, TurnRole, TurnUsage};
     #[cfg(not(unix))]
-    use super::{detail_cache, resolve_patch_line_numbers_tracking};
+    use super::{
+        detail_cache, resolve_patch_line_numbers_tracking, PATCH_FILE_CACHE_MAX_ENTRY_BYTES,
+    };
     #[cfg(not(unix))]
     use crate::models::ContentBlock;
 
