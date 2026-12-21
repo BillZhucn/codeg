@@ -86,10 +86,24 @@ export function SearchCommandDialog({
     ConversationContentSearchHit[]
   >([])
   const [contentTruncated, setContentTruncated] = useState(false)
+  const [resultsKey, setResultsKey] = useState<string | null>(null)
   const [searchingTitle, setSearchingTitle] = useState(false)
   const [searchingContent, setSearchingContent] = useState(false)
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined)
   const searchSeqRef = useRef(0)
+
+  const trimmedQuery = query.trim()
+  const hasActiveFilter = Boolean(trimmedQuery || agentFilter)
+  const currentKey = `${folderId}\0${agentFilter ?? ""}\0${trimmedQuery}`
+  const resultsCurrent = hasActiveFilter && resultsKey === currentKey
+  const visibleTitleResults = useMemo(
+    () => (resultsCurrent ? titleResults : []),
+    [resultsCurrent, titleResults]
+  )
+  const visibleContentHits = resultsCurrent ? contentHits : []
+  const visibleContentTruncated = resultsCurrent && contentTruncated
+  const isSearching =
+    hasActiveFilter && (!resultsCurrent || searchingTitle || searchingContent)
 
   const folderPath = folder?.path ?? ""
 
@@ -122,18 +136,20 @@ export function SearchCommandDialog({
       const title = formatConversationTitle(conv.title).trim()
       if (title) map.set(conv.id, title)
     }
-    for (const conv of titleResults) {
+    for (const conv of visibleTitleResults) {
       const title = formatConversationTitle(conv.title).trim()
       if (title) map.set(conv.id, title)
     }
     return map
-  }, [allConversations, titleResults])
+  }, [allConversations, visibleTitleResults])
 
   const doSearch = useCallback(
     async (q: string, agent: AgentType | null) => {
       const seq = ++searchSeqRef.current
       const trimmed = q.trim()
+      const key = `${folderId}\0${agent ?? ""}\0${trimmed}`
       if (!trimmed && !agent) {
+        setResultsKey(null)
         setTitleResults([])
         setContentHits([])
         setContentTruncated(false)
@@ -155,9 +171,11 @@ export function SearchCommandDialog({
         })
         if (searchSeqRef.current !== seq) return
         setTitleResults(matchedTitles)
+        setResultsKey(key)
       } catch {
         if (searchSeqRef.current !== seq) return
         setTitleResults([])
+        setResultsKey(key)
       } finally {
         if (searchSeqRef.current === seq) {
           setSearchingTitle(false)
@@ -198,17 +216,20 @@ export function SearchCommandDialog({
     [folderId]
   )
 
-  // Debounced search on query change (conversations tab only)
+  // Debounced search on query change (conversations tab only).
+  // Invalidate any in-flight request immediately so older responses cannot
+  // publish during the debounce window after the query or filter changes.
   useEffect(() => {
-    if (activeTab !== "conversations") return
+    searchSeqRef.current += 1
     if (debounceRef.current) clearTimeout(debounceRef.current)
+    if (!open || activeTab !== "conversations") return
     debounceRef.current = setTimeout(() => {
       doSearch(query, agentFilter)
     }, 300)
     return () => {
       if (debounceRef.current) clearTimeout(debounceRef.current)
     }
-  }, [query, agentFilter, doSearch, activeTab])
+  }, [open, query, agentFilter, doSearch, activeTab])
 
   // Reset state when dialog closes. Kept in an effect because it also resets
   // the shared file-tree hook (`resetFileTree`), which is not this component's
@@ -219,6 +240,7 @@ export function SearchCommandDialog({
       // eslint-disable-next-line react-hooks/set-state-in-effect -- reset on close alongside the file-tree hook reset
       setQuery("")
       setAgentFilter(null)
+      setResultsKey(null)
       setTitleResults([])
       setContentHits([])
       setContentTruncated(false)
@@ -378,21 +400,22 @@ export function SearchCommandDialog({
         {activeTab === "conversations" && (
           <>
             <CommandEmpty>
-              {searchingTitle || searchingContent
+              {isSearching
                 ? t("searching")
-                : !query.trim() && !agentFilter
+                : !hasActiveFilter
                   ? t("typeToSearch")
                   : t("noResults")}
             </CommandEmpty>
-            {titleResults.length > 0 && (
+            {visibleTitleResults.length > 0 && (
               <CommandGroup
                 heading={
-                  contentHits.length > 0 || searchingContent
+                  visibleContentHits.length > 0 ||
+                  (resultsCurrent && searchingContent)
                     ? t("titleMatchesHeading")
                     : undefined
                 }
               >
-                {titleResults.map((conv) => {
+                {visibleTitleResults.map((conv) => {
                   const parentLabel =
                     conv.parent_id != null
                       ? (parentTitleMap.get(conv.parent_id) ??
@@ -432,9 +455,9 @@ export function SearchCommandDialog({
                 })}
               </CommandGroup>
             )}
-            {contentHits.length > 0 && (
+            {visibleContentHits.length > 0 && (
               <CommandGroup heading={t("contentMatchesHeading")}>
-                {contentHits.map((hit) => {
+                {visibleContentHits.map((hit) => {
                   const conv = hit.conversation
                   const parentLabel =
                     conv.parent_id != null
@@ -510,13 +533,15 @@ export function SearchCommandDialog({
                 })}
               </CommandGroup>
             )}
-            {searchingContent && titleResults.length > 0 && (
-              <div className="flex items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground">
-                <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
-                <span>{t("searchingContent")}</span>
-              </div>
-            )}
-            {contentTruncated && (
+            {resultsCurrent &&
+              searchingContent &&
+              visibleTitleResults.length > 0 && (
+                <div className="flex items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground">
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+                  <span>{t("searchingContent")}</span>
+                </div>
+              )}
+            {visibleContentTruncated && (
               <div className="px-3 py-1.5 text-xs italic text-muted-foreground">
                 {t("contentTruncatedHint")}
               </div>

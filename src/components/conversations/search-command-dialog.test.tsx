@@ -269,4 +269,74 @@ describe("SearchCommandDialog focus", () => {
       await screen.findByText(enMessages.Folder.search.contentTruncatedHint)
     ).toBeInTheDocument()
   })
+
+  it("hides stale results immediately when the query changes during debounce and ignores late responses", async () => {
+    workspace.activeFolderId = 1
+    let resolveLateContent:
+      | ((value: { hits: never[]; truncated: boolean }) => void)
+      | undefined
+    apiMocks.searchConversationContents.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveLateContent = resolve
+        })
+    )
+    apiMocks.listAllConversations.mockResolvedValueOnce([
+      {
+        id: 31,
+        folder_id: 1,
+        agent_type: "codex",
+        status: "completed",
+        title: "Auth session",
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ])
+
+    let resolveBilling: ((value: unknown[]) => void) | undefined
+    apiMocks.listAllConversations.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveBilling = resolve
+        })
+    )
+
+    const user = userEvent.setup()
+    renderDialog()
+    const input = screen.getByPlaceholderText(
+      enMessages.Folder.search.placeholder
+    )
+    await user.keyboard("auth")
+    expect(await screen.findByText("Auth session")).toBeInTheDocument()
+
+    await user.clear(input)
+    await user.type(input, "billing")
+
+    // Old rows disappear immediately — before the 300ms debounce or new request finishes.
+    expect(screen.queryByText("Auth session")).toBeNull()
+    expect(
+      screen.getByText(enMessages.Folder.search.searching)
+    ).toBeInTheDocument()
+
+    // A late content response from the previous query must not overwrite state.
+    resolveLateContent?.({ hits: [], truncated: false })
+
+    // Wait for the debounced billing call and resolve it.
+    await vi.waitFor(() => {
+      expect(resolveBilling).toBeDefined()
+    })
+    resolveBilling?.([
+      {
+        id: 32,
+        folder_id: 1,
+        agent_type: "claude_code",
+        status: "completed",
+        title: "Billing session",
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ])
+    expect(await screen.findByText("Billing session")).toBeInTheDocument()
+    expect(screen.queryByText("Auth session")).toBeNull()
+  })
 })
