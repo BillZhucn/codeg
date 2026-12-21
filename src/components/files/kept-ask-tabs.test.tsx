@@ -16,8 +16,13 @@ const mocks = vi.hoisted(() => ({
   activeFileTabId: null as string | null,
   activeTabId: "tab-main" as string | null,
   closeFileTab: vi.fn(),
+  updateAskTabCreated: vi.fn(),
+  consumeAskTabInitialSend: vi.fn(),
+  isAskTabOpen: vi.fn(() => true),
+  createAskConversation: vi.fn(),
   registerLiveSurfaceKeys: vi.fn(),
   setActiveKey: vi.fn(),
+  surfaceProps: {} as Record<string, Record<string, unknown>>,
   linkedAsks: [] as Array<{
     id: number
     folder_id: number
@@ -40,6 +45,9 @@ vi.mock("@/contexts/workspace-context", () => ({
   }),
   useWorkspaceActions: () => ({
     closeFileTab: mocks.closeFileTab,
+    updateAskTabCreated: mocks.updateAskTabCreated,
+    consumeAskTabInitialSend: mocks.consumeAskTabInitialSend,
+    isAskTabOpen: mocks.isAskTabOpen,
   }),
 }))
 vi.mock("@/contexts/tab-context", () => ({
@@ -60,19 +68,21 @@ vi.mock("@/contexts/acp-connections-context", () => ({
 vi.mock("@/components/agent-icon", () => ({
   AgentIcon: () => <span data-testid="agent-icon" />,
 }))
+vi.mock("@/lib/api", () => ({
+  createAskConversation: (...args: unknown[]) =>
+    mocks.createAskConversation(...args),
+}))
 vi.mock("@/components/canvas/canvas-conversation-surface", () => ({
-  CanvasConversationSurface: ({
-    contextKey,
-    isActive,
-  }: {
-    contextKey: string
-    isActive?: boolean
-  }) => (
-    <div
-      data-testid={`ask-surface-${contextKey}`}
-      data-active={String(Boolean(isActive))}
-    />
-  ),
+  CanvasConversationSurface: (props: Record<string, unknown>) => {
+    const contextKey = String(props.contextKey)
+    mocks.surfaceProps[contextKey] = props
+    return (
+      <div
+        data-testid={`ask-surface-${contextKey}`}
+        data-active={String(Boolean(props.isActive))}
+      />
+    )
+  },
 }))
 vi.mock("@/hooks/use-ask-conversations", () => ({
   useLinkedConversations: () => mocks.linkedAsks,
@@ -136,6 +146,8 @@ beforeEach(() => {
   mocks.activeFileTabId = null
   mocks.activeTabId = "tab-main"
   mocks.linkedAsks = []
+  mocks.surfaceProps = {}
+  mocks.createAskConversation.mockReset()
   useAskConversationDrawerStore.setState({ target: null })
 })
 
@@ -329,5 +341,107 @@ describe("KeptAskTabs", () => {
     })
 
     expect(mocks.setActiveKey).not.toHaveBeenCalled()
+  })
+
+  it("mounts draft ask tabs with initialSend and keeps the surface pinned after creation", async () => {
+    const draftSend = {
+      draft: {
+        blocks: [{ type: "text" as const, text: "Why did this fail?" }],
+        displayText: "Why did this fail?",
+      },
+      modeId: "plan",
+    }
+    const draftTab: AskWorkspaceTab = {
+      id: buildFileTabId({ kind: "ask-draft", draftId: "d1" }),
+      kind: "ask",
+      folderId: 3,
+      title: "Why did this fail?",
+      description: null,
+      path: null,
+      language: "ask",
+      content: "",
+      loading: false,
+      readonly: true,
+      ask: {
+        contextKey: "file-ask-new-d1",
+        kind: "ask",
+        conversationId: null,
+        parentConversationId: 1,
+        agentType: "codex",
+        folderId: 3,
+        workingDir: "/repo",
+        initialSend: draftSend,
+      },
+    }
+    mocks.fileTabs = [draftTab]
+    mocks.activeFileTabId = draftTab.id
+    mocks.createAskConversation.mockResolvedValue({
+      conversationId: 88,
+      parentConversationId: 1,
+      folderId: 3,
+    })
+
+    const { rerender } = render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <KeptAskTabs />
+      </NextIntlClientProvider>
+    )
+
+    const surface = screen.getByTestId("ask-surface-file-ask-new-d1")
+    const initialProps = mocks.surfaceProps["file-ask-new-d1"]
+    expect(initialProps.conversationId).toBeNull()
+    expect(initialProps.initialSend).toEqual(draftSend)
+    expect(typeof initialProps.createDraftConversation).toBe("function")
+    expect(
+      screen.queryByRole("button", {
+        name: enMessages.Folder.askConversations.openInSplitTab,
+      })
+    ).not.toBeInTheDocument()
+
+    await act(async () => {
+      const create = initialProps.createDraftConversation as (
+        agent: string,
+        seed: string | undefined
+      ) => Promise<{ conversationId: number; folderId: number }>
+      await create("codex", "Why did this fail?")
+      ;(initialProps.onInitialSendConsumed as () => void)()
+    })
+
+    expect(mocks.createAskConversation).toHaveBeenCalledWith(
+      1,
+      3,
+      "codex",
+      "Why did this fail?"
+    )
+    expect(mocks.updateAskTabCreated).toHaveBeenCalledWith(draftTab.id, 88, 1)
+    expect(mocks.consumeAskTabInitialSend).toHaveBeenCalledWith(draftTab.id)
+
+    act(() => {
+      mocks.fileTabs = [
+        {
+          ...draftTab,
+          ask: {
+            ...draftTab.ask,
+            conversationId: 88,
+            initialSend: null,
+          },
+        },
+      ]
+      rerender(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <KeptAskTabs />
+        </NextIntlClientProvider>
+      )
+    })
+
+    expect(screen.getByTestId("ask-surface-file-ask-new-d1")).toBe(surface)
+    expect(mocks.surfaceProps["file-ask-new-d1"].conversationId).toBe(88)
+    expect(
+      screen.getByRole("button", {
+        name: enMessages.Folder.askConversations.openInSplitTab,
+      })
+    ).toBeInTheDocument()
+    expect((initialProps.retainQueueOnUnmount as () => boolean)()).toBe(true)
+    expect(mocks.isAskTabOpen).toHaveBeenCalledWith(draftTab.id)
   })
 })

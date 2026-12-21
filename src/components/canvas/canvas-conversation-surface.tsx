@@ -9,8 +9,11 @@ import {
   useState,
 } from "react"
 import { useTranslations } from "next-intl"
+import { toast } from "sonner"
 import { AgentSelector } from "@/components/chat/agent-selector"
 import { ConversationShell } from "@/components/chat/conversation-shell"
+import { FeedbackDialog } from "@/components/chat/feedback-dialog"
+import { FeedbackNotesDisplay } from "@/components/chat/feedback-notes-display"
 import type { ConversationFolderPickerOverride } from "@/components/chat/conversation-context-bar"
 import type { ComposerInjectContent } from "@/components/chat/message-input"
 import {
@@ -24,6 +27,13 @@ import {
 import { useAcpAgents } from "@/hooks/use-acp-agents"
 import { useConnectionLifecycle } from "@/hooks/use-connection-lifecycle"
 import { useConversationDetail } from "@/hooks/use-conversation-detail"
+import { useFeedbackEnabled } from "@/hooks/use-feedback-enabled"
+import {
+  surfaceQueueRetainKey,
+  useMessageQueue,
+  type QueuedMessage,
+} from "@/hooks/use-message-queue"
+import { useSessionFeedback } from "@/hooks/use-session-feedback"
 import {
   acpStopAsyncTask,
   createChatConversation,
@@ -33,12 +43,24 @@ import {
 import { toErrorMessage } from "@/lib/app-error"
 import {
   deniedDraftBlocks,
-  type PromptDeniedError,
+  draftFromDisplayCopy,
+  heldPromptOf,
+  PromptDeniedError,
+  type HeldPrompt,
 } from "@/lib/extensions/acp-compat"
+import { useExtensionsEnabled } from "@/lib/extensions/experimental"
 import { notify } from "@/lib/notify"
-import { isConnectionReady } from "@/lib/queue-flush"
+import {
+  flushRetryDelayMs,
+  isConnectionReady,
+  shouldQueueDirectSend,
+  shouldRejectDuplicateCreate,
+} from "@/lib/queue-flush"
+import { deliverQueuedSteer } from "@/lib/queued-steer"
+import { isNoActiveTurnRejection } from "@/lib/turn-busy"
 import { getAgentLabel } from "@/lib/custom-agents"
 import {
+  buildSteerPayload,
   extractUserImagesFromDraft,
   getPromptDraftDisplayText,
   getPromptDraftWireProjection,
@@ -54,6 +76,9 @@ import type {
   MessageTurn,
   PlanApprovalAnswer,
   PromptDraft,
+  PromptHandle,
+  PromptInputBlock,
+  PromptReroute,
   QuestionAnswer,
 } from "@/lib/types"
 import { cn, randomUUID } from "@/lib/utils"
@@ -84,12 +109,15 @@ import { useShallow } from "zustand/react/shallow"
  *   `MessageListView`         the transcript (reads turns by conversation id)
  *   `ConversationShell`       composer + the three interrupt dialogs
  *
- * What it deliberately leaves out: the message queue, live-feedback steering,
- * transcript export and the welcome-page quick actions. Those belong
- * to the full workspace surface, which the card's "open in workspace" menu
- * entry is one click away from. Without a queue, a message written while the
- * agent is still answering stays in the composer (`MessageInput` holds it), and
- * one that bounces off a turn the card hadn't heard of yet is handed back there.
+ * What it deliberately leaves out: transcript export and the welcome-page
+ * quick actions. Those belong to the full workspace surface, which the card's
+ * "open in workspace" menu entry is one click away from. The message queue and
+ * live-feedback steering are wired directly here so ask/check drawers, docked
+ * ask tabs, and canvas cards support the same mid-turn steering controls as
+ * workspace tabs. The queue uses a surface-scoped in-memory `retainKey`
+ * (no shared `storageKey` with workspace tabs) so layout remounts preserve
+ * pending messages while never colliding with or clearing a tab's persisted
+ * queue.
  *
  * `contextKey` is the ACP connection key and must be STABLE for the card's
  * lifetime; when this conversation is also open in a workspace tab, the two
@@ -163,6 +191,10 @@ interface CanvasConversationSurfaceProps {
   checksOpenInDrawer?: boolean
   /** Focus/priority hint for the connection lifecycle and the transcript. */
   isActive?: boolean
+  /** Asked on unmount: whether this surface's host target (e.g. a docked ask
+   *  tab or open ask drawer) is still open so its in-memory queue survives a
+   *  desktop/mobile layout remount. */
+  retainQueueOnUnmount?: () => boolean
   className?: string
 }
 
@@ -232,6 +264,7 @@ export function CanvasConversationSurface({
   folderPickerOverride,
   checksOpenInDrawer = false,
   isActive = true,
+  retainQueueOnUnmount,
   className,
 }: CanvasConversationSurfaceProps) {
   const t = useTranslations("Canvas")
@@ -316,6 +349,16 @@ export function CanvasConversationSurface({
     )
   }, [contextKey, conversationId, effectiveConversationId, migrateConversation])
 
+  // Adopt a late-arriving database id on a draft surface (e.g. after a
+  // desktop/mobile layout remount while `createAskConversation` was in flight)
+  // without re-keying its runtime session.
+  useEffect(() => {
+    if (conversationId == null || effectiveConversationId === conversationId) {
+      return
+    }
+    setDbConversationId(effectiveConversationId, conversationId)
+  }, [conversationId, effectiveConversationId, setDbConversationId])
+
   // Drafts only (codeg#1179): a persisted conversation keeps no local mode
   // pick — its composer reads the connection's recorded pick, else the mode
   // the backend restored from the conversation's own stored selection.
@@ -364,11 +407,16 @@ export function CanvasConversationSurface({
     acpLoadError,
   } = useConversationDetail(effectiveConversationId)
 
-  const { externalId: runtimeExternalId } = useConversationRuntimeStore(
-    useShallow((s) => ({
-      externalId: s.byConversationId.get(effectiveConversationId)?.externalId,
-    }))
-  )
+  const { externalId: runtimeExternalId, syncState: runtimeSyncState } =
+    useConversationRuntimeStore(
+      useShallow((s) => {
+        const session = s.byConversationId.get(effectiveConversationId)
+        return {
+          externalId: session?.externalId,
+          syncState: session?.syncState ?? "idle",
+        }
+      })
+    )
   const externalId =
     detail?.summary.external_id ?? runtimeExternalId ?? undefined
 
@@ -447,6 +495,7 @@ export function CanvasConversationSurface({
     handleSetConfigOption,
     handleCancel,
     handleRespondPermission,
+    handleRespondPermissionAsync,
     admitting,
   } = useConnectionLifecycle({
     contextKey,
@@ -470,6 +519,39 @@ export function CanvasConversationSurface({
   })
   const connStatus = conn.status
   const connSessionId = conn.sessionId
+  const connStatusRef = useRef(connStatus)
+  useEffect(() => {
+    connStatusRef.current = connStatus
+  }, [connStatus])
+
+  // Surface-scoped queue: retain in memory across desktop/mobile layout
+  // remounts when the host stays open, without sharing `storageKey` or
+  // `retainKey` with a workspace tab for the same conversation id.
+  const messageQueue = useMessageQueue({
+    retainKey: surfaceQueueRetainKey(contextKey),
+    retainOnUnmount: retainQueueOnUnmount,
+  })
+  const {
+    queue: msgQueue,
+    enqueue: mqEnqueue,
+    requeueFront: mqRequeueFront,
+    getQueueLength: mqGetQueueLength,
+    dequeue: mqDequeue,
+    remove: mqRemove,
+    reorder: mqReorder,
+    moveToFront: mqMoveToFront,
+    updateItem: mqUpdateItem,
+    holdItem: mqHoldItem,
+    editingItemId: mqEditingItemId,
+    startEditing: mqStartEditing,
+    cancelEditing: mqCancelEditing,
+  } = messageQueue
+  const lastFlushBounceAtRef = useRef(0)
+  const [queueSteerInFlight, setQueueSteerInFlight] = useState(false)
+  const [resendsPending, setResendsPending] = useState(0)
+  const handleResendExchange = useCallback((pending: boolean) => {
+    setResendsPending((count) => Math.max(0, count + (pending ? 1 : -1)))
+  }, [])
 
   // A draft card can switch agents, and `connect()` tears the previous agent's
   // connection down only once the new pick gets past its preflight. Until then
@@ -506,6 +588,47 @@ export function CanvasConversationSurface({
     ? (getCachedSelectors(agentType)?.configOptions ?? null)
     : conn.configOptions
   const connectionCommands = connIsForOtherAgent ? null : conn.availableCommands
+  const connectionModes = useMemo(
+    () => effectiveModes?.available_modes ?? [],
+    [effectiveModes]
+  )
+  const connectionConfigOptions = useMemo(
+    () => effectiveConfigOptions ?? [],
+    [effectiveConfigOptions]
+  )
+  // A persisted conversation follows the backend's record of the composer's
+  // pending pick; a draft its local pick (codeg#1179).
+  const composerPick =
+    createdConversationId != null || conversationId != null
+      ? connIsForOtherAgent
+        ? null
+        : (conn.composerModeId ?? modeId)
+      : modeId
+  const selectedModeId = useMemo(() => {
+    if (connectionModes.length === 0) return null
+    if (
+      composerPick &&
+      connectionModes.some((mode) => mode.id === composerPick)
+    ) {
+      return composerPick
+    }
+    return effectiveModes?.current_mode_id ?? connectionModes[0]?.id ?? null
+  }, [effectiveModes, connectionModes, composerPick])
+  const selectedModeIdRef = useRef(selectedModeId)
+  useEffect(() => {
+    selectedModeIdRef.current = selectedModeId
+  }, [selectedModeId])
+  const connectionReady = isConnectionReady(
+    connStatus,
+    conn.connectedWorkingDir,
+    workingDir,
+    conn.agentType,
+    agentType
+  )
+  const connectionReadyRef = useRef(connectionReady)
+  useEffect(() => {
+    connectionReadyRef.current = connectionReady
+  }, [connectionReady])
 
   /**
    * Re-entry repair: let the database have the last word on a session this
@@ -678,28 +801,60 @@ export function CanvasConversationSurface({
   )
 
   const handleSend = useCallback(
-    (draft: PromptDraft, selectedModeIdArg?: string | null) => {
+    (
+      draft: PromptDraft,
+      selectedModeIdArg?: string | null,
+      opts?: {
+        fromQueueFlush?: boolean
+        promptHandle?: PromptHandle | null
+      }
+    ) => {
+      const fromQueueFlush = opts?.fromQueueFlush ?? false
+      // The composer cleared itself as the message left; a submit refused here
+      // goes back into it rather than vanishing. A dequeued flush item returns
+      // to the front of the queue instead so FIFO order is preserved.
+      const handBack = () =>
+        setComposerHandBacks((pending) => [
+          ...pending,
+          { handBack: draft.blocks },
+        ])
+      const returnUnsent = () => {
+        if (fromQueueFlush) {
+          if (opts?.promptHandle) {
+            mqRequeueFront(draft, selectedModeIdArg ?? null, {
+              promptHandle: opts.promptHandle,
+            })
+          } else {
+            mqRequeueFront(draft, selectedModeIdArg ?? null)
+          }
+          return
+        }
+        handBack()
+      }
+      // The composer already reads as not ready while the connection belongs
+      // to another agent; this catches a submit that races the switch.
+      if (connIsForOtherAgent) {
+        returnUnsent()
+        return
+      }
+      // Preserve FIFO: a direct send issued while the queue is non-empty joins
+      // the tail rather than racing ahead of queued items.
+      if (shouldQueueDirectSend(fromQueueFlush, mqGetQueueLength())) {
+        mqEnqueue(draft, selectedModeIdArg ?? null)
+        return
+      }
       // Bail BEFORE the optimistic turn exists. A second submit while the first
       // one is still minting the conversation row cannot be sent (there is no
       // row to send it against yet), and painting it into the transcript first
       // would leave the user looking at a message that was never delivered and
       // never rolled back.
       const alreadyPersisted = dbConversationIdRef.current != null
-      // The composer cleared itself as the message left; a submit refused here
-      // goes back into it rather than vanishing.
-      const handBack = () =>
-        setComposerHandBacks((pending) => [
-          ...pending,
-          { handBack: draft.blocks },
-        ])
-      if (!alreadyPersisted && (creatingRef.current || !draftTarget)) {
-        handBack()
+      if (!alreadyPersisted && !draftTarget) {
+        returnUnsent()
         return
       }
-      // The composer already reads as not ready while the connection belongs
-      // to another agent; this catches a submit that races the switch.
-      if (connIsForOtherAgent) {
-        handBack()
+      if (shouldRejectDuplicateCreate(alreadyPersisted, creatingRef.current)) {
+        returnUnsent()
         return
       }
 
@@ -723,11 +878,16 @@ export function CanvasConversationSurface({
       // typing indicator, with `awaiting_persist` pinned so no refetch clears
       // it either. Both calls ignore a turn that isn't there, so this is
       // unconditional rather than a guess about which one won.
-      const rollBack = () => {
-        removeOptimisticTurn(effectiveConversationId, optimisticTurn.id)
+      const rollBack = (alsoPromoted = false) => {
+        const removeOpts = alsoPromoted ? { alsoPromoted: true } : undefined
+        removeOptimisticTurn(
+          effectiveConversationId,
+          optimisticTurn.id,
+          removeOpts
+        )
         const persistedId = dbConversationIdRef.current
         if (persistedId != null && persistedId !== effectiveConversationId) {
-          removeOptimisticTurn(persistedId, optimisticTurn.id)
+          removeOptimisticTurn(persistedId, optimisticTurn.id, removeOpts)
         }
       }
       // Any other failure (network drop, timeout, 413, connection gone): the
@@ -742,29 +902,50 @@ export function CanvasConversationSurface({
         }
         handBack()
       }
-      // No connection to send on by the time the send reached it.
-      const onNotSent = onSendFailed
-      // No message queue on this surface, so a send the backend bounces (a
-      // turn already in flight) has nowhere to wait. The composer holds one
-      // written while the card can SEE the agent answering; what lands here is
-      // a turn it hadn't heard of yet — started from another surface, or its
-      // `prompting` still on the way. Rolling the message back used to be all
-      // that happened, and the composer had cleared itself when it went out, so
-      // it was simply gone, with no notice either. Hand it back instead.
-      const onTurnInProgress = () => {
+      // No connection to send on by the time the send reached it. Return
+      // queued flushes to the head of the queue so they send on reconnect.
+      const onNotSent = () => {
         rollBack()
-        handBack()
-        notify({
-          level: "info",
-          key: `held-while-responding:${contextKey}`,
-          title: tComposer("heldWhileResponding"),
-        })
+        returnUnsent()
+      }
+      // Backend rejected the send because a turn was already in flight (another
+      // co-controlling client, or a `prompting` status this surface hadn't
+      // observed yet). Roll back and queue FIFO so it auto-flushes once idle.
+      const onTurnInProgress = () => {
+        lastFlushBounceAtRef.current = Date.now()
+        rollBack()
+        const promptHandle = opts?.promptHandle
+        if (fromQueueFlush) {
+          if (promptHandle) {
+            mqRequeueFront(draft, selectedModeIdArg ?? null, { promptHandle })
+          } else {
+            mqRequeueFront(draft, selectedModeIdArg ?? null)
+          }
+        } else if (promptHandle) {
+          mqEnqueue(draft, selectedModeIdArg ?? null, { promptHandle })
+        } else {
+          mqEnqueue(draft, selectedModeIdArg ?? null)
+        }
+      }
+      // Busy bounce of a prompt an extension already admitted (plan §7.3):
+      // queue its handle and approved display copy rather than running hooks
+      // twice.
+      const onRerouted = (held: HeldPrompt) => {
+        lastFlushBounceAtRef.current = Date.now()
+        rollBack(true)
+        const queued = draftFromDisplayCopy(held.display)
+        const queueOpts = { promptHandle: held.handle }
+        if (fromQueueFlush) {
+          mqRequeueFront(queued, selectedModeIdArg ?? null, queueOpts)
+        } else {
+          mqEnqueue(queued, selectedModeIdArg ?? null, queueOpts)
+        }
       }
       // Refused by an extension, or stopped while the extensions admitted it
       // (plan §7.3): nothing went out, so the draft goes back into the
       // composer; only a refusal is told about.
       const onPromptDenied = (error: PromptDeniedError) => {
-        rollBack()
+        rollBack(true)
         setComposerHandBacks((pending) => [
           ...pending,
           { handBack: deniedDraftBlocks(error, draft.blocks) },
@@ -785,6 +966,8 @@ export function CanvasConversationSurface({
           folderId: boundFolderId ?? undefined,
           conversationId: persistedId,
           clientMessageId: optimisticTurn.id,
+          promptHandle: opts?.promptHandle ?? undefined,
+          onRerouted,
           onTurnInProgress,
           onSendFailed,
           onNotSent,
@@ -866,6 +1049,8 @@ export function CanvasConversationSurface({
             folderId: sendFolderId,
             conversationId: newId,
             clientMessageId: optimisticTurn.id,
+            promptHandle: opts?.promptHandle ?? undefined,
+            onRerouted,
             onTurnInProgress,
             onSendFailed,
             onNotSent,
@@ -906,6 +1091,9 @@ export function CanvasConversationSurface({
       draftTarget,
       effectiveConversationId,
       lifecycleSend,
+      mqEnqueue,
+      mqGetQueueLength,
+      mqRequeueFront,
       onConversationCreated,
       refreshConversations,
       removeOptimisticTurn,
@@ -914,9 +1102,267 @@ export function CanvasConversationSurface({
       setSyncState,
       sharedT,
       t,
-      tComposer,
       tExt,
       upsertFolder,
+    ]
+  )
+
+  const autoSendQueueRef = useRef<() => QueuedMessage | undefined>(mqDequeue)
+  useEffect(() => {
+    autoSendQueueRef.current = mqDequeue
+  }, [mqDequeue])
+  const handleSendRef = useRef(handleSend)
+  useEffect(() => {
+    handleSendRef.current = handleSend
+  }, [handleSend])
+
+  // Flush queued messages whenever the connection is ready and idle (declared
+  // after `completeTurn` so React promotes the finished turn first).
+  const queueHeadId = msgQueue[0]?.id ?? null
+  useEffect(() => {
+    if (!connectionReady) return
+    if (runtimeSyncState === "awaiting_persist") return
+    if (creating) return
+    if (queueSteerInFlight) return
+    if (resendsPending > 0) return
+    if (msgQueue.length === 0) return
+    const wait = flushRetryDelayMs(Date.now(), lastFlushBounceAtRef.current)
+    const timer = setTimeout(() => {
+      if (!connectionReadyRef.current || creatingRef.current) return
+      const next = autoSendQueueRef.current()
+      if (next) {
+        handleSendRef.current(
+          next.draft,
+          next.adoptSendTimeMode ? selectedModeIdRef.current : next.modeId,
+          { fromQueueFlush: true, promptHandle: next.promptHandle }
+        )
+      }
+    }, wait)
+    return () => clearTimeout(timer)
+  }, [
+    connectionReady,
+    runtimeSyncState,
+    creating,
+    queueSteerInFlight,
+    resendsPending,
+    msgQueue.length,
+    queueHeadId,
+  ])
+
+  const editingQueueDraftText = useMemo(() => {
+    if (!mqEditingItemId) return null
+    const item = msgQueue.find((m) => m.id === mqEditingItemId)
+    return item?.draft.displayText ?? null
+  }, [mqEditingItemId, msgQueue])
+
+  const editingQueueDraftBlocks = useMemo(() => {
+    if (!mqEditingItemId) return null
+    const item = msgQueue.find((m) => m.id === mqEditingItemId)
+    return item?.draft.blocks ?? null
+  }, [mqEditingItemId, msgQueue])
+
+  const handleComposerEnqueue = useCallback(
+    (
+      draft: PromptDraft,
+      modeIdArg?: string | null,
+      opts?: { promptHandle?: PromptHandle | null }
+    ) => {
+      if (opts?.promptHandle) {
+        mqEnqueue(draft, modeIdArg ?? null, { promptHandle: opts.promptHandle })
+      } else {
+        mqEnqueue(draft, modeIdArg ?? null)
+      }
+    },
+    [mqEnqueue]
+  )
+
+  const handleQueueEdit = useCallback(
+    (id: string) => {
+      mqStartEditing(id)
+    },
+    [mqStartEditing]
+  )
+
+  const handleQueueCancelEdit = useCallback(() => {
+    mqCancelEditing()
+  }, [mqCancelEditing])
+
+  const handleSaveQueueEdit = useCallback(
+    (draft: PromptDraft) => {
+      if (mqEditingItemId) {
+        mqUpdateItem(mqEditingItemId, draft)
+      }
+    },
+    [mqEditingItemId, mqUpdateItem]
+  )
+
+  const feedbackEnabled = useFeedbackEnabled()
+  const extensionsEnabled = useExtensionsEnabled()
+  const resendFeedbackAsPrompt = useCallback(
+    (resend: PromptReroute, blocks?: PromptInputBlock[]) => {
+      if (resend.handle) {
+        mqEnqueue(draftFromDisplayCopy(resend.display), selectedModeId, {
+          promptHandle: resend.handle,
+        })
+        return
+      }
+      const text = resend.display.text
+      mqEnqueue(
+        { blocks: blocks ?? [{ type: "text", text }], displayText: text },
+        selectedModeId
+      )
+    },
+    [mqEnqueue, selectedModeId]
+  )
+  const feedback = useSessionFeedback({
+    connectionId: connIsForOtherAgent ? null : (conn.connectionId ?? null),
+    connStatus: composerStatus,
+    enabled: feedbackEnabled,
+    steeredMessageIds: conn.steeredMessageIds,
+    onResendAsPrompt: resendFeedbackAsPrompt,
+    extensionsEnabled,
+    onResendExchange: handleResendExchange,
+  })
+  const feedbackSteer = feedback.steer
+  const handleSteer = useCallback(
+    async (text: string, blocks?: PromptInputBlock[]) => {
+      await feedbackSteer(text, blocks)
+    },
+    [feedbackSteer]
+  )
+
+  const handleRejectPermissionWithNote = useCallback(
+    async (requestId: string, optionId: string, message: string) => {
+      await handleRespondPermissionAsync(requestId, optionId)
+      const trimmed = message.trim()
+      if (!trimmed) return
+
+      const enqueueRejectionNote = (text: string, held?: HeldPrompt | null) => {
+        const mode = selectedModeIdRef.current
+        if (held) {
+          mqEnqueue(draftFromDisplayCopy(held.display), mode, {
+            promptHandle: held.handle,
+          })
+        } else {
+          mqEnqueue(
+            { blocks: [{ type: "text", text }], displayText: text },
+            mode
+          )
+        }
+        toast.info(tComposer("steerQueuedInstead"))
+      }
+
+      if (
+        feedback.featureEnabled &&
+        feedback.steerAvailable &&
+        feedback.channel === "native" &&
+        connStatusRef.current === "prompting" &&
+        trimmed.length <= 4000
+      ) {
+        try {
+          await feedbackSteer(trimmed)
+          return
+        } catch (err: unknown) {
+          if (err instanceof PromptDeniedError) {
+            if (!err.cancelled) {
+              toast.error(tExt("steerDenied"), { description: err.reason })
+            }
+            setComposerHandBacks((pending) => [
+              ...pending,
+              { handBack: [{ type: "text", text: trimmed }] },
+            ])
+            return
+          }
+          if (isNoActiveTurnRejection(err)) {
+            enqueueRejectionNote(trimmed, heldPromptOf(err))
+            return
+          }
+          enqueueRejectionNote(trimmed)
+          return
+        }
+      }
+
+      enqueueRejectionNote(trimmed)
+    },
+    [
+      handleRespondPermissionAsync,
+      mqEnqueue,
+      tComposer,
+      feedback.featureEnabled,
+      feedback.steerAvailable,
+      feedback.channel,
+      feedbackSteer,
+      tExt,
+    ]
+  )
+
+  const handleQueueSteer = useCallback(
+    async (id: string) => {
+      const item = msgQueue.find((m) => m.id === id)
+      if (!item) return
+      if (item.promptHandle) {
+        mqMoveToFront(id)
+        toast.info(tComposer("steerQueuedInstead"))
+        return
+      }
+      const payload = buildSteerPayload(item.draft)
+      if (!payload) return
+      setQueueSteerInFlight(true)
+      try {
+        const delivered = await deliverQueuedSteer(
+          () => feedbackSteer(payload.text, payload.blocks),
+          () => mqMoveToFront(id),
+          (held) =>
+            mqHoldItem(
+              id,
+              draftFromDisplayCopy(held.display),
+              held.handle,
+              item.draft
+            )
+        )
+        if (delivered) mqRemove(id)
+        else toast.info(tComposer("steerQueuedInstead"))
+      } catch (err: unknown) {
+        notify({
+          level: "error",
+          key: `steer-failed:${contextKey}`,
+          title: tComposer(
+            feedback.channel === "pull" ? "steerNoteFailed" : "steerFailed"
+          ),
+          description: toErrorMessage(err),
+        })
+      } finally {
+        setQueueSteerInFlight(false)
+      }
+    },
+    [
+      msgQueue,
+      feedbackSteer,
+      mqRemove,
+      feedback.channel,
+      contextKey,
+      tComposer,
+      mqMoveToFront,
+      mqHoldItem,
+    ]
+  )
+
+  const feedbackList = useMemo(
+    () =>
+      feedback.showList ? (
+        <FeedbackNotesDisplay
+          notes={feedback.notes}
+          expired={feedback.notesExpired}
+          onResend={feedback.resendNote}
+          onDismiss={feedback.dismissNote}
+        />
+      ) : null,
+    [
+      feedback.showList,
+      feedback.notes,
+      feedback.notesExpired,
+      feedback.resendNote,
+      feedback.dismissNote,
     ]
   )
 
@@ -1011,33 +1457,6 @@ export function CanvasConversationSurface({
     })
   }, [handleSend])
 
-  const connectionModes = useMemo(
-    () => effectiveModes?.available_modes ?? [],
-    [effectiveModes]
-  )
-  const connectionConfigOptions = useMemo(
-    () => effectiveConfigOptions ?? [],
-    [effectiveConfigOptions]
-  )
-  // A persisted conversation follows the backend's record of the composer's
-  // pending pick; a draft its local pick (codeg#1179).
-  const composerPick =
-    createdConversationId != null || conversationId != null
-      ? connIsForOtherAgent
-        ? null
-        : (conn.composerModeId ?? modeId)
-      : modeId
-  const selectedModeId = useMemo(() => {
-    if (connectionModes.length === 0) return null
-    if (
-      composerPick &&
-      connectionModes.some((mode) => mode.id === composerPick)
-    ) {
-      return composerPick
-    }
-    return effectiveModes?.current_mode_id ?? connectionModes[0]?.id ?? null
-  }, [effectiveModes, connectionModes, composerPick])
-
   // The initial message goes out under the same readiness rule the tab view's
   // queue flush uses: connected, to THIS agent, at THIS cwd — a connection still
   // settling onto either would take the message to the wrong place. A
@@ -1045,13 +1464,6 @@ export function CanvasConversationSurface({
   // it is never silently lost.
   const initialSendRef = useRef(initialSend)
   const initialSendDoneRef = useRef(false)
-  const connectionReady = isConnectionReady(
-    connStatus,
-    conn.connectedWorkingDir,
-    workingDir,
-    conn.agentType,
-    agentType
-  )
   useEffect(() => {
     const pending = initialSendRef.current
     if (!pending || initialSendDoneRef.current) return
@@ -1129,6 +1541,7 @@ export function CanvasConversationSurface({
           onCancel={handleCancel}
           admitting={admitting}
           onRespondPermission={handleRespondPermission}
+          onRejectPermissionWithNote={handleRejectPermissionWithNote}
           onAnswerQuestion={handleAnswerQuestion}
           onAnswerAskQuestion={handleAnswerAskQuestion}
           onAnswerPlanApproval={handleAnswerPlanApproval}
@@ -1148,6 +1561,35 @@ export function CanvasConversationSurface({
           injectContent={composerHandBacks[0] ?? null}
           onInjectConsumed={handleComposerHandBackConsumed}
           getSentHistory={getSentHistory}
+          feedbackList={feedbackList}
+          onAddFeedback={
+            feedback.featureEnabled ? feedback.openDialog : undefined
+          }
+          feedbackAddDisabled={!feedback.canSubmit}
+          queue={msgQueue}
+          onEnqueue={handleComposerEnqueue}
+          onQueueReorder={mqReorder}
+          onQueueEdit={handleQueueEdit}
+          onQueueDelete={mqRemove}
+          onQueueSteer={
+            feedback.featureEnabled &&
+            feedback.steerAvailable &&
+            composerStatus === "prompting"
+              ? handleQueueSteer
+              : undefined
+          }
+          editingItemId={mqEditingItemId}
+          editingDraftText={editingQueueDraftText}
+          editingDraftBlocks={editingQueueDraftBlocks}
+          isEditingQueueItem={mqEditingItemId != null}
+          onSaveQueueEdit={handleSaveQueueEdit}
+          onCancelQueueEdit={handleQueueCancelEdit}
+          onSteer={
+            feedback.featureEnabled && feedback.steerAvailable
+              ? handleSteer
+              : undefined
+          }
+          steerChannel={feedback.channel}
           // The card's own connection key doubles as its composer scope: the
           // context-usage ring and connection dot in the picker row read it as
           // a contextKey (they showed nothing at all while it was undefined).
@@ -1186,6 +1628,17 @@ export function CanvasConversationSurface({
             onSaveNoteSelection={onSaveSelectionAsNote}
             checksOpenInDrawer={checksOpenInDrawer}
             liveRuns={liveRuns}
+          />
+          <FeedbackDialog
+            open={feedback.dialogOpen}
+            onOpenChange={(open) => {
+              if (open) feedback.openDialog()
+              else feedback.closeDialog()
+            }}
+            onSubmit={feedback.submit}
+            submitting={feedback.submitting}
+            agentName={getAgentLabel(agentType)}
+            channel={feedback.channel}
           />
         </ConversationShell>
       </div>

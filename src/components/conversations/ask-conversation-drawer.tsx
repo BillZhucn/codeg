@@ -300,6 +300,12 @@ function AskDrawerBody({
     (creating: boolean) => setCreating(contextKey, creating),
     [contextKey, setCreating]
   )
+  const retainQueueOnUnmount = useCallback(
+    () =>
+      useAskConversationDrawerStore.getState().target?.contextKey ===
+      contextKey,
+    [contextKey]
+  )
   // A surface leaving mid-send (the user discarded it) must not leave the
   // drawer thinking a send is still in flight.
   useEffect(
@@ -404,6 +410,7 @@ function AskDrawerBody({
         folderPickerOverride={folderPickerOverride}
         checksOpenInDrawer
         isActive
+        retainQueueOnUnmount={retainQueueOnUnmount}
         className="min-h-0 flex-1"
       />
     </div>
