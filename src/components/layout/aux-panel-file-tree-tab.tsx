@@ -1331,6 +1331,7 @@ export function FileTreeTab() {
   const gitignoreCacheRef = useRef<
     Map<string, { content: string; matcher: ReturnType<typeof ignore> }>
   >(new Map())
+  const gitignoreCacheGenRef = useRef(0)
   const [gitignoreCacheVersion, setGitignoreCacheVersion] = useState(0)
   const filePathSetRef = useRef<Set<string>>(new Set())
   // Request generation for async dialog loaders: bumped on every folder switch so
@@ -1388,6 +1389,7 @@ export function FileTreeTab() {
     setDirVisibleLimit({})
     setLoadingDirs(new Set())
     gitignoreCacheRef.current.clear()
+    gitignoreCacheGenRef.current += 1
     lazyCacheGenRef.current += 1
     pendingRevealTargetRef.current = null
     lazyLoadedChildrenByPathRef.current.clear()
@@ -1552,11 +1554,14 @@ export function FileTreeTab() {
         (path) => path !== FILE_TREE_ROOT_PATH
       )
       lazyCacheGenRef.current += 1
+      const refreshGen = lazyCacheGenRef.current
       lazyLoadedChildrenByPathRef.current.clear()
       lazyLoadingDirPathsRef.current.clear()
       gitignoreCacheRef.current.clear()
+      gitignoreCacheGenRef.current += 1
       setGitignoreCacheVersion((v) => v + 1)
       await workspaceState.requestResync("manual_refresh")
+      if (refreshGen !== lazyCacheGenRef.current) return
       // Re-hydrate children for directories beyond WORKSPACE_TREE_MAX_DEPTH
       // that are still expanded — the backend snapshot does not include them.
       const loader = loadDirectoryChildrenRef.current
@@ -1595,6 +1600,7 @@ export function FileTreeTab() {
     lazyLoadedChildrenByPathRef.current.clear()
     lazyLoadingDirPathsRef.current.clear()
     gitignoreCacheRef.current.clear()
+    gitignoreCacheGenRef.current += 1
     setLoadingDirs(new Set())
     setGitignoreCacheVersion((v) => v + 1)
 
@@ -1798,6 +1804,7 @@ export function FileTreeTab() {
       }
 
       if (gitignoreInvalidated) {
+        gitignoreCacheGenRef.current += 1
         setGitignoreCacheVersion((v) => v + 1)
       }
       if (invalidated.size === 0) return
@@ -1820,6 +1827,7 @@ export function FileTreeTab() {
       ({ kind, changed_paths }) => {
         if (kind === "resync" || kind === "overflow") {
           gitignoreCacheRef.current.clear()
+          gitignoreCacheGenRef.current += 1
           setGitignoreCacheVersion((v) => v + 1)
         }
         if (!changed_paths || changed_paths.length === 0) return
@@ -1901,6 +1909,7 @@ export function FileTreeTab() {
     }
 
     let canceled = false
+    const cacheGen = gitignoreCacheGenRef.current
 
     const loadIgnoredPaths = async () => {
       const nextIgnoredPaths = new Set<string>()
@@ -1909,6 +1918,7 @@ export function FileTreeTab() {
       )
 
       for (const dirPath of sortedDirs) {
+        if (canceled || cacheGen !== gitignoreCacheGenRef.current) return
         if (hasIgnoredAncestor(dirPath, nextIgnoredPaths)) continue
 
         const children = dirChildrenByPath.get(dirPath)
@@ -1926,6 +1936,7 @@ export function FileTreeTab() {
               folder.path,
               gitignoreNode.path
             )
+            if (canceled || cacheGen !== gitignoreCacheGenRef.current) return
             cached = {
               content: result.content,
               matcher: ignore().add(result.content),
@@ -1966,7 +1977,7 @@ export function FileTreeTab() {
         }
       }
 
-      if (!canceled) {
+      if (!canceled && cacheGen === gitignoreCacheGenRef.current) {
         setGitignoreIgnoredPaths((prev) =>
           sameStringSet(prev, nextIgnoredPaths) ? prev : nextIgnoredPaths
         )

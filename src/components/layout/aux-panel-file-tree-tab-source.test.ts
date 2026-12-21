@@ -421,4 +421,10 @@ describe("aux file tree invalidates descendants and keeps pagination keyboard-ac
     const uses = auxSource.match(/<FileTreeShowMoreRow\b/g) ?? []
     expect(uses).toHaveLength(2)
   })
+
+  it("guards async gitignore cache writes against stale folder/invalidation generations", () => {
+    expect(auxSource).toMatch(
+      /await readFilePreview\([\s\S]{0,160}canceled \|\| cacheGen !== gitignoreCacheGenRef\.current[\s\S]{0,200}gitignoreCacheRef\.current\.set\(/
+    )
+  })
 })
