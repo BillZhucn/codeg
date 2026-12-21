@@ -10,13 +10,21 @@ import type { FileTreeNode } from "@/lib/types"
  * isolation from the (large, stateful) panel component that applies the intent.
  */
 
+export const SHOW_MORE_ROW_PATH_PREFIX = "__show_more__:"
+
+export function showMoreRowPath(dirPath: string): string {
+  return `${SHOW_MORE_ROW_PATH_PREFIX}${dirPath}`
+}
+
 export interface VisibleTreeRow {
   path: string
-  kind: "file" | "dir"
+  kind: "file" | "dir" | "show-more"
   /** The parent row's path, or `null` for the synthetic root row. */
   parentPath: string | null
   /** Directories only: whether currently expanded. Always `false` for files. */
   isExpanded: boolean
+  /** Pagination rows only: directory whose visible limit should expand. */
+  dirPath?: string
 }
 
 /**
@@ -47,7 +55,8 @@ export function buildVisibleTreeRows(
   }
 
   const walk = (items: readonly FileTreeNode[], parentPath: string) => {
-    for (const item of sliceFor(items, parentPath)) {
+    const visible = sliceFor(items, parentPath)
+    for (const item of visible) {
       if (item.kind === "file") {
         rows.push({
           path: item.path,
@@ -66,6 +75,15 @@ export function buildVisibleTreeRows(
       })
       if (expanded) walk(item.children, item.path)
     }
+    if (items.length > visible.length) {
+      rows.push({
+        path: showMoreRowPath(parentPath),
+        kind: "show-more",
+        parentPath,
+        isExpanded: false,
+        dirPath: parentPath,
+      })
+    }
   }
 
   // Top-level nodes are children of the root row, so they only show when the
@@ -80,6 +98,7 @@ export type TreeKeyboardActionKind =
   | "collapse"
   | "toggle"
   | "open"
+  | "show-more"
   | "noop"
 
 export interface TreeKeyboardAction {
@@ -157,6 +176,12 @@ export function resolveTreeKeyboardAction(
     case "Enter":
     case " ": {
       if (!current) return NOOP
+      if (current.kind === "show-more") {
+        return {
+          kind: "show-more",
+          path: current.dirPath ?? current.parentPath ?? "",
+        }
+      }
       if (current.kind === "file") return { kind: "open", path: current.path }
       return { kind: "toggle", path: current.path }
     }

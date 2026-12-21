@@ -75,10 +75,12 @@ import {
   FileTree,
   FileTreeFolder,
   FileTreeFile,
+  FileTreeShowMoreRow,
 } from "@/components/ai-elements/file-tree"
 import {
   buildVisibleTreeRows,
   resolveTreeKeyboardAction,
+  showMoreRowPath,
 } from "@/lib/file-tree-keyboard"
 import { Button } from "@/components/ui/button"
 import {
@@ -1069,16 +1071,15 @@ const RenderNode = memo(function RenderNode({
                       />
                     ))}
                     {remaining > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => onShowMoreDir(node.path)}
-                        className="flex w-full items-center py-1 pr-2 text-left text-2xs text-muted-foreground hover:bg-muted/60 hover:text-foreground"
-                        style={{ paddingLeft: `${(depth + 1) * 14 + 20}px` }}
+                      <FileTreeShowMoreRow
+                        path={showMoreRowPath(node.path)}
+                        depth={depth + 1}
+                        onActivate={() => onShowMoreDir(node.path)}
                       >
                         {tGitChanges("showRemainingItems", {
                           count: remaining,
                         })}
-                      </button>
+                      </FileTreeShowMoreRow>
                     )}
                   </>
                 )
@@ -1751,15 +1752,32 @@ export function FileTreeTab() {
       for (const changed of paths) {
         const normalized = normalizeComparePath(changed)
         if (!normalized) continue
+        const descendantPrefix = `${normalized}/`
         if (normalized === ".gitignore" || normalized.endsWith("/.gitignore")) {
           gitignoreCacheRef.current.delete(normalized)
           gitignoreInvalidated = true
+        } else {
+          for (const cachedGitignore of Array.from(
+            gitignoreCacheRef.current.keys()
+          )) {
+            if (cachedGitignore.startsWith(descendantPrefix)) {
+              gitignoreCacheRef.current.delete(cachedGitignore)
+              gitignoreInvalidated = true
+            }
+          }
         }
         // When the changed path is itself a cached directory (FS events
         // that report the directory directly, e.g. a rename or a dir-level
-        // notification), its own entry is stale — invalidate it.
+        // notification), its own entry is stale — invalidate it and any
+        // cached descendants (e.g. when a heavy-dir burst collapses to the
+        // directory root).
         if (cache.has(normalized)) {
           invalidated.add(normalized)
+        }
+        for (const cachedPath of cache.keys()) {
+          if (cachedPath.startsWith(descendantPrefix)) {
+            invalidated.add(cachedPath)
+          }
         }
         // Independently of the above, walk up to the nearest cached
         // ancestor: the ancestor's children listing may also be stale
@@ -2119,6 +2137,20 @@ export function FileTreeTab() {
           focusTreeRow(action.path)
           void openFilePreview(action.path)
           break
+        case "show-more": {
+          const prevLimit =
+            dirVisibleLimit[action.path] ?? FILE_TREE_DIR_PAGE_SIZE
+          handleShowMoreDir(action.path)
+          const children =
+            action.path === FILE_TREE_ROOT_PATH
+              ? nodes
+              : findDirectoryChildren(nodes, action.path)
+          const firstRevealed = children?.[prevLimit]
+          if (firstRevealed) {
+            setFocusedTreePath(firstRevealed.path)
+          }
+          break
+        }
         case "noop":
           break
       }
@@ -2131,6 +2163,9 @@ export function FileTreeTab() {
       collapseTreePath,
       toggleTreePath,
       openFilePreview,
+      dirVisibleLimit,
+      handleShowMoreDir,
+      nodes,
     ]
   )
 
@@ -3294,18 +3329,17 @@ export function FileTreeTab() {
                           />
                         ))}
                         {remainingRootCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
+                          <FileTreeShowMoreRow
+                            path={showMoreRowPath(FILE_TREE_ROOT_PATH)}
+                            depth={1}
+                            onActivate={() =>
                               handleShowMoreDir(FILE_TREE_ROOT_PATH)
                             }
-                            className="flex w-full items-center py-1 pr-2 text-left text-2xs text-muted-foreground hover:bg-muted/60 hover:text-foreground"
-                            style={{ paddingLeft: "34px" }}
                           >
                             {tGitChanges("showRemainingItems", {
                               count: remainingRootCount,
                             })}
-                          </button>
+                          </FileTreeShowMoreRow>
                         )}
                       </RootDropFolder>
                     </ContextMenuTrigger>

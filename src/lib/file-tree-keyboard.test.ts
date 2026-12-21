@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import {
   buildVisibleTreeRows,
   resolveTreeKeyboardAction,
+  showMoreRowPath,
   type VisibleTreeRow,
 } from "@/lib/file-tree-keyboard"
 import type { FileTreeNode } from "@/lib/types"
@@ -249,5 +250,109 @@ describe("resolveTreeKeyboardAction — activation & unhandled keys", () => {
 
   it("returns null when there are no rows", () => {
     expect(resolveTreeKeyboardAction("ArrowDown", [], undefined)).toBeNull()
+  })
+})
+
+describe("pagination show-more rows", () => {
+  const paginatedTree: FileTreeNode[] = [
+    {
+      kind: "dir",
+      name: "big",
+      path: "big",
+      children: [
+        { kind: "file", name: "1.ts", path: "big/1.ts" },
+        { kind: "file", name: "2.ts", path: "big/2.ts" },
+        { kind: "file", name: "3.ts", path: "big/3.ts" },
+      ],
+    },
+    { kind: "file", name: "extra.ts", path: "extra.ts" },
+  ]
+
+  it("emits show-more rows for paginated root and subdirectories", () => {
+    const r = buildVisibleTreeRows(
+      paginatedTree,
+      new Set([ROOT, "big"]),
+      ROOT,
+      undefined,
+      1
+    )
+    expect(paths(r)).toEqual([
+      ROOT,
+      "big",
+      "big/1.ts",
+      showMoreRowPath("big"),
+      showMoreRowPath(ROOT),
+    ])
+    expect(r[3]).toMatchObject({
+      kind: "show-more",
+      parentPath: "big",
+      dirPath: "big",
+      isExpanded: false,
+    })
+    expect(r[4]).toMatchObject({
+      kind: "show-more",
+      parentPath: ROOT,
+      dirPath: ROOT,
+      isExpanded: false,
+    })
+  })
+
+  it("omits show-more rows once dirVisibleLimit covers all children", () => {
+    const r = buildVisibleTreeRows(
+      paginatedTree,
+      new Set([ROOT, "big"]),
+      ROOT,
+      { big: 3, [ROOT]: 2 },
+      1
+    )
+    expect(paths(r)).toEqual([
+      ROOT,
+      "big",
+      "big/1.ts",
+      "big/2.ts",
+      "big/3.ts",
+      "extra.ts",
+    ])
+  })
+
+  it("navigates and activates show-more rows via keyboard", () => {
+    const r = buildVisibleTreeRows(
+      paginatedTree,
+      new Set([ROOT, "big"]),
+      ROOT,
+      undefined,
+      1
+    )
+    const subMore = showMoreRowPath("big")
+    const rootMore = showMoreRowPath(ROOT)
+
+    expect(resolveTreeKeyboardAction("ArrowDown", r, "big/1.ts")).toEqual({
+      kind: "focus",
+      path: subMore,
+    })
+    expect(resolveTreeKeyboardAction("ArrowUp", r, rootMore)).toEqual({
+      kind: "focus",
+      path: subMore,
+    })
+    expect(resolveTreeKeyboardAction("End", r, ROOT)).toEqual({
+      kind: "focus",
+      path: rootMore,
+    })
+    expect(resolveTreeKeyboardAction("ArrowRight", r, subMore)).toEqual({
+      kind: "noop",
+      path: "",
+    })
+    expect(resolveTreeKeyboardAction("ArrowLeft", r, subMore)).toEqual({
+      kind: "focus",
+      path: "big",
+    })
+    expect(resolveTreeKeyboardAction("Enter", r, subMore)).toEqual({
+      kind: "show-more",
+      path: "big",
+    })
+    expect(resolveTreeKeyboardAction(" ", r, rootMore)).toEqual({
+      kind: "show-more",
+      path: ROOT,
+    })
   })
 })
