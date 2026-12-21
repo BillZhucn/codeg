@@ -15,6 +15,7 @@ import { createPortal } from "react-dom"
 
 import { isImeCompositionKey } from "@/lib/ime-composition"
 import { MENTION_TAB_KINDS } from "@/lib/mention-panel-prefs"
+import { excerptParts, stripExcerptMarkers } from "@/lib/search-excerpt"
 import { cn } from "@/lib/utils"
 
 import { ReferenceIcon } from "../badges/reference-badge"
@@ -663,7 +664,9 @@ export const SuggestionPopup = forwardRef<
                       // left-align would pin the grown detail's text to the far
                       // edge of its box — the very void this row layout removes,
                       // mirrored.
-                      "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-start text-sm",
+                      item.excerpt
+                        ? "flex w-full flex-col items-stretch gap-0.5 rounded-md px-2 py-1.5 text-start text-sm"
+                        : "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-start text-sm",
                       active
                         ? "bg-accent text-accent-foreground"
                         : "hover:bg-accent/50"
@@ -675,30 +678,74 @@ export const SuggestionPopup = forwardRef<
                     }}
                     onMouseEnter={() => selectIndex(index)}
                   >
-                    <ReferenceIcon data={item.reference} variant="option" />
-                    {/* Label at its content width (shrinking + truncating only
-                        when the row is too narrow), detail packed right after
-                        it. The panel is as wide as the composer, so a stretched
-                        label used to shove the detail against the far edge —
-                        and a hard cap on the detail truncated it there even
-                        with hundreds of spare pixels beside it. The detail now
-                        takes the slack instead; its basis floor keeps it
-                        readable next to a long label rather than shrinking it
-                        away to nothing. Same reading order as the `/` panel's
-                        skill rows. */}
-                    <span
-                      className="min-w-0 truncate"
-                      title={item.reference.label || item.reference.id}
-                    >
-                      {item.reference.label || item.reference.id}
-                    </span>
-                    {item.detail && (
-                      <span
-                        className="min-w-0 grow basis-24 truncate text-xs text-muted-foreground"
-                        title={item.detail}
-                      >
-                        {item.detail}
-                      </span>
+                    {item.excerpt ? (
+                      <>
+                        <div className="flex w-full min-w-0 items-center gap-2">
+                          <ReferenceIcon
+                            data={item.reference}
+                            variant="option"
+                          />
+                          <span
+                            className="min-w-0 truncate"
+                            title={item.reference.label || item.reference.id}
+                          >
+                            {item.reference.label || item.reference.id}
+                          </span>
+                          {item.detail && (
+                            <span
+                              className="min-w-0 grow basis-24 truncate text-xs text-muted-foreground"
+                              title={item.detail}
+                            >
+                              {item.detail}
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          className="truncate ps-6 text-xs text-muted-foreground"
+                          title={stripExcerptMarkers(item.excerpt)}
+                        >
+                          {excerptParts(item.excerpt).map((part, partIdx) =>
+                            part.mark ? (
+                              <mark
+                                key={partIdx}
+                                className="rounded-xs bg-amber-500/20 px-0.5 text-foreground"
+                              >
+                                {part.text}
+                              </mark>
+                            ) : (
+                              <span key={partIdx}>{part.text}</span>
+                            )
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <ReferenceIcon data={item.reference} variant="option" />
+                        {/* Label at its content width (shrinking + truncating only
+                            when the row is too narrow), detail packed right after
+                            it. The panel is as wide as the composer, so a stretched
+                            label used to shove the detail against the far edge —
+                            and a hard cap on the detail truncated it there even
+                            with hundreds of spare pixels beside it. The detail now
+                            takes the slack instead; its basis floor keeps it
+                            readable next to a long label rather than shrinking it
+                            away to nothing. Same reading order as the `/` panel's
+                            skill rows. */}
+                        <span
+                          className="min-w-0 truncate"
+                          title={item.reference.label || item.reference.id}
+                        >
+                          {item.reference.label || item.reference.id}
+                        </span>
+                        {item.detail && (
+                          <span
+                            className="min-w-0 grow basis-24 truncate text-xs text-muted-foreground"
+                            title={item.detail}
+                          >
+                            {item.detail}
+                          </span>
+                        )}
+                      </>
                     )}
                   </button>
                 )

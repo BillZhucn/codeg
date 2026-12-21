@@ -1060,4 +1060,53 @@ describe("SuggestionPopup with a chosen tab order", () => {
       "Commits",
     ])
   })
+
+  it("renders a highlighted excerpt second line only when an item carries excerpt", async () => {
+    const excerptSearch: ReferenceSearch = () => [
+      {
+        kind: "session",
+        label: "Sessions",
+        items: [
+          {
+            reference: {
+              refType: "session",
+              id: "1",
+              label: "Title Hit",
+              uri: "codeg://session/1",
+              meta: null,
+            },
+            detail: "main",
+          },
+          {
+            reference: {
+              refType: "session",
+              id: "2",
+              label: "Body Hit",
+              uri: "codeg://session/2",
+              meta: null,
+            },
+            detail: "↳ Parent",
+            excerpt: "found \u0002needle\u0003 here",
+          },
+        ],
+      },
+    ]
+    render(
+      <SuggestionPopup
+        ref={createRef<SuggestionPopupHandle>()}
+        state={state}
+        search={excerptSearch}
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+        tabs={["session"]}
+      />
+    )
+    const bodyOption = await screen.findByRole("option", { name: /Body Hit/ })
+    const mark = bodyOption.querySelector("mark")
+    expect(mark).not.toBeNull()
+    expect(mark?.textContent).toBe("needle")
+
+    const titleOption = screen.getByRole("option", { name: /Title Hit/ })
+    expect(titleOption.querySelector("mark")).toBeNull()
+  })
 })

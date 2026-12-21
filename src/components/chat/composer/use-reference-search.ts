@@ -4,9 +4,17 @@ import { useCallback, useEffect, useLayoutEffect, useRef } from "react"
 
 import { useAcpAgents } from "@/hooks/use-acp-agents"
 import type { FlatFileEntry } from "@/hooks/use-file-tree"
-import { gitLog, listAllConversations, searchWorkspaceFiles } from "@/lib/api"
+import {
+  gitLog,
+  listAllConversations,
+  searchConversationContents,
+  searchWorkspaceFiles,
+} from "@/lib/api"
+import { formatConversationTitle } from "@/lib/conversation-title"
+import { shouldSearchConversationContent } from "@/lib/search-excerpt"
 import type {
   AcpAgentInfo,
+  ConversationContentSearchHit,
   DbConversationSummary,
   GitLogEntry,
   RosterEntry,
@@ -40,6 +48,8 @@ const useIsomorphicLayoutEffect =
 const MAX_PER_GROUP = 50
 /** How many commits the git-log group pulls (client-filtered down from here). */
 const GIT_LOG_LIMIT = 100
+/** Extra debounce before issuing on-demand session content search. */
+const CONTENT_SEARCH_DELAY_MS = 150
 const EMPTY_SESSIONS: Promise<DbConversationSummary[]> = Promise.resolve([])
 const EMPTY_COMMITS: Promise<GitLogEntry[]> = Promise.resolve([])
 const NO_ASSISTANTS: RosterEntry[] = []
@@ -88,6 +98,10 @@ export interface ReferenceSearchSources {
    *  assistant one. */
   assistantAgents?: AcpAgentInfo[]
   sessions: DbConversationSummary[]
+  /** Optional content-search hits appended after title matches. */
+  sessionContentHits?: readonly ConversationContentSearchHit[]
+  /** True when the backend capped or timed out the content search. */
+  sessionContentTruncated?: boolean
   commits: GitLogEntry[]
   /** Repo identity for commit URIs; null disables the commit group. */
   repoKey: string | null
@@ -199,9 +213,42 @@ export function buildReferenceGroups(
     .filter((item) => suggestionMatches(item, q))
   const assistantItems = assistantMatches.slice(0, MAX_PER_GROUP)
 
-  const sessionMatches = sources.sessions
-    .map(sessionToSuggestion)
+  const parentTitleById = new Map<number, string>()
+  for (const session of sources.sessions) {
+    const title = formatConversationTitle(session.title).trim()
+    if (title) parentTitleById.set(session.id, title)
+  }
+
+  const titleMatches = sources.sessions
+    .map((session) =>
+      sessionToSuggestion(session, {
+        parentTitle:
+          session.parent_id != null
+            ? (parentTitleById.get(session.parent_id) ?? null)
+            : null,
+      })
+    )
     .filter((item) => suggestionMatches(item, q))
+
+  const titleMatchedIds = new Set(titleMatches.map((item) => item.reference.id))
+  const contentMatches: SuggestionItem[] = []
+  for (const hit of sources.sessionContentHits ?? []) {
+    const id = String(hit.conversation.id)
+    if (titleMatchedIds.has(id)) continue
+    titleMatchedIds.add(id)
+    const fallbackParent =
+      hit.conversation.parent_id != null
+        ? (parentTitleById.get(hit.conversation.parent_id) ?? null)
+        : null
+    contentMatches.push(
+      sessionToSuggestion(hit.conversation, {
+        parentTitle: hit.parent_title ?? fallbackParent,
+        excerpt: hit.excerpt,
+      })
+    )
+  }
+
+  const sessionMatches = [...titleMatches, ...contentMatches]
   const sessionItems = sessionMatches.slice(0, MAX_PER_GROUP)
 
   const commitItems: SuggestionItem[] = []
@@ -242,7 +289,9 @@ export function buildReferenceGroups(
       kind: "session",
       label: labels.session,
       items: sessionItems,
-      truncated: sessionMatches.length > MAX_PER_GROUP,
+      truncated:
+        sessionMatches.length > MAX_PER_GROUP ||
+        Boolean(sources.sessionContentTruncated),
     },
     {
       kind: "commit",
@@ -429,10 +478,12 @@ export function useReferenceSearch({
         if (sessionsEntry?.key !== sessionsKey) {
           const created: NonNullable<typeof sessionsRef.current> = {
             key: sessionsKey,
-            promise: listAllConversations().catch(() => {
-              if (sessionsRef.current === created) sessionsRef.current = null
-              return [] as DbConversationSummary[]
-            }),
+            promise: listAllConversations({ include_children: true }).catch(
+              () => {
+                if (sessionsRef.current === created) sessionsRef.current = null
+                return [] as DbConversationSummary[]
+              }
+            ),
           }
           sessionsRef.current = created
           sessionsEntry = created
@@ -467,6 +518,8 @@ export function useReferenceSearch({
 
       let files: FlatFileEntry[] = []
       let sessions: DbConversationSummary[] = []
+      let sessionContentHits: ConversationContentSearchHit[] = []
+      let sessionContentTruncated = false
       let commits: GitLogEntry[] = []
       const current = () =>
         !signal?.aborted &&
@@ -487,6 +540,8 @@ export function useReferenceSearch({
             primaryAssistantName: primaryNameRef.current,
             assistantAgents: wants("assistant") ? agentsRef.current : [],
             sessions,
+            sessionContentHits,
+            sessionContentTruncated,
             commits,
             repoKey: path,
           },
@@ -497,6 +552,68 @@ export function useReferenceSearch({
       const publish = () => {
         if (current()) onUpdate?.(groups())
       }
+      // Title matches publish first (zero extra latency); content search only
+      // runs when the query warrants it and title matches leave room below the
+      // per-group cap.
+      const sessionFlowPromise = sessionsPromise.then(async (value) => {
+        sessions = value
+        pendingKinds.delete("session")
+        publish()
+        if (!wants("session") || !shouldSearchConversationContent(query)) {
+          return
+        }
+        if (!current()) return
+        const titleMatchedNumericIds =
+          buildReferenceGroups(
+            query,
+            {
+              files: [],
+              workspaceRoot: null,
+              agents: [],
+              assistants: [],
+              sessions,
+              commits: [],
+              repoKey: null,
+            },
+            labelsRef.current ?? DEFAULT_GROUP_LABELS
+          )
+            .find((g) => g.kind === "session")
+            ?.items.map((item) => Number(item.reference.id))
+            .filter((id) => Number.isSafeInteger(id) && id > 0) ?? []
+        const remaining = MAX_PER_GROUP - titleMatchedNumericIds.length
+        if (remaining <= 0) return
+
+        const waited = await new Promise<boolean>((resolve) => {
+          if (abort.signal.aborted) {
+            resolve(false)
+            return
+          }
+          const timer = setTimeout(() => {
+            abort.signal.removeEventListener("abort", onCancel)
+            resolve(true)
+          }, CONTENT_SEARCH_DELAY_MS)
+          const onCancel = () => {
+            clearTimeout(timer)
+            resolve(false)
+          }
+          abort.signal.addEventListener("abort", onCancel, { once: true })
+        })
+        if (!waited || !current()) return
+        try {
+          const result = await searchConversationContents({
+            query: query.trim(),
+            include_children: true,
+            exclude_conversation_ids: titleMatchedNumericIds,
+            limit: remaining,
+          })
+          if (!current()) return
+          sessionContentHits = result.hits
+          sessionContentTruncated = result.truncated
+          publish()
+        } catch {
+          // Content search is best-effort; keep instant title matches intact.
+        }
+      })
       // Loaded agents/assistants are useful immediately, even if native file
       // discovery takes a minute. Each lazy source then publishes independently.
       publish()
@@ -507,11 +624,7 @@ export function useReferenceSearch({
             pendingKinds.delete("file")
             publish()
           }),
-          sessionsPromise.then((value) => {
-            sessions = value
-            pendingKinds.delete("session")
-            publish()
-          }),
+          sessionFlowPromise,
           commitsPromise.then((value) => {
             commits = value
             pendingKinds.delete("commit")

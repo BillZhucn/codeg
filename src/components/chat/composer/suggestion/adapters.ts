@@ -120,7 +120,11 @@ export function assistantToSuggestion(
  * badge shows a neutral conversation glyph, not the agent icon.
  */
 export function sessionToSuggestion(
-  conversation: DbConversationSummary
+  conversation: DbConversationSummary,
+  options?: {
+    parentTitle?: string | null
+    excerpt?: string | null
+  }
 ): SuggestionItem {
   // Fold any inline reference badges in the title (`[name](file://…)`, …) down
   // to their bracket text, so the panel row and the inserted session badge read
@@ -130,6 +134,20 @@ export function sessionToSuggestion(
   const label =
     formatConversationTitle(conversation.title).trim() || `#${conversation.id}`
   const uri = `codeg://session/${conversation.id}`
+  const parentTitle = options?.parentTitle
+    ? formatConversationTitle(options.parentTitle).trim()
+    : ""
+  const detailParts: string[] = []
+  if (conversation.parent_id != null) {
+    detailParts.push(
+      parentTitle ? `↳ ${parentTitle}` : `↳ #${conversation.parent_id}`
+    )
+  }
+  const tail = conversation.git_branch || conversation.status
+  if (tail) detailParts.push(tail)
+  const keywordParts = [label, `#${conversation.id}`, conversation.agent_type]
+  if (parentTitle) keywordParts.push(parentTitle)
+  if (conversation.kind) keywordParts.push(conversation.kind)
   return {
     reference: {
       refType: "session",
@@ -142,8 +160,9 @@ export function sessionToSuggestion(
         branch: conversation.git_branch,
       },
     },
-    detail: conversation.git_branch || conversation.status,
-    keywords: `${label} ${conversation.agent_type}`,
+    detail: detailParts.length > 0 ? detailParts.join(" · ") : null,
+    excerpt: options?.excerpt ?? null,
+    keywords: keywordParts.join(" "),
   }
 }
 

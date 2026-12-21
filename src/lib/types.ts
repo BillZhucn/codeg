@@ -675,6 +675,21 @@ export interface DbConversationSummary {
   tag_ids?: number[]
 }
 
+/** One conversation matched by `search_conversation_contents`. */
+export interface ConversationContentSearchHit {
+  conversation: DbConversationSummary
+  excerpt: string
+  role: "user" | "assistant" | string
+  match_count: number
+  parent_title: string | null
+}
+
+/** Response returned by `search_conversation_contents`. */
+export interface ConversationContentSearchResult {
+  hits: ConversationContentSearchHit[]
+  truncated: boolean
+}
+
 /** Payload for the global `conversation://changed` side-channel that keeps
  *  every client's sidebar list/status in sync across desktop + browsers.
  *  Mirrors the Rust `ConversationChange` enum (serde `tag = "kind"`). */

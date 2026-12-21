@@ -20,6 +20,7 @@
 import { useContext, useId, useMemo, useState } from "react"
 import { useTranslations } from "next-intl"
 import {
+  ArrowUpRight,
   BookOpen,
   CalendarClock,
   Check,
@@ -186,6 +187,7 @@ export function CodegMcpToolCard({
         : null,
     [tool, model.targetSession]
   )
+  const showSendTargetLink = openSession !== null && targetSessionId !== null
   const targetSessionRef = useMemo<ReferenceAttrs | null>(() => {
     if (targetSessionId == null) return null
     return {
@@ -341,6 +343,62 @@ export function CodegMcpToolCard({
     </>
   )
 
+  const sendTargetButton = showSendTargetLink ? (
+    <button
+      type="button"
+      data-session-link={targetSessionId}
+      title={t("openSessionTarget", { session: `#${targetSessionId}` })}
+      aria-label={t("openSessionTarget", {
+        session: `#${targetSessionId}`,
+      })}
+      onClick={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        openSession(targetSessionId)
+      }}
+      className={cn(
+        "inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-sm border border-border/70 bg-muted/40 px-1.5 py-0.5 text-3xs font-medium leading-none text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        !timeline && "me-2"
+      )}
+    >
+      <span className="tabular-nums">{`#${targetSessionId}`}</span>
+      <ArrowUpRight className="h-3 w-3 shrink-0" aria-hidden />
+    </button>
+  ) : null
+
+  const headerPrimary = expandable ? (
+    <button
+      type="button"
+      onClick={() => setExpanded((v) => !v)}
+      aria-expanded={expanded}
+      // Only reference the panel while it is mounted — it is kept out of the
+      // collapsed tree so the Markdown / session preview renderer isn't
+      // paid for unopened rows.
+      aria-controls={expanded ? panelId : undefined}
+      className={cn(
+        "flex text-start",
+        showSendTargetLink ? "min-w-0 flex-1" : "w-full",
+        timeline
+          ? "activity-row-toggle group/row min-w-0 cursor-pointer items-start rounded-sm py-0.5 text-sm leading-6 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          : "cursor-pointer items-center gap-2 px-3 py-2 transition-colors hover:bg-muted/50"
+      )}
+    >
+      {row}
+    </button>
+  ) : (
+    <div
+      className={cn(
+        "flex",
+        showSendTargetLink ? "min-w-0 flex-1" : "w-full",
+        timeline
+          ? "min-w-0 items-start py-0.5 text-sm leading-6"
+          : "items-center gap-2 px-3 py-2"
+      )}
+    >
+      {row}
+    </div>
+  )
+
   return (
     <div
       data-testid="codeg-mcp-tool-card"
@@ -354,35 +412,18 @@ export function CodegMcpToolCard({
             : "border-border bg-card")
       )}
     >
-      {expandable ? (
-        <button
-          type="button"
-          onClick={() => setExpanded((v) => !v)}
-          aria-expanded={expanded}
-          // Only reference the panel while it is mounted — it is kept out of the
-          // collapsed tree so the Markdown / session preview renderer isn't
-          // paid for unopened rows.
-          aria-controls={expanded ? panelId : undefined}
-          className={cn(
-            "flex w-full text-start",
-            timeline
-              ? "activity-row-toggle group/row min-w-0 cursor-pointer items-start rounded-sm py-0.5 text-sm leading-6 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              : "cursor-pointer items-center gap-2 px-3 py-2 transition-colors hover:bg-muted/50"
-          )}
-        >
-          {row}
-        </button>
-      ) : (
+      {showSendTargetLink ? (
         <div
           className={cn(
-            "flex w-full",
-            timeline
-              ? "min-w-0 items-start py-0.5 text-sm leading-6"
-              : "items-center gap-2 px-3 py-2"
+            "flex w-full min-w-0",
+            timeline ? "items-center gap-1.5" : "items-center"
           )}
         >
-          {row}
+          {headerPrimary}
+          {sendTargetButton}
         </div>
+      ) : (
+        headerPrimary
       )}
       {expandable && expanded && (
         <div

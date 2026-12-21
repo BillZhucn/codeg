@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react"
 import { formatDistanceToNow } from "date-fns"
 import { enUS, zhCN, zhTW } from "date-fns/locale"
-import { File, Folder } from "lucide-react"
+import { File, Folder, Loader2 } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 import { useAuxPanelContext } from "@/contexts/aux-panel-context"
 import { useActiveFolder } from "@/contexts/active-folder-context"
@@ -11,9 +11,15 @@ import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useTabActions } from "@/contexts/tab-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useWorkspaceActions } from "@/contexts/workspace-context"
-import { listAllConversations } from "@/lib/api"
+import { listAllConversations, searchConversationContents } from "@/lib/api"
+import {
+  excerptParts,
+  shouldSearchConversationContent,
+  stripExcerptMarkers,
+} from "@/lib/search-excerpt"
 import type {
   AgentType,
+  ConversationContentSearchHit,
   ConversationStatus,
   DbConversationSummary,
 } from "@/lib/types"
@@ -75,9 +81,29 @@ export function SearchCommandDialog({
   }, [])
   const [query, setQuery] = useState("")
   const [agentFilter, setAgentFilter] = useState<AgentType | null>(null)
-  const [results, setResults] = useState<DbConversationSummary[]>([])
-  const [searching, setSearching] = useState(false)
+  const [titleResults, setTitleResults] = useState<DbConversationSummary[]>([])
+  const [contentHits, setContentHits] = useState<
+    ConversationContentSearchHit[]
+  >([])
+  const [contentTruncated, setContentTruncated] = useState(false)
+  const [resultsKey, setResultsKey] = useState<string | null>(null)
+  const [searchingTitle, setSearchingTitle] = useState(false)
+  const [searchingContent, setSearchingContent] = useState(false)
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const searchSeqRef = useRef(0)
+
+  const trimmedQuery = query.trim()
+  const hasActiveFilter = Boolean(trimmedQuery || agentFilter)
+  const currentKey = `${folderId}\0${agentFilter ?? ""}\0${trimmedQuery}`
+  const resultsCurrent = hasActiveFilter && resultsKey === currentKey
+  const visibleTitleResults = useMemo(
+    () => (resultsCurrent ? titleResults : []),
+    [resultsCurrent, titleResults]
+  )
+  const visibleContentHits = resultsCurrent ? contentHits : []
+  const visibleContentTruncated = resultsCurrent && contentTruncated
+  const isSearching =
+    hasActiveFilter && (!resultsCurrent || searchingTitle || searchingContent)
 
   const folderPath = folder?.path ?? ""
 
@@ -104,51 +130,122 @@ export function SearchCommandDialog({
     [allFiles, query]
   )
 
+  const parentTitleMap = useMemo(() => {
+    const map = new Map<number, string>()
+    for (const conv of allConversations) {
+      const title = formatConversationTitle(conv.title).trim()
+      if (title) map.set(conv.id, title)
+    }
+    for (const conv of visibleTitleResults) {
+      const title = formatConversationTitle(conv.title).trim()
+      if (title) map.set(conv.id, title)
+    }
+    return map
+  }, [allConversations, visibleTitleResults])
+
   const doSearch = useCallback(
     async (q: string, agent: AgentType | null) => {
-      if (!q.trim() && !agent) {
-        setResults([])
-        setSearching(false)
+      const seq = ++searchSeqRef.current
+      const trimmed = q.trim()
+      const key = `${folderId}\0${agent ?? ""}\0${trimmed}`
+      if (!trimmed && !agent) {
+        setResultsKey(null)
+        setTitleResults([])
+        setContentHits([])
+        setContentTruncated(false)
+        setSearchingTitle(false)
+        setSearchingContent(false)
         return
       }
-      setSearching(true)
+      setSearchingTitle(true)
+      setSearchingContent(false)
+      setContentHits([])
+      setContentTruncated(false)
+      let matchedTitles: DbConversationSummary[] = []
       try {
-        const data = await listAllConversations({
+        matchedTitles = await listAllConversations({
           folder_ids: folderId > 0 ? [folderId] : null,
-          search: q.trim() || null,
+          search: trimmed || null,
           agent_type: agent,
+          include_children: true,
         })
-        setResults(data)
+        if (searchSeqRef.current !== seq) return
+        setTitleResults(matchedTitles)
+        setResultsKey(key)
       } catch {
-        setResults([])
+        if (searchSeqRef.current !== seq) return
+        setTitleResults([])
+        setResultsKey(key)
       } finally {
-        setSearching(false)
+        if (searchSeqRef.current === seq) {
+          setSearchingTitle(false)
+        }
+      }
+
+      if (searchSeqRef.current !== seq) return
+      if (!shouldSearchConversationContent(trimmed)) {
+        setContentHits([])
+        setContentTruncated(false)
+        setSearchingContent(false)
+        return
+      }
+
+      setSearchingContent(true)
+      try {
+        const contentResult = await searchConversationContents({
+          query: trimmed,
+          folder_ids: folderId > 0 ? [folderId] : null,
+          agent_type: agent,
+          include_children: true,
+          exclude_conversation_ids: matchedTitles.map((c) => c.id),
+          limit: 30,
+        })
+        if (searchSeqRef.current !== seq) return
+        setContentHits(contentResult.hits)
+        setContentTruncated(contentResult.truncated)
+      } catch {
+        if (searchSeqRef.current !== seq) return
+        setContentHits([])
+        setContentTruncated(false)
+      } finally {
+        if (searchSeqRef.current === seq) {
+          setSearchingContent(false)
+        }
       }
     },
     [folderId]
   )
 
-  // Debounced search on query change (conversations tab only)
+  // Debounced search on query change (conversations tab only).
+  // Invalidate any in-flight request immediately so older responses cannot
+  // publish during the debounce window after the query or filter changes.
   useEffect(() => {
-    if (activeTab !== "conversations") return
+    searchSeqRef.current += 1
     if (debounceRef.current) clearTimeout(debounceRef.current)
+    if (!open || activeTab !== "conversations") return
     debounceRef.current = setTimeout(() => {
       doSearch(query, agentFilter)
     }, 300)
     return () => {
       if (debounceRef.current) clearTimeout(debounceRef.current)
     }
-  }, [query, agentFilter, doSearch, activeTab])
+  }, [open, query, agentFilter, doSearch, activeTab])
 
   // Reset state when dialog closes. Kept in an effect because it also resets
   // the shared file-tree hook (`resetFileTree`), which is not this component's
   // own state and so cannot be adjusted during render.
   useEffect(() => {
     if (!open) {
+      searchSeqRef.current += 1
       // eslint-disable-next-line react-hooks/set-state-in-effect -- reset on close alongside the file-tree hook reset
       setQuery("")
       setAgentFilter(null)
-      setResults([])
+      setResultsKey(null)
+      setTitleResults([])
+      setContentHits([])
+      setContentTruncated(false)
+      setSearchingTitle(false)
+      setSearchingContent(false)
       setActiveTab("conversations")
       // Like the full re-list this replaced, each opening searches files as
       // they are now, not a native snapshot left over from before it opened.
@@ -197,7 +294,7 @@ export function SearchCommandDialog({
       }
       open={open}
       onOpenChange={onOpenChange}
-      shouldFilter={activeTab === "conversations"}
+      shouldFilter={false}
       // Not `autoFocus`: an input focused while mounting takes focus before
       // the focus trap starts listening, so the trap never records it and has
       // nothing to pull focus back to when the chat composer behind the dialog
@@ -303,39 +400,151 @@ export function SearchCommandDialog({
         {activeTab === "conversations" && (
           <>
             <CommandEmpty>
-              {searching
+              {isSearching
                 ? t("searching")
-                : !query.trim() && !agentFilter
+                : !hasActiveFilter
                   ? t("typeToSearch")
                   : t("noResults")}
             </CommandEmpty>
-            {results.length > 0 && (
-              <CommandGroup>
-                {results.map((conv) => (
-                  <CommandItem
-                    key={conv.id}
-                    value={`${conv.id}-${formatConversationTitle(conv.title)}`}
-                    onSelect={() => handleSelectConversation(conv)}
-                  >
-                    <ConversationStatusDot
-                      status={conv.status as ConversationStatus}
-                    />
-                    <span className="flex-1 truncate">
-                      {formatConversationTitle(conv.title) ||
-                        t("untitledConversation")}
-                    </span>
-                    <span className="text-xs text-muted-foreground shrink-0">
-                      {getAgentLabel(conv.agent_type)}
-                    </span>
-                    <span className="text-xs text-muted-foreground shrink-0">
-                      {formatDistanceToNow(new Date(conv.created_at), {
-                        addSuffix: true,
-                        locale: dateFnsLocale,
-                      })}
-                    </span>
-                  </CommandItem>
-                ))}
+            {visibleTitleResults.length > 0 && (
+              <CommandGroup
+                heading={
+                  visibleContentHits.length > 0 ||
+                  (resultsCurrent && searchingContent)
+                    ? t("titleMatchesHeading")
+                    : undefined
+                }
+              >
+                {visibleTitleResults.map((conv) => {
+                  const parentLabel =
+                    conv.parent_id != null
+                      ? (parentTitleMap.get(conv.parent_id) ??
+                        `#${conv.parent_id}`)
+                      : null
+                  return (
+                    <CommandItem
+                      key={`title-${conv.id}`}
+                      value={`title-${conv.id}-${formatConversationTitle(conv.title)}`}
+                      onSelect={() => handleSelectConversation(conv)}
+                    >
+                      <ConversationStatusDot
+                        status={conv.status as ConversationStatus}
+                      />
+                      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <span className="truncate">
+                          {formatConversationTitle(conv.title) ||
+                            t("untitledConversation")}
+                        </span>
+                        {parentLabel && (
+                          <span className="shrink-0 truncate max-w-44 text-xs text-muted-foreground">
+                            {`↳ ${parentLabel}`}
+                          </span>
+                        )}
+                      </span>
+                      <span className="text-xs text-muted-foreground shrink-0">
+                        {getAgentLabel(conv.agent_type)}
+                      </span>
+                      <span className="text-xs text-muted-foreground shrink-0">
+                        {formatDistanceToNow(new Date(conv.created_at), {
+                          addSuffix: true,
+                          locale: dateFnsLocale,
+                        })}
+                      </span>
+                    </CommandItem>
+                  )
+                })}
               </CommandGroup>
+            )}
+            {visibleContentHits.length > 0 && (
+              <CommandGroup heading={t("contentMatchesHeading")}>
+                {visibleContentHits.map((hit) => {
+                  const conv = hit.conversation
+                  const parentLabel =
+                    conv.parent_id != null
+                      ? hit.parent_title
+                        ? formatConversationTitle(hit.parent_title).trim()
+                        : (parentTitleMap.get(conv.parent_id) ??
+                          `#${conv.parent_id}`)
+                      : null
+                  const timestamp = conv.updated_at || conv.created_at
+                  return (
+                    <CommandItem
+                      key={`content-${conv.id}`}
+                      value={`content-${conv.id}-${formatConversationTitle(conv.title)}`}
+                      onSelect={() => handleSelectConversation(conv)}
+                      className="flex-col items-stretch gap-1"
+                    >
+                      <div className="flex w-full min-w-0 items-center gap-2">
+                        <ConversationStatusDot
+                          status={conv.status as ConversationStatus}
+                        />
+                        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <span className="truncate">
+                            {formatConversationTitle(conv.title) ||
+                              t("untitledConversation")}
+                          </span>
+                          {parentLabel && (
+                            <span className="shrink-0 truncate max-w-44 text-xs text-muted-foreground">
+                              {`↳ ${parentLabel}`}
+                            </span>
+                          )}
+                        </span>
+                        <span className="text-xs text-muted-foreground shrink-0">
+                          {getAgentLabel(conv.agent_type)}
+                        </span>
+                        <span className="text-xs text-muted-foreground shrink-0">
+                          {formatDistanceToNow(new Date(timestamp), {
+                            addSuffix: true,
+                            locale: dateFnsLocale,
+                          })}
+                        </span>
+                      </div>
+                      <div
+                        className="flex min-w-0 items-center gap-1.5 ps-4 text-xs text-muted-foreground"
+                        title={stripExcerptMarkers(hit.excerpt)}
+                      >
+                        <span className="shrink-0 rounded-sm bg-muted px-1 py-0.5 text-[0.625rem] leading-none text-muted-foreground">
+                          {hit.role === "user"
+                            ? t("roleUser")
+                            : t("roleAssistant")}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">
+                          {excerptParts(hit.excerpt).map((part, idx) =>
+                            part.mark ? (
+                              <mark
+                                key={idx}
+                                className="rounded-xs bg-amber-500/20 px-0.5 text-foreground"
+                              >
+                                {part.text}
+                              </mark>
+                            ) : (
+                              <span key={idx}>{part.text}</span>
+                            )
+                          )}
+                        </span>
+                        {hit.match_count > 1 && (
+                          <span className="shrink-0 tabular-nums text-[0.6875rem] text-muted-foreground">
+                            {t("matchCount", { count: hit.match_count })}
+                          </span>
+                        )}
+                      </div>
+                    </CommandItem>
+                  )
+                })}
+              </CommandGroup>
+            )}
+            {resultsCurrent &&
+              searchingContent &&
+              visibleTitleResults.length > 0 && (
+                <div className="flex items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground">
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+                  <span>{t("searchingContent")}</span>
+                </div>
+              )}
+            {visibleContentTruncated && (
+              <div className="px-3 py-1.5 text-xs italic text-muted-foreground">
+                {t("contentTruncatedHint")}
+              </div>
             )}
           </>
         )}
