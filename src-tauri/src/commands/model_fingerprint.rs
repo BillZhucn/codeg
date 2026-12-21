@@ -134,7 +134,7 @@ pub async fn model_fingerprint_detect_core(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cancel = model_fingerprint::register_run(&run_id);
-    let _guard = model_fingerprint::RunGuard(run_id.clone());
+    let _guard = model_fingerprint::RunGuard::new(run_id.clone(), cancel.clone());
 
     let detector = tokio::select! {
         biased;

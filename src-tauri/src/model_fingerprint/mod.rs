@@ -339,11 +339,21 @@ impl Detector {
 static ACTIVE_RUNS: LazyLock<Mutex<HashMap<String, CancellationToken>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) struct RunGuard(pub(crate) String);
+pub(crate) struct RunGuard {
+    run_id: String,
+    cancel: CancellationToken,
+}
+
+impl RunGuard {
+    pub(crate) fn new(run_id: String, cancel: CancellationToken) -> Self {
+        Self { run_id, cancel }
+    }
+}
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        finish_run(&self.0);
+        self.cancel.cancel();
+        finish_run(&self.run_id);
     }
 }
 

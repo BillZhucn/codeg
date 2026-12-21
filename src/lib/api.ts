@@ -5374,14 +5374,66 @@ export async function modelFingerprintGenerateChallenges(
   return getTransport().call("model_fingerprint_generate_challenges", { count })
 }
 
+const MODEL_FINGERPRINT_DETECT_TIMEOUT_MS = 10 * 60_000
+const MODEL_FINGERPRINT_DETECT_MAX_TIMEOUT_MS = 30 * 60_000
+
+function fingerprintDetectTimeoutMs(params: FingerprintDetectParams): number {
+  const count = Math.max(1, params.count ?? 3)
+  const parallel = Math.max(1, Math.min(count, params.parallel ?? 3))
+  const rounds = Math.ceil(count / parallel)
+  const perSampleMs = Math.max(60, params.timeoutSecs ?? 120) * 1000
+  return Math.min(
+    MODEL_FINGERPRINT_DETECT_MAX_TIMEOUT_MS,
+    Math.max(
+      MODEL_FINGERPRINT_DETECT_TIMEOUT_MS,
+      rounds * (perSampleMs + 120_000) + 180_000
+    )
+  )
+}
+
+function isTransportAbandonedError(err: unknown): boolean {
+  if (err instanceof Error || err instanceof DOMException) {
+    return err.name === "AbortError" || /timed? ?out|abort/i.test(err.message)
+  }
+  if (err && typeof err === "object") {
+    const record = err as {
+      code?: unknown
+      message?: unknown
+      detail?: unknown
+    }
+    if (record.code === "network_error") return true
+    if (
+      typeof record.message === "string" &&
+      /timed? ?out|abort/i.test(record.message)
+    ) {
+      return true
+    }
+    if (
+      typeof record.detail === "string" &&
+      /timed? ?out|abort/i.test(record.detail)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 export async function modelFingerprintDetect(
   params: FingerprintDetectParams
 ): Promise<FingerprintDetectResult> {
-  return getTransport().call(
-    "model_fingerprint_detect",
-    { params },
-    { timeoutMs: 180_000 }
-  )
+  const timeoutMs = fingerprintDetectTimeoutMs(params)
+  try {
+    return await getTransport().call(
+      "model_fingerprint_detect",
+      { params },
+      { timeoutMs }
+    )
+  } catch (err) {
+    if (params.runId && isTransportAbandonedError(err)) {
+      void modelFingerprintCancel(params.runId).catch(() => {})
+    }
+    throw err
+  }
 }
 
 export async function modelFingerprintCancel(runId: string): Promise<boolean> {

@@ -666,7 +666,7 @@ where
     F: Fn(usize, &Challenge, &Sample) + Send + Sync + 'static,
 {
     let cancel = register_run(&run_id);
-    let _guard = RunGuard(run_id.clone());
+    let _guard = RunGuard::new(run_id.clone(), cancel.clone());
     detect_live_with_cancel(detector, config, run_id, cancel, on_progress).await
 }
 

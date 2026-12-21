@@ -44,6 +44,7 @@ fn digit_runs(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
 
 /// The numbers 1 to 355 of the longest run in a reply; letters between numbers split runs.
 pub fn parse_numbers(text: &str) -> Vec<u32> {
+    let bytes = text.as_bytes();
     let mut best = Vec::new();
     let mut current = Vec::new();
     let mut previous_end = 0;
@@ -54,6 +55,10 @@ pub fn parse_numbers(text: &str) -> Vec<u32> {
             } else {
                 current.clear();
             }
+        }
+        if start > 0 && bytes[start - 1] == b'-' {
+            previous_end = end;
+            continue;
         }
         if let Some(value) = value(&text[start..end]) {
             current.push(value);
