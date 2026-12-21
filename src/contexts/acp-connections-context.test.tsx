@@ -12267,6 +12267,58 @@ describe("warm connect fast-path, remote attention sync, and attachOnly", () => 
     expect(h.store!.getConnection(TAB_CANCEL)).toBeUndefined()
     expect(h.attach).not.toHaveBeenCalled()
   })
+
+  it("preserves remote attention when only a self-parented transcript viewer is hydrated", async () => {
+    const TRANSCRIPT_CONN = "task-conn-remote"
+    h.listActivePetSessions.mockResolvedValue({
+      runningCount: 0,
+      waitingCount: 1,
+      errorCount: 0,
+      sessions: [
+        {
+          connectionId: TRANSCRIPT_CONN,
+          conversationId: 88,
+          folderId: 1,
+          agentType: "claude_code",
+          title: "Work task waiting",
+          status: "prompting",
+          pending: { requestId: "rp-88", toolCall: {}, options: [] },
+        },
+      ],
+    })
+    h.denormalizeSnapshot.mockReturnValue({
+      ...snapshotBase(),
+      connectionId: TRANSCRIPT_CONN,
+      status: "prompting",
+      eventSeq: 3,
+      pendingPermission: {
+        request_id: "rp-88",
+        tool_call: { toolCallId: "tc-88" },
+        options: [],
+      },
+    })
+    await mountProvider()
+    expect(h.store!.getAttention().get(88)).toBe("permission")
+
+    act(() => {
+      h.actions!.attachDelegationChild({
+        connectionId: TRANSCRIPT_CONN,
+        parentConnectionId: TRANSCRIPT_CONN,
+        parentToolUseId: "work-task-88",
+        agentType: "claude_code",
+        hydrate: true,
+      })
+    })
+    const handlers = h.attach.mock.calls[0]?.[2] as AttachHandlers | undefined
+    act(() => {
+      handlers?.onSnapshot(
+        { connection_id: TRANSCRIPT_CONN, event_seq: 3 } as LiveSessionSnapshot,
+        3
+      )
+    })
+
+    expect(h.store!.getAttention().get(88)).toBe("permission")
+  })
 })
 
 describe("AcpConnectionsProvider live pendingUserMessage and attachOnly", () => {

@@ -511,6 +511,9 @@ const ConversationTabView = memo(function ConversationTabView({
   const [composerWarmed, setComposerWarmed] = useState(
     () => isVisible || isActive
   )
+  if ((isVisible || isActive) && !composerWarmed) {
+    setComposerWarmed(true)
+  }
   const shouldMountComposer = isVisible || isActive || composerWarmed
   useEffect(() => {
     if (composerWarmed || isVisible || isActive) return

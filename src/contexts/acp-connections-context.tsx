@@ -4715,22 +4715,21 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // alone), and marking it would point the user at a prompt that is dead.
       if (conn.status === "disconnected" || conn.status === "error") continue
       const prompts = blockingPrompts(conn)
-      if (conn.lastAppliedSeq > 0 || prompts != null) {
-        localHydratedConnectionIds.add(conn.connectionId)
-      }
+      const isHydrated = conn.lastAppliedSeq > 0 || prompts != null
       let ownerKey: string | undefined = key
       if (conn.isDelegationChild) {
-        // A sub-agent's prompt is answered from the PARENT conversation's
-        // delegation card (the live-runs chip already reads it as "awaiting
-        // you"), so it marks the parent's row. Skip the walk when the child
-        // waits on nobody — the common case on every dispatch.
-        if (!prompts) continue
         // A self-parented child is a work-task transcript VIEWER, not a
         // sub-agent: it answers to no parent row, and when a tab shares its
         // connection the tab's own entry already carries the prompt. Its
         // copy is also never settled by the liveness sweep, so routing it
         // through the tab could revive a mark the tab's settle just dropped.
+        // It must also never suppress a backend remote attention mark.
         if (conn.parentConnectionId === conn.connectionId) continue
+        // A sub-agent's prompt is answered from the PARENT conversation's
+        // delegation card (the live-runs chip already reads it as "awaiting
+        // you"), so it marks the parent's row. Skip the walk when the child
+        // is neither waiting nor hydrated — the common case on every dispatch.
+        if (!prompts && !isHydrated) continue
         // Nested delegations chain child → child → root; the guard only stops
         // a malformed cycle from spinning.
         let cursor: ConnectionState = conn
@@ -4761,9 +4760,16 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           continue
         }
       }
+      const conversationId =
+        lastConnectParamsRef.current.get(ownerKey)?.conversationId
+      // Only let a local connection supersede a backend remote attention mark
+      // when this window actually resolved it to a persisted conversation row.
+      if (isHydrated && conversationId != null && conversationId > 0) {
+        localHydratedConnectionIds.add(conn.connectionId)
+      }
+      if (!prompts) continue
       candidates.push({
-        conversationId:
-          lastConnectParamsRef.current.get(ownerKey)?.conversationId,
+        conversationId,
         prompts,
       })
     }

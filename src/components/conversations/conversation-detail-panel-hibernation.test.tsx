@@ -1628,10 +1628,36 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
         "data-lazy",
         "true"
       )
+      // Selecting tab-2 before its idle callback fires must latch warmth so
+      // switching back to tab-1 does not unmount its composer.
+      act(() => {
+        useTabStore.setState({
+          activeTabId: "tab-2",
+          groupSelection: { "g-main": "tab-2" },
+        })
+      })
+      expect(screen.getByTestId("shell-tab-2")).toHaveAttribute(
+        "data-lazy",
+        "false"
+      )
+      act(() => {
+        useTabStore.setState({
+          activeTabId: "tab-1",
+          groupSelection: { "g-main": "tab-1" },
+        })
+      })
+      expect(screen.getByTestId("shell-tab-2")).toHaveAttribute(
+        "data-lazy",
+        "false"
+      )
+      expect(screen.getByTestId("shell-tab-3")).toHaveAttribute(
+        "data-lazy",
+        "true"
+      )
       act(() => {
         for (const cb of idleCallbacks) cb()
       })
-      expect(screen.getByTestId("shell-tab-2")).toHaveAttribute(
+      expect(screen.getByTestId("shell-tab-3")).toHaveAttribute(
         "data-lazy",
         "false"
       )
