@@ -163,7 +163,6 @@ import {
 import {
   flushRetryDelayMs,
   isConnectionReady,
-  isTransientNetworkSendError,
   shouldQueueDirectSend,
   shouldRejectDuplicateCreate,
 } from "@/lib/queue-flush"
@@ -1891,24 +1890,8 @@ const ConversationTabView = memo(function ConversationTabView({
       // COMPOSER (never re-queued: a deterministic failure would retry — and
       // toast — forever), so a flaky remote link never costs the user what
       // they wrote.
-      const onSendFailed = (error?: unknown) => {
+      const onSendFailed = () => {
         removeOptimisticTurn(effectiveConversationId, optimisticTurn.id)
-        if (
-          fromQueueFlush &&
-          !opts?.fromEdit &&
-          (!webConnOnlineRef.current || isTransientNetworkSendError(error))
-        ) {
-          lastFlushBounceAtRef.current = Date.now()
-          if (opts?.promptHandle) {
-            mqRequeueFront(draft, selectedModeIdArg ?? null, {
-              promptHandle: opts.promptHandle,
-            })
-          } else {
-            mqRequeueFront(draft, selectedModeIdArg ?? null)
-          }
-          opts?.onSendFailed?.()
-          return
-        }
         if (!opts?.fromEdit) handBackToComposer(draft.blocks)
         opts?.onSendFailed?.()
       }
@@ -2105,9 +2088,9 @@ const ConversationTabView = memo(function ConversationTabView({
               onNotSent()
             },
             onTurnInProgress,
-            onSendFailed: (error?: unknown) => {
+            onSendFailed: () => {
               if (mountedRef.current) setFirstSendFailed(true)
-              onSendFailed(error)
+              onSendFailed()
             },
             onRerouted,
             onPromptDenied,

@@ -494,4 +494,46 @@ describe("useMessageQueue localStorage persistence", () => {
     expect(texts(winB.result.current.queue)).toEqual(["local win-b"])
     winB.unmount()
   })
+
+  it("removes the losing window's persisted bucket when recovery drops its last item", () => {
+    const storageKey = trackStorage("conv:cross-window-empty")
+    const keyA = ownerKey(storageKey, "win-a")
+    const keyB = ownerKey(storageKey, "win-b")
+    window.localStorage.setItem(
+      keyA,
+      JSON.stringify({
+        v: 2,
+        ownerId: null,
+        updatedAt: Date.now(),
+        items: [{ id: "q-only", draft: draft("only item"), modeId: null }],
+      })
+    )
+
+    setWindowOwner("win-b")
+    const winB = renderHook(() => useMessageQueue({ storageKey }))
+    expect(texts(winB.result.current.queue)).toEqual(["only item"])
+    expect(window.localStorage.getItem(keyB)).not.toBeNull()
+
+    // Lower-id winner claims the sole item -> B's bucket must be deleted.
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: keyA,
+          newValue: JSON.stringify({
+            v: 2,
+            ownerId: "win-a",
+            updatedAt: Date.now(),
+            items: [{ id: "q-only", draft: draft("only item"), modeId: null }],
+          }),
+        })
+      )
+    })
+    expect(winB.result.current.queue).toEqual([])
+    expect(window.localStorage.getItem(keyB)).toBeNull()
+    winB.unmount()
+
+    const reloadedB = renderHook(() => useMessageQueue({ storageKey }))
+    expect(reloadedB.result.current.queue).toEqual([])
+    reloadedB.unmount()
+  })
 })

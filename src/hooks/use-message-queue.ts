@@ -486,7 +486,7 @@ export function useMessageQueue(
       if (remaining.length === queueRef.current.length) return
       queueRef.current = remaining
       retainQueue(retainKeyRef.current, remaining)
-      if (remaining.length > 0 && storageKeyRef.current) {
+      if (storageKeyRef.current) {
         writePersistedQueue(storageKeyRef.current, remaining, getOwnerId())
       }
       setQueue(remaining)
