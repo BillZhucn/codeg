@@ -7779,6 +7779,28 @@ export interface AgentLatestRelease {
   version: string
 }
 
+export type ClaudeLocalCliSource = "detected" | "configured"
+export type ClaudeLocalCliConfigOrigin =
+  | "agent_env"
+  | "settings_file"
+  | "process_env"
+  | "none"
+export type ClaudeLocalCliInstallKind = "native" | "npm"
+
+export interface ClaudeLocalCliStatus {
+  detectedPath: string | null
+  configuredPath: string | null
+  configOrigin: ClaudeLocalCliConfigOrigin
+  effectivePath: string | null
+  source: ClaudeLocalCliSource | null
+  installedVersion: string | null
+  latestVersion: string | null
+  updateAvailable: boolean
+  minSupportedVersion: string
+  meetsMinVersion: boolean | null
+  installKind: ClaudeLocalCliInstallKind | null
+}
+
 // Lightweight agent status returned by acp_get_agent_status
 export interface AcpAgentStatus {
   agent_type: AgentType

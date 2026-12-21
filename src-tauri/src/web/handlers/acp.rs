@@ -1645,6 +1645,44 @@ pub async fn acp_fetch_agent_latest_release(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AcpInspectClaudeLocalCliParams {
+    #[serde(default)]
+    pub check_latest: Option<bool>,
+}
+
+pub async fn acp_inspect_claude_local_cli(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpInspectClaudeLocalCliParams>,
+) -> Result<Json<crate::acp::claude_local_cli::ClaudeLocalCliStatus>, AppCommandError> {
+    let result = acp_commands::acp_inspect_claude_local_cli_core(
+        params.check_latest.unwrap_or(true),
+        &state.db,
+    )
+    .await
+    .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpUpdateClaudeLocalCliParams {
+    pub task_id: String,
+}
+
+pub async fn acp_update_claude_local_cli(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<AcpUpdateClaudeLocalCliParams>,
+) -> Result<Json<crate::acp::claude_local_cli::ClaudeLocalCliStatus>, AppCommandError> {
+    let emitter = state.emitter.clone();
+    let result =
+        acp_commands::acp_update_claude_local_cli_core(params.task_id, &state.db, &emitter)
+            .await
+            .map_err(|e| AppCommandError::task_execution_failed(e.to_string()))?;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AcpPrepareNpxAgentParams {
     pub agent_type: AgentType,
     pub registry_version: Option<String>,

@@ -168,6 +168,7 @@ import type {
   AcpAgentInfo,
   AcpAgentStatus,
   AgentLatestRelease,
+  ClaudeLocalCliStatus,
   AgentDiagnosticsReport,
   GrokStructuredConfig,
   CodexSandboxStructuredConfig,
@@ -881,6 +882,22 @@ export async function acpFetchAgentLatestRelease(
   agentType: AgentType
 ): Promise<AgentLatestRelease | null> {
   return getTransport().call("acp_fetch_agent_latest_release", { agentType })
+}
+
+export async function acpInspectClaudeLocalCli(
+  checkLatest: boolean = true
+): Promise<ClaudeLocalCliStatus> {
+  return getTransport().call("acp_inspect_claude_local_cli", { checkLatest })
+}
+
+export async function acpUpdateClaudeLocalCli(
+  taskId: string
+): Promise<ClaudeLocalCliStatus> {
+  return getTransport().call(
+    "acp_update_claude_local_cli",
+    { taskId },
+    { timeoutMs: 16 * 60_000 }
+  )
 }
 
 export async function acpPrepareNpxAgent(

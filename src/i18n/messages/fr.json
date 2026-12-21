@@ -1713,7 +1713,28 @@
       "gatewayDiscoveryAria": "Laisser Claude Code lister les modèles Claude de la passerelle",
       "gatewayDiscoveryHint": "Claude interroge l’URL de l’API et garde les ID de modèle contenant « claude » ou « anthropic ».",
       "thinkingSummaries": "Afficher les résumés de réflexion de Claude",
-      "thinkingSummariesHint": "Aucun jeton supplémentaire. Nécessite claude-agent-acp 0.99.0 ou ultérieur."
+      "thinkingSummariesHint": "Aucun jeton supplémentaire. Nécessite claude-agent-acp 0.99.0 ou ultérieur.",
+      "localCli": {
+        "title": "Utiliser la CLI locale Claude Code",
+        "description": "Définit CLAUDE_CODE_EXECUTABLE afin que claude-agent-acp exécute votre CLI locale claude plutôt que le binaire embarqué du SDK, pour accéder aussitôt aux nouveaux modèles.",
+        "checking": "Vérification de la CLI locale et de la dernière version...",
+        "notDetected": "Aucune CLI locale Claude Code détectée",
+        "installedVersion": "CLI locale v{version}",
+        "updateAvailable": "Mise à jour disponible : v{version}",
+        "upToDate": "À jour (v{version})",
+        "minVersionWarning": "Nécessite Claude Code v{min} ou plus récent pour MCP/réglages via stdin. Mettez d'abord à jour votre CLI locale.",
+        "checkUpdates": "Vérifier les mises à jour",
+        "updateButton": "Mettre à jour la CLI locale (v{version})",
+        "updateButtonPlain": "Mettre à jour la CLI locale",
+        "updating": "Mise à jour...",
+        "pathLabel": "Chemin de l'exécutable (CLAUDE_CODE_EXECUTABLE)",
+        "pathPlaceholder": "ex. C:\\Users\\you\\.local\\bin\\claude.exe ou claude",
+        "useDetectedPath": "Utiliser le chemin détecté",
+        "detectedPathHint": "CLI locale détectée : {path}",
+        "unsavedHint": "Modifié. Cliquez sur « Enregistrer les variables d'environnement » ci-dessous pour les nouvelles sessions.",
+        "externalSettingsHint": "Actuellement surchargé en externe par ~/.claude/settings.json ({path}).",
+        "externalProcessHint": "Actuellement surchargé en externe par l'environnement du processus ({path})."
+      }
     },
     "dialogs": {
       "confirmDeleteProvider": "Supprimer le provider {providerId} ?",
@@ -1815,7 +1836,10 @@
       "saveTraeFailed": "Impossible d'enregistrer la configuration TRAE CLI",
       "commandCodeSaved": "Configuration Command Code enregistrée",
       "saveCommandCodeFailed": "Impossible d'enregistrer la configuration Command Code",
-      "systemAgentAlreadyLatest": "{name} est déjà à jour ({version})"
+      "systemAgentAlreadyLatest": "{name} est déjà à jour ({version})",
+      "claudeLocalCliUpdated": "CLI locale Claude Code mise à jour",
+      "claudeLocalCliAlreadyLatest": "La CLI locale Claude Code est déjà à jour ({version})",
+      "claudeLocalCliUpdateFailed": "Échec de la mise à jour de la CLI locale Claude Code"
     },
     "distribution": {
       "system": "installateur officiel"
@@ -1848,7 +1872,8 @@
       "missingWithNative": "{nativeLabel} trouvée dans {nativePath}, mais elle ne parle pas ACP : Codeg a besoin de l'adaptateur {adapterPackage}. Il ne touche pas à {nativeCmd} et partage la connexion et les réglages de {configDir}. Installez-le ci-dessous.",
       "missing": "La {nativeLabel} ne parle pas ACP : Codeg a besoin de l'adaptateur {adapterPackage}. Il embarque son propre runtime, {nativeCmd} n'est donc pas requis ; s'il est présent, les deux utilisent la même connexion et les mêmes réglages dans {configDir}. Installez-le ci-dessous.",
       "readyWithNative": "Adaptateur {adapterCmd} installé ; Codeg lance celui-ci, pas votre {nativeCmd} dans {nativePath}. Les deux utilisent la même connexion et les mêmes réglages dans {configDir}.",
-      "ready": "Adaptateur {adapterCmd} installé ; Codeg lance celui-ci. La {nativeLabel} n'est pas nécessaire ; si installée, les deux partagent {configDir}."
+      "ready": "Adaptateur {adapterCmd} installé ; Codeg lance celui-ci. La {nativeLabel} n'est pas nécessaire ; si installée, les deux partagent {configDir}.",
+      "readyUsingLocalCli": "Adaptateur {adapterCmd} installé ; il délègue à votre {nativeCmd} local ({nativePath}). Les deux partagent la connexion et les réglages dans {configDir}."
     },
     "cline": {
       "configDescription": "Fournisseur API et identifiants Cline, enregistrés dans ~/.cline/data/.",

@@ -1713,7 +1713,28 @@
       "gatewayDiscoveryAria": "Let Claude Code list the gateway's Claude models",
       "gatewayDiscoveryHint": "Claude queries the API URL and keeps model IDs containing “claude” or “anthropic”.",
       "thinkingSummaries": "Show Claude's thinking summaries",
-      "thinkingSummariesHint": "Costs no extra tokens. Requires claude-agent-acp 0.99.0 or later."
+      "thinkingSummariesHint": "Costs no extra tokens. Requires claude-agent-acp 0.99.0 or later.",
+      "localCli": {
+        "title": "Use local Claude Code CLI",
+        "description": "Sets CLAUDE_CODE_EXECUTABLE so claude-agent-acp runs your local claude CLI instead of the bundled SDK binary, unlocking newly released models right away.",
+        "checking": "Checking local CLI and latest release...",
+        "notDetected": "No local Claude Code CLI detected",
+        "installedVersion": "Local CLI v{version}",
+        "updateAvailable": "Update available: v{version}",
+        "upToDate": "Up to date (v{version})",
+        "minVersionWarning": "Requires Claude Code v{min} or newer for stdin MCP/settings delivery. Please update your local CLI first.",
+        "checkUpdates": "Check updates",
+        "updateButton": "Update local CLI (v{version})",
+        "updateButtonPlain": "Update local CLI",
+        "updating": "Updating...",
+        "pathLabel": "Executable path (CLAUDE_CODE_EXECUTABLE)",
+        "pathPlaceholder": "e.g. C:\\Users\\you\\.local\\bin\\claude.exe or claude",
+        "useDetectedPath": "Use detected path",
+        "detectedPathHint": "Detected local CLI: {path}",
+        "unsavedHint": "Changed. Click \"Save environment variables\" below to apply to new sessions.",
+        "externalSettingsHint": "Currently overridden externally by ~/.claude/settings.json ({path}).",
+        "externalProcessHint": "Currently overridden externally by the process environment ({path})."
+      }
     },
     "dialogs": {
       "confirmDeleteProvider": "Delete Provider {providerId}?",
@@ -1815,7 +1836,10 @@
       "saveTraeFailed": "Failed to save TRAE CLI config",
       "commandCodeSaved": "Command Code config saved",
       "saveCommandCodeFailed": "Failed to save Command Code config",
-      "systemAgentAlreadyLatest": "{name} is already up to date ({version})"
+      "systemAgentAlreadyLatest": "{name} is already up to date ({version})",
+      "claudeLocalCliUpdated": "Local Claude Code CLI updated",
+      "claudeLocalCliAlreadyLatest": "Local Claude Code CLI is already up to date ({version})",
+      "claudeLocalCliUpdateFailed": "Failed to update local Claude Code CLI"
     },
     "distribution": {
       "system": "official installer"
@@ -1848,7 +1872,8 @@
       "missingWithNative": "Found {nativeLabel} at {nativePath}, but it doesn't speak ACP, so Codeg needs the adapter {adapterPackage}. It leaves {nativeCmd} untouched and shares {configDir} sign-in and settings. Install it below.",
       "missing": "The {nativeLabel} doesn't speak ACP, so Codeg needs the adapter {adapterPackage}. It ships its own runtime, so {nativeCmd} isn't required; if present, both use the same sign-in and settings in {configDir}. Install it below.",
       "readyWithNative": "Adapter {adapterCmd} installed; Codeg launches it, not your {nativeCmd} at {nativePath}. Both use the same sign-in and settings in {configDir}.",
-      "ready": "Adapter {adapterCmd} installed; Codeg launches it. The {nativeLabel} isn't required; if installed, both share {configDir}."
+      "ready": "Adapter {adapterCmd} installed; Codeg launches it. The {nativeLabel} isn't required; if installed, both share {configDir}.",
+      "readyUsingLocalCli": "Adapter {adapterCmd} installed; it forwards to your local {nativeCmd} ({nativePath}). Both use the same sign-in and settings in {configDir}."
     },
     "cline": {
       "configDescription": "Cline API provider and credentials, saved to ~/.cline/data/.",

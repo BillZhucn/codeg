@@ -178,7 +178,8 @@ jobs:
             --out acp-verify-summary.md
           cat acp-verify-summary.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Apply verified bump and open Draft PR
+      - id: open_pr
+        name: Apply verified bump and open Draft PR
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.FORK_ACP_BOT_TOKEN || secrets.GITHUB_TOKEN }}
@@ -213,6 +214,7 @@ jobs:
           git config user.email "${GIT_EMAIL}"
 
           AGENTS=$(node -e 'console.log(JSON.parse(process.env.UPGRADABLE_JSON || "[]").join(" "))')
+          PR_FAILED="false"
           for AGENT in ${AGENTS}; do
             LINUX_OK=$(node -e '
               const fs = require("node:fs")
@@ -298,7 +300,16 @@ jobs:
             git add -- src-tauri/crates/codeg-core/src/acp/registry.rs src-tauri/crates/codeg-acp/src/acp/latest_release.rs src-tauri/crates/codeg-acp/src/acp/preflight.rs
             git commit -m "chore(acp): bump ${DISPLAY_NAME} to ${LATEST_VER}"
 
-            if ! git push -u origin "${BRANCH}"; then
+            REMOTE_SHA=$(git ls-remote --heads origin "refs/heads/${BRANCH}" | awk '{print $1}')
+            if [[ -n "${REMOTE_SHA}" ]]; then
+              echo "Orphaned remote branch ${BRANCH} found at ${REMOTE_SHA}; updating with --force-with-lease."
+              PUSH_CMD=(git push "--force-with-lease=refs/heads/${BRANCH}:${REMOTE_SHA}" -u origin "${BRANCH}")
+            else
+              PUSH_CMD=(git push -u origin "${BRANCH}")
+            fi
+
+            if ! "${PUSH_CMD[@]}"; then
+              PR_FAILED="true"
               echo "::warning::Failed pushing branch ${BRANCH}; patch saved as artifact."
               echo "- ⚠️ 推送分支 \`${BRANCH}\` 失败（已上传补丁制品 \`acp-bump-artifacts/bump-${AGENT}.patch\`）。" >> "$GITHUB_STEP_SUMMARY"
               continue
@@ -316,12 +327,14 @@ jobs:
               fi
               echo "- ✅ 已创建 Draft 升级 PR：${PR_URL}" >> "$GITHUB_STEP_SUMMARY"
             else
+              PR_FAILED="true"
               PR_ERR=$(cat "acp-bump-artifacts/pr-create-${AGENT}.err" || true)
               echo "::warning::fork-pr-workflow create failed for ${AGENT}: ${PR_ERR}"
               echo "::warning::Enable 'Allow GitHub Actions to create and approve pull requests' or configure FORK_ACP_BOT_TOKEN secret."
               echo "- ⚠️ 分支 \`${BRANCH}\` 已推送，但创建 PR 失败（请在仓库 Settings → Actions → General 勾选允许 GitHub Actions 创建 PR，或配置 \`FORK_ACP_BOT_TOKEN\`；补丁已作为 artifact 上传）。" >> "$GITHUB_STEP_SUMMARY"
             fi
           done
+          echo "pr_failed=${PR_FAILED}" >> "$GITHUB_OUTPUT"
 
       - name: Upload bump patches and PR bodies
         if: always()
@@ -332,12 +345,17 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: Fail job if any smoke check failed
+      - name: Fail job if any smoke check or Draft PR creation failed
         shell: bash
         env:
           SMOKE_RESULT: ${{ needs.smoke-matrix.result }}
+          PR_FAILED: ${{ steps.open_pr.outputs.pr_failed || 'false' }}
         run: |
           if [[ "${SMOKE_RESULT}" != "success" ]]; then
             echo "::error::One or more isolated ACP smoke checks failed (result=${SMOKE_RESULT})."
+            exit 1
+          fi
+          if [[ "${PR_FAILED}" == "true" ]]; then
+            echo "::error::Failed to push branch or open Draft bump PR for one or more agents."
             exit 1
           fi

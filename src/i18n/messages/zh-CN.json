@@ -1713,7 +1713,28 @@
       "gatewayDiscoveryAria": "让 Claude Code 列出网关的 Claude 模型",
       "gatewayDiscoveryHint": "Claude 向 API 地址查询，保留含 “claude” 或 “anthropic” 的模型 ID。",
       "thinkingSummaries": "显示 Claude 的思考摘要",
-      "thinkingSummariesHint": "不额外消耗 token，需要 claude-agent-acp 0.99.0 或更高版本。"
+      "thinkingSummariesHint": "不额外消耗 token，需要 claude-agent-acp 0.99.0 或更高版本。",
+      "localCli": {
+        "title": "优先使用本机 Claude Code CLI",
+        "description": "写入 CLAUDE_CODE_EXECUTABLE，让 claude-agent-acp 直接调用本机 claude CLI 而非适配器自带的旧版 SDK 二进制，第一时间用上新发布模型。",
+        "checking": "正在检查本机 CLI 与最新版本…",
+        "notDetected": "未检测到本机 Claude Code CLI",
+        "installedVersion": "本机 CLI v{version}",
+        "updateAvailable": "发现新版本：v{version}",
+        "upToDate": "已是最新（v{version}）",
+        "minVersionWarning": "需要 Claude Code v{min} 或更高版本以支持 stdin MCP/配置传入，请先更新本机 CLI。",
+        "checkUpdates": "检查更新",
+        "updateButton": "更新本机 CLI（v{version}）",
+        "updateButtonPlain": "更新本机 CLI",
+        "updating": "更新中…",
+        "pathLabel": "可执行文件路径（CLAUDE_CODE_EXECUTABLE）",
+        "pathPlaceholder": "例如 C:\\Users\\you\\.local\\bin\\claude.exe 或 claude",
+        "useDetectedPath": "使用自动探测路径",
+        "detectedPathHint": "已探测到本机 CLI：{path}",
+        "unsavedHint": "已修改，点击下方「保存环境变量」后对新会话生效。",
+        "externalSettingsHint": "当前已由 ~/.claude/settings.json 外部指定（{path}）。",
+        "externalProcessHint": "当前已由系统进程环境变量外部指定（{path}）。"
+      }
     },
     "dialogs": {
       "confirmDeleteProvider": "确认删除 Provider {providerId}？",
@@ -1815,7 +1836,10 @@
       "saveTraeFailed": "保存 TRAE CLI 配置失败",
       "commandCodeSaved": "Command Code 配置已保存",
       "saveCommandCodeFailed": "保存 Command Code 配置失败",
-      "systemAgentAlreadyLatest": "{name} 已是最新版本（{version}）"
+      "systemAgentAlreadyLatest": "{name} 已是最新版本（{version}）",
+      "claudeLocalCliUpdated": "本机 Claude Code CLI 已更新",
+      "claudeLocalCliAlreadyLatest": "本机 Claude Code CLI 已是最新版本（{version}）",
+      "claudeLocalCliUpdateFailed": "更新本机 Claude Code CLI 失败"
     },
     "distribution": {
       "system": "官方安装"
@@ -1848,7 +1872,8 @@
       "missingWithNative": "已检测到 {nativeLabel}：{nativePath}，但它不支持 ACP，Codeg 需要适配器 {adapterPackage}。它不会改动 {nativeCmd}，并共用 {configDir} 的登录和配置。点击下方安装。",
       "missing": "{nativeLabel} 不支持 ACP，Codeg 需要适配器 {adapterPackage}。它自带运行时，无需 {nativeCmd}；已安装则两者使用 {configDir} 中相同的登录与设置。点击下方安装。",
       "readyWithNative": "适配器 {adapterCmd} 已安装；Codeg 启动的是它，而非你的 {nativeCmd}（{nativePath}）。两者使用 {configDir} 中相同的登录与设置。",
-      "ready": "适配器 {adapterCmd} 已安装，Codeg 启动的就是它。无需 {nativeLabel}；若安装，两者共用 {configDir}。"
+      "ready": "适配器 {adapterCmd} 已安装，Codeg 启动的就是它。无需 {nativeLabel}；若安装，两者共用 {configDir}。",
+      "readyUsingLocalCli": "适配器 {adapterCmd} 已安装；当前会转发到你的本机 {nativeCmd}（{nativePath}）。两者共用 {configDir} 中的登录与设置。"
     },
     "cline": {
       "configDescription": "Cline API 提供商和凭证，保存到 ~/.cline/data/。",

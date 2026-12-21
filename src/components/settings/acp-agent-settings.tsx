@@ -100,6 +100,8 @@ import {
   acpDetectAgentLocalVersion,
   acpDownloadAgentBinary,
   acpFetchAgentLatestRelease,
+  acpInspectClaudeLocalCli,
+  acpUpdateClaudeLocalCli,
   acpUpdateSystemAgent,
   acpInstallUvTool,
   acpGetAgentStatus,
@@ -130,6 +132,7 @@ import type {
   AgentLatestRelease,
   AgentType,
   CheckStatus,
+  ClaudeLocalCliStatus,
   CodexGranularApproval,
   CodexSandboxStructuredConfig,
   FixAction,
@@ -760,6 +763,54 @@ export function setClaudeThinkingSummaries(
       ? CLAUDE_THINKING_DISPLAY_SUMMARIZED
       : undefined,
   })
+}
+
+const CLAUDE_LOCAL_CLI_ENV = "CLAUDE_CODE_EXECUTABLE"
+
+function findEnvValueCaseInsensitive(
+  env: Record<string, string>,
+  targetKey: string
+): string {
+  const lower = targetKey.toLowerCase()
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === lower) {
+      return value.trim()
+    }
+  }
+  return ""
+}
+
+/** Return the configured CLAUDE_CODE_EXECUTABLE path in an env draft, matching
+ *  case-insensitively like Windows and the Rust resolver. */
+export function claudeLocalCliPath(envText: string): string {
+  return findEnvValueCaseInsensitive(
+    parseEnvText(envText),
+    CLAUDE_LOCAL_CLI_ENV
+  )
+}
+
+/** Whether this agent's env draft overrides claude-agent-acp's bundled CLI
+ *  with a local Claude Code executable. */
+export function claudeLocalCliEnabled(envText: string): boolean {
+  return claudeLocalCliPath(envText).length > 0
+}
+
+/** Set (or clear) CLAUDE_CODE_EXECUTABLE in an env draft, removing any
+ *  case-variant duplicates while leaving unrelated lines untouched. */
+export function setClaudeLocalCliExecutable(
+  envText: string,
+  executablePath: string | undefined
+): string {
+  const patch: Record<string, string | undefined> = {}
+  const lower = CLAUDE_LOCAL_CLI_ENV.toLowerCase()
+  for (const key of Object.keys(parseEnvText(envText))) {
+    if (key.toLowerCase() === lower && key !== CLAUDE_LOCAL_CLI_ENV) {
+      patch[key] = undefined
+    }
+  }
+  const trimmed = executablePath?.trim() ?? ""
+  patch[CLAUDE_LOCAL_CLI_ENV] = trimmed || undefined
+  return patchEnvText(envText, patch)
 }
 
 interface ImportantEnvKeys {
@@ -4658,14 +4709,16 @@ export function latestReleaseOffer(
  * about which is the right one.
  */
 export function buildAcpAdapterCheck(
-  adapter: AdapterInfo | null | undefined
+  adapter: AdapterInfo | null | undefined,
+  options?: { usesLocalCli?: boolean; localCliPath?: string | null }
 ): UiCheckItem | null {
   if (!adapter) return null
 
+  const effectiveLocalPath = options?.localCliPath || adapter.native_path || ""
   const values = {
     nativeLabel: adapter.native_label,
     nativeCmd: adapter.native_cmd,
-    nativePath: adapter.native_path ?? "",
+    nativePath: effectiveLocalPath,
     adapterPackage: adapter.adapter_package,
     adapterCmd: adapter.adapter_cmd,
     configDir: adapter.shared_config_dir,
@@ -4698,15 +4751,20 @@ export function buildAcpAdapterCheck(
     }
   }
   const [key, fallback] = installed
-    ? sawNative
+    ? adapter.native_cmd === "claude" && options?.usesLocalCli
       ? [
-          "adapter.readyWithNative",
-          `Adapter ${values.adapterCmd} installed; Codeg launches it, not your ${values.nativeCmd} at ${values.nativePath}. Both use the same sign-in and settings in ${values.configDir}.`,
+          "adapter.readyUsingLocalCli",
+          `Adapter ${values.adapterCmd} installed; it forwards to your local ${values.nativeCmd} (${values.nativePath || values.nativeCmd}). Both use the same sign-in and settings in ${values.configDir}.`,
         ]
-      : [
-          "adapter.ready",
-          `Adapter ${values.adapterCmd} installed; Codeg launches it. The ${values.nativeLabel} isn't required; if installed, both share ${values.configDir}.`,
-        ]
+      : sawNative
+        ? [
+            "adapter.readyWithNative",
+            `Adapter ${values.adapterCmd} installed; Codeg launches it, not your ${values.nativeCmd} at ${values.nativePath}. Both use the same sign-in and settings in ${values.configDir}.`,
+          ]
+        : [
+            "adapter.ready",
+            `Adapter ${values.adapterCmd} installed; Codeg launches it. The ${values.nativeLabel} isn't required; if installed, both share ${values.configDir}.`,
+          ]
     : sawNative
       ? [
           "adapter.missingWithNative",
@@ -5146,7 +5204,8 @@ export function buildVersionCheck(
 export function getAgentChecks(
   agent: AcpAgentInfo,
   current?: AgentCheckState,
-  latestRelease?: AgentLatestRelease | null
+  latestRelease?: AgentLatestRelease | null,
+  adapterOptions?: { usesLocalCli?: boolean; localCliPath?: string | null }
 ): UiCheckItem[] {
   // For uvx agents, only treat uv as not-ready when the preflight result is
   // present AND its uv check isn't passing. With no result yet (or an errored
@@ -5177,7 +5236,10 @@ export function getAgentChecks(
   // The adapter explainer goes FIRST: it answers "why does this say not
   // installed when I have the CLI?" before the Version Status card below it
   // offers the Install that fixes it.
-  const adapterCheck = buildAcpAdapterCheck(current?.result?.adapter)
+  const adapterCheck = buildAcpAdapterCheck(
+    current?.result?.adapter,
+    adapterOptions
+  )
   return [adapterCheck, versionCheck, ...remoteChecks].filter(
     (check): check is UiCheckItem => check != null
   )
@@ -5367,6 +5429,17 @@ export function AcpAgentSettings() {
     agentType: AgentType
     release: AgentLatestRelease
   } | null>(null)
+  const [claudeLocalCliState, setClaudeLocalCliState] = useState<{
+    status: ClaudeLocalCliStatus | null
+    loading: boolean
+    error: string | null
+  }>({ status: null, loading: false, error: null })
+  const [updatingClaudeLocalCli, setUpdatingClaudeLocalCli] = useState(false)
+  // Raw text while #claude-local-cli-path is being edited, so trailing spaces
+  // and temporary empty values are not stripped mid-keystroke by trim().
+  const [claudeLocalCliDraftInput, setClaudeLocalCliDraftInput] = useState<
+    string | null
+  >(null)
   const [pluginModalOpen, setPluginModalOpen] = useState(false)
   const [pluginModalAgent, setPluginModalAgent] = useState<AgentType | null>(
     null
@@ -5755,6 +5828,60 @@ export function AcpAgentSettings() {
       current = false
     }
   }, [latestLookupTarget])
+
+  const isClaudeAgentSelected = selectedAgent?.agent_type === "claude_code"
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- reset paired with visit-scoped fetch below
+    setClaudeLocalCliDraftInput(null)
+    if (!isClaudeAgentSelected) {
+      setClaudeLocalCliState({ status: null, loading: false, error: null })
+      return
+    }
+    let current = true
+    setClaudeLocalCliState((prev) => ({
+      status: prev.status,
+      loading: true,
+      error: null,
+    }))
+    acpInspectClaudeLocalCli(true)
+      .then((status) => {
+        if (current) {
+          setClaudeLocalCliState({ status, loading: false, error: null })
+        }
+      })
+      .catch((err) => {
+        console.warn("[Settings] Claude local CLI inspect failed:", err)
+        if (current) {
+          setClaudeLocalCliState({
+            status: null,
+            loading: false,
+            error: toErrorMessage(err),
+          })
+        }
+      })
+    return () => {
+      current = false
+    }
+  }, [isClaudeAgentSelected])
+
+  const refreshClaudeLocalCli = useCallback(async () => {
+    setClaudeLocalCliState((prev) => ({
+      status: prev.status,
+      loading: true,
+      error: null,
+    }))
+    try {
+      const status = await acpInspectClaudeLocalCli(true)
+      setClaudeLocalCliState({ status, loading: false, error: null })
+    } catch (err) {
+      console.warn("[Settings] Claude local CLI refresh failed:", err)
+      setClaudeLocalCliState((prev) => ({
+        status: prev.status,
+        loading: false,
+        error: toErrorMessage(err),
+      }))
+    }
+  }, [])
 
   // A settings save (env or native config) only takes effect on the NEXT agent
   // start, so any running session of that agent stays on its launch-time config
@@ -6538,6 +6665,51 @@ export function AcpAgentSettings() {
     [runPreflight, t, installStream.start]
   )
 
+  const runClaudeLocalCliUpdate = useCallback(async () => {
+    if (busyActionRef.current.has("claude_code")) return
+    busyActionRef.current.add("claude_code")
+    setUpdatingClaudeLocalCli(true)
+    setBusyBinaryAction((prev) => ({ ...prev, claude_code: true }))
+    setRunningActionKind((prev) => ({ ...prev, claude_code: "upgrade_system" }))
+    const previous = claudeLocalCliState.status?.installedVersion ?? null
+    const taskId = randomUUID()
+    setStreamAgentType("claude_code")
+    await installStream.start(taskId)
+    try {
+      const status = await acpUpdateClaudeLocalCli(taskId)
+      setClaudeLocalCliState({ status, loading: false, error: null })
+      await runPreflight("claude_code")
+      const next = status.installedVersion
+      if (next && next === previous) {
+        toast.success(
+          t("toasts.claudeLocalCliAlreadyLatest", { version: next })
+        )
+      } else {
+        toast.success(t("toasts.claudeLocalCliUpdated"), {
+          description: next
+            ? t("toasts.localVersion", { version: next })
+            : undefined,
+        })
+      }
+    } catch (err) {
+      const message = toErrorMessage(err)
+      toast.error(t("toasts.claudeLocalCliUpdateFailed"), {
+        description: message,
+      })
+    } finally {
+      busyActionRef.current.delete("claude_code")
+      setUpdatingClaudeLocalCli(false)
+      setBusyBinaryAction((prev) => ({ ...prev, claude_code: false }))
+      setRunningActionKind((prev) => ({ ...prev, claude_code: undefined }))
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    claudeLocalCliState.status?.installedVersion,
+    runPreflight,
+    t,
+    installStream.start,
+  ])
+
   const handleFixAction = async (agent: AcpAgentInfo, action: UiFixAction) => {
     if (
       busyBinaryAction[agent.agent_type] ||
@@ -7130,8 +7302,36 @@ export function AcpAgentSettings() {
 
   const selectedChecks = useMemo(() => {
     if (!selectedAgent || !locale) return []
-    return getAgentChecks(selectedAgent, selectedCurrent, selectedLatestRelease)
-  }, [locale, selectedAgent, selectedCurrent, selectedLatestRelease])
+    const isClaude = selectedAgent.agent_type === "claude_code"
+    const savedLocalPath = isClaude
+      ? findEnvValueCaseInsensitive(
+          selectedAgent.env ?? {},
+          CLAUDE_LOCAL_CLI_ENV
+        )
+      : ""
+    const cliStatus = isClaude ? claudeLocalCliState.status : null
+    const activeLocalPath =
+      cliStatus?.configOrigin && cliStatus.configOrigin !== "none"
+        ? (cliStatus.effectivePath ?? cliStatus.configuredPath)
+        : savedLocalPath || null
+    return getAgentChecks(
+      selectedAgent,
+      selectedCurrent,
+      selectedLatestRelease,
+      isClaude
+        ? {
+            usesLocalCli: Boolean(activeLocalPath),
+            localCliPath: activeLocalPath,
+          }
+        : undefined
+    )
+  }, [
+    locale,
+    selectedAgent,
+    selectedCurrent,
+    selectedLatestRelease,
+    claudeLocalCliState.status,
+  ])
 
   // Seeds the fold state once per check: a check keeps the state it was first
   // seen with even if its status changes later, so this cannot be derived.
@@ -9428,6 +9628,255 @@ export function AcpAgentSettings() {
                       />
                     }
                   />
+                  {selectedAgent.agent_type === "claude_code" &&
+                    (() => {
+                      const draftCliPath = claudeLocalCliPath(
+                        selectedDraft.envText
+                      )
+                      const cliEnabled = draftCliPath.length > 0
+                      const cliExpanded =
+                        cliEnabled || claudeLocalCliDraftInput !== null
+                      const cliInputValue =
+                        claudeLocalCliDraftInput ?? draftCliPath
+                      const savedCliPath = findEnvValueCaseInsensitive(
+                        selectedAgent.env ?? {},
+                        CLAUDE_LOCAL_CLI_ENV
+                      )
+                      const cliDirty = draftCliPath !== savedCliPath
+                      const cliStatus = claudeLocalCliState.status
+                      const detectedPath =
+                        cliStatus?.detectedPath ??
+                        selectedCurrent?.result?.adapter?.native_path ??
+                        null
+                      const canUpdateLocal = Boolean(
+                        cliStatus?.effectivePath || detectedPath
+                      )
+                      const showExternalHint =
+                        !cliEnabled &&
+                        (cliStatus?.configOrigin === "settings_file" ||
+                          cliStatus?.configOrigin === "process_env")
+                      return (
+                        <AgentPanelCard
+                          title={t("claude.localCli.title")}
+                          description={t("claude.localCli.description")}
+                          htmlFor="claude-use-local-cli"
+                          control={
+                            <Switch
+                              id="claude-use-local-cli"
+                              checked={cliExpanded}
+                              onCheckedChange={(checked) => {
+                                setClaudeLocalCliDraftInput(null)
+                                updateSelectedDraft((current) => ({
+                                  ...current,
+                                  envText: setClaudeLocalCliExecutable(
+                                    current.envText,
+                                    checked
+                                      ? detectedPath || "claude"
+                                      : undefined
+                                  ),
+                                }))
+                              }}
+                              aria-label={t("claude.localCli.title")}
+                            />
+                          }
+                        >
+                          <div className="space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2 text-2xs">
+                                {claudeLocalCliState.loading ? (
+                                  <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                    {t("claude.localCli.checking")}
+                                  </span>
+                                ) : cliStatus?.installedVersion ? (
+                                  <>
+                                    <Badge variant="outline">
+                                      {t("claude.localCli.installedVersion", {
+                                        version: cliStatus.installedVersion,
+                                      })}
+                                    </Badge>
+                                    {cliStatus.updateAvailable &&
+                                    cliStatus.latestVersion ? (
+                                      <Badge variant="secondary">
+                                        {t("claude.localCli.updateAvailable", {
+                                          version: cliStatus.latestVersion,
+                                        })}
+                                      </Badge>
+                                    ) : cliStatus.latestVersion ? (
+                                      <span className="text-muted-foreground">
+                                        {t("claude.localCli.upToDate", {
+                                          version: cliStatus.latestVersion,
+                                        })}
+                                      </span>
+                                    ) : null}
+                                  </>
+                                ) : (
+                                  <span className="text-muted-foreground">
+                                    {t("claude.localCli.notDetected")}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="xs"
+                                  onClick={() => {
+                                    void refreshClaudeLocalCli()
+                                  }}
+                                  disabled={
+                                    claudeLocalCliState.loading ||
+                                    updatingClaudeLocalCli
+                                  }
+                                >
+                                  <RefreshCw
+                                    className={cn(
+                                      "h-3 w-3",
+                                      claudeLocalCliState.loading &&
+                                        "animate-spin"
+                                    )}
+                                  />
+                                  {t("claude.localCli.checkUpdates")}
+                                </Button>
+                                {canUpdateLocal &&
+                                  (cliStatus?.updateAvailable ||
+                                    !cliStatus?.latestVersion) && (
+                                    <Button
+                                      type="button"
+                                      variant={
+                                        cliStatus?.updateAvailable
+                                          ? "default"
+                                          : "outline"
+                                      }
+                                      size="xs"
+                                      onClick={() => {
+                                        void runClaudeLocalCliUpdate()
+                                      }}
+                                      disabled={
+                                        updatingClaudeLocalCli ||
+                                        Boolean(busyBinaryAction.claude_code)
+                                      }
+                                    >
+                                      {updatingClaudeLocalCli ? (
+                                        <>
+                                          <Loader2 className="h-3 w-3 animate-spin" />
+                                          {t("claude.localCli.updating")}
+                                        </>
+                                      ) : cliStatus?.updateAvailable &&
+                                        cliStatus.latestVersion ? (
+                                        t("claude.localCli.updateButton", {
+                                          version: cliStatus.latestVersion,
+                                        })
+                                      ) : (
+                                        t("claude.localCli.updateButtonPlain")
+                                      )}
+                                    </Button>
+                                  )}
+                              </div>
+                            </div>
+                            {cliStatus?.meetsMinVersion === false && (
+                              <p className="text-2xs text-amber-600 dark:text-amber-400">
+                                {t("claude.localCli.minVersionWarning", {
+                                  min: cliStatus.minSupportedVersion,
+                                })}
+                              </p>
+                            )}
+                            {cliExpanded ? (
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <label
+                                    htmlFor="claude-local-cli-path"
+                                    className="text-2xs text-muted-foreground"
+                                  >
+                                    {t("claude.localCli.pathLabel")}
+                                  </label>
+                                  {detectedPath &&
+                                    detectedPath !== draftCliPath && (
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="xs"
+                                        onMouseDown={(event) => {
+                                          event.preventDefault()
+                                        }}
+                                        onClick={() => {
+                                          setClaudeLocalCliDraftInput(null)
+                                          updateSelectedDraft((current) => ({
+                                            ...current,
+                                            envText:
+                                              setClaudeLocalCliExecutable(
+                                                current.envText,
+                                                detectedPath
+                                              ),
+                                          }))
+                                        }}
+                                      >
+                                        {t("claude.localCli.useDetectedPath")}
+                                      </Button>
+                                    )}
+                                </div>
+                                <Input
+                                  id="claude-local-cli-path"
+                                  value={cliInputValue}
+                                  onChange={(event) => {
+                                    const nextPath = event.target.value
+                                    setClaudeLocalCliDraftInput(nextPath)
+                                    updateSelectedDraft((current) => ({
+                                      ...current,
+                                      envText: setClaudeLocalCliExecutable(
+                                        current.envText,
+                                        nextPath
+                                      ),
+                                    }))
+                                  }}
+                                  onBlur={() => {
+                                    if (claudeLocalCliDraftInput === null) {
+                                      return
+                                    }
+                                    const normalized =
+                                      claudeLocalCliDraftInput.trim()
+                                    setClaudeLocalCliDraftInput(null)
+                                    updateSelectedDraft((current) => ({
+                                      ...current,
+                                      envText: setClaudeLocalCliExecutable(
+                                        current.envText,
+                                        normalized || undefined
+                                      ),
+                                    }))
+                                  }}
+                                  placeholder={t(
+                                    "claude.localCli.pathPlaceholder"
+                                  )}
+                                />
+                              </div>
+                            ) : (
+                              detectedPath && (
+                                <p className="text-2xs text-muted-foreground break-all">
+                                  {t("claude.localCli.detectedPathHint", {
+                                    path: detectedPath,
+                                  })}
+                                </p>
+                              )
+                            )}
+                            {showExternalHint && cliStatus?.configuredPath && (
+                              <p className="text-2xs text-muted-foreground break-all">
+                                {t(
+                                  cliStatus.configOrigin === "settings_file"
+                                    ? "claude.localCli.externalSettingsHint"
+                                    : "claude.localCli.externalProcessHint",
+                                  { path: cliStatus.configuredPath }
+                                )}
+                              </p>
+                            )}
+                            {cliDirty && (
+                              <p className="text-2xs text-amber-600 dark:text-amber-400">
+                                {t("claude.localCli.unsavedHint")}
+                              </p>
+                            )}
+                          </div>
+                        </AgentPanelCard>
+                      )
+                    })()}
                   {selectedAgent.agent_type === "claude_code" && (
                     <AgentPanelCard
                       title={t("claude.thinkingSummaries")}
@@ -9470,6 +9919,9 @@ export function AcpAgentSettings() {
                             toast.success(t("toasts.configSaved"), {
                               description: t("toasts.configSavedHint"),
                             })
+                            if (selectedAgent.agent_type === "claude_code") {
+                              void refreshClaudeLocalCli()
+                            }
                           })
                           .catch((err) => {
                             console.error("[Settings] save env failed:", err)
