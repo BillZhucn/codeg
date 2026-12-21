@@ -426,7 +426,7 @@ pub fn empty_status(error: Option<String>) -> BankStatus {
 
 enum MirrorRefresh {
     Updated {
-        data: ReferenceData,
+        data: Box<ReferenceData>,
         version: String,
         source_url: String,
     },
@@ -444,7 +444,7 @@ async fn download_from_mirrors(
         match refresh_from(source, cache, cached_version).await {
             Ok(Some((data, version))) => {
                 return Ok(MirrorRefresh::Updated {
-                    data,
+                    data: Box::new(data),
                     version,
                     source_url: (*source).to_string(),
                 });
@@ -521,7 +521,7 @@ pub async fn load_detector(data_dir: &Path, force_refresh: bool) -> Result<(Arc<
         }) => {
             let loaded = LoadedBank {
                 cache_path: path,
-                detector: Arc::new(Detector { data }),
+                detector: Arc::new(Detector { data: *data }),
                 version,
                 source_url: Some(source_url),
                 checked_at: SystemTime::now(),

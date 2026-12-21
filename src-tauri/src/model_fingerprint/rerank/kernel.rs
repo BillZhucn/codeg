@@ -115,7 +115,7 @@ pub(super) fn adjust(groups: &[Rc<Features>], counts: &[usize]) -> Vector {
     let n = groups.len() - 1;
     let weights: Vector = counts
         .iter()
-        .flat_map(|&c| std::iter::repeat(1. / c as f64).take(c))
+        .flat_map(|&c| std::iter::repeat_n(1. / c as f64, c))
         .collect();
     let centers = series(n + 1, |i| dot(&k[i][..n], &weights) / counts.len() as f64);
     let grand = dot(&centers[..n], &weights) / counts.len() as f64;
