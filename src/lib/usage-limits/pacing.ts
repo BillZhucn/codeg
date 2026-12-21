@@ -246,6 +246,18 @@ export function computeWindowPacing(
   }
 }
 
+/**
+ * Position (0..100) of the elapsed-time reference tick on a progress bar,
+ * matching the bar's `used` (elapsed %) or `left` (remaining %) orientation.
+ */
+export function paceMarkerPercent(
+  elapsedPercent: number,
+  readout: "used" | "left"
+): number {
+  const safe = clamp(elapsedPercent, 0, 100)
+  return readout === "used" ? safe : 100 - safe
+}
+
 export function formatPaceRate(rate: number, locale: string): string {
   const safe = Math.max(0, Number.isFinite(rate) ? rate : 0)
   return new Intl.NumberFormat(locale, {
