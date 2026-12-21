@@ -15,7 +15,7 @@ use crate::model_fingerprint::challenge::generate_challenges;
 use crate::model_fingerprint::features::{minimum_numbers, parse_numbers};
 use crate::model_fingerprint::request::Options;
 use crate::model_fingerprint::{
-    finish_run, register_run, Api, Challenge, DetectConfig, DetectResult, Detector, Error, Sample,
+    register_run, Api, Challenge, DetectConfig, DetectResult, Detector, Error, RunGuard, Sample,
     SampleState,
 };
 
@@ -35,14 +35,6 @@ static SAMPLE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 });
-
-struct RunGuard(String);
-
-impl Drop for RunGuard {
-    fn drop(&mut self) {
-        finish_run(&self.0);
-    }
-}
 
 enum Failure {
     Timeout,
@@ -673,10 +665,34 @@ pub async fn detect_live<F>(
 where
     F: Fn(usize, &Challenge, &Sample) + Send + Sync + 'static,
 {
-    let options = Arc::new(Options::new(config)?);
-    let challenges = generate_challenges(options.count)?;
     let cancel = register_run(&run_id);
     let _guard = RunGuard(run_id.clone());
+    detect_live_with_cancel(detector, config, run_id, cancel, on_progress).await
+}
+
+/// Runs one live detection round using a pre-registered cancellation token so
+/// callers can cancel during cold reference-bank initialization as well.
+pub async fn detect_live_with_cancel<F>(
+    detector: Arc<Detector>,
+    config: &DetectConfig,
+    run_id: String,
+    cancel: CancellationToken,
+    on_progress: F,
+) -> Result<DetectResult, Error>
+where
+    F: Fn(usize, &Challenge, &Sample) + Send + Sync + 'static,
+{
+    let options = Arc::new(Options::new(config)?);
+    let challenges = generate_challenges(options.count)?;
+    if cancel.is_cancelled() {
+        return Ok(DetectResult {
+            run_id,
+            challenges,
+            samples: Vec::new(),
+            analysis: None,
+            error: Some("Cancelled.".into()),
+        });
+    }
     let on_progress = Arc::new(on_progress);
 
     for (index, challenge) in challenges.iter().enumerate() {
@@ -767,5 +783,59 @@ mod tests {
         assert!(!cleaned.contains("sk-secret-123"));
         assert!(cleaned.contains("[REDACTED]"));
         assert!(!cleaned.contains('\x1b'));
+    }
+
+    #[tokio::test]
+    async fn detect_live_with_cancel_returns_cancelled_without_spawning_requests() {
+        let detector = Arc::new(Detector {
+            data: crate::model_fingerprint::data::ReferenceData {
+                built_at: String::new(),
+                models: Vec::new(),
+                base_sha256: String::new(),
+                ranker: crate::model_fingerprint::ranker::Ranker {
+                    head_params: Vec::new(),
+                    full_params: Vec::new(),
+                    lda_weights: Vec::new(),
+                    lda_bias: Vec::new(),
+                    references: Vec::new(),
+                    hellinger: crate::model_fingerprint::ranker::FeatureBank {
+                        feature_mean: Vec::new(),
+                        feature_scale: Vec::new(),
+                        nuisance_basis: Vec::new(),
+                        centroids: Vec::new(),
+                    },
+                    ordered: crate::model_fingerprint::ranker::FeatureBank {
+                        feature_mean: Vec::new(),
+                        feature_scale: Vec::new(),
+                        nuisance_basis: Vec::new(),
+                        centroids: Vec::new(),
+                    },
+                    environment_centroids: Vec::new(),
+                    blend_frequency: 0.0,
+                    blend_positional: 0.0,
+                    positional: crate::model_fingerprint::ranker::PositionalHead {
+                        params: Vec::new(),
+                        weights: Vec::new(),
+                        bias: Vec::new(),
+                    },
+                },
+                rerank: None,
+                calibration: None,
+            },
+        });
+        let config = DetectConfig {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: "sk-test".into(),
+            model: "test-model".into(),
+            ..DetectConfig::default()
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = detect_live_with_cancel(detector, &config, "run-1".into(), cancel, |_, _, _| {})
+            .await
+            .unwrap();
+        assert_eq!(result.error.as_deref(), Some("Cancelled."));
+        assert!(result.samples.is_empty());
+        assert!(result.analysis.is_none());
     }
 }

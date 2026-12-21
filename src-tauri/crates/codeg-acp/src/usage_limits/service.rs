@@ -1256,22 +1256,44 @@ fn apply_passive_balances(
 }
 
 fn record_entry_history(state: &mut State, id: &str, now: DateTime<Utc>) -> bool {
-    let Some(entry) = state.entries.get(id) else {
-        return false;
+    let (fingerprint, reports) = {
+        let Some(entry) = state.entries.get(id) else {
+            return false;
+        };
+        (entry.fingerprint.clone(), entry.reports())
     };
-    let UsageState::Available(figures) = &entry.report.state else {
-        return false;
-    };
-    history::record_sample(
-        &mut state.usage_history,
-        &entry.report.id,
-        entry.report.source,
-        entry.report.provider_name.as_deref(),
-        entry.report.account_label.as_deref(),
-        entry.fingerprint.as_deref(),
-        figures,
-        now,
-    )
+    let mut changed = false;
+    for report in reports {
+        let UsageState::Available(figures) = &report.state else {
+            continue;
+        };
+        changed |= history::record_sample(
+            &mut state.usage_history,
+            &report.id,
+            report.source,
+            report.provider_name.as_deref(),
+            report.account_label.as_deref(),
+            fingerprint.as_deref(),
+            figures,
+            now,
+        );
+    }
+    changed
+}
+
+fn active_history_reports(state: &State) -> Vec<(String, Option<String>)> {
+    state
+        .entries
+        .values()
+        .filter(|entry| entry.listed)
+        .flat_map(|entry| {
+            let fingerprint = entry.fingerprint.clone();
+            entry
+                .reports()
+                .into_iter()
+                .map(move |report| (report.id, fingerprint.clone()))
+        })
+        .collect()
 }
 
 fn persist_usage_history_if_changed(
@@ -1469,12 +1491,7 @@ pub async fn history(
     }
     let range_secs = range_hours.map(|h| i64::from(h.clamp(1, 24 * 365)) * 3600);
     let state = lock();
-    let active: Vec<(String, Option<String>)> = state
-        .entries
-        .values()
-        .filter(|entry| entry.listed)
-        .map(|entry| (entry.report.id.clone(), entry.fingerprint.clone()))
-        .collect();
+    let active = active_history_reports(&state);
     history::snapshot_for(&state.usage_history, &active, range_secs, Utc::now())
 }
 
@@ -4845,5 +4862,46 @@ mod tests {
             vec![credits],
             at(20)
         ));
+    }
+
+    #[test]
+    fn records_and_returns_history_for_extension_account_reports() {
+        let mut state = State::default();
+        let mut entry = codex_entry();
+        entry.report.id = "ext:demo:usage".into();
+        entry.report.source = UsageSource::Extension;
+        entry.fingerprint = Some("ext:demo:usage".into());
+        entry.report.state = UsageState::Available(UsageFigures::default());
+        entry.report.succeeded_at = Some(at(10));
+        entry.extension_accounts = vec![
+            ExtensionAccount {
+                id: "acct-a".into(),
+                label: Some("Account A".into()),
+                plan: None,
+                figures: UsageFigures {
+                    windows: vec![window("ext:five_hour", 32.0)],
+                    ..UsageFigures::default()
+                },
+            },
+            ExtensionAccount {
+                id: "acct-b".into(),
+                label: Some("Account B".into()),
+                plan: None,
+                figures: UsageFigures {
+                    windows: vec![window("ext:daily", 64.0)],
+                    ..UsageFigures::default()
+                },
+            },
+        ];
+        state.entries.insert("ext:demo:usage".into(), entry);
+
+        assert!(record_entry_history(&mut state, "ext:demo:usage", at(10)));
+        let active = active_history_reports(&state);
+        let snap = history::snapshot_for(&state.usage_history, &active, Some(3600), at(20));
+        assert_eq!(snap.reports.len(), 2);
+        assert_eq!(snap.reports[0].report_id, "ext:demo:usage#acct-a");
+        assert_eq!(snap.reports[0].points[0].windows[0].used_percent, 32.0);
+        assert_eq!(snap.reports[1].report_id, "ext:demo:usage#acct-b");
+        assert_eq!(snap.reports[1].points[0].windows[0].used_percent, 64.0);
     }
 }

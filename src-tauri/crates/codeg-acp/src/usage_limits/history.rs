@@ -38,6 +38,8 @@ pub struct PersistedReportHistory {
     pub provider_name: Option<String>,
     #[serde(default)]
     pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coalesce_anchor_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub points: Vec<UsageHistoryPoint>,
 }
@@ -164,12 +166,14 @@ pub fn record_sample(
             source,
             provider_name: provider_name.map(str::to_string),
             account_label: account_label.map(str::to_string),
+            coalesce_anchor_at: None,
             points: Vec::new(),
         });
 
     if entry.fingerprint.as_deref() != fingerprint {
         entry.fingerprint = fingerprint.map(str::to_string);
         entry.points.clear();
+        entry.coalesce_anchor_at = None;
         changed = true;
     }
     if entry.source != source {
@@ -190,6 +194,9 @@ pub fn record_sample(
     if entry.points.len() != before_len {
         changed = true;
     }
+    if entry.points.is_empty() {
+        entry.coalesce_anchor_at = None;
+    }
 
     if let Some(last) = entry.points.last_mut() {
         let elapsed = (now - last.at).num_seconds();
@@ -199,13 +206,17 @@ pub fn record_sample(
         if points_nearly_equal(last, &next) && elapsed < HEARTBEAT_SECS {
             return changed;
         }
-        if elapsed < COALESCE_SECS && !is_reset_transition(last, &next) {
+        let anchor = entry.coalesce_anchor_at.unwrap_or(last.at);
+        let since_anchor = (now - anchor).num_seconds();
+        if (0..COALESCE_SECS).contains(&since_anchor) && !is_reset_transition(last, &next) {
             *last = next;
+            entry.coalesce_anchor_at = Some(anchor);
             return true;
         }
     }
 
     entry.points.push(next);
+    entry.coalesce_anchor_at = Some(now);
     if entry.points.len() > MAX_POINTS_PER_REPORT {
         let drop_count = entry.points.len() - MAX_POINTS_PER_REPORT;
         entry.points.drain(..drop_count);
@@ -362,6 +373,28 @@ mod tests {
             at(45 + HEARTBEAT_SECS),
         ));
         assert_eq!(h.entries["claude:1"].points.len(), 3);
+    }
+
+    #[test]
+    fn coalescing_anchor_prevents_indefinite_overwrite_on_steady_updates() {
+        let mut h = PersistedUsageHistory::default();
+        for (step, remaining) in [100.0, 99.0, 98.0, 97.0, 96.0, 95.0].into_iter().enumerate() {
+            assert!(record_sample(
+                &mut h,
+                "codex:1",
+                UsageSource::Codex,
+                None,
+                Some("u@example.com"),
+                Some("fp-1"),
+                &figures(10.0 + step as f64, 18_000, Some(remaining)),
+                at(step as i64 * 30),
+            ));
+        }
+        let points = &h.entries["codex:1"].points;
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[0].balances[0].remaining, Some(99.0));
+        assert_eq!(points[1].balances[0].remaining, Some(97.0));
+        assert_eq!(points[2].balances[0].remaining, Some(95.0));
     }
 
     #[test]

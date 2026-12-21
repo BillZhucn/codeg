@@ -144,19 +144,22 @@ export function ModelFingerprintDialog({
     }
   }, [])
 
-  const applyProviderSelection = useCallback((provider: ModelProviderInfo) => {
-    setProviderValue(String(provider.id))
-    const firstEndpoint = provider.endpoints[0]
-    if (firstEndpoint) {
-      setApi(protocolToApi(firstEndpoint.protocol))
-      setBaseUrl(firstEndpoint.baseUrl)
-    }
-    setApiKey("")
-    setModel((cur) => {
-      if (cur.trim()) return cur
-      return provider.models[0]?.id ?? ""
-    })
-  }, [])
+  const applyProviderSelection = useCallback(
+    (provider: ModelProviderInfo, preserveModel = false) => {
+      setProviderValue(String(provider.id))
+      const firstEndpoint = provider.endpoints[0]
+      if (firstEndpoint) {
+        setApi(protocolToApi(firstEndpoint.protocol))
+      }
+      setBaseUrl(firstEndpoint?.baseUrl ?? "")
+      setApiKey("")
+      setModel((cur) => {
+        if (preserveModel && cur.trim()) return cur
+        return provider.models[0]?.id ?? ""
+      })
+    },
+    []
+  )
 
   useEffect(() => {
     if (!open) return
@@ -173,7 +176,10 @@ export function ModelFingerprintDialog({
         if (initialProviderId !== null) {
           const matched = rows.find((p) => p.id === initialProviderId)
           if (matched) {
-            applyProviderSelection(matched)
+            applyProviderSelection(
+              matched,
+              providerValue === String(matched.id)
+            )
             return
           }
         }
@@ -182,7 +188,7 @@ export function ModelFingerprintDialog({
           providerValue === CUSTOM_PROVIDER_VALUE &&
           !baseUrl
         ) {
-          applyProviderSelection(rows[0])
+          applyProviderSelection(rows[0], false)
         }
       })
       .catch(() => {})
@@ -256,8 +262,7 @@ export function ModelFingerprintDialog({
     }
     const provider = providers.find((p) => String(p.id) === value)
     if (provider) {
-      setModel(provider.models[0]?.id ?? "")
-      applyProviderSelection(provider)
+      applyProviderSelection(provider, false)
     }
   }
 

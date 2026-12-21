@@ -128,30 +128,62 @@ pub async fn model_fingerprint_detect_core(
         timeout: params.timeout_secs.unwrap_or(120.0),
     };
 
-    let (detector, _) = model_fingerprint::data::load_detector(data_dir, false)
-        .await
-        .map_err(|e| AppCommandError::configuration_invalid(e.to_string()))?;
-
     let run_id = params
         .run_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let cancel = model_fingerprint::register_run(&run_id);
+    let _guard = model_fingerprint::RunGuard(run_id.clone());
+
+    let detector = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Ok(DetectResult {
+                run_id,
+                challenges: model_fingerprint::generate_challenges(config.count)
+                    .unwrap_or_default(),
+                samples: Vec::new(),
+                analysis: None,
+                error: Some("Cancelled.".into()),
+            });
+        }
+        res = model_fingerprint::data::load_detector(data_dir, false) => {
+            res.map_err(|e| AppCommandError::configuration_invalid(e.to_string()))?.0
+        }
+    };
+    if cancel.is_cancelled() {
+        return Ok(DetectResult {
+            run_id,
+            challenges: model_fingerprint::generate_challenges(config.count)
+                .unwrap_or_default(),
+            samples: Vec::new(),
+            analysis: None,
+            error: Some("Cancelled.".into()),
+        });
+    }
+
     let run_id_for_cb = run_id.clone();
     let emitter_for_cb = emitter.clone();
 
-    model_fingerprint::sample::detect_live(detector, &config, run_id, move |index, challenge, sample| {
-        emit_event(
-            &emitter_for_cb,
-            PROGRESS_EVENT,
-            DetectProgressEvent {
-                run_id: run_id_for_cb.clone(),
-                index,
-                challenge: challenge.clone(),
-                sample: sample.clone(),
-            },
-        );
-    })
+    model_fingerprint::sample::detect_live_with_cancel(
+        detector,
+        &config,
+        run_id,
+        cancel,
+        move |index, challenge, sample| {
+            emit_event(
+                &emitter_for_cb,
+                PROGRESS_EVENT,
+                DetectProgressEvent {
+                    run_id: run_id_for_cb.clone(),
+                    index,
+                    challenge: challenge.clone(),
+                    sample: sample.clone(),
+                },
+            );
+        },
+    )
     .await
     .map_err(|e| AppCommandError::invalid_input(e.to_string()))
 }

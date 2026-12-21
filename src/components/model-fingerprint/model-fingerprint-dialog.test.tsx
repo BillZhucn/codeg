@@ -167,4 +167,108 @@ describe("ModelFingerprintDialog", () => {
     expect(screen.getAllByText("Claude Sonnet 4.5").length).toBeGreaterThan(0)
     expect(screen.getAllByText("91.0%").length).toBeGreaterThan(0)
   })
+
+  it("resets model when switching to a different provider and preserves edits for the same provider", async () => {
+    h.listProviders.mockResolvedValue([
+      {
+        id: 7,
+        name: "Provider A",
+        api_key: "",
+        api_key_masked: "sk-••••",
+        endpoints: [
+          {
+            protocol: "anthropic_messages",
+            baseUrl: "https://provider-a.example/anthropic",
+          },
+        ],
+        models: [{ id: "claude-sonnet-4-5" }],
+        preset_id: null,
+        bound_agents: [],
+        created_at: "",
+        updated_at: "",
+      },
+      {
+        id: 8,
+        name: "Provider B",
+        api_key: "",
+        api_key_masked: "sk-••••",
+        endpoints: [
+          {
+            protocol: "openai_chat",
+            baseUrl: "https://provider-b.example/v1",
+          },
+        ],
+        models: [{ id: "gpt-5" }],
+        preset_id: null,
+        bound_agents: [],
+        created_at: "",
+        updated_at: "",
+      },
+    ])
+
+    const user = userEvent.setup()
+    const { rerender } = render(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ModelFingerprintDialog
+          open
+          onOpenChange={() => {}}
+          initialProviderId={7}
+        />
+      </NextIntlClientProvider>
+    )
+
+    const modelInput = await screen.findByDisplayValue("claude-sonnet-4-5")
+    await user.clear(modelInput)
+    await user.type(modelInput, "custom-model-a")
+    expect(modelInput).toHaveValue("custom-model-a")
+
+    // Close and reopen the same provider: custom model edit is preserved.
+    rerender(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ModelFingerprintDialog
+          open={false}
+          onOpenChange={() => {}}
+          initialProviderId={7}
+        />
+      </NextIntlClientProvider>
+    )
+    rerender(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ModelFingerprintDialog
+          open
+          onOpenChange={() => {}}
+          initialProviderId={7}
+        />
+      </NextIntlClientProvider>
+    )
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("custom-model-a")).toBeInTheDocument()
+    )
+
+    // Close and reopen a different provider: model and endpoint reset to B.
+    rerender(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ModelFingerprintDialog
+          open={false}
+          onOpenChange={() => {}}
+          initialProviderId={8}
+        />
+      </NextIntlClientProvider>
+    )
+    rerender(
+      <NextIntlClientProvider locale="en" messages={en}>
+        <ModelFingerprintDialog
+          open
+          onOpenChange={() => {}}
+          initialProviderId={8}
+        />
+      </NextIntlClientProvider>
+    )
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("gpt-5")).toBeInTheDocument()
+    )
+    expect(
+      screen.getByDisplayValue("https://provider-b.example/v1")
+    ).toBeInTheDocument()
+  })
 })
