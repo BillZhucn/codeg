@@ -26,12 +26,19 @@ import {
 import * as api from "@/lib/api"
 import { FOLDER_PREVIEW_SIZE } from "./sidebar-conversation-grouping"
 import type { DbConversationSummary, FolderDetail } from "@/lib/types"
-import type { SidebarSectionOrder } from "@/lib/sidebar-view-mode-storage"
+import type {
+  SidebarListMode,
+  SidebarSectionOrder,
+} from "@/lib/sidebar-view-mode-storage"
 import type { TagFilter } from "@/lib/conversation-tags"
 import {
   resetAppWorkspaceStore,
   useAppWorkspaceStore,
 } from "@/stores/app-workspace-store"
+import {
+  resetConversationUncheckedStore,
+  useConversationUncheckedStore,
+} from "@/stores/conversation-unchecked-store"
 import enMessages from "@/i18n/messages/en.json"
 import { RECENT_GROUPING_MODE_KEY } from "@/lib/sidebar-view-mode-storage"
 import {
@@ -361,6 +368,8 @@ const harness: {
   rerender: () => void
   /** The sections' order the list is given; its default when unset. */
   sectionOrder?: SidebarSectionOrder
+  listMode?: SidebarListMode
+  showCompleted?: boolean
 } = { rerender: () => {} }
 function Harness() {
   const [, setTick] = useState(0)
@@ -369,9 +378,10 @@ function Harness() {
   }, [])
   return (
     <SidebarConversationList
-      showCompleted
+      showCompleted={harness.showCompleted ?? true}
       sortMode="created"
       sectionOrder={harness.sectionOrder}
+      listMode={harness.listMode}
     />
   )
 }
@@ -392,6 +402,8 @@ function tree() {
 // describe's own beforeEach seeds its folders/conversations fixture on top.
 beforeEach(() => {
   harness.sectionOrder = undefined
+  harness.listMode = undefined
+  harness.showCompleted = undefined
   resetAppWorkspaceStore()
   useAppWorkspaceStore.setState({
     conversationsLoading: false,
@@ -3041,6 +3053,208 @@ describe("SidebarConversationList — active sub-session trees", () => {
     ).toBe(810)
     expect(
       document.querySelector('[data-conversation-id="801"]')
+    ).not.toBeNull()
+  })
+})
+
+describe("SidebarConversationList — Activity mode pinned group", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: FIXED })
+    probes.card = 0
+    probes.folder = 0
+    harness.listMode = "activity"
+    harness.showCompleted = true
+    resetConversationUncheckedStore()
+    const folders = [folder(1, "Folder 1")]
+    store.activeTabId = null
+    store.tabSpec = []
+    useAppWorkspaceStore.setState({
+      folders,
+      allFolders: folders,
+    })
+  })
+
+  afterEach(() => {
+    resetConversationUncheckedStore()
+    vi.useRealTimers()
+  })
+
+  it("renders pinned conversations in the top Pinned group above Priorities and Today without duplicates", () => {
+    useAppWorkspaceStore.setState({
+      conversations: [
+        conv(11, 1, {
+          title: "Pinned Idle",
+          status: "pending_review",
+          updated_at: new Date(FIXED - 60_000).toISOString(),
+          pinned_at: new Date(FIXED - 10_000).toISOString(),
+        }),
+        conv(12, 1, {
+          title: "Pinned Running",
+          status: "in_progress",
+          updated_at: new Date(FIXED - 120_000).toISOString(),
+          pinned_at: new Date(FIXED - 20_000).toISOString(),
+        }),
+        conv(13, 1, {
+          title: "Unpinned Running",
+          status: "in_progress",
+          updated_at: new Date(FIXED - 30_000).toISOString(),
+        }),
+        conv(14, 1, {
+          title: "Unpinned Today",
+          status: "pending_review",
+          updated_at: new Date(FIXED - 40_000).toISOString(),
+        }),
+      ],
+    })
+
+    render(tree())
+
+    const pinnedHeader = document.querySelector(
+      '[data-activity-group="pinned"]'
+    ) as HTMLElement
+    const prioritiesHeader = document.querySelector(
+      '[data-activity-group="priorities"]'
+    ) as HTMLElement
+    const todayHeader = document.querySelector(
+      '[data-activity-group="today"]'
+    ) as HTMLElement
+    expect(pinnedHeader).not.toBeNull()
+    expect(prioritiesHeader).not.toBeNull()
+    expect(todayHeader).not.toBeNull()
+    expect(pinnedHeader.textContent).toContain("Pinned")
+    expect(pinnedHeader.textContent).toContain("2")
+
+    const groupOrder = [
+      ...document.querySelectorAll("[data-activity-group]"),
+    ].map((el) => el.getAttribute("data-activity-group"))
+    expect(groupOrder).toEqual(["pinned", "priorities", "today"])
+
+    const text = document.body.textContent ?? ""
+    expect(text.indexOf("Pinned")).toBeLessThan(text.indexOf("Pinned Idle"))
+    expect(text.indexOf("Pinned Idle")).toBeLessThan(
+      text.indexOf("Pinned Running")
+    )
+    expect(text.indexOf("Pinned Running")).toBeLessThan(
+      text.indexOf("Priorities")
+    )
+    expect(text.indexOf("Priorities")).toBeLessThan(
+      text.indexOf("Unpinned Running")
+    )
+    expect(text.indexOf("Unpinned Running")).toBeLessThan(text.indexOf("Today"))
+    expect(text.indexOf("Today")).toBeLessThan(text.indexOf("Unpinned Today"))
+    expect(probes.card).toBe(4)
+  })
+
+  it("keeps completed pinned conversations visible when showCompleted is false while hiding completed unpinned ones", () => {
+    harness.showCompleted = false
+    useAppWorkspaceStore.setState({
+      conversations: [
+        conv(21, 1, {
+          title: "Pinned Completed",
+          status: "completed",
+          updated_at: new Date(FIXED - 60_000).toISOString(),
+          pinned_at: new Date(FIXED - 10_000).toISOString(),
+        }),
+        conv(22, 1, {
+          title: "Unpinned Completed",
+          status: "completed",
+          updated_at: new Date(FIXED - 30_000).toISOString(),
+        }),
+      ],
+    })
+
+    render(tree())
+
+    expect(
+      document.querySelector('[data-activity-group="pinned"]')
+    ).not.toBeNull()
+    expect(document.body.textContent).toContain("Pinned Completed")
+    expect(document.body.textContent).not.toContain("Unpinned Completed")
+  })
+
+  it("scopes mark-all-checked independently to the Pinned and Priorities groups", () => {
+    useAppWorkspaceStore.setState({
+      conversations: [
+        conv(31, 1, {
+          title: "Pinned Unchecked",
+          status: "pending_review",
+          updated_at: new Date(FIXED - 60_000).toISOString(),
+          pinned_at: new Date(FIXED - 10_000).toISOString(),
+        }),
+        conv(32, 1, {
+          title: "Unpinned Running",
+          status: "in_progress",
+          updated_at: new Date(FIXED - 30_000).toISOString(),
+        }),
+        conv(33, 1, {
+          title: "Unpinned Unchecked",
+          status: "pending_review",
+          updated_at: new Date(FIXED - 50_000).toISOString(),
+        }),
+      ],
+    })
+    useConversationUncheckedStore.setState({
+      uncheckedIds: new Set([31]),
+    })
+
+    const { rerender } = render(tree())
+
+    const pinnedHeader = document.querySelector(
+      '[data-activity-group="pinned"]'
+    ) as HTMLElement
+    const prioritiesHeader = document.querySelector(
+      '[data-activity-group="priorities"]'
+    ) as HTMLElement
+    const pinnedClear = pinnedHeader.querySelector("[data-mark-all-checked]")
+    expect(pinnedClear).not.toBeNull()
+    expect(prioritiesHeader.querySelector("[data-mark-all-checked]")).toBeNull()
+
+    // Add an unchecked id in priorities and verify each button clears only its own group.
+    act(() => {
+      useConversationUncheckedStore.setState({
+        uncheckedIds: new Set([31, 33]),
+      })
+    })
+    rerender(tree())
+
+    const prioritiesClear = (
+      document.querySelector(
+        '[data-activity-group="priorities"]'
+      ) as HTMLElement
+    ).querySelector("[data-mark-all-checked]") as HTMLElement
+    expect(prioritiesClear).not.toBeNull()
+
+    fireEvent.click(
+      (
+        document.querySelector('[data-activity-group="pinned"]') as HTMLElement
+      ).querySelector("[data-mark-all-checked]") as HTMLElement
+    )
+    expect(useConversationUncheckedStore.getState().uncheckedIds).toEqual(
+      new Set([33])
+    )
+
+    fireEvent.click(prioritiesClear)
+    expect(useConversationUncheckedStore.getState().uncheckedIds).toEqual(
+      new Set()
+    )
+  })
+
+  it("omits the Pinned group when nothing is pinned", () => {
+    useAppWorkspaceStore.setState({
+      conversations: [
+        conv(41, 1, {
+          title: "Unpinned Today",
+          status: "pending_review",
+          updated_at: new Date(FIXED - 60_000).toISOString(),
+        }),
+      ],
+    })
+
+    render(tree())
+
+    expect(document.querySelector('[data-activity-group="pinned"]')).toBeNull()
+    expect(
+      document.querySelector('[data-activity-group="today"]')
     ).not.toBeNull()
   })
 })
