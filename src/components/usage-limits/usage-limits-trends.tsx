@@ -66,11 +66,15 @@ function formatTooltipTime(ms: number, locale: string): string {
   }).format(new Date(ms))
 }
 
-function formatCreditsValue(value: number, unitLabel: string): string {
+function formatCreditsValue(
+  value: number,
+  unitLabel: string,
+  locale: string
+): string {
   if (unitLabel === "credits") {
     return Number.isInteger(value) ? String(value) : value.toFixed(1)
   }
-  return formatMoney(value, unitLabel)
+  return formatMoney(value, unitLabel, locale)
 }
 
 function xScale(
@@ -757,11 +761,11 @@ function CreditsTrendCard({
           label:
             s.id === "reset_credits" ? t("trends.resetCreditsSeries") : s.label,
           color: s.color,
-          valueText: formatCreditsValue(pt.value, s.unitLabel),
+          valueText: formatCreditsValue(pt.value, s.unitLabel, locale),
         }
       })
       .filter((row): row is NonNullable<typeof row> => row !== null)
-  }, [hoverMs, model.series, t])
+  }, [hoverMs, model.series, t, locale])
 
   const hoverX =
     hoverMs !== null && plotWidth > 0

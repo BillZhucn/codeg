@@ -809,6 +809,7 @@ fn has_unrefreshed_window_reset(entry: &Entry, now: DateTime<Utc>) -> bool {
 
 /// Whether `entry` should be read now. `manual` skips only the schedule —
 /// never the minimum interval or a wait (plan §7).
+#[cfg(test)]
 fn due(entry: &Entry, settings: &UsageLimitsSettings, now: DateTime<Utc>, manual: bool) -> bool {
     due_with_claude_activity(entry, settings, now, manual, false)
 }
@@ -1423,7 +1424,7 @@ pub async fn snapshot(db: &AppDatabase, data_dir: &Path) -> UsageLimitsSnapshot 
     } else {
         (Vec::new(), Vec::new())
     };
-    let (cold_claude_targets, cold_codex_targets): (Vec<(String, Target)>, Vec<(String, CodexLocation)>) = {
+    let (cold_claude_targets, cold_codex_targets) = {
         let mut state = lock();
         // Settings were saved while this looked: what it found follows the old
         // ones, and the save publishes its own.
@@ -1433,7 +1434,7 @@ pub async fn snapshot(db: &AppDatabase, data_dir: &Path) -> UsageLimitsSnapshot 
         if state.db_conn.is_none() {
             state.db_conn = Some(db.conn.clone());
         }
-        let claude = found
+        let claude: Vec<(String, Target)> = found
             .iter()
             .filter(|item| {
                 item.target.is_claude()
@@ -1445,7 +1446,7 @@ pub async fn snapshot(db: &AppDatabase, data_dir: &Path) -> UsageLimitsSnapshot 
             })
             .map(|item| (item.id.clone(), item.target.clone()))
             .collect();
-        let codex = found
+        let codex: Vec<(String, CodexLocation)> = found
             .iter()
             .filter_map(|item| {
                 let Target::Codex(location) = &item.target else {
@@ -1705,6 +1706,7 @@ pub fn notify_antigravity_turn_completed(
     spawn_read(id, start.0, start.1, false, false, start.2, emitter.clone());
 }
 
+#[cfg(test)]
 fn should_refresh_claude_after_turn(
     entry: &Entry,
     settings: &UsageLimitsSettings,
