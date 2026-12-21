@@ -1343,6 +1343,7 @@ export function FileTreeTab() {
     new Map()
   )
   const lazyLoadingDirPathsRef = useRef<Set<string>>(new Set())
+  const pendingRevealTargetRef = useRef<string | null>(null)
   const lazyCacheGenRef = useRef(0)
   const prevTabActiveRef = useRef(tabActive)
   const prevTabFolderPathRef = useRef(folder?.path)
@@ -1387,6 +1388,7 @@ export function FileTreeTab() {
     setLoadingDirs(new Set())
     gitignoreCacheRef.current.clear()
     lazyCacheGenRef.current += 1
+    pendingRevealTargetRef.current = null
     lazyLoadedChildrenByPathRef.current.clear()
     lazyLoadingDirPathsRef.current.clear()
   }, [folder?.path])
@@ -1430,23 +1432,58 @@ export function FileTreeTab() {
     setFocusedTreePath(selectedTreePath)
   }, [selectedTreePath, folder?.path])
 
-  // Handle pending reveal path: expand all ancestor directories once tree is loaded
+  // Handle pending reveal path: expand all ancestor directories once tree is
+  // loaded, and retain the target across lazy-load passes so deep directories
+  // (>200 entries) also get their pagination limit raised once loaded.
   const hasNodes = nodes.length > 0
   useEffect(() => {
     // Skip while the deferred tree still lags the active folder — consuming the
     // reveal now would expand it against the PREVIOUS folder's tree (a no-op that
     // drops the request). Re-runs once folderStale clears on the settled tree.
-    if (!pendingRevealPath || !hasNodes || folderStale) return
-    consumePendingRevealPath()
-    const segments = pendingRevealPath.split("/").filter(Boolean)
+    if (!hasNodes || folderStale) return
+    if (pendingRevealPath) {
+      consumePendingRevealPath()
+      pendingRevealTargetRef.current = pendingRevealPath
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- expands ancestor directories for a one-shot reveal request
+      setExpandedPaths((prev) => {
+        const next = new Set(prev)
+        next.add(FILE_TREE_ROOT_PATH)
+        let idx = pendingRevealPath.indexOf("/")
+        while (idx !== -1) {
+          next.add(pendingRevealPath.slice(0, idx))
+          idx = pendingRevealPath.indexOf("/", idx + 1)
+        }
+        next.add(pendingRevealPath)
+        return next
+      })
+    }
+
+    const target = pendingRevealTargetRef.current
+    if (!target) return
+    const segments = target.split("/").filter(Boolean)
     const bumps: Array<[string, number]> = []
     let cursorNodes: readonly FileTreeNode[] = nodes
     let parentKey = FILE_TREE_ROOT_PATH
     let currentPath = ""
-    for (const segment of segments) {
+    let resolved = true
+    let waitingForLazy = false
+    for (let s = 0; s < segments.length; s++) {
+      const segment = segments[s]
       currentPath = currentPath ? `${currentPath}/${segment}` : segment
       const idx = cursorNodes.findIndex((item) => item.path === currentPath)
-      if (idx === -1) break
+      if (idx === -1) {
+        resolved = false
+        if (parentKey !== FILE_TREE_ROOT_PATH && cursorNodes.length === 0) {
+          const normalizedParent = normalizeComparePath(parentKey)
+          if (
+            normalizedParent &&
+            !lazyLoadedChildrenByPathRef.current.has(normalizedParent)
+          ) {
+            waitingForLazy = true
+          }
+        }
+        break
+      }
       if (idx >= FILE_TREE_DIR_PAGE_SIZE) {
         bumps.push([
           parentKey,
@@ -1455,12 +1492,14 @@ export function FileTreeTab() {
         ])
       }
       const matched = cursorNodes[idx]
-      if (matched.kind !== "dir") break
+      if (matched.kind !== "dir") {
+        resolved = s === segments.length - 1
+        break
+      }
       cursorNodes = matched.children
       parentKey = matched.path
     }
     if (bumps.length > 0) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- expands pagination limits along the revealed path
       setDirVisibleLimit((prev) => {
         let changed = false
         const next = { ...prev }
@@ -1473,17 +1512,9 @@ export function FileTreeTab() {
         return changed ? next : prev
       })
     }
-    setExpandedPaths((prev) => {
-      const next = new Set(prev)
-      next.add(FILE_TREE_ROOT_PATH)
-      let idx = pendingRevealPath.indexOf("/")
-      while (idx !== -1) {
-        next.add(pendingRevealPath.slice(0, idx))
-        idx = pendingRevealPath.indexOf("/", idx + 1)
-      }
-      next.add(pendingRevealPath)
-      return next
-    })
+    if (resolved || !waitingForLazy) {
+      pendingRevealTargetRef.current = null
+    }
   }, [
     pendingRevealPath,
     consumePendingRevealPath,

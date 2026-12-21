@@ -17,6 +17,31 @@ const retainedQueues = new Map<string, QueuedMessage[]>()
 const retainedEditingItemIds = new Map<string, string>()
 
 const QUEUE_STORAGE_PREFIX = "codeg:message-queue:v1:"
+const QUEUE_OWNER_SESSION_KEY = "codeg:message-queue:owner-id"
+const QUEUE_OWNER_LEASE_MS = 60_000
+
+let fallbackWindowOwnerId: string | null = null
+
+interface PersistedQueueRecord {
+  v: 2
+  ownerId: string | null
+  updatedAt: number
+  items: QueuedMessage[]
+}
+
+function getWindowQueueOwnerId(): string {
+  if (typeof window === "undefined") return "ssr"
+  try {
+    const existing = window.sessionStorage.getItem(QUEUE_OWNER_SESSION_KEY)
+    if (existing) return existing
+    const created = randomUUID()
+    window.sessionStorage.setItem(QUEUE_OWNER_SESSION_KEY, created)
+    return created
+  } catch {
+    if (!fallbackWindowOwnerId) fallbackWindowOwnerId = randomUUID()
+    return fallbackWindowOwnerId
+  }
+}
 
 function queueStorageFullKey(storageKey: string): string {
   return `${QUEUE_STORAGE_PREFIX}${storageKey}`
@@ -32,27 +57,92 @@ function isValidQueuedMessage(raw: unknown): raw is QueuedMessage {
   return Array.isArray(draft.blocks) && typeof draft.displayText === "string"
 }
 
-function readPersistedQueue(storageKey: string | undefined): QueuedMessage[] {
-  if (!storageKey || typeof window === "undefined") return []
+function parsePersistedRecord(raw: string | null): PersistedQueueRecord | null {
+  if (!raw) return null
   try {
-    const raw = window.localStorage.getItem(queueStorageFullKey(storageKey))
-    if (!raw) return []
     const parsed = JSON.parse(raw) as unknown
-    if (!Array.isArray(parsed)) return []
+    if (Array.isArray(parsed)) {
+      const items: QueuedMessage[] = []
+      for (const entry of parsed) {
+        if (!isValidQueuedMessage(entry)) continue
+        items.push(withoutPromptHandle(entry))
+      }
+      return { v: 2, ownerId: null, updatedAt: 0, items }
+    }
+    if (!parsed || typeof parsed !== "object") return null
+    const rec = parsed as Partial<PersistedQueueRecord>
+    if (!Array.isArray(rec.items)) return null
     const items: QueuedMessage[] = []
-    for (const entry of parsed) {
+    for (const entry of rec.items) {
       if (!isValidQueuedMessage(entry)) continue
       items.push(withoutPromptHandle(entry))
     }
-    return items
+    return {
+      v: 2,
+      ownerId: typeof rec.ownerId === "string" ? rec.ownerId : null,
+      updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : 0,
+      items,
+    }
+  } catch {
+    return null
+  }
+}
+
+function isClaimedByAnotherWindow(
+  record: PersistedQueueRecord,
+  myOwnerId: string
+): boolean {
+  if (!record.ownerId || record.ownerId === myOwnerId) return false
+  return Date.now() - record.updatedAt < QUEUE_OWNER_LEASE_MS
+}
+
+function readAndClaimPersistedQueue(
+  storageKey: string | undefined,
+  myOwnerId: string
+): QueuedMessage[] {
+  if (!storageKey || typeof window === "undefined") return []
+  try {
+    const record = parsePersistedRecord(
+      window.localStorage.getItem(queueStorageFullKey(storageKey))
+    )
+    if (!record || record.items.length === 0) return []
+    if (isClaimedByAnotherWindow(record, myOwnerId)) return []
+    writePersistedQueue(storageKey, record.items, myOwnerId)
+    return record.items
   } catch {
     return []
   }
 }
 
+function releasePersistedQueueOwner(
+  storageKey: string | undefined,
+  myOwnerId: string
+): void {
+  if (!storageKey || typeof window === "undefined") return
+  try {
+    const fullKey = queueStorageFullKey(storageKey)
+    const record = parsePersistedRecord(window.localStorage.getItem(fullKey))
+    if (!record || record.ownerId !== myOwnerId) return
+    if (record.items.length === 0) {
+      window.localStorage.removeItem(fullKey)
+      return
+    }
+    const released: PersistedQueueRecord = {
+      v: 2,
+      ownerId: null,
+      updatedAt: Date.now(),
+      items: record.items,
+    }
+    window.localStorage.setItem(fullKey, JSON.stringify(released))
+  } catch {
+    /* ignore */
+  }
+}
+
 function writePersistedQueue(
   storageKey: string | undefined,
-  next: QueuedMessage[]
+  next: QueuedMessage[],
+  ownerId: string
 ): void {
   if (!storageKey || typeof window === "undefined") return
   const fullKey = queueStorageFullKey(storageKey)
@@ -65,18 +155,29 @@ function writePersistedQueue(
     return
   }
   const serializable = next.map(withoutPromptHandle)
+  const record: PersistedQueueRecord = {
+    v: 2,
+    ownerId,
+    updatedAt: Date.now(),
+    items: serializable,
+  }
   try {
-    window.localStorage.setItem(fullKey, JSON.stringify(serializable))
+    window.localStorage.setItem(fullKey, JSON.stringify(record))
   } catch {
     // QuotaExceededError (e.g. large base64 image in a queued draft): fall back
     // to persisting display text so the user's message text is never lost.
-    const textOnly: QueuedMessage[] = serializable.map((item) => ({
-      ...item,
-      draft: {
-        blocks: [{ type: "text", text: item.draft.displayText }],
-        displayText: item.draft.displayText,
-      },
-    }))
+    const textOnly: PersistedQueueRecord = {
+      v: 2,
+      ownerId,
+      updatedAt: record.updatedAt,
+      items: serializable.map((item) => ({
+        ...item,
+        draft: {
+          blocks: [{ type: "text", text: item.draft.displayText }],
+          displayText: item.draft.displayText,
+        },
+      })),
+    }
     try {
       window.localStorage.setItem(fullKey, JSON.stringify(textOnly))
     } catch {
@@ -253,10 +354,16 @@ export function useMessageQueue(
   options: UseMessageQueueOptions = {}
 ): UseMessageQueueReturn {
   const { retainKey, storageKey } = options
+  const ownerIdRef = useRef<string | null>(null)
+  const getOwnerId = useCallback(() => {
+    if (!ownerIdRef.current) ownerIdRef.current = getWindowQueueOwnerId()
+    return ownerIdRef.current
+  }, [])
   const [queue, setQueue] = useState<QueuedMessage[]>(() => {
     const retained = retainKey ? retainedQueues.get(retainKey) : undefined
     if (retained) return retained
-    return readPersistedQueue(storageKey)
+    const ownerId = getWindowQueueOwnerId()
+    return readAndClaimPersistedQueue(storageKey, ownerId)
   })
   const [editingItemId, setEditingItemId] = useState<string | null>(() => {
     if (!retainKey) return null
@@ -284,8 +391,9 @@ export function useMessageQueue(
     const prevKey = storageKeyRef.current
     if (prevKey === storageKey) return
     storageKeyRef.current = storageKey
+    const ownerId = getOwnerId()
     if (prevKey && queueRef.current.length > 0) {
-      writePersistedQueue(storageKey, queueRef.current)
+      writePersistedQueue(storageKey, queueRef.current, ownerId)
       discardPersistedMessageQueue(prevKey)
       return
     }
@@ -293,19 +401,87 @@ export function useMessageQueue(
       discardPersistedMessageQueue(prevKey)
     }
     if (queueRef.current.length === 0 && storageKey) {
-      const hydrated = readPersistedQueue(storageKey)
+      const hydrated = readAndClaimPersistedQueue(storageKey, ownerId)
       if (hydrated.length > 0) {
         queueRef.current = hydrated
         retainQueue(retainKeyRef.current, hydrated)
-        // eslint-disable-next-line react-hooks/set-state-in-effect -- hydrates persisted queue after storageKey switches
         setQueue(hydrated)
       }
     }
-  }, [storageKey])
+  }, [storageKey, getOwnerId])
+  useEffect(() => {
+    if (!storageKey || typeof window === "undefined") return
+    const fullKey = queueStorageFullKey(storageKey)
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== fullKey) return
+      const myOwnerId = getOwnerId()
+      const record = parsePersistedRecord(event.newValue)
+      // Another window cleared the queue, or claimed the same hydrated items
+      // (break simultaneous-mount ties deterministically by ownerId).
+      const currentIds = new Set(queueRef.current.map((item) => item.id))
+      const overlapsCurrent =
+        record != null && record.items.some((item) => currentIds.has(item.id))
+      const lostOwnership =
+        !record ||
+        record.items.length === 0 ||
+        (overlapsCurrent &&
+          record.ownerId !== null &&
+          record.ownerId !== myOwnerId &&
+          isClaimedByAnotherWindow(record, myOwnerId) &&
+          record.ownerId < myOwnerId)
+      if (lostOwnership && queueRef.current.length > 0) {
+        queueRef.current = []
+        retainQueue(retainKeyRef.current, [])
+        setQueue([])
+      }
+    }
+    const handlePageHide = () => {
+      releasePersistedQueueOwner(storageKeyRef.current, getOwnerId())
+    }
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted || !storageKeyRef.current) return
+      const myOwnerId = getOwnerId()
+      const record = parsePersistedRecord(
+        window.localStorage.getItem(queueStorageFullKey(storageKeyRef.current))
+      )
+      if (!record || record.items.length === 0) {
+        if (queueRef.current.length > 0) {
+          queueRef.current = []
+          retainQueue(retainKeyRef.current, [])
+          setQueue([])
+        }
+        return
+      }
+      if (isClaimedByAnotherWindow(record, myOwnerId)) {
+        if (queueRef.current.length > 0) {
+          queueRef.current = []
+          retainQueue(retainKeyRef.current, [])
+          setQueue([])
+        }
+        return
+      }
+      if (queueRef.current.length > 0) {
+        writePersistedQueue(storageKeyRef.current, queueRef.current, myOwnerId)
+      }
+    }
+    window.addEventListener("storage", handleStorage)
+    window.addEventListener("pagehide", handlePageHide)
+    window.addEventListener("pageshow", handlePageShow)
+    return () => {
+      window.removeEventListener("storage", handleStorage)
+      window.removeEventListener("pagehide", handlePageHide)
+      window.removeEventListener("pageshow", handlePageShow)
+    }
+  }, [storageKey, getOwnerId])
   useEffect(() => {
     const key = retainKeyRef.current
     return () => {
-      if (!key) return
+      if (!key) {
+        if (storageKeyRef.current) {
+          releasePersistedQueueOwner(storageKeyRef.current, getOwnerId())
+        }
+        return
+      }
       if (retainOnUnmountRef.current?.() === true) {
         retainQueue(key, queueRef.current)
         retainEditingItem(key, editingItemIdRef.current)
@@ -317,17 +493,20 @@ export function useMessageQueue(
         }
       }
     }
-  }, [])
+  }, [getOwnerId])
 
   // Update the authoritative ref first, then schedule the render. A plain value
   // (not a functional updater) is correct because `queueRef.current` is always
   // the latest committed value.
-  const commit = useCallback((next: QueuedMessage[]) => {
-    queueRef.current = next
-    retainQueue(retainKeyRef.current, next)
-    writePersistedQueue(storageKeyRef.current, next)
-    setQueue(next)
-  }, [])
+  const commit = useCallback(
+    (next: QueuedMessage[]) => {
+      queueRef.current = next
+      retainQueue(retainKeyRef.current, next)
+      writePersistedQueue(storageKeyRef.current, next, getOwnerId())
+      setQueue(next)
+    },
+    [getOwnerId]
+  )
 
   const enqueue = useCallback(
     (draft: PromptDraft, modeId: string | null, opts?: QueueItemOptions) => {

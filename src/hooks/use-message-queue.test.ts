@@ -239,6 +239,7 @@ describe("useMessageQueue localStorage persistence", () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
+    window.sessionStorage.removeItem("codeg:message-queue:owner-id")
     for (const key of usedStorageKeys) discardPersistedMessageQueue(key)
     usedStorageKeys.clear()
     for (const key of usedRetainKeys) discardRetainedMessageQueue(key)
@@ -403,5 +404,55 @@ describe("useMessageQueue localStorage persistence", () => {
       displayText: "look at this",
     })
     second.unmount()
+  })
+
+  it("does not duplicate a persisted queue already owned by another live window and drops copies on storage claim", () => {
+    const storageKey = trackStorage("conv:cross-window")
+    const fullKey = `codeg:message-queue:v1:${storageKey}`
+    window.sessionStorage.setItem("codeg:message-queue:owner-id", "win-b")
+    window.localStorage.setItem(
+      fullKey,
+      JSON.stringify({
+        v: 2,
+        ownerId: "win-a",
+        updatedAt: Date.now(),
+        items: [{ id: "q1", draft: draft("from win-a"), modeId: null }],
+      })
+    )
+
+    const otherWindow = renderHook(() => useMessageQueue({ storageKey }))
+    expect(otherWindow.result.current.queue).toEqual([])
+    otherWindow.unmount()
+
+    // Once the other window releases ownership (e.g. reload/close), hydration claims it.
+    window.localStorage.setItem(
+      fullKey,
+      JSON.stringify({
+        v: 2,
+        ownerId: null,
+        updatedAt: Date.now(),
+        items: [{ id: "q1", draft: draft("from win-a"), modeId: null }],
+      })
+    )
+    const resumed = renderHook(() => useMessageQueue({ storageKey }))
+    expect(texts(resumed.result.current.queue)).toEqual(["from win-a"])
+
+    // If a lower-id window simultaneously claims the queue, this window drops its copy.
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: fullKey,
+          newValue: JSON.stringify({
+            v: 2,
+            ownerId: "win-a",
+            updatedAt: Date.now(),
+            items: [{ id: "q1", draft: draft("from win-a"), modeId: null }],
+          }),
+        })
+      )
+    })
+    expect(resumed.result.current.queue).toEqual([])
+    resumed.unmount()
+    window.sessionStorage.removeItem("codeg:message-queue:owner-id")
   })
 })
