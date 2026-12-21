@@ -613,4 +613,52 @@ describe("DirectoryBrowser — tilde (~) expansion", () => {
     })
     await screen.findByText("child")
   })
+
+  it("does not reuse an in-flight request from a previous browsing session", async () => {
+    listing.set("/home/me", [dir("slow", "/home/me/slow", true)])
+    const resolvers: Array<(entries: DirectoryEntry[]) => void> = []
+    api.listDirectoryEntries.mockImplementation((path: string) => {
+      if (path === "/home/me/slow") {
+        return new Promise<DirectoryEntry[]>((resolve) => {
+          resolvers.push(resolve)
+        })
+      }
+      return Promise.resolve(listing.get(path) ?? [])
+    })
+
+    const TestWrapper = ({ active }: { active: boolean }) => (
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <DirectoryBrowser
+          active={active}
+          initialPath="/home/me"
+          value=""
+          onValueChange={() => {}}
+        />
+      </NextIntlClientProvider>
+    )
+
+    const { rerender } = render(<TestWrapper active />)
+    const firstRow = await screen.findByText("slow")
+    const firstToggle =
+      firstRow.closest("button")?.querySelector("[role='button']") ?? firstRow
+    fireEvent.click(firstToggle)
+    expect(resolvers).toHaveLength(1)
+
+    // Hide and reopen while the first session's request is still pending.
+    rerender(<TestWrapper active={false} />)
+    rerender(<TestWrapper active />)
+
+    const secondRow = await screen.findByText("slow")
+    const secondToggle =
+      secondRow.closest("button")?.querySelector("[role='button']") ?? secondRow
+    fireEvent.click(secondToggle)
+    expect(resolvers).toHaveLength(2)
+
+    await act(async () => {
+      resolvers[0]([dir("stale-child", "/home/me/slow/stale-child")])
+      resolvers[1]([dir("fresh-child", "/home/me/slow/fresh-child")])
+    })
+    await screen.findByText("fresh-child")
+    expect(screen.queryByText("stale-child")).toBeNull()
+  })
 })

@@ -165,7 +165,10 @@ export const DirectoryBrowser = forwardRef<
 
   const initialized = useRef(false)
   const inFlightRef = useRef(
-    new Map<string, Promise<DirectoryEntry[] | null>>()
+    new Map<
+      string,
+      { gen: number; promise: Promise<DirectoryEntry[] | null> }
+    >()
   )
   // Monotonic session id, bumped synchronously on every real show/hide
   // transition. Async flows capture it before awaiting and discard their writes
@@ -179,6 +182,7 @@ export const DirectoryBrowser = forwardRef<
     if (prevActive.current !== active) {
       prevActive.current = active
       sessionGen.current += 1
+      inFlightRef.current.clear()
     }
   }, [active])
   // A host can also unmount the panel without ever flipping `active`: the
@@ -224,10 +228,10 @@ export const DirectoryBrowser = forwardRef<
     (path: string): Promise<DirectoryEntry[] | null> => {
       // Already cached
       if (entries.has(path)) return Promise.resolve(entries.get(path)!)
-      const existing = inFlightRef.current.get(path)
-      if (existing) return existing
-
       const gen = sessionGen.current
+      const existing = inFlightRef.current.get(path)
+      if (existing && existing.gen === gen) return existing.promise
+
       setLoading((prev) => new Set(prev).add(path))
       setError(null)
       const promise = (async () => {
@@ -243,7 +247,10 @@ export const DirectoryBrowser = forwardRef<
           if (gen === sessionGen.current) setError(t("errorLoadingDir"))
           return null
         } finally {
-          inFlightRef.current.delete(path)
+          const current = inFlightRef.current.get(path)
+          if (current?.gen === gen && current.promise === promise) {
+            inFlightRef.current.delete(path)
+          }
           if (gen === sessionGen.current) {
             setLoading((prev) => {
               const next = new Set(prev)
@@ -253,7 +260,7 @@ export const DirectoryBrowser = forwardRef<
           }
         }
       })()
-      inFlightRef.current.set(path, promise)
+      inFlightRef.current.set(path, { gen, promise })
       return promise
     },
     [entries, t]

@@ -55,35 +55,55 @@ export function ServerFileBrowserDialog({
   const [error, setError] = useState<string | null>(null)
 
   const initialized = useRef(false)
-  const inFlightRef = useRef(new Map<string, Promise<DirectoryItem[] | null>>())
+  const sessionGen = useRef(0)
+  const prevOpen = useRef(open)
+  const inFlightRef = useRef(
+    new Map<string, { gen: number; promise: Promise<DirectoryItem[] | null> }>()
+  )
   const { loadHomeDir, resolvePath } = useHomePathResolver(open)
+
+  useEffect(() => {
+    if (prevOpen.current !== open) {
+      prevOpen.current = open
+      sessionGen.current += 1
+      inFlightRef.current.clear()
+    }
+  }, [open])
 
   const loadEntries = useCallback(
     (path: string): Promise<DirectoryItem[] | null> => {
       if (entries.has(path)) return Promise.resolve(entries.get(path)!)
+      const gen = sessionGen.current
       const existing = inFlightRef.current.get(path)
-      if (existing) return existing
+      if (existing && existing.gen === gen) return existing.promise
 
       setLoading((prev) => new Set(prev).add(path))
       setError(null)
       const promise = (async () => {
         try {
           const result = await listDirectoryWithFiles(path)
-          setEntries((prev) => new Map(prev).set(path, result))
+          if (gen === sessionGen.current) {
+            setEntries((prev) => new Map(prev).set(path, result))
+          }
           return result
         } catch {
-          setError(t("errorLoadingDir"))
+          if (gen === sessionGen.current) setError(t("errorLoadingDir"))
           return null
         } finally {
-          inFlightRef.current.delete(path)
-          setLoading((prev) => {
-            const next = new Set(prev)
-            next.delete(path)
-            return next
-          })
+          const current = inFlightRef.current.get(path)
+          if (current?.gen === gen && current.promise === promise) {
+            inFlightRef.current.delete(path)
+          }
+          if (gen === sessionGen.current) {
+            setLoading((prev) => {
+              const next = new Set(prev)
+              next.delete(path)
+              return next
+            })
+          }
         }
       })()
-      inFlightRef.current.set(path, promise)
+      inFlightRef.current.set(path, { gen, promise })
       return promise
     },
     [entries, t]
@@ -145,8 +165,10 @@ export function ServerFileBrowserDialog({
         })
         return
       }
+      const gen = sessionGen.current
       setExpandedPaths((prev) => new Set(prev).add(path))
       const result = await loadEntries(path)
+      if (gen !== sessionGen.current) return
       if (result === null) {
         setExpandedPaths((prev) => {
           if (!prev.has(path)) return prev

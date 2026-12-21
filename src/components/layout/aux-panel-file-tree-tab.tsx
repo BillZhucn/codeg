@@ -1343,6 +1343,9 @@ export function FileTreeTab() {
     new Map()
   )
   const lazyLoadingDirPathsRef = useRef<Set<string>>(new Set())
+  const lazyCacheGenRef = useRef(0)
+  const prevTabActiveRef = useRef(tabActive)
+  const prevTabFolderPathRef = useRef(folder?.path)
   const loadDirectoryChildrenRef = useRef<
     ((dirPath: string) => Promise<void>) | null
   >(null)
@@ -1383,6 +1386,7 @@ export function FileTreeTab() {
     setDirVisibleLimit({})
     setLoadingDirs(new Set())
     gitignoreCacheRef.current.clear()
+    lazyCacheGenRef.current += 1
     lazyLoadedChildrenByPathRef.current.clear()
     lazyLoadingDirPathsRef.current.clear()
   }, [folder?.path])
@@ -1515,7 +1519,9 @@ export function FileTreeTab() {
       const pathsToReload = Array.from(expandedPathsRef.current).filter(
         (path) => path !== FILE_TREE_ROOT_PATH
       )
+      lazyCacheGenRef.current += 1
       lazyLoadedChildrenByPathRef.current.clear()
+      lazyLoadingDirPathsRef.current.clear()
       gitignoreCacheRef.current.clear()
       setGitignoreCacheVersion((v) => v + 1)
       await workspaceState.requestResync("manual_refresh")
@@ -1530,6 +1536,43 @@ export function FileTreeTab() {
     },
     [folder?.path, workspaceState]
   )
+
+  // While hidden, the envelope subscription is detached so FS changes inside
+  // lazy-loaded directories beyond snapshot depth cannot invalidate our cache.
+  // Invalidate and re-hydrate expanded lazy directories when resuming the tab.
+  useEffect(() => {
+    const wasActive = prevTabActiveRef.current
+    const prevFolderPath = prevTabFolderPathRef.current
+    prevTabActiveRef.current = tabActive
+    prevTabFolderPathRef.current = folder?.path
+    if (wasActive || !tabActive || !folder?.path) return
+    if (prevFolderPath !== folder.path) return
+
+    const pathsToReload = Array.from(expandedPathsRef.current).filter(
+      (path) => {
+        if (path === FILE_TREE_ROOT_PATH) return false
+        const normalized = normalizeComparePath(path)
+        return (
+          normalized.length > 0 &&
+          (lazyLoadedChildrenByPathRef.current.has(normalized) ||
+            lazyLoadingDirPathsRef.current.has(normalized))
+        )
+      }
+    )
+    lazyCacheGenRef.current += 1
+    lazyLoadedChildrenByPathRef.current.clear()
+    lazyLoadingDirPathsRef.current.clear()
+    gitignoreCacheRef.current.clear()
+    setLoadingDirs(new Set())
+    setGitignoreCacheVersion((v) => v + 1)
+
+    const loader = loadDirectoryChildrenRef.current
+    if (loader) {
+      for (const path of pathsToReload) {
+        void loader(path)
+      }
+    }
+  }, [tabActive, folder?.path])
 
   // Tree updates are the only source that should cause a full setNodes.
   // applyLazyTreeOverrides rebuilds every directory node object, which forces
@@ -1599,6 +1642,7 @@ export function FileTreeTab() {
         return
       }
 
+      const cacheGen = lazyCacheGenRef.current
       lazyLoadingDirPathsRef.current.add(normalizedDirPath)
       setLoadingDirs((prev) => {
         if (prev.has(normalizedDirPath)) return prev
@@ -1611,6 +1655,7 @@ export function FileTreeTab() {
           joinFsPath(rootPath, normalizedDirPath),
           1
         )
+        if (cacheGen !== lazyCacheGenRef.current) return
         const prefixed = prefixFileTreeNodePaths(subtree, normalizedDirPath)
         lazyLoadedChildrenByPathRef.current.set(normalizedDirPath, prefixed)
         setNodes((prev) =>
@@ -1619,13 +1664,15 @@ export function FileTreeTab() {
       } catch {
         // Ignore lazy load failures and keep current collapsed/empty state.
       } finally {
-        lazyLoadingDirPathsRef.current.delete(normalizedDirPath)
-        setLoadingDirs((prev) => {
-          if (!prev.has(normalizedDirPath)) return prev
-          const next = new Set(prev)
-          next.delete(normalizedDirPath)
-          return next
-        })
+        if (cacheGen === lazyCacheGenRef.current) {
+          lazyLoadingDirPathsRef.current.delete(normalizedDirPath)
+          setLoadingDirs((prev) => {
+            if (!prev.has(normalizedDirPath)) return prev
+            const next = new Set(prev)
+            next.delete(normalizedDirPath)
+            return next
+          })
+        }
       }
     },
     [folder?.path]
