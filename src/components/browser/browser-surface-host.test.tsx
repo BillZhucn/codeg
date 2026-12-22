@@ -56,6 +56,7 @@ import {
   getBrowserCreateOutcome,
   getBrowserTabState,
   hasSurfaceClaim,
+  releaseBrowserTab,
   requestBrowserBoundsResync,
   resetBrowserTabStoreForTests,
   setBrowserTabState,
@@ -487,7 +488,7 @@ describe("BrowserSurfaceHost", () => {
         backendId="doc-1"
         storeKey="browser:doc-1"
         create={create}
-        destroyOnUnmount
+        onDetach={releaseBrowserTab}
       />
     )
     await flush()

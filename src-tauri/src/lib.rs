@@ -774,7 +774,7 @@ mod tauri_app {
             .manage(crate::browser::BrowserRegistry::default())
             .manage(crate::browser::egress::EgressRegistry::default())
             .manage(crate::browser::BrowserDownloads::default())
-            .manage(crate::browser::DocGuests::default())
+            .manage(crate::browser::DocGuests::load(desktop_data_dir.as_deref()))
             .manage(crate::browser::confirm::EvalConsent::new())
             .manage(crate::browser::open_request::OpenRequests::new())
             .manage(crate::browser::policy::BrowserPolicy::load())

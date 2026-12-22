@@ -866,7 +866,7 @@ fn document_protocol(
         let app = app.clone();
         let tab_id = tab_id.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let served = grant.serve(&request);
+            let served = grant.serve(&tab_id, &request);
             let reset = served.reset.is_some();
             if let Some(reset) = &served.reset {
                 tracing::info!(

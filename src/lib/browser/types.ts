@@ -384,6 +384,9 @@ export interface DocReset {
 /** `browser://doc-state`: mode and status of one document guest. */
 export interface DocGuestState {
   tabId: string
+  /** Desktop directory trust and active file watching, respectively. */
+  trusted?: boolean
+  liveReload?: boolean
   mode: DocMode
   /** Absolute directory every request is confined to. */
   root: string

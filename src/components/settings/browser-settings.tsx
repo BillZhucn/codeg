@@ -43,6 +43,7 @@ import {
   Network,
   Plus,
   ServerCog,
+  ShieldCheck,
   Trash2,
   UserRound,
   Wrench,
@@ -106,6 +107,12 @@ import {
   type SurfaceOverride,
 } from "@/lib/browser/browser-prefs"
 import {
+  getTrustedDocDirs,
+  resolveDocDir,
+  setDocDirTrust,
+  subscribeDocTrust,
+} from "@/lib/browser/doc-trust"
+import {
   HOST_RULE_ACTIONS,
   hostRulePatternKey,
   normalizeHostRulePattern,
@@ -118,7 +125,8 @@ import type {
   BrowserProxyStatus,
   WireHostRule,
 } from "@/lib/browser/types"
-import { isDesktop } from "@/lib/platform"
+import { isDesktop, openFileDialog } from "@/lib/platform"
+import { isRemoteDesktopMode } from "@/lib/transport"
 
 // Literal message keys per id — next-intl only resolves literal keys, so the
 // lookup tables keep the rows data-driven without losing key checking.
@@ -519,6 +527,129 @@ function ProfilesEditor({
   )
 }
 
+/** Shorten Windows drive paths for display only. The shell expects the
+ * exact canonical path on both grant and removal. */
+function displayDocDir(path: string): string {
+  return path.replace(/^\\\\\?\\(?=[a-z]:\\)/i, "")
+}
+
+function TrustedDocFolders() {
+  const t = useTranslations("BrowserSettings")
+  const [dirs, setDirs] = useState<string[]>([])
+  const [pending, setPending] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    let revision = 0
+    const refresh = () => {
+      const request = ++revision
+      void getTrustedDocDirs().then(
+        (paths) => {
+          if (request === revision) setDirs(paths)
+        },
+        (error: unknown) => {
+          if (request === revision) toast.error(toErrorMessage(error))
+        }
+      )
+    }
+    const unsubscribe = subscribeDocTrust(refresh)
+    refresh()
+    return () => {
+      revision++
+      unsubscribe()
+    }
+  }, [])
+
+  const choose = async () => {
+    if (isRemoteDesktopMode()) return
+    setBusy(true)
+    try {
+      const path = await openFileDialog({ directory: true, multiple: false })
+      if (typeof path === "string" && path && !isRemoteDesktopMode()) {
+        setPending(await resolveDocDir(path))
+      }
+    } catch (error) {
+      toast.error(toErrorMessage(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const change = async (path: string, trusted: boolean) => {
+    if (isRemoteDesktopMode()) return
+    setBusy(true)
+    try {
+      setDirs(await setDocDirTrust(path, trusted))
+      setPending(null)
+    } catch (error) {
+      toast.error(toErrorMessage(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <SettingRow
+      icon={ShieldCheck}
+      title={t("trustedHtmlTitle")}
+      description={t("trustedHtmlHint")}
+      control={
+        <Button variant="outline" size="sm" disabled={busy} onClick={choose}>
+          <Plus />
+          {t("trustedHtmlAdd")}
+        </Button>
+      }
+    >
+      {dirs.map((path) => (
+        <div key={path} className="flex items-center gap-2">
+          <code dir="auto" className="min-w-0 flex-1 break-all text-xs">
+            {displayDocDir(path)}
+          </code>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={t("trustedHtmlRemove", { path: displayDocDir(path) })}
+            disabled={busy}
+            onClick={() => void change(path, false)}
+          >
+            <Trash2 />
+          </Button>
+        </div>
+      ))}
+      <AlertDialog
+        open={pending !== null}
+        onOpenChange={(open) => {
+          if (!open && !busy) setPending(null)
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("trustedHtmlConfirm")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("trustedHtmlWarning")}
+              <code dir="auto" className="mt-2 block break-all text-foreground">
+                {pending && displayDocDir(pending)}
+              </code>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy}>{t("cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={busy}
+              onClick={(event) => {
+                event.preventDefault()
+                if (pending) void change(pending, true)
+              }}
+            >
+              {t("trustedHtmlAllow")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </SettingRow>
+  )
+}
+
 export function BrowserSettings() {
   const t = useTranslations("BrowserSettings")
   const prefs = useBrowserPrefs()
@@ -854,6 +985,7 @@ export function BrowserSettings() {
                   />
                 }
               />
+              {docGuest && !isRemoteDesktopMode() && <TrustedDocFolders />}
               <SettingRow
                 icon={Wrench}
                 title={t("devtoolsTitle")}

@@ -56,6 +56,7 @@ import enMessages from "@/i18n/messages/en.json"
 import { DocGuestPreview } from "./doc-guest-preview"
 import {
   browserWorkspaceTabId,
+  getDocGuestState,
   resetBrowserTabStoreForTests,
   setBrowserTabNotice,
   setBrowserTabState,
@@ -152,6 +153,19 @@ function openedId(): string {
 }
 
 describe("DocGuestPreview", () => {
+  function mockTrusted(liveReload = true) {
+    api.browserDocOpen.mockImplementation(({ tabId }: { tabId: string }) =>
+      Promise.resolve({
+        state: {
+          ...tabState(tabId),
+          loading: false,
+          url: "http://codeg-doc.doc/report.html",
+        },
+        doc: docState(tabId, { mode: "dynamic", trusted: true, liveReload }),
+      })
+    )
+  }
+
   beforeEach(() => {
     resetBrowserTabStoreForTests()
     resetBrowserPrefsForTests()
@@ -167,6 +181,8 @@ describe("DocGuestPreview", () => {
     api.openWithOsHandler.mockClear()
   })
   afterEach(() => {
+    window.dispatchEvent(new Event("pagehide"))
+    vi.useRealTimers()
     vi.restoreAllMocks()
   })
 
@@ -346,7 +362,7 @@ describe("DocGuestPreview", () => {
     expect(api.browserReload).toHaveBeenCalledWith(id)
   })
 
-  it("tears the guest down on unmount; the next mount gets a guest of its own", async () => {
+  it("closes untrusted guests rather than running them in the background", async () => {
     const first = renderPreview()
     await flush()
     const id = openedId()
@@ -360,6 +376,153 @@ describe("DocGuestPreview", () => {
     expect(api.browserDocOpen).toHaveBeenCalledTimes(2)
     expect(openedId()).not.toBe(id)
     expect(api.browserClose).toHaveBeenCalledTimes(1)
+  })
+
+  it("reuses a watched trusted guest after switching away and defers saves to its watcher", async () => {
+    mockTrusted()
+    const first = renderPreview()
+    await flush()
+    const id = openedId()
+    first.unmount()
+    await flush()
+    expect(api.browserSetVisible).toHaveBeenCalledWith(id, false, false)
+    expect(api.browserClose).not.toHaveBeenCalled()
+    const second = renderPreview({
+      tab: tab({ savedContent: "changed while hidden" }),
+    })
+    await flush()
+    expect(api.browserDocOpen).toHaveBeenCalledTimes(1)
+    expect(
+      second.container.querySelector("[data-browser-surface]")
+    ).toHaveAttribute("data-browser-surface", id)
+    second.rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <DocGuestPreview
+          tab={tab({ savedContent: "another save" })}
+          rootPath="/tmp/site"
+          onUseInline={vi.fn()}
+        />
+      </NextIntlClientProvider>
+    )
+    expect(api.browserReload).not.toHaveBeenCalled()
+    second.unmount()
+    await flush()
+  })
+
+  it("keeps roots separate, caps idle guests and expires them", async () => {
+    mockTrusted()
+    vi.useFakeTimers()
+    const ids: string[] = []
+    for (const rootPath of ["/tmp/site", "/tmp", "/"]) {
+      const view = renderPreview({ rootPath })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      ids.push(openedId())
+      view.unmount()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+    }
+    expect(new Set(ids).size).toBe(3)
+    expect(api.browserClose).toHaveBeenCalledTimes(1)
+    expect(api.browserClose).toHaveBeenCalledWith(ids[0], undefined)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000)
+    })
+    expect(api.browserClose).toHaveBeenCalledTimes(3)
+  })
+
+  it("drops both parked and visible guests when trust settings change", async () => {
+    mockTrusted()
+    const active = renderPreview()
+    await flush()
+    const activeId = openedId()
+    const other = renderPreview()
+    await flush()
+    const idleId = openedId()
+    other.unmount()
+    await flush()
+    act(() => {
+      window.dispatchEvent(new Event("codeg:doc-trust-changed"))
+    })
+    await flush()
+    expect(api.browserClose).toHaveBeenCalledWith(idleId, undefined)
+    expect(api.browserClose).toHaveBeenCalledWith(activeId, undefined)
+    expect(api.browserDocOpen).toHaveBeenCalledTimes(3)
+    active.unmount()
+    await flush()
+  })
+
+  it("never keeps an unwatched trusted page or a path alias", async () => {
+    mockTrusted(false)
+    const first = renderPreview()
+    await flush()
+    first.unmount()
+    await flush()
+    expect(api.browserClose).toHaveBeenCalledTimes(1)
+    mockTrusted()
+    const alias = renderPreview({ tab: tab({ path: "/tmp/site/link.html" }) })
+    await flush()
+    alias.unmount()
+    await flush()
+    expect(api.browserClose).toHaveBeenCalledTimes(2)
+  })
+
+  it("discards the guest when hiding its native surface fails", async () => {
+    mockTrusted()
+    const first = renderPreview()
+    await flush()
+    const id = openedId()
+    api.browserSetVisible.mockRejectedValueOnce(new Error("hide failed"))
+    first.unmount()
+    await flush()
+    expect(api.browserClose).toHaveBeenCalledWith(id, undefined)
+  })
+
+  it("does not restore a page that has navigated away while idle", async () => {
+    mockTrusted()
+    const first = renderPreview()
+    await flush()
+    const id = openedId()
+    first.unmount()
+    await flush()
+    act(() =>
+      setBrowserTabState({
+        ...tabState(id),
+        loading: false,
+        url: "codeg-doc://doc/other.html",
+      })
+    )
+    const second = renderPreview()
+    await flush()
+    expect(api.browserClose).toHaveBeenCalledWith(id, undefined)
+    expect(openedId()).not.toBe(id)
+    second.unmount()
+    await flush()
+  })
+
+  it("closes a late trusted create without restoring the old document state", async () => {
+    let finish!: () => void
+    api.browserDocOpen.mockImplementation(
+      ({ tabId }: { tabId: string }) =>
+        new Promise((resolve) => {
+          finish = () =>
+            resolve({
+              state: tabState(tabId),
+              doc: docState(tabId, { trusted: true, liveReload: true }),
+            })
+        })
+    )
+    const preview = renderPreview()
+    await flush()
+    const id = openedId()
+    preview.unmount()
+    await flush()
+    finish()
+    await flush()
+    expect(api.browserClose).toHaveBeenCalledWith(id, undefined)
+    expect(getDocGuestState(browserWorkspaceTabId(id))).toBeNull()
   })
 
   it("gives two previews of one file two guests", async () => {
