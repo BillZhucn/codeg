@@ -88,6 +88,9 @@ export interface DelegationCardModel {
   identity: DelegationIdentity
   task: string | null
   taskId: string | null
+  /** Concise `model · effort · mode` summary (confirmed output preferred,
+   *  falling back to requested arguments). */
+  optionSummary: string | null
   status: DelegationCardStatus
   errorCode: string | undefined
   childConversationId: number | null
@@ -279,6 +282,16 @@ export function useDelegationCardModel(
     ended?.errorCode ??
     undefined
 
+  const optionSummary = useMemo(() => {
+    const applied = toolOutput?.appliedOptions
+    const parts = [
+      applied?.model ?? parsed.model,
+      applied?.effort ?? parsed.effort,
+      applied?.mode ?? parsed.mode,
+    ].filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    return parts.length > 0 ? parts.join(" · ") : null
+  }, [toolOutput, parsed.model, parsed.effort, parsed.mode])
+
   return {
     agentType,
     identity,
@@ -289,6 +302,7 @@ export function useDelegationCardModel(
     task: parsed.task ?? binding?.task ?? parsedMeta?.task ?? null,
     taskId:
       taskId ?? taskIdHint ?? binding?.taskId ?? parsedMeta?.taskId ?? null,
+    optionSummary,
     status,
     errorCode,
     childConversationId,

@@ -557,6 +557,24 @@ describe("inferLiveToolName meta.claudeCode.toolName override", () => {
     ).toBe("list_sessions")
     expect(
       inferLiveToolName({
+        title: "codeg-mcp__get_agent_options",
+        kind: "other",
+        rawInput: JSON.stringify({ agent_type: "codex" }),
+        meta: { "x.ai/tool": { name: "use_tool" } },
+      })
+    ).toBe("get_agent_options")
+    expect(
+      inferLiveToolName({
+        title: "mcp__codeg-mcp__get_agent_options",
+        kind: "other",
+        rawInput: JSON.stringify({ agent_type: "codex", model: "gpt-5.4" }),
+        meta: {
+          claudeCode: { toolName: "mcp__codeg-mcp__get_agent_options" },
+        },
+      })
+    ).toBe("get_agent_options")
+    expect(
+      inferLiveToolName({
         title: "mcp__codeg-mcp__send_session_message",
         kind: "other",
         rawInput: JSON.stringify({ session_id: 42, message: "hi" }),
@@ -1661,6 +1679,7 @@ describe("toolCallMovedToBackground", () => {
 describe("normalizeToolName collapses the codeg-mcp workbench companions", () => {
   const TOOLS = [
     "get_session_info",
+    "get_agent_options",
     "task_progress",
     "task_complete",
     "create_automation",

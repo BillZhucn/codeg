@@ -266,6 +266,7 @@ impl DbSessionMessaging {
         target: &DbConversationSummary,
         envelope: String,
         next_hop: u32,
+        options: codeg_protocol::acp::session_options::SessionOptionOverrides,
     ) -> SendSessionMessageOutcome {
         let target_session_id = target.id;
         let folder_id = target.folder_id;
@@ -291,6 +292,106 @@ impl DbSessionMessaging {
                 "target_blocked_on_user",
                 "Target session is waiting on a user permission, question, or plan approval.",
             );
+        }
+
+        if turn_in_flight && !options.is_empty() {
+            return SendSessionMessageOutcome::refused(
+                target_session_id,
+                "cannot_change_options_while_running",
+                "Target session has a turn in flight; wait until it finishes before changing model/effort/mode, or omit those fields to steer the active turn.",
+            );
+        }
+
+        // When explicit options are requested on an idle live session, hold
+        // `prompt_lock` continuously across the idle re-check, option RPCs,
+        // hop reservation, and prompt enqueue so a competing send cannot start
+        // a turn mid-override.
+        if !turn_in_flight && !options.is_empty() {
+            let blocks = vec![PromptInputBlock::Text { text: envelope }];
+            let reserved = match self
+                .manager
+                .reserve_idle_and_apply_options(
+                    conn_id,
+                    &blocks,
+                    folder_id,
+                    target_session_id,
+                    &PromptSource::delegation(),
+                    &options,
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(crate::acp::manager::IdleOptionError::Busy) => {
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "cannot_change_options_while_running",
+                        "Target session has a turn in flight; wait until it finishes before changing model/effort/mode, or omit those fields to steer the active turn.",
+                    );
+                }
+                Err(crate::acp::manager::IdleOptionError::BlockedOnUser) => {
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "target_blocked_on_user",
+                        "Target session is waiting on a user permission, question, or plan approval.",
+                    );
+                }
+                Err(crate::acp::manager::IdleOptionError::Denied(reason)) => {
+                    return SendSessionMessageOutcome::refused(target_session_id, "denied", reason);
+                }
+                Err(crate::acp::manager::IdleOptionError::Options(err)) => {
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        err.code,
+                        err.message,
+                    );
+                }
+                Err(crate::acp::manager::IdleOptionError::Failed(err)) => {
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "send_failed",
+                        err.to_string(),
+                    );
+                }
+            };
+            let applied = reserved.applied.clone();
+            let reservation = self.reserve_hop(target_session_id, next_hop).await;
+            let send_res = self
+                .manager
+                .send_prompt_linked_with_reservation(
+                    &self.db,
+                    conn_id,
+                    reserved,
+                    blocks,
+                    folder_id,
+                    target_session_id,
+                    Vec::new(),
+                    PromptSource::delegation(),
+                )
+                .await
+                .and_then(PromptSendOutcome::into_result);
+            return match send_res {
+                Ok(_) => {
+                    self.commit_hop(reservation).await;
+                    SendSessionMessageOutcome::delivered(
+                        target_session_id,
+                        SessionMessageDelivery::StartedTurn,
+                        target_agent,
+                        target_title,
+                        next_hop,
+                        MAX_SESSION_MESSAGE_HOPS,
+                    )
+                    .with_applied_options(applied)
+                }
+                Err(e) => {
+                    self.rollback_hop(reservation).await;
+                    let code = if matches!(e, AcpError::TurnInProgress) {
+                        "target_busy"
+                    } else {
+                        "send_failed"
+                    };
+                    SendSessionMessageOutcome::refused(target_session_id, code, e.to_string())
+                }
+            };
         }
 
         // Reserve the target's hop before any delivery path can expose the
@@ -531,6 +632,7 @@ impl SessionMessagingAccess for DbSessionMessaging {
         caller_connection_id: &str,
         target_session_id: i32,
         message: String,
+        options: codeg_protocol::acp::session_options::SessionOptionOverrides,
     ) -> SendSessionMessageOutcome {
         if !self.config.is_enabled().await {
             return SendSessionMessageOutcome::refused(
@@ -623,7 +725,7 @@ impl SessionMessagingAccess for DbSessionMessaging {
 
         if let Some(conn_id) = self.find_live_target_connection(&target).await {
             return self
-                .deliver_to_live(&conn_id, &target, envelope, next_hop)
+                .deliver_to_live(&conn_id, &target, envelope, next_hop, options)
                 .await;
         }
 
@@ -689,7 +791,7 @@ impl SessionMessagingAccess for DbSessionMessaging {
             }
         };
 
-        let selection = crate::commands::acp::resolve_connect_selection(
+        let mut selection = crate::commands::acp::resolve_connect_selection(
             &self.db.conn,
             &self.manager,
             target.agent_type,
@@ -699,6 +801,13 @@ impl SessionMessagingAccess for DbSessionMessaging {
             BTreeMap::new(),
         )
         .await;
+        if !options.is_empty() {
+            crate::acp::session_options::strip_overridden_prefs(
+                &mut selection.mode_id,
+                &mut selection.config_values,
+                &options,
+            );
+        }
 
         let outcome = match self
             .manager
@@ -737,8 +846,154 @@ impl SessionMessagingAccess for DbSessionMessaging {
 
         if outcome.reused {
             return self
-                .deliver_to_live(&outcome.connection_id, &target, envelope, next_hop)
+                .deliver_to_live(&outcome.connection_id, &target, envelope, next_hop, options)
                 .await;
+        }
+
+        // When waking an offline target with explicit overrides, hold
+        // `prompt_lock` continuously across the idle check, option RPCs,
+        // selection bind, hop reservation, and prompt enqueue so a concurrent
+        // wake/attach cannot start a turn mid-override (spawn dedup only covers
+        // establishment, not option application).
+        if !options.is_empty() {
+            let blocks = vec![PromptInputBlock::Text { text: envelope }];
+            let disconnect_if_idle = || async {
+                let should_disconnect = match self.manager.get_state(&outcome.connection_id).await {
+                    Some(state_arc) => !state_arc.read().await.turn_in_flight,
+                    None => false,
+                };
+                if should_disconnect {
+                    let _ = self.manager.disconnect(&outcome.connection_id).await;
+                }
+            };
+            let reserved = match self
+                .manager
+                .reserve_idle_and_apply_options(
+                    &outcome.connection_id,
+                    &blocks,
+                    target.folder_id,
+                    target_session_id,
+                    &PromptSource::delegation(),
+                    &options,
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(crate::acp::manager::IdleOptionError::Busy) => {
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "cannot_change_options_while_running",
+                        "Target session has a turn in flight; wait until it finishes before changing model/effort/mode, or omit those fields to steer the active turn.",
+                    );
+                }
+                Err(crate::acp::manager::IdleOptionError::BlockedOnUser) => {
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "target_blocked_on_user",
+                        "Target session is waiting on a user permission, question, or plan approval.",
+                    );
+                }
+                Err(crate::acp::manager::IdleOptionError::Denied(reason)) => {
+                    disconnect_if_idle().await;
+                    return SendSessionMessageOutcome::refused(target_session_id, "denied", reason);
+                }
+                Err(crate::acp::manager::IdleOptionError::Options(err)) => {
+                    disconnect_if_idle().await;
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        err.code,
+                        err.message,
+                    );
+                }
+                Err(crate::acp::manager::IdleOptionError::Failed(err)) => {
+                    disconnect_if_idle().await;
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "send_failed",
+                        err.to_string(),
+                    );
+                }
+            };
+
+            if let Some(row_id) = selection.row_id {
+                if let Err(err) = self
+                    .manager
+                    .bind_selection_conversation(
+                        &outcome.connection_id,
+                        row_id,
+                        selection.composer_mode_id,
+                    )
+                    .await
+                {
+                    self.manager
+                        .rollback_idle_reservation(&outcome.connection_id, reserved)
+                        .await;
+                    disconnect_if_idle().await;
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "spawn_failed",
+                        err.to_string(),
+                    );
+                }
+            }
+
+            let applied = reserved.applied.clone();
+            let reservation = self.reserve_hop(target_session_id, next_hop).await;
+            let send_res = self
+                .manager
+                .send_prompt_linked_with_reservation(
+                    &self.db,
+                    &outcome.connection_id,
+                    reserved,
+                    blocks,
+                    target.folder_id,
+                    target_session_id,
+                    Vec::new(),
+                    PromptSource::delegation(),
+                )
+                .await
+                .and_then(PromptSendOutcome::into_result);
+
+            return match send_res {
+                Ok(_) => {
+                    self.commit_hop(reservation).await;
+                    SendSessionMessageOutcome::delivered(
+                        target_session_id,
+                        SessionMessageDelivery::ResumedAndStarted,
+                        target_agent,
+                        target_title,
+                        next_hop,
+                        MAX_SESSION_MESSAGE_HOPS,
+                    )
+                    .with_applied_options(applied)
+                }
+                Err(e) => {
+                    self.rollback_hop(reservation).await;
+                    let is_busy = matches!(e, AcpError::TurnInProgress);
+                    if !is_busy {
+                        let should_disconnect =
+                            match self.manager.get_state(&outcome.connection_id).await {
+                                Some(state_arc) => {
+                                    let turn_in_flight = state_arc.read().await.turn_in_flight;
+                                    should_disconnect_after_spawn_send_error(&e, turn_in_flight)
+                                }
+                                None => false,
+                            };
+                        if should_disconnect {
+                            let _ = self.manager.disconnect(&outcome.connection_id).await;
+                        }
+                    }
+                    SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        if is_busy {
+                            "target_busy"
+                        } else {
+                            "send_failed"
+                        },
+                        e.to_string(),
+                    )
+                }
+            };
         }
 
         if let Some(row_id) = selection.row_id {
@@ -1173,19 +1428,76 @@ mod tests {
             .await;
         assert!(!list_off.ok);
 
-        let send_off = messaging.send_message("missing", 1, "hi".into()).await;
+        let send_off = messaging
+            .send_message("missing", 1, "hi".into(), Default::default())
+            .await;
         assert!(!send_off.ok);
         assert_eq!(send_off.error_code.as_deref(), Some("disabled"));
 
         config.set(SessionMessagingConfig { enabled: true }).await;
 
-        let empty = messaging.send_message("missing", 1, "   ".into()).await;
+        let empty = messaging
+            .send_message("missing", 1, "   ".into(), Default::default())
+            .await;
         assert!(!empty.ok);
         assert_eq!(empty.error_code.as_deref(), Some("invalid_message"));
 
-        let missing = messaging.send_message("missing", 999_999, "hi".into()).await;
+        let missing = messaging
+            .send_message("missing", 999_999, "hi".into(), Default::default())
+            .await;
         assert!(!missing.ok);
         assert_eq!(missing.error_code.as_deref(), Some("not_found"));
+    }
+
+    #[tokio::test]
+    async fn live_running_session_refuses_option_overrides_without_consuming_hop() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let folder_id = crate::db::test_helpers::seed_folder(&db, "/tmp/session-msg-opt").await;
+        let created = conversation_service::create(
+            &db.conn,
+            folder_id,
+            AgentType::Codex,
+            Some("Running".into()),
+            None,
+        )
+        .await
+        .expect("create conversation");
+        let target = conversation_service::get_by_id(&db.conn, created.id)
+            .await
+            .expect("get summary");
+        let manager = Arc::new(ConnectionManager::new());
+        manager
+            .insert_test_connection("live-run", AgentType::Codex, None, EventEmitter::Noop)
+            .await;
+        {
+            let state = manager.get_state("live-run").await.expect("state");
+            state.write().await.turn_in_flight = true;
+        }
+        let messaging = DbSessionMessaging::new(
+            Arc::new(AppDatabase {
+                conn: db.conn.clone(),
+            }),
+            manager,
+            PathBuf::from("/tmp"),
+            SessionMessagingRuntimeConfig::new(),
+        );
+        let outcome = messaging
+            .deliver_to_live(
+                "live-run",
+                &target,
+                "hi".into(),
+                1,
+                codeg_protocol::acp::session_options::SessionOptionOverrides {
+                    model: Some("gpt-5.4".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(!outcome.ok);
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("cannot_change_options_while_running")
+        );
     }
 
     #[tokio::test]

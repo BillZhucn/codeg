@@ -722,4 +722,22 @@ describe("CodegMcpToolCard", () => {
     expect(open).toHaveBeenCalledWith(214)
     expect(screen.queryByTestId("markdown-response")).toBeNull()
   })
+
+  it("renders get_agent_options with PlainOutputBlock", () => {
+    renderWithIntl(
+      <CodegMcpToolCard
+        tool="get_agent_options"
+        input={JSON.stringify({ agent_type: "codex", model: "gpt-5.4" })}
+        output={envelope("Options for codex\n  model: gpt-5.4", { ok: true })}
+        state="output-available"
+      />
+    )
+    expect(
+      screen.getByText("Checking options for codex · gpt-5.4")
+    ).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button"))
+    expect(screen.getByTestId("plain-tool-output")).toHaveTextContent(
+      "Options for codex"
+    )
+  })
 })

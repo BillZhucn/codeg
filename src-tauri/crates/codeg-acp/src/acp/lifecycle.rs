@@ -4898,6 +4898,7 @@ mod tests {
             external_handle: None,
             assistant: None,
             asked: None,
+            options: Default::default(),
         }
     }
 

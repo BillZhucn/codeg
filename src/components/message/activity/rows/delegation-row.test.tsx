@@ -936,4 +936,37 @@ describe("delegation row: the task it was handed", () => {
     )
     expect(toggle()).toBeNull()
   })
+
+  it("renders a compact badge when model/effort/mode overrides are present", () => {
+    renderRow(
+      delegation({
+        input: JSON.stringify({
+          agent_type: "codex",
+          task: "Audit diff",
+          model: "gpt-5.4",
+          effort: "high",
+          mode: "plan",
+        }),
+        output: JSON.stringify({
+          content: [
+            { type: "text", text: "Delegation successful. task_id=t1." },
+          ],
+          isError: false,
+          structuredContent: {
+            status: "running",
+            task_id: "t1",
+            child_conversation_id: 7,
+            applied_options: {
+              model: "gpt-5.5",
+              effort: "high",
+              mode: "plan",
+            },
+          },
+        }),
+      })
+    )
+    expect(screen.getByTestId("delegation-option-summary")).toHaveTextContent(
+      "gpt-5.5 · high · plan"
+    )
+  })
 })

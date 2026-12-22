@@ -38,7 +38,7 @@ use crate::acp::delegation::transport::{
     BrokerFeedbackRequest, BrokerListAssistantsRequest, BrokerMessage, BrokerRequest,
     BrokerCreateAutomationRequest, BrokerCreateWorkTaskRequest, BrokerResponse,
     BrokerResultSchemaRequest, BrokerResumeTaskRequest, BrokerListSessionsRequest,
-    BrokerSendSessionMessageRequest, BrokerSessionRequest,
+    BrokerAgentOptionsRequest, BrokerSendSessionMessageRequest, BrokerSessionRequest,
     BrokerStatusRequest, BrokerSteerTaskRequest, BrokerSubmitResultRequest,
     BrokerTaskCompleteRequest, BrokerTaskProgressRequest,
 };
@@ -54,6 +54,7 @@ use crate::acp::question::{QuestionOutcome, SessionQuestionAccess};
 use crate::acp::scratch_dir::{is_inside_sweep_scope, SUN_PATH_CAP};
 use crate::acp::chat_authoring::{AuthoringContext, AuthoringOutcome, ChatAuthoringAccess};
 use crate::acp::result_tool::ResultToolAccess;
+use crate::acp::agent_options_tool::{AgentOptionsAccess, AgentOptionsOutcome, NoAgentOptions};
 use crate::acp::session_info::{SessionInfo, SessionInfoAccess};
 use crate::acp::session_messaging::{
     ListSessionsQuery, NoSessionMessaging, SendSessionMessageOutcome, SessionListOutcome,
@@ -171,6 +172,8 @@ pub struct DelegationListener {
     /// Lists and sends asynchronous cross-session messages (`list_sessions` /
     /// `send_session_message`). Re-checks its feature flag at call time.
     pub session_messaging: Arc<dyn SessionMessagingAccess>,
+    /// Read-only agent option discovery (`get_agent_options`).
+    pub agent_options: Arc<dyn AgentOptionsAccess>,
     /// Records work-task reports (`task_progress` / `task_complete`) against the
     /// task the parent connection is executing. Same token → parent-connection
     /// scoping as the delegation arms.
@@ -220,6 +223,7 @@ impl DelegationListener {
             questions,
             session_info,
             session_messaging: Arc::new(NoSessionMessaging),
+            agent_options: Arc::new(NoAgentOptions),
             tasks,
             authoring,
             browser,
@@ -242,6 +246,30 @@ impl DelegationListener {
             questions: Arc::clone(&self.questions),
             session_info: Arc::clone(&self.session_info),
             session_messaging,
+            agent_options: Arc::clone(&self.agent_options),
+            tasks: Arc::clone(&self.tasks),
+            authoring: Arc::clone(&self.authoring),
+            browser: Arc::clone(&self.browser),
+            computer: Arc::clone(&self.computer),
+            results: Arc::clone(&self.results),
+        })
+    }
+
+    /// Attach the production [`AgentOptionsAccess`] backend without changing
+    /// [`Self::new`]'s signature across existing test call sites.
+    pub fn with_agent_options(
+        self: Arc<Self>,
+        agent_options: Arc<dyn AgentOptionsAccess>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            broker: Arc::clone(&self.broker),
+            tokens: Arc::clone(&self.tokens),
+            parent_lookup: Arc::clone(&self.parent_lookup),
+            feedback: Arc::clone(&self.feedback),
+            questions: Arc::clone(&self.questions),
+            session_info: Arc::clone(&self.session_info),
+            session_messaging: Arc::clone(&self.session_messaging),
+            agent_options,
             tasks: Arc::clone(&self.tasks),
             authoring: Arc::clone(&self.authoring),
             browser: Arc::clone(&self.browser),
@@ -655,6 +683,9 @@ impl DelegationListener {
             BrokerMessage::SendSessionMessage(req) => {
                 send_session_message_response(self.process_send_session_message(req).await)?
             }
+            BrokerMessage::AgentOptions(req) => {
+                agent_options_response(self.process_agent_options(req).await)?
+            }
             BrokerMessage::TaskProgress(req) => {
                 task_ack_response(self.process_task_progress(req).await)?
             }
@@ -973,6 +1004,15 @@ impl DelegationListener {
                 serde_json::Value::String(reason.to_string()),
             );
         }
+        if let Some(m) = req.options.model.as_deref() {
+            rename_input.insert("model".into(), serde_json::Value::String(m.to_string()));
+        }
+        if let Some(e) = req.options.effort.as_deref() {
+            rename_input.insert("effort".into(), serde_json::Value::String(e.to_string()));
+        }
+        if let Some(mode) = req.options.mode.as_deref() {
+            rename_input.insert("mode".into(), serde_json::Value::String(mode.to_string()));
+        }
         self.broker
             .rewrite_identityless_tool_call(
                 &entry.parent_connection_id,
@@ -994,6 +1034,7 @@ impl DelegationListener {
                 task_id: req.task_id,
                 reason: req.reason,
                 external_handle: req.external_handle,
+                options: req.options,
             })
             .await
     }
@@ -1210,7 +1251,36 @@ impl DelegationListener {
             );
         };
         self.session_messaging
-            .send_message(&entry.parent_connection_id, req.session_id, req.message)
+            .send_message(
+                &entry.parent_connection_id,
+                req.session_id,
+                req.message,
+                req.options,
+            )
+            .await
+    }
+
+    async fn process_agent_options(&self, req: BrokerAgentOptionsRequest) -> AgentOptionsOutcome {
+        if self.tokens.lookup(&req.token).await.is_none() {
+            return AgentOptionsOutcome::refused(
+                &req.agent_type,
+                "unauthorized",
+                "Invalid or expired session token.",
+            );
+        }
+        let Some(agent_type) = crate::models::AgentType::from_wire(&req.agent_type) else {
+            return AgentOptionsOutcome::refused(
+                &req.agent_type,
+                "invalid_agent_type",
+                format!("Unknown agent_type: {}", req.agent_type),
+            );
+        };
+        let model = req
+            .model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        self.agent_options
+            .get_agent_options(agent_type, model, req.refresh)
             .await
     }
 
@@ -1641,6 +1711,12 @@ impl DelegationListener {
             .clone()
             .or_else(|| Some(entry.working_dir.to_string_lossy().to_string()));
 
+        let options = match codeg_protocol::acp::session_options::session_option_overrides_from_args(
+            &req.input,
+        ) {
+            Ok(opts) => opts,
+            Err(msg) => return report_failed("invalid_options", &msg),
+        };
         let delegation_req = DelegationRequest {
             parent_connection_id: req.parent_connection_id,
             parent_conversation_id,
@@ -1652,6 +1728,7 @@ impl DelegationListener {
             external_handle: req.external_handle,
             assistant,
             asked: Some(asked),
+            options,
         };
         self.broker.start_delegation(delegation_req).await
     }
@@ -1742,6 +1819,14 @@ fn session_list_response(outcome: SessionListOutcome) -> std::io::Result<BrokerR
 fn send_session_message_response(
     outcome: SendSessionMessageOutcome,
 ) -> std::io::Result<BrokerResponse> {
+    Ok(BrokerResponse {
+        outcome: serde_json::to_value(&outcome).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("encode: {e}"))
+        })?,
+    })
+}
+
+fn agent_options_response(outcome: AgentOptionsOutcome) -> std::io::Result<BrokerResponse> {
     Ok(BrokerResponse {
         outcome: serde_json::to_value(&outcome).map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, format!("encode: {e}"))
@@ -1937,6 +2022,7 @@ fn report_canceled(message: &str) -> DelegationTaskReport {
         assistant_name: None,
         bot: None,
         progress: None,
+        applied_options: None,
     }
 }
 
@@ -1956,6 +2042,7 @@ fn report_failed(error_code: &str, message: &str) -> DelegationTaskReport {
         assistant_name: None,
         bot: None,
         progress: None,
+        applied_options: None,
     }
 }
 
@@ -1976,6 +2063,7 @@ fn unknown_report(task_id: &str) -> DelegationTaskReport {
         assistant_name: None,
         bot: None,
         progress: None,
+        applied_options: None,
     }
 }
 
@@ -2804,6 +2892,7 @@ mod tests {
                 external_handle: None,
                 assistant: None,
                 asked: None,
+                options: Default::default(),
             })
             .await;
         let task_id = ack.task_id.clone().expect("running task carries an id");
@@ -2960,6 +3049,7 @@ mod tests {
                         external_handle: None,
                         assistant: None,
                         asked: None,
+                        options: Default::default(),
                     })
                     .await
                     .task_id
@@ -3065,6 +3155,7 @@ mod tests {
                 external_handle: None,
                 assistant: None,
                 asked: None,
+                options: Default::default(),
             })
             .await;
         let task_id = ack.task_id.clone().unwrap();
@@ -3120,6 +3211,7 @@ mod tests {
                 external_handle: None,
                 assistant: None,
                 asked: None,
+                options: Default::default(),
             })
             .await;
         let task_id = ack.task_id.clone().unwrap();
@@ -3275,6 +3367,7 @@ mod tests {
                     external_handle: Some("h-1".into()),
                     assistant: None,
                     asked: None,
+                options: Default::default(),
                 };
                 broker.handle_request(req).await
             })
@@ -3342,6 +3435,7 @@ mod tests {
                     working_dir: Some("/work".into()),
                     title: Some("do x".into()),
                     assistant: crate::acp::delegation::broker::ResumeAssistant::None,
+                    saved_selection: None,
                 })
             }
         }
@@ -3384,6 +3478,7 @@ mod tests {
             task_id: "task-1".into(),
             reason: Some("session crashed".into()),
             external_handle: Some("h-resume".into()),
+            options: Default::default(),
         });
         write_frame(&mut client, &msg).await.unwrap();
         let ack: BrokerResponse = read_frame(&mut client).await.unwrap();
@@ -3421,6 +3516,7 @@ mod tests {
             task_id: "task-1".into(),
             reason: None,
             external_handle: None,
+            options: Default::default(),
         });
         write_frame(&mut client, &msg).await.unwrap();
         let resp: BrokerResponse = read_frame(&mut client).await.unwrap();
@@ -5254,6 +5350,7 @@ mod tests {
             caller_connection_id: &str,
             target_session_id: i32,
             message: String,
+            _options: codeg_protocol::acp::session_options::SessionOptionOverrides,
         ) -> SendSessionMessageOutcome {
             self.seen_send
                 .lock()
@@ -5338,6 +5435,7 @@ mod tests {
                 token: "bad".into(),
                 session_id: 9,
                 message: "hi".into(),
+                options: Default::default(),
             },
         ))
         .await;
@@ -5349,11 +5447,32 @@ mod tests {
                 token: "tok".into(),
                 session_id: 9,
                 message: "hi".into(),
+                options: Default::default(),
             },
         ))
         .await;
         assert_eq!(send_ok["ok"], true);
         assert_eq!(send_ok["delivery"], "started_turn");
         assert_eq!(messaging.seen_send.lock().await.len(), 1);
+
+        let unauth_opts = serve(BrokerMessage::AgentOptions(BrokerAgentOptionsRequest {
+            token: "bad".into(),
+            agent_type: "codex".into(),
+            model: None,
+            refresh: false,
+        }))
+        .await;
+        assert_eq!(unauth_opts["ok"], false);
+        assert_eq!(unauth_opts["error_code"], "unauthorized");
+
+        let invalid_agent_opts = serve(BrokerMessage::AgentOptions(BrokerAgentOptionsRequest {
+            token: "tok".into(),
+            agent_type: "not_a_real_agent".into(),
+            model: None,
+            refresh: false,
+        }))
+        .await;
+        assert_eq!(invalid_agent_opts["ok"], false);
+        assert_eq!(invalid_agent_opts["error_code"], "invalid_agent_type");
     }
 }
