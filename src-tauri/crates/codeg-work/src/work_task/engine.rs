@@ -4458,7 +4458,55 @@ impl TaskEngine {
     fn spawn_post_review(self: &Arc<Self>, task_id: i32, run_seq: i32) {
         let engine = self.clone();
         tokio::spawn(async move {
-            engine.run_preflight(task_id, run_seq).await;
+            loop {
+                match engine.run_preflight(task_id, run_seq).await {
+                    PreflightRunOutcome::TargetMoved { after_target } => {
+                        if engine
+                            .should_auto_rerun_target_moved(task_id, run_seq, &after_target)
+                            .await
+                        {
+                            tracing::info!(
+                                target: "codeg_lib::work_task::engine",
+                                "[work_task] preflight for task {} invalidated by moved target ({after_target}); re-running",
+                                task_id
+                            );
+                            continue;
+                        }
+                        if let Ok(task) = work_task_service::get_model(&engine.db.conn, task_id).await
+                        {
+                            let settings = work_task_service::settings_get_effective(
+                                &engine.db.conn,
+                                task.folder_id,
+                            )
+                            .await
+                            .unwrap_or_default();
+                            if settings.auto_merge {
+                                let branch = task.base_branch.as_deref().unwrap_or("");
+                                let msg = PreflightLiveError::TargetMoved(branch.to_string())
+                                    .into_message(branch);
+                                tracing::warn!(
+                                    target: "codeg_lib::work_task::engine",
+                                    "[work_task] auto-merge preflight for task {} stopped after target-moved retry cap: {msg}",
+                                    task_id
+                                );
+                                if work_task_service::set_review_error(
+                                    &engine.db.conn,
+                                    task_id,
+                                    run_seq,
+                                    &format!("auto-merge failed: {msg}"),
+                                )
+                                .await
+                                .unwrap_or(false)
+                                {
+                                    engine.emit_upsert(task_id);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    PreflightRunOutcome::Done => break,
+                }
+            }
             if let Ok(task) = work_task_service::get_model(&engine.db.conn, task_id).await {
                 engine.merge_pump(task.folder_id).await;
             }
@@ -4560,9 +4608,9 @@ impl TaskEngine {
         Ok(())
     }
 
-    async fn run_preflight(&self, task_id: i32, run_seq: i32) {
+    async fn run_preflight(&self, task_id: i32, run_seq: i32) -> PreflightRunOutcome {
         let Ok(task) = work_task_service::get_model(&self.db.conn, task_id).await else {
-            return;
+            return PreflightRunOutcome::Done;
         };
         let settings = work_task_service::settings_get_effective(&self.db.conn, task.folder_id)
             .await
@@ -4571,16 +4619,16 @@ impl TaskEngine {
             .resolve_effective_preflight_command(task.folder_id, &settings)
             .await
         else {
-            return;
+            return PreflightRunOutcome::Done;
         };
         let Some(wt_id) = task.worktree_folder_id else {
-            return;
+            return PreflightRunOutcome::Done;
         };
         let Ok(wt) = get_folder_core(&self.db, wt_id).await else {
-            return;
+            return PreflightRunOutcome::Done;
         };
         if !Path::new(&wt.path).exists() {
-            return;
+            return PreflightRunOutcome::Done;
         }
 
         let before_fp = task_git::worktree_fingerprint(&wt.path).await.ok();
@@ -4608,11 +4656,11 @@ impl TaskEngine {
             target_head: None,
         };
         let Ok(running_json) = serde_json::to_string(&light) else {
-            return;
+            return PreflightRunOutcome::Done;
         };
         match work_task_service::set_preflight(&self.db.conn, task_id, run_seq, &light).await {
             Ok(true) => self.emit_upsert(task_id),
-            _ => return, // task already moved on
+            _ => return PreflightRunOutcome::Done, // task already moved on
         }
 
         let outcome = match command_line {
@@ -4621,6 +4669,7 @@ impl TaskEngine {
         };
         let after_fp = task_git::worktree_fingerprint(&wt.path).await.ok();
         let after_target = self.resolve_task_target_head(&task).await;
+        let mut moved_target: Option<String> = None;
         match outcome {
             Ok((code, tail)) => {
                 let passed = code == Some(0);
@@ -4637,6 +4686,12 @@ impl TaskEngine {
                     };
                     light.target_head = match (&before_target, &after_target) {
                         (Some(before), Some(after)) if before == after => Some(after.clone()),
+                        (Some(_), Some(after)) => {
+                            if settings.auto_merge && light.worktree_fingerprint.is_some() {
+                                moved_target = Some(after.clone());
+                            }
+                            None
+                        }
                         _ => None,
                     };
                 }
@@ -4646,7 +4701,7 @@ impl TaskEngine {
                 light.output_tail = Some(format!("could not run the command: {e}"));
             }
         }
-        if work_task_service::finish_preflight(
+        let wrote = work_task_service::finish_preflight(
             &self.db.conn,
             task_id,
             run_seq,
@@ -4654,10 +4709,14 @@ impl TaskEngine {
             &light,
         )
         .await
-        .unwrap_or(false)
-        {
+        .unwrap_or(false);
+        if wrote {
             self.emit_upsert(task_id);
+            if let Some(after_target) = moved_target {
+                return PreflightRunOutcome::TargetMoved { after_target };
+            }
         }
+        PreflightRunOutcome::Done
     }
 
     /// Best-effort diff-stat snapshot of what THIS TASK produced — measured
@@ -8634,6 +8693,11 @@ const MAX_TARGET_MOVED_PREFLIGHT_RERUNS: usize = 16;
 struct TargetMovedRerunState {
     last_target_head: String,
     rerun_count: usize,
+}
+
+enum PreflightRunOutcome {
+    Done,
+    TargetMoved { after_target: String },
 }
 
 enum MergeDispatchError {
@@ -16720,6 +16784,58 @@ mod tests {
                 .should_auto_rerun_target_moved(f.task_id, task.run_seq, "deadbeef")
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn run_preflight_reports_target_moved_only_when_auto_merge_is_enabled() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+        let f = delivery_fixture(FakeForge::default()).await;
+        stale_empty_review_row(&f, None).await;
+        let mut active = row(&f.engine, f.task_id).await.into_active_model();
+        active.files_changed = Set(Some(1));
+        active.update(&f.engine.db.conn).await.unwrap();
+        let folder_id = row(&f.engine, f.task_id).await.folder_id;
+        let root_path = f.root.to_str().unwrap();
+        let move_main = format!(
+            "git -C \"{root_path}\" commit --allow-empty -q -m \"advance during preflight\""
+        );
+        let task = row(&f.engine, f.task_id).await;
+
+        work_task_service::settings_set(
+            &f.engine.db.conn,
+            folder_id,
+            &WorkTaskFolderSettings {
+                auto_merge: false,
+                preflight_command: Some(move_main.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            f.engine.run_preflight(f.task_id, task.run_seq).await,
+            PreflightRunOutcome::Done
+        ));
+
+        work_task_service::settings_set(
+            &f.engine.db.conn,
+            folder_id,
+            &WorkTaskFolderSettings {
+                auto_merge: true,
+                preflight_command: Some(move_main),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let after_head_before = task_git::rev_parse(root_path, "HEAD").await.unwrap();
+        let outcome = f.engine.run_preflight(f.task_id, task.run_seq).await;
+        let after_head = task_git::rev_parse(root_path, "HEAD").await.unwrap();
+        assert_ne!(after_head_before, after_head);
+        assert!(matches!(
+            outcome,
+            PreflightRunOutcome::TargetMoved { ref after_target } if after_target == &after_head
+        ));
     }
 
     #[tokio::test]
