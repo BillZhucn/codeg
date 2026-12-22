@@ -5,6 +5,7 @@ import {
   Monitor,
   Moon,
   MoveHorizontal,
+  PanelLeft,
   Sparkles,
   SquareTerminal,
   Sun,
@@ -251,7 +252,8 @@ export function AppearanceSettings() {
   const t = useTranslations("AppearanceSettings")
   const { theme, resolvedTheme, setTheme } = useTheme()
   const { themeColor, setThemeColor } = useThemeColor()
-  const { extensionTheme, setExtensionTheme } = useAppearance()
+  const { extensionTheme, setExtensionTheme, sessionMatrix, setSessionMatrix } =
+    useAppearance()
   const extensionThemes = useOfferedExtensionThemes()
   // An extension theme is shown in place of the preset highlight only while
   // its extension is here; away, the preset is what applies.
@@ -476,6 +478,27 @@ export function AppearanceSettings() {
             />
             <span className="text-xs text-muted-foreground">
               {t("welcomePanel.showQuickActions")}
+            </span>
+          </label>
+        </section>
+
+        <section className="rounded-xl border bg-card p-4 space-y-4">
+          <div className="flex items-center gap-2">
+            <PanelLeft className="h-4 w-4 text-muted-foreground" />
+            <h2 className="text-sm font-semibold">
+              {t("sessionMatrix.sectionTitle")}
+            </h2>
+          </div>
+          <p className="text-xs text-muted-foreground leading-5">
+            {t("sessionMatrix.sectionDescription")}
+          </p>
+          <label className="flex items-center gap-2">
+            <Switch
+              checked={sessionMatrix}
+              onCheckedChange={setSessionMatrix}
+            />
+            <span className="text-xs text-muted-foreground">
+              {t("sessionMatrix.enable")}
             </span>
           </label>
         </section>
