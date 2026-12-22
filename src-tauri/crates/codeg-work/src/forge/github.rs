@@ -1466,9 +1466,10 @@ fn github_actions_suite_ids(runs: &[RawCheckRun]) -> HashSet<i64> {
 /// in both `fork-test.yml` and `fork-release.yml`), distinct events, distinct
 /// branches/forks, distinct PRs sharing one head branch, `pull_request*` runs
 /// without PR numbers (e.g. fork PRs where GitHub omits `pull_requests`),
-/// suites unseen in `present_suite_ids`, and conflicting suite metadata are
-/// never collapsed. A newer all-skipped run never hides an older non-skipped
-/// run.
+/// input-bearing or external-state events (only `pull_request`,
+/// `pull_request_target`, and `push` are eligible), suites unseen in
+/// `present_suite_ids`, and conflicting suite metadata are never collapsed. A
+/// newer all-skipped run never hides an older non-skipped run.
 fn find_superseded_actions_suites(
     workflow_runs: &[RawActionsRun],
     present_suite_ids: &HashSet<i64>,
@@ -1484,7 +1485,15 @@ fn find_superseded_actions_suites(
         let Some(workflow_id) = run.workflow_id.filter(|&id| id > 0) else {
             continue;
         };
-        if run.event.is_empty() || run.id <= 0 {
+        // Only deterministic, input-free events can be treated as repeated
+        // attempts of the same check. `workflow_dispatch` / `workflow_call` /
+        // `repository_dispatch` / `schedule` runs may execute with different
+        // inputs or external state and must fail closed.
+        if !matches!(
+            run.event.as_str(),
+            "pull_request" | "pull_request_target" | "push"
+        ) || run.id <= 0
+        {
             continue;
         }
         let mut pull_numbers: Vec<i64> = run
@@ -4413,11 +4422,19 @@ mod tests {
                   "event": "pull_request", "status": "completed", "conclusion": "success",
                   "head_branch": "fork-shared", "head_repository": { "full_name": "fork/app" },
                   "pull_requests": [] },
+                // `workflow_dispatch` runs may carry different inputs (e.g. agent=codex vs claude).
+                { "id": 10, "workflow_id": 777, "check_suite_id": 9201,
+                  "event": "workflow_dispatch", "status": "completed", "conclusion": "failure",
+                  "head_branch": "main", "head_repository": { "full_name": "acme/app" } },
+                { "id": 20, "workflow_id": 777, "check_suite_id": 9202,
+                  "event": "workflow_dispatch", "status": "completed", "conclusion": "success",
+                  "head_branch": "main", "head_repository": { "full_name": "acme/app" } },
             ]
         }))
         .unwrap();
         let present = HashSet::from([
-            5001, 5002, 6001, 6002, 7001, 7002, 7003, 8001, 8002, 9001, 9002, 9101, 9102,
+            5001, 5002, 6001, 6002, 7001, 7002, 7003, 8001, 8002, 9001, 9002, 9101, 9102, 9201,
+            9202,
         ]);
         let superseded = find_superseded_actions_suites(&page.workflow_runs, &present);
         assert_eq!(superseded, HashSet::from([5002, 6001]));
