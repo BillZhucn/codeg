@@ -2980,6 +2980,7 @@
       "currentSessionBadge": "目前",
       "ungroupedFiles": "其他檔案",
       "closeSessionGroup": "關閉此工作階段的檔案",
+      "switchToSession": "切換至此對話",
       "keepCurrentSessionFiles": "僅保留目前工作階段",
       "closeSessionFilesMenu": "關閉同工作階段檔案（{count}）",
       "closeOtherSessionFilesMenu": "關閉其他工作階段檔案（{count}）"

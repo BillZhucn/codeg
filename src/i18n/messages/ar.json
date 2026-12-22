@@ -2980,6 +2980,7 @@
       "currentSessionBadge": "الحالية",
       "ungroupedFiles": "ملفات أخرى",
       "closeSessionGroup": "إغلاق ملفات هذه الجلسة",
+      "switchToSession": "التبديل إلى هذه الجلسة",
       "keepCurrentSessionFiles": "إبقاء الجلسة الحالية فقط",
       "closeSessionFilesMenu": "إغلاق ملفات هذه الجلسة ({count})",
       "closeOtherSessionFilesMenu": "إغلاق ملفات الجلسات الأخرى ({count})"

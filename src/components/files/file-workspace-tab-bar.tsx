@@ -25,11 +25,15 @@ import {
   type SessionFileScope,
 } from "@/stores/session-file-tabs-store"
 import { useTabStore, type TabItem } from "@/stores/tab-store"
+import { useOptionalWorkbenchRoute } from "@/contexts/workbench-route-context"
 import {
+  useOptionalWorkspaceActions,
+  useOptionalWorkspaceFileTabs,
   useWorkspaceActions,
   useWorkspaceFileTabs,
   useWorkspaceView,
 } from "@/contexts/workspace-context"
+import type { AgentType } from "@/lib/types"
 import { AGENT_MARK } from "@/components/browser/browser-agent-access"
 import { browserListServices } from "@/lib/browser/browser-api"
 import { useBrowserTabState } from "@/lib/browser/browser-tab-store"
@@ -91,6 +95,196 @@ function convGroupKey(tab: TabItem): string {
     : `tab:${tab.id}`
 }
 
+function activateSessionGroupScope(
+  group: FileSessionGroup,
+  openConversations: (() => void) | null
+): boolean {
+  openConversations?.()
+  const scope = group.sessionScope
+  if (!scope) return false
+  const tabState = useTabStore.getState()
+  if (scope.startsWith("draft:")) {
+    const tabId = scope.slice(6)
+    const exists =
+      tabState.rawTabs.some((t) => t.id === tabId) ||
+      tabState.tabs.some((t) => t.id === tabId)
+    if (!exists) return false
+    tabState.switchTab(tabId)
+    return true
+  }
+  if (scope.startsWith("conv:")) {
+    const convId = Number(scope.slice(5))
+    if (!Number.isInteger(convId) || convId <= 0) return false
+    const existing =
+      tabState.rawTabs.find((t) => t.conversationId === convId) ??
+      tabState.tabs.find((t) => t.conversationId === convId)
+    if (existing) {
+      tabState.openTab(existing.folderId, convId, existing.agentType, false)
+      return true
+    }
+    const wsState = useAppWorkspaceStore.getState()
+    const dbConv = wsState.conversations.find((c) => c.id === convId)
+    if (dbConv) {
+      tabState.openTab(
+        dbConv.folder_id,
+        dbConv.id,
+        dbConv.agent_type,
+        false,
+        dbConv.title ?? undefined
+      )
+      return true
+    }
+    const childConv = tabState.childSummaries.get(convId)
+    if (childConv) {
+      tabState.openTab(
+        childConv.folder_id,
+        childConv.id,
+        childConv.agent_type,
+        false,
+        childConv.title ?? undefined
+      )
+      return true
+    }
+    const askTab = group.tabs.find((tab) => tab.kind === "ask")
+    if (askTab && askTab.kind === "ask") {
+      tabState.openTab(
+        askTab.ask.folderId,
+        convId,
+        askTab.ask.agentType,
+        false,
+        group.title
+      )
+      return true
+    }
+    const hintedTab =
+      group.tabs.find(
+        (tab) =>
+          tab.folderId != null &&
+          tab.openedByConversationId === convId &&
+          tab.openedByAgentType != null
+      ) ??
+      group.tabs.find(
+        (tab) => tab.folderId != null && tab.openedByAgentType != null
+      )
+    if (
+      hintedTab &&
+      hintedTab.folderId != null &&
+      hintedTab.openedByAgentType
+    ) {
+      tabState.openTab(
+        hintedTab.folderId,
+        convId,
+        hintedTab.openedByAgentType as AgentType,
+        false,
+        group.title
+      )
+      return true
+    }
+  }
+  return false
+}
+
+function useFileTabSessionPopoverHandlers({
+  fileTabs,
+  allFileTabs,
+  scopedBySession,
+  switchFileTab,
+  closeFileTab,
+  closeAllFileTabs,
+  closeFileTabsByIds,
+  activateFilePane,
+}: {
+  fileTabs: readonly FileWorkspaceTab[]
+  allFileTabs?: readonly FileWorkspaceTab[]
+  scopedBySession: boolean
+  switchFileTab: (tabId: string) => void
+  closeFileTab: (
+    tabId: string,
+    options?: { allScopes?: boolean; sessionScope?: SessionFileScope }
+  ) => void
+  closeAllFileTabs: () => void
+  closeFileTabsByIds?: (
+    tabIds: readonly string[],
+    options?: { allScopes?: boolean; sessionScope?: SessionFileScope }
+  ) => void
+  activateFilePane?: () => void
+}) {
+  const openConversations =
+    useOptionalWorkbenchRoute()?.openConversations ?? null
+
+  const handleCloseBatch = useCallback(
+    (
+      tabIds: readonly string[],
+      options?: { allScopes?: boolean; sessionScope?: SessionFileScope }
+    ) => {
+      if (tabIds.length === 0) return
+      if (closeFileTabsByIds) {
+        if (options) closeFileTabsByIds(tabIds, options)
+        else closeFileTabsByIds(tabIds)
+        return
+      }
+      for (const id of tabIds) {
+        if (options) closeFileTab(id, options)
+        else closeFileTab(id)
+      }
+    },
+    [closeFileTabsByIds, closeFileTab]
+  )
+
+  const handleCloseTabInScope = useCallback(
+    (tabId: string, sessionScope?: SessionFileScope) => {
+      if (sessionScope) closeFileTab(tabId, { sessionScope })
+      else closeFileTab(tabId)
+    },
+    [closeFileTab]
+  )
+
+  const handleSelectSession = useCallback(
+    (group: FileSessionGroup) => {
+      activateSessionGroupScope(group, openConversations)
+    },
+    [openConversations]
+  )
+
+  const handleSelectTabInGroup = useCallback(
+    (tabId: string, group: FileSessionGroup) => {
+      if (
+        group.sessionScope &&
+        activateSessionGroupScope(group, openConversations)
+      ) {
+        useSessionFileTabsStore.getState().selectFile(tabId, group.sessionScope)
+        activateFilePane?.()
+        return
+      }
+      switchFileTab(tabId)
+    },
+    [openConversations, activateFilePane, switchFileTab]
+  )
+
+  const handleCloseAllFromPopover = useCallback(() => {
+    if (scopedBySession) {
+      const ids = [...new Set((allFileTabs ?? fileTabs).map((tab) => tab.id))]
+      handleCloseBatch(ids, { allScopes: true })
+      return
+    }
+    closeAllFileTabs()
+  }, [
+    scopedBySession,
+    allFileTabs,
+    fileTabs,
+    handleCloseBatch,
+    closeAllFileTabs,
+  ])
+
+  return {
+    handleCloseBatch,
+    handleCloseTabInScope,
+    handleSelectSession,
+    handleSelectTabInGroup,
+    handleCloseAllFromPopover,
+  }
+}
+
 function useFileTabSessionGroups(
   fileTabs: readonly FileWorkspaceTab[],
   allFileTabs?: readonly FileWorkspaceTab[]
@@ -113,11 +307,13 @@ function useFileTabSessionGroups(
     ? (convTabById.get(activeConvTabId) ?? null)
     : null
   const sessionMode =
-    filesFollowSession && activeConvTab != null && allFileTabs != null
+    filesFollowSession &&
+    allFileTabs != null &&
+    (activeConvTab != null || Object.keys(sessionFileRefs).length > 0)
 
   const unresolvedConvIds = useMemo(() => {
     const ids = new Set<number>()
-    if (sessionMode) {
+    if (sessionMode && allFileTabs != null) {
       const openConvIds = new Set<number>()
       for (const ct of convTabById.values()) {
         if (ct.conversationId != null) openConvIds.add(ct.conversationId)
@@ -182,7 +378,7 @@ function useFileTabSessionGroups(
         })
       : []
 
-    if (sessionMode) {
+    if (sessionMode && allFileTabs != null) {
       const currentSessionScope = sessionScopeForTab(activeConvTab)
       const byId = new Map(allFileTabs.map((tab) => [tab.id, tab]))
       const convTabByConvId = new Map<number, TabItem>()
@@ -374,6 +570,7 @@ export function FileWorkspaceTabBar() {
     closeFileTabsByIds,
     reorderFileTabs,
     toggleFilesMaximized,
+    activateFilePane,
   } = useWorkspaceActions()
   const { groups, groupByTabId, totalCount, scopedBySession } =
     useFileTabSessionGroups(fileTabs, allFileTabs)
@@ -382,33 +579,22 @@ export function FileWorkspaceTabBar() {
   const [touchSortingTabId, setTouchSortingTabId] = useState<string | null>(
     null
   )
-
-  const handleCloseBatch = useCallback(
-    (
-      tabIds: readonly string[],
-      options?: { allScopes?: boolean; sessionScope?: SessionFileScope }
-    ) => {
-      if (tabIds.length === 0) return
-      if (closeFileTabsByIds) {
-        if (options) closeFileTabsByIds(tabIds, options)
-        else closeFileTabsByIds(tabIds)
-        return
-      }
-      for (const id of tabIds) {
-        if (options) closeFileTab(id, options)
-        else closeFileTab(id)
-      }
-    },
-    [closeFileTabsByIds, closeFileTab]
-  )
-
-  const handleCloseTabInScope = useCallback(
-    (tabId: string, sessionScope?: SessionFileScope) => {
-      if (sessionScope) closeFileTab(tabId, { sessionScope })
-      else closeFileTab(tabId)
-    },
-    [closeFileTab]
-  )
+  const {
+    handleCloseBatch,
+    handleCloseTabInScope,
+    handleSelectSession,
+    handleSelectTabInGroup,
+    handleCloseAllFromPopover,
+  } = useFileTabSessionPopoverHandlers({
+    fileTabs,
+    allFileTabs,
+    scopedBySession,
+    switchFileTab,
+    closeFileTab,
+    closeAllFileTabs,
+    closeFileTabsByIds,
+    activateFilePane,
+  })
 
   useEffect(() => {
     if (!activeFileTabId || !scrollRef.current) return
@@ -542,9 +728,11 @@ export function FileWorkspaceTabBar() {
           activeFileTabId={activeFileTabId}
           previewFileTabIds={previewFileTabIds}
           onSwitch={switchFileTab}
+          onSelectSession={handleSelectSession}
+          onSelectTabInGroup={handleSelectTabInGroup}
           onCloseTab={handleCloseTabInScope}
           onCloseBatch={handleCloseBatch}
-          onCloseAll={closeAllFileTabs}
+          onCloseAllFiles={handleCloseAllFromPopover}
         />
         {mode === "fusion" && (
           <button
@@ -768,6 +956,111 @@ function FileSessionPopoverRow({
   )
 }
 
+/**
+ * Open-files popover trigger rendered in conversation top bars when the file
+ * column is hidden (active session has 0 files) or covered by a maximized
+ * conversation, so background open tabs remain visible and navigable.
+ */
+export function ConversationTopBarOpenFilesPopover({
+  variant = "strip",
+  className,
+}: {
+  variant?: "strip" | "focus"
+  className?: string
+}) {
+  const fileTabsCtx = useOptionalWorkspaceFileTabs()
+  const actions = useOptionalWorkspaceActions()
+  const totalCount = (fileTabsCtx?.allFileTabs ?? fileTabsCtx?.fileTabs ?? [])
+    .length
+  if (!fileTabsCtx || !actions || totalCount === 0) return null
+  return (
+    <ConversationTopBarOpenFilesPopoverInner
+      fileTabs={fileTabsCtx.fileTabs}
+      allFileTabs={fileTabsCtx.allFileTabs}
+      activeFileTabId={fileTabsCtx.activeFileTabId}
+      previewFileTabIds={fileTabsCtx.previewFileTabIds}
+      switchFileTab={actions.switchFileTab}
+      closeFileTab={actions.closeFileTab}
+      closeAllFileTabs={actions.closeAllFileTabs}
+      closeFileTabsByIds={actions.closeFileTabsByIds}
+      activateFilePane={actions.activateFilePane}
+      variant={variant}
+      className={className}
+    />
+  )
+}
+
+function ConversationTopBarOpenFilesPopoverInner({
+  fileTabs,
+  allFileTabs,
+  activeFileTabId,
+  previewFileTabIds,
+  switchFileTab,
+  closeFileTab,
+  closeAllFileTabs,
+  closeFileTabsByIds,
+  activateFilePane,
+  variant,
+  className,
+}: {
+  fileTabs: readonly FileWorkspaceTab[]
+  allFileTabs?: readonly FileWorkspaceTab[]
+  activeFileTabId: string | null
+  previewFileTabIds: ReadonlySet<string>
+  switchFileTab: (tabId: string) => void
+  closeFileTab: (
+    tabId: string,
+    options?: { allScopes?: boolean; sessionScope?: SessionFileScope }
+  ) => void
+  closeAllFileTabs: () => void
+  closeFileTabsByIds?: (
+    tabIds: readonly string[],
+    options?: { allScopes?: boolean; sessionScope?: SessionFileScope }
+  ) => void
+  activateFilePane?: () => void
+  variant: "strip" | "focus"
+  className?: string
+}) {
+  const { groups, totalCount, scopedBySession } = useFileTabSessionGroups(
+    fileTabs,
+    allFileTabs
+  )
+  const {
+    handleCloseBatch,
+    handleCloseTabInScope,
+    handleSelectSession,
+    handleSelectTabInGroup,
+    handleCloseAllFromPopover,
+  } = useFileTabSessionPopoverHandlers({
+    fileTabs,
+    allFileTabs,
+    scopedBySession,
+    switchFileTab,
+    closeFileTab,
+    closeAllFileTabs,
+    closeFileTabsByIds,
+    activateFilePane,
+  })
+  if (totalCount === 0) return null
+  return (
+    <FileTabsSessionPopover
+      groups={groups}
+      totalCount={totalCount}
+      scopedBySession={scopedBySession}
+      activeFileTabId={activeFileTabId}
+      previewFileTabIds={previewFileTabIds}
+      onSwitch={switchFileTab}
+      onSelectSession={handleSelectSession}
+      onSelectTabInGroup={handleSelectTabInGroup}
+      onCloseTab={handleCloseTabInScope}
+      onCloseBatch={handleCloseBatch}
+      onCloseAllFiles={handleCloseAllFromPopover}
+      triggerVariant={variant}
+      triggerClassName={className}
+    />
+  )
+}
+
 function FileTabsSessionPopover({
   groups,
   totalCount,
@@ -775,9 +1068,13 @@ function FileTabsSessionPopover({
   activeFileTabId,
   previewFileTabIds,
   onSwitch,
+  onSelectSession,
+  onSelectTabInGroup,
   onCloseTab,
   onCloseBatch,
-  onCloseAll,
+  onCloseAllFiles,
+  triggerVariant = "strip",
+  triggerClassName,
 }: {
   groups: readonly FileSessionGroup[]
   totalCount: number
@@ -785,12 +1082,16 @@ function FileTabsSessionPopover({
   activeFileTabId: string | null
   previewFileTabIds: ReadonlySet<string>
   onSwitch: (tabId: string) => void
+  onSelectSession?: (group: FileSessionGroup) => void
+  onSelectTabInGroup?: (tabId: string, group: FileSessionGroup) => void
   onCloseTab: (tabId: string, sessionScope?: SessionFileScope) => void
   onCloseBatch: (
     tabIds: readonly string[],
     options?: { allScopes?: boolean; sessionScope?: SessionFileScope }
   ) => void
-  onCloseAll: () => void
+  onCloseAllFiles: () => void
+  triggerVariant?: "strip" | "focus"
+  triggerClassName?: string
 }) {
   const t = useTranslations("Folder.fileWorkspace")
   const [open, setOpen] = useState(false)
@@ -811,10 +1112,9 @@ function FileTabsSessionPopover({
           aria-label={t("openFilesBySession", { count: totalCount })}
           title={t("openFilesBySession", { count: totalCount })}
           className={cn(
-            "flex h-7 shrink-0 items-center justify-center gap-1",
-            "self-start rounded-full px-2 text-xs text-muted-foreground",
-            "backdrop-blur-sm transition-colors hover:bg-foreground/10",
-            "hover:text-foreground mr-0.5"
+            "flex h-7 shrink-0 items-center justify-center gap-1 rounded-full px-2 text-xs text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground",
+            triggerVariant === "strip" && "self-start backdrop-blur-sm mr-0.5",
+            triggerClassName
           )}
         >
           <Layers className="h-3.5 w-3.5" />
@@ -853,7 +1153,7 @@ function FileTabsSessionPopover({
           <button
             type="button"
             onClick={() => {
-              onCloseAll()
+              onCloseAllFiles()
               setOpen(false)
             }}
             className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[0.6875rem] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
@@ -862,65 +1162,100 @@ function FileTabsSessionPopover({
           </button>
         </div>
         <div className="flex max-h-[60vh] flex-col gap-2 overflow-y-auto pr-0.5">
-          {groups.map((group) => (
-            <div
-              key={group.key}
-              data-testid="file-session-group"
-              className="rounded-lg border border-border/70 bg-muted/25 p-1.5"
-            >
-              <div className="mb-1 flex items-center gap-1 px-1">
-                <span
-                  className="min-w-0 flex-1 truncate text-[0.6875rem] font-medium text-foreground"
-                  title={group.title}
-                >
-                  {group.title}
-                </span>
-                {group.isCurrent ? (
-                  <span className="shrink-0 rounded bg-primary/15 px-1 text-[0.625rem] font-medium text-primary">
-                    {t("currentSessionBadge")}
+          {groups.map((group) => {
+            const canSwitchSession =
+              scopedBySession &&
+              !group.isCurrent &&
+              !group.isUngrouped &&
+              group.sessionScope != null &&
+              onSelectSession != null
+            return (
+              <div
+                key={group.key}
+                data-testid="file-session-group"
+                className="rounded-lg border border-border/70 bg-muted/25 p-1.5"
+              >
+                <div className="mb-1 flex items-center gap-1 px-1">
+                  {canSwitchSession ? (
+                    <button
+                      type="button"
+                      data-testid="switch-file-session-group"
+                      title={t("switchToSession")}
+                      onClick={() => {
+                        onSelectSession(group)
+                        setOpen(false)
+                      }}
+                      className="min-w-0 flex-1 truncate text-left text-[0.6875rem] font-medium text-foreground/90 transition-colors hover:text-primary hover:underline"
+                    >
+                      {group.title}
+                    </button>
+                  ) : (
+                    <span
+                      className="min-w-0 flex-1 truncate text-[0.6875rem] font-medium text-foreground"
+                      title={group.title}
+                    >
+                      {group.title}
+                    </span>
+                  )}
+                  {group.isCurrent ? (
+                    <span className="shrink-0 rounded bg-primary/15 px-1 text-[0.625rem] font-medium text-primary">
+                      {t("currentSessionBadge")}
+                    </span>
+                  ) : null}
+                  <span className="shrink-0 text-[0.6875rem] text-muted-foreground tabular-nums">
+                    ({group.tabs.length})
                   </span>
-                ) : null}
-                <span className="shrink-0 text-[0.6875rem] text-muted-foreground tabular-nums">
-                  ({group.tabs.length})
-                </span>
-                <button
-                  type="button"
-                  data-testid="close-file-session-group"
-                  aria-label={t("closeSessionGroup")}
-                  title={t("closeSessionGroup")}
-                  onClick={() =>
-                    onCloseBatch(
-                      group.tabs.map((item) => item.id),
-                      group.sessionScope
-                        ? { sessionScope: group.sessionScope }
-                        : scopedBySession
-                          ? { allScopes: true }
-                          : undefined
-                    )
-                  }
-                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
-                >
-                  <X className="h-3 w-3" />
-                </button>
+                  <button
+                    type="button"
+                    data-testid="close-file-session-group"
+                    aria-label={t("closeSessionGroup")}
+                    title={t("closeSessionGroup")}
+                    onClick={() =>
+                      onCloseBatch(
+                        group.tabs.map((item) => item.id),
+                        group.sessionScope
+                          ? { sessionScope: group.sessionScope }
+                          : scopedBySession
+                            ? { allScopes: true }
+                            : undefined
+                      )
+                    }
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+                <div className="space-y-0.5">
+                  {group.tabs.map((item) => (
+                    <FileSessionPopoverRow
+                      key={item.id}
+                      tab={item}
+                      active={
+                        (!scopedBySession || group.isCurrent) &&
+                        item.id === activeFileTabId
+                      }
+                      previewing={previewFileTabIds.has(item.id)}
+                      closeLabel={t("closeFileTab")}
+                      onSelect={() => {
+                        if (
+                          scopedBySession &&
+                          !group.isCurrent &&
+                          group.sessionScope &&
+                          onSelectTabInGroup
+                        ) {
+                          onSelectTabInGroup(item.id, group)
+                        } else {
+                          onSwitch(item.id)
+                        }
+                        setOpen(false)
+                      }}
+                      onClose={() => onCloseTab(item.id, group.sessionScope)}
+                    />
+                  ))}
+                </div>
               </div>
-              <div className="space-y-0.5">
-                {group.tabs.map((item) => (
-                  <FileSessionPopoverRow
-                    key={item.id}
-                    tab={item}
-                    active={item.id === activeFileTabId}
-                    previewing={previewFileTabIds.has(item.id)}
-                    closeLabel={t("closeFileTab")}
-                    onSelect={() => {
-                      onSwitch(item.id)
-                      setOpen(false)
-                    }}
-                    onClose={() => onCloseTab(item.id, group.sessionScope)}
-                  />
-                ))}
-              </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       </PopoverContent>
     </Popover>

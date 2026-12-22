@@ -15,6 +15,16 @@ const h = vi.hoisted(() => ({
   },
   isMobile: false,
   toggleConversationMaximized: vi.fn(),
+  fileTabs: [] as unknown[],
+  allFileTabs: undefined as unknown[] | undefined,
+  activeFileTabId: null as string | null,
+  previewFileTabIds: new Set<string>(),
+  switchFileTab: vi.fn(),
+  closeFileTab: vi.fn(),
+  closeAllFileTabs: vi.fn(),
+  closeFileTabsByIds: vi.fn(),
+  activateFilePane: vi.fn(),
+  openConversations: vi.fn(),
   tabs: [] as TabItemData[],
   groupOf: {} as Record<string, string>,
   visibleLayout: { type: "group", id: "g-main" } as unknown,
@@ -58,6 +68,19 @@ vi.mock("@/contexts/workspace-context", () => ({
   useWorkspaceActions: () => ({
     toggleConversationMaximized: h.toggleConversationMaximized,
   }),
+  useOptionalWorkspaceFileTabs: () => ({
+    fileTabs: h.fileTabs,
+    allFileTabs: h.allFileTabs,
+    activeFileTabId: h.activeFileTabId,
+    previewFileTabIds: h.previewFileTabIds,
+  }),
+  useOptionalWorkspaceActions: () => ({
+    switchFileTab: h.switchFileTab,
+    closeFileTab: h.closeFileTab,
+    closeAllFileTabs: h.closeAllFileTabs,
+    closeFileTabsByIds: h.closeFileTabsByIds,
+    activateFilePane: h.activateFilePane,
+  }),
 }))
 vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => h.isMobile }))
 vi.mock("@/hooks/use-is-coarse-pointer", () => ({
@@ -67,20 +90,42 @@ vi.mock("@/contexts/active-folder-context", () => ({
   useActiveFolder: () => ({ activeFolder: null }),
 }))
 vi.mock("@/contexts/workbench-route-context", () => ({
-  useWorkbenchRoute: () => ({ openConversations: vi.fn() }),
+  useWorkbenchRoute: () => ({ openConversations: h.openConversations }),
+  useOptionalWorkbenchRoute: () => ({ openConversations: h.openConversations }),
 }))
-vi.mock("@/stores/app-workspace-store", () => ({
-  useAppWorkspaceStore: <T,>(
-    selector: (s: { allFolders: never[]; branches: Map<number, string> }) => T
-  ) => selector({ allFolders: h.allFolders, branches: h.branches }),
-}))
+vi.mock("@/stores/app-workspace-store", () => {
+  const getSnapshot = () => ({
+    allFolders: h.allFolders,
+    branches: h.branches,
+    conversations: [],
+  })
+  const useStore = <T,>(selector: (s: ReturnType<typeof getSnapshot>) => T) =>
+    selector(getSnapshot())
+  useStore.getState = getSnapshot
+  return { useAppWorkspaceStore: useStore }
+})
 // One group holds every tab: the unsplit layout.
-vi.mock("@/stores/tab-store", () => ({
-  groupOfTab: (_groups: unknown, _layout: unknown, tabId: string) =>
-    h.groupOf[tabId] ?? "g-main",
-  useVisibleConversationTabs: () => h.tabs,
-  useVisibleConversationLayout: () => h.visibleLayout,
-}))
+vi.mock("@/stores/tab-store", () => {
+  const getSnapshot = () => ({
+    activeTabId: "conv-1",
+    tabs: h.tabs,
+    rawTabs: h.tabs,
+    childSummaries: new Map(),
+    openTab: vi.fn(),
+    switchTab: vi.fn(),
+  })
+  const useTabStore = <T,>(
+    selector: (s: ReturnType<typeof getSnapshot>) => T
+  ) => selector(getSnapshot())
+  useTabStore.getState = getSnapshot
+  return {
+    useTabStore,
+    groupOfTab: (_groups: unknown, _layout: unknown, tabId: string) =>
+      h.groupOf[tabId] ?? "g-main",
+    useVisibleConversationTabs: () => h.tabs,
+    useVisibleConversationLayout: () => h.visibleLayout,
+  }
+})
 vi.mock("@/contexts/tab-context", () => {
   const store = {
     activeTabId: "conv-1",
@@ -175,6 +220,10 @@ beforeEach(() => {
     conversationMaximized: false,
   }
   h.isMobile = false
+  h.fileTabs = []
+  h.allFileTabs = undefined
+  h.activeFileTabId = null
+  h.previewFileTabIds = new Set()
   h.groupOf = {}
   h.visibleLayout = { type: "group", id: "g-main" }
   h.groupLayout = { type: "group", id: "g-main" }
@@ -316,5 +365,68 @@ describe("TabBar — tabs follow the folder", () => {
     act(() => useFolderTabsStore.setState({ enabled: true, scope: 1 }))
     renderStrip({ groupId: "g-main" })
     expect(newConversation()).toBeNull()
+  })
+})
+
+describe("TabBar — open-files popover", () => {
+  it("shows open-files trigger only on maximizeControl strip in conversation or maximized mode on desktop", () => {
+    h.allFileTabs = [
+      {
+        id: "file:/repo/bg.ts",
+        kind: "file",
+        folderId: 1,
+        title: "bg.ts",
+        description: "/repo/bg.ts",
+        path: "/repo/bg.ts",
+        language: "typescript",
+        content: "",
+        loading: false,
+      },
+    ]
+
+    h.view = {
+      mode: "conversation",
+      activePane: "conversation",
+      filesMaximized: false,
+      conversationMaximized: false,
+    }
+    const convView = renderStrip({ maximizeControl: true })
+    expect(screen.getByTestId("file-tabs-group-trigger")).toHaveTextContent("1")
+    convView.unmount()
+
+    h.view = {
+      mode: "fusion",
+      activePane: "conversation",
+      filesMaximized: false,
+      conversationMaximized: true,
+    }
+    const maxView = renderStrip({ maximizeControl: true })
+    expect(screen.getByTestId("file-tabs-group-trigger")).toHaveTextContent("1")
+    maxView.unmount()
+
+    h.view = {
+      mode: "fusion",
+      activePane: "conversation",
+      filesMaximized: false,
+      conversationMaximized: false,
+    }
+    const normalFusion = renderStrip({ maximizeControl: true })
+    expect(screen.queryByTestId("file-tabs-group-trigger")).toBeNull()
+    normalFusion.unmount()
+
+    h.view = {
+      mode: "conversation",
+      activePane: "conversation",
+      filesMaximized: false,
+      conversationMaximized: false,
+    }
+    h.isMobile = true
+    const mobileView = renderStrip({ maximizeControl: true })
+    expect(screen.queryByTestId("file-tabs-group-trigger")).toBeNull()
+    mobileView.unmount()
+
+    h.isMobile = false
+    renderStrip({ groupId: "g-main" })
+    expect(screen.queryByTestId("file-tabs-group-trigger")).toBeNull()
   })
 })

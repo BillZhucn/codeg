@@ -19,11 +19,14 @@ const mocks = vi.hoisted(() => ({
   openFilePreview: vi.fn(() => Promise.resolve("/abs/path")),
   openFileDialog: vi.fn(() => Promise.resolve<string | string[] | null>(null)),
   browserListServices: vi.fn(() => Promise.resolve<DetectedService[]>([])),
+  switchFileTab: vi.fn(),
   closeFileTab: vi.fn(),
   closeAllFileTabs: vi.fn(),
   closeFileTabsByIds: vi.fn(),
+  activateFilePane: vi.fn(),
   fileTabs: [] as FileWorkspaceTab[],
   allFileTabs: undefined as FileWorkspaceTab[] | undefined,
+  activeFileTabId: undefined as string | null | undefined,
   previewFileTabIds: new Set<string>(),
   browserState: null as { url: string; title: string } | null,
   linkedAsks: null as Array<{ id: number; title: string | null }> | null,
@@ -96,9 +99,9 @@ vi.mock("@/hooks/use-is-coarse-pointer", () => ({
 vi.mock("@/hooks/use-ask-conversations", () => ({
   useLinkedConversations: () => mocks.linkedAsks,
 }))
-vi.mock("@/contexts/workspace-context", () => ({
-  useWorkspaceActions: () => ({
-    switchFileTab: vi.fn(),
+vi.mock("@/contexts/workspace-context", () => {
+  const actions = () => ({
+    switchFileTab: mocks.switchFileTab,
     closeFileTab: mocks.closeFileTab,
     closeOtherFileTabs: vi.fn(),
     closeAllFileTabs: mocks.closeAllFileTabs,
@@ -107,17 +110,30 @@ vi.mock("@/contexts/workspace-context", () => ({
     toggleFilesMaximized: vi.fn(),
     openFilePreview: mocks.openFilePreview,
     openBrowserTab: mocks.openBrowserTab,
-  }),
-  useWorkspaceFileTabs: () => ({
+    activateFilePane: mocks.activateFilePane,
+  })
+  const fileTabs = () => ({
     fileTabs: mocks.fileTabs,
     allFileTabs: mocks.allFileTabs,
-    activeFileTabId: mocks.fileTabs[0]?.id ?? null,
+    activeFileTabId:
+      mocks.activeFileTabId !== undefined
+        ? mocks.activeFileTabId
+        : (mocks.fileTabs[0]?.id ?? null),
     previewFileTabIds: mocks.previewFileTabIds,
-  }),
-  useWorkspaceView: () => ({ mode: "fusion", filesMaximized: false }),
-}))
+  })
+  return {
+    useWorkspaceActions: actions,
+    useOptionalWorkspaceActions: actions,
+    useWorkspaceFileTabs: fileTabs,
+    useOptionalWorkspaceFileTabs: fileTabs,
+    useWorkspaceView: () => ({ mode: "fusion", filesMaximized: false }),
+  }
+})
 
-import { FileWorkspaceTabBar } from "./file-workspace-tab-bar"
+import {
+  ConversationTopBarOpenFilesPopover,
+  FileWorkspaceTabBar,
+} from "./file-workspace-tab-bar"
 
 function fileTab(path: string): FileWorkspaceTab {
   return {
@@ -726,6 +742,170 @@ describe("FileWorkspaceTabBar — session groups & quick close", () => {
       closeGroupButtons[1].click()
     })
     expect(mocks.closeFileTabsByIds).toHaveBeenCalledWith([orphanTab.id], {
+      allScopes: true,
+    })
+  })
+
+  it("switches to background session when clicking its header or file row without copying into current session", async () => {
+    mocks.switchFileTab.mockClear()
+    mocks.activateFilePane.mockClear()
+    const openTabSpy = vi.spyOn(useTabStore.getState(), "openTab")
+    const convA: TabItem = {
+      id: "tab-a",
+      kind: "conversation",
+      conversationId: 101,
+      agentType: "codex",
+      folderId: 1,
+      title: "Session A",
+      isPinned: true,
+    }
+    const convB: TabItem = {
+      id: "tab-b",
+      kind: "conversation",
+      conversationId: 102,
+      agentType: "claude_code",
+      folderId: 1,
+      title: "Session B",
+      isPinned: true,
+    }
+    useTabStore.setState({
+      tabs: [convA, convB],
+      rawTabs: [convA, convB],
+      activeTabId: "tab-a",
+    })
+    useAppWorkspaceStore.setState({
+      conversations: [
+        {
+          id: 103,
+          folder_id: 2,
+          agent_type: "antigravity",
+          title: "Closed Session C",
+        } as never,
+      ],
+    })
+    const sharedTab = fileTab("/repo/shared.ts")
+    const onlyBTab = fileTab("/repo/only-b.ts")
+    const onlyCTab = fileTab("/repo2/only-c.ts")
+    mocks.fileTabs = [sharedTab]
+    mocks.allFileTabs = [sharedTab, onlyBTab, onlyCTab]
+    mocks.activeFileTabId = sharedTab.id
+    useSessionFileTabsStore.setState({
+      enabled: true,
+      fileRefs: {
+        "conv:101": [sharedTab.id],
+        "conv:102": [sharedTab.id, onlyBTab.id],
+        "conv:103": [onlyCTab.id],
+      },
+      fileSelection: {
+        "conv:101": sharedTab.id,
+        "conv:102": sharedTab.id,
+        "conv:103": onlyCTab.id,
+      },
+    })
+
+    renderStrip()
+    await act(async () => {
+      screen.getByTestId("file-tabs-group-trigger").click()
+    })
+
+    // Shared row is highlighted only in the current group, not background groups.
+    const groups = screen.getAllByTestId("file-session-group")
+    expect(groups).toHaveLength(3)
+    const activeRowInA = groups[0].querySelector(
+      "button[title='/repo/shared.ts']"
+    )?.parentElement
+    const rowInB = groups[1].querySelector(
+      "button[title='/repo/shared.ts']"
+    )?.parentElement
+    expect(activeRowInA?.className).toContain("bg-accent")
+    expect(rowInB?.className).not.toContain("bg-accent ")
+
+    // Clicking Session C header opens the closed conversation from app-workspace-store.
+    const switchButtons = screen.getAllByTestId("switch-file-session-group")
+    expect(switchButtons).toHaveLength(2)
+    await act(async () => {
+      switchButtons[1].click()
+    })
+    expect(openTabSpy).toHaveBeenCalledWith(
+      2,
+      103,
+      "antigravity",
+      false,
+      "Closed Session C"
+    )
+    expect(mocks.switchFileTab).not.toHaveBeenCalled()
+
+    // Re-open and click only-b.ts under Session B: switches to B, selects only-b.ts, activates file pane.
+    await act(async () => {
+      screen.getByTestId("file-tabs-group-trigger").click()
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "only-b.ts" }))
+    })
+    expect(openTabSpy).toHaveBeenCalledWith(1, 102, "claude_code", false)
+    expect(useSessionFileTabsStore.getState().fileSelection["conv:102"]).toBe(
+      onlyBTab.id
+    )
+    expect(mocks.activateFilePane).toHaveBeenCalledTimes(1)
+    expect(mocks.switchFileTab).not.toHaveBeenCalled()
+    expect(useSessionFileTabsStore.getState().fileRefs["conv:101"]).toEqual([
+      sharedTab.id,
+    ])
+    openTabSpy.mockRestore()
+  })
+
+  it("closes all tabs across all scopes when clicking Close All in popover from an empty session", async () => {
+    mocks.closeFileTabsByIds.mockClear()
+    const convA: TabItem = {
+      id: "tab-a",
+      kind: "conversation",
+      conversationId: 101,
+      agentType: "codex",
+      folderId: 1,
+      title: "Session A",
+      isPinned: true,
+    }
+    const convEmpty: TabItem = {
+      id: "tab-empty",
+      kind: "conversation",
+      conversationId: 109,
+      agentType: "codex",
+      folderId: 1,
+      title: "Empty Session",
+      isPinned: true,
+    }
+    useTabStore.setState({
+      tabs: [convA, convEmpty],
+      rawTabs: [convA, convEmpty],
+      activeTabId: "tab-empty",
+    })
+    const tab1 = fileTab("/repo/a.ts")
+    const tab2 = fileTab("/repo/b.ts")
+    mocks.fileTabs = []
+    mocks.allFileTabs = [tab1, tab2]
+    mocks.activeFileTabId = null
+    useSessionFileTabsStore.setState({
+      enabled: true,
+      fileRefs: {
+        "conv:101": [tab1.id, tab2.id],
+      },
+      fileSelection: {
+        "conv:101": tab1.id,
+      },
+    })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <ConversationTopBarOpenFilesPopover variant="focus" />
+      </NextIntlClientProvider>
+    )
+    await act(async () => {
+      screen.getByTestId("file-tabs-group-trigger").click()
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Close All" }))
+    })
+    expect(mocks.closeFileTabsByIds).toHaveBeenCalledWith([tab1.id, tab2.id], {
       allScopes: true,
     })
   })
