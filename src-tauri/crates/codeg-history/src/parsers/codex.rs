@@ -2653,6 +2653,7 @@ impl CodexParser {
         let mut conversation_id: Option<String> = None;
         let mut cwd: Option<String> = None;
         let mut parent_id: Option<String> = None;
+        let mut external_session_kind: Option<ExternalSessionKind> = None;
         let mut session_header_seen = false;
         let mut git_branch: Option<String> = None;
         let mut model: Option<String> = None;
@@ -2759,6 +2760,7 @@ impl CodexParser {
                             .and_then(|s| s.as_str())
                             .map(|s| s.to_string());
                         parent_id = codex_parent_thread_id(payload);
+                        external_session_kind = codex_external_session_kind(payload);
                         _cli_version = payload
                             .get("cli_version")
                             .and_then(|s| s.as_str())
@@ -3138,6 +3140,7 @@ impl CodexParser {
             parent_id,
             parent_tool_use_id: None,
             delegation_call_id: None,
+            external_session_kind,
         }))
     }
 }
@@ -5387,6 +5390,49 @@ fn codex_parent_thread_id(payload: &serde_json::Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+pub(crate) fn codex_external_session_kind(
+    payload: &serde_json::Value,
+) -> Option<ExternalSessionKind> {
+    let originator = payload
+        .get("originator")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    if let Some(orig) = originator.as_deref() {
+        if matches!(
+            orig,
+            "claude code"
+                | "codex_claude_code"
+                | "codex-claude-code"
+                | "codex_claude_code_plugin"
+                | "codex-plugin-cc"
+                | "codex_plugin_cc"
+                | "codex-companion"
+                | "codex_companion"
+        ) || orig.starts_with("codex_claude_code")
+            || orig.starts_with("codex-plugin-cc")
+            || orig.starts_with("codex_plugin_cc")
+        {
+            return Some(ExternalSessionKind::CodexCompanion);
+        }
+    }
+
+    let source = payload
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    if source.as_deref() == Some("exec") || originator.as_deref() == Some("codex_exec") {
+        return Some(ExternalSessionKind::CodexExec);
+    }
+
+    None
+}
+
 /// Whether a transcript's opening record declares it a FORKED thread — codex
 /// 0.147's `fork_turns` sub-agent shape, where the child is a rollout of its own
 /// and the parent's history is copied into its head.
@@ -6179,6 +6225,7 @@ impl CodexParser {
         let mut messages = Vec::new();
         let mut cwd: Option<String> = None;
         let mut parent_id: Option<String> = None;
+        let mut external_session_kind: Option<ExternalSessionKind> = None;
         let mut session_header_seen = false;
         let mut git_branch: Option<String> = None;
         let mut model: Option<String> = None;
@@ -6490,6 +6537,7 @@ impl CodexParser {
                             .and_then(|s| s.as_str())
                             .map(|s| s.to_string());
                         parent_id = codex_parent_thread_id(payload);
+                        external_session_kind = codex_external_session_kind(payload);
                         git_branch = payload
                             .get("git")
                             .and_then(|g| g.get("branch"))
@@ -8719,6 +8767,7 @@ impl CodexParser {
             parent_id,
             parent_tool_use_id: None,
             delegation_call_id: None,
+            external_session_kind,
         };
 
         let detail = ConversationDetail {
@@ -24009,6 +24058,188 @@ MEMORY.md:1-2|note=[ctx]
         assert_eq!(
             detail_cache::test_hooks::snapshot_counters().attribution_lineage_repair_opens,
             0
+        );
+    }
+
+    #[test]
+    fn codex_external_session_kind_classifies_companion_and_exec_headers() {
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "Claude Code",
+                "source": "vscode"
+            })),
+            Some(ExternalSessionKind::CodexCompanion)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "  codex_claude_code_v2  ",
+                "source": "vscode"
+            })),
+            Some(ExternalSessionKind::CodexCompanion)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "Codex-Plugin-CC",
+                "source": "cli"
+            })),
+            Some(ExternalSessionKind::CodexCompanion)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "codex_plugin_cc_helper"
+            })),
+            Some(ExternalSessionKind::CodexCompanion)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "codex-companion"
+            })),
+            Some(ExternalSessionKind::CodexCompanion)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "codex_exec",
+                "source": "exec"
+            })),
+            Some(ExternalSessionKind::CodexExec)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "custom_wrapper",
+                "source": "exec"
+            })),
+            Some(ExternalSessionKind::CodexExec)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "Codex Desktop",
+                "source": "vscode"
+            })),
+            None
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "@agentclientprotocol/codex-acp",
+                "source": "vscode"
+            })),
+            None
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "codeg",
+                "source": "vscode"
+            })),
+            None
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "codex_cli_rs",
+                "source": "cli"
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn forked_rollout_latches_external_session_kind_from_first_header_only() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("create sessions");
+        let child_id = "01a299f4-bb52-7801-b252-7b98e76ee8aa";
+        let parent_id = "01a299f4-0000-7000-8000-000000000001";
+        let child_path = sessions.join(format!("rollout-2026-12-21T18-54-42-{child_id}.jsonl"));
+        let lines = [
+            serde_json::json!({
+                "timestamp": "2026-12-21T18:54:42Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": child_id,
+                    "cwd": "/tmp/proj",
+                    "originator": "Codex Desktop",
+                    "source": "vscode"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-21T18:54:43Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": parent_id,
+                    "cwd": "/tmp/other",
+                    "originator": "Claude Code",
+                    "source": "vscode"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-21T18:54:44Z",
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "hello"}
+            }),
+        ];
+        std::fs::write(
+            &child_path,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .expect("write rollout");
+
+        let parser = CodexParser::with_base_dir(sessions);
+        let listed = parser.list_conversations().expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].external_session_kind, None);
+        let detail = parser.get_conversation(child_id).expect("detail");
+        assert_eq!(detail.summary.external_session_kind, None);
+
+        // And a companion rollout latches `CodexCompanion` even if it replays a Desktop parent header.
+        let companion_id = "01a299f4-bb52-7801-b252-7b98e76ee8bb";
+        let companion_path =
+            parser.base_dir.join(format!("rollout-2026-12-21T18-55-00-{companion_id}.jsonl"));
+        let companion_lines = [
+            serde_json::json!({
+                "timestamp": "2026-12-21T18:55:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": companion_id,
+                    "cwd": "/tmp/proj",
+                    "originator": "Claude Code",
+                    "source": "vscode"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-21T18:55:01Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": parent_id,
+                    "cwd": "/tmp/other",
+                    "originator": "Codex Desktop",
+                    "source": "vscode"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-21T18:55:02Z",
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "rescue task"}
+            }),
+        ];
+        std::fs::write(
+            &companion_path,
+            companion_lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .expect("write companion rollout");
+        let listed2 = parser.list_conversations().expect("list2");
+        let comp = listed2
+            .iter()
+            .find(|s| s.id == companion_id)
+            .expect("companion listed");
+        assert_eq!(
+            comp.external_session_kind,
+            Some(ExternalSessionKind::CodexCompanion)
+        );
+        let detail2 = parser.get_conversation(companion_id).expect("detail2");
+        assert_eq!(
+            detail2.summary.external_session_kind,
+            Some(ExternalSessionKind::CodexCompanion)
         );
     }
 }

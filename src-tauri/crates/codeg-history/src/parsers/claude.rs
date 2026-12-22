@@ -1,4 +1,3 @@
-#[cfg(not(unix))]
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -1787,6 +1786,7 @@ impl ClaudeParser {
             parent_id: None,
             parent_tool_use_id: None,
             delegation_call_id: None,
+            external_session_kind: None,
         }))
     }
 }
@@ -2013,6 +2013,12 @@ pub struct ClaudeRecordAccumulator {
     /// the divider, which is what made the reopened conversation disagree with
     /// the one that was just streaming.
     compaction_summary_slot: Option<usize>,
+    /// Parent `Bash` tool_use_id → untruncated command line for matching
+    /// subsequent `tool_result` outputs against `codex exec` / companion calls.
+    bash_commands: HashMap<String, String>,
+    /// Parent `tool_use_id` → extracted standalone Codex Companion / `codex exec`
+    /// session references to stamp onto `ToolUse.meta`.
+    codex_external_links: HashMap<String, Vec<super::codex_external_link::CodexExternalSessionRef>>,
     #[cfg(not(unix))]
     subagent_deps: HashMap<PathBuf, detail_cache::DependencyState<detail_cache::StrongFileToken>>,
     #[cfg(not(unix))]
@@ -2043,6 +2049,8 @@ impl ClaudeRecordAccumulator {
             seen_record_uuids: std::collections::HashSet::new(),
             compaction_prompt_slot: None,
             compaction_summary_slot: None,
+            bash_commands: HashMap::new(),
+            codex_external_links: HashMap::new(),
             #[cfg(not(unix))]
             subagent_deps: HashMap::new(),
             #[cfg(not(unix))]
@@ -2169,6 +2177,8 @@ impl ClaudeRecordAccumulator {
             seen_record_uuids,
             compaction_prompt_slot,
             compaction_summary_slot,
+            bash_commands,
+            codex_external_links,
             #[cfg(not(unix))]
             subagent_deps,
             #[cfg(not(unix))]
@@ -2382,6 +2392,44 @@ impl ClaudeRecordAccumulator {
                     return;
                 }
 
+                // Scan untruncated `tool_result` text for direct main-session
+                // `Bash` calls invoking `codex-companion` or `codex exec`.
+                // Strictly require the recorded `Bash` command line to match so
+                // `Read`, `Grep`, or `git diff` quoting banners never link.
+                if let Some(items) = value
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_array())
+                {
+                    for item in items {
+                        let block_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                        if block_type == "tool_result" || block_type == "server_tool_result" {
+                            if let (Some(id), Some(raw_text)) = (
+                                item.get("tool_use_id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty()),
+                                extract_tool_result_text(item),
+                            ) {
+                                if let Some(cmd) = bash_commands.get(id).map(String::as_str) {
+                                    let links =
+                                        super::codex_external_link::extract_codex_external_sessions_for_shell_command(
+                                            cmd,
+                                            &raw_text,
+                                        );
+                                    if !links.is_empty() {
+                                        super::codex_external_link::merge_codex_external_refs(
+                                            codex_external_links
+                                                .entry(id.to_string())
+                                                .or_default(),
+                                            links,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let timestamp = parse_timestamp(&value).unwrap_or_else(Utc::now);
                 let uuid = value
                     .get("uuid")
@@ -2467,6 +2515,13 @@ impl ClaudeRecordAccumulator {
                     // Extract agent execution stats from toolUseResult
                     if tur.get("agentType").is_some() {
                         let mut stats = extract_agent_execution_stats(tur);
+                        let matched_tool_use_id = content.iter().find_map(|b| match b {
+                            ContentBlock::ToolResult {
+                                tool_use_id: Some(id),
+                                ..
+                            } => Some(id.clone()),
+                            _ => None,
+                        });
                         // Load tool calls from subagent's own JSONL transcript
                         if let Some(agent_id) = tur.get("agentId").and_then(|v| v.as_str()) {
                             // Reject path traversal: `agent_id` becomes a filename
@@ -2479,19 +2534,33 @@ impl ClaudeRecordAccumulator {
                                     subagent_dir.join(format!("agent-{}.jsonl", agent_id));
                                 #[cfg(unix)]
                                 if subagent_path.exists() {
-                                    let (calls, timeline, _, _, duration_ms) =
-                                        parse_subagent_tool_calls(&subagent_path);
-                                    stats.tool_calls = calls;
-                                    stats.timeline = timeline;
-                                    // The transcript-derived span only fills
-                                    // the gap: a task-reported duration is the
-                                    // more direct measurement.
-                                    stats.total_duration_ms =
-                                        stats.total_duration_ms.or(duration_ms);
+                                    if let Ok((parsed, _)) =
+                                        parse_subagent_transcript_full_checked(&subagent_path)
+                                    {
+                                        let (calls, timeline, _, _, duration_ms) =
+                                            parsed.transcript;
+                                        stats.tool_calls = calls;
+                                        stats.timeline = timeline;
+                                        // The transcript-derived span only fills
+                                        // the gap: a task-reported duration is the
+                                        // more direct measurement.
+                                        stats.total_duration_ms =
+                                            stats.total_duration_ms.or(duration_ms);
+                                        if !parsed.codex_links.is_empty() {
+                                            if let Some(ref tool_use_id) = matched_tool_use_id {
+                                                super::codex_external_link::merge_codex_external_refs(
+                                                    codex_external_links
+                                                        .entry(tool_use_id.clone())
+                                                        .or_default(),
+                                                    parsed.codex_links,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                                 #[cfg(not(unix))]
-                                match parse_subagent_transcript_checked(&subagent_path) {
-                                    Ok(((calls, timeline, _, _, duration_ms), dep_state)) => {
+                                match parse_subagent_transcript_full_checked(&subagent_path) {
+                                    Ok((parsed, dep_state)) => {
                                         let is_present = !matches!(
                                             dep_state,
                                             detail_cache::DependencyState::Absent
@@ -2502,10 +2571,22 @@ impl ClaudeRecordAccumulator {
                                             dep_state,
                                         );
                                         if is_present {
+                                            let (calls, timeline, _, _, duration_ms) =
+                                                parsed.transcript;
                                             stats.tool_calls = calls;
                                             stats.timeline = timeline;
                                             stats.total_duration_ms =
                                                 stats.total_duration_ms.or(duration_ms);
+                                            if !parsed.codex_links.is_empty() {
+                                                if let Some(ref tool_use_id) = matched_tool_use_id {
+                                                    super::codex_external_link::merge_codex_external_refs(
+                                                        codex_external_links
+                                                            .entry(tool_use_id.clone())
+                                                            .or_default(),
+                                                        parsed.codex_links,
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                     Err(_) => {
@@ -2515,6 +2596,38 @@ impl ClaudeRecordAccumulator {
                                             subagent_path,
                                             detail_cache::DependencyState::Unverifiable,
                                         );
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref tool_use_id) = matched_tool_use_id {
+                            if let Some(items) = value
+                                .get("message")
+                                .and_then(|m| m.get("content"))
+                                .and_then(|c| c.as_array())
+                            {
+                                for item in items {
+                                    let block_type =
+                                        item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                                    if (block_type == "tool_result"
+                                        || block_type == "server_tool_result")
+                                        && item.get("tool_use_id").and_then(|v| v.as_str())
+                                            == Some(tool_use_id.as_str())
+                                    {
+                                        if let Some(raw_text) = extract_tool_result_text(item) {
+                                            let links =
+                                                super::codex_external_link::extract_codex_external_sessions(
+                                                    None, &raw_text, false,
+                                                );
+                                            if !links.is_empty() {
+                                                super::codex_external_link::merge_codex_external_refs(
+                                                    codex_external_links
+                                                        .entry(tool_use_id.clone())
+                                                        .or_default(),
+                                                    links,
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2578,6 +2691,31 @@ impl ClaudeRecordAccumulator {
                 }
 
                 let content = extract_assistant_content(&value);
+                if let Some(items) = value
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_array())
+                {
+                    for item in items {
+                        if item.get("type").and_then(|t| t.as_str()) == Some("tool_use")
+                            && item
+                                .get("name")
+                                .and_then(|n| n.as_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case("Bash"))
+                        {
+                            if let (Some(id), Some(cmd)) = (
+                                item.get("id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty()),
+                                item.pointer("/input/command")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.trim().is_empty()),
+                            ) {
+                                bash_commands.insert(id.to_string(), cmd.to_string());
+                            }
+                        }
+                    }
+                }
                 let message_id = value
                     .get("message")
                     .and_then(|m| m.get("id"))
@@ -3040,6 +3178,97 @@ impl ClaudeRecordAccumulator {
     /// its POSITION is deferred, and at the end of a complete file the tail is
     /// that position: nothing follows for the card to wrap, and the card belongs
     /// under the prompt that set it, which is exactly where the tail is.
+    fn apply_codex_external_links(&mut self, messages: &mut [UnifiedMessage]) {
+        let acks: Vec<(String, String)> = self
+            .background_acks
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (ack_tool_use_id, agent_id) in acks {
+            let mut subagent_present = false;
+            if is_safe_subagent_id(&agent_id) {
+                let subagent_dir = self.session_path.with_extension("").join("subagents");
+                let subagent_path = subagent_dir.join(format!("agent-{}.jsonl", agent_id));
+                #[cfg(unix)]
+                if subagent_path.exists() {
+                    subagent_present = true;
+                    if let Ok((parsed, _)) = parse_subagent_transcript_full_checked(&subagent_path)
+                    {
+                        if !parsed.codex_links.is_empty() {
+                            super::codex_external_link::merge_codex_external_refs(
+                                self.codex_external_links
+                                    .entry(ack_tool_use_id.clone())
+                                    .or_default(),
+                                parsed.codex_links,
+                            );
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                match parse_subagent_transcript_full_checked(&subagent_path) {
+                    Ok((parsed, dep_state)) => {
+                        let is_present =
+                            !matches!(dep_state, detail_cache::DependencyState::Absent);
+                        subagent_present = is_present;
+                        record_claude_dep(&mut self.subagent_deps, subagent_path, dep_state);
+                        if is_present && !parsed.codex_links.is_empty() {
+                            super::codex_external_link::merge_codex_external_refs(
+                                self.codex_external_links
+                                    .entry(ack_tool_use_id.clone())
+                                    .or_default(),
+                                parsed.codex_links,
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        self.subagent_deps_complete = false;
+                        record_claude_dep(
+                            &mut self.subagent_deps,
+                            subagent_path,
+                            detail_cache::DependencyState::Unverifiable,
+                        );
+                    }
+                }
+            }
+            if let Some(result_text) = self
+                .background_notifications
+                .get(&agent_id)
+                .and_then(|n| n.result.as_deref())
+            {
+                let fallback = super::codex_external_link::extract_codex_external_sessions(
+                    None,
+                    result_text,
+                    !subagent_present,
+                );
+                if !fallback.is_empty() {
+                    super::codex_external_link::merge_codex_external_refs(
+                        self.codex_external_links
+                            .entry(ack_tool_use_id)
+                            .or_default(),
+                        fallback,
+                    );
+                }
+            }
+        }
+        if self.codex_external_links.is_empty() {
+            return;
+        }
+        for msg in messages {
+            for block in &mut msg.content {
+                if let ContentBlock::ToolUse {
+                    tool_use_id: Some(id),
+                    meta,
+                    ..
+                } = block
+                {
+                    if let Some(refs) = self.codex_external_links.get(id) {
+                        super::codex_external_link::stamp_codex_external_sessions_meta(meta, refs);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn finalize_background_lifecycle(&mut self) {
         release_pending_goal(
             &mut self.messages,
@@ -3048,6 +3277,7 @@ impl ClaudeRecordAccumulator {
         );
         let mut messages = std::mem::take(&mut self.messages);
         self.apply_background_lifecycle(&mut messages);
+        self.apply_codex_external_links(&mut messages);
         self.messages = messages;
     }
 }
@@ -3268,6 +3498,7 @@ impl ClaudeParser {
             parent_id: None,
             parent_tool_use_id: None,
             delegation_call_id: None,
+            external_session_kind: None,
         };
 
         let detail = ConversationDetail {
@@ -4190,8 +4421,22 @@ const SUBAGENT_TRANSCRIPT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 #[cfg(not(unix))]
 const SUBAGENT_TRANSCRIPT_CACHE_MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 
+#[derive(Clone)]
+struct ParsedSubagentTranscript {
+    transcript: SubagentTranscript,
+    codex_links: Vec<super::codex_external_link::CodexExternalSessionRef>,
+}
+
 #[cfg(not(unix))]
-type SubagentCacheEntry = (detail_cache::StrongFileToken, SubagentTranscript);
+fn empty_parsed_subagent_transcript() -> ParsedSubagentTranscript {
+    ParsedSubagentTranscript {
+        transcript: empty_subagent_transcript(),
+        codex_links: Vec::new(),
+    }
+}
+
+#[cfg(not(unix))]
+type SubagentCacheEntry = (detail_cache::StrongFileToken, ParsedSubagentTranscript);
 
 #[cfg(not(unix))]
 fn subagent_transcript_cache(
@@ -4229,11 +4474,20 @@ fn estimate_subagent_transcript_bytes(transcript: &SubagentTranscript) -> usize 
     total
 }
 
-pub(crate) fn parse_subagent_transcript_checked(
+#[cfg(not(unix))]
+fn estimate_parsed_subagent_bytes(parsed: &ParsedSubagentTranscript) -> usize {
+    let mut total = estimate_subagent_transcript_bytes(&parsed.transcript);
+    for link in &parsed.codex_links {
+        total += std::mem::size_of_val(link) + link.session_id.len();
+    }
+    total
+}
+
+fn parse_subagent_transcript_full_checked(
     path: &Path,
 ) -> Result<
     (
-        SubagentTranscript,
+        ParsedSubagentTranscript,
         detail_cache::DependencyState<detail_cache::StrongFileToken>,
     ),
     detail_cache::ReadFailure,
@@ -4243,8 +4497,8 @@ pub(crate) fn parse_subagent_transcript_checked(
         let (file, _) = detail_cache::with_reader_tag(detail_cache::ReaderTag::Statistics, || {
             detail_cache::open_checked_regular_file(path)
         })?;
-        let transcript = parse_subagent_lines(BufReader::new(file))?;
-        Ok((transcript, detail_cache::DependencyState::Unverifiable))
+        let parsed = parse_subagent_lines(BufReader::new(file))?;
+        Ok((parsed, detail_cache::DependencyState::Unverifiable))
     }
 
     #[cfg(not(unix))]
@@ -4260,10 +4514,10 @@ pub(crate) fn parse_subagent_transcript_checked(
                     if live_token == cached_token =>
                 {
                     if let Ok(mut guard) = subagent_transcript_cache().lock() {
-                        if let Some((tok, transcript)) = guard.get(path) {
+                        if let Some((tok, parsed)) = guard.get(path) {
                             if *tok == live_token {
                                 return Ok((
-                                    transcript.clone(),
+                                    parsed.clone(),
                                     detail_cache::DependencyState::Verified(live_token),
                                 ));
                             }
@@ -4275,7 +4529,7 @@ pub(crate) fn parse_subagent_transcript_checked(
                         guard.remove(path);
                     }
                     return Ok((
-                        empty_subagent_transcript(),
+                        empty_parsed_subagent_transcript(),
                         detail_cache::DependencyState::Absent,
                     ));
                 }
@@ -4296,7 +4550,7 @@ pub(crate) fn parse_subagent_transcript_checked(
                         guard.remove(path);
                     }
                     return Ok((
-                        empty_subagent_transcript(),
+                        empty_parsed_subagent_transcript(),
                         detail_cache::DependencyState::Absent,
                     ));
                 }
@@ -4304,8 +4558,8 @@ pub(crate) fn parse_subagent_transcript_checked(
             };
 
         if meta_before.len() > SUBAGENT_TRANSCRIPT_CACHE_MAX_ENTRY_BYTES as u64 {
-            let transcript = parse_subagent_lines(BufReader::new(file))?;
-            return Ok((transcript, detail_cache::DependencyState::Unverifiable));
+            let parsed = parse_subagent_lines(BufReader::new(file))?;
+            return Ok((parsed, detail_cache::DependencyState::Unverifiable));
         }
 
         let mut file = file;
@@ -4315,8 +4569,8 @@ pub(crate) fn parse_subagent_transcript_checked(
             .read_to_end(&mut bytes)?;
         if bytes.len() > SUBAGENT_TRANSCRIPT_CACHE_MAX_ENTRY_BYTES {
             let reader = BufReader::new(std::io::Cursor::new(bytes).chain(file));
-            let transcript = parse_subagent_lines(reader)?;
-            return Ok((transcript, detail_cache::DependencyState::Unverifiable));
+            let parsed = parse_subagent_lines(reader)?;
+            return Ok((parsed, detail_cache::DependencyState::Unverifiable));
         }
 
         let meta_after = detail_cache::fd_fstat_retry_once(&file, path)?;
@@ -4332,20 +4586,32 @@ pub(crate) fn parse_subagent_transcript_checked(
             })
             .flatten();
 
-        let transcript = parse_subagent_lines(BufReader::new(std::io::Cursor::new(&bytes)))?;
+        let parsed = parse_subagent_lines(BufReader::new(std::io::Cursor::new(&bytes)))?;
         if can_store {
             if let Some(token) = token {
-                let est = estimate_subagent_transcript_bytes(&transcript);
+                let est = estimate_parsed_subagent_bytes(&parsed);
                 if est <= SUBAGENT_TRANSCRIPT_CACHE_MAX_ENTRY_BYTES {
                     if let Ok(mut guard) = subagent_transcript_cache().lock() {
-                        guard.insert(path.to_path_buf(), (token.clone(), transcript.clone()), est);
+                        guard.insert(path.to_path_buf(), (token.clone(), parsed.clone()), est);
                     }
-                    return Ok((transcript, detail_cache::DependencyState::Verified(token)));
+                    return Ok((parsed, detail_cache::DependencyState::Verified(token)));
                 }
             }
         }
-        Ok((transcript, detail_cache::DependencyState::Unverifiable))
+        Ok((parsed, detail_cache::DependencyState::Unverifiable))
     }
+}
+
+pub(crate) fn parse_subagent_transcript_checked(
+    path: &Path,
+) -> Result<
+    (
+        SubagentTranscript,
+        detail_cache::DependencyState<detail_cache::StrongFileToken>,
+    ),
+    detail_cache::ReadFailure,
+> {
+    parse_subagent_transcript_full_checked(path).map(|(parsed, state)| (parsed.transcript, state))
 }
 
 #[allow(clippy::ptr_arg)]
@@ -4356,9 +4622,13 @@ pub fn parse_subagent_tool_calls(path: &PathBuf) -> SubagentTranscript {
     }
 }
 
-fn parse_subagent_lines<R: BufRead>(mut reader: R) -> Result<SubagentTranscript, detail_cache::ReadFailure> {
+fn parse_subagent_lines<R: BufRead>(
+    mut reader: R,
+) -> Result<ParsedSubagentTranscript, detail_cache::ReadFailure> {
     // Collect tool_use entries and build a result map
     let mut calls: Vec<(String, String, Option<String>)> = Vec::new(); // (id, name, input)
+    let mut shell_commands: HashMap<String, String> = HashMap::new();
+    let mut codex_links: Vec<super::codex_external_link::CodexExternalSessionRef> = Vec::new();
     let mut results: std::collections::HashMap<String, (Option<String>, bool)> =
         std::collections::HashMap::new();
     // `message.id` → that API call's usage; one entry per call, largest wins.
@@ -4407,6 +4677,8 @@ fn parse_subagent_lines<R: BufRead>(mut reader: R) -> Result<SubagentTranscript,
         let fork_directive = msg_type == "user" && is_fork_directive_record(&value);
         if fork_directive {
             calls.clear();
+            shell_commands.clear();
+            codex_links.clear();
             results.clear();
             usage_by_message_id.clear();
             timeline.clear();
@@ -4476,6 +4748,18 @@ fn parse_subagent_lines<R: BufRead>(mut reader: R) -> Result<SubagentTranscript,
                                 .get("input")
                                 .map(|v| truncate_str(&tool_input_json(&name, v), 500));
                             if !id.is_empty() {
+                                if name.eq_ignore_ascii_case("Bash")
+                                    || name.eq_ignore_ascii_case("shell")
+                                    || name.eq_ignore_ascii_case("exec_command")
+                                {
+                                    if let Some(cmd) = item
+                                        .pointer("/input/command")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        shell_commands.insert(id.clone(), cmd.to_string());
+                                    }
+                                }
                                 calls.push((id, name, input));
                                 timeline.push(AgentTimelineEntry {
                                     entry_type: "tool_call".to_string(),
@@ -4509,6 +4793,18 @@ fn parse_subagent_lines<R: BufRead>(mut reader: R) -> Result<SubagentTranscript,
                                 .and_then(|v| v.as_str())
                                 .filter(|s| !s.is_empty())
                             {
+                                if block_type == "text" {
+                                    let links =
+                                        super::codex_external_link::extract_codex_external_sessions(
+                                            None, text, false,
+                                        );
+                                    if !links.is_empty() {
+                                        super::codex_external_link::merge_codex_external_refs(
+                                            &mut codex_links,
+                                            links,
+                                        );
+                                    }
+                                }
                                 timeline.push(AgentTimelineEntry {
                                     entry_type: block_type.to_string(),
                                     text: Some(truncate_str(text, TIMELINE_ENTRY_MAX_CHARS)),
@@ -4521,7 +4817,18 @@ fn parse_subagent_lines<R: BufRead>(mut reader: R) -> Result<SubagentTranscript,
                 }
             }
         } else if msg_type == "user" {
-            if let Some(content) = value
+            if let Some(text) = value
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+            {
+                let links = super::codex_external_link::extract_codex_external_sessions(
+                    None, text, false,
+                );
+                if !links.is_empty() {
+                    super::codex_external_link::merge_codex_external_refs(&mut codex_links, links);
+                }
+            } else if let Some(content) = value
                 .get("message")
                 .and_then(|m| m.get("content"))
                 .and_then(|c| c.as_array())
@@ -4538,9 +4845,37 @@ fn parse_subagent_lines<R: BufRead>(mut reader: R) -> Result<SubagentTranscript,
                             .get("is_error")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        let output = extract_tool_result_text(item).map(|s| truncate_str(&s, 500));
+                        let raw_output = extract_tool_result_text(item);
+                        if let (Some(ref raw_text), Some(cmd)) = (
+                            &raw_output,
+                            shell_commands.get(&id).map(String::as_str),
+                        ) {
+                            let links =
+                                super::codex_external_link::extract_codex_external_sessions_for_shell_command(
+                                    cmd, raw_text,
+                                );
+                            if !links.is_empty() {
+                                super::codex_external_link::merge_codex_external_refs(
+                                    &mut codex_links,
+                                    links,
+                                );
+                            }
+                        }
+                        let output = raw_output.map(|s| truncate_str(&s, 500));
                         if !id.is_empty() {
                             results.insert(id, (output, is_error));
+                        }
+                    } else if block_type == "text" {
+                        if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                            let links = super::codex_external_link::extract_codex_external_sessions(
+                                None, text, false,
+                            );
+                            if !links.is_empty() {
+                                super::codex_external_link::merge_codex_external_refs(
+                                    &mut codex_links,
+                                    links,
+                                );
+                            }
                         }
                     }
                 }
@@ -4582,7 +4917,10 @@ fn parse_subagent_lines<R: BufRead>(mut reader: R) -> Result<SubagentTranscript,
         }
         _ => None,
     };
-    Ok((calls, timeline, usage, started_at, duration_ms))
+    Ok(ParsedSubagentTranscript {
+        transcript: (calls, timeline, usage, started_at, duration_ms),
+        codex_links,
+    })
 }
 
 /// The header Claude Code writes above a subagent's report inside the raw
@@ -11214,5 +11552,273 @@ mod tests {
         let counters = detail_cache::test_hooks::snapshot_counters();
         assert_eq!(counters.primary_open_attempts, 2);
         assert_eq!(counters.windows_fingerprint_opens, 0);
+    }
+
+    #[test]
+    fn stamps_codex_external_sessions_for_foreground_background_and_direct_bash() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).expect("proj");
+        let session_id = "claude-codex-links";
+        let transcript = proj.join(format!("{session_id}.jsonl"));
+        let subagents = proj.join(session_id).join("subagents");
+        std::fs::create_dir_all(&subagents).expect("subagents");
+
+        let fg_codex_id = "01a299f4-bb52-7801-b252-7b98e76ee8aa";
+        let bg_codex_id = "01a29a09-58b3-7a30-9964-916719ce2b89";
+        let bash_codex_id = "01a29aa1-f0e5-7873-9f67-6af5057b4b20";
+        let pad = "x".repeat(700);
+
+        std::fs::write(
+            subagents.join("agent-fg123.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-12-21T18:54:40Z",
+                    "message": {
+                        "id": "sf1",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "sub_bash_1",
+                            "name": "Bash",
+                            "input": {"command": "node scripts/codex-companion.mjs task --prompt hi"}
+                        }]
+                    }
+                }),
+                json!({
+                    "type": "user",
+                    "timestamp": "2026-12-21T18:54:41Z",
+                    "message": {
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": "sub_bash_1",
+                            "content": format!("{pad}\n[codex] Thread ready ({fg_codex_id}).\n")
+                        }]
+                    }
+                })
+            ),
+        )
+        .expect("fg subagent");
+
+        std::fs::write(
+            subagents.join("agent-bg456.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "type": "user",
+                    "isSidechain": true,
+                    "timestamp": "2026-12-21T19:17:13Z",
+                    "message": {
+                        "role": "user",
+                        "content": format!("[codex] Thread ready ({bg_codex_id}).")
+                    }
+                })
+            ),
+        )
+        .expect("bg subagent");
+
+        let lines = [
+            json!({
+                "type": "user",
+                "uuid": "u0",
+                "timestamp": "2026-12-21T18:54:00Z",
+                "message": {"role": "user", "content": "Run codex checks"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a_fg",
+                "timestamp": "2026-12-21T18:54:10Z",
+                "message": {
+                    "id": "m_fg",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call_fg",
+                        "name": "Agent",
+                        "input": {"subagent_type": "codex:codex-rescue", "description": "fg rescue"}
+                    }]
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u_fg",
+                "timestamp": "2026-12-21T18:54:50Z",
+                "toolUseResult": {"agentType": "codex:codex-rescue", "agentId": "fg123", "status": "completed"},
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_fg",
+                        "content": "done"
+                    }]
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a_bg",
+                "timestamp": "2026-12-21T19:17:00Z",
+                "message": {
+                    "id": "m_bg",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call_bg",
+                        "name": "Agent",
+                        "input": {"subagent_type": "codex:codex-rescue", "description": "bg rescue"}
+                    }]
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u_bg",
+                "timestamp": "2026-12-21T19:17:05Z",
+                "toolUseResult": {"status": "async_launched", "agentId": "bg456"},
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_bg",
+                        "content": "Async agent launched successfully."
+                    }]
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a_bash",
+                "timestamp": "2026-12-21T22:03:50Z",
+                "message": {
+                    "id": "m_bash",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call_bash",
+                        "name": "Bash",
+                        "input": {"command": "codex -a never exec -s read-only \"audit\""}
+                    }]
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u_bash",
+                "timestamp": "2026-12-21T22:04:00Z",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_bash",
+                        "content": format!("{pad}\nsession id: {bash_codex_id}\n")
+                    }]
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a_noisy",
+                "timestamp": "2026-12-21T22:04:10Z",
+                "message": {
+                    "id": "m_noisy",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call_noisy",
+                        "name": "Bash",
+                        "input": {"command": "git diff"}
+                    }]
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u_noisy",
+                "timestamp": "2026-12-21T22:04:12Z",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_noisy",
+                        "content": format!("[codex] Thread ready ({fg_codex_id}).\nOpenAI Codex\nsession id: {bash_codex_id}\n")
+                    }]
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a_read",
+                "timestamp": "2026-12-21T22:04:15Z",
+                "message": {
+                    "id": "m_read",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call_read",
+                        "name": "Read",
+                        "input": {"file_path": "rollout.log"}
+                    }]
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u_read",
+                "timestamp": "2026-12-21T22:04:16Z",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_read",
+                        "content": format!("[codex] Thread ready ({fg_codex_id}).\nOpenAI Codex\nsession id: {bash_codex_id}\n")
+                    }]
+                }
+            }),
+        ];
+        std::fs::write(
+            &transcript,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .expect("write transcript");
+
+        let parser = ClaudeParser::with_base_dir(dir.path().to_path_buf());
+        let detail = parser.get_conversation(session_id).expect("parse detail");
+        let meta_for = |call_id: &str| {
+            detail
+                .turns
+                .iter()
+                .flat_map(|t| t.blocks.iter())
+                .find_map(|b| match b {
+                    ContentBlock::ToolUse {
+                        tool_use_id: Some(id),
+                        meta,
+                        ..
+                    } if id == call_id => meta.clone(),
+                    _ => None,
+                })
+        };
+
+        assert_eq!(
+            meta_for("call_fg"),
+            Some(json!({
+                "codexExternalSession": {
+                    "childSessionId": fg_codex_id,
+                    "origin": "companion"
+                }
+            }))
+        );
+        assert_eq!(
+            meta_for("call_bg"),
+            Some(json!({
+                "codexExternalSession": {
+                    "childSessionId": bg_codex_id,
+                    "origin": "companion"
+                }
+            }))
+        );
+        assert_eq!(
+            meta_for("call_bash"),
+            Some(json!({
+                "codexExternalSession": {
+                    "childSessionId": bash_codex_id,
+                    "origin": "exec"
+                }
+            }))
+        );
+        assert_eq!(meta_for("call_noisy"), None);
+        assert_eq!(meta_for("call_read"), None);
     }
 }

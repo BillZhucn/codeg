@@ -3951,6 +3951,7 @@ impl AntigravityParser {
             parent_id: parsed.parent_conversation_id.clone(),
             parent_tool_use_id: None,
             delegation_call_id: None,
+            external_session_kind: None,
         }
     }
 
@@ -6295,7 +6296,20 @@ pub fn project_steps_in(
                     report.as_deref(),
                 ))
             }
-            None => outcome.output,
+            None => {
+                if let Some(call) = call {
+                    if let Some(links) = extract_codex_external_links_for_step(call, step) {
+                        if !stamp_codex_external_meta(&mut pending.blocks, &call.id, &links) {
+                            for turn in parsed.turns.iter_mut().rev() {
+                                if stamp_codex_external_meta(&mut turn.blocks, &call.id, &links) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                outcome.output
+            }
         };
         pending.blocks.push(ContentBlock::ToolResult {
             tool_use_id: call.map(|c| c.id.clone()).filter(|id| !id.is_empty()),
@@ -6666,6 +6680,103 @@ pub fn joined_edit_hunks(edits: &serde_json::Value) -> Option<(String, String)> 
         new.push_str(replacement);
     }
     Some((old, new))
+}
+
+fn stamp_codex_external_meta(
+    blocks: &mut [ContentBlock],
+    call_id: &str,
+    links: &[super::codex_external_link::CodexExternalSessionRef],
+) -> bool {
+    for block in blocks.iter_mut().rev() {
+        if let ContentBlock::ToolUse {
+            tool_use_id: Some(id),
+            meta,
+            ..
+        } = block
+        {
+            if id == call_id {
+                super::codex_external_link::stamp_codex_external_sessions_meta(meta, links);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_codex_external_links_for_step(
+    call: &ChatToolCall,
+    step: &Step,
+) -> Option<Vec<super::codex_external_link::CodexExternalSessionRef>> {
+    if !call.name.eq_ignore_ascii_case("run_command")
+        && step.run_command.is_none()
+        && step.command_result().is_none()
+    {
+        return None;
+    }
+
+    let command_from_step = step
+        .run_command
+        .as_ref()
+        .and_then(|run| first_non_empty([run.command_line.as_str(), run.command.as_str()]))
+        .map(str::to_string);
+    let command_line = command_from_step.or_else(|| {
+        let parsed = serde_json::from_str::<serde_json::Value>(call.arguments_json.trim()).ok()?;
+        ["CommandLine", "command_line", "command"]
+            .into_iter()
+            .find_map(|key| {
+                parsed
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+    });
+
+    let mut raw_output = String::new();
+    if let Some(cmd_res) = step.command_result() {
+        if !cmd_res.output.is_empty() {
+            raw_output.push_str(&cmd_res.output);
+        }
+    }
+    if raw_output.is_empty() {
+        if let Some(run) = step.run_command.as_ref() {
+            if let Some(combined) = run
+                .combined_output
+                .as_ref()
+                .and_then(|o| first_non_empty([o.full.as_str(), o.truncated.as_str()]))
+            {
+                raw_output.push_str(combined);
+            } else {
+                if !run.stdout.is_empty() {
+                    raw_output.push_str(&run.stdout);
+                }
+                if !run.stderr.is_empty() {
+                    if !raw_output.is_empty() {
+                        raw_output.push('\n');
+                    }
+                    raw_output.push_str(&run.stderr);
+                }
+            }
+        }
+    }
+    if raw_output.is_empty() {
+        if let Some(generic) = step.generic_result() {
+            if !generic.text.is_empty() {
+                raw_output.push_str(&generic.text);
+            }
+        }
+    }
+    if raw_output.is_empty() {
+        return None;
+    }
+
+    let command_line = command_line?;
+    let links = super::codex_external_link::extract_codex_external_sessions_for_shell_command(
+        &command_line,
+        &raw_output,
+    );
+    (!links.is_empty()).then_some(links)
 }
 
 /// Name the child on the launch's `ToolUse`, wherever in `blocks` it is.
@@ -11251,5 +11362,90 @@ mod tests {
         let live_state = super::super::detail_cache::strong_file_token_exact(&missing_upload);
         assert!(live_state.is_verified());
         assert_ne!(live_state, state);
+    }
+
+    #[test]
+    fn run_command_stamps_codex_exec_external_session_meta_and_rejects_unrelated_uuid() {
+        let codex_id = "01a29aa1-f0e5-7873-9f67-6af5057b4b20";
+        let codex_call = ChatToolCall {
+            id: "call_codex_exec".into(),
+            name: "run_command".into(),
+            arguments_json: serde_json::json!({
+                "CommandLine": "codex -a never exec -s read-only --ephemeral \"check\""
+            })
+            .to_string(),
+        };
+        let plain_call = ChatToolCall {
+            id: "call_plain_cmd".into(),
+            name: "run_command".into(),
+            arguments_json: serde_json::json!({
+                "CommandLine": "node -e \"console.log('hi')\""
+            })
+            .to_string(),
+        };
+
+        let parsed = project_steps(&[
+            Step {
+                metadata: Some(StepMetadata {
+                    tool_call: Some(codex_call.clone()),
+                    ..Default::default()
+                }),
+                run_command: Some(RunCommand {
+                    command_line: "codex -a never exec -s read-only --ephemeral \"check\"".into(),
+                    stdout: format!("session id: {codex_id}\n"),
+                    exit_code: 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Step {
+                metadata: Some(StepMetadata {
+                    tool_call: Some(plain_call.clone()),
+                    ..Default::default()
+                }),
+                run_command: Some(RunCommand {
+                    command_line: "node -e \"console.log('hi')\"".into(),
+                    stdout: format!(
+                        "OpenAI Codex\nsession id: {codex_id}\n[codex] Thread ready ({codex_id}).\n"
+                    ),
+                    exit_code: 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ]);
+
+        let tool_metas: Vec<(Option<String>, Option<serde_json::Value>)> = parsed
+            .turns
+            .iter()
+            .flat_map(|t| t.blocks.iter())
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse {
+                    tool_use_id, meta, ..
+                } => Some((tool_use_id.clone(), meta.clone())),
+                _ => None,
+            })
+            .collect();
+
+        let codex_meta = tool_metas
+            .iter()
+            .find(|(id, _)| id.as_deref() == Some("call_codex_exec"))
+            .and_then(|(_, m)| m.as_ref())
+            .expect("codex exec call must stamp meta");
+        assert_eq!(
+            codex_meta,
+            &serde_json::json!({
+                "codexExternalSession": {
+                    "childSessionId": codex_id,
+                    "origin": "exec"
+                }
+            })
+        );
+
+        let plain_meta = tool_metas
+            .iter()
+            .find(|(id, _)| id.as_deref() == Some("call_plain_cmd"))
+            .and_then(|(_, m)| m.as_ref());
+        assert!(plain_meta.is_none(), "non-codex command must leave meta None");
     }
 }

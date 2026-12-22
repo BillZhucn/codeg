@@ -76,6 +76,33 @@ pub async fn reconcile_codex_activity_startup_task(app: tauri::AppHandle) {
             );
         }
     }
+
+    match crate::db::service::import_service::reconcile_codex_external_sessions_once(&conn).await {
+        Ok(Some((cleaned, folder_ids))) if cleaned > 0 => {
+            let emitter = EventEmitter::from_app(&app);
+            emit_event(
+                &emitter,
+                CONVERSATIONS_BULK_CHANGED_EVENT,
+                ConversationsBulkChanged {
+                    imported: 0,
+                    updated: cleaned,
+                    folder_ids: folder_ids.clone(),
+                },
+            );
+            tracing::info!(
+                cleaned,
+                folders = folder_ids.len(),
+                "[auto_sync] soft-deleted historical Codex Companion / exec sessions"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                error = ?err,
+                "[auto_sync] failed to clean historical Codex Companion / exec sessions"
+            );
+        }
+    }
 }
 
 /// Long-running background task that periodically syncs external CLI sessions

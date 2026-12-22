@@ -25,6 +25,7 @@ import {
   isAsyncLaunchAckText,
   parseBackgroundTaskMarker,
 } from "@/lib/background-agent"
+import { resolveCodexExternalSessions } from "@/lib/codex-external-session"
 import { useRunningBackgroundAgents } from "./running-background-agents-context"
 import { useSessionViewerHost } from "./session-viewer-host-context"
 
@@ -182,7 +183,8 @@ function parseGrokSubagentProgress(
 function parseChildSessionId(
   meta: Record<string, unknown> | null | undefined,
   statsChildSessionId: string | null | undefined,
-  codexSubagentId: string | null
+  codexSubagentId: string | null,
+  part?: Extract<AdaptedContentPart, { type: "tool-call" }>
 ): { sessionId: string; agentType: AgentType } | null {
   const childOf = (key: string): string | null => {
     const raw = meta?.[key]
@@ -197,8 +199,12 @@ function parseChildSessionId(
   if (statsChildSessionId && statsChildSessionId.length > 0) {
     return { sessionId: statsChildSessionId, agentType: "grok" }
   }
-  return codexSubagentId
-    ? { sessionId: codexSubagentId, agentType: "codex" }
+  if (codexSubagentId) {
+    return { sessionId: codexSubagentId, agentType: "codex" }
+  }
+  const codexExternal = resolveCodexExternalSessions(meta, part)[0]
+  return codexExternal
+    ? { sessionId: codexExternal.sessionId, agentType: "codex" }
     : null
 }
 
@@ -457,9 +463,10 @@ export function useAgentCallModel(
       parseChildSessionId(
         part.meta,
         agentStats?.child_session_id,
-        isCodexSubagent ? agentId : null
+        isCodexSubagent ? agentId : null,
+        part
       ),
-    [part.meta, agentStats?.child_session_id, isCodexSubagent, agentId]
+    [part, agentStats?.child_session_id, isCodexSubagent, agentId]
   )
   const viewerHost = useSessionViewerHost()
   const [sessionOpen, setSessionOpen] = useState(false)
