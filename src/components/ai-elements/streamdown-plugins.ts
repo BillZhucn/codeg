@@ -5,6 +5,7 @@ import type { ComponentProps } from "react"
 import { cjk } from "@streamdown/cjk"
 import type { Streamdown } from "streamdown"
 import { hasInlineDollarMathCandidate } from "./inline-dollar-math"
+import { cjkPluginWithoutSingleTilde } from "./remark-no-single-tilde"
 
 // Streamdown's `plugins` prop config: `{ code?, mermaid?, math?, cjk? }`.
 type PluginConfig = NonNullable<ComponentProps<typeof Streamdown>["plugins"]>
@@ -287,7 +288,8 @@ export function detectHeavyPlugins(text: string): HeavyPluginNeeds {
   }
 }
 
-const CJK_ONLY: PluginConfig = { cjk }
+const cjkNoSingleTilde = cjkPluginWithoutSingleTilde(cjk)
+const CJK_ONLY: PluginConfig = { cjk: cjkNoSingleTilde }
 
 /**
  * Returns the Streamdown `plugins` config for `text`, loading the heavy engines
@@ -320,7 +322,7 @@ export function useStreamdownPlugins(
 
   return useMemo(() => {
     if (!needCode && !needMath && !needMermaid) return CJK_ONLY
-    const plugins: PluginConfig = { cjk }
+    const plugins: PluginConfig = { cjk: cjkNoSingleTilde }
     if (needCode && loaded.code) plugins.code = loaded.code
     if (needMath && loaded.math) plugins.math = loaded.math
     if (needMermaid && loaded.mermaid) plugins.mermaid = loaded.mermaid

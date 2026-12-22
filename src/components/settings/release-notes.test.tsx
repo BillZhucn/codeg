@@ -4,20 +4,25 @@ import { describe, expect, it, vi } from "vitest"
 import type { Components } from "react-markdown"
 
 const markdown = vi.hoisted(() => ({
-  last: null as { components?: Components } | null,
+  last: null as { components?: Components; remarkPlugins?: unknown[] } | null,
 }))
 const openUrl = vi.hoisted(() => vi.fn(() => Promise.resolve()))
+const remarkGfmMock = vi.hoisted(() => () => undefined)
 
 // The markdown pipeline is ESM-only and its rendering isn't what's under test
 // here — what matters is WHICH half of the body reaches it, and which anchor
 // the notes hand that pipeline.
 vi.mock("react-markdown", () => ({
-  default: (props: { children?: string; components?: Components }) => {
+  default: (props: {
+    children?: string
+    components?: Components
+    remarkPlugins?: unknown[]
+  }) => {
     markdown.last = props
     return <div data-testid="markdown">{props.children ?? null}</div>
   },
 }))
-vi.mock("remark-gfm", () => ({ default: () => undefined }))
+vi.mock("remark-gfm", () => ({ default: remarkGfmMock }))
 vi.mock("@/lib/platform", () => ({ openUrl }))
 
 import { ReleaseNotes } from "./release-notes"
@@ -72,6 +77,13 @@ describe("ReleaseNotes", () => {
     render(<Anchor href="https://example.com/notes">notes</Anchor>)
     fireEvent.click(screen.getByRole("link", { name: "notes" }))
     expect(openUrl).toHaveBeenCalledWith("https://example.com/notes")
+  })
+
+  it("disables single-tilde strikethrough in remark-gfm options", () => {
+    renderNotes("en")
+    expect(markdown.last?.remarkPlugins).toEqual([
+      [remarkGfmMock, { singleTilde: false }],
+    ])
   })
 
   it("does not turn a non-web address into a navigable link", () => {

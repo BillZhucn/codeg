@@ -19,6 +19,7 @@ import { remarkInlineCodeHttpLinks } from "./remark-inline-code-http-links"
 import { withRelativeFileLinks } from "./rehype-relative-file-links"
 import { remarkRewriteFileUriLinks } from "./remark-file-uri-links"
 import { remarkRestoreWindowsPaths } from "./remark-windows-paths"
+import { remarkPluginsWithoutSingleTilde } from "./remark-no-single-tilde"
 import { useStreamdownPlugins } from "./streamdown-plugins"
 
 // Reasoning is written line by line — steps, checks, half-sentences — not as
@@ -35,7 +36,7 @@ const remarkReasoningBreaks = Object.defineProperty(
 )
 
 const remarkPlugins = [
-  ...Object.values(defaultRemarkPlugins),
+  ...remarkPluginsWithoutSingleTilde(defaultRemarkPlugins),
   // Before remarkRewriteFileUriLinks, which reshapes a drive path's url.
   remarkRestoreWindowsPaths,
   remarkRewriteFileUriLinks,
