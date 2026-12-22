@@ -1,4 +1,4 @@
-//! One watcher per open trusted document. Watch parent directories so that
+//! One watcher per trusted preview surface. Watch parent directories so that
 //! editor save-by-rename works. Do not recurse through the workspace.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -108,12 +108,13 @@ impl LiveReload {
         Ok(live)
     }
 
-    fn start(app: &AppHandle, grant: &Arc<DocGrant>) -> notify::Result<Self> {
+    fn start(app: &AppHandle, tab_id: &str, grant: &Arc<DocGrant>) -> notify::Result<Self> {
+        let id = tab_id.to_owned();
         let (tx, mut rx) = mpsc::channel::<()>(1);
         let live = Self::attach(grant.root(), grant.entry(), tx)?;
         let weak = Arc::downgrade(grant);
         let app = app.clone();
-        // Only LiveReload owns senders. Dropping it on last unbind or
+        // Only LiveReload owns senders. Dropping it on surface unbind or
         // revocation cancels the pending work and releases the app handle.
         tauri::async_runtime::spawn(async move {
             while rx.recv().await.is_some() {
@@ -125,16 +126,15 @@ impl LiveReload {
                     }
                 }
                 let Some(grant) = weak.upgrade() else { return };
-                let guests = app.state::<DocGuests>();
                 let registry = app.state::<BrowserRegistry>();
-                for id in guests.tabs_of(&grant) {
-                    if let Some(surface) = registry.surface(&id) {
-                        if let Err(err) = reload_document(
-                            &app, &registry, &id, &surface, &grant.document_url(),
-                        ) {
-                            tracing::warn!("[browser] live preview reload failed: {err}");
-                        }
-                    }
+                let Some(surface) = registry.surface(&id) else { return };
+                if !grant.lock().watches.contains_key(&id) {
+                    return;
+                }
+                if let Err(err) = reload_document(
+                    &app, &registry, &id, &surface, &grant.document_url(),
+                ) {
+                    tracing::warn!("[browser] live preview reload failed: {err}");
                 }
             }
         });
@@ -190,15 +190,17 @@ impl LiveReload {
 }
 
 impl DocGuests {
-    pub fn watch_document(&self, app: &AppHandle, grant: &Arc<DocGrant>) {
+    pub fn watch_document(&self, app: &AppHandle, tab_id: &str, grant: &Arc<DocGrant>) {
         let tabs = self.by_tab.lock().unwrap_or_else(|p| p.into_inner());
-        if !tabs.values().any(|g| Arc::ptr_eq(g, grant)) {
+        if !tabs.get(tab_id).is_some_and(|g| Arc::ptr_eq(g, grant)) {
             return;
         }
         let mut inner = grant.lock();
-        if inner.trusted && inner.watch.is_none() {
-            match LiveReload::start(app, grant) {
-                Ok(live) => inner.watch = Some(live),
+        if inner.trusted && !inner.watches.contains_key(tab_id) {
+            match LiveReload::start(app, tab_id, grant) {
+                Ok(live) => {
+                    inner.watches.insert(tab_id.to_owned(), live);
+                }
                 Err(err) => tracing::warn!("[browser] cannot watch HTML preview: {err}"),
             }
         }
@@ -209,6 +211,43 @@ impl DocGuests {
 mod tests {
     use super::*;
     use notify::event::{AccessKind, ModifyKind, RenameMode};
+
+    #[test]
+    fn two_previews_share_approval_but_keep_their_own_resources() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let entry = root.join("index.html");
+        let script = root.join("chart.js");
+        std::fs::write(&entry, "page").unwrap();
+        std::fs::write(&script, "chart").unwrap();
+        let guests = DocGuests::load(Some(&root));
+        guests.set_trusted_dir(&root, true).unwrap();
+        let grant = guests.grant_for(root.clone(), entry.clone()).unwrap();
+        for id in ["first", "second"] {
+            guests.bind(id, grant.clone());
+            let (tx, _rx) = mpsc::channel(1);
+            let live = LiveReload::attach(&root, &entry, tx).unwrap();
+            grant.lock().watches.insert(id.to_owned(), live);
+        }
+        let serve = |id: &str, path: &str| {
+            let request = http::Request::builder()
+                .uri(format!("codeg-doc://{}/{path}", grant.host()))
+                .body(Vec::new()).unwrap();
+            assert_eq!(grant.serve(id, &request).response.status(), http::StatusCode::OK);
+        };
+        serve("first", "index.html");
+        serve("first", "chart.js");
+        serve("second", "index.html");
+        serve("second", "index.html");
+        let edit = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(script);
+        let inner = grant.lock();
+        assert!(inner.watches["first"].filter.lock().unwrap().accepts(&edit));
+        assert!(!inner.watches["second"].filter.lock().unwrap().accepts(&edit));
+        drop(inner);
+        guests.unbind("second");
+        assert!(grant.state("first").live_reload);
+        assert!(!grant.state("second").live_reload);
+    }
 
     #[test]
     fn directory_replacement_rebinds_the_watch_and_drops_stale_resources() {

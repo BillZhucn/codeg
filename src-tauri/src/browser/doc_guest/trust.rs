@@ -120,7 +120,7 @@ impl DocGuests {
             inner.approval = None;
             inner.trusted = false;
             inner.retired = true;
-            inner.watch = None;
+            inner.watches.clear();
             retired.push(grant.clone());
             false
         });

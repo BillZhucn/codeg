@@ -274,7 +274,7 @@ struct Approval {
 struct GrantInner {
     trusted: bool,
     retired: bool,
-    watch: Option<watch::LiveReload>,
+    watches: HashMap<String, watch::LiveReload>,
     /// `None` = safe mode.
     approval: Option<Approval>,
     reset: Option<DocReset>,
@@ -334,7 +334,7 @@ impl DocGrant {
             inner: Mutex::new(GrantInner {
                 trusted: false,
                 retired: false,
-                watch: None,
+                watches: HashMap::new(),
                 approval: None,
                 reset: None,
             }),
@@ -412,7 +412,7 @@ impl DocGrant {
         DocGuestState {
             tab_id: tab_id.to_string(),
             trusted: inner.trusted,
-            live_reload: inner.watch.is_some(),
+            live_reload: inner.watches.contains_key(tab_id),
             mode: if inner.approval.is_some() {
                 DocMode::Dynamic
             } else {
@@ -427,7 +427,7 @@ impl DocGrant {
 
     /// Answer one request from the guest. Never fails: every outcome is a
     /// response, and `reset` says when this request ended dynamic mode.
-    pub fn serve(&self, request: &Request<Vec<u8>>) -> Served {
+    pub fn serve(&self, tab_id: &str, request: &Request<Vec<u8>>) -> Served {
         let mode = self.mode();
         if !self.owns_request(request.uri()) {
             return Served::error(
@@ -443,15 +443,18 @@ impl DocGrant {
             Ok(opened) => opened,
             Err(status) => {
                 if status == StatusCode::NOT_FOUND {
-                    if let Some(watch) = self.lock().watch.as_mut() {
+                    if let Some(watch) = self.lock().watches.get_mut(tab_id) {
                         watch.track_request(&self.root, &rel);
                     }
                 }
                 return Served::error(status, status.canonical_reason().unwrap_or("error"), mode);
             }
         };
-        if let Some(watch) = self.lock().watch.as_mut() {
-            if rel == self.entry_rel {
+        if let Some(watch) = self.lock().watches.get_mut(tab_id) {
+            // A fetch of the report source is not a new page.
+            if rel == self.entry_rel && request.headers().get("sec-fetch-dest")
+                .is_none_or(|dest| dest == "document")
+            {
                 if let Err(err) = watch.begin_page() {
                     tracing::warn!("[browser] cannot reattach HTML preview watch: {err}");
                 }
@@ -1017,9 +1020,7 @@ impl DocGuests {
     pub fn unbind(&self, tab_id: &str) {
         let mut tabs = self.by_tab.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(grant) = tabs.remove(tab_id) {
-            if !tabs.values().any(|g| Arc::ptr_eq(g, &grant)) {
-                grant.lock().watch = None;
-            }
+            grant.lock().watches.remove(tab_id);
         }
     }
 
@@ -1067,7 +1068,7 @@ mod tests {
             .uri(format!("{DOC_SCHEME}://{}{path}", grant.host()))
             .body(Vec::new())
             .unwrap();
-        grant.serve(&request)
+        grant.serve("t", &request)
     }
 
     fn grant_in(dir: &Path) -> DocGrant {
@@ -1354,7 +1355,7 @@ mod tests {
             .header(header::RANGE, "bytes=10-19")
             .body(Vec::new())
             .unwrap();
-        let served = grant.serve(&request);
+        let served = grant.serve("t", &request);
         assert_eq!(served.response.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(served.response.headers()[header::CONTENT_RANGE], "bytes 10-19/100");
         assert_eq!(served.response.body().len(), 10);
@@ -1395,7 +1396,7 @@ mod tests {
                 .uri(format!("{DOC_SCHEME}://{host}/index.html"))
                 .body(Vec::new())
                 .unwrap();
-            let served = mine.serve(&request);
+            let served = mine.serve("t", &request);
             assert_eq!(served.response.status(), StatusCode::FORBIDDEN, "{host}");
             assert!(csp(&served).contains("script-src 'none'"), "{host}");
         }
@@ -1408,7 +1409,7 @@ mod tests {
             .body(Vec::new())
             .unwrap();
         assert_eq!(
-            mine.serve(&rootless).response.status(),
+            mine.serve("t", &rootless).response.status(),
             StatusCode::FORBIDDEN
         );
         // The mapped spelling of its OWN host is its own: wry reverts it
@@ -1418,7 +1419,7 @@ mod tests {
             .uri(format!("{DOC_SCHEME}://{}/index.html", mapped_host(mine.host())))
             .body(Vec::new())
             .unwrap();
-        assert_eq!(mine.serve(&mapped).response.status(), StatusCode::OK);
+        assert_eq!(mine.serve("t", &mapped).response.status(), StatusCode::OK);
     }
 
     #[test]

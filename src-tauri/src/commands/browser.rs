@@ -594,7 +594,7 @@ pub fn doc_open_core(
         return Err(err);
     }
     guests.bind(&params.tab_id, grant.clone());
-    guests.watch_document(app, &grant);
+    guests.watch_document(app, &params.tab_id, &grant);
     let mut state = state;
     match surface.install_channel() {
         Ok(true) => {}
