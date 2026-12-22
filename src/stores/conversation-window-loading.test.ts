@@ -21,6 +21,7 @@ import type {
 } from "@/lib/types"
 import { extendPrefixFingerprint, FNV_SEED_HEX } from "@/lib/turn-window"
 import {
+  getTimelineTurns,
   resetConversationRuntimeStore,
   useConversationRuntimeStore,
   TAIL_TURNS_DEFAULT,
@@ -358,6 +359,62 @@ describe("loadOlderTurns", () => {
     expect(session()?.detail?.turns_offset).toBe(4)
     expect(session()?.loadingOlderTurns).toBe(false)
     expect(mockGet).toHaveBeenCalledWith(CID, { fromIndex: 4 })
+  })
+
+  it("retires covered localTurns on seam-mismatch refetch while keeping an in-flight optimistic turn", async () => {
+    const promotedRound: MessageTurn[] = [
+      {
+        id: "opt-promoted",
+        role: "user",
+        blocks: [{ type: "text", text: "turn-4" }],
+        timestamp: ts(4),
+      },
+      {
+        id: "live-promoted",
+        role: "assistant",
+        blocks: [{ type: "text", text: "turn-5" }],
+        timestamp: ts(5),
+      },
+    ]
+    const inFlightPrompt: MessageTurn = {
+      id: "opt-next",
+      role: "user",
+      blocks: [{ type: "text", text: "new prompt" }],
+      timestamp: ts(6),
+    }
+    seed({
+      detail: windowedDetail(2, {
+        turns: FULL.slice(2, 4),
+        turns_total: 4,
+      }),
+      localTurns: promotedRound,
+      optimisticTurns: [inFlightPrompt],
+      syncState: "awaiting_persist",
+      batchBoundaryIndex: 4,
+    })
+    mockGetTurns.mockResolvedValue(
+      page(0, 2, { prefix_hash_before_index: "00000000000000ff" })
+    )
+    mockGet.mockResolvedValue(
+      windowedDetail(2, {
+        turns: FULL.slice(2, 6),
+        turns_total: 6,
+      })
+    )
+
+    actions().loadOlderTurns(CID)
+    await flush()
+
+    expect(mockGet).toHaveBeenCalledWith(CID, { fromIndex: 2 })
+    expect(session()?.localTurns).toEqual([])
+    expect(session()?.optimisticTurns.map((t) => t.id)).toEqual(["opt-next"])
+    expect(getTimelineTurns(CID).map((e) => e.turn.id)).toEqual([
+      "turn-2",
+      "turn-3",
+      "turn-4",
+      "turn-5",
+      "opt-next",
+    ])
   })
 
   it("drops a page that lost the fetch-generation race to a newer fetch", async () => {

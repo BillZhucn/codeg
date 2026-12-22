@@ -29,6 +29,7 @@ import type {
   PromptDraft,
 } from "@/lib/types"
 import {
+  getTimelineTurns,
   resetConversationRuntimeStore,
   useConversationRuntimeStore,
   type ConversationRuntimeSession,
@@ -62,7 +63,22 @@ const testState = vi.hoisted(() => ({
   detailOverrides: new Map<number, DbConversationDetail>(),
   detailOverrideVersion: 0,
   detailOverrideListeners: new Set<() => void>(),
+  connectionVersion: 0,
+  connectionListeners: new Set<() => void>(),
+  reconnectCallbacks: new Set<() => void>(),
 }))
+
+function setTestConnection(tabId: string, conn: ConnectionState | undefined) {
+  if (conn === undefined) {
+    testState.connections.delete(tabId)
+  } else {
+    testState.connections.set(tabId, conn)
+  }
+  testState.connectionVersion += 1
+  for (const listener of testState.connectionListeners) {
+    listener()
+  }
+}
 
 function setTestDetailOverride(
   conversationId: number,
@@ -192,6 +208,16 @@ vi.mock("@/contexts/acp-connections-context", async (importOriginal) => {
 
 vi.mock("@/hooks/use-connection", () => ({
   useConnection: (contextKey: string) => {
+    useSyncExternalStore(
+      (cb) => {
+        testState.connectionListeners.add(cb)
+        return () => {
+          testState.connectionListeners.delete(cb)
+        }
+      },
+      () => testState.connectionVersion,
+      () => testState.connectionVersion
+    )
     const conn = testState.connections.get(contextKey)
     return {
       ...(conn ?? createMockConnection(contextKey, { status: "disconnected" })),
@@ -328,7 +354,12 @@ vi.mock("@/hooks/use-appearance", () => ({
 
 vi.mock("@/lib/platform", () => ({
   isDesktop: () => false,
-  onTransportReconnect: () => () => {},
+  onTransportReconnect: (cb: () => void) => {
+    testState.reconnectCallbacks.add(cb)
+    return () => {
+      testState.reconnectCallbacks.delete(cb)
+    }
+  },
 }))
 
 vi.mock("@/lib/transport/web-connection-store", () => ({
@@ -530,6 +561,7 @@ import {
   clearTabScrollCache,
   VirtualizedMessageThread,
 } from "@/components/message/virtualized-message-thread"
+import { getFolderConversation } from "@/lib/api"
 import { useTabStore } from "@/stores/tab-store"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 
@@ -615,6 +647,10 @@ function resetAll() {
   testState.detailOverrides.clear()
   testState.detailOverrideVersion += 1
   testState.detailOverrideListeners.clear()
+  testState.connectionVersion += 1
+  testState.connectionListeners.clear()
+  testState.reconnectCallbacks.clear()
+  vi.mocked(getFolderConversation).mockReset()
   for (let i = 1; i <= 12; i++) {
     discardRetainedMessageQueue(`tab-${i}`)
     setLiveComposerContent(
@@ -1892,5 +1928,385 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
       271,
       { attachOnly: true }
     )
+  })
+
+  it("retires covered localTurns on transport reconnect without duplicating the round", async () => {
+    const cid = 280
+    const tab = makeTab("tab-reconnect", cid)
+    const baseTs = (secs: number) =>
+      new Date(1_700_000_000_000 + secs * 1000).toISOString()
+    const initialDetail = {
+      summary: {
+        id: cid,
+        folder_id: 1,
+        agent_type: "antigravity",
+        external_id: `ext-${cid}`,
+        status: "pending_review",
+      },
+      turns: [
+        {
+          id: "agy-0-user",
+          role: "user",
+          blocks: [{ type: "text", text: "first question" }],
+          timestamp: baseTs(0),
+        },
+        {
+          id: "agy-0",
+          role: "assistant",
+          blocks: [{ type: "text", text: "first answer" }],
+          timestamp: baseTs(1),
+        },
+      ],
+      turns_offset: 0,
+      turns_total: 2,
+    } as unknown as DbConversationDetail
+    const reloadedDetail = {
+      ...initialDetail,
+      turns: [
+        ...initialDetail.turns,
+        {
+          id: "agy-2-user",
+          role: "user",
+          blocks: [{ type: "text", text: "second question" }],
+          timestamp: baseTs(2),
+        },
+        {
+          id: "agy-1",
+          role: "assistant",
+          blocks: [{ type: "text", text: "second answer" }],
+          timestamp: baseTs(3),
+        },
+      ],
+      turns_total: 4,
+    } as unknown as DbConversationDetail
+
+    vi.mocked(getFolderConversation).mockResolvedValueOnce(reloadedDetail)
+    testState.connections.set(
+      tab.id,
+      createMockConnection(tab.id, {
+        agentType: "antigravity",
+        status: "connected",
+      })
+    )
+    useConversationRuntimeStore.setState({
+      byConversationId: new Map([
+        [
+          cid,
+          makeRuntimeSession(cid, {
+            detail: initialDetail,
+            localTurns: [
+              {
+                id: "opt-1",
+                role: "user",
+                blocks: [{ type: "text", text: "second question" }],
+                timestamp: baseTs(2),
+              },
+              {
+                id: "live-1",
+                role: "assistant",
+                blocks: [{ type: "text", text: "second answer" }],
+                timestamp: baseTs(3),
+              },
+            ],
+            batchBoundaryIndex: 2,
+          }),
+        ],
+      ]),
+    })
+    setTestDetailOverride(cid, initialDetail)
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      conversations: [],
+    })
+    useTabStore.setState({
+      rawTabs: [tab],
+      tabs: [tab],
+      activeTabId: tab.id,
+      groupLayout: singleGroupLayout("g-main"),
+      groupOf: {},
+      groupSelection: { "g-main": tab.id },
+      tileByGroup: {},
+      groupViews: {},
+    })
+
+    render(<ConversationDetailPanel />)
+    expect(testState.reconnectCallbacks.size).toBeGreaterThan(0)
+
+    await act(async () => {
+      for (const cb of testState.reconnectCallbacks) cb()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(getFolderConversation).toHaveBeenCalledWith(cid, { tailTurns: 120 })
+    expect(
+      useConversationRuntimeStore.getState().byConversationId.get(cid)
+        ?.localTurns
+    ).toEqual([])
+    expect(getTimelineTurns(cid).map((e) => e.turn.id)).toEqual([
+      "agy-0-user",
+      "agy-0",
+      "agy-2-user",
+      "agy-1",
+    ])
+  })
+
+  it("retires covered localTurns when connStatus drops from connected to null", async () => {
+    const cid = 281
+    const tab = makeTab("tab-drop", cid)
+    const baseTs = (secs: number) =>
+      new Date(1_700_000_000_000 + secs * 1000).toISOString()
+    const initialDetail = {
+      summary: {
+        id: cid,
+        folder_id: 1,
+        agent_type: "antigravity",
+        external_id: `ext-${cid}`,
+        status: "pending_review",
+      },
+      turns: [
+        {
+          id: "agy-0-user",
+          role: "user",
+          blocks: [{ type: "text", text: "first question" }],
+          timestamp: baseTs(0),
+        },
+        {
+          id: "agy-0",
+          role: "assistant",
+          blocks: [{ type: "text", text: "first answer" }],
+          timestamp: baseTs(1),
+        },
+      ],
+      turns_offset: 0,
+      turns_total: 2,
+    } as unknown as DbConversationDetail
+    const reloadedDetail = {
+      ...initialDetail,
+      turns: [
+        ...initialDetail.turns,
+        {
+          id: "agy-2-user",
+          role: "user",
+          blocks: [{ type: "text", text: "second question" }],
+          timestamp: baseTs(2),
+        },
+        {
+          id: "agy-1",
+          role: "assistant",
+          blocks: [{ type: "text", text: "second answer" }],
+          timestamp: baseTs(3),
+        },
+      ],
+      turns_total: 4,
+    } as unknown as DbConversationDetail
+
+    vi.mocked(getFolderConversation).mockResolvedValueOnce(reloadedDetail)
+    setTestConnection(
+      tab.id,
+      createMockConnection(tab.id, {
+        agentType: "antigravity",
+        status: "connected",
+      })
+    )
+    useConversationRuntimeStore.setState({
+      byConversationId: new Map([
+        [
+          cid,
+          makeRuntimeSession(cid, {
+            detail: initialDetail,
+            localTurns: [
+              {
+                id: "opt-1",
+                role: "user",
+                blocks: [{ type: "text", text: "second question" }],
+                timestamp: baseTs(2),
+              },
+              {
+                id: "live-1",
+                role: "assistant",
+                blocks: [{ type: "text", text: "second answer" }],
+                timestamp: baseTs(3),
+              },
+            ],
+            batchBoundaryIndex: 2,
+          }),
+        ],
+      ]),
+    })
+    setTestDetailOverride(cid, initialDetail)
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      conversations: [],
+    })
+    useTabStore.setState({
+      rawTabs: [tab],
+      tabs: [tab],
+      activeTabId: tab.id,
+      groupLayout: singleGroupLayout("g-main"),
+      groupOf: {},
+      groupSelection: { "g-main": tab.id },
+      tileByGroup: {},
+      groupViews: {},
+    })
+
+    render(<ConversationDetailPanel />)
+
+    await act(async () => {
+      setTestConnection(
+        tab.id,
+        createMockConnection(tab.id, {
+          agentType: "antigravity",
+          status: null as unknown as ConnectionState["status"],
+        })
+      )
+    })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(getFolderConversation).toHaveBeenCalledWith(cid, { tailTurns: 120 })
+    expect(
+      useConversationRuntimeStore.getState().byConversationId.get(cid)
+        ?.localTurns
+    ).toEqual([])
+    expect(getTimelineTurns(cid).map((e) => e.turn.id)).toEqual([
+      "agy-0-user",
+      "agy-0",
+      "agy-2-user",
+      "agy-1",
+    ])
+  })
+
+  it("retires covered localTurns after awaiting_persist self-heal refetch", async () => {
+    vi.useFakeTimers()
+    try {
+      const cid = 282
+      const tab = makeTab("tab-heal", cid)
+      const baseTs = (secs: number) =>
+        new Date(1_700_000_000_000 + secs * 1000).toISOString()
+      const initialDetail = {
+        summary: {
+          id: cid,
+          folder_id: 1,
+          agent_type: "antigravity",
+          external_id: `ext-${cid}`,
+          status: "in_progress",
+        },
+        turns: [
+          {
+            id: "agy-0-user",
+            role: "user",
+            blocks: [{ type: "text", text: "first question" }],
+            timestamp: baseTs(0),
+          },
+          {
+            id: "agy-0",
+            role: "assistant",
+            blocks: [{ type: "text", text: "first answer" }],
+            timestamp: baseTs(1),
+          },
+        ],
+        turns_offset: 0,
+        turns_total: 2,
+      } as unknown as DbConversationDetail
+      const reloadedDetail = {
+        ...initialDetail,
+        turns: [
+          ...initialDetail.turns,
+          {
+            id: "agy-2-user",
+            role: "user",
+            blocks: [{ type: "text", text: "heal question" }],
+            timestamp: baseTs(2),
+          },
+          {
+            id: "agy-1",
+            role: "assistant",
+            blocks: [{ type: "text", text: "heal answer" }],
+            timestamp: baseTs(3),
+          },
+        ],
+        turns_total: 4,
+      } as unknown as DbConversationDetail
+
+      vi.mocked(getFolderConversation).mockResolvedValueOnce(reloadedDetail)
+      setTestConnection(
+        tab.id,
+        createMockConnection(tab.id, {
+          agentType: "antigravity",
+          status: "disconnected",
+        })
+      )
+      useConversationRuntimeStore.setState({
+        byConversationId: new Map([
+          [
+            cid,
+            makeRuntimeSession(cid, {
+              detail: initialDetail,
+              optimisticTurns: [
+                {
+                  id: "opt-heal",
+                  role: "user",
+                  blocks: [{ type: "text", text: "heal question" }],
+                  timestamp: baseTs(2),
+                },
+              ],
+              liveMessage: {
+                id: "live-heal",
+                role: "assistant",
+                content: [{ type: "text", text: "heal answer" }],
+                startedAt: 1_700_000_003_000,
+              },
+              syncState: "awaiting_persist",
+              batchBoundaryIndex: 2,
+            }),
+          ],
+        ]),
+      })
+      setTestDetailOverride(cid, initialDetail)
+      useAppWorkspaceStore.setState({
+        folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+        allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+        conversations: [],
+      })
+      useTabStore.setState({
+        rawTabs: [tab],
+        tabs: [tab],
+        activeTabId: tab.id,
+        groupLayout: singleGroupLayout("g-main"),
+        groupOf: {},
+        groupSelection: { "g-main": tab.id },
+        tileByGroup: {},
+        groupViews: {},
+      })
+
+      render(<ConversationDetailPanel />)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600)
+      })
+
+      expect(getFolderConversation).toHaveBeenCalledWith(cid, {
+        tailTurns: 120,
+      })
+      expect(
+        useConversationRuntimeStore.getState().byConversationId.get(cid)
+          ?.localTurns
+      ).toEqual([])
+      expect(getTimelineTurns(cid).map((e) => e.turn.id)).toEqual([
+        "agy-0-user",
+        "agy-0",
+        "agy-2-user",
+        "agy-1",
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

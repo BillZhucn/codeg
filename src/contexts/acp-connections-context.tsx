@@ -6555,8 +6555,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               ) {
                 overlayFoldRefetchAt.set(conversationId, now)
                 const oc = storeRef.current.connections.get(contextKey)
+                const preserveLive = oc?.status === "prompting"
                 runtime.actions.refetchDetail(conversationId, {
-                  preserveLive: oc?.status === "prompting",
+                  preserveLive,
+                  ...(preserveLive ? { retireLocalTurns: true } : {}),
                 })
               }
             }

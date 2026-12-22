@@ -1442,7 +1442,12 @@ const ConversationTabView = memo(function ConversationTabView({
         completeTurn(effectiveConversationId)
         const persistedId = dbConvIdRef.current
         if (persistedId && persistedId > 0) {
-          void refetchDetail(effectiveConversationId, { preserveLive: true })
+          // Retire client-ID localTurns once their persisted parser-ID copies
+          // arrive in detail.turns, while preserving any unflushed/new live turns.
+          void refetchDetail(effectiveConversationId, {
+            preserveLive: true,
+            retireLocalTurns: true,
+          })
         }
       },
       connectionGone
@@ -1475,7 +1480,12 @@ const ConversationTabView = memo(function ConversationTabView({
       // A hidden tab catches up through its own repair paths.
       if (!heldDetail || !(isVisible || isActive)) return
       if (connStatusRef.current === "prompting") return
-      void refetchDetail(effectiveConversationId, { preserveLive: true })
+      // Retire client-ID localTurns once their persisted parser-ID copies
+      // arrive in detail.turns, while preserving any unflushed/new live turns.
+      void refetchDetail(effectiveConversationId, {
+        preserveLive: true,
+        retireLocalTurns: true,
+      })
     }
   })
   useEffect(() => {

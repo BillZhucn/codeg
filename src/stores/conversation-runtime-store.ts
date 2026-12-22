@@ -6474,7 +6474,12 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
         // own verification lands the tail reset.
         if (page.prefix_hash_before_index !== expectedSeamHash) {
           dispatch({ type: "LOAD_OLDER_TURNS_DONE", conversationId })
-          refetchDetail(conversationId, { preserveLive: true })
+          // Retire client-ID localTurns covered by the refreshed tail while
+          // preserving any unflushed or still-streaming live turns.
+          refetchDetail(conversationId, {
+            preserveLive: true,
+            retireLocalTurns: true,
+          })
           return false
         }
         const epoch =
