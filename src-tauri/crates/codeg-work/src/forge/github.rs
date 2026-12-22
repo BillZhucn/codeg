@@ -24,7 +24,7 @@
 //! surfaced. Silently dropping the last few qualifiers would instead show a
 //! list that quietly ignores part of what the user asked for.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, RwLock};
 
 use serde::Deserialize;
@@ -1352,33 +1352,46 @@ struct RawCheckRun {
     output: Option<RawCheckOutput>,
     #[serde(default)]
     app: Option<RawCheckApp>,
+    #[serde(default)]
+    check_suite: Option<RawCheckSuiteRef>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawCheckApp {
     #[serde(default)]
-    id: Option<i64>,
-    #[serde(default)]
     slug: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-enum CheckAppKey {
-    Id(i64),
-    Slug(String),
-    None,
+#[derive(Debug, Deserialize)]
+struct RawCheckSuiteRef {
+    #[serde(default)]
+    id: Option<i64>,
 }
 
-impl RawCheckApp {
-    fn dedup_key(&self) -> CheckAppKey {
-        if let Some(id) = self.id {
-            CheckAppKey::Id(id)
-        } else if let Some(slug) = self.slug.as_deref().filter(|s| !s.is_empty()) {
-            CheckAppKey::Slug(slug.to_string())
-        } else {
-            CheckAppKey::None
-        }
-    }
+#[derive(Debug, Deserialize)]
+struct RawActionsRunPage {
+    #[serde(default)]
+    workflow_runs: Vec<RawActionsRun>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawActionsRun {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    workflow_id: Option<i64>,
+    #[serde(default)]
+    check_suite_id: Option<i64>,
+    #[serde(default)]
+    event: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    head_branch: Option<String>,
+    #[serde(default)]
+    head_repository: Option<RawPullRepo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1411,36 +1424,169 @@ struct RawCommitStatus {
     target_url: Option<String>,
 }
 
-/// Collapse repeated runs of the same check on one commit — e.g. a Draft
-/// `opened`/`synchronize` run whose jobs were skipped followed by a
-/// `ready_for_review` run on the same SHA — keeping the newest run (highest
-/// `id`) per `(app, name)`. Distinct GitHub Apps with the same check name
-/// stay separate so a green run from one app cannot hide a failure from
-/// another.
-fn deduplicate_check_runs(runs: Vec<RawCheckRun>) -> Vec<RawCheckRun> {
-    let mut kept: Vec<RawCheckRun> = Vec::with_capacity(runs.len());
-    let mut index_by_key: HashMap<(CheckAppKey, String), usize> = HashMap::new();
-    for run in runs {
-        if run.name.is_empty() {
-            kept.push(run);
+/// Max pages of `/actions/runs?head_sha=...` consulted when resolving
+/// duplicate GitHub Actions check suites on the same commit.
+const ACTIONS_SUITE_LOOKUP_PAGES: u32 = 3;
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ActionsWorkflowGroup {
+    workflow_id: i64,
+    event: String,
+    head_repo: Option<String>,
+    head_branch: Option<String>,
+}
+
+struct SuiteRunMeta {
+    group: ActionsWorkflowGroup,
+    run_id: i64,
+    skipped: bool,
+}
+
+fn is_github_actions_run(run: &RawCheckRun) -> bool {
+    run.app.as_ref().and_then(|app| app.slug.as_deref()) == Some("github-actions")
+}
+
+fn github_actions_suite_ids(runs: &[RawCheckRun]) -> HashSet<i64> {
+    runs.iter()
+        .filter(|run| is_github_actions_run(run))
+        .filter_map(|run| run.check_suite.as_ref().and_then(|s| s.id))
+        .filter(|&id| id > 0)
+        .collect()
+}
+
+/// Identify GitHub Actions check suites superseded by another run of the SAME
+/// workflow (`workflow_id`, `event`, `head_repository`, `head_branch`) already
+/// present on this commit — e.g. a Draft `opened`/`synchronize` skipped run
+/// superseded by a `ready_for_review` run.
+///
+/// Independent workflows that share a job name (such as `Rust checks (Linux)`
+/// in both `fork-test.yml` and `fork-release.yml`), distinct events, distinct
+/// branches/forks, suites unseen in `present_suite_ids`, and conflicting suite
+/// metadata are never collapsed. A newer all-skipped run never hides an older
+/// non-skipped run.
+fn find_superseded_actions_suites(
+    workflow_runs: &[RawActionsRun],
+    present_suite_ids: &HashSet<i64>,
+) -> HashSet<i64> {
+    let mut by_suite: HashMap<i64, Option<SuiteRunMeta>> = HashMap::new();
+    for run in workflow_runs {
+        let Some(suite_id) = run.check_suite_id.filter(|&id| id > 0) else {
+            continue;
+        };
+        if !present_suite_ids.contains(&suite_id) {
             continue;
         }
-        let app_key = run
-            .app
-            .as_ref()
-            .map_or(CheckAppKey::None, RawCheckApp::dedup_key);
-        let key = (app_key, run.name.clone());
-        if let Some(&idx) = index_by_key.get(&key) {
-            if run.id > kept[idx].id {
-                kept[idx] = run;
-            }
-        } else {
-            let idx = kept.len();
-            index_by_key.insert(key, idx);
-            kept.push(run);
+        let Some(workflow_id) = run.workflow_id.filter(|&id| id > 0) else {
+            continue;
+        };
+        if run.event.is_empty() || run.id <= 0 {
+            continue;
+        }
+        let group = ActionsWorkflowGroup {
+            workflow_id,
+            event: run.event.clone(),
+            head_repo: run
+                .head_repository
+                .as_ref()
+                .and_then(|r| r.full_name.as_deref())
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase),
+            head_branch: run
+                .head_branch
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        };
+        let skipped = run.status.as_deref() == Some("completed")
+            && run.conclusion.as_deref() == Some("skipped");
+        by_suite
+            .entry(suite_id)
+            .and_modify(|slot| {
+                if let Some(existing) = slot.as_mut() {
+                    if existing.group != group {
+                        *slot = None;
+                    } else if run.id > existing.run_id {
+                        existing.run_id = run.id;
+                        existing.skipped = skipped;
+                    }
+                }
+            })
+            .or_insert_with(|| {
+                Some(SuiteRunMeta {
+                    group,
+                    run_id: run.id,
+                    skipped,
+                })
+            });
+    }
+
+    let mut grouped: HashMap<ActionsWorkflowGroup, Vec<(i64, i64, bool)>> = HashMap::new();
+    for (suite_id, entry) in by_suite {
+        if let Some(meta) = entry {
+            grouped
+                .entry(meta.group)
+                .or_default()
+                .push((suite_id, meta.run_id, meta.skipped));
         }
     }
-    kept
+
+    let mut superseded = HashSet::new();
+    for suites in grouped.into_values() {
+        if suites.len() < 2 {
+            continue;
+        }
+        let Some(&(winner_suite_id, _, _)) = suites
+            .iter()
+            .max_by_key(|&&(suite_id, run_id, skipped)| (!skipped, run_id, suite_id))
+        else {
+            continue;
+        };
+        for (suite_id, _, _) in suites {
+            if suite_id != winner_suite_id {
+                superseded.insert(suite_id);
+            }
+        }
+    }
+    superseded
+}
+
+async fn fetch_superseded_actions_suites(
+    auth: &ResolvedAuth,
+    repo: &str,
+    sha: &str,
+    present_suite_ids: &HashSet<i64>,
+) -> HashSet<i64> {
+    if present_suite_ids.len() < 2 {
+        return HashSet::new();
+    }
+    let mut workflow_runs = Vec::new();
+    let mut resolved_suites = HashSet::new();
+    for page in 1..=ACTIONS_SUITE_LOOKUP_PAGES {
+        let url = format!(
+            "{}/repos/{repo}/actions/runs?head_sha={sha}&per_page={LABEL_PAGE_SIZE}&page={page}",
+            auth.api_base
+        );
+        let Ok(response) = api_get(auth, &url).await else {
+            break;
+        };
+        let more = has_next_link(response.headers());
+        let Ok(batch) = response.json::<RawActionsRunPage>().await else {
+            break;
+        };
+        for run in &batch.workflow_runs {
+            if let Some(suite_id) = run
+                .check_suite_id
+                .filter(|id| present_suite_ids.contains(id))
+            {
+                resolved_suites.insert(suite_id);
+            }
+        }
+        workflow_runs.extend(batch.workflow_runs);
+        if !more || resolved_suites.len() == present_suite_ids.len() {
+            break;
+        }
+    }
+    find_superseded_actions_suites(&workflow_runs, present_suite_ids)
 }
 
 /// The head commit's checks, from BOTH of GitHub's collections.
@@ -1475,9 +1621,23 @@ async fn head_checks(auth: &ResolvedAuth, repo: &str, sha: &str) -> ForgeCheckLi
         if page.total_count.is_some_and(|n| n > page.check_runs.len()) {
             more = true;
         }
+        let actions_suites = github_actions_suite_ids(&page.check_runs);
+        let superseded_suites = if actions_suites.len() >= 2 {
+            fetch_superseded_actions_suites(auth, repo, sha, &actions_suites).await
+        } else {
+            HashSet::new()
+        };
         Some(
-            deduplicate_check_runs(page.check_runs)
+            page.check_runs
                 .into_iter()
+                .filter(|run| {
+                    !(is_github_actions_run(run)
+                        && run
+                            .check_suite
+                            .as_ref()
+                            .and_then(|suite| suite.id)
+                            .is_some_and(|id| superseded_suites.contains(&id)))
+                })
                 .map(|run| ForgeCheck {
                     id: format!("run-{}", run.id),
                     state: check_run_state(&run.status, run.conclusion.as_deref()),
@@ -3979,7 +4139,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn duplicate_check_runs_keep_latest_per_app_and_name() {
+    async fn superseded_actions_check_suites_are_dropped_without_collapsing_other_workflows() {
         use axum::{routing::get, Json};
 
         let app = axum::Router::new()
@@ -3989,31 +4149,63 @@ mod tests {
                     Json(serde_json::json!({
                         "total_count": 9,
                         "check_runs": [
-                            { "id": 201, "name": "Frontend checks (Linux)", "status": "completed",
-                              "conclusion": "success",
-                              "app": { "id": 15368, "slug": "github-actions" } },
                             { "id": 101, "name": "Frontend checks (Linux)", "status": "completed",
                               "conclusion": "skipped",
-                              "app": { "id": 15368, "slug": "github-actions" } },
-                            { "id": 102, "name": "Rust checks (Linux)", "status": "completed",
+                              "app": { "slug": "github-actions" },
+                              "check_suite": { "id": 5001 } },
+                            { "id": 102, "name": "Rust matrix", "status": "completed",
                               "conclusion": "skipped",
-                              "app": { "id": 15368, "slug": "github-actions" } },
-                            { "id": 202, "name": "Rust checks (Linux)", "status": "completed",
+                              "app": { "slug": "github-actions" },
+                              "check_suite": { "id": 5001 } },
+                            { "id": 103, "name": "Rust checks (Linux)", "status": "completed",
+                              "conclusion": "skipped",
+                              "app": { "slug": "github-actions" },
+                              "check_suite": { "id": 5001 } },
+                            { "id": 201, "name": "Frontend checks (Linux)", "status": "completed",
                               "conclusion": "success",
-                              "app": { "id": 15368, "slug": "github-actions" } },
-                            { "id": 150, "name": "Frontend checks (Linux)", "status": "completed",
-                              "conclusion": "failure",
-                              "app": { "id": 99999, "slug": "external-ci" } },
-                            { "id": 10, "name": "legacy", "status": "completed",
-                              "conclusion": "skipped" },
-                            { "id": 20, "name": "legacy", "status": "completed",
-                              "conclusion": "success" },
-                            { "id": 30, "name": "lint", "status": "completed",
-                              "conclusion": "failure",
-                              "app": { "slug": "bot-ci" } },
-                            { "id": 40, "name": "lint", "status": "completed",
+                              "app": { "slug": "github-actions" },
+                              "check_suite": { "id": 5002 } },
+                            { "id": 202, "name": "Rust matrix (ubuntu-22.04, desktop)", "status": "completed",
                               "conclusion": "success",
-                              "app": { "slug": "bot-ci" } },
+                              "app": { "slug": "github-actions" },
+                              "check_suite": { "id": 5002 } },
+                            { "id": 203, "name": "Rust checks (Linux)", "status": "completed",
+                              "conclusion": "success",
+                              "app": { "slug": "github-actions" },
+                              "check_suite": { "id": 5002 } },
+                            { "id": 301, "name": "Rust checks (Linux)", "status": "completed",
+                              "conclusion": "failure",
+                              "app": { "slug": "github-actions" },
+                              "check_suite": { "id": 5003 } },
+                            { "id": 401, "name": "Rust checks (Linux)", "status": "completed",
+                              "conclusion": "failure",
+                              "app": { "slug": "github-actions" },
+                              "check_suite": { "id": 5004 } },
+                            { "id": 501, "name": "Frontend checks (Linux)", "status": "completed",
+                              "conclusion": "failure",
+                              "app": { "slug": "external-ci" },
+                              "check_suite": { "id": 9001 } },
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/complete/repos/acme/app/actions/runs",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "workflow_runs": [
+                            { "id": 1001, "workflow_id": 111, "check_suite_id": 5001,
+                              "event": "pull_request", "status": "completed", "conclusion": "skipped",
+                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" } },
+                            { "id": 1002, "workflow_id": 111, "check_suite_id": 5002,
+                              "event": "pull_request", "status": "completed", "conclusion": "success",
+                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" } },
+                            { "id": 1003, "workflow_id": 222, "check_suite_id": 5003,
+                              "event": "workflow_dispatch", "status": "completed", "conclusion": "failure",
+                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" } },
+                            { "id": 1004, "workflow_id": 111, "check_suite_id": 5004,
+                              "event": "push", "status": "completed", "conclusion": "failure",
+                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" } },
                         ]
                     }))
                 }),
@@ -4023,13 +4215,56 @@ mod tests {
                 get(|| async { Json(serde_json::json!({ "statuses": [] })) }),
             )
             .route(
+                "/forbidden/repos/acme/app/commits/abc123/check-runs",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "total_count": 2,
+                        "check_runs": [
+                            { "id": 101, "name": "ci", "status": "completed", "conclusion": "skipped",
+                              "app": { "slug": "github-actions" },
+                              "check_suite": { "id": 5001 } },
+                            { "id": 201, "name": "ci", "status": "completed", "conclusion": "success",
+                              "app": { "slug": "github-actions" },
+                              "check_suite": { "id": 5002 } },
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/forbidden/repos/acme/app/actions/runs",
+                get(|| async { axum::http::StatusCode::FORBIDDEN }),
+            )
+            .route(
+                "/forbidden/repos/acme/app/commits/abc123/status",
+                get(|| async { Json(serde_json::json!({ "statuses": [] })) }),
+            )
+            .route(
                 "/paged/repos/acme/app/commits/abc123/check-runs",
                 get(|| async {
                     Json(serde_json::json!({
                         "total_count": 5,
                         "check_runs": [
-                            { "id": 10, "name": "ci", "status": "completed", "conclusion": "skipped" },
-                            { "id": 20, "name": "ci", "status": "completed", "conclusion": "success" },
+                            { "id": 101, "name": "ci", "status": "completed", "conclusion": "skipped",
+                              "app": { "slug": "github-actions" },
+                              "check_suite": { "id": 5001 } },
+                            { "id": 201, "name": "ci", "status": "completed", "conclusion": "success",
+                              "app": { "slug": "github-actions" },
+                              "check_suite": { "id": 5002 } },
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/paged/repos/acme/app/actions/runs",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "workflow_runs": [
+                            { "id": 1001, "workflow_id": 111, "check_suite_id": 5001,
+                              "event": "pull_request", "status": "completed", "conclusion": "skipped",
+                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" } },
+                            { "id": 1002, "workflow_id": 111, "check_suite_id": 5002,
+                              "event": "pull_request", "status": "completed", "conclusion": "success",
+                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" } },
                         ]
                     }))
                 }),
@@ -4043,11 +4278,12 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let api_base = format!("http://{addr}");
 
-        let checks = head_checks(&auth_for(format!("{api_base}/complete")), "acme/app", "abc123").await;
+        let checks =
+            head_checks(&auth_for(format!("{api_base}/complete")), "acme/app", "abc123").await;
         assert!(checks.available);
         assert!(
             !checks.partial,
-            "local deduplication must not mark a single complete page as partial"
+            "dropping superseded workflow suites must not mark a complete page as partial"
         );
         let actual: Vec<(&str, &str, ForgeCheckState)> = checks
             .checks
@@ -4058,35 +4294,78 @@ mod tests {
             actual,
             vec![
                 ("run-201", "Frontend checks (Linux)", ForgeCheckState::Success),
-                ("run-202", "Rust checks (Linux)", ForgeCheckState::Success),
-                ("run-150", "Frontend checks (Linux)", ForgeCheckState::Failure),
-                ("run-20", "legacy", ForgeCheckState::Success),
-                ("run-40", "lint", ForgeCheckState::Success),
+                (
+                    "run-202",
+                    "Rust matrix (ubuntu-22.04, desktop)",
+                    ForgeCheckState::Success
+                ),
+                ("run-203", "Rust checks (Linux)", ForgeCheckState::Success),
+                ("run-301", "Rust checks (Linux)", ForgeCheckState::Failure),
+                ("run-401", "Rust checks (Linux)", ForgeCheckState::Failure),
+                ("run-501", "Frontend checks (Linux)", ForgeCheckState::Failure),
             ]
         );
+
+        let forbidden =
+            head_checks(&auth_for(format!("{api_base}/forbidden")), "acme/app", "abc123").await;
+        assert!(forbidden.available && !forbidden.partial);
+        let forbidden_ids: Vec<&str> = forbidden.checks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(forbidden_ids, vec!["run-101", "run-201"]);
 
         let paged = head_checks(&auth_for(format!("{api_base}/paged")), "acme/app", "abc123").await;
         assert!(paged.available && paged.partial);
         assert_eq!(paged.checks.len(), 1);
-        assert_eq!(paged.checks[0].id, "run-20");
+        assert_eq!(paged.checks[0].id, "run-201");
     }
 
     #[test]
-    fn deduplicate_check_runs_preserves_unnamed_and_id_precedence() {
-        let page: RawCheckRunPage = serde_json::from_value(serde_json::json!({
-            "check_runs": [
-                { "id": 1, "name": "", "status": "completed", "conclusion": "skipped" },
-                { "id": 2, "name": "", "status": "completed", "conclusion": "success" },
-                { "id": 10, "name": "build", "status": "completed", "conclusion": "skipped",
-                  "app": { "id": 15368, "slug": "github-actions" } },
-                { "id": 20, "name": "build", "status": "completed", "conclusion": "success",
-                  "app": { "id": 15368 } },
+    fn find_superseded_actions_suites_respects_skipped_unseen_and_conflicts() {
+        let page: RawActionsRunPage = serde_json::from_value(serde_json::json!({
+            "workflow_runs": [
+                // Newer all-skipped run must not hide an older failure.
+                { "id": 100, "workflow_id": 111, "check_suite_id": 5001,
+                  "event": "pull_request", "status": "completed", "conclusion": "failure",
+                  "head_branch": "fix", "head_repository": { "full_name": "acme/app" } },
+                { "id": 200, "workflow_id": 111, "check_suite_id": 5002,
+                  "event": "pull_request", "status": "completed", "conclusion": "skipped",
+                  "head_branch": "fix", "head_repository": { "full_name": "acme/app" } },
+                // Newer run whose check suite is absent from present_suite_ids is ignored.
+                { "id": 300, "workflow_id": 111, "check_suite_id": 5009,
+                  "event": "pull_request", "status": "completed", "conclusion": "success",
+                  "head_branch": "fix", "head_repository": { "full_name": "acme/app" } },
+                // Two skipped runs in the same group (case-insensitive repo match) keep the newer run.
+                { "id": 10, "workflow_id": 222, "check_suite_id": 6001,
+                  "event": "pull_request", "status": "completed", "conclusion": "skipped",
+                  "head_branch": "fix", "head_repository": { "full_name": "acme/app" } },
+                { "id": 20, "workflow_id": 222, "check_suite_id": 6002,
+                  "event": "pull_request", "status": "completed", "conclusion": "skipped",
+                  "head_branch": "fix", "head_repository": { "full_name": "Acme/App" } },
+                // Different head_branch or head_repository stay separate.
+                { "id": 10, "workflow_id": 333, "check_suite_id": 7001,
+                  "event": "pull_request", "status": "completed", "conclusion": "skipped",
+                  "head_branch": "a", "head_repository": { "full_name": "acme/app" } },
+                { "id": 20, "workflow_id": 333, "check_suite_id": 7002,
+                  "event": "pull_request", "status": "completed", "conclusion": "success",
+                  "head_branch": "b", "head_repository": { "full_name": "acme/app" } },
+                { "id": 30, "workflow_id": 333, "check_suite_id": 7003,
+                  "event": "pull_request", "status": "completed", "conclusion": "success",
+                  "head_branch": "a", "head_repository": { "full_name": "fork/app" } },
+                // Conflicting workflow_id for the same check_suite_id fails closed.
+                { "id": 10, "workflow_id": 444, "check_suite_id": 8001,
+                  "event": "pull_request", "status": "completed", "conclusion": "skipped",
+                  "head_branch": "c", "head_repository": { "full_name": "acme/app" } },
+                { "id": 11, "workflow_id": 445, "check_suite_id": 8001,
+                  "event": "pull_request", "status": "completed", "conclusion": "skipped",
+                  "head_branch": "c", "head_repository": { "full_name": "acme/app" } },
+                { "id": 20, "workflow_id": 444, "check_suite_id": 8002,
+                  "event": "pull_request", "status": "completed", "conclusion": "success",
+                  "head_branch": "c", "head_repository": { "full_name": "acme/app" } },
             ]
         }))
         .unwrap();
-        let deduped = deduplicate_check_runs(page.check_runs);
-        let ids: Vec<i64> = deduped.iter().map(|r| r.id).collect();
-        assert_eq!(ids, vec![1, 2, 20]);
+        let present = HashSet::from([5001, 5002, 6001, 6002, 7001, 7002, 7003, 8001, 8002]);
+        let superseded = find_superseded_actions_suites(&page.workflow_runs, &present);
+        assert_eq!(superseded, HashSet::from([5002, 6001]));
     }
 
     /// The file list is what "what does this touch" is read off, so a rename
