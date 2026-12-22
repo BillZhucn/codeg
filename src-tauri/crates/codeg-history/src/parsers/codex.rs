@@ -12628,6 +12628,7 @@ mod tests {
     use super::extract_turn_usage_from_codex_usage;
     use super::codex_usage_counters;
     use super::codex_line_ordinal;
+    use super::{codex_external_session_kind, ExternalSessionKind};
     use super::codex_parent_thread_id;
     use super::codex_truncated_mcp_result_preview;
     use super::completed_mcp_call;

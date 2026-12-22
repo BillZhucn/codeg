@@ -6249,7 +6249,7 @@ mod tests {
             .iter()
             .flat_map(|t| t.blocks.iter())
             .find_map(|b| match b {
-                ContentBlock::ToolUse {
+                crate::models::ContentBlock::ToolUse {
                     tool_use_id: Some(id),
                     meta,
                     ..
