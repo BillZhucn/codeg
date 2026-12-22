@@ -57,7 +57,15 @@ pub async fn harness_installed_core(
     db: &AppDatabase,
     data_dir: &std::path::Path,
     emitter: &EventEmitter,
+    plugins_only: bool,
 ) -> Result<HarnessInstalled, AppCommandError> {
+    // Composers only need plugin providers. Avoid the MCP agent inventory,
+    // the second skill scan and the update checker on every window focus.
+    // Keep the same launch environments and host verification as a full read.
+    if plugins_only {
+        let plugins = crate::commands::harness_plugins::plugins_local(db, data_dir, false).await;
+        return with_plugins(empty_listing(), &plugins, &[]).await;
+    }
     let local = Local::from_db(db).await;
     let plugins = crate::commands::harness_plugins::plugins_local(db, data_dir, false).await;
     // The update check's last answers (read, never asked): the plugins'
@@ -75,6 +83,17 @@ pub async fn harness_installed_core(
         emitter,
     )
     .await
+}
+
+fn empty_listing() -> HarnessInstalled {
+    HarnessInstalled {
+        mcp: Vec::new(),
+        skills: Vec::new(),
+        mcp_problem: None,
+        skills_problem: None,
+        plugins: Vec::new(),
+        plugins_problem: None,
+    }
 }
 
 /// [`harness_installed_core`] over the given MCP side, skill store and
@@ -97,18 +116,22 @@ pub async fn harness_installed_in(
     let mut listed = match mcp::installed(local, emitter).await {
         Ok(listed) => listed,
         Err(error) => HarnessInstalled {
-            mcp: Vec::new(),
-            skills: Vec::new(),
             mcp_problem: Some(unreadable(&error).ok_or(error)?),
-            skills_problem: None,
-            plugins: Vec::new(),
-            plugins_problem: None,
+            ..empty_listing()
         },
     };
     match crate::harness::skills::installed_skills(skills).await {
         Ok(skills) => listed.skills = skills,
         Err(error) => listed.skills_problem = Some(unreadable(&error).ok_or(error)?),
     }
+    with_plugins(listed, plugins, updates).await
+}
+
+async fn with_plugins(
+    mut listed: HarnessInstalled,
+    plugins: &crate::harness::plugins::install::PluginsLocal,
+    updates: &[crate::harness::updates::UpdateItem],
+) -> Result<HarnessInstalled, AppCommandError> {
     match crate::harness::plugins::listing::installed(plugins, updates).await? {
         Ok(rows) => listed.plugins = rows,
         Err(problem) => listed.plugins_problem = Some(problem),
@@ -189,12 +212,19 @@ mod tauri_commands {
     pub async fn harness_installed(
         app: tauri::AppHandle,
         db: tauri::State<'_, AppDatabase>,
+        plugins_only: Option<bool>,
     ) -> Result<HarnessInstalled, AppCommandError> {
         use tauri::Manager;
         let data_dir = crate::paths::resolve_effective_data_dir(
             &app.path().app_data_dir().unwrap_or_default(),
         );
-        harness_installed_core(&db, &data_dir, &EventEmitter::from_app(&app)).await
+        harness_installed_core(
+            &db,
+            &data_dir,
+            &EventEmitter::from_app(&app),
+            plugins_only.unwrap_or(false),
+        )
+        .await
     }
 
     #[tauri::command]
@@ -220,3 +250,27 @@ mod tauri_commands {
 
 #[cfg(feature = "tauri-runtime")]
 pub use tauri_commands::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::plugins::{install::PluginsLocal, PluginsCtx};
+
+    #[tokio::test]
+    async fn plugins_only_preserves_record_errors_and_leaves_other_lists_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut plugins =
+            PluginsLocal::here(crate::harness::skills::Local::here(), Default::default());
+        plugins.plugins = PluginsCtx::at(tmp.path());
+        let listed = with_plugins(empty_listing(), &plugins, &[]).await.unwrap();
+        assert_eq!(listed, empty_listing());
+
+        let record = &plugins.plugins.record;
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(record, "{ not json").unwrap();
+        let listed = with_plugins(empty_listing(), &plugins, &[]).await.unwrap();
+        assert_eq!(listed.plugins_problem.unwrap().code, "record_unreadable");
+        assert!(listed.mcp.is_empty() && listed.skills.is_empty() && listed.plugins.is_empty());
+        assert!(listed.mcp_problem.is_none() && listed.skills_problem.is_none());
+    }
+}

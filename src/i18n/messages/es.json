@@ -3895,6 +3895,8 @@
         "steerQueuedInstead": "Se puso en cola: se enviará con el siguiente turno.",
         "sendingMessage": "Enviando…",
         "queuedWhileOffline": "Sin conexión: en cola para enviarse al reconectar.",
+        "sendWhenConnected": "Enviar al conectar",
+        "waitingToSend": "En cola hasta que se conecte. Editar cancela el envío automático.",
         "heldWhileResponding": "Todavía está respondiendo: tu mensaje sigue en el cuadro de entrada. Envíalo cuando termine la respuesta.",
         "steerFailed": "No se pudo insertar en el turno actual",
         "steerNoteFailed": "No se pudo enviar tu nota",

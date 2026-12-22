@@ -21,6 +21,7 @@ import {
   type PluginProvider,
 } from "@/lib/harness/plugin-list"
 import { piUsesCustomAgentDir } from "@/lib/pi-config"
+import { refreshOnFocus } from "@/lib/refresh-on-focus"
 import { skillsInventory } from "@/lib/skills/api"
 import { listenSkillsChanged } from "@/lib/skills/changes"
 import { skillsFailureOf } from "@/lib/skills/errors"
@@ -80,7 +81,7 @@ function snapshotOf(
 async function readProviders(): Promise<Providers | null> {
   const kept = () => (cached?.providersKnown ? cached.providers : null)
   try {
-    const installed = await harnessInstalled()
+    const installed = await harnessInstalled({ pluginsOnly: true })
     if (installed.plugins_problem) return kept()
     return pluginProvidersOf(installed.plugins ?? [])
   } catch (error) {
@@ -187,10 +188,10 @@ async function loadSnapshot(): Promise<Snapshot | null> {
 /** Read again now, even with a read in flight: it may have started before
  *  the change being followed. On failure the cache is kept, so a transient
  *  error never resets a good snapshot. */
-function refreshSnapshot(): void {
+function refreshSnapshot(): Promise<Snapshot | null> {
   generation += 1
   inflight = null
-  void loadSnapshot()
+  return loadSnapshot()
 }
 
 /** Backups alone change nothing an agent sees. */
@@ -236,11 +237,11 @@ function acquireRefresh(): void {
   if (typeof window === "undefined") return
   consumers += 1
   if (stopFollowing) return
-  window.addEventListener("focus", refreshSnapshot)
+  const stopFocus = refreshOnFocus(refreshSnapshot)
   const stopChanges = listenSkillsChanged(onSkillsChanged)
   const stopInstalled = followInstalled()
   stopFollowing = () => {
-    window.removeEventListener("focus", refreshSnapshot)
+    stopFocus()
     stopChanges()
     stopInstalled()
   }

@@ -64,6 +64,31 @@ beforeEach(() => {
 })
 
 describe("an agent picked by hand in a draft", () => {
+  it("keeps a target change visible until disconnect settles and starts it once", async () => {
+    const draft = pickThenLeave()
+    let finish!: () => void
+    const disconnect = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve
+        })
+    )
+    store().setSideEffects({
+      activateConversationPane: () => {},
+      acpDisconnect: disconnect,
+    })
+    store().openNewConversationTab(2, "/repo2")
+    store().consumeDraftRetargets()
+    store().consumeDraftRetargets()
+    expect(disconnect).toHaveBeenCalledTimes(1)
+    expect(store().draftRetargetRequests[0].tabId).toBe(draft)
+    expect(tab(draft)?.folderId).toBe(1)
+    finish()
+    await settle()
+    expect(store().draftRetargetRequests).toEqual([])
+    expect(tab(draft)?.folderId).toBe(2)
+  })
+
   it("is still there when 'new conversation' returns to the draft", async () => {
     const draft = pickThenLeave()
     const opened = store().openNewConversationTab(1, "/repo1")

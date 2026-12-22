@@ -143,6 +143,10 @@ interface DraftRetargetRequest {
   provisional: boolean
 }
 
+// Keep a retarget visible through the asynchronous disconnect. A draft must
+// not submit to its previous workspace between the click and the new cwd.
+const startedRetargets = new WeakSet<DraftRetargetRequest>()
+
 /**
  * What a "new conversation" open resolved to: the draft tab that ended up
  * serving the request — the freshly created one, or the target group's existing
@@ -308,6 +312,8 @@ export interface TabStoreState {
        *  follow the folder, where the target folder may have a draft of its
        *  own. */
       retargetTabId?: string
+      /** Startup recovery can run off the conversation page. Never launch there. */
+      restoring?: boolean
     }
   ) => OpenedDraftTarget
   openChatModeTab: (options?: {
@@ -358,6 +364,7 @@ export interface TabStoreState {
   setSideEffects: (deps: {
     activateConversationPane: () => void
     acpDisconnect: (contextKey: string) => Promise<void>
+    startDraft?: TabRuntime["startDraft"]
   }) => void
   setAgentAvailability: (sortedTypes: AgentType[], fresh: boolean) => void
 }
@@ -381,6 +388,7 @@ interface TabRuntime {
   labels: TabLabels
   activateConversationPane: () => void
   acpDisconnect: (contextKey: string) => Promise<void>
+  startDraft?: (tabId: string, agent: AgentType, workingDir: string) => void
   sortedAvailableAgents: AgentType[]
   agentsFresh: boolean
 }
@@ -2441,6 +2449,18 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
         activeTabId: tabId,
         groupOf: { ...prevState.groupOf, [tabId]: targetGroup },
       })
+      // Only a confirmed fresh project draft has a final cwd and a new key.
+      // Start before recomputing the tab list that mounts the conversation.
+      if (
+        prevState.tabsHydrated &&
+        !options?.restoring &&
+        !options?.retargetTabId &&
+        !resolved.provisional &&
+        workingDir &&
+        get().activeTabId === tabId
+      ) {
+        runtime.startDraft?.(tabId, resolved.agentType, workingDir)
+      }
       recomputeTabs()
       runtime.activateConversationPane()
       return { tabId, agentType: resolved.agentType, folderId }
@@ -3289,13 +3309,13 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     if (hint) {
       const f = folders.find((x) => x.id === hint.folderId)
       if (f) {
-        get().openNewConversationTab(f.id, f.path)
+        get().openNewConversationTab(f.id, f.path, { restoring: true })
         return
       }
     }
     const first = folders[0]
     if (first) {
-      get().openNewConversationTab(first.id, first.path)
+      get().openNewConversationTab(first.id, first.path, { restoring: true })
       return
     }
     get().openChatModeTab()
@@ -3318,20 +3338,9 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
   },
 
   consumeDraftRetargets: () => {
-    const consumedRequests = get().draftRetargetRequests
-    if (consumedRequests.length === 0) return
-
-    const prev = get().draftRetargetRequests
-    const matchesPrefix = consumedRequests.every(
-      (request, index) => prev[index] === request
-    )
-    if (matchesPrefix) {
-      set({
-        draftRetargetRequests: prev.slice(consumedRequests.length),
-      })
-    }
-
-    for (const request of consumedRequests) {
+    for (const request of get().draftRetargetRequests) {
+      if (startedRetargets.has(request)) continue
+      startedRetargets.add(request)
       void (async () => {
         try {
           await runtime.acpDisconnect(request.tabId)
@@ -3339,6 +3348,7 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
           console.error("[TabStore] disconnect draft tab:", err)
         }
 
+        if (!get().draftRetargetRequests.includes(request)) return
         const rawTabs = get().rawTabs
         const target = rawTabs.find((tab) => tab.id === request.tabId)
         if (!target) return
@@ -3381,7 +3391,14 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
         if (useFolderTabsStore.getState().enabled) {
           closeBlankDraftsBeside(request.tabId)
         }
-      })()
+      })().finally(() => {
+        const pending = get().draftRetargetRequests
+        if (pending.includes(request)) {
+          set({
+            draftRetargetRequests: pending.filter((item) => item !== request),
+          })
+        }
+      })
     }
   },
 
@@ -3414,6 +3431,7 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
   setSideEffects: (deps) => {
     runtime.activateConversationPane = deps.activateConversationPane
     runtime.acpDisconnect = deps.acpDisconnect
+    runtime.startDraft = deps.startDraft
   },
 
   setAgentAvailability: (sortedTypes, fresh) => {

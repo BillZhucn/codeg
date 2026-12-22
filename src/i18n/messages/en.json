@@ -3897,6 +3897,8 @@
         "steerQueuedInstead": "Queued instead — it will be sent with the next turn.",
         "sendingMessage": "Sending…",
         "queuedWhileOffline": "Offline — queued to send once reconnected.",
+        "sendWhenConnected": "Send when connected",
+        "waitingToSend": "Queued until connected. Editing cancels automatic send.",
         "heldWhileResponding": "Still responding — your message stays in the input. Send it once the reply finishes.",
         "steerFailed": "Couldn't insert into the current turn",
         "steerNoteFailed": "Couldn't send your note",

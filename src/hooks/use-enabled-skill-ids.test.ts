@@ -208,6 +208,9 @@ describe("useEnabledSkillIds — what counts as enabled", () => {
     })
     const claude = renderHook(() => hook.useEnabledSkillIds("claude_code"))
     await waitFor(() => expect(claude.result.current.ready).toBe(true))
+    expect(installed.harnessInstalled).toHaveBeenCalledWith({
+      pluginsOnly: true,
+    })
     expect(claude.result.current.enabledIds.has("brainstorming")).toBe(true)
     expect(
       claude.result.current.providers.get("brainstorming")?.invocation

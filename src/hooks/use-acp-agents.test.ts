@@ -32,7 +32,11 @@ vi.mock("@/lib/platform", () => ({
   onTransportReconnect: vi.fn(() => () => {}),
 }))
 
-import { resetAcpAgentsStore, useAcpAgents } from "./use-acp-agents"
+import {
+  isAgentReadyForDraftLaunch,
+  resetAcpAgentsStore,
+  useAcpAgents,
+} from "./use-acp-agents"
 
 function makeAgent(agentType: AgentType, sortOrder: number): AcpAgentInfo {
   return {
@@ -83,6 +87,33 @@ afterEach(() => {
 })
 
 describe("useAcpAgents — shared subscription", () => {
+  it("checks draft readiness from the live list without a new scan", async () => {
+    expect(isAgentReadyForDraftLaunch("codex")).toBe(false)
+    mockAcpListAgents.mockResolvedValue([
+      { ...makeAgent("codex", 0), installed_version: "1" },
+      {
+        ...makeAgent("claude_code", 1),
+        installed_version: "1",
+        enabled: false,
+      },
+      {
+        ...makeAgent("antigravity", 2),
+        installed_version: "1",
+        available: false,
+      },
+      makeAgent("gemini", 3),
+    ])
+    const view = renderHook(() => useAcpAgents())
+    await waitFor(() => expect(view.result.current.fresh).toBe(true))
+    expect(isAgentReadyForDraftLaunch("codex")).toBe(true)
+    expect(isAgentReadyForDraftLaunch("claude_code")).toBe(false)
+    expect(isAgentReadyForDraftLaunch("antigravity")).toBe(false)
+    expect(isAgentReadyForDraftLaunch("gemini")).toBe(false)
+    expect(mockAcpListAgents).toHaveBeenCalledTimes(1)
+    view.unmount()
+    expect(isAgentReadyForDraftLaunch("codex")).toBe(false)
+  })
+
   it("shares one fetch across N mounted consumers and coalesces focus reloads", async () => {
     mockAcpListAgents.mockResolvedValue([makeAgent("claude_code", 0)])
 
@@ -109,6 +140,30 @@ describe("useAcpAgents — shared subscription", () => {
 
     a.unmount()
     b.unmount()
+  })
+
+  it("serializes focus bursts with one trailing read, dropped on unmount", async () => {
+    mockAcpListAgents.mockResolvedValue([])
+    const view = renderHook(() => useAcpAgents())
+    await waitFor(() => expect(view.result.current.fresh).toBe(true))
+    mockAcpListAgents.mockClear()
+    let finish!: () => void
+    const hold = () =>
+      new Promise<never[]>((resolve) => {
+        finish = () => resolve([])
+      })
+    mockAcpListAgents.mockImplementationOnce(hold).mockImplementationOnce(hold)
+    const focus = () => window.dispatchEvent(new Event("focus"))
+    focus()
+    focus()
+    focus()
+    expect(mockAcpListAgents).toHaveBeenCalledTimes(1)
+    await act(async () => finish())
+    expect(mockAcpListAgents).toHaveBeenCalledTimes(2)
+    focus()
+    view.unmount()
+    await act(async () => finish())
+    expect(mockAcpListAgents).toHaveBeenCalledTimes(2)
   })
 
   it("resets to a cold, non-authoritative state when the last consumer unmounts", async () => {

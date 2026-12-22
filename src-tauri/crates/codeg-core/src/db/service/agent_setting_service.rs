@@ -5,7 +5,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::DatabaseConnection;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait,
-    IntoActiveModel, QueryFilter, QueryOrder, Set, Statement,
+    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
 };
 
 use crate::db::entities::agent_setting;
@@ -86,31 +86,58 @@ pub async fn ensure_defaults(
     conn: &DatabaseConnection,
     defaults: &[AgentDefaultInput],
 ) -> Result<(), DbError> {
+    let rows = agent_setting::Entity::find().all(conn).await?;
+    reconcile_defaults(conn, defaults, &rows).await?;
+    Ok(())
+}
+
+/// Reuse the settings read to check defaults for the agent list. A write
+/// (including a concurrent insert winning a race) invalidates that snapshot.
+pub async fn ensure_defaults_and_list_map(
+    conn: &DatabaseConnection,
+    defaults: &[AgentDefaultInput],
+) -> Result<HashMap<AgentType, agent_setting::Model>, DbError> {
+    let rows = list(conn).await?;
+    if reconcile_defaults(conn, defaults, &rows).await? {
+        drop(rows);
+        return list_map_by_agent_type(conn).await;
+    }
+    Ok(map_by_agent_type(rows))
+}
+
+/// Returns whether the caller must reload its rows before using them.
+async fn reconcile_defaults(
+    conn: &DatabaseConnection,
+    defaults: &[AgentDefaultInput],
+    rows: &[agent_setting::Model],
+) -> Result<bool, DbError> {
     // One read for all of them, and a write only for a row that is missing or
     // stale: every agent list goes through here, and writes from read paths
     // queue on SQLite's single write lock (Windows users saw the pool time
     // out under a few lists at once).
-    let mut existing_rows: HashMap<String, agent_setting::Model> = agent_setting::Entity::find()
-        .all(conn)
-        .await?
-        .into_iter()
-        .map(|row| (row.agent_type.clone(), row))
+    let existing_rows: HashMap<_, _> = rows
+        .iter()
+        .map(|row| (row.agent_type.as_str(), row))
         .collect();
+    let mut reload = false;
     for default in defaults {
         let agent_type = serde_json::to_string(&default.agent_type)
             .map_err(|e| DbError::Migration(format!("agent_type serialize failed: {e}")))?;
-        let existing = existing_rows.remove(&agent_type);
-
-        if let Some(model) = existing {
+        if let Some(&model) = existing_rows.get(agent_type.as_str()) {
             if model.registry_id != default.registry_id {
-                let mut active = model.into_active_model();
-                active.registry_id = Set(default.registry_id.clone());
-                active.updated_at = Set(Utc::now());
+                let active = agent_setting::ActiveModel {
+                    id: Set(model.id),
+                    registry_id: Set(default.registry_id.clone()),
+                    updated_at: Set(Utc::now()),
+                    ..Default::default()
+                };
                 active.update(conn).await?;
+                reload = true;
             }
             continue;
         }
 
+        reload = true;
         let now = Utc::now();
         let active = agent_setting::ActiveModel {
             id: NotSet,
@@ -136,7 +163,7 @@ pub async fn ensure_defaults(
         }
     }
 
-    Ok(())
+    Ok(reload)
 }
 
 pub async fn list(conn: &DatabaseConnection) -> Result<Vec<agent_setting::Model>, DbError> {
@@ -150,14 +177,31 @@ pub async fn list(conn: &DatabaseConnection) -> Result<Vec<agent_setting::Model>
 pub async fn list_map_by_agent_type(
     conn: &DatabaseConnection,
 ) -> Result<HashMap<AgentType, agent_setting::Model>, DbError> {
-    let rows = list(conn).await?;
+    Ok(map_by_agent_type(list(conn).await?))
+}
+
+fn map_by_agent_type(rows: Vec<agent_setting::Model>) -> HashMap<AgentType, agent_setting::Model> {
     let mut map = HashMap::new();
     for row in rows {
         if let Ok(agent_type) = serde_json::from_str::<AgentType>(&row.agent_type) {
             map.insert(agent_type, row);
         }
     }
-    Ok(map)
+    map
+}
+
+/// The delegation schema needs only the stored JSON identifiers. Do not
+/// fetch every agent's environment or provider settings during the handshake.
+pub async fn list_disabled_agent_types(conn: &DatabaseConnection) -> Result<Vec<String>, DbError> {
+    let types = agent_setting::Entity::find()
+        .select_only()
+        .column(agent_setting::Column::AgentType)
+        .filter(agent_setting::Column::Enabled.eq(false))
+        .order_by_asc(agent_setting::Column::SortOrder)
+        .into_tuple()
+        .all(conn)
+        .await?;
+    Ok(types)
 }
 
 pub async fn get_by_agent_type(
@@ -377,6 +421,64 @@ mod tests {
             registry_id: "registry-id".to_string(),
             default_sort_order: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn agent_list_reuses_settled_rows_and_reloads_after_repairs() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let agent = AgentType::Codex;
+        let mut defaults = [default_for(agent)];
+        let inserted = ensure_defaults_and_list_map(&db.conn, &defaults)
+            .await
+            .unwrap();
+        assert_eq!(inserted[&agent].registry_id, "registry-id");
+
+        // A concurrent list won the insert after this reader saw an empty table.
+        assert!(reconcile_defaults(&db.conn, &defaults, &[]).await.unwrap());
+
+        update_preferences(&db.conn, agent, false, None)
+            .await
+            .unwrap();
+        let rows = list(&db.conn).await.unwrap();
+        assert!(!reconcile_defaults(&db.conn, &defaults, &rows).await.unwrap());
+        let settled = ensure_defaults_and_list_map(&db.conn, &defaults)
+            .await
+            .unwrap();
+        assert!(!settled[&agent].enabled);
+        assert_eq!(settled[&agent].id, inserted[&agent].id);
+
+        defaults[0].registry_id = "repaired".into();
+        let repaired = ensure_defaults_and_list_map(&db.conn, &defaults)
+            .await
+            .unwrap();
+        assert_eq!(repaired[&agent].registry_id, "repaired");
+        assert!(!repaired[&agent].enabled);
+    }
+
+    #[tokio::test]
+    async fn disabled_types_are_stored_json_in_the_same_order_as_the_agent_list() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let mut codex = default_for(AgentType::Codex);
+        codex.default_sort_order = 2;
+        let defaults = [
+            codex,
+            default_for(AgentType::ClaudeCode),
+            default_for(AgentType::Antigravity),
+        ];
+        ensure_defaults(&db.conn, &defaults).await.unwrap();
+        assert!(list_disabled_agent_types(&db.conn).await.unwrap().is_empty());
+        for agent in [AgentType::Codex, AgentType::Antigravity] {
+            update_preferences(&db.conn, agent, false, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            list_disabled_agent_types(&db.conn).await.unwrap(),
+            vec![
+                serde_json::to_string(&AgentType::Antigravity).unwrap(),
+                serde_json::to_string(&AgentType::Codex).unwrap(),
+            ]
+        );
     }
 
     // Agent lists run these on every call; a write that changes nothing still

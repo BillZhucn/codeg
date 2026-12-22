@@ -3897,6 +3897,8 @@
         "steerQueuedInstead": "已转入队列——将随下一回合发送。",
         "sendingMessage": "发送中…",
         "queuedWhileOffline": "当前离线，消息已保留在队列中，重连后自动发送。",
+        "sendWhenConnected": "连接后发送",
+        "waitingToSend": "已排队，连接后自动发送。编辑可取消自动发送。",
         "heldWhileResponding": "仍在响应中——消息已留在输入框里，等响应结束后再发送。",
         "steerFailed": "无法插入当前回合",
         "steerNoteFailed": "留言发送失败",

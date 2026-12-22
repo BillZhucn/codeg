@@ -12868,10 +12868,22 @@ pub async fn apply_model_provider_env(
     runtime_env: &mut BTreeMap<String, String>,
     conn: &sea_orm::DatabaseConnection,
 ) {
-    let Some(binding) = crate::acp::provider_binding::resolve(conn, agent_type, setting).await
-    else {
-        return;
-    };
+    let binding = crate::acp::provider_binding::resolve(conn, agent_type, setting).await;
+    if let Some(binding) = &binding {
+        apply_resolved_provider_env(agent_type, binding, runtime_env);
+    }
+    // Use the same provider snapshot for both the gateway and the picker.
+    // Deliberately the built-in type: a custom agent owns its launch key.
+    if agent_type == AgentType::ClaudeCode {
+        apply_claude_model_picker_env(setting, binding.as_ref(), runtime_env, conn).await;
+    }
+}
+
+fn apply_resolved_provider_env(
+    agent_type: AgentType,
+    binding: &crate::acp::provider_binding::ResolvedBinding,
+    runtime_env: &mut BTreeMap<String, String>,
+) {
     let (url_key, key_key, _) = agent_env_keys(agent_type);
     if !binding.base_url.trim().is_empty() {
         runtime_env.insert(url_key.to_string(), binding.base_url.clone());
@@ -12908,6 +12920,7 @@ pub async fn apply_model_provider_env(
 /// the stored ids are the only source.
 async fn apply_claude_model_picker_env(
     setting: Option<&crate::db::entities::agent_setting::Model>,
+    binding: Option<&crate::acp::provider_binding::ResolvedBinding>,
     runtime_env: &mut BTreeMap<String, String>,
     conn: &sea_orm::DatabaseConnection,
 ) {
@@ -12920,9 +12933,7 @@ async fn apply_claude_model_picker_env(
         return;
     }
     let ids = match setting.and_then(|s| s.model_provider_id) {
-        Some(_) => match crate::acp::provider_binding::resolve(conn, AgentType::ClaudeCode, setting)
-            .await
-        {
+        Some(_) => match binding {
             Some(binding) => picker::provider_ids(binding.model.as_deref()),
             None => Vec::new(),
         },
@@ -13428,13 +13439,6 @@ pub async fn build_runtime_env_for_agent(
     let mut runtime_env =
         build_runtime_env_from_setting(agent_type, setting.as_ref(), local_config_json.as_deref());
     apply_model_provider_env(agent_type, setting.as_ref(), &mut runtime_env, &db.conn).await;
-    // Deliberately the built-in type: this REPLACES whatever the agent's env
-    // held under the launch key with the ids codeg stored, which is right for
-    // the built-in Claude panel but would silently drop a knob a custom agent's
-    // owner wrote into its own env row.
-    if agent_type == AgentType::ClaudeCode {
-        apply_claude_model_picker_env(setting.as_ref(), &mut runtime_env, &db.conn).await;
-    }
     // `apply_model_provider_env` writes this agent's generic credential trio —
     // for cline that is `CLINE_BASE_URL`/`CLINE_API_KEY`/`CLINE_MODEL` — so a
     // model-provider binding left over from a BYO setup would put a key back
@@ -14959,10 +14963,7 @@ pub async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgentInfo>,
         )
         .collect::<Vec<_>>();
 
-    agent_setting_service::ensure_defaults(&db.conn, &defaults)
-        .await
-        .map_err(|e| AcpError::protocol(e.to_string()))?;
-    let settings_map = agent_setting_service::list_map_by_agent_type(&db.conn)
+    let settings_map = agent_setting_service::ensure_defaults_and_list_map(&db.conn, &defaults)
         .await
         .map_err(|e| AcpError::protocol(e.to_string()))?;
 
@@ -22967,7 +22968,8 @@ wire_api = "chat"
         .unwrap();
         let mut env = gateway();
         env.insert(LAUNCH_KEY.to_string(), "[\"slipped\"]".to_string());
-        apply_claude_model_picker_env(Some(&setting(None)), &mut env, &db.conn).await;
+        let claude = AgentType::ClaudeCode;
+        apply_model_provider_env(claude, Some(&setting(None)), &mut env, &db.conn).await;
         assert_eq!(
             picked(&env),
             Some(vec!["glm-5.2".to_string(), "kimi-k3".to_string()])
@@ -22981,8 +22983,9 @@ wire_api = "chat"
             "sk",
         )
         .await;
-        let mut env = gateway();
-        apply_claude_model_picker_env(
+        let mut env = BTreeMap::new();
+        apply_model_provider_env(
+            claude,
             Some(&setting(Some((
                 provider.id,
                 r#"{"main":"qwen-4","pickerModels":["qwen-4"]}"#,
@@ -22991,13 +22994,27 @@ wire_api = "chat"
             &db.conn,
         )
         .await;
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "https://relay.example");
         assert_eq!(picked(&env), Some(vec!["qwen-4".to_string()]));
 
         // A binding without picker ids adds none, the panel's included.
         let mut env = gateway();
         env.insert(LAUNCH_KEY.to_string(), "[\"slipped\"]".to_string());
-        apply_claude_model_picker_env(
+        apply_model_provider_env(
+            claude,
             Some(&setting(Some((provider.id, r#"{"main":"qwen-4"}"#)))),
+            &mut env,
+            &db.conn,
+        )
+        .await;
+        assert_eq!(picked(&env), None);
+
+        // A provider that disappeared is still a binding. Never borrow the
+        // unbound panel's models, even if a gateway was set in the env.
+        let mut env = gateway();
+        apply_model_provider_env(
+            claude,
+            Some(&setting(Some((-1, r#"{"pickerModels":["qwen-4"]}"#)))),
             &mut env,
             &db.conn,
         )
@@ -23009,13 +23026,13 @@ wire_api = "chat"
             .await
             .unwrap();
         let mut env = BTreeMap::new();
-        apply_claude_model_picker_env(Some(&setting(None)), &mut env, &db.conn).await;
+        apply_model_provider_env(claude, Some(&setting(None)), &mut env, &db.conn).await;
         assert_eq!(picked(&env), None);
 
         // Storing none clears the panel's.
         store_claude_model_picker(&[], &db.conn).await.unwrap();
         let mut env = gateway();
-        apply_claude_model_picker_env(Some(&setting(None)), &mut env, &db.conn).await;
+        apply_model_provider_env(claude, Some(&setting(None)), &mut env, &db.conn).await;
         assert_eq!(picked(&env), None);
         let too_many: Vec<String> = (0..=crate::acp::claude_model_picker::MAX_MODELS)
             .map(|i| format!("m{i}"))

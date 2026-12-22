@@ -79,9 +79,17 @@ export async function harnessMcpInstall(
 }
 
 /** What is installed from Harness on this host, checked against the agents'
- *  files now. Needs no catalog. */
-export async function harnessInstalled(): Promise<HarnessInstalled> {
-  return normalizeInstalled(await getTransport().call("harness_installed"))
+ *  files now. A composer only uses plugin providers. Older hosts ignore the
+ *  filter and return the full listing, which has the same plugin fields. */
+export async function harnessInstalled(options?: {
+  pluginsOnly?: boolean
+}): Promise<HarnessInstalled> {
+  const transport = getTransport()
+  return normalizeInstalled(
+    options?.pluginsOnly
+      ? await transport.call("harness_installed", { pluginsOnly: true })
+      : await transport.call("harness_installed")
+  )
 }
 
 /** Remove an installed item from its agents — or, with `preflight`, only say

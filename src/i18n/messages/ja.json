@@ -3895,6 +3895,8 @@
         "steerQueuedInstead": "代わりにキューに追加しました。次のターンで送信されます。",
         "sendingMessage": "送信中…",
         "queuedWhileOffline": "オフラインです。キューに保存され、再接続後に自動送信されます。",
+        "sendWhenConnected": "接続後に送信",
+        "waitingToSend": "接続後に自動送信します。編集すると自動送信を取り消します。",
         "heldWhileResponding": "まだ応答中です。メッセージは入力欄に残してあります。応答が終わってから送信してください。",
         "steerFailed": "現在のターンに挿入できませんでした",
         "steerNoteFailed": "メモを送信できませんでした",

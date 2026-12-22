@@ -1,7 +1,12 @@
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
+import { StrictMode } from "react"
 import { act, renderHook } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import {
+  claimDraftConnection,
+  startDraftConnection,
+} from "@/stores/draft-connection"
 
 const acpActions = vi.hoisted(() => ({
   setActiveKey: vi.fn(),
@@ -35,6 +40,7 @@ const connState = vi.hoisted(() => ({
     | "error"
     | null,
   connect: vi.fn<() => Promise<void>>(),
+  disconnect: vi.fn(async () => {}),
 }))
 
 vi.mock("@/hooks/use-connection", () => ({
@@ -44,7 +50,7 @@ vi.mock("@/hooks/use-connection", () => ({
     selectorsReady: connState.status === "connected",
     hasCachedSelectors: false,
     connect: connState.connect,
-    disconnect: vi.fn().mockResolvedValue(undefined),
+    disconnect: connState.disconnect,
     sendPrompt: vi.fn().mockResolvedValue(undefined),
     setMode: vi.fn().mockResolvedValue(undefined),
     setConfigOption: vi.fn().mockResolvedValue(undefined),
@@ -70,6 +76,7 @@ describe("useConnectionLifecycle preview tab immediate connect", () => {
     vi.useFakeTimers()
     connState.status = null
     connState.connect = vi.fn(() => Promise.resolve())
+    connState.disconnect.mockClear()
     acpActions.setActiveKey.mockClear()
     acpActions.releaseActiveKey.mockClear()
     acpActions.touchActivity.mockClear()
@@ -77,6 +84,133 @@ describe("useConnectionLifecycle preview tab immediate connect", () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it("claims a project launch after picker readiness and retries on user focus after an early failure", async () => {
+    const unwatch = vi.fn()
+    const disconnect = vi.fn(async () => {})
+    const failure = Object.assign(new Error("cannot start"), { alerted: true })
+    startDraftConnection(
+      {
+        tabId: "draft",
+        agentType: "codex",
+        workingDir: "/repo",
+        promise: Promise.reject(failure),
+      },
+      unwatch,
+      disconnect
+    )
+    const view = renderHook(
+      (isActive) =>
+        useConnectionLifecycle({
+          contextKey: "draft",
+          agentType: "codex",
+          workingDir: "/repo",
+          isActive,
+        }),
+      { initialProps: false }
+    )
+    expect(unwatch).not.toHaveBeenCalled()
+    await act(async () => {
+      view.rerender(true)
+    })
+    expect(unwatch).toHaveBeenCalledOnce()
+    expect(connState.connect).not.toHaveBeenCalled()
+    expect(view.result.current.autoConnectError).toBe("cannot start")
+    await act(async () => {
+      view.result.current.handleFocus("user")
+      await vi.advanceTimersByTimeAsync(20_000)
+    })
+    expect(connState.connect).toHaveBeenCalledOnce()
+    expect(disconnect).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { agentType: "claude_code", workingDir: "/repo" },
+    { agentType: "codex", workingDir: "/other" },
+    { agentType: "codex", workingDir: "/repo", conversationId: 7 },
+  ] as const)(
+    "does not adopt a launch for a changed target $agentType $workingDir",
+    async (target) => {
+      startDraftConnection(
+        {
+          tabId: "draft",
+          agentType: "codex",
+          workingDir: "/repo",
+          promise: Promise.resolve(),
+        },
+        vi.fn(),
+        vi.fn()
+      )
+      renderHook(() =>
+        useConnectionLifecycle({
+          contextKey: "draft",
+          isActive: true,
+          ...target,
+        })
+      )
+      await act(async () => {})
+      expect(connState.connect).toHaveBeenCalledOnce()
+    }
+  )
+
+  it("hands off only once across the Strict Mode effect replay", async () => {
+    const unwatch = vi.fn()
+    const disconnect = vi.fn(async () => {})
+    startDraftConnection(
+      {
+        tabId: "draft",
+        agentType: "codex",
+        workingDir: "/repo",
+        promise: Promise.resolve(),
+      },
+      unwatch,
+      disconnect
+    )
+    const view = renderHook(
+      () =>
+        useConnectionLifecycle({
+          contextKey: "draft",
+          agentType: "codex",
+          workingDir: "/repo",
+          isActive: true,
+        }),
+      { wrapper: StrictMode }
+    )
+    await act(async () => {})
+    expect(unwatch).toHaveBeenCalledOnce()
+    expect(connState.connect).not.toHaveBeenCalled()
+    expect(connState.disconnect).not.toHaveBeenCalled()
+    view.unmount()
+    expect(connState.disconnect).toHaveBeenCalledOnce()
+    expect(disconnect).not.toHaveBeenCalled()
+  })
+
+  it("drops a launch when the agent never becomes selectable", () => {
+    const unwatch = vi.fn()
+    const disconnect = vi.fn(async () => {})
+    startDraftConnection(
+      {
+        tabId: "draft",
+        agentType: "antigravity",
+        workingDir: "/repo",
+        promise: new Promise(() => {}),
+      },
+      unwatch,
+      disconnect
+    )
+    renderHook(() =>
+      useConnectionLifecycle({
+        contextKey: "draft",
+        agentType: "antigravity",
+        workingDir: "/repo",
+        isActive: false,
+      })
+    )
+    vi.advanceTimersByTime(20_000)
+    expect(disconnect).toHaveBeenCalledOnce()
+    expect(unwatch).toHaveBeenCalledOnce()
+    expect(claimDraftConnection("draft")).toBeNull()
   })
 
   it("connects cold preview tabs immediately with zero debounce gap", () => {

@@ -29,6 +29,7 @@ import {
   useFolderTabsStore,
 } from "@/stores/folder-tabs-store"
 import { leafIds } from "@/lib/tab-group-layout"
+import { claimDraftConnection } from "@/stores/draft-connection"
 import {
   buildNewConversationDraftStorageKey,
   loadMessageInputDraftV2,
@@ -40,6 +41,9 @@ const saveOpenedTabsMock = vi.fn()
 const getFolderConversationMock = vi.fn()
 const setActiveFolderIdMock = vi.fn()
 const activateConversationPaneMock = vi.fn()
+const connectMock = vi.fn(async () => {})
+const disconnectIfIdleMock = vi.fn(async () => {})
+const readyForLaunchMock = vi.fn(() => false)
 const disconnectMock = vi.fn()
 const subscribeMock = vi.fn()
 const onTransportReconnectMock = vi.fn()
@@ -82,8 +86,14 @@ vi.mock("@/contexts/workspace-context", () => ({
 
 vi.mock("@/contexts/acp-connections-context", () => ({
   useAcpActions: () => ({
+    connect: connectMock,
     disconnect: disconnectMock,
+    disconnectIfIdle: disconnectIfIdleMock,
   }),
+}))
+
+vi.mock("@/hooks/use-acp-agents", () => ({
+  isAgentReadyForDraftLaunch: () => readyForLaunchMock(),
 }))
 
 vi.mock("@/hooks/use-sorted-available-agents", () => ({
@@ -399,6 +409,77 @@ describe("TabProvider tab state transitions", () => {
 
     expect(screen.getByTestId("tabs")).toHaveTextContent("conv-1-codex-2")
     expect(screen.getByTestId("active")).toHaveTextContent("conv-1-codex-2")
+  })
+
+  it.each(["codex", "claude_code", "antigravity"] as const)(
+    "starts %s on explicit draft creation and hands it off once",
+    (agent) => {
+      const view = renderTabs()
+      readyForLaunchMock.mockReturnValueOnce(true)
+      act(() => {
+        useTabStore.setState({ tabsHydrated: true })
+        const opened = useTabStore
+          .getState()
+          .openNewConversationTab(1, "/repo", {
+            forceAgent: agent,
+          })
+        expect(connectMock).toHaveBeenCalledWith(opened.tabId, agent, "/repo")
+        expect(claimDraftConnection("other")).toBeNull()
+        expect(claimDraftConnection(opened.tabId)?.promise).toBe(
+          connectMock.mock.results[0].value
+        )
+        expect(claimDraftConnection(opened.tabId)).toBeNull()
+        useTabStore.getState().openNewConversationTab(1, "/repo", {
+          forceAgent: agent,
+        })
+      })
+      view.unmount()
+      expect(connectMock).toHaveBeenCalledTimes(1)
+      expect(disconnectIfIdleMock).not.toHaveBeenCalled()
+    }
+  )
+
+  it("abandons an unmounted draft when it closes in the opening event", () => {
+    renderTabs()
+    readyForLaunchMock.mockReturnValueOnce(true)
+    act(() => {
+      useTabStore.setState({ tabsHydrated: true })
+      const store = useTabStore.getState()
+      const { tabId } = store.openNewConversationTab(1, "/repo")
+      store.closeTab(tabId)
+      expect(disconnectIfIdleMock).toHaveBeenCalledWith(tabId)
+      expect(claimDraftConnection(tabId)).toBeNull()
+    })
+    expect(disconnectIfIdleMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("skips passive recovery and a target without a confirmed install", () => {
+    renderTabs()
+    act(() => {
+      useTabStore.setState({ tabsHydrated: true })
+      const store = useTabStore.getState()
+      store.recoverActiveContext()
+      expect(readyForLaunchMock).not.toHaveBeenCalled()
+      store.openTab(1, 1, "codex")
+      store.closeOtherTabs("conv-1-codex-1")
+      store.openNewConversationTab(1, "/repo")
+      expect(readyForLaunchMock).toHaveBeenCalledTimes(1)
+    })
+    expect(connectMock).not.toHaveBeenCalled()
+  })
+
+  it("cancels an unclaimed draft launch when its agent changes", () => {
+    renderTabs()
+    readyForLaunchMock.mockReturnValueOnce(true)
+    act(() => {
+      useTabStore.setState({ tabsHydrated: true })
+      const store = useTabStore.getState()
+      const { tabId } = store.openNewConversationTab(1, "/repo")
+      store.confirmDraftAgent(tabId, "claude_code")
+      expect(claimDraftConnection(tabId)).toBeNull()
+      expect(disconnectIfIdleMock).toHaveBeenCalledWith(tabId)
+    })
+    expect(connectMock).toHaveBeenCalledTimes(1)
   })
 
   it("keeps an existing draft active when reopening a draft after closing it in the same batch", () => {

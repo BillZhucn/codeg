@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::{extract::Extension, Json};
+use axum::{body::Bytes, extract::Extension, Json};
 use serde::Deserialize;
 
 use crate::app_error::AppCommandError;
@@ -95,12 +95,37 @@ pub async fn harness_mcp_install(
         .map(Json)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledParams {
+    plugins_only: Option<bool>,
+}
+
+// This endpoint previously needed no body. Accept old callers with or
+// without a JSON content type as well as the transport's empty object.
+fn parse_plugins_only(body: &[u8]) -> Result<bool, AppCommandError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(false);
+    }
+    let params: InstalledParams = serde_json::from_slice(body).map_err(|error| {
+        AppCommandError::invalid_input("Invalid Harness listing request")
+            .with_detail(error.to_string())
+    })?;
+    Ok(params.plugins_only.unwrap_or(false))
+}
+
 pub async fn harness_installed(
     Extension(state): Extension<Arc<AppState>>,
+    body: Bytes,
 ) -> Result<Json<HarnessInstalled>, AppCommandError> {
-    commands::harness_installed_core(&state.db, &state.data_dir, &state.emitter)
-        .await
-        .map(Json)
+    commands::harness_installed_core(
+        &state.db,
+        &state.data_dir,
+        &state.emitter,
+        parse_plugins_only(&body)?,
+    )
+    .await
+    .map(Json)
 }
 
 pub async fn harness_mcp_uninstall(
@@ -123,6 +148,16 @@ pub async fn harness_mcp_uninstall(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn full_listing_is_the_default_including_for_bodyless_clients() {
+        assert!(!parse_plugins_only(b"").unwrap());
+        assert!(!parse_plugins_only(b"  ").unwrap());
+        assert!(!parse_plugins_only(b"{}").unwrap());
+        assert!(!parse_plugins_only(br#"{"pluginsOnly":false}"#).unwrap());
+        assert!(parse_plugins_only(br#"{"pluginsOnly":true}"#).unwrap());
+        assert!(parse_plugins_only(br#"{"pluginsOnly":"true"}"#).is_err());
+    }
 
     /// The frontend sends camelCase argument names — the ones the desktop
     /// commands take — and snake_case agent names inside them.

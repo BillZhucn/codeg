@@ -17,6 +17,7 @@ import type {
 import type { QueuedMessage } from "@/hooks/use-message-queue"
 import {
   MessageInput,
+  type FirstSendGate,
   type ComposerInjectContent,
 } from "@/components/chat/message-input"
 import { MessageQueueDisplay } from "@/components/chat/message-queue-display"
@@ -101,6 +102,8 @@ interface ChatInputProps {
    * disabled and the chat could never be started.
    */
   allowOfflineCompose?: boolean
+  /** Welcome drafts only. The editor holds the first submit until ready. */
+  firstSendState?: FirstSendGate
   injectContent?: ComposerInjectContent | null
   onInjectConsumed?: () => void
   /** Pass-through: see `MessageInput.conversationId`. */
@@ -160,6 +163,7 @@ export const ChatInput = memo(function ChatInput({
   onAddFeedback,
   feedbackAddDisabled,
   allowOfflineCompose = false,
+  firstSendState,
   injectContent,
   onInjectConsumed,
   conversationId,
@@ -228,6 +232,7 @@ export const ChatInput = memo(function ChatInput({
         )}
       <MessageInput
         onSend={onSend}
+        firstSendState={firstSendState}
         promptCapabilities={promptCapabilities}
         onFocus={onFocus}
         onUserInteraction={onUserInteraction}
@@ -272,11 +277,13 @@ export const ChatInput = memo(function ChatInput({
         onInjectConsumed={onInjectConsumed}
         conversationId={conversationId}
         placeholder={
-          isConnecting || (sessionInitializing && !allowOfflineCompose)
-            ? t("connecting")
-            : isPrompting
-              ? t("agentResponding", { agent: agentName ?? "Agent" })
-              : t("sendMessage")
+          firstSendState === "waiting"
+            ? t("sendMessage")
+            : isConnecting || (sessionInitializing && !allowOfflineCompose)
+              ? t("connecting")
+              : isPrompting
+                ? t("agentResponding", { agent: agentName ?? "Agent" })
+                : t("sendMessage")
         }
         // The floor goes through `tall`, not through a `min-h-*` here: the box
         // and its editable area carry two halves of the same number, and only

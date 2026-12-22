@@ -19,8 +19,13 @@ import {
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useAcpActions } from "@/contexts/acp-connections-context"
 import { useWorkspaceActions } from "@/contexts/workspace-context"
+import { isAgentReadyForDraftLaunch } from "@/hooks/use-acp-agents"
 import { useSortedAvailableAgents } from "@/hooks/use-sorted-available-agents"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
+import {
+  cancelUnclaimedDraftConnection,
+  startDraftConnection,
+} from "@/stores/draft-connection"
 import {
   dropParkedFolderGroupViews,
   pruneOrphanDraftsOnce,
@@ -56,7 +61,7 @@ interface TabProviderProps {
 export function TabProvider({ children }: TabProviderProps) {
   const t = useTranslations("Folder.tabContext")
   const { activateConversationPane } = useWorkspaceActions()
-  const { disconnect } = useAcpActions()
+  const { connect, disconnect, disconnectIfIdle } = useAcpActions()
   // Tab teardown closes the surface either way, so the store's side effect
   // stays `Promise<void>` and drops `disconnect`'s teardown-confirmed flag —
   // that answer only matters to callers that report a restart to the user.
@@ -135,10 +140,53 @@ export function TabProvider({ children }: TabProviderProps) {
   }, [t])
 
   useEffect(() => {
-    useTabStore
-      .getState()
-      .setSideEffects({ activateConversationPane, acpDisconnect })
-  }, [activateConversationPane, acpDisconnect])
+    const store = useTabStore.getState()
+    store.setSideEffects({
+      activateConversationPane,
+      acpDisconnect,
+      startDraft(tabId, agentType, workingDir) {
+        if (
+          (agentType !== "codex" &&
+            agentType !== "claude_code" &&
+            agentType !== "antigravity") ||
+          !isAgentReadyForDraftLaunch(agentType)
+        ) {
+          return
+        }
+        // A close or switch in the same event can prevent React from ever
+        // mounting this view. Watch only until the lifecycle takes ownership.
+        const unwatch = useTabStore.subscribe((state, previous) => {
+          if (state.activeTabId !== tabId) {
+            cancelUnclaimedDraftConnection()
+          } else if (state.rawTabs !== previous.rawTabs) {
+            const tab = state.rawTabs.find((item) => item.id === tabId)
+            if (
+              tab?.agentType !== agentType ||
+              tab.workingDir !== workingDir ||
+              tab.isChat ||
+              tab.conversationId != null
+            ) {
+              cancelUnclaimedDraftConnection()
+            }
+          }
+        })
+        startDraftConnection(
+          {
+            tabId,
+            agentType,
+            workingDir,
+            promise: connect(tabId, agentType, workingDir),
+          },
+          unwatch,
+          () => disconnectIfIdle(tabId)
+        )
+      },
+    })
+    return () =>
+      store.setSideEffects({ activateConversationPane, acpDisconnect })
+  }, [activateConversationPane, acpDisconnect, connect, disconnectIfIdle])
+
+  useEffect(() => cancelUnclaimedDraftConnection, [])
 
   useEffect(() => {
     useTabStore
