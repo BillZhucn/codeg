@@ -404,11 +404,11 @@ pub struct TaskEngine {
     /// reconcile sweep, which would bounce it mid-push.
     merging: Arc<Mutex<HashMap<i32, u64>>>,
     /// Per `(task_id, run_seq)` guard for automatic preflight re-runs when
-    /// `auto_merge_sweep` hits `PreflightLiveError::TargetMoved`: stores
-    /// `(last_target_head, rerun_count)` so we re-run once per distinct target
-    /// advance (up to `MAX_TARGET_MOVED_PREFLIGHT_RERUNS`) without looping on
-    /// an unchanged head.
-    target_moved_reruns: Arc<Mutex<HashMap<(i32, i32), (String, usize)>>>,
+    /// `auto_merge_sweep` hits `PreflightLiveError::TargetMoved` so we re-run
+    /// once per distinct target advance (up to
+    /// `MAX_TARGET_MOVED_PREFLIGHT_RERUNS`) without looping on an unchanged
+    /// head.
+    target_moved_reruns: Arc<Mutex<HashMap<(i32, i32), TargetMovedRerunState>>>,
     /// Source of `merging` ownership tokens.
     in_flight_token: Arc<std::sync::atomic::AtomicU64>,
     /// Push + pull-request calls, behind a trait so engine tests can drive the
@@ -7491,12 +7491,14 @@ impl TaskEngine {
     ) -> bool {
         let mut map = self.target_moved_reruns.lock().await;
         map.retain(|&(id, seq), _| id != task_id || seq >= run_seq);
-        let entry = map.entry((task_id, run_seq)).or_insert_with(|| (String::new(), 0));
-        if entry.0 == pre_merge_head || entry.1 >= MAX_TARGET_MOVED_PREFLIGHT_RERUNS {
+        let entry = map.entry((task_id, run_seq)).or_default();
+        if entry.last_target_head == pre_merge_head
+            || entry.rerun_count >= MAX_TARGET_MOVED_PREFLIGHT_RERUNS
+        {
             return false;
         }
-        entry.0 = pre_merge_head.to_string();
-        entry.1 += 1;
+        entry.last_target_head = pre_merge_head.to_string();
+        entry.rerun_count += 1;
         true
     }
 
@@ -8627,6 +8629,12 @@ fn preflight_matches_task_and_settings(
 }
 
 const MAX_TARGET_MOVED_PREFLIGHT_RERUNS: usize = 16;
+
+#[derive(Default)]
+struct TargetMovedRerunState {
+    last_target_head: String,
+    rerun_count: usize,
+}
 
 enum MergeDispatchError {
     Other(String),

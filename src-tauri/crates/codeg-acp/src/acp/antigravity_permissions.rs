@@ -7973,14 +7973,14 @@ mod tests {
             );
         }
 
-        assert!(matches!(
+        assert_eq!(
             runtime.evaluate(
                 "c1",
                 &repo_str,
                 &cmd_req_with_cwd_key("cat notes.txt", "Cwd", &other_str)
             ),
-            AntigravityEvalDecision::AutoAllow { .. }
-        ));
+            AntigravityEvalDecision::Unmatched
+        );
         assert!(matches!(
             runtime.evaluate(
                 "c1",
