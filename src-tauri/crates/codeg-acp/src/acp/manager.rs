@@ -9717,10 +9717,10 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 }
                 IdleOptionError::Options(e) => SpawnerError::Spawn(e.message),
                 IdleOptionError::Busy => {
-                    SpawnerError::Send("the child session is busy with another turn".into())
+                    SpawnerError::Busy("the child session is busy with another turn".into())
                 }
                 IdleOptionError::BlockedOnUser => {
-                    SpawnerError::Send("the child session is waiting on user input".into())
+                    SpawnerError::Busy("the child session is waiting on user input".into())
                 }
                 IdleOptionError::Denied(reason) => SpawnerError::Send(reason),
                 IdleOptionError::Failed(e) => SpawnerError::Spawn(e.to_string()),

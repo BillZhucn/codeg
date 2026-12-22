@@ -24,6 +24,8 @@ pub enum SpawnerError {
     Spawn(String),
     #[error("invalid options: {0}")]
     InvalidOptions(String),
+    #[error("busy: {0}")]
+    Busy(String),
     #[error("send prompt failed: {0}")]
     Send(String),
     #[error("disconnect failed: {0}")]

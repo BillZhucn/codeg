@@ -4809,30 +4809,33 @@ impl DelegationBroker {
             crate::acp::delegation::spawner::ResumeOptionReservation,
         > = None;
         let applied_options = if !req.options.is_empty() {
-            let override_res = if spawned.reused {
-                self.spawner
-                    .reserve_resume_options(
-                        &child_connection_id,
-                        &resume_prompt,
-                        ctx.folder_id,
-                        ctx.child_conversation_id,
-                        &req.options,
-                    )
-                    .await
-                    .map(|res| {
-                        let applied = res.applied.clone();
-                        resume_reservation = Some(res);
-                        applied
-                    })
-            } else {
-                self.spawner
-                    .apply_option_overrides(&child_connection_id, &req.options, false)
-                    .await
-            };
+            // Reserve BOTH reused and freshly spawned resume connections under
+            // `prompt_lock`: spawn deduplication only covers establishment, so a
+            // user tab attaching concurrently could otherwise start a turn
+            // mid-override even when `!spawned.reused`.
+            let override_res = self
+                .spawner
+                .reserve_resume_options(
+                    &child_connection_id,
+                    &resume_prompt,
+                    ctx.folder_id,
+                    ctx.child_conversation_id,
+                    &req.options,
+                )
+                .await
+                .map(|res| {
+                    let applied = res.applied.clone();
+                    resume_reservation = Some(res);
+                    applied
+                });
             match override_res {
                 Ok(applied) => (!applied.is_empty()).then_some(applied),
                 Err(e) => {
-                    if !spawned.reused {
+                    let is_busy = matches!(
+                        e,
+                        crate::acp::delegation::spawner::SpawnerError::Busy(_)
+                    );
+                    if !spawned.reused && !is_busy {
                         let _ = self.spawner.disconnect(&child_connection_id).await;
                     }
                     self.drop_inflight(inflight_id).await;

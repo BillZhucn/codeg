@@ -118,9 +118,10 @@ pub fn find_model_option(options: &[SessionConfigOptionInfo]) -> Option<&Session
 
 /// The agent's reasoning-effort / thought-level selector.
 ///
-/// Kiro emits boolean `thinking` BEFORE select `reasoning_effort`, both with
-/// `category == Some("thought_level")`. Prefer `Select` options over `Boolean`
-/// options so `effort: "high"` never hits the boolean thinking toggle.
+/// Kiro emits `thinking` (a `Select` with `on`/`off`/`default`) BEFORE
+/// `reasoning_effort`, both with `category == Some("thought_level")`. Prefer
+/// recognized effort IDs over category matching, and prefer `Select` options
+/// over `Boolean` options, so `effort: "high"` never hits the thinking toggle.
 pub fn find_effort_option(
     options: &[SessionConfigOptionInfo],
 ) -> Option<&SessionConfigOptionInfo> {
@@ -130,12 +131,12 @@ pub fn find_effort_option(
     options
         .iter()
         .filter(is_select)
-        .find(|o| o.category.as_deref() == Some("thought_level"))
+        .find(|o| is_effort_id(&o.id))
         .or_else(|| {
             options
                 .iter()
                 .filter(is_select)
-                .find(|o| is_effort_id(&o.id))
+                .find(|o| o.category.as_deref() == Some("thought_level"))
         })
         .or_else(|| {
             options
@@ -646,6 +647,27 @@ mod tests {
     fn find_effort_option_prefers_select_over_kiro_boolean_thinking() {
         let options = vec![
             bool_opt("thinking", "Thinking", Some("thought_level"), true),
+            select_opt(
+                "reasoning_effort",
+                "Reasoning Effort",
+                Some("thought_level"),
+                "medium",
+                &[("low", "Low"), ("medium", "Medium"), ("high", "High")],
+            ),
+        ];
+        assert_eq!(find_effort_option(&options).unwrap().id, "reasoning_effort");
+    }
+
+    #[test]
+    fn find_effort_option_prefers_effort_id_over_kiro_select_thinking() {
+        let options = vec![
+            select_opt(
+                "thinking",
+                "Thinking",
+                Some("thought_level"),
+                "on",
+                &[("default", "default"), ("on", "on"), ("off", "off")],
+            ),
             select_opt(
                 "reasoning_effort",
                 "Reasoning Effort",
