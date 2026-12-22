@@ -41,6 +41,23 @@ fn relevant(event: &notify::Event, files: &HashSet<PathBuf>) -> bool {
     event.paths.iter().any(|path| files.contains(&event_key(path)))
 }
 
+/// Watch the first missing component below an existing directory. A retry
+/// after that component is created advances the watch down the path. Do
+/// not fall back past a resolved link outside the document's boundary.
+fn request_watch_target(root: &Path, rel: &Path) -> Option<PathBuf> {
+    for child in rel.ancestors() {
+        let parent = child.parent()?;
+        match root.join(parent).canonicalize() {
+            Ok(dir) if dir.starts_with(root) && dir.is_dir() => {
+                return Some(dir.join(child.file_name()?));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
 impl LiveReload {
     fn start(app: &AppHandle, grant: &Arc<DocGrant>) -> notify::Result<Self> {
         let files = Arc::new(Mutex::new(HashSet::new()));
@@ -91,10 +108,9 @@ impl LiveReload {
     /// Observe an unresolved resource or link itself alongside its target.
     /// Only a real, confined parent may be added as a watch directory.
     pub(super) fn track_request(&mut self, root: &Path, rel: &Path) {
-        let (Some(name), Some(parent)) = (rel.file_name(), rel.parent()) else { return };
-        if let Ok(dir) = root.join(parent).canonicalize() {
-            if dir.starts_with(root) {
-                let _ = self.track(&dir.join(name));
+        if let Some(target) = request_watch_target(root, rel) {
+            if let Err(err) = self.track(&target) {
+                tracing::warn!("[browser] cannot watch pending HTML resource: {err}");
             }
         }
     }
@@ -137,6 +153,33 @@ impl DocGuests {
 mod tests {
     use super::*;
     use notify::event::{AccessKind, ModifyKind, RenameMode};
+
+    #[test]
+    fn generated_asset_follows_missing_directories_one_at_a_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let rel = Path::new("assets/charts/plot.js");
+        for part in ["assets", "assets/charts", "assets/charts/plot.js"] {
+            let target = request_watch_target(&root, rel).unwrap();
+            assert_eq!(target, root.join(part));
+            let event = notify::Event::new(EventKind::Create(notify::event::CreateKind::Any))
+                .add_path(target.clone());
+            assert!(relevant(&event, &HashSet::from([event_key(&target)])));
+            if target.extension().is_none() {
+                std::fs::create_dir(target).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_directories_beyond_an_outside_link_are_not_watched() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("site");
+        std::fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(temp.path(), root.join("assets")).unwrap();
+        assert!(request_watch_target(&root, Path::new("assets/missing/a.js")).is_none());
+    }
 
     #[test]
     fn atomic_save_matches_either_path_and_ignores_unrelated_changes_and_reads() {
