@@ -96,6 +96,7 @@ describe("codex live-wire result envelope", () => {
       agentType: "codex",
       // No refusal code — this is a real ack. See `isRefusedResume`.
       errorCode: null,
+      appliedOptions: null,
       // A plain agent delegation names no assistant.
       assistantId: null,
       botUid: null,
@@ -623,6 +624,9 @@ describe("opencode code-mode execute payloads", () => {
       botUid: null,
       task: null,
       workingDir: null,
+      model: null,
+      effort: null,
+      mode: null,
     })
 
     // An escape outside the minimal set bails the same way.
@@ -814,6 +818,9 @@ describe("opencode code-mode execute payloads", () => {
         botUid: null,
         task: null,
         workingDir: null,
+        model: null,
+        effort: null,
+        mode: null,
       })
     }
   })
@@ -864,6 +871,9 @@ describe("opencode code-mode execute payloads", () => {
         botUid: null,
         task: null,
         workingDir: null,
+        model: null,
+        effort: null,
+        mode: null,
       })
     }
   })
@@ -875,6 +885,9 @@ describe("opencode code-mode execute payloads", () => {
       botUid: null,
       task: null,
       workingDir: null,
+      model: null,
+      effort: null,
+      mode: null,
     }
     // What runs is whatever these expressions evaluate to, which the first
     // literal in them does not determine. A second argument object makes
