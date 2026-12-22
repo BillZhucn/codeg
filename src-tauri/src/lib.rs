@@ -1383,6 +1383,7 @@ mod tauri_app {
                     app.manage(computer_service.clone());
 
                     let listener_broker = broker.clone();
+                    let options_broker = broker.clone();
                     let listener = crate::acp::delegation::listener::DelegationListener::new(
                         listener_broker,
                         tokens,
@@ -1443,6 +1444,17 @@ mod tauri_app {
                             std::sync::Arc::new(cm_state.clone_ref()),
                             effective_data_dir.clone(),
                             session_messaging_config.clone(),
+                        ),
+                    ))
+                    .with_agent_options(std::sync::Arc::new(
+                        crate::commands::agent_options_mcp::LiveAgentOptionsAccess::new(
+                            std::sync::Arc::new(db::AppDatabase {
+                                conn: db_conn.clone(),
+                            }),
+                            std::sync::Arc::new(cm_state.clone_ref()),
+                            options_broker,
+                            session_messaging_config.clone(),
+                            effective_data_dir.clone(),
                         ),
                     ));
                     // Bind through the service handle rather than a bare

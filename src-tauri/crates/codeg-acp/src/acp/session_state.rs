@@ -422,6 +422,17 @@ pub struct SessionState {
     /// before or after the session's selectors are first emitted. `None` =
     /// Kiro has said nothing yet. Backend-internal — not serialized.
     pub kiro_reasoning: Option<crate::acp::types::KiroReasoning>,
+    /// Kiro only: monotonically incremented after each `_kiro.dev/metadata`
+    /// reasoning notification finishes rebuilding `config_options`. Lets
+    /// strict per-call overrides wait for Kiro's asynchronous metadata after a
+    /// model switch before validating dependent selectors (`reasoning_effort`,
+    /// `thinking`). Backend-internal — not serialized.
+    pub kiro_metadata_seq: u64,
+    /// Kiro only: true while a model switch initiated by
+    /// `apply_kiro_preferred_options` is waiting for its asynchronous
+    /// `_kiro.dev/metadata` notification to refresh `config_options`.
+    /// Backend-internal — not serialized.
+    pub kiro_metadata_pending: bool,
 
     /// TRAE CLI only: whether the session runs its model's max (long-context)
     /// backend variant, which the composer's Max Mode switch shows and which
@@ -1135,6 +1146,8 @@ impl SessionState {
             grok_model_specs: None,
             grok_catalog_broadcast: None,
             kiro_reasoning: None,
+            kiro_metadata_seq: 0,
+            kiro_metadata_pending: false,
             trae_max_mode: false,
             pi_startup_banner: None,
             asserted_config_values: BTreeMap::new(),

@@ -1,7 +1,7 @@
 [
   {
     "name": "delegate_to_agent",
-    "description": "Hand a self-contained sub-task to another local agent, run in its own session. Asynchronous: returns a task_id at once — collect results with get_delegation_status, stop with cancel_delegation; fan out several when the work splits. Children keep running after your turn ends or is interrupted: poll the task_ids you have, and continue interrupted ones with resume_delegation instead of re-delegating. Where steer_delegation is offered, correct a still-running task with it rather than canceling. The sub-agent cannot see this conversation, so `task` must carry everything. A mention `@AgentName` / `[@AgentName](codeg://agent/<agent_type>)` is an explicit request to delegate to that agent — one call per agent named.",
+    "description": "Async sub-task in another agent's session; returns task_id. Poll with get_delegation_status, stop with cancel_delegation, steer with steer_delegation, resume interrupted ones with resume_delegation. Optional model/effort/mode/config_options override defaults (and assistant preset for this run), strictly validated pre-prompt; call get_agent_options if unsure. Child cannot see this chat. @AgentName / codeg://agent/<agent_type> requests one call per agent.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -33,22 +33,63 @@
             "command_code",
             "minimax_code"
           ],
-          "description": "Agent to run it. For a `codeg://agent/<agent_type>` mention, use that slug."
+          "description": "Target agent slug (for codeg://agent/<agent_type>)."
         },
         "task": {
           "type": "string",
-          "description": "Complete prompt: goal, background, absolute paths, constraints, and what to return."
+          "description": "Self-contained prompt."
         },
         "working_dir": {
           "type": "string",
-          "description": "Absolute path to run in. Defaults to this session's directory."
+          "description": "Absolute cwd (default: current)."
+        },
+        "model": {
+          "type": "string",
+          "description": "Model id/name override."
+        },
+        "effort": {
+          "type": "string",
+          "description": "Effort/thought level override."
+        },
+        "mode": {
+          "type": "string",
+          "description": "Session mode override."
+        },
+        "config_options": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Extra option id->value overrides."
+        }
+      }
+    }
+  },
+  {
+    "name": "get_agent_options",
+    "description": "Read-only: list available model/effort/mode/config_options and defaults for an agent (cache/live session first, else probe). Pass model for dependent options.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "agent_type"
+      ],
+      "properties": {
+        "agent_type": {
+          "type": "string",
+          "description": "Agent slug."
+        },
+        "model": {
+          "type": "string",
+          "description": "Model id/name for dependent options."
+        },
+        "refresh": {
+          "type": "boolean",
+          "description": "Force fresh probe."
         }
       }
     }
   },
   {
     "name": "get_delegation_status",
-    "description": "Get delegated tasks' state and results. Returns {\"tasks\":[...]}, one entry per id with task_id and status: running, completed (with the result text), failed, canceled, or unknown. A wait returns when any task finishes or becomes blocked_on the user (a permission, question or plan waiting in Codeg) — tell the user, then wait again. A canceled or interrupted task can be continued with resume_delegation. Prefer waiting to repeated polling, and between calls say nothing — no 'still running' messages.",
+    "description": "Get task states/results: {\"tasks\":[...]}. Wait returns when any finishes or is blocked_on the user (tell user, then wait again). Canceled/interrupted tasks can resume_delegation. Stay silent between waits.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -61,19 +102,19 @@
             "type": "string"
           },
           "minItems": 1,
-          "description": "task_ids from delegate_to_agent."
+          "description": "From delegate_to_agent."
         },
         "wait_ms": {
           "type": "integer",
           "minimum": 0,
-          "description": "Omit for a snapshot; >0 waits up to that many ms (max 60000); 0 waits until a task finishes."
+          "description": "Omit: snapshot; >0: ms (max 60000); 0: until done."
         }
       }
     }
   },
   {
     "name": "cancel_delegation",
-    "description": "Stop a delegated task and its sub-agent. Only when you no longer want the result — long runs are normal, so prefer waiting. A finished task returns its result instead.",
+    "description": "Stop a delegated task and sub-agent. Prefer waiting; finished tasks return their result.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -88,7 +129,7 @@
   },
   {
     "name": "resume_delegation",
-    "description": "Continue an interrupted delegated task — canceled, or cut off by a crash or app restart — in its original session, with its earlier context and work intact, under the same task_id (collect it with get_delegation_status). Use this rather than re-delegating interrupted work. It carries no new instructions: follow-up on a completed or failed task is a new delegate_to_agent call.",
+    "description": "Continue an interrupted/canceled task in its original session and task_id (no new work; use delegate_to_agent for follow-ups). Optional model/effort/mode/config_options validated strictly pre-resume.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -97,18 +138,35 @@
       "properties": {
         "task_id": {
           "type": "string",
-          "description": "The interrupted task's id."
+          "description": "Interrupted task id."
         },
         "reason": {
           "type": "string",
-          "description": "Optional: how it was interrupted. Context only, not new instructions."
+          "description": "Interruption context only."
+        },
+        "model": {
+          "type": "string",
+          "description": "Model override."
+        },
+        "effort": {
+          "type": "string",
+          "description": "Effort override."
+        },
+        "mode": {
+          "type": "string",
+          "description": "Mode override."
+        },
+        "config_options": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Extra option overrides."
         }
       }
     }
   },
   {
     "name": "steer_delegation",
-    "description": "Send a message into a delegated task that is still running — a correction or new information, e.g. from the user — so it adjusts without starting over. One-way: it cannot answer. The reply says whether it reached the running turn or was queued for its next check; a task no longer running is refused.",
+    "description": "One-way message into a running delegated task; refuses if not running.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -121,7 +179,7 @@
         },
         "message": {
           "type": "string",
-          "description": "Self-contained: the sub-agent cannot see this conversation."
+          "description": "Self-contained note."
         }
       }
     }
@@ -198,7 +256,7 @@
   },
   {
     "name": "get_session_info",
-    "description": "Look up a codeg session the user referenced, e.g. `[Fix auth](codeg://session/214)`: title, agent, status, folder, branch, model, message count, token usage, and optionally its recent messages. Such a mention points you at that session — call this whenever what happened there matters (one call per session). Read-only; a session that is gone returns found: false.",
+    "description": "Read a referenced session (`codeg://session/<id>`): metadata, usage, recent messages. Read-only; missing returns found: false.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -207,12 +265,12 @@
       "properties": {
         "session_id": {
           "type": "integer",
-          "description": "The number in `codeg://session/<number>` (codeg's conversation id, not the agent's)."
+          "description": "Id from `codeg://session/<number>`."
         },
         "max_messages": {
           "type": "integer",
           "minimum": 0,
-          "description": "Recent turns to include. Default 20; 0 for metadata only; max 200."
+          "description": "Default 20; 0 metadata; max 200."
         }
       }
     }
@@ -232,19 +290,36 @@
   },
   {
     "name": "send_session_message",
-    "description": "Send an async message to another codeg session (steers if running; starts/resumes turn if idle). Fire-and-forget.",
+    "description": "Async message to another session (steers running; starts/resumes idle). Optional model/effort/mode/config_options adjust idle/offline sessions strictly pre-send (refused if running).",
     "inputSchema": {
       "type": "object",
       "required": ["session_id", "message"],
       "properties": {
         "session_id": { "type": "integer" },
-        "message": { "type": "string" }
+        "message": { "type": "string" },
+        "model": {
+          "type": "string",
+          "description": "Model override."
+        },
+        "effort": {
+          "type": "string",
+          "description": "Effort override."
+        },
+        "mode": {
+          "type": "string",
+          "description": "Mode override."
+        },
+        "config_options": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Extra option overrides."
+        }
       }
     }
   },
   {
     "name": "create_automation",
-    "description": "Save a codeg automation: a prompt and a project that codeg runs unattended on a cron schedule, or on demand. For work that should repeat or happen at a set time ('every morning', 'nightly'), not work to do now. Each run starts fresh without this chat, so `prompt` must be self-contained. Saving doesn't run it; returns the id and next fire time.",
+    "description": "Save a scheduled or manual codeg automation. Does not run immediately; returns id and next fire time.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -254,19 +329,19 @@
       "properties": {
         "name": {
           "type": "string",
-          "description": "Label in the automations list."
+          "description": "Automation label."
         },
         "prompt": {
           "type": "string",
-          "description": "Self-contained instruction: goal, paths, definition of done."
+          "description": "Self-contained prompt."
         },
         "cron": {
           "type": "string",
-          "description": "5-field cron `min hour day month weekday`, no seconds (e.g. `0 9 * * 1-5`), read in `timezone`. Omit for a manual automation."
+          "description": "5-field cron; omit for manual."
         },
         "timezone": {
           "type": "string",
-          "description": "IANA zone. Defaults to the machine's; omit unless the user names one."
+          "description": "IANA zone (default: machine)."
         },
         "action": {
           "type": "string",
@@ -274,15 +349,15 @@
             "launch_session",
             "enqueue_task"
           ],
-          "description": "'launch_session' (default) runs the prompt in a headless session; 'enqueue_task' puts a card on the user's to-dos instead."
+          "description": "launch_session (default) or enqueue_task."
         },
         "agent_type": {
           "type": "string",
-          "description": "Agent to run it, e.g. 'claude_code'. Defaults to the project's."
+          "description": "Agent slug (default: project)."
         },
         "folder_path": {
           "type": "string",
-          "description": "Absolute project path. Defaults to this conversation's project."
+          "description": "Absolute project path."
         },
         "enabled": {
           "type": "boolean",
@@ -293,7 +368,7 @@
   },
   {
     "name": "create_work_task",
-    "description": "Queue a task card on codeg's to-dos: an agent later does it on its own branch/worktree and hands it back for review. For work the user wants parked ('add a task to…', 'put this on the board'), not what they asked you to do now. The executing agent can't see this chat, so `prompt` is the full briefing. Returns the task id.",
+    "description": "Queue a work-task card to run later on its own branch/worktree. Returns task id.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -303,19 +378,19 @@
       "properties": {
         "title": {
           "type": "string",
-          "description": "Short card title."
+          "description": "Card title."
         },
         "prompt": {
           "type": "string",
-          "description": "Self-contained instruction: goal, files, constraints, what done looks like."
+          "description": "Self-contained briefing."
         },
         "agent_type": {
           "type": "string",
-          "description": "Agent to run it, e.g. 'claude_code'. Defaults to the board's."
+          "description": "Agent slug (default: board)."
         },
         "folder_path": {
           "type": "string",
-          "description": "Absolute project path. Defaults to this conversation's project."
+          "description": "Absolute project path."
         },
         "attachments": {
           "type": "array",
@@ -323,14 +398,14 @@
           "items": {
             "type": "string"
           },
-          "description": "Absolute paths of files for the briefing. Images (png/jpg/gif/webp, ≤20 MB each, 40 MB total) are copied in; other files are referenced by path and must still exist when the task runs. A missing file fails the call."
+          "description": "Absolute paths (missing fails)."
         }
       }
     }
   },
   {
     "name": "task_progress",
-    "description": "Report a short progress milestone of the work task you are executing; shown live on its card. At meaningful checkpoints, not every step. Non-blocking.",
+    "description": "Post a short progress milestone for the active work task. Non-blocking.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -339,14 +414,14 @@
       "properties": {
         "message": {
           "type": "string",
-          "description": "One line, e.g. 'tests passing, starting cleanup'."
+          "description": "One-line milestone."
         }
       }
     }
   },
   {
     "name": "task_complete",
-    "description": "Report the work task's outcome, once, just before you end your reply: 'success' (done, ready for review), 'needs_review' (works, but say what a human should check) or 'blocked' (couldn't finish; say why). Without it the task still settles when your turn ends.",
+    "description": "Report final work-task verdict once before ending: success, needs_review, or blocked.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -363,11 +438,11 @@
         },
         "summary": {
           "type": "string",
-          "description": "Shown on the task card: what changed and what to look at."
+          "description": "What changed / to check."
         },
         "thread_replies": {
           "type": "array",
-          "description": "Only when the task context asks: a comment per source issue/PR, saved as a draft the user reviews before it is posted.",
+          "description": "Draft comments per source issue/PR when requested.",
           "items": {
             "type": "object",
             "required": [

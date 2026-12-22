@@ -155,6 +155,11 @@ pub struct BrokerResumeTaskRequest {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_handle: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::acp::session_options::SessionOptionOverrides::is_empty"
+    )]
+    pub options: crate::acp::session_options::SessionOptionOverrides,
 }
 
 /// Send a message into a running delegated task. Backs the `steer_delegation`
@@ -249,6 +254,23 @@ pub struct BrokerSendSessionMessageRequest {
     pub token: String,
     pub session_id: i32,
     pub message: String,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::acp::session_options::SessionOptionOverrides::is_empty"
+    )]
+    pub options: crate::acp::session_options::SessionOptionOverrides,
+}
+
+/// Inspect available `model`, `effort`, `mode`, and extra config options for
+/// an agent (`get_agent_options` MCP tool).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerAgentOptionsRequest {
+    pub token: String,
+    pub agent_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 /// Report a progress milestone for the work task driving the parent session.
@@ -520,6 +542,8 @@ pub enum BrokerMessage {
     SessionInfo(BrokerSessionRequest),
     ListSessions(BrokerListSessionsRequest),
     SendSessionMessage(BrokerSendSessionMessageRequest),
+    #[serde(rename = "agent_options")]
+    AgentOptions(BrokerAgentOptionsRequest),
     TaskProgress(BrokerTaskProgressRequest),
     TaskComplete(BrokerTaskCompleteRequest),
     ResultSchema(BrokerResultSchemaRequest),
@@ -953,6 +977,15 @@ pub async fn client_send_session_message_round_trip(
     .await
 }
 
+/// Dispatch a `get_agent_options` request and read back the serialized
+/// [`crate::acp::session_options::AgentOptionsOutcome`].
+pub async fn client_agent_options_round_trip(
+    socket_path: &str,
+    req: &BrokerAgentOptionsRequest,
+) -> io::Result<BrokerResponse> {
+    message_round_trip(socket_path, &BrokerMessage::AgentOptions(req.clone())).await
+}
+
 /// Dispatch a `task_progress` report and read back the `{ recorded }` ack.
 pub async fn client_task_progress_round_trip(
     socket_path: &str,
@@ -1334,6 +1367,7 @@ mod tests {
             task_id: "task-1".into(),
             reason: Some("app crashed".into()),
             external_handle: Some("h1".into()),
+            options: Default::default(),
         });
         write_frame(&mut a, &msg).await.unwrap();
         let got: BrokerMessage = read_frame(&mut b).await.unwrap();
@@ -1727,17 +1761,46 @@ mod tests {
             token: "tok-2".into(),
             session_id: 42,
             message: "hello from sibling".into(),
+            options: crate::acp::session_options::SessionOptionOverrides {
+                model: Some("gpt-5.4".into()),
+                effort: Some("high".into()),
+                mode: Some("plan".into()),
+                config_options: Default::default(),
+            },
         });
         let send_json = serde_json::to_value(&send).unwrap();
         assert_eq!(send_json["kind"], "send_session_message");
+        assert_eq!(send_json["options"]["model"], "gpt-5.4");
         let send_decoded: BrokerMessage = serde_json::from_value(send_json).unwrap();
         match send_decoded {
             BrokerMessage::SendSessionMessage(req) => {
                 assert_eq!(req.token, "tok-2");
                 assert_eq!(req.session_id, 42);
                 assert_eq!(req.message, "hello from sibling");
+                assert_eq!(req.options.model.as_deref(), Some("gpt-5.4"));
+                assert_eq!(req.options.effort.as_deref(), Some("high"));
+                assert_eq!(req.options.mode.as_deref(), Some("plan"));
             }
             other => panic!("expected SendSessionMessage, got {other:?}"),
+        }
+
+        let opts = BrokerMessage::AgentOptions(BrokerAgentOptionsRequest {
+            token: "tok-3".into(),
+            agent_type: "codex".into(),
+            model: Some("gpt-5.4".into()),
+            refresh: true,
+        });
+        let opts_json = serde_json::to_value(&opts).unwrap();
+        assert_eq!(opts_json["kind"], "agent_options");
+        let opts_decoded: BrokerMessage = serde_json::from_value(opts_json).unwrap();
+        match opts_decoded {
+            BrokerMessage::AgentOptions(req) => {
+                assert_eq!(req.token, "tok-3");
+                assert_eq!(req.agent_type, "codex");
+                assert_eq!(req.model.as_deref(), Some("gpt-5.4"));
+                assert!(req.refresh);
+            }
+            other => panic!("expected AgentOptions, got {other:?}"),
         }
     }
 }

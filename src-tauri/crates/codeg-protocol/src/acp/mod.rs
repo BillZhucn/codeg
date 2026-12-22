@@ -9,3 +9,4 @@ pub mod delegation;
 pub mod question;
 pub mod session_info;
 pub mod session_messaging;
+pub mod session_options;

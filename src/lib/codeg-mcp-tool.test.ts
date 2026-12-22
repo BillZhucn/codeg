@@ -258,4 +258,32 @@ describe("parseCodegMcpToolCall: list_sessions & send_session_message", () => {
     expect(model.resultText).toBe("Message delivered to session #214.")
     expect(model.status).toBe("ok")
   })
+
+  it("parses get_agent_options and optionSummary overrides", () => {
+    const opts = parseCodegMcpToolCall({
+      tool: "get_agent_options",
+      input: JSON.stringify({ agent_type: "codex", model: "gpt-5.4" }),
+      output: JSON.stringify({
+        content: [{ type: "text", text: "Options for codex" }],
+        isError: false,
+      }),
+      state: "output-available",
+    })
+    expect(opts.detail).toBe("codex")
+    expect(opts.model).toBe("gpt-5.4")
+    expect(opts.resultText).toBe("Options for codex")
+
+    const send = parseCodegMcpToolCall({
+      tool: "send_session_message",
+      input: JSON.stringify({
+        session_id: 214,
+        message: "hi",
+        model: "gpt-5.4",
+        effort: "high",
+        mode: "plan",
+      }),
+      state: "output-available",
+    })
+    expect(send.optionSummary).toBe("gpt-5.4 · high · plan")
+  })
 })

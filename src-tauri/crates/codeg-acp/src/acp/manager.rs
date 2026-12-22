@@ -99,6 +99,36 @@ impl From<AcpError> for SendGateError {
     }
 }
 
+/// Returned when reserving an idle session for per-call option overrides fails.
+#[derive(Debug)]
+pub enum IdleOptionError {
+    Busy,
+    BlockedOnUser,
+    Denied(String),
+    Options(crate::acp::session_options::SessionOptionError),
+    Failed(AcpError),
+}
+
+#[derive(Default)]
+struct OptionRollbackState {
+    scope_prev: Vec<(String, String)>,
+    model_prev: Option<(String, String)>,
+    initial_dependents: Vec<(String, String)>,
+    mutated_non_model: Vec<(String, String)>,
+    mode_prev: Option<String>,
+}
+
+/// Proof that `prompt_lock` is held and session option overrides succeeded on
+/// an idle target connection; consume with
+/// [`ConnectionManager::send_prompt_linked_with_reservation`] or
+/// [`ConnectionManager::rollback_idle_reservation`].
+pub struct IdleOptionReservation {
+    prompt_guard: tokio::sync::OwnedMutexGuard<()>,
+    admission: Option<PromptAdmission>,
+    rollback: OptionRollbackState,
+    pub applied: codeg_protocol::acp::session_options::AppliedSessionOptions,
+}
+
 impl From<SendGateError> for AcpError {
     fn from(error: SendGateError) -> Self {
         match error {
@@ -2499,6 +2529,44 @@ impl ConnectionManager {
         &self,
         db: &AppDatabase,
         conn_id: &str,
+        blocks: Vec<PromptInputBlock>,
+        folder_id: Option<i32>,
+        conversation_id: Option<i32>,
+        delegation: Option<crate::acp::delegation::spawner::DelegationLink>,
+        client_message_id: Option<String>,
+        internal_suffix: Vec<PromptInputBlock>,
+        reply_token: Option<String>,
+        receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
+        rewind: Option<crate::acp::rewind::RewindTarget>,
+        branch_edit: Option<crate::acp::edit_branch::BranchEditTarget>,
+        source: PromptSource,
+        prepared: Option<prompt_admission::PreparedSend>,
+    ) -> Result<PromptSendOutcome, AcpError> {
+        self.send_prompt_linked_full_inner(
+            db,
+            conn_id,
+            blocks,
+            folder_id,
+            conversation_id,
+            delegation,
+            client_message_id,
+            internal_suffix,
+            reply_token,
+            receipt,
+            rewind,
+            branch_edit,
+            source,
+            prepared,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_prompt_linked_full_inner(
+        &self,
+        db: &AppDatabase,
+        conn_id: &str,
         mut blocks: Vec<PromptInputBlock>,
         folder_id: Option<i32>,
         conversation_id: Option<i32>,
@@ -2519,6 +2587,10 @@ impl ConnectionManager {
         // the handle's reservation: consumed once the prompt is enqueued,
         // refused or kept under a fresh handle; put back otherwise.
         prepared: Option<prompt_admission::PreparedSend>,
+        // A `prompt_lock` guard (borrowed so the caller keeps it held across
+        // any failure rollback) and its pre-lock admission already acquired
+        // by `reserve_idle_and_apply_options`.
+        preacquired: Option<(&tokio::sync::OwnedMutexGuard<()>, Option<PromptAdmission>)>,
     ) -> Result<PromptSendOutcome, AcpError> {
         // Reject an empty prompt up front, BEFORE any side effects: linking /
         // creating the conversation row, flipping it to InProgress, or emitting
@@ -2566,33 +2638,41 @@ impl ConnectionManager {
         // before every state change below — the rewind, linking or creating
         // the row, `InProgress`, the display copy. Skipped outright while no
         // extension takes part in it: no input built, no lock, no await.
+        let (has_preacquired, preacquired_adm) = match preacquired {
+            Some((_, adm)) => (true, adm),
+            None => (false, None),
+        };
         let mut reservation: Option<prompt_admission::HandleReservation> = None;
-        let mut admission = match prepared {
-            Some(prepared) => {
-                reservation = prepared.reservation;
-                Some(prepared.admission)
-            }
-            None if prompt_admission::admits_prompts() && source.is_admitted() => {
-                match prompt_admission::admit_prompt(
-                    self,
-                    PromptAdmissionRequest {
-                        conn_id,
-                        kind: PromptKind::Prompt,
-                        source: &source,
-                        blocks: &blocks,
-                        folder_id,
-                        conversation_id,
-                    },
-                )
-                .await?
-                {
-                    AdmissionDecision::Admit(admitted) => Some(admitted),
-                    AdmissionDecision::Deny(denial) => {
-                        return Ok(PromptSendOutcome::Denied(denial));
+        let mut admission = if has_preacquired {
+            preacquired_adm
+        } else {
+            match prepared {
+                Some(prepared) => {
+                    reservation = prepared.reservation;
+                    Some(prepared.admission)
+                }
+                None if prompt_admission::admits_prompts() && source.is_admitted() => {
+                    match prompt_admission::admit_prompt(
+                        self,
+                        PromptAdmissionRequest {
+                            conn_id,
+                            kind: PromptKind::Prompt,
+                            source: &source,
+                            blocks: &blocks,
+                            folder_id,
+                            conversation_id,
+                        },
+                    )
+                    .await?
+                    {
+                        AdmissionDecision::Admit(admitted) => Some(admitted),
+                        AdmissionDecision::Deny(denial) => {
+                            return Ok(PromptSendOutcome::Denied(denial));
+                        }
                     }
                 }
+                None => None,
             }
-            None => None,
         };
 
         // Extensions' `conversation.create.before` (plan §7.6): when this send
@@ -2671,12 +2751,27 @@ impl ConnectionManager {
         // 3): an activation that changed while the chain ran voids its result,
         // and the prompt is admitted again before anything below happens.
         let prompt_lock = self.clone_prompt_lock(conn_id).await?;
-        let _prompt_guard = if admission.is_some() {
+        let _prompt_guard = if has_preacquired {
+            if let Some(admitted) = admission.as_ref() {
+                if !prompt_admission::still_current(admitted) {
+                    return Err(AcpError::protocol(
+                        "the extensions that admit this prompt changed while applying session options; nothing was sent"
+                            .to_string(),
+                    ));
+                }
+                if let Some(state) = self.get_state(conn_id).await {
+                    if prompt_admission::stopped_since_admitted(admitted, &*state.read().await) {
+                        return Ok(PromptSendOutcome::Denied(prompt_admission::stopped_denial()));
+                    }
+                }
+            }
+            None
+        } else if admission.is_some() {
             match self
                 .lock_admitted(conn_id, &prompt_lock, &mut admission)
                 .await?
             {
-                Ok(guard) => guard,
+                Ok(guard) => Some(guard),
                 Err(mut denial) => {
                     // A send by handle hands the person's own draft back with
                     // the refusal (CCR X3-3): its queue row only had the
@@ -2694,7 +2789,7 @@ impl ConnectionManager {
                 }
             }
         } else {
-            prompt_lock.lock_owned().await
+            Some(prompt_lock.lock_owned().await)
         };
         let mut extension_frames = Vec::new();
         if let Some(admitted) = admission.as_ref() {
@@ -5953,6 +6048,1081 @@ impl ConnectionManager {
         snapshot
     }
 
+    /// Wait until `conn_id` finishes publishing its initial selectors
+    /// (`SelectorsReady`). Used before strict per-call option overrides.
+    #[codeg_macros::boxed_async]
+    pub async fn wait_for_selectors_ready(
+        &self,
+        conn_id: &str,
+        timeout: Duration,
+    ) -> Result<(), crate::acp::session_options::SessionOptionError> {
+        use crate::acp::session_options::SessionOptionError;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let state_arc = self.get_state(conn_id).await.ok_or_else(|| {
+                SessionOptionError::exited(format!("connection {conn_id} disappeared before ready"))
+            })?;
+            {
+                let s = state_arc.read().await;
+                if s.selectors_ready {
+                    return Ok(());
+                }
+                if matches!(
+                    s.status,
+                    ConnectionStatus::Disconnected | ConnectionStatus::Error
+                ) {
+                    let detail = s
+                        .last_error
+                        .as_ref()
+                        .map(|e| e.message.clone())
+                        .unwrap_or_else(|| {
+                            "the agent process ended before it published its options".to_string()
+                        });
+                    return Err(SessionOptionError::exited(detail));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(SessionOptionError::timeout(format!(
+                    "the agent did not publish its options within {} seconds",
+                    timeout.as_secs()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Wait briefly for Kiro's asynchronous `_kiro.dev/metadata` notification
+    /// (which rebuilds model-dependent `thinking` / `reasoning_effort`
+    /// selectors) to advance past `after_seq` and clear any pending setup
+    /// refresh.
+    ///
+    /// Returns `Ok(true)` once fresh metadata has been folded into
+    /// `SessionState::config_options`, `Ok(false)` if `timeout` elapses, or
+    /// `Err(SessionOptionError::exited(..))` if the connection disconnects
+    /// while waiting.
+    async fn wait_for_kiro_metadata_after(
+        &self,
+        conn_id: &str,
+        after_seq: u64,
+        wait_pending: bool,
+        timeout: Duration,
+    ) -> Result<bool, crate::acp::session_options::SessionOptionError> {
+        use crate::acp::session_options::SessionOptionError;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let state_arc = self.get_state(conn_id).await.ok_or_else(|| {
+                SessionOptionError::exited(format!(
+                    "connection {conn_id} disappeared while waiting for Kiro metadata"
+                ))
+            })?;
+            {
+                let s = state_arc.read().await;
+                let advanced = s.kiro_metadata_seq != after_seq;
+                let cleared = !wait_pending || !s.kiro_metadata_pending;
+                if advanced && cleared {
+                    return Ok(true);
+                }
+                if matches!(
+                    s.status,
+                    ConnectionStatus::Disconnected | ConnectionStatus::Error
+                ) {
+                    let detail = s
+                        .last_error
+                        .as_ref()
+                        .map(|e| e.message.clone())
+                        .unwrap_or_else(|| {
+                            "the Kiro process ended while refreshing model options".to_string()
+                        });
+                    return Err(SessionOptionError::exited(detail));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Read-only snapshot of an already-ready live connection for `agent_type`,
+    /// avoiding a transient probe spawn when possible. When `wanted_model` is
+    /// specified, only returns a connection whose active model matches it.
+    #[codeg_macros::boxed_async]
+    pub async fn live_options_snapshot(
+        &self,
+        agent_type: AgentType,
+        wanted_model: Option<&str>,
+    ) -> Option<AgentOptionsSnapshot> {
+        use crate::acp::session_options::{
+            find_model_option, resolve_option_value, visible_option_infos,
+        };
+        let states: Vec<Arc<tokio::sync::RwLock<crate::acp::SessionState>>> = {
+            let conns = self.connections.lock().await;
+            conns
+                .values()
+                .filter(|c| c.agent_type == agent_type)
+                .map(|c| Arc::clone(&c.state))
+                .collect()
+        };
+        for state_arc in states {
+            let s = state_arc.read().await;
+            if !s.selectors_ready
+                || matches!(
+                    s.status,
+                    ConnectionStatus::Disconnected | ConnectionStatus::Error
+                )
+            {
+                continue;
+            }
+            let visible_opts = visible_option_infos(
+                &s.env_pinned_config_option_ids,
+                s.config_options.as_deref().unwrap_or(&[]),
+            );
+            let has_modes = s
+                .modes
+                .as_ref()
+                .is_some_and(|m| !m.available_modes.is_empty());
+            if visible_opts.is_empty() && !has_modes {
+                continue;
+            }
+            if let Some(wanted) = wanted_model {
+                let Some(model_opt) = find_model_option(&visible_opts) else {
+                    continue;
+                };
+                let Ok(resolved) = resolve_option_value(model_opt, wanted) else {
+                    continue;
+                };
+                let current = crate::acp::session_options::current_option_value(model_opt);
+                if current != resolved {
+                    continue;
+                }
+            }
+            return Some(AgentOptionsSnapshot {
+                modes: s.modes.clone(),
+                config_options: visible_opts,
+                available_commands: s.available_commands.clone(),
+                prompt_capabilities: s.prompt_capabilities.clone(),
+                unapplied_config_ids: Vec::new(),
+            });
+        }
+        None
+    }
+
+    async fn apply_single_config_override(
+        &self,
+        conn_id: &str,
+        id: String,
+        val: String,
+        label: &str,
+        summary: &str,
+    ) -> Result<bool, crate::acp::session_options::SessionOptionError> {
+        use crate::acp::session_options::{expect_landed, SessionOptionError};
+        const SETTER_TIMEOUT: Duration = Duration::from_secs(15);
+        let outcome = tokio::time::timeout(
+            SETTER_TIMEOUT,
+            self.set_config_option_and_wait(conn_id, id, val.clone()),
+        )
+        .await
+        .map_err(|_| {
+            SessionOptionError::timeout(format!(
+                "{label}: timed out waiting for the agent to confirm {val:?}"
+            ))
+        })?
+        .map_err(|e| {
+            SessionOptionError::failed(format!("{label}: failed to apply {val:?}: {e}"))
+        })?;
+        expect_landed(label, &val, &outcome, summary)
+    }
+
+    async fn rollback_overrides_if_needed(
+        &self,
+        conn_id: &str,
+        rollback_on_error: bool,
+        rollback: &OptionRollbackState,
+    ) {
+        if !rollback_on_error {
+            return;
+        }
+        const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+        // Restore scope options first (dependency order), then model, so
+        // dependent selectors rebuilt by a model switch see the original
+        // parent values before their own initial values are replayed.
+        for (id, val) in &rollback.scope_prev {
+            let _ = tokio::time::timeout(
+                ROLLBACK_TIMEOUT,
+                self.set_config_option_and_wait(conn_id, id.clone(), val.clone()),
+            )
+            .await;
+        }
+        if let Some((model_id, prev)) = &rollback.model_prev {
+            let kiro_seq_before = match self.get_state(conn_id).await {
+                Some(state_arc) => {
+                    let s = state_arc.read().await;
+                    (s.agent_type == AgentType::Kiro).then_some(s.kiro_metadata_seq)
+                }
+                None => None,
+            };
+            let _ = tokio::time::timeout(
+                ROLLBACK_TIMEOUT,
+                self.set_config_option_and_wait(conn_id, model_id.clone(), prev.clone()),
+            )
+            .await;
+            if let Some(seq_before) = kiro_seq_before {
+                let _ = self
+                    .wait_for_kiro_metadata_after(
+                        conn_id,
+                        seq_before,
+                        true,
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            }
+        }
+        if !rollback.scope_prev.is_empty() || rollback.model_prev.is_some() {
+            let current_opts = match self.get_state(conn_id).await {
+                Some(state_arc) => state_arc
+                    .read()
+                    .await
+                    .config_options
+                    .clone()
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            for (id, init_val) in &rollback.initial_dependents {
+                let current_val = current_opts
+                    .iter()
+                    .find(|o| o.id == *id)
+                    .map(crate::acp::session_options::current_option_value);
+                let was_mutated = rollback.mutated_non_model.iter().any(|(m, _)| m == id);
+                if was_mutated || current_val.as_deref() != Some(init_val.as_str()) {
+                    let _ = tokio::time::timeout(
+                        ROLLBACK_TIMEOUT,
+                        self.set_config_option_and_wait(conn_id, id.clone(), init_val.clone()),
+                    )
+                    .await;
+                }
+            }
+            for (id, prev) in rollback.mutated_non_model.iter().rev() {
+                if !rollback.initial_dependents.iter().any(|(i, _)| i == id) {
+                    let _ = tokio::time::timeout(
+                        ROLLBACK_TIMEOUT,
+                        self.set_config_option_and_wait(conn_id, id.clone(), prev.clone()),
+                    )
+                    .await;
+                }
+            }
+        } else {
+            for (id, prev) in rollback.mutated_non_model.iter().rev() {
+                let _ = tokio::time::timeout(
+                    ROLLBACK_TIMEOUT,
+                    self.set_config_option_and_wait(conn_id, id.clone(), prev.clone()),
+                )
+                .await;
+            }
+        }
+        if let Some(prev_mode) = &rollback.mode_prev {
+            let _ = tokio::time::timeout(
+                ROLLBACK_TIMEOUT,
+                self.set_mode_and_wait(conn_id, prev_mode.clone()),
+            )
+            .await;
+        }
+    }
+
+    /// Strictly validate and apply per-call `model` / `effort` / `mode` /
+    /// `config_options` overrides before a prompt is sent.
+    ///
+    /// Order matches dependency chains across ACP agents:
+    ///   1. Scope options listed ahead of `model` (e.g. Goose `provider`)
+    ///   2. `model` (re-reading `SessionState` afterward so model-dependent
+    ///      options such as `effort` / `fast` reflect the new model)
+    ///   3. `effort`
+    ///   4. `mode` (via mode config option when available, else `set_mode`)
+    ///   5. Remaining `config_options`
+    ///
+    /// When `rollback_on_error` is true (reused live connections), a failure
+    /// restores scope/model first and then dependent selectors from the
+    /// pre-change snapshot.
+    #[codeg_macros::boxed_async]
+    pub async fn apply_session_option_overrides(
+        &self,
+        conn_id: &str,
+        overrides: &codeg_protocol::acp::session_options::SessionOptionOverrides,
+        rollback_on_error: bool,
+    ) -> Result<
+        codeg_protocol::acp::session_options::AppliedSessionOptions,
+        crate::acp::session_options::SessionOptionError,
+    > {
+        let (applied, _) = self
+            .apply_session_option_overrides_inner(conn_id, overrides, rollback_on_error)
+            .await?;
+        Ok(applied)
+    }
+
+    async fn apply_session_option_overrides_inner(
+        &self,
+        conn_id: &str,
+        overrides: &codeg_protocol::acp::session_options::SessionOptionOverrides,
+        rollback_on_error: bool,
+    ) -> Result<
+        (
+            codeg_protocol::acp::session_options::AppliedSessionOptions,
+            OptionRollbackState,
+        ),
+        crate::acp::session_options::SessionOptionError,
+    > {
+        use crate::acp::session_options::{
+            current_option_value, expect_landed, extract_model_override, find_effort_option,
+            find_mode_option, find_model_option, format_available_options_summary,
+            model_scope_option_ids, resolve_mode_value, resolve_option_value,
+            resolve_override_with_config_duplicate, snapshot_applied_options,
+            visible_option_infos, SessionOptionError,
+        };
+
+        const SETTER_TIMEOUT: Duration = Duration::from_secs(15);
+
+        if overrides.is_empty() {
+            let state_arc = self.get_state(conn_id).await.ok_or_else(|| {
+                SessionOptionError::exited(format!("connection {conn_id} not found"))
+            })?;
+            let s = state_arc.read().await;
+            return Ok((
+                snapshot_applied_options(
+                    s.modes.as_ref(),
+                    s.config_options.as_deref().unwrap_or(&[]),
+                    Vec::new(),
+                ),
+                OptionRollbackState::default(),
+            ));
+        }
+
+        self.wait_for_selectors_ready(conn_id, Duration::from_secs(60))
+            .await?;
+
+        let state_arc = self.get_state(conn_id).await.ok_or_else(|| {
+            SessionOptionError::exited(format!("connection {conn_id} disappeared"))
+        })?;
+
+        const KIRO_METADATA_WAIT: Duration = Duration::from_secs(5);
+        {
+            let (is_kiro, needs_initial_metadata, init_seq) = {
+                let s = state_arc.read().await;
+                (
+                    s.agent_type == AgentType::Kiro,
+                    s.kiro_metadata_pending
+                        || (s.kiro_metadata_seq == 0 && s.kiro_reasoning.is_none()),
+                    s.kiro_metadata_seq,
+                )
+            };
+            if is_kiro && needs_initial_metadata {
+                let _ = self
+                    .wait_for_kiro_metadata_after(
+                        conn_id,
+                        init_seq,
+                        true,
+                        Duration::from_secs(2),
+                    )
+                    .await?;
+            }
+        }
+
+        let read_state = || async {
+            let s = state_arc.read().await;
+            let raw_opts = s.config_options.clone().unwrap_or_default();
+            let pinned = s.env_pinned_config_option_ids.clone();
+            let visible = visible_option_infos(&pinned, &raw_opts);
+            (s.agent_type, s.modes.clone(), raw_opts, visible, pinned)
+        };
+
+        let (agent_type, init_modes, init_raw_opts, init_visible, init_pinned) = read_state().await;
+        let init_summary =
+            format_available_options_summary(agent_type, init_modes.as_ref(), &init_visible);
+
+        let check_not_pinned = |id: &str| -> Result<(), SessionOptionError> {
+            if crate::acp::connection::config_option_never_replayed(agent_type, &init_pinned, id) {
+                Err(SessionOptionError::pinned(format!(
+                    "option '{id}' is managed by environment/settings and cannot be overridden per call.\n{init_summary}"
+                )))
+            } else {
+                Ok(())
+            }
+        };
+
+        // Partition scope options (listed before `model`, e.g. Goose `provider`).
+        let scope_ids = model_scope_option_ids(&init_raw_opts);
+        let mut scope_plan: Vec<(String, String, String)> = Vec::new();
+        for id in &scope_ids {
+            if let Some(wanted) = overrides.config_options.get(id) {
+                check_not_pinned(id)?;
+                let opt = init_raw_opts.iter().find(|o| o.id == *id).unwrap();
+                let resolved = resolve_option_value(opt, wanted)
+                    .map_err(|msg| SessionOptionError::invalid(format!("{msg}\n{init_summary}")))?;
+                let prev = current_option_value(opt);
+                scope_plan.push((id.clone(), prev, resolved));
+            }
+        }
+
+        // Pre-validate `mode` unconditionally before any mutation (modes do not
+        // hang off `model`, so an invalid mode fails cleanly with zero side effects).
+        if let Some(wanted_mode) = overrides.mode.as_deref() {
+            if let Some(mode_opt) = find_mode_option(&init_raw_opts) {
+                check_not_pinned(&mode_opt.id)?;
+                resolve_override_with_config_duplicate(
+                    mode_opt,
+                    "mode",
+                    wanted_mode,
+                    &overrides.config_options,
+                )
+                .map_err(|msg| SessionOptionError::invalid(format!("{msg}\n{init_summary}")))?;
+            } else if let Some(modes) = init_modes.as_ref() {
+                resolve_mode_value(modes, wanted_mode).map_err(|msg| {
+                    SessionOptionError::invalid(format!("{msg}\n{init_summary}"))
+                })?;
+            } else {
+                return Err(SessionOptionError::invalid(format!(
+                    "{} does not expose session modes.\n{init_summary}",
+                    agent_type.as_wire()
+                )));
+            }
+        }
+
+        // Pre-validate `model` (including `config_options.model` or the
+        // model selector's own id inside `config_options`) before any mutation.
+        let init_model_override = extract_model_override(&init_raw_opts, overrides)
+            .map_err(|msg| SessionOptionError::invalid(format!("{msg}\n{init_summary}")))?;
+        let mut model_planned = false;
+        let mut init_model_cfg_key: Option<String> = None;
+        if let Some((cfg_key, wanted_model)) = init_model_override {
+            init_model_cfg_key = cfg_key;
+            if scope_plan.is_empty() {
+                let model_opt = find_model_option(&init_raw_opts).ok_or_else(|| {
+                    SessionOptionError::invalid(format!(
+                        "{} does not expose a model selector.\n{init_summary}",
+                        agent_type.as_wire()
+                    ))
+                })?;
+                check_not_pinned(&model_opt.id)?;
+                resolve_option_value(model_opt, &wanted_model)
+                    .map_err(|msg| SessionOptionError::invalid(format!("{msg}\n{init_summary}")))?;
+                model_planned = true;
+            } else if let Some(model_opt) = find_model_option(&init_raw_opts) {
+                check_not_pinned(&model_opt.id)?;
+            }
+        }
+
+        let model_changes_dependents = !scope_plan.is_empty() || model_planned;
+
+        // Pre-validate `effort` and remaining `config_options` before sending
+        // any RPC whenever neither scope nor model is being switched.
+        if !model_changes_dependents {
+            if let Some(wanted_effort) = overrides.effort.as_deref() {
+                let effort_opt = find_effort_option(&init_raw_opts).ok_or_else(|| {
+                    SessionOptionError::invalid(format!(
+                        "{} does not expose an effort selector.\n{init_summary}",
+                        agent_type.as_wire()
+                    ))
+                })?;
+                check_not_pinned(&effort_opt.id)?;
+                resolve_override_with_config_duplicate(
+                    effort_opt,
+                    "effort",
+                    wanted_effort,
+                    &overrides.config_options,
+                )
+                .map_err(|msg| SessionOptionError::invalid(format!("{msg}\n{init_summary}")))?;
+            }
+            for (id, wanted) in &overrides.config_options {
+                if init_model_cfg_key.as_deref() == Some(id.as_str()) {
+                    continue;
+                }
+                check_not_pinned(id)?;
+                let opt = init_raw_opts.iter().find(|o| o.id == *id).ok_or_else(|| {
+                    SessionOptionError::invalid(format!(
+                        "{} has no option '{id}'.\n{init_summary}",
+                        agent_type.as_wire()
+                    ))
+                })?;
+                resolve_option_value(opt, wanted)
+                    .map_err(|msg| SessionOptionError::invalid(format!("{msg}\n{init_summary}")))?;
+            }
+        }
+
+        let mut unconfirmed: Vec<String> = Vec::new();
+        let mut handled_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let init_model_prev = find_model_option(&init_raw_opts)
+            .map(|o| (o.id.clone(), current_option_value(o)));
+        let init_model_opt_id = init_model_prev.as_ref().map(|(id, _)| id.as_str());
+        let mut rollback = OptionRollbackState {
+            initial_dependents: init_raw_opts
+                .iter()
+                .filter(|o| {
+                    !scope_ids.iter().any(|sid| sid == &o.id)
+                        && init_model_opt_id != Some(o.id.as_str())
+                })
+                .map(|o| (o.id.clone(), current_option_value(o)))
+                .collect(),
+            ..Default::default()
+        };
+
+        // 1. Scope options (e.g. provider).
+        for (id, prev, resolved) in scope_plan {
+            let (_, _, raw_opts, _, _) = read_state().await;
+            let current = raw_opts
+                .iter()
+                .find(|o| o.id == id)
+                .map(current_option_value);
+            if current.as_deref() != Some(resolved.as_str()) {
+                // Capture the pre-scope model before changing a scoping option
+                // (e.g. Goose `provider`) so rollback restores the original
+                // model after restoring the scope.
+                if rollback.model_prev.is_none() {
+                    rollback.model_prev = init_model_prev.clone();
+                }
+                // Record previous value BEFORE calling the setter so a
+                // rewritten/mismatched response is also included in rollback.
+                rollback.scope_prev.push((id.clone(), prev));
+                let label = format!("config_options.{id}");
+                match self
+                    .apply_single_config_override(conn_id, id.clone(), resolved, &label, &init_summary)
+                    .await
+                {
+                    Ok(true) => {
+                        unconfirmed.push(id.clone());
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
+                        return Err(e);
+                    }
+                }
+            }
+            handled_ids.insert(id);
+        }
+
+        // 2. Model option (including `config_options.model` or selector id).
+        {
+            let (_, modes, raw_opts, visible, pinned) = read_state().await;
+            let summary = format_available_options_summary(agent_type, modes.as_ref(), &visible);
+            let step2_model_override = match extract_model_override(&raw_opts, overrides) {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
+                    return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
+                }
+            };
+            if let Some((cfg_key, wanted_model)) = step2_model_override {
+                let model_opt = match find_model_option(&raw_opts) {
+                    Some(o) => o,
+                    None => {
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
+                        return Err(SessionOptionError::invalid(format!(
+                            "{} does not expose a model selector.\n{summary}",
+                            agent_type.as_wire()
+                        )));
+                    }
+                };
+                if crate::acp::connection::config_option_never_replayed(
+                    agent_type,
+                    &pinned,
+                    &model_opt.id,
+                ) {
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
+                    return Err(SessionOptionError::pinned(format!(
+                        "option '{}' is managed by environment/settings and cannot be overridden per call.\n{summary}",
+                        model_opt.id
+                    )));
+                }
+                let resolved = match resolve_option_value(model_opt, &wanted_model) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
+                        return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
+                    }
+                };
+                let prev = current_option_value(model_opt);
+                handled_ids.insert(model_opt.id.clone());
+                if let Some(k) = cfg_key {
+                    handled_ids.insert(k);
+                }
+                if prev != resolved {
+                    // Record before calling so a rewritten answer rolls back too,
+                    // without overwriting an earlier pre-scope snapshot.
+                    if rollback.model_prev.is_none() {
+                        rollback.model_prev = Some((model_opt.id.clone(), prev));
+                    }
+                    let kiro_before = if agent_type == AgentType::Kiro {
+                        let s = state_arc.read().await;
+                        Some((
+                            s.kiro_metadata_seq,
+                            s.kiro_metadata_seq > 0 || s.kiro_reasoning.is_some(),
+                        ))
+                    } else {
+                        None
+                    };
+                    match self
+                        .apply_single_config_override(
+                            conn_id,
+                            model_opt.id.clone(),
+                            resolved.clone(),
+                            "model",
+                            &summary,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            unconfirmed.push("model".to_string());
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                                .await;
+                            return Err(e);
+                        }
+                    }
+                    // Kiro's `set_kiro_config_option` for `model` returns
+                    // `Accepted` immediately; dependent reasoning selectors
+                    // (`thinking`, `reasoning_effort`) are rebuilt later when
+                    // `_kiro.dev/metadata` arrives. Wait for that refresh
+                    // before validating dependent overrides.
+                    if let Some((seq_before, had_metadata)) = kiro_before {
+                        let has_dependent_overrides = overrides.effort.is_some()
+                            || overrides
+                                .config_options
+                                .keys()
+                                .any(|k| !handled_ids.contains(k));
+                        let wait_budget = if has_dependent_overrides {
+                            KIRO_METADATA_WAIT
+                        } else {
+                            Duration::from_secs(1)
+                        };
+                        match self
+                            .wait_for_kiro_metadata_after(conn_id, seq_before, true, wait_budget)
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) if has_dependent_overrides && had_metadata => {
+                                self.rollback_overrides_if_needed(
+                                    conn_id,
+                                    rollback_on_error,
+                                    &rollback,
+                                )
+                                .await;
+                                return Err(SessionOptionError::timeout(format!(
+                                    "model: timed out waiting for Kiro to refresh model-dependent options after switching to {resolved:?}"
+                                )));
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                self.rollback_overrides_if_needed(
+                                    conn_id,
+                                    rollback_on_error,
+                                    &rollback,
+                                )
+                                .await;
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Effort option (re-read after any model switch).
+        if let Some(wanted_effort) = overrides.effort.as_deref() {
+            let (_, modes, raw_opts, visible, pinned) = read_state().await;
+            let summary = format_available_options_summary(agent_type, modes.as_ref(), &visible);
+            let effort_opt = match find_effort_option(&raw_opts) {
+                Some(o) => o,
+                None => {
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
+                    return Err(SessionOptionError::invalid(format!(
+                        "{} does not expose an effort selector.\n{summary}",
+                        agent_type.as_wire()
+                    )));
+                }
+            };
+            if crate::acp::connection::config_option_never_replayed(
+                agent_type,
+                &pinned,
+                &effort_opt.id,
+            ) {
+                self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                    .await;
+                return Err(SessionOptionError::pinned(format!(
+                    "option '{}' is managed by environment/settings and cannot be overridden per call.\n{summary}",
+                    effort_opt.id
+                )));
+            }
+            let resolved = match resolve_override_with_config_duplicate(
+                effort_opt,
+                "effort",
+                wanted_effort,
+                &overrides.config_options,
+            ) {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
+                    return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
+                }
+            };
+            let prev = current_option_value(effort_opt);
+            if prev != resolved {
+                rollback.mutated_non_model.push((effort_opt.id.clone(), prev));
+                match self
+                    .apply_single_config_override(
+                        conn_id,
+                        effort_opt.id.clone(),
+                        resolved,
+                        "effort",
+                        &summary,
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        unconfirmed.push("effort".to_string());
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
+                        return Err(e);
+                    }
+                }
+            }
+            handled_ids.insert(effort_opt.id.clone());
+        }
+
+        // 4. Mode option.
+        if let Some(wanted_mode) = overrides.mode.as_deref() {
+            let (_, modes, raw_opts, visible, pinned) = read_state().await;
+            let summary = format_available_options_summary(agent_type, modes.as_ref(), &visible);
+            if let Some(mode_opt) = find_mode_option(&raw_opts) {
+                if crate::acp::connection::config_option_never_replayed(
+                    agent_type,
+                    &pinned,
+                    &mode_opt.id,
+                ) {
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
+                    return Err(SessionOptionError::pinned(format!(
+                        "option '{}' is managed by environment/settings and cannot be overridden per call.\n{summary}",
+                        mode_opt.id
+                    )));
+                }
+                let resolved = match resolve_override_with_config_duplicate(
+                    mode_opt,
+                    "mode",
+                    wanted_mode,
+                    &overrides.config_options,
+                ) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
+                        return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
+                    }
+                };
+                let prev = current_option_value(mode_opt);
+                if prev != resolved {
+                    rollback.mutated_non_model.push((mode_opt.id.clone(), prev));
+                    match self
+                        .apply_single_config_override(
+                            conn_id,
+                            mode_opt.id.clone(),
+                            resolved,
+                            "mode",
+                            &summary,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            unconfirmed.push("mode".to_string());
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                                .await;
+                            return Err(e);
+                        }
+                    }
+                }
+                handled_ids.insert(mode_opt.id.clone());
+            } else if let Some(mode_state) = modes.as_ref() {
+                let resolved = match resolve_mode_value(mode_state, wanted_mode) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
+                        return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
+                    }
+                };
+                if mode_state.current_mode_id != resolved {
+                    rollback.mode_prev = Some(mode_state.current_mode_id.clone());
+                    let outcome = match tokio::time::timeout(
+                        SETTER_TIMEOUT,
+                        self.set_mode_and_wait(conn_id, resolved.clone()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(o)) => o,
+                        Ok(Err(e)) => {
+                            self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                                .await;
+                            return Err(SessionOptionError::failed(format!(
+                                "mode: failed to apply {resolved:?}: {e}"
+                            )));
+                        }
+                        Err(_) => {
+                            self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                                .await;
+                            return Err(SessionOptionError::timeout(format!(
+                                "mode: timed out waiting for the agent to confirm {resolved:?}"
+                            )));
+                        }
+                    };
+                    match expect_landed("mode", &resolved, &outcome, &summary) {
+                        Ok(true) => {
+                            unconfirmed.push("mode".to_string());
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                                .await;
+                            return Err(e);
+                        }
+                    }
+                }
+            } else {
+                self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                    .await;
+                return Err(SessionOptionError::invalid(format!(
+                    "{} does not expose session modes.\n{summary}",
+                    agent_type.as_wire()
+                )));
+            }
+        }
+
+        // 5. Remaining config_options.
+        for (id, wanted) in &overrides.config_options {
+            if handled_ids.contains(id) {
+                continue;
+            }
+            let (_, modes, raw_opts, visible, pinned) = read_state().await;
+            let summary = format_available_options_summary(agent_type, modes.as_ref(), &visible);
+            if crate::acp::connection::config_option_never_replayed(agent_type, &pinned, id) {
+                self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                    .await;
+                return Err(SessionOptionError::pinned(format!(
+                    "option '{id}' is managed by environment/settings and cannot be overridden per call.\n{summary}"
+                )));
+            }
+            let opt = match raw_opts.iter().find(|o| o.id == *id) {
+                Some(o) => o,
+                None => {
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
+                    return Err(SessionOptionError::invalid(format!(
+                        "{} has no option '{id}'.\n{summary}",
+                        agent_type.as_wire()
+                    )));
+                }
+            };
+            let resolved = match resolve_option_value(opt, wanted) {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
+                    return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
+                }
+            };
+            let prev = current_option_value(opt);
+            if prev != resolved {
+                rollback.mutated_non_model.push((id.clone(), prev));
+                let label = format!("config_options.{id}");
+                match self
+                    .apply_single_config_override(conn_id, id.clone(), resolved, &label, &summary)
+                    .await
+                {
+                    Ok(true) => {
+                        unconfirmed.push(id.clone());
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        let (_, final_modes, _, final_visible, _) = read_state().await;
+        Ok((
+            snapshot_applied_options(final_modes.as_ref(), &final_visible, unconfirmed),
+            rollback,
+        ))
+    }
+
+    /// Run `prompt_admission` (outside `prompt_lock`), acquire `prompt_lock`,
+    /// verify the target connection is still idle, and apply `overrides` with
+    /// best-effort rollback while keeping `prompt_lock` held so no competing
+    /// send can start a turn before the caller enqueues its prompt via
+    /// [`Self::send_prompt_linked_with_reservation`].
+    #[allow(clippy::too_many_arguments)]
+    #[codeg_macros::boxed_async]
+    pub async fn reserve_idle_and_apply_options(
+        &self,
+        conn_id: &str,
+        blocks: &[PromptInputBlock],
+        folder_id: i32,
+        conversation_id: i32,
+        source: &PromptSource,
+        overrides: &codeg_protocol::acp::session_options::SessionOptionOverrides,
+    ) -> Result<IdleOptionReservation, IdleOptionError> {
+        let mut admitted_blocks = blocks.to_vec();
+        strip_route_separator_from_prompt(&mut admitted_blocks);
+        let mut admission = if prompt_admission::admits_prompts() && source.is_admitted() {
+            match prompt_admission::admit_prompt(
+                self,
+                PromptAdmissionRequest {
+                    conn_id,
+                    kind: PromptKind::Prompt,
+                    source,
+                    blocks: &admitted_blocks,
+                    folder_id: Some(folder_id),
+                    conversation_id: Some(conversation_id),
+                },
+            )
+            .await
+            {
+                Ok(AdmissionDecision::Admit(admitted)) => Some(admitted),
+                Ok(AdmissionDecision::Deny(denial)) => {
+                    return Err(IdleOptionError::Denied(denial.reason));
+                }
+                Err(err) => return Err(IdleOptionError::Failed(err.into())),
+            }
+        } else {
+            None
+        };
+
+        let prompt_lock = self
+            .clone_prompt_lock(conn_id)
+            .await
+            .map_err(IdleOptionError::Failed)?;
+        let prompt_guard = if admission.is_some() {
+            match self
+                .lock_admitted(conn_id, &prompt_lock, &mut admission)
+                .await
+                .map_err(IdleOptionError::Failed)?
+            {
+                Ok(guard) => guard,
+                Err(denial) => return Err(IdleOptionError::Denied(denial.reason)),
+            }
+        } else {
+            prompt_lock.lock_owned().await
+        };
+
+        let state_arc = self
+            .get_state(conn_id)
+            .await
+            .ok_or_else(|| IdleOptionError::Failed(AcpError::ConnectionNotFound(conn_id.into())))?;
+        {
+            let s = state_arc.read().await;
+            if s.pending_permission.is_some()
+                || s.pending_question.is_some()
+                || s.pending_plan_approval.is_some()
+            {
+                return Err(IdleOptionError::BlockedOnUser);
+            }
+            if s.turn_in_flight
+                || matches!(s.status, ConnectionStatus::Prompting)
+                || crate::acp::rewind::hold_blocks(s.rewind_hold.as_ref(), None)
+            {
+                return Err(IdleOptionError::Busy);
+            }
+        }
+
+        let (applied, rollback) = self
+            .apply_session_option_overrides_inner(conn_id, overrides, true)
+            .await
+            .map_err(IdleOptionError::Options)?;
+        Ok(IdleOptionReservation {
+            prompt_guard,
+            admission,
+            rollback,
+            applied,
+        })
+    }
+
+    /// Best-effort rollback of an unused [`IdleOptionReservation`] while
+    /// keeping `prompt_lock` held until restoration completes.
+    #[codeg_macros::boxed_async]
+    pub async fn rollback_idle_reservation(
+        &self,
+        conn_id: &str,
+        reservation: IdleOptionReservation,
+    ) {
+        self.rollback_overrides_if_needed(conn_id, true, &reservation.rollback)
+            .await;
+    }
+
+    /// Consume an [`IdleOptionReservation`] and enqueue a linked prompt while
+    /// keeping `prompt_lock` held continuously since option overrides finished.
+    /// Rolls back the applied overrides best-effort while still holding
+    /// `prompt_lock` if nothing is enqueued.
+    #[allow(clippy::too_many_arguments)]
+    #[codeg_macros::boxed_async]
+    pub async fn send_prompt_linked_with_reservation(
+        &self,
+        db: &AppDatabase,
+        conn_id: &str,
+        reservation: IdleOptionReservation,
+        blocks: Vec<PromptInputBlock>,
+        folder_id: i32,
+        conversation_id: i32,
+        internal_suffix: Vec<PromptInputBlock>,
+        source: PromptSource,
+    ) -> Result<PromptSendOutcome, AcpError> {
+        let IdleOptionReservation {
+            prompt_guard,
+            admission,
+            rollback,
+            ..
+        } = reservation;
+        let result = self
+            .send_prompt_linked_full_inner(
+                db,
+                conn_id,
+                blocks,
+                Some(folder_id),
+                Some(conversation_id),
+                None,
+                None,
+                internal_suffix,
+                None,
+                None,
+                None,
+                None,
+                source,
+                None,
+                Some((&prompt_guard, admission)),
+            )
+            .await;
+        if matches!(&result, Err(_) | Ok(PromptSendOutcome::Denied(_))) {
+            // Keep `prompt_guard` locked until failure rollback completes.
+            self.rollback_overrides_if_needed(conn_id, true, &rollback)
+                .await;
+        }
+        drop(prompt_guard);
+        result
+    }
+
     /// Poll a connection's `SessionState` until the agent signals it has
     /// finished publishing its initial selectors (`SelectorsReady`), then
     /// give a small grace window for any tightly-following follow-up updates
@@ -8657,6 +9827,117 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
             .and_then(PromptSendOutcome::into_result)
             .map(|_| ())
             .map_err(|e| SpawnerError::Send(e.to_string()))
+    }
+
+    async fn apply_option_overrides(
+        &self,
+        conn_id: &str,
+        overrides: &codeg_protocol::acp::session_options::SessionOptionOverrides,
+        rollback_on_error: bool,
+    ) -> Result<
+        codeg_protocol::acp::session_options::AppliedSessionOptions,
+        crate::acp::delegation::spawner::SpawnerError,
+    > {
+        use crate::acp::delegation::spawner::SpawnerError;
+        self.manager
+            .apply_session_option_overrides(conn_id, overrides, rollback_on_error)
+            .await
+            .map_err(|e| match e.code {
+                "invalid_options" | "option_pinned" => SpawnerError::InvalidOptions(e.message),
+                _ => SpawnerError::Spawn(e.message),
+            })
+    }
+
+    async fn reserve_resume_options(
+        &self,
+        conn_id: &str,
+        prompt: &str,
+        folder_id: i32,
+        child_conversation_id: i32,
+        overrides: &codeg_protocol::acp::session_options::SessionOptionOverrides,
+    ) -> Result<
+        crate::acp::delegation::spawner::ResumeOptionReservation,
+        crate::acp::delegation::spawner::SpawnerError,
+    > {
+        use crate::acp::delegation::spawner::{ResumeOptionReservation, SpawnerError};
+        let blocks = [PromptInputBlock::Text {
+            text: prompt.to_string(),
+        }];
+        let inner = self
+            .manager
+            .reserve_idle_and_apply_options(
+                conn_id,
+                &blocks,
+                folder_id,
+                child_conversation_id,
+                &PromptSource::delegation(),
+                overrides,
+            )
+            .await
+            .map_err(|err| match err {
+                IdleOptionError::Options(e)
+                    if matches!(e.code, "invalid_options" | "option_pinned") =>
+                {
+                    SpawnerError::InvalidOptions(e.message)
+                }
+                IdleOptionError::Options(e) => SpawnerError::Spawn(e.message),
+                IdleOptionError::Busy => {
+                    SpawnerError::Busy("the child session is busy with another turn".into())
+                }
+                IdleOptionError::BlockedOnUser => {
+                    SpawnerError::Busy("the child session is waiting on user input".into())
+                }
+                IdleOptionError::Denied(reason) => SpawnerError::Send(reason),
+                IdleOptionError::Failed(e) => SpawnerError::Spawn(e.to_string()),
+            })?;
+        Ok(ResumeOptionReservation {
+            applied: inner.applied.clone(),
+            inner: Some(inner),
+        })
+    }
+
+    async fn send_resume_prompt_with_reservation(
+        &self,
+        conn_id: &str,
+        reservation: crate::acp::delegation::spawner::ResumeOptionReservation,
+        prompt: String,
+        folder_id: i32,
+        child_conversation_id: i32,
+        brief: Option<String>,
+    ) -> Result<(), crate::acp::delegation::spawner::SpawnerError> {
+        use crate::acp::delegation::spawner::SpawnerError;
+        match reservation.inner {
+            Some(inner) => self
+                .manager
+                .send_prompt_linked_with_reservation(
+                    &self.db,
+                    conn_id,
+                    inner,
+                    vec![PromptInputBlock::Text { text: prompt }],
+                    folder_id,
+                    child_conversation_id,
+                    brief_suffix(brief),
+                    PromptSource::delegation(),
+                )
+                .await
+                .and_then(PromptSendOutcome::into_result)
+                .map(|_| ())
+                .map_err(|e| SpawnerError::Send(e.to_string())),
+            None => {
+                self.send_resume_prompt(conn_id, prompt, folder_id, child_conversation_id, brief)
+                    .await
+            }
+        }
+    }
+
+    async fn rollback_resume_reservation(
+        &self,
+        conn_id: &str,
+        reservation: crate::acp::delegation::spawner::ResumeOptionReservation,
+    ) {
+        if let Some(inner) = reservation.inner {
+            self.manager.rollback_idle_reservation(conn_id, inner).await;
+        }
     }
 
     async fn has_live_connection_for_conversation(&self, conversation_id: i32) -> bool {
@@ -14081,6 +15362,291 @@ mod tests {
         assert!(
             matches!(err, AcpError::ConnectionNotFound(_)),
             "expected ConnectionNotFound, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kiro_model_switch_waits_for_delayed_metadata_before_applying_effort() {
+        let mgr = ConnectionManager::new();
+        let mut rx = mgr
+            .insert_test_connection_live(
+                "kiro-delayed-1",
+                crate::models::agent::AgentType::Kiro,
+                None,
+                EventEmitter::Noop,
+            )
+            .await;
+
+        let model_opt = |current: &str| SessionConfigOptionInfo {
+            id: "model".into(),
+            name: "Model".into(),
+            description: None,
+            category: Some("model".into()),
+            kind: SessionConfigKindInfo::Select(SessionConfigSelectInfo {
+                current_value: current.into(),
+                options: vec![
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "auto".into(),
+                        name: "Auto".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "claude-opus-5.5".into(),
+                        name: "Claude Opus 5.5".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                ],
+                groups: vec![],
+            }),
+            recommended_value: None,
+        };
+        let effort_opt = |current: &str| SessionConfigOptionInfo {
+            id: "reasoning_effort".into(),
+            name: "Reasoning effort".into(),
+            description: None,
+            category: Some("thought_level".into()),
+            kind: SessionConfigKindInfo::Select(SessionConfigSelectInfo {
+                current_value: current.into(),
+                options: vec![
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "low".into(),
+                        name: "low".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "high".into(),
+                        name: "high".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                ],
+                groups: vec![],
+            }),
+            recommended_value: None,
+        };
+
+        let state = mgr.get_state("kiro-delayed-1").await.expect("state");
+        {
+            let mut s = state.write().await;
+            s.selectors_ready = true;
+            s.kiro_reasoning = Some(crate::acp::types::KiroReasoning::default());
+            s.kiro_metadata_seq = 1;
+            s.config_options = Some(vec![model_opt("auto")]);
+        }
+
+        let state_for_stub = Arc::clone(&state);
+        let stub = tokio::spawn(async move {
+            match rx.recv().await.expect("model set command") {
+                crate::acp::connection::ConnectionCommand::SetConfigOption {
+                    config_id,
+                    value_id,
+                    reply,
+                } => {
+                    assert_eq!(config_id, "model");
+                    assert_eq!(value_id, "claude-opus-5.5");
+                    state_for_stub.write().await.config_options =
+                        Some(vec![model_opt("claude-opus-5.5")]);
+                    let _ = reply
+                        .expect("reply")
+                        .send(Ok(crate::acp::connection::SetterOutcome::Accepted));
+
+                    let delayed_state = Arc::clone(&state_for_stub);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let mut s = delayed_state.write().await;
+                        s.kiro_reasoning = Some(crate::acp::types::KiroReasoning {
+                            levels: vec!["low".into(), "high".into()],
+                            current: None,
+                            thinking_toggleable: false,
+                            thinking: None,
+                        });
+                        s.config_options = Some(vec![
+                            model_opt("claude-opus-5.5"),
+                            effort_opt("default"),
+                        ]);
+                        s.kiro_metadata_pending = false;
+                        s.kiro_metadata_seq = s.kiro_metadata_seq.wrapping_add(1);
+                    });
+                }
+                _ => panic!("expected model SetConfigOption"),
+            }
+
+            match rx.recv().await.expect("effort set command") {
+                crate::acp::connection::ConnectionCommand::SetConfigOption {
+                    config_id,
+                    value_id,
+                    reply,
+                } => {
+                    assert_eq!(config_id, "reasoning_effort");
+                    assert_eq!(value_id, "high");
+                    state_for_stub.write().await.config_options = Some(vec![
+                        model_opt("claude-opus-5.5"),
+                        effort_opt("high"),
+                    ]);
+                    let _ = reply
+                        .expect("reply")
+                        .send(Ok(crate::acp::connection::SetterOutcome::Accepted));
+                }
+                _ => panic!("expected reasoning_effort SetConfigOption"),
+            }
+        });
+
+        let applied = mgr
+            .apply_session_option_overrides(
+                "kiro-delayed-1",
+                &codeg_protocol::acp::session_options::SessionOptionOverrides {
+                    model: Some("claude-opus-5.5".into()),
+                    effort: Some("high".into()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .expect("waits for delayed Kiro metadata before validating effort");
+        stub.await.expect("stub finished");
+
+        assert_eq!(applied.model.as_deref(), Some("claude-opus-5.5"));
+        assert_eq!(applied.effort.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn conflicting_effort_and_config_option_rejects_and_rolls_back_model() {
+        let mgr = ConnectionManager::new();
+        let mut rx = mgr
+            .insert_test_connection_live(
+                "codex-conflict-1",
+                crate::models::agent::AgentType::Codex,
+                None,
+                EventEmitter::Noop,
+            )
+            .await;
+
+        let model_opt = |current: &str| SessionConfigOptionInfo {
+            id: "model".into(),
+            name: "Model".into(),
+            description: None,
+            category: Some("model".into()),
+            kind: SessionConfigKindInfo::Select(SessionConfigSelectInfo {
+                current_value: current.into(),
+                options: vec![
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "m1".into(),
+                        name: "M1".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "m2".into(),
+                        name: "M2".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                ],
+                groups: vec![],
+            }),
+            recommended_value: None,
+        };
+        let effort_opt = |current: &str| SessionConfigOptionInfo {
+            id: "reasoning_effort".into(),
+            name: "Reasoning effort".into(),
+            description: None,
+            category: Some("thought_level".into()),
+            kind: SessionConfigKindInfo::Select(SessionConfigSelectInfo {
+                current_value: current.into(),
+                options: vec![
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "low".into(),
+                        name: "Low".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "high".into(),
+                        name: "High".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                ],
+                groups: vec![],
+            }),
+            recommended_value: None,
+        };
+
+        let state = mgr.get_state("codex-conflict-1").await.expect("state");
+        {
+            let mut s = state.write().await;
+            s.selectors_ready = true;
+            s.config_options = Some(vec![model_opt("m1"), effort_opt("low")]);
+        }
+
+        let state_for_stub = Arc::clone(&state);
+        let stub = tokio::spawn(async move {
+            match rx.recv().await.expect("model set command") {
+                crate::acp::connection::ConnectionCommand::SetConfigOption {
+                    config_id,
+                    value_id,
+                    reply,
+                } => {
+                    assert_eq!(config_id, "model");
+                    assert_eq!(value_id, "m2");
+                    state_for_stub.write().await.config_options =
+                        Some(vec![model_opt("m2"), effort_opt("low")]);
+                    let _ = reply.expect("reply").send(Ok(
+                        crate::acp::connection::SetterOutcome::Confirmed {
+                            current: "m2".into(),
+                        },
+                    ));
+                }
+                _ => panic!("expected model SetConfigOption"),
+            }
+            match rx.recv().await.expect("model rollback command") {
+                crate::acp::connection::ConnectionCommand::SetConfigOption {
+                    config_id,
+                    value_id,
+                    reply,
+                } => {
+                    assert_eq!(config_id, "model");
+                    assert_eq!(value_id, "m1");
+                    state_for_stub.write().await.config_options =
+                        Some(vec![model_opt("m1"), effort_opt("low")]);
+                    let _ = reply.expect("reply").send(Ok(
+                        crate::acp::connection::SetterOutcome::Confirmed {
+                            current: "m1".into(),
+                        },
+                    ));
+                }
+                _ => panic!("expected model rollback SetConfigOption"),
+            }
+            rx
+        });
+
+        let err = mgr
+            .apply_session_option_overrides(
+                "codex-conflict-1",
+                &codeg_protocol::acp::session_options::SessionOptionOverrides {
+                    model: Some("m2".into()),
+                    effort: Some("high".into()),
+                    config_options: BTreeMap::from([("reasoning_effort".into(), "low".into())]),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .expect_err("conflicting effort overrides must be rejected");
+        let mut rx = stub.await.expect("stub finished");
+
+        assert_eq!(err.code, "invalid_options");
+        assert!(
+            err.message.contains("conflicting effort overrides"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "no effort or extra command should be enqueued"
         );
     }
 

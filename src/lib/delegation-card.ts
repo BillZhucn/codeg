@@ -41,6 +41,9 @@ export type ParsedInput = {
   botUid: string | null
   task: string | null
   workingDir: string | null
+  model: string | null
+  effort: string | null
+  mode: string | null
 }
 
 /** Largest assistant id: the backend keeps them in a 32-bit integer. */
@@ -192,6 +195,9 @@ const EMPTY_PARSED_INPUT: ParsedInput = {
   botUid: null,
   task: null,
   workingDir: null,
+  model: null,
+  effort: null,
+  mode: null,
 }
 
 // Wrapper keys that hosts use to nest the actual tool arguments. JSON-RPC
@@ -1038,6 +1044,9 @@ function parseCodeModeInput(parsed: unknown): ParsedInput | null {
       botAt !== null ? coerceBotUid(objectStringValue(code, botAt)) : null,
     task: taskAt !== null ? objectTaskValue(code, taskAt) : null,
     workingDir: workingAt !== null ? objectStringValue(code, workingAt) : null,
+    model: null,
+    effort: null,
+    mode: null,
   }
 }
 
@@ -1156,12 +1165,17 @@ export function parseInput(raw: string | null | undefined): ParsedInput {
   // (`delegation_target_from_args`) — even one that cannot be read, which
   // the backend refuses: never drawn as whoever the others name.
   const namesBot = obj.bot !== undefined && obj.bot !== null
+  const nonEmptyString = (value: unknown): string | null =>
+    typeof value === "string" && value.trim() ? value.trim() : null
   return {
     agentType: namesBot ? null : coerceAgentType(obj.agent_type),
     assistantId: namesBot ? null : coerceAssistantId(obj.assistant_id),
     botUid: coerceBotUid(obj.bot),
     task: typeof obj.task === "string" ? obj.task : null,
     workingDir: typeof obj.working_dir === "string" ? obj.working_dir : null,
+    model: nonEmptyString(obj.model),
+    effort: nonEmptyString(obj.effort),
+    mode: nonEmptyString(obj.mode),
   }
 }
 
@@ -1180,12 +1194,19 @@ export function parseInput(raw: string | null | undefined): ParsedInput {
  * "outcome" — is what stops the card from painting the ack as the result and
  * from prematurely flipping the status badge to "ok".
  */
+export type AppliedOptionsSummary = {
+  model?: string | null
+  effort?: string | null
+  mode?: string | null
+}
+
 export type ParsedToolOutput =
   | ({
       kind: "ack"
       childConversationId: number | null
       agentType?: AgentType | null
       errorCode?: string | null
+      appliedOptions?: AppliedOptionsSummary | null
     } & ReportedAssistant)
   | ({
       kind: "outcome"
@@ -1194,6 +1215,7 @@ export type ParsedToolOutput =
       childConversationId: number | null
       agentType?: AgentType | null
       errorCode?: string | null
+      appliedOptions?: AppliedOptionsSummary | null
     } & ReportedAssistant)
 
 /** The assistant a broker report names (`DelegationTaskReport.assistant_id` /
@@ -1363,6 +1385,21 @@ function interpretReport(
   // `not_resumable` with the task's real status, so the code is the only thing
   // that distinguishes it from the report of a genuine resume. See
   // `isRefusedResume`.
+  const rawApplied = obj.applied_options
+  const appliedOptions: AppliedOptionsSummary | null =
+    rawApplied && typeof rawApplied === "object" && !Array.isArray(rawApplied)
+      ? (() => {
+          const rec = rawApplied as Record<string, unknown>
+          const clean = (v: unknown) =>
+            typeof v === "string" && v.trim() ? v.trim() : null
+          const out: AppliedOptionsSummary = {
+            model: clean(rec.model),
+            effort: clean(rec.effort),
+            mode: clean(rec.mode),
+          }
+          return out.model || out.effort || out.mode ? out : null
+        })()
+      : null
   const errorCode = typeof obj.error_code === "string" ? obj.error_code : null
   const status = typeof obj.status === "string" ? obj.status : null
   if (status) {
@@ -1375,6 +1412,7 @@ function interpretReport(
           childConversationId,
           agentType,
           errorCode,
+          appliedOptions,
           ...assistant,
         }
       case "completed":
@@ -1385,6 +1423,7 @@ function interpretReport(
           childConversationId,
           agentType,
           errorCode,
+          appliedOptions,
           ...assistant,
         }
       case "failed":
@@ -1398,6 +1437,7 @@ function interpretReport(
           childConversationId,
           agentType,
           errorCode,
+          appliedOptions,
           ...assistant,
         }
       }
@@ -1407,6 +1447,7 @@ function interpretReport(
           childConversationId,
           agentType,
           errorCode,
+          appliedOptions,
           ...assistant,
         }
     }

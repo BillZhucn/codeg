@@ -55,6 +55,7 @@ describe("isAgentLikeToolName", () => {
     // Each owns a CodegMcpToolCard.
     for (const tool of [
       "get_session_info",
+      "get_agent_options",
       "list_sessions",
       "send_session_message",
       "task_progress",

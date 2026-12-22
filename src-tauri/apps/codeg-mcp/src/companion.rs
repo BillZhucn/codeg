@@ -51,7 +51,7 @@ use codeg_protocol::acp::chat_authoring::{
 };
 use codeg_protocol::acp::delegation::assistants::{roster_for_schema, AssistantRosterEntry};
 use codeg_protocol::acp::delegation::transport::{
-    client_ask_round_trip, client_browser_act_round_trip, client_browser_capture_round_trip,
+    client_ask_round_trip, client_agent_options_round_trip, client_browser_act_round_trip, client_browser_capture_round_trip,
     client_browser_console_round_trip, client_browser_eval_round_trip,
     client_browser_snapshot_round_trip, client_browser_tab_op_round_trip,
     client_browser_tabs_round_trip, client_cancel, client_cancel_task_round_trip,
@@ -74,7 +74,7 @@ use codeg_protocol::acp::delegation::transport::{
     BrokerComputerCaptureRequest, BrokerComputerClipboardRequest, BrokerComputerLaunchRequest,
     BrokerComputerSnapshotRequest, BrokerComputerVerifyRequest, BrokerComputerWindowsRequest,
     BrokerCreateAutomationRequest, BrokerCreateWorkTaskRequest, BrokerFeedbackRequest,
-    BrokerListAssistantsRequest, BrokerListSessionsRequest, BrokerRequest, BrokerResponse,
+    BrokerAgentOptionsRequest, BrokerListAssistantsRequest, BrokerListSessionsRequest, BrokerRequest, BrokerResponse,
     BrokerResultSchemaRequest, BrokerResumeTaskRequest, BrokerSendSessionMessageRequest,
     BrokerSessionRequest, BrokerStatusRequest, BrokerSteerTaskRequest,
     BrokerSubmitResultRequest, BrokerTaskCompleteRequest, BrokerTaskProgressRequest, ThreadReply,
@@ -313,6 +313,7 @@ impl CompanionFeatures {
             "check_user_feedback" => self.feedback,
             "ask_user_question" => self.ask,
             "get_session_info" => self.sessions,
+            "get_agent_options" => self.delegation || self.session_messaging,
             "list_sessions" | "send_session_message" => self.session_messaging,
             "task_progress" | "task_complete" => self.tasks,
             "submit_result" => self.result,
@@ -752,6 +753,14 @@ pub async fn dispatch_line(
                     ));
                 }
             };
+            let builtin_agent_enum = all
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("delegate_to_agent"))
+                })
+                .and_then(|t| t.pointer("/inputSchema/properties/agent_type/enum"))
+                .cloned();
             let mut tools = match all.as_array() {
                 Some(arr) => Value::Array(
                     arr.iter()
@@ -766,6 +775,18 @@ pub async fn dispatch_line(
                 ),
                 None => all,
             };
+            if let (Some(enum_val), Some(arr)) = (builtin_agent_enum, tools.as_array_mut()) {
+                for tool in arr.iter_mut() {
+                    if tool.get("name").and_then(|v| v.as_str()) == Some("get_agent_options") {
+                        if let Some(prop) = tool
+                            .pointer_mut("/inputSchema/properties/agent_type")
+                            .and_then(Value::as_object_mut)
+                        {
+                            prop.entry("enum".to_string()).or_insert(enum_val.clone());
+                        }
+                    }
+                }
+            }
             if ctx.features.personal_agent {
                 offer_for_on_ask(&mut tools);
             }
@@ -813,30 +834,31 @@ fn remove_disabled_agents_from_delegate_enum(tools: &mut Value, disabled_agents:
     let Some(arr) = tools.as_array_mut() else {
         return;
     };
-    let Some(variants) = arr
-        .iter_mut()
-        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("delegate_to_agent"))
-        .and_then(|t| t.pointer_mut("/inputSchema/properties/agent_type/enum"))
-        .and_then(|e| e.as_array_mut())
-    else {
-        return;
-    };
-    variants.retain(|variant| {
-        variant
-            .as_str()
-            .map(|slug| !disabled_agents.iter().any(|d| d == slug))
-            .unwrap_or(true)
-    });
+    for tool in arr.iter_mut() {
+        let name = tool.get("name").and_then(|v| v.as_str());
+        if !matches!(name, Some("delegate_to_agent" | "get_agent_options")) {
+            continue;
+        }
+        let Some(variants) = tool
+            .pointer_mut("/inputSchema/properties/agent_type/enum")
+            .and_then(|e| e.as_array_mut())
+        else {
+            continue;
+        };
+        variants.retain(|variant| {
+            variant
+                .as_str()
+                .map(|slug| !disabled_agents.iter().any(|d| d == slug))
+                .unwrap_or(true)
+        });
+    }
 }
 
-/// Append the parent-provided custom-agent slugs to `delegate_to_agent`'s
-/// `agent_type` enum. The embedded schema stays the single source of truth
-/// for the built-in list (and its order); customs are appended after it,
-/// de-duplicated, so a stale double-send can never corrupt the schema. A
-/// missing tool / property / enum array (feature-filtered list, or a future
-/// schema shape change) leaves the tools untouched rather than erroring —
-/// serving the narrower built-in enum is strictly better than serving no
-/// tools at all.
+/// Append the parent-provided custom-agent slugs to `delegate_to_agent` and
+/// `get_agent_options`'s `agent_type` enums. The embedded schema stays the
+/// single source of truth for the built-in list (and its order); customs are
+/// appended after it, de-duplicated, so a stale double-send can never corrupt
+/// the schema.
 fn append_custom_agents_to_delegate_enum(tools: &mut Value, custom_agents: &[String]) {
     if custom_agents.is_empty() {
         return;
@@ -844,17 +866,21 @@ fn append_custom_agents_to_delegate_enum(tools: &mut Value, custom_agents: &[Str
     let Some(arr) = tools.as_array_mut() else {
         return;
     };
-    let Some(variants) = arr
-        .iter_mut()
-        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("delegate_to_agent"))
-        .and_then(|t| t.pointer_mut("/inputSchema/properties/agent_type/enum"))
-        .and_then(|e| e.as_array_mut())
-    else {
-        return;
-    };
-    for slug in custom_agents {
-        if !variants.iter().any(|v| v.as_str() == Some(slug)) {
-            variants.push(Value::String(slug.clone()));
+    for tool in arr.iter_mut() {
+        let name = tool.get("name").and_then(|v| v.as_str());
+        if !matches!(name, Some("delegate_to_agent" | "get_agent_options")) {
+            continue;
+        }
+        let Some(variants) = tool
+            .pointer_mut("/inputSchema/properties/agent_type/enum")
+            .and_then(|e| e.as_array_mut())
+        else {
+            continue;
+        };
+        for slug in custom_agents {
+            if !variants.iter().any(|v| v.as_str() == Some(slug)) {
+                variants.push(Value::String(slug.clone()));
+            }
         }
     }
 }
@@ -1061,6 +1087,11 @@ async fn build_tools_call_spawn(
     }
     match name.as_str() {
         "delegate_to_agent" => {
+            if let Err(msg) =
+                codeg_protocol::acp::session_options::session_option_overrides_from_args(&arguments)
+            {
+                return LineAction::Respond(err(id, -32602, msg));
+            }
             // MCP clients (Codex / Claude Code) generally do NOT populate
             // `_meta.tool_use_id` when calling an MCP server. We still surface it
             // when present (the most precise binding), but a missing one is
@@ -1139,6 +1170,49 @@ async fn build_tools_call_spawn(
             )
             .await
         }
+        "get_agent_options" => {
+            let agent_type = match arguments
+                .get("agent_type")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => s.to_string(),
+                None => {
+                    return LineAction::Respond(err(
+                        id,
+                        -32602,
+                        "get_agent_options requires a non-empty string `agent_type`",
+                    ));
+                }
+            };
+            let model = arguments
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let refresh = arguments
+                .get("refresh")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let req = BrokerAgentOptionsRequest {
+                token: ctx.token.clone(),
+                agent_type,
+                model,
+                refresh,
+            };
+            let round_trip =
+                Box::pin(async move { client_agent_options_round_trip(&socket, &req).await });
+            register_and_spawn(
+                inflight,
+                id,
+                None,
+                round_trip,
+                render_agent_options_result,
+            )
+            .await
+        }
         "get_delegation_status" => {
             // Normalize the `task_ids` array: trim, drop empty/whitespace
             // entries, de-dup (order-preserving). A non-string entry violates the
@@ -1209,6 +1283,10 @@ async fn build_tools_call_spawn(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let options = match codeg_protocol::acp::session_options::session_option_overrides_from_args(&arguments) {
+                Ok(opts) => opts,
+                Err(msg) => return LineAction::Respond(err(id, -32602, msg)),
+            };
             // Mint an external_handle like `delegate_to_agent` does: a
             // `notifications/cancelled` during resume setup must tear the
             // re-spawned child back down via `cancel_by_external_handle`, not
@@ -1219,6 +1297,7 @@ async fn build_tools_call_spawn(
                 task_id,
                 reason,
                 external_handle: Some(external_handle.clone()),
+                options,
             };
             let round_trip =
                 Box::pin(async move { client_resume_task_round_trip(&socket, &req).await });
@@ -1388,10 +1467,15 @@ async fn build_tools_call_spawn(
                     ));
                 }
             };
+            let options = match codeg_protocol::acp::session_options::session_option_overrides_from_args(&arguments) {
+                Ok(opts) => opts,
+                Err(msg) => return LineAction::Respond(err(id, -32602, msg)),
+            };
             let req = BrokerSendSessionMessageRequest {
                 token: ctx.token.clone(),
                 session_id,
                 message,
+                options,
             };
             let round_trip = Box::pin(async move {
                 client_send_session_message_round_trip(&socket, &req).await
@@ -2723,6 +2807,110 @@ pub fn render_list_sessions_result(outcome: &Value) -> Value {
     })
 }
 
+fn applied_options_summary_from_json(container: &Value) -> Option<String> {
+    let applied = container.get("applied_options")?;
+    let parsed: codeg_protocol::acp::session_options::AppliedSessionOptions =
+        serde_json::from_value(applied.clone()).ok()?;
+    parsed.summary_line()
+}
+
+/// Format an `AgentOptionsOutcome` into compact LLM-readable text plus
+/// `structuredContent`.
+pub fn render_agent_options_result(outcome: &Value) -> Value {
+    let ok = outcome.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let agent = outcome
+        .get("agent_type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let text = if !ok {
+        let code = outcome
+            .get("error_code")
+            .and_then(Value::as_str)
+            .unwrap_or("error");
+        let note = outcome
+            .get("note")
+            .and_then(Value::as_str)
+            .unwrap_or("Failed to inspect agent options.");
+        format!("Could not inspect options for {agent} ({code}): {note}")
+    } else {
+        let source = outcome
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let cached = outcome
+            .get("cached")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut lines = vec![format!(
+            "Options for {agent} (source={source}{}):",
+            if cached { ", cached" } else { "" }
+        )];
+        let push_desc = |lines: &mut Vec<String>, label: &str, key: &str| {
+            let Some(desc) = outcome.get(key) else {
+                lines.push(format!("  {label}: (none)"));
+                return;
+            };
+            let id = desc.get("id").and_then(Value::as_str).unwrap_or("");
+            let current = desc.get("current").and_then(Value::as_str).unwrap_or("");
+            let choices = desc
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| {
+                            let val = c.get("value").and_then(Value::as_str)?;
+                            let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+                            if name.is_empty() || name.eq_ignore_ascii_case(val) {
+                                Some(val.to_string())
+                            } else {
+                                Some(format!("{val} ({name})"))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            lines.push(format!("  {label} [id={id}, current={current}]: {choices}"));
+        };
+        push_desc(&mut lines, "model", "model");
+        push_desc(&mut lines, "effort", "effort");
+        push_desc(&mut lines, "mode", "mode");
+        if let Some(others) = outcome.get("other_options").and_then(Value::as_array) {
+            for desc in others {
+                let id = desc.get("id").and_then(Value::as_str).unwrap_or("");
+                let current = desc.get("current").and_then(Value::as_str).unwrap_or("");
+                let choices = desc
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|c| c.get("value").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                lines.push(format!("  config_options.{id} [current={current}]: {choices}"));
+            }
+        }
+        if let Some(defaults) = outcome.get("defaults") {
+            lines.push(format!("  delegation_defaults: {defaults}"));
+        }
+        if let Some(note) = outcome
+            .get("note")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("  note: {note}"));
+        }
+        lines.join("\n")
+    };
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": !ok,
+        "structuredContent": outcome.clone(),
+    })
+}
+
 /// Map a `SendSessionMessageOutcome` into an MCP `tools/call` result.
 pub fn render_send_session_message_result(outcome: &Value) -> Value {
     let ok = outcome.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -2757,8 +2945,11 @@ pub fn render_send_session_message_result(outcome: &Value) -> Value {
             (Some(h), Some(m)) => format!(" (hop {h}/{m})"),
             _ => String::new(),
         };
+        let options_suffix = applied_options_summary_from_json(outcome)
+            .map(|s| format!(" Options: {s}."))
+            .unwrap_or_default();
         format!(
-            "Message delivered to session {target}: {how}{hop_info}. Delivery is async; the target may reply via send_session_message or you can check progress with get_session_info."
+            "Message delivered to session {target}: {how}{hop_info}.{options_suffix} Delivery is async; the target may reply via send_session_message or you can check progress with get_session_info."
         )
     } else {
         let code = outcome
@@ -5034,7 +5225,7 @@ pub fn render_task_report(report: &Value) -> Value {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
     };
-    let text = if status == "completed" {
+    let mut text = if status == "completed" {
         // Prefer the result text; fall back to `message` so the DB-fallback note
         // ("Result no longer cached; open child session N…") for an evicted
         // result isn't rendered as empty content.
@@ -5048,6 +5239,14 @@ pub fn render_task_report(report: &Value) -> Value {
             .unwrap_or("")
             .to_string()
     };
+    if let Some(summary) = applied_options_summary_from_json(report) {
+        if !text.contains("Options:") {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&format!("Options: {summary}."));
+        }
+    }
     json!({
         "content": [{ "type": "text", "text": text }],
         "isError": is_error,
@@ -5170,9 +5369,10 @@ mod tests {
         let resp = unwrap_respond(dispatch_for_test(line).await);
         let result = resp.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 5);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"delegate_to_agent"));
+        assert!(names.contains(&"get_agent_options"));
         assert!(names.contains(&"get_delegation_status"));
         assert!(names.contains(&"cancel_delegation"));
         assert!(names.contains(&"resume_delegation"));
@@ -5851,7 +6051,7 @@ mod tests {
             dispatch_for_test(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await,
         );
         assert!(!names.contains(&"check_user_feedback".to_string()));
-        assert_eq!(names.len(), 4);
+        assert_eq!(names.len(), 5);
     }
 
     #[tokio::test]
@@ -5862,7 +6062,7 @@ mod tests {
         assert!(names.contains(&"check_user_feedback".to_string()));
         // Delegation and feedback together add `steer_delegation`.
         assert!(names.contains(&"steer_delegation".to_string()));
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 7);
     }
 
     #[tokio::test]
@@ -6336,10 +6536,64 @@ mod tests {
         let names = list_tool_names(dispatch_with_features(SESSION_MESSAGING_ONLY, list).await);
         assert_eq!(
             names,
-            vec!["list_sessions".to_string(), "send_session_message".to_string()]
+            vec![
+                "get_agent_options".to_string(),
+                "list_sessions".to_string(),
+                "send_session_message".to_string()
+            ]
         );
         assert!(CompanionFeatures::parse(Some("session_messaging")).session_messaging);
         assert!(!CompanionFeatures::parse(Some("sessions")).session_messaging);
+    }
+
+    #[tokio::test]
+    async fn get_agent_options_patches_enums_and_validates_args() {
+        let mut ctx = ctx_with(CompanionFeatures::parse(Some("delegation")));
+        ctx.disabled_agents = vec!["gemini".to_string()];
+        ctx.custom_agents = vec!["custom:my_agent".to_string()];
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let resp = unwrap_respond(dispatch_line(&ctx, Arc::new(InflightCalls::default()), list).await);
+        let tools = resp.result.unwrap()["tools"].clone();
+        let enum_vals = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "get_agent_options")
+            .unwrap()["inputSchema"]["properties"]["agent_type"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(!enum_vals.contains(&"gemini"));
+        assert!(enum_vals.contains(&"custom:my_agent"));
+
+        let missing = json!({
+            "jsonrpc": "2.0", "id": 50, "method": "tools/call",
+            "params": { "name": "get_agent_options", "arguments": { "agent_type": "  " } }
+        })
+        .to_string();
+        let bad = unwrap_respond(dispatch_line(&ctx, Arc::new(InflightCalls::default()), &missing).await);
+        assert_eq!(bad.error.unwrap().code, -32602);
+
+        let rendered = render_agent_options_result(&json!({
+            "ok": true,
+            "agent_type": "codex",
+            "source": "cache",
+            "cached": true,
+            "model": {
+                "id": "model",
+                "name": "Model",
+                "kind": "select",
+                "current": "gpt-5.4",
+                "options": [{ "value": "gpt-5.4", "name": "GPT 5.4" }]
+            }
+        }));
+        assert_eq!(rendered["isError"], false);
+        assert!(rendered["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("gpt-5.4 (GPT 5.4)"));
     }
 
     #[tokio::test]

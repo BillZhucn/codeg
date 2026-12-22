@@ -175,6 +175,9 @@ pub struct ChildResumeContext {
     /// may since have moved to another agent, while the session being resumed
     /// is still the original agent's.
     pub assistant: ResumeAssistant,
+    /// Last persisted selector state from the child's conversation row, so a
+    /// resume preserves prior single-call overrides when present.
+    pub saved_selection: Option<crate::models::ConversationSelection>,
 }
 
 /// What a resume knows of the assistant a child ran as.
@@ -891,6 +894,7 @@ fn report_from_outcome(
         assistant_name: None,
         bot: None,
         progress: None,
+        applied_options: None,
     }
 }
 
@@ -933,6 +937,7 @@ fn running_ack(
         assistant_name: None,
         bot: None,
         progress: None,
+        applied_options: None,
     }
 }
 
@@ -1026,6 +1031,7 @@ fn resume_ack(
         assistant_name: None,
         bot: None,
         progress: None,
+        applied_options: None,
     }
 }
 
@@ -1059,6 +1065,7 @@ fn not_resumable_report(
         assistant_name: None,
         bot: None,
         progress: None,
+        applied_options: None,
     }
 }
 
@@ -1197,6 +1204,7 @@ fn running_report(task_id: &str, task: &RunningTask) -> DelegationTaskReport {
         assistant_name: None,
         bot: None,
         progress: None,
+        applied_options: None,
     }
     .with_assistant(task.assistant.as_ref())
 }
@@ -1237,6 +1245,7 @@ fn completed_report(task_id: &str, c: &CompletedTask) -> DelegationTaskReport {
         assistant_name: None,
         bot: None,
         progress: c.progress.clone(),
+        applied_options: None,
     }
     .with_assistant(c.assistant.as_ref())
 }
@@ -1262,6 +1271,7 @@ fn unknown_report(task_id: &str) -> DelegationTaskReport {
         assistant_name: None,
         bot: None,
         progress: None,
+        applied_options: None,
     }
 }
 
@@ -1298,6 +1308,7 @@ fn db_report(task_id: &str, rec: &ChildStatusRecord, stranded: bool) -> Delegati
         assistant_name: None,
         bot: None,
         progress: None,
+        applied_options: None,
     }
     .with_assistant(rec.assistant.as_ref())
 }
@@ -2735,6 +2746,22 @@ impl DelegationBroker {
                 if let Some(dir) = req.requested_working_dir.as_deref() {
                     raw_input.insert("working_dir".into(), serde_json::Value::String(dir.into()));
                 }
+                if let Some(m) = req.options.model.as_deref() {
+                    raw_input.insert("model".into(), serde_json::Value::String(m.into()));
+                }
+                if let Some(e) = req.options.effort.as_deref() {
+                    raw_input.insert("effort".into(), serde_json::Value::String(e.into()));
+                }
+                if let Some(mode) = req.options.mode.as_deref() {
+                    raw_input.insert("mode".into(), serde_json::Value::String(mode.into()));
+                }
+                if !req.options.config_options.is_empty() {
+                    raw_input.insert(
+                        "config_options".into(),
+                        serde_json::to_value(&req.options.config_options)
+                            .unwrap_or(serde_json::Value::Null),
+                    );
+                }
                 self.meta_writer
                     .write_tool_call_identity(
                         &req.parent_connection_id,
@@ -2806,12 +2833,21 @@ impl DelegationBroker {
         // `agent_defaults` are not consulted at all, not even for an option the
         // assistant's agent added after it was saved (that one keeps the
         // agent's own value). Otherwise pull the per-agent overrides from the
-        // broker config (defaults to empty). Cloning is cheap — at most one
-        // Option<String> and a small BTreeMap, consumed by value.
-        let (preferred_mode_id, preferred_config_values) = launch_preferences(
+        // broker config (defaults to empty). When explicit per-call `options`
+        // are passed, strip only the keys they override so startup doesn't
+        // waste an RPC on a baseline value that will be replaced strictly
+        // before the first prompt.
+        let (mut preferred_mode_id, mut preferred_config_values) = launch_preferences(
             req.assistant.as_ref(),
             cfg.agent_defaults.get(&req.agent_type),
         );
+        if !req.options.is_empty() {
+            crate::acp::session_options::strip_overridden_prefs(
+                &mut preferred_mode_id,
+                &mut preferred_config_values,
+                &req.options,
+            );
+        }
         // Checkpoint #1 (opportunistic): if a parent cancel already landed
         // during the claim/depth phase, bail before spawning a child the parent
         // has abandoned. No child exists yet, so there's nothing to tear down.
@@ -2851,6 +2887,61 @@ impl DelegationBroker {
         // the send-failure path's disconnect-only teardown) and bail. This is
         // the primary guard for the spawn window, which can block while the
         // agent process starts up.
+        if self.take_inflight_cancel(inflight_id).await {
+            let _ = self.spawner.disconnect(&child_connection_id).await;
+            return report_err(
+                req.agent_type,
+                DelegationError::Canceled {
+                    reason: "parent canceled".into(),
+                },
+                None,
+            );
+        }
+
+        // Strict pre-prompt option override application. On failure we tear
+        // down the child connection before any DB row is created or prompt sent.
+        let applied_options = if !req.options.is_empty() {
+            match self
+                .spawner
+                .apply_option_overrides(&child_connection_id, &req.options, false)
+                .await
+            {
+                Ok(applied) => (!applied.is_empty()).then_some(applied),
+                Err(e) => {
+                    let _ = self.spawner.disconnect(&child_connection_id).await;
+                    self.drop_inflight(inflight_id).await;
+                    return match e {
+                        crate::acp::delegation::spawner::SpawnerError::InvalidOptions(msg) => {
+                            DelegationTaskReport {
+                                task_id: None,
+                                status: TaskStatus::Failed,
+                                child_conversation_id: None,
+                                agent_type: Some(req.agent_type),
+                                text: None,
+                                error_code: Some("invalid_options".to_string()),
+                                message: Some(msg),
+                                duration_ms: None,
+                                blocked_on: None,
+                                assistant_id: None,
+                                assistant_name: None,
+                                bot: None,
+                                progress: None,
+                                applied_options: None,
+                            }
+                        }
+                        other => report_err(
+                            req.agent_type,
+                            DelegationError::SpawnFailed(other.to_string()),
+                            None,
+                        ),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
+        // Checkpoint #2.5: parent cancel arriving while option RPCs ran.
         if self.take_inflight_cancel(inflight_id).await {
             let _ = self.spawner.disconnect(&child_connection_id).await;
             return report_err(
@@ -3266,7 +3357,16 @@ impl DelegationBroker {
 
         // Registered and running in the background — return the ack. The child
         // resolves later via the lifecycle → `complete_call` (or a cancel path).
-        running_ack(call_id, child_conversation_id, req.agent_type)
+        let mut ack = running_ack(call_id, child_conversation_id, req.agent_type);
+        if let Some(applied) = applied_options {
+            if let Some(summary) = applied.summary_line() {
+                if let Some(msg) = ack.message.as_mut() {
+                    msg.push_str(&format!(" Options: {summary}."));
+                }
+            }
+            ack.applied_options = Some(applied);
+        }
+        ack
     }
 
     /// Called by the child-session lifecycle subscriber on `TurnComplete`
@@ -4635,12 +4735,22 @@ impl DelegationBroker {
         };
 
         // --- Re-spawn the child, resuming its agent session --------------------
-        // Same launch preferences as a fresh spawn — an assistant child's come
-        // from its row's snapshot, never from the assistant's current row nor
-        // the per-agent defaults; no depth re-check — the child row already
-        // exists at its chain position, resume adds no node.
-        let (preferred_mode_id, preferred_config_values) =
-            launch_preferences(assistant, cfg.agent_defaults.get(&ctx.agent_type));
+        // Preserve the child's saved selector state (including any prior
+        // per-call overrides) when present; otherwise fall back to the
+        // assistant snapshot or per-agent defaults. Explicit overrides on this
+        // resume strip only the keys they replace and are applied strictly
+        // before the continuation prompt is sent.
+        let (mut preferred_mode_id, mut preferred_config_values) = match &ctx.saved_selection {
+            Some(sel) => (sel.mode_id.clone(), sel.config_values.clone()),
+            None => launch_preferences(assistant, cfg.agent_defaults.get(&ctx.agent_type)),
+        };
+        if !req.options.is_empty() {
+            crate::acp::session_options::strip_overridden_prefs(
+                &mut preferred_mode_id,
+                &mut preferred_config_values,
+                &req.options,
+            );
+        }
         // Checkpoint #1: a parent cancel during the gates — nothing spawned yet.
         if self.take_inflight_cancel(inflight_id).await {
             return report_from_outcome(
@@ -4694,6 +4804,94 @@ impl DelegationBroker {
             );
         }
 
+        let resume_prompt = build_resume_prompt(req.reason.as_deref());
+        let mut resume_reservation: Option<
+            crate::acp::delegation::spawner::ResumeOptionReservation,
+        > = None;
+        let applied_options = if !req.options.is_empty() {
+            // Reserve BOTH reused and freshly spawned resume connections under
+            // `prompt_lock`: spawn deduplication only covers establishment, so a
+            // user tab attaching concurrently could otherwise start a turn
+            // mid-override even when `!spawned.reused`.
+            let override_res = self
+                .spawner
+                .reserve_resume_options(
+                    &child_connection_id,
+                    &resume_prompt,
+                    ctx.folder_id,
+                    ctx.child_conversation_id,
+                    &req.options,
+                )
+                .await
+                .map(|res| {
+                    let applied = res.applied.clone();
+                    resume_reservation = Some(res);
+                    applied
+                });
+            match override_res {
+                Ok(applied) => (!applied.is_empty()).then_some(applied),
+                Err(e) => {
+                    let is_busy = matches!(
+                        e,
+                        crate::acp::delegation::spawner::SpawnerError::Busy(_)
+                    );
+                    if !spawned.reused && !is_busy {
+                        let _ = self.spawner.disconnect(&child_connection_id).await;
+                    }
+                    self.drop_inflight(inflight_id).await;
+                    return match e {
+                        crate::acp::delegation::spawner::SpawnerError::InvalidOptions(msg) => {
+                            DelegationTaskReport {
+                                task_id: Some(req.task_id.clone()),
+                                status: TaskStatus::Failed,
+                                child_conversation_id: Some(ctx.child_conversation_id),
+                                agent_type: Some(ctx.agent_type),
+                                text: None,
+                                error_code: Some("invalid_options".to_string()),
+                                message: Some(msg),
+                                duration_ms: None,
+                                blocked_on: None,
+                                assistant_id: None,
+                                assistant_name: None,
+                                bot: None,
+                                progress: None,
+                                applied_options: None,
+                            }
+                        }
+                        other => report_from_outcome(
+                            Some(req.task_id.clone()),
+                            Some(ctx.agent_type),
+                            &DelegationOutcome::from_err(
+                                DelegationError::SpawnFailed(format!("resume options: {other}")),
+                                Some(ctx.child_conversation_id),
+                            ),
+                            None,
+                        ),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
+        // Checkpoint #2.5: parent cancel arriving while option RPCs ran.
+        if self.take_inflight_cancel(inflight_id).await {
+            if let Some(res) = resume_reservation.take() {
+                self.spawner
+                    .rollback_resume_reservation(&child_connection_id, res)
+                    .await;
+            }
+            if !spawned.reused {
+                let _ = self.spawner.disconnect(&child_connection_id).await;
+            }
+            return report_from_outcome(
+                Some(req.task_id.clone()),
+                Some(ctx.agent_type),
+                &canceled_outcome(ctx.child_conversation_id, "parent canceled"),
+                None,
+            );
+        }
+
         let call_id = req.task_id.clone();
         tracing::Span::current().record("child_connection_id", child_connection_id.as_str());
         // Label for meta writes / the started event: the child row's title was
@@ -4726,20 +4924,33 @@ impl DelegationBroker {
             .await
             .reserve(&call_id, &child_connection_id);
 
-        if let Err(e) = self
-            .spawner
-            .send_resume_prompt(
-                &child_connection_id,
-                build_resume_prompt(req.reason.as_deref()),
-                ctx.folder_id,
-                ctx.child_conversation_id,
-                // The brief rides every resume prompt too: a second copy of the
-                // instructions costs nothing, and an agent that lost the
-                // session's history would otherwise lose them with it.
-                assistant.and_then(|a| render_assistant_brief(&a.name, &a.instructions)),
-            )
-            .await
-        {
+        // The brief rides every resume prompt too: a second copy of the
+        // instructions costs nothing, and an agent that lost the session's
+        // history would otherwise lose them with it.
+        let brief = assistant.and_then(|a| render_assistant_brief(&a.name, &a.instructions));
+        let send_res = if let Some(res) = resume_reservation.take() {
+            self.spawner
+                .send_resume_prompt_with_reservation(
+                    &child_connection_id,
+                    res,
+                    resume_prompt,
+                    ctx.folder_id,
+                    ctx.child_conversation_id,
+                    brief,
+                )
+                .await
+        } else {
+            self.spawner
+                .send_resume_prompt(
+                    &child_connection_id,
+                    resume_prompt,
+                    ctx.folder_id,
+                    ctx.child_conversation_id,
+                    brief,
+                )
+                .await
+        };
+        if let Err(e) = send_res {
             {
                 let mut inner = self.pending.inner.lock().await;
                 inner.unreserve(&call_id, &child_connection_id);
@@ -5035,7 +5246,16 @@ impl DelegationBroker {
             }
         }
 
-        resume_ack(call_id, ctx.child_conversation_id, ctx.agent_type)
+        let mut ack = resume_ack(call_id, ctx.child_conversation_id, ctx.agent_type);
+        if let Some(applied) = applied_options {
+            if let Some(summary) = applied.summary_line() {
+                if let Some(msg) = ack.message.as_mut() {
+                    msg.push_str(&format!(" Options: {summary}."));
+                }
+            }
+            ack.applied_options = Some(applied);
+        }
+        ack
     }
 
     /// Test-only shim preserving the old blocking `handle_request` contract over
@@ -5300,6 +5520,13 @@ impl ChildStatusLookup for DbChildStatusLookup {
                 }
             },
         };
+        let saved_selection = crate::db::service::conversation_service::get_selector_state(
+            &self.db.conn,
+            summary.id,
+        )
+        .await
+        .ok()
+        .flatten();
         Some(ChildResumeContext {
             child_conversation_id: summary.id,
             status: task_status_from_row(&summary.status),
@@ -5311,6 +5538,7 @@ impl ChildStatusLookup for DbChildStatusLookup {
             working_dir,
             title: summary.title,
             assistant,
+            saved_selection,
         })
     }
 }
@@ -5351,6 +5579,7 @@ mod tests {
             external_handle: None,
             assistant: None,
             asked: None,
+            options: Default::default(),
         }
     }
 
@@ -10391,6 +10620,7 @@ mod tests {
             working_dir: Some("/work".into()),
             title: Some("do x".into()),
             assistant: ResumeAssistant::None,
+            saved_selection: None,
         }
     }
 
@@ -10401,6 +10631,7 @@ mod tests {
             task_id: task_id.into(),
             reason: None,
             external_handle: None,
+            options: Default::default(),
         }
     }
 
@@ -11272,5 +11503,159 @@ mod tests {
         let ack = broker.resume_delegation(resume_request("task-1")).await;
         assert_eq!(ack.assistant_id, None);
         assert!(mock.resume_send_args.lock().await[0].brief.is_none());
+    }
+
+    #[tokio::test]
+    async fn delegation_overrides_strip_conflicting_defaults_and_report_applied_options() {
+        use codeg_protocol::acp::session_options::{AppliedSessionOptions, SessionOptionOverrides};
+
+        let mock = Arc::new(MockSpawner::new());
+        mock.queue_spawn(Ok("child-ov".into())).await;
+        mock.queue_override(Ok(AppliedSessionOptions {
+            model: Some("gpt-5.5".into()),
+            effort: Some("high".into()),
+            mode: Some("plan".into()),
+            config_values: BTreeMap::new(),
+            unconfirmed: Vec::new(),
+        }))
+        .await;
+        mock.queue_send(Ok(99)).await;
+        let broker =
+            DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
+        broker
+            .set_config(DelegationConfig {
+                enabled: true,
+                agent_defaults: codex_defaults(),
+                ..DelegationConfig::default()
+            })
+            .await;
+
+        let mut req = DelegationRequest {
+            agent_type: AgentType::Codex,
+            ..request(1, "pt-ov")
+        };
+        req.options = SessionOptionOverrides {
+            model: Some("gpt-5.5".into()),
+            effort: Some("high".into()),
+            mode: Some("plan".into()),
+            config_options: BTreeMap::new(),
+        };
+        let ack = broker.start_delegation(req).await;
+        assert_eq!(ack.status, TaskStatus::Running);
+        let spawn = mock.spawn_args.lock().await[0].clone();
+        assert!(spawn.preferred_mode_id.is_none());
+        assert!(!spawn.preferred_config_values.contains_key("model"));
+        assert_eq!(
+            spawn.preferred_config_values.get("sandbox").map(String::as_str),
+            Some("read-only")
+        );
+        assert_eq!(
+            ack.applied_options.as_ref().and_then(|o| o.model.as_deref()),
+            Some("gpt-5.5")
+        );
+        assert!(ack.message.unwrap().contains("model=gpt-5.5"));
+    }
+
+    #[tokio::test]
+    async fn delegation_invalid_overrides_abort_before_prompt_and_disconnect() {
+        use codeg_protocol::acp::session_options::SessionOptionOverrides;
+
+        let mock = Arc::new(MockSpawner::new());
+        mock.queue_spawn(Ok("child-bad".into())).await;
+        mock.queue_override(Err(SpawnerError::InvalidOptions(
+            "model 'nope' is not supported".into(),
+        )))
+        .await;
+        let broker =
+            DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
+        enable_delegation(&broker).await;
+
+        let mut req = DelegationRequest {
+            agent_type: AgentType::Codex,
+            ..request(1, "pt-bad")
+        };
+        req.options = SessionOptionOverrides {
+            model: Some("nope".into()),
+            ..Default::default()
+        };
+        let report = broker.start_delegation(req).await;
+        assert_eq!(report.status, TaskStatus::Failed);
+        assert_eq!(report.error_code.as_deref(), Some("invalid_options"));
+        assert!(report.task_id.is_none());
+        assert!(mock.send_args.lock().await.is_empty());
+        assert_eq!(
+            mock.disconnects.lock().await.as_slice(),
+            &["child-bad".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn assistant_delegation_allows_single_call_overrides_keeping_other_options_and_brief() {
+        use codeg_protocol::acp::session_options::{AppliedSessionOptions, SessionOptionOverrides};
+
+        let mock = Arc::new(MockSpawner::new());
+        mock.queue_spawn(Ok("child-ao".into())).await;
+        mock.queue_override(Ok(AppliedSessionOptions {
+            effort: Some("high".into()),
+            ..Default::default()
+        }))
+        .await;
+        mock.queue_send(Ok(101)).await;
+        let broker =
+            DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
+        enable_delegation(&broker).await;
+
+        let mut req = assistant_request(1, "pt-ao");
+        req.options = SessionOptionOverrides {
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let ack = broker.start_delegation(req).await;
+        assert_eq!(ack.status, TaskStatus::Running);
+        let spawn = mock.spawn_args.lock().await[0].clone();
+        assert_eq!(spawn.preferred_mode_id.as_deref(), Some("read-only"));
+        assert_eq!(
+            spawn.preferred_config_values.get("model").map(String::as_str),
+            Some("gpt-5.5")
+        );
+        assert!(mock.send_args.lock().await[0].brief.is_some());
+        assert_eq!(mock.override_args.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resume_preserves_saved_selection_and_invalid_override_keeps_reused_connection() {
+        use codeg_protocol::acp::session_options::SessionOptionOverrides;
+
+        let ctx = ChildResumeContext {
+            agent_type: AgentType::Codex,
+            saved_selection: Some(crate::models::ConversationSelection {
+                mode_id: Some("plan".into()),
+                composer_mode_id: None,
+                config_values: BTreeMap::from([("model".into(), "gpt-5.4".into())]),
+            }),
+            ..resume_ctx(TaskStatus::Canceled)
+        };
+        let (mock, _lookup, broker) = resume_harness(Some(ctx)).await;
+        mock.queue_resume_spawn(Ok(ResumedSpawn::reused("live-child")))
+            .await;
+        mock.queue_override(Err(SpawnerError::InvalidOptions("bad effort".into())))
+            .await;
+        let mut req = resume_request("task-1");
+        req.options = SessionOptionOverrides {
+            effort: Some("ultra".into()),
+            ..Default::default()
+        };
+        let report = broker.resume_delegation(req).await;
+        assert_eq!(report.status, TaskStatus::Failed);
+        assert_eq!(report.error_code.as_deref(), Some("invalid_options"));
+        let spawn = mock.resume_spawn_args.lock().await[0].clone();
+        assert_eq!(spawn.preferred_mode_id.as_deref(), Some("plan"));
+        assert_eq!(
+            spawn.preferred_config_values.get("model").map(String::as_str),
+            Some("gpt-5.4")
+        );
+        assert!(mock.override_args.lock().await[0].rollback_on_error);
+        assert!(mock.resume_send_args.lock().await.is_empty());
+        assert!(mock.disconnects.lock().await.is_empty());
     }
 }

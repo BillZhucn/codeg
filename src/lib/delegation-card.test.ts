@@ -96,6 +96,7 @@ describe("codex live-wire result envelope", () => {
       agentType: "codex",
       // No refusal code — this is a real ack. See `isRefusedResume`.
       errorCode: null,
+      appliedOptions: null,
       // A plain agent delegation names no assistant.
       assistantId: null,
       botUid: null,
@@ -623,6 +624,9 @@ describe("opencode code-mode execute payloads", () => {
       botUid: null,
       task: null,
       workingDir: null,
+      model: null,
+      effort: null,
+      mode: null,
     })
 
     // An escape outside the minimal set bails the same way.
@@ -814,6 +818,9 @@ describe("opencode code-mode execute payloads", () => {
         botUid: null,
         task: null,
         workingDir: null,
+        model: null,
+        effort: null,
+        mode: null,
       })
     }
   })
@@ -864,6 +871,9 @@ describe("opencode code-mode execute payloads", () => {
         botUid: null,
         task: null,
         workingDir: null,
+        model: null,
+        effort: null,
+        mode: null,
       })
     }
   })
@@ -875,6 +885,9 @@ describe("opencode code-mode execute payloads", () => {
       botUid: null,
       task: null,
       workingDir: null,
+      model: null,
+      effort: null,
+      mode: null,
     }
     // What runs is whatever these expressions evaluate to, which the first
     // literal in them does not determine. A second argument object makes
@@ -1121,5 +1134,44 @@ describe("resolveDelegationStatus and a later check", () => {
         ended: { status: "ok" },
       })
     ).toBe("waiting")
+  })
+})
+
+describe("per-call session option overrides on delegation cards", () => {
+  it("parses requested options from input and applied_options from output", () => {
+    const input = parseInput(
+      JSON.stringify({
+        agent_type: "codex",
+        task: "review diff",
+        model: "gpt-5.4",
+        effort: "high",
+        mode: "plan",
+      })
+    )
+    expect(input.model).toBe("gpt-5.4")
+    expect(input.effort).toBe("high")
+    expect(input.mode).toBe("plan")
+
+    const output = parseToolOutput(
+      JSON.stringify({
+        content: [{ type: "text", text: "Delegation successful. task_id=t1." }],
+        isError: false,
+        structuredContent: {
+          status: "running",
+          task_id: "t1",
+          child_conversation_id: 7,
+          applied_options: {
+            model: "gpt-5.5",
+            effort: "xhigh",
+            mode: "plan",
+          },
+        },
+      })
+    )
+    expect(output?.appliedOptions).toEqual({
+      model: "gpt-5.5",
+      effort: "xhigh",
+      mode: "plan",
+    })
   })
 })

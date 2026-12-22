@@ -241,6 +241,13 @@ pub struct DelegationRequest {
     /// call by too: never the assistant it was resolved to.
     #[serde(skip)]
     pub asked: Option<DelegationTarget>,
+    /// Optional per-call `model` / `effort` / `mode` / `config_options`
+    /// overrides validated strictly before the first prompt is sent.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::acp::session_options::SessionOptionOverrides::is_empty"
+    )]
+    pub options: crate::acp::session_options::SessionOptionOverrides,
 }
 
 impl DelegationRequest {
@@ -289,6 +296,13 @@ pub struct ResumeDelegationRequest {
     /// [`DelegationRequest::external_handle`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_handle: Option<String>,
+    /// Optional per-call `model` / `effort` / `mode` / `config_options`
+    /// overrides validated strictly before the continuation prompt is sent.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::acp::session_options::SessionOptionOverrides::is_empty"
+    )]
+    pub options: crate::acp::session_options::SessionOptionOverrides,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,6 +540,9 @@ pub struct DelegationTaskReport {
     /// tool, or the session it ran in is no longer in memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<DelegationProgress>,
+    /// Confirmed options applied when per-call overrides were requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_options: Option<crate::acp::session_options::AppliedSessionOptions>,
 }
 
 impl DelegationTaskReport {

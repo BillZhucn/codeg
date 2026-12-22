@@ -4823,6 +4823,9 @@
       "codegMcpTool": {
         "getSessionInfo": "قراءة المحادثة {session}",
         "getSessionInfoNoId": "قراءة محادثة",
+        "getAgentOptions": "فحص خيارات {agent}",
+        "getAgentOptionsWithModel": "فحص خيارات {agent} · {model}",
+        "getAgentOptionsNoAgent": "فحص خيارات الوكيل",
         "openSessionTarget": "فتح الجلسة {session}",
         "listSessions": "سرد الجلسات",
         "listSessionsWithFilter": "سرد الجلسات ({filter})",

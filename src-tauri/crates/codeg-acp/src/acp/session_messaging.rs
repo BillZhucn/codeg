@@ -55,6 +55,7 @@ pub trait SessionMessagingAccess: Send + Sync {
         caller_connection_id: &str,
         target_session_id: i32,
         message: String,
+        options: codeg_protocol::acp::session_options::SessionOptionOverrides,
     ) -> SendSessionMessageOutcome;
 }
 
@@ -77,6 +78,7 @@ impl SessionMessagingAccess for NoSessionMessaging {
         _caller_connection_id: &str,
         target_session_id: i32,
         _message: String,
+        _options: codeg_protocol::acp::session_options::SessionOptionOverrides,
     ) -> SendSessionMessageOutcome {
         SendSessionMessageOutcome::refused(
             target_session_id,

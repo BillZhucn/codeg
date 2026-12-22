@@ -331,6 +331,16 @@ function DelegationStepRow({
               #{model.taskId.slice(0, 8)}
             </span>
           ) : null}
+          {model.optionSummary ? (
+            <span
+              data-testid="delegation-option-summary"
+              title={model.optionSummary}
+              dir="ltr"
+              className="shrink-0 rounded-sm border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-3xs leading-none text-muted-foreground"
+            >
+              {model.optionSummary}
+            </span>
+          ) : null}
           {progress && progress.steps > 0 ? (
             // Pulled in by the space after its dot, so the dot sits centred
             // between the id and the count.

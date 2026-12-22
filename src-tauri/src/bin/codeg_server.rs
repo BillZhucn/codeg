@@ -591,6 +591,7 @@ async fn async_main(
     // through the broker. Path is PID-scoped, so the listener owns it for
     // the lifetime of the process.
     {
+        let options_broker = delegation_broker.clone();
         let listener = codeg_lib::acp::delegation::listener::DelegationListener::new(
             delegation_broker,
             delegation_tokens,
@@ -641,6 +642,17 @@ async fn async_main(
                 Arc::new(state.connection_manager.clone_ref()),
                 state.data_dir.clone(),
                 session_messaging_config.clone(),
+            ),
+        ))
+        .with_agent_options(Arc::new(
+            codeg_lib::commands::agent_options_mcp::LiveAgentOptionsAccess::new(
+                Arc::new(codeg_lib::db::AppDatabase {
+                    conn: state.db.conn.clone(),
+                }),
+                Arc::new(state.connection_manager.clone_ref()),
+                options_broker,
+                session_messaging_config.clone(),
+                state.data_dir.clone(),
             ),
         ));
         // Bind through the service handle rather than a bare `listener.run`

@@ -43,6 +43,7 @@ import type { ToolCallState } from "@/lib/adapters/ai-elements-adapter"
  */
 export const CODEG_MCP_WORKBENCH_TOOLS = [
   "get_session_info",
+  "get_agent_options",
   "list_sessions",
   "send_session_message",
   "task_progress",
@@ -118,6 +119,10 @@ export interface CodegMcpToolModel {
    * `#`, matching `get_session_info`'s `detail`). `null` for other tools.
    */
   targetSession: string | null
+  /** Optional `model` argument for `get_agent_options`. */
+  model: string | null
+  /** Compact `model · effort · mode` summary for calls carrying overrides. */
+  optionSummary: string | null
   /**
    * `resume_delegation`'s optional `reason` argument — why the run was being
    * revived. `null` for every other tool and when the LLM omitted it.
@@ -257,6 +262,10 @@ const ARG_SPECS: Record<
       if (typeof raw === "string" && raw.trim()) return raw.trim()
       return null
     },
+  },
+  get_agent_options: {
+    fields: ["agent_type", "model", "refresh"],
+    detail: (args) => str(args, "agent_type"),
   },
   list_sessions: {
     fields: ["folder_path", "agent_type", "active_only", "limit"],
@@ -484,9 +493,28 @@ export function parseCodegMcpToolCall(params: {
     return null
   })()
 
+  const optionSummary = (() => {
+    if (
+      (params.tool !== "send_session_message" &&
+        params.tool !== "resume_delegation") ||
+      !args
+    ) {
+      return null
+    }
+    const parts = [
+      str(args, "model"),
+      str(args, "effort"),
+      str(args, "mode"),
+    ].filter((v): v is string => v !== null)
+    return parts.length > 0 ? parts.join(" · ") : null
+  })()
+
   return {
     detail: args ? spec.detail(args) : null,
     targetSession,
+    model:
+      params.tool === "get_agent_options" && args ? str(args, "model") : null,
+    optionSummary,
     verdict: params.tool === "task_complete" ? parseVerdict(args) : null,
     prompt: authoring && args ? str(args, "prompt") : null,
     attachments:

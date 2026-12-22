@@ -33,6 +33,7 @@ import {
   RotateCcw,
   Send,
   Signpost,
+  SlidersHorizontal,
 } from "lucide-react"
 
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -89,6 +90,7 @@ export const CODEG_MCP_TOOL_ICONS: Record<
   typeof BookOpen
 > = {
   get_session_info: BookOpen,
+  get_agent_options: SlidersHorizontal,
   list_sessions: List,
   send_session_message: Send,
   task_progress: Signpost,
@@ -205,6 +207,16 @@ export function CodegMcpToolCard({
         return model.detail
           ? t("getSessionInfo", { session: `#${model.detail}` })
           : t("getSessionInfoNoId")
+      case "get_agent_options":
+        if (model.detail && model.model) {
+          return t("getAgentOptionsWithModel", {
+            agent: model.detail,
+            model: model.model,
+          })
+        }
+        return model.detail
+          ? t("getAgentOptions", { agent: model.detail })
+          : t("getAgentOptionsNoAgent")
       case "list_sessions":
         return model.detail
           ? t("listSessionsWithFilter", { filter: model.detail })
@@ -484,6 +496,11 @@ export function CodegMcpToolCard({
           {/* The report through the chat's Markdown renderer, as the task
               drawer shows the same summary: the agent writes it the way it
               writes anything else — `code`, bullets, bold. */}
+          {model.optionSummary ? (
+            <div className="font-mono text-3xs text-muted-foreground">
+              {model.optionSummary}
+            </div>
+          ) : null}
           {report !== "" && <MarkdownBlock>{report}</MarkdownBlock>}
           {ack && <TaskAckLine ack={ack} />}
           {showsSessionPreview ? (
@@ -494,7 +511,7 @@ export function CodegMcpToolCard({
             />
           ) : (
             resultText !== "" &&
-            (tool === "get_session_info" ? (
+            (tool === "get_session_info" || tool === "get_agent_options" ? (
               <PlainOutputBlock>{resultText}</PlainOutputBlock>
             ) : (
               <MarkdownBlock>{resultText}</MarkdownBlock>
