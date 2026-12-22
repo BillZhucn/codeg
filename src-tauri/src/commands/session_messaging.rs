@@ -850,32 +850,151 @@ impl SessionMessagingAccess for DbSessionMessaging {
                 .await;
         }
 
-        let applied_options = if !options.is_empty() {
-            match self
+        // When waking an offline target with explicit overrides, hold
+        // `prompt_lock` continuously across the idle check, option RPCs,
+        // selection bind, hop reservation, and prompt enqueue so a concurrent
+        // wake/attach cannot start a turn mid-override (spawn dedup only covers
+        // establishment, not option application).
+        if !options.is_empty() {
+            let blocks = vec![PromptInputBlock::Text { text: envelope }];
+            let disconnect_if_idle = || async {
+                let should_disconnect = match self.manager.get_state(&outcome.connection_id).await {
+                    Some(state_arc) => !state_arc.read().await.turn_in_flight,
+                    None => false,
+                };
+                if should_disconnect {
+                    let _ = self.manager.disconnect(&outcome.connection_id).await;
+                }
+            };
+            let reserved = match self
                 .manager
-                .apply_session_option_overrides(&outcome.connection_id, &options, false)
+                .reserve_idle_and_apply_options(
+                    &outcome.connection_id,
+                    &blocks,
+                    target.folder_id,
+                    target_session_id,
+                    &PromptSource::delegation(),
+                    &options,
+                )
                 .await
             {
-                Ok(applied) => Some(applied),
-                Err(err) => {
-                    let should_disconnect =
-                        match self.manager.get_state(&outcome.connection_id).await {
-                            Some(state_arc) => !state_arc.read().await.turn_in_flight,
-                            None => false,
-                        };
-                    if should_disconnect {
-                        let _ = self.manager.disconnect(&outcome.connection_id).await;
-                    }
+                Ok(r) => r,
+                Err(crate::acp::manager::IdleOptionError::Busy) => {
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "cannot_change_options_while_running",
+                        "Target session has a turn in flight; wait until it finishes before changing model/effort/mode, or omit those fields to steer the active turn.",
+                    );
+                }
+                Err(crate::acp::manager::IdleOptionError::BlockedOnUser) => {
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "target_blocked_on_user",
+                        "Target session is waiting on a user permission, question, or plan approval.",
+                    );
+                }
+                Err(crate::acp::manager::IdleOptionError::Denied(reason)) => {
+                    disconnect_if_idle().await;
+                    return SendSessionMessageOutcome::refused(target_session_id, "denied", reason);
+                }
+                Err(crate::acp::manager::IdleOptionError::Options(err)) => {
+                    disconnect_if_idle().await;
                     return SendSessionMessageOutcome::refused(
                         target_session_id,
                         err.code,
                         err.message,
                     );
                 }
+                Err(crate::acp::manager::IdleOptionError::Failed(err)) => {
+                    disconnect_if_idle().await;
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "send_failed",
+                        err.to_string(),
+                    );
+                }
+            };
+
+            if let Some(row_id) = selection.row_id {
+                if let Err(err) = self
+                    .manager
+                    .bind_selection_conversation(
+                        &outcome.connection_id,
+                        row_id,
+                        selection.composer_mode_id,
+                    )
+                    .await
+                {
+                    self.manager
+                        .rollback_idle_reservation(&outcome.connection_id, reserved)
+                        .await;
+                    disconnect_if_idle().await;
+                    return SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        "spawn_failed",
+                        err.to_string(),
+                    );
+                }
             }
-        } else {
-            None
-        };
+
+            let applied = reserved.applied.clone();
+            let reservation = self.reserve_hop(target_session_id, next_hop).await;
+            let send_res = self
+                .manager
+                .send_prompt_linked_with_reservation(
+                    &self.db,
+                    &outcome.connection_id,
+                    reserved,
+                    blocks,
+                    target.folder_id,
+                    target_session_id,
+                    Vec::new(),
+                    PromptSource::delegation(),
+                )
+                .await
+                .and_then(PromptSendOutcome::into_result);
+
+            return match send_res {
+                Ok(_) => {
+                    self.commit_hop(reservation).await;
+                    SendSessionMessageOutcome::delivered(
+                        target_session_id,
+                        SessionMessageDelivery::ResumedAndStarted,
+                        target_agent,
+                        target_title,
+                        next_hop,
+                        MAX_SESSION_MESSAGE_HOPS,
+                    )
+                    .with_applied_options(applied)
+                }
+                Err(e) => {
+                    self.rollback_hop(reservation).await;
+                    let is_busy = matches!(e, AcpError::TurnInProgress);
+                    if !is_busy {
+                        let should_disconnect =
+                            match self.manager.get_state(&outcome.connection_id).await {
+                                Some(state_arc) => {
+                                    let turn_in_flight = state_arc.read().await.turn_in_flight;
+                                    should_disconnect_after_spawn_send_error(&e, turn_in_flight)
+                                }
+                                None => false,
+                            };
+                        if should_disconnect {
+                            let _ = self.manager.disconnect(&outcome.connection_id).await;
+                        }
+                    }
+                    SendSessionMessageOutcome::refused(
+                        target_session_id,
+                        if is_busy {
+                            "target_busy"
+                        } else {
+                            "send_failed"
+                        },
+                        e.to_string(),
+                    )
+                }
+            };
+        }
 
         if let Some(row_id) = selection.row_id {
             if let Err(err) = self
@@ -915,18 +1034,14 @@ impl SessionMessagingAccess for DbSessionMessaging {
         match send_res {
             Ok(_) => {
                 self.commit_hop(reservation).await;
-                let mut out = SendSessionMessageOutcome::delivered(
+                SendSessionMessageOutcome::delivered(
                     target_session_id,
                     SessionMessageDelivery::ResumedAndStarted,
                     target_agent,
                     target_title,
                     next_hop,
                     MAX_SESSION_MESSAGE_HOPS,
-                );
-                if let Some(applied) = applied_options {
-                    out = out.with_applied_options(applied);
-                }
-                out
+                )
             }
             Err(e) => {
                 self.rollback_hop(reservation).await;
