@@ -1,5 +1,5 @@
 import { useEffect } from "react"
-import { act, cleanup, render } from "@testing-library/react"
+import { act, cleanup, render, waitFor } from "@testing-library/react"
 import { useTranslations } from "next-intl"
 import {
   afterEach,
@@ -4401,6 +4401,180 @@ describe("out-of-turn wire guard + background activity", () => {
         ?.backgroundTurns
     ).toHaveLength(1)
     expect(notify).toHaveBeenCalledTimes(1)
+
+    resetConversationRuntimeStore()
+  })
+
+  it("background_activity overlay fold while prompting retires covered localTurns and preserves liveMessage", async () => {
+    const {
+      getTimelineTurns,
+      useConversationRuntimeStore,
+      resetConversationRuntimeStore,
+    } = await import("@/stores/conversation-runtime-store")
+    const { getFolderConversation } = await import("@/lib/api")
+    const mockGet = vi.mocked(getFolderConversation)
+    mockGet.mockReset()
+    resetConversationRuntimeStore()
+
+    const CID = 9009
+    const baseTs = (secs: number) =>
+      new Date(1_700_000_000_000 + secs * 1000).toISOString()
+    const initialHistory = [
+      {
+        id: "cc-0-user",
+        role: "user" as const,
+        blocks: [{ type: "text" as const, text: "first question" }],
+        timestamp: baseTs(0),
+      },
+      {
+        id: "cc-0",
+        role: "assistant" as const,
+        blocks: [{ type: "text" as const, text: "first answer" }],
+        timestamp: baseTs(1),
+      },
+    ]
+    const makeDetail = (turns: typeof initialHistory) => ({
+      summary: {
+        id: CID,
+        folder_id: 1,
+        agent_type: "claude_code" as const,
+        title: null,
+        title_locked: false,
+        status: "in_progress" as const,
+        kind: "regular" as const,
+        model: null,
+        git_branch: null,
+        external_id: "sess-1",
+        message_count: turns.length,
+        child_count: 0,
+        created_at: baseTs(0),
+        updated_at: baseTs(3),
+        pinned_at: null,
+      },
+      turns,
+      session_stats: null,
+      transcript_watermark: 1000,
+      in_flight_user_turn_id: null,
+      turns_offset: 0,
+      turns_total: turns.length,
+    })
+
+    useConversationRuntimeStore.setState({
+      byConversationId: new Map([
+        [
+          CID,
+          {
+            conversationId: CID,
+            externalId: "sess-1",
+            dbConversationId: CID,
+            detail: makeDetail(initialHistory),
+            detailLoading: false,
+            detailError: null,
+            acpLoadError: null,
+            localTurns: [
+              {
+                id: "opt-old",
+                role: "user",
+                blocks: [{ type: "text", text: "old question" }],
+                timestamp: baseTs(2),
+              },
+              {
+                id: "live-old",
+                role: "assistant",
+                blocks: [{ type: "text", text: "old answer" }],
+                timestamp: baseTs(3),
+              },
+            ],
+            backgroundTurns: [],
+            pendingBackgroundSettlements: [],
+            pendingCancelledTurnReports: null,
+            optimisticTurns: [],
+            liveMessage: null,
+            syncState: "idle",
+            activeTurnToken: null,
+            lastTurnOwned: false,
+            liveOwnsActiveTurn: false,
+            delegationKickoffText: null,
+            sessionStats: null,
+            historyAssistantBaseline: 1,
+            batchBoundaryIndex: 2,
+            batchBoundaryPrefixHash: null,
+            loadingOlderTurns: false,
+            olderTurnsPrependEpoch: 0,
+            pendingOutOfTurnContent: false,
+            pendingCleanup: false,
+          },
+        ],
+      ]),
+      conversationIdByExternalId: new Map([["sess-1", CID]]),
+    })
+
+    mockGet.mockResolvedValueOnce(
+      makeDetail([
+        ...initialHistory,
+        {
+          id: "cc-2-user",
+          role: "user",
+          blocks: [{ type: "text", text: "old question" }],
+          timestamp: baseTs(2),
+        },
+        {
+          id: "cc-2",
+          role: "assistant",
+          blocks: [{ type: "text", text: "old answer" }],
+          timestamp: baseTs(3),
+        },
+      ])
+    )
+
+    const handlers = await mountOwnerConnection()
+    const liveMsg = {
+      id: "live-active",
+      role: "assistant" as const,
+      content: [{ type: "text" as const, text: "streaming reply" }],
+      startedAt: 1_700_000_004_000,
+    }
+    useConversationRuntimeStore
+      .getState()
+      .actions.setLiveMessage(CID, liveMsg, true)
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "status_changed",
+      status: "prompting",
+    })
+    emitAcpEvent(handlers, {
+      seq: 2,
+      connection_id: "spawned-conn",
+      type: "background_activity",
+      session_id: "sess-1",
+      turns: Array.from({ length: 61 }, (_, idx) => ({
+        id: `bg-fold-${idx}`,
+        role: "assistant" as const,
+        blocks: [{ type: "text" as const, text: `bg ${idx}` }],
+        timestamp: baseTs(10 + idx),
+      })),
+      outstanding: 0,
+      watermark: 8192,
+    })
+
+    await waitFor(() => {
+      expect(mockGet).toHaveBeenCalledWith(CID, { tailTurns: 120 })
+      expect(
+        useConversationRuntimeStore.getState().byConversationId.get(CID)
+          ?.localTurns
+      ).toEqual([])
+    })
+
+    const session = useConversationRuntimeStore
+      .getState()
+      .byConversationId.get(CID)
+    expect(session?.liveMessage?.id).toBe("live-active")
+    const timelineIds = getTimelineTurns(CID).map((e) => e.turn.id)
+    expect(timelineIds).toContain("cc-2-user")
+    expect(timelineIds).toContain("cc-2")
+    expect(timelineIds).not.toContain("opt-old")
+    expect(timelineIds).not.toContain("live-old")
 
     resetConversationRuntimeStore()
   })
