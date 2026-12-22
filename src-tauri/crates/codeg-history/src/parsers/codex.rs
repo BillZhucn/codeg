@@ -6390,6 +6390,10 @@ impl CodexParser {
         // what lets its card be titled by the command it is waiting on instead
         // of a bare `wait`. See `extract_shell_session_ids`.
         let mut call_id_commands: HashMap<String, String> = HashMap::new();
+        let mut codex_external_links: HashMap<
+            String,
+            Vec<super::codex_external_link::CodexExternalSessionRef>,
+        > = HashMap::new();
         let mut shell_sessions: HashMap<String, ShellSession> = HashMap::new();
         // Calls that only collect more of an earlier command's output: poll
         // `tool_use_id` → `tool_use_id` of the card holding that command. The
@@ -7996,6 +8000,28 @@ impl CodexParser {
                                     } else {
                                         raw_output
                                     };
+                                    if let (Some(id), Some(out_text)) =
+                                        (tool_use_id.as_ref(), output.as_deref())
+                                    {
+                                        let target = poll_origins
+                                            .get(id)
+                                            .map(String::as_str)
+                                            .unwrap_or(id.as_str());
+                                        if let Some(command) = call_id_commands.get(target) {
+                                            let links =
+                                                super::codex_external_link::extract_codex_external_sessions_for_shell_command(
+                                                    command, out_text,
+                                                );
+                                            if !links.is_empty() {
+                                                super::codex_external_link::merge_codex_external_refs(
+                                                    codex_external_links
+                                                        .entry(target.to_string())
+                                                        .or_default(),
+                                                    links,
+                                                );
+                                            }
+                                        }
+                                    }
                                     let is_error = envelope_error
                                         || infer_tool_call_output_is_error(
                                             payload,
@@ -8720,6 +8746,24 @@ impl CodexParser {
             &mut attr_tracker,
         );
         super::relocate_orphaned_tool_results(&mut turns);
+        if !codex_external_links.is_empty() {
+            for turn in &mut turns {
+                for block in &mut turn.blocks {
+                    if let ContentBlock::ToolUse {
+                        tool_use_id: Some(id),
+                        meta,
+                        ..
+                    } = block
+                    {
+                        if let Some(refs) = codex_external_links.get(id) {
+                            super::codex_external_link::stamp_codex_external_sessions_meta(
+                                meta, refs,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         super::structurize_read_tool_output(&mut turns);
         super::resolve_patch_line_numbers_tracking(&mut turns, cwd.as_deref());
         // After relocation every turn's `completed_at` is final — tile the
@@ -24241,5 +24285,105 @@ MEMORY.md:1-2|note=[ctx]
             detail2.summary.external_session_kind,
             Some(ExternalSessionKind::CodexCompanion)
         );
+    }
+
+    #[test]
+    fn exec_command_stamps_codex_external_session_meta_and_rejects_non_codex_cmd() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("create sessions");
+        let parent_id = "01a299f4-0000-7000-8000-000000000010";
+        let child_id = "01a29aa1-f0e5-7873-9f67-6af5057b4b20";
+        let pad = "x".repeat(700);
+        let path = sessions.join(format!("rollout-2026-12-22T00-10-00-{parent_id}.jsonl"));
+        let lines = [
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": parent_id,
+                    "cwd": "/tmp/proj",
+                    "originator": "Codex Desktop",
+                    "source": "vscode"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:01Z",
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "run audit"}
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": "call_codex_exec",
+                    "arguments": serde_json::json!({
+                        "cmd": "/usr/local/bin/codex exec -s read-only \"audit\""
+                    }).to_string()
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:03Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_codex_exec",
+                    "output": format!("Chunk ID: a\nWall time: 1.0 seconds\nOutput:\n{pad}\nsession id: {child_id}\n")
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:04Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": "call_plain",
+                    "arguments": serde_json::json!({"cmd": "git diff"}).to_string()
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:05Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_plain",
+                    "output": format!("Output:\nOpenAI Codex\nsession id: {child_id}\n")
+                }
+            }),
+        ];
+        std::fs::write(
+            &path,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .expect("write rollout");
+
+        let parser = CodexParser::with_base_dir(sessions);
+        let detail = parser.get_conversation(parent_id).expect("detail");
+        let meta_for = |call_id: &str| {
+            detail
+                .turns
+                .iter()
+                .flat_map(|t| t.blocks.iter())
+                .find_map(|b| match b {
+                    ContentBlock::ToolUse {
+                        tool_use_id: Some(id),
+                        meta,
+                        ..
+                    } if id == call_id => meta.clone(),
+                    _ => None,
+                })
+        };
+        assert_eq!(
+            meta_for("call_codex_exec"),
+            Some(serde_json::json!({
+                "codexExternalSession": {
+                    "childSessionId": child_id,
+                    "origin": "exec"
+                }
+            }))
+        );
+        assert_eq!(meta_for("call_plain"), None);
     }
 }
