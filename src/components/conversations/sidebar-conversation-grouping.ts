@@ -1571,58 +1571,103 @@ function pushConversationRow(
   }
 }
 
-function hasRunningDescendantInner(
+function countRunningDescendantsInner(
   conv: DbConversationSummary,
   childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>,
   childrenLoading: ReadonlySet<number>,
   visited: Set<number>
-): boolean {
-  if (visited.has(conv.id)) return false
+): number {
+  if (visited.has(conv.id)) return 0
   visited.add(conv.id)
   const kids = childrenByParent.get(conv.id)
   if (kids !== undefined) {
+    let loadedRunning = 0
     for (const kid of kids) {
-      if (
-        kid.status === "in_progress" ||
-        hasRunningDescendantInner(
-          kid,
-          childrenByParent,
-          childrenLoading,
-          visited
-        )
-      ) {
-        return true
+      if (visited.has(kid.id)) continue
+      if (kid.status === "in_progress") {
+        loadedRunning += 1
       }
+      loadedRunning += countRunningDescendantsInner(
+        kid,
+        childrenByParent,
+        childrenLoading,
+        visited
+      )
     }
     // While an initial fetch is still in flight (`childrenLoading`), `kids` is
     // only a partial buffer (often `[]`), so keep consulting the DB aggregate
     // until the snapshot settles to avoid a one-frame drop out of "In Progress".
     if (!childrenLoading.has(conv.id)) {
-      return false
+      return loadedRunning
     }
+    return Math.max(loadedRunning, conv.running_child_count ?? 0)
   }
-  return (conv.running_child_count ?? 0) > 0
+  return conv.running_child_count ?? 0
 }
 
-function hasAwaitingDescendantInner(
+export function countConversationTreeRunning(
   conv: DbConversationSummary,
-  attention: AttentionIndex,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED
+): number {
+  const own = conv.status === "in_progress" ? 1 : 0
+  return (
+    own +
+    countRunningDescendantsInner(
+      conv,
+      childrenByParent,
+      childrenLoading,
+      new Set()
+    )
+  )
+}
+
+function collectMatchingDescendantIds(
+  rootId: number,
+  targetIds: ReadonlySet<number> | ReadonlyMap<number, unknown>,
   childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>,
-  visited: Set<number>
-): boolean {
-  if (visited.has(conv.id)) return false
-  visited.add(conv.id)
-  const kids = childrenByParent.get(conv.id)
-  if (!kids) return false
-  for (const kid of kids) {
-    if (
-      attention.has(kid.id) ||
-      hasAwaitingDescendantInner(kid, attention, childrenByParent, visited)
-    ) {
-      return true
+  parentByConversationId: ReadonlyMap<number, number>
+): Set<number> {
+  const matched = new Set<number>()
+  const visited = new Set<number>([rootId])
+
+  const walkLoaded = (parentId: number): void => {
+    const kids = childrenByParent.get(parentId)
+    if (!kids) return
+    for (const kid of kids) {
+      if (visited.has(kid.id)) continue
+      visited.add(kid.id)
+      if (targetIds.has(kid.id)) matched.add(kid.id)
+      walkLoaded(kid.id)
     }
   }
-  return false
+  walkLoaded(rootId)
+
+  if (parentByConversationId.size > 0) {
+    for (const candidateId of targetIds.keys()) {
+      if (candidateId === rootId || matched.has(candidateId)) continue
+      const chainVisited = new Set<number>([candidateId])
+      let cur = parentByConversationId.get(candidateId)
+      for (
+        let depth = 0;
+        depth < MAX_RENDER_DEPTH && cur !== undefined;
+        depth++
+      ) {
+        if (cur === rootId) {
+          matched.add(candidateId)
+          break
+        }
+        if (chainVisited.has(cur)) break
+        chainVisited.add(cur)
+        cur = parentByConversationId.get(cur)
+      }
+    }
+  }
+
+  return matched
 }
 
 function hasMatchingSelectedDescendant(
@@ -1646,73 +1691,24 @@ function hasMatchingSelectedDescendant(
   return false
 }
 
-function hasAwaitingDescendantByParentLinks(
-  ancestorId: number,
-  attention: AttentionIndex,
-  parentByConversationId: ReadonlyMap<number, number>
-): boolean {
-  if (parentByConversationId.size === 0) return false
-  for (const blockedId of attention.keys()) {
-    if (blockedId === ancestorId) continue
-    const visited = new Set<number>([blockedId])
-    let cur = parentByConversationId.get(blockedId)
-    for (
-      let depth = 0;
-      depth < MAX_RENDER_DEPTH && cur !== undefined;
-      depth++
-    ) {
-      if (cur === ancestorId) return true
-      if (visited.has(cur)) break
-      visited.add(cur)
-      cur = parentByConversationId.get(cur)
-    }
-  }
-  return false
-}
-
-function hasUncheckedDescendantInner(
+export function countConversationTreeUnchecked(
   conv: DbConversationSummary,
-  uncheckedIds: ReadonlySet<number>,
-  childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>,
-  visited: Set<number>
-): boolean {
-  if (visited.has(conv.id)) return false
-  visited.add(conv.id)
-  const kids = childrenByParent.get(conv.id)
-  if (!kids) return false
-  for (const kid of kids) {
-    if (
-      uncheckedIds.has(kid.id) ||
-      hasUncheckedDescendantInner(kid, uncheckedIds, childrenByParent, visited)
-    ) {
-      return true
-    }
-  }
-  return false
-}
-
-function hasUncheckedDescendantByParentLinks(
-  ancestorId: number,
-  uncheckedIds: ReadonlySet<number>,
-  parentByConversationId: ReadonlyMap<number, number>
-): boolean {
-  if (parentByConversationId.size === 0 || uncheckedIds.size === 0) return false
-  for (const uncheckedId of uncheckedIds) {
-    if (uncheckedId === ancestorId) continue
-    const visited = new Set<number>([uncheckedId])
-    let cur = parentByConversationId.get(uncheckedId)
-    for (
-      let depth = 0;
-      depth < MAX_RENDER_DEPTH && cur !== undefined;
-      depth++
-    ) {
-      if (cur === ancestorId) return true
-      if (visited.has(cur)) break
-      visited.add(cur)
-      cur = parentByConversationId.get(cur)
-    }
-  }
-  return false
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
+): number {
+  if (uncheckedIds.size === 0) return 0
+  const matched = collectMatchingDescendantIds(
+    conv.id,
+    uncheckedIds,
+    childrenByParent,
+    parentByConversationId
+  )
+  if (uncheckedIds.has(conv.id)) matched.add(conv.id)
+  return matched.size
 }
 
 export function isConversationTreeUnchecked(
@@ -1724,17 +1720,100 @@ export function isConversationTreeUnchecked(
   > = EMPTY_CHILDREN,
   parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
 ): boolean {
-  if (uncheckedIds.size === 0) return false
-  if (uncheckedIds.has(conv.id)) return true
-  if (
-    hasUncheckedDescendantInner(conv, uncheckedIds, childrenByParent, new Set())
-  ) {
-    return true
+  return (
+    countConversationTreeUnchecked(
+      conv,
+      uncheckedIds,
+      childrenByParent,
+      parentByConversationId
+    ) > 0
+  )
+}
+
+export function countConversationTreePriority(
+  conv: DbConversationSummary,
+  attention?: AttentionIndex | null,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED,
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID,
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED
+): number {
+  const loadedIds = new Set<number>()
+  let loadedPriorityCount = 0
+  let unloadedRunningCount = 0
+
+  const walk = (node: DbConversationSummary): number => {
+    if (loadedIds.has(node.id)) return 0
+    loadedIds.add(node.id)
+    const nodeRunning = node.status === "in_progress" ? 1 : 0
+    if (
+      nodeRunning > 0 ||
+      Boolean(attention?.has(node.id)) ||
+      uncheckedIds.has(node.id)
+    ) {
+      loadedPriorityCount += 1
+    }
+    const kids = childrenByParent.get(node.id)
+    if (kids === undefined) {
+      const subUnloaded = node.running_child_count ?? 0
+      unloadedRunningCount += subUnloaded
+      return nodeRunning + subUnloaded
+    }
+    let descRunning = 0
+    for (const kid of kids) {
+      if (loadedIds.has(kid.id)) continue
+      descRunning += walk(kid)
+    }
+    if (childrenLoading.has(node.id)) {
+      const missingRunning = Math.max(
+        0,
+        (node.running_child_count ?? 0) - descRunning
+      )
+      unloadedRunningCount += missingRunning
+      descRunning += missingRunning
+    }
+    return nodeRunning + descRunning
   }
-  return hasUncheckedDescendantByParentLinks(
-    conv.id,
-    uncheckedIds,
-    parentByConversationId
+
+  walk(conv)
+
+  let unloadedAwaitingCount = 0
+  if (attention && attention.size > 0) {
+    const blockedDescendants = collectMatchingDescendantIds(
+      conv.id,
+      attention,
+      EMPTY_CHILDREN,
+      parentByConversationId
+    )
+    for (const blockedId of blockedDescendants) {
+      if (!loadedIds.has(blockedId)) {
+        unloadedAwaitingCount += 1
+      }
+    }
+  }
+
+  let unloadedUncheckedCount = 0
+  if (uncheckedIds.size > 0) {
+    const uncheckedDescendants = collectMatchingDescendantIds(
+      conv.id,
+      uncheckedIds,
+      EMPTY_CHILDREN,
+      parentByConversationId
+    )
+    for (const uncheckedId of uncheckedDescendants) {
+      if (!loadedIds.has(uncheckedId) && !attention?.has(uncheckedId)) {
+        unloadedUncheckedCount += 1
+      }
+    }
+  }
+
+  return (
+    loadedPriorityCount +
+    Math.max(unloadedRunningCount, unloadedAwaitingCount) +
+    unloadedUncheckedCount
   )
 }
 
@@ -1786,37 +1865,54 @@ export function hasConversationActiveDescendant(
   if (
     attention &&
     attention.size > 0 &&
-    (hasAwaitingDescendantInner(conv, attention, childrenByParent, new Set()) ||
-      hasAwaitingDescendantByParentLinks(
-        conv.id,
-        attention,
-        parentByConversationId
-      ))
+    collectMatchingDescendantIds(
+      conv.id,
+      attention,
+      childrenByParent,
+      parentByConversationId
+    ).size > 0
   ) {
     return true
   }
   if (
     uncheckedIds.size > 0 &&
-    (hasUncheckedDescendantInner(
-      conv,
+    collectMatchingDescendantIds(
+      conv.id,
       uncheckedIds,
       childrenByParent,
-      new Set()
-    ) ||
-      hasUncheckedDescendantByParentLinks(
-        conv.id,
-        uncheckedIds,
-        parentByConversationId
-      ))
+      parentByConversationId
+    ).size > 0
   ) {
     return true
   }
-  return hasRunningDescendantInner(
-    conv,
-    childrenByParent,
-    childrenLoading,
-    new Set()
+  return (
+    countRunningDescendantsInner(
+      conv,
+      childrenByParent,
+      childrenLoading,
+      new Set()
+    ) > 0
   )
+}
+
+export function countConversationTreeAwaiting(
+  conv: DbConversationSummary,
+  attention?: AttentionIndex | null,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
+): number {
+  if (!attention || attention.size === 0) return 0
+  const matched = collectMatchingDescendantIds(
+    conv.id,
+    attention,
+    childrenByParent,
+    parentByConversationId
+  )
+  if (attention.has(conv.id)) matched.add(conv.id)
+  return matched.size
 }
 
 export function isConversationTreeAwaiting(
@@ -1828,17 +1924,13 @@ export function isConversationTreeAwaiting(
   > = EMPTY_CHILDREN,
   parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
 ): boolean {
-  if (!attention || attention.size === 0) return false
-  if (attention.has(conv.id)) return true
-  if (
-    hasAwaitingDescendantInner(conv, attention, childrenByParent, new Set())
-  ) {
-    return true
-  }
-  return hasAwaitingDescendantByParentLinks(
-    conv.id,
-    attention,
-    parentByConversationId
+  return (
+    countConversationTreeAwaiting(
+      conv,
+      attention,
+      childrenByParent,
+      parentByConversationId
+    ) > 0
   )
 }
 
@@ -1850,12 +1942,8 @@ export function isConversationTreeRunning(
   > = EMPTY_CHILDREN,
   childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED
 ): boolean {
-  if (conv.status === "in_progress") return true
-  return hasRunningDescendantInner(
-    conv,
-    childrenByParent,
-    childrenLoading,
-    new Set()
+  return (
+    countConversationTreeRunning(conv, childrenByParent, childrenLoading) > 0
   )
 }
 
@@ -2176,11 +2264,27 @@ export function buildActivityRows(args: {
   for (const { groupId, dayStartMs } of orderedGroups) {
     const bucket = buckets.get(groupId)
     if (!bucket || bucket.items.length === 0) continue
+    const count =
+      groupId === "priorities"
+        ? bucket.items.reduce(
+            (sum, conv) =>
+              sum +
+              countConversationTreePriority(
+                conv,
+                attention,
+                childrenByParent,
+                childrenLoading,
+                parentByConversationId,
+                uncheckedIds
+              ),
+            0
+          )
+        : bucket.items.length
     rows.push({
       kind: "activity-group",
       groupId,
       ...(dayStartMs !== undefined ? { dayStartMs } : {}),
-      count: bucket.items.length,
+      count,
       ...(emittedGroup ? {} : { isFirst: true }),
     })
     emittedGroup = true
@@ -2722,10 +2826,26 @@ export function buildRows(args: {
       for (const gid of RECENT_TIME_GROUP_ORDER) {
         const bucket = buckets.get(gid)
         if (!bucket) continue
+        const count =
+          gid === "priorities"
+            ? bucket.reduce(
+                (sum, conv) =>
+                  sum +
+                  countConversationTreePriority(
+                    conv,
+                    attention,
+                    childrenByParent,
+                    childrenLoading,
+                    parentByConversationId,
+                    uncheckedIds
+                  ),
+                0
+              )
+            : bucket.length
         rows.push({
           kind: "recent-time-group",
           groupId: gid,
-          count: bucket.length,
+          count,
         })
         for (const conv of bucket) {
           pushConversationRow(

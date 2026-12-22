@@ -23,6 +23,10 @@ import {
   classifyRecentConversation,
   collectActiveSubtreeParentIds,
   conversationTreeUpdatedAt,
+  countConversationTreeAwaiting,
+  countConversationTreePriority,
+  countConversationTreeRunning,
+  countConversationTreeUnchecked,
   hasConversationActiveDescendant,
   isConversationActive,
   isConversationTreeAwaiting,
@@ -2741,5 +2745,235 @@ describe("buildRows — per-folder preview limit", () => {
       remaining: 5,
       canReset: true,
     })
+  })
+})
+
+describe("per-session subtree counts", () => {
+  it("counts running sessions accurately across loaded, unloaded, loading, and settled subtrees", () => {
+    // Root running + unloaded running child = 2.
+    expect(
+      countConversationTreeRunning(
+        conv(1, 10, { status: "in_progress", running_child_count: 1 })
+      )
+    ).toBe(2)
+
+    // Idle root + 2 unloaded running children = 2.
+    expect(
+      countConversationTreeRunning(
+        conv(2, 10, { status: "pending_review", running_child_count: 2 })
+      )
+    ).toBe(2)
+
+    // Running root + loaded running child + unloaded running grandchild = 3.
+    const root = conv(3, 10, {
+      status: "in_progress",
+      child_count: 1,
+      running_child_count: 2,
+    })
+    const loadedChild = conv(31, 10, {
+      parent_id: 3,
+      status: "in_progress",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    expect(
+      countConversationTreeRunning(root, new Map([[3, [loadedChild]]]))
+    ).toBe(3)
+
+    // In-flight fetch with partial buffer preserves the DB aggregate floor.
+    const loadingRoot = conv(4, 10, {
+      status: "pending_review",
+      child_count: 2,
+      running_child_count: 2,
+    })
+    const partialChild = conv(41, 10, {
+      parent_id: 4,
+      status: "in_progress",
+    })
+    expect(
+      countConversationTreeRunning(
+        loadingRoot,
+        new Map([[4, [partialChild]]]),
+        new Set([4])
+      )
+    ).toBe(2)
+
+    // Loaded & settled children override a stale DB running_child_count.
+    const settledRoot = conv(5, 10, {
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const settledChild = conv(51, 10, {
+      parent_id: 5,
+      status: "pending_review",
+    })
+    expect(
+      countConversationTreeRunning(settledRoot, new Map([[5, [settledChild]]]))
+    ).toBe(0)
+  })
+
+  it("counts awaiting and unchecked sessions across a tree without double-counting", () => {
+    const root = conv(10, 10, { child_count: 2 })
+    const childA = conv(11, 10, { parent_id: 10 })
+    const childB = conv(12, 10, { parent_id: 10 })
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [10, [childA, childB]],
+    ])
+    const parentByConversationId = new Map<number, number>([
+      [11, 10],
+      [12, 10],
+      [13, 12],
+    ])
+
+    // Root + loaded childA + unloaded grandchild 13 = 3 awaiting (childA deduped).
+    expect(
+      countConversationTreeAwaiting(
+        root,
+        new Map([
+          [10, "permission"],
+          [11, "question"],
+          [13, "plan"],
+        ]),
+        childrenByParent,
+        parentByConversationId
+      )
+    ).toBe(3)
+
+    // Loaded childA + loaded childB + unloaded grandchild 13 = 3 unchecked (deduped).
+    expect(
+      countConversationTreeUnchecked(
+        root,
+        new Set([11, 12, 13]),
+        childrenByParent,
+        parentByConversationId
+      )
+    ).toBe(3)
+  })
+
+  it("counts priority sessions without double-counting blocked running nodes and counts disjoint unchecked children", () => {
+    // Loaded root both in_progress AND awaiting counts once.
+    const loadedBoth = conv(20, 10, { status: "in_progress" })
+    expect(
+      countConversationTreePriority(
+        loadedBoth,
+        new Map([[20, "permission"]]),
+        new Map(),
+        new Set(),
+        new Map(),
+        new Set([20])
+      )
+    ).toBe(1)
+
+    // Unloaded running child that is also awaiting counts once via max().
+    const rootUnloadedBoth = conv(21, 10, {
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    expect(
+      countConversationTreePriority(
+        rootUnloadedBoth,
+        new Map([[211, "permission"]]),
+        new Map(),
+        new Set(),
+        new Map([[211, 21]]),
+        new Set()
+      )
+    ).toBe(1)
+
+    // Unloaded running child + disjoint unloaded unchecked child = 2.
+    const rootDisjoint = conv(22, 10, {
+      status: "pending_review",
+      child_count: 2,
+      running_child_count: 1,
+    })
+    expect(
+      countConversationTreePriority(
+        rootDisjoint,
+        null,
+        new Map(),
+        new Set(),
+        new Map([[222, 22]]),
+        new Set([222])
+      )
+    ).toBe(2)
+
+    // Partially loaded fetch keeps total accurate via missingRunning floor.
+    const loadingRoot = conv(23, 10, {
+      status: "pending_review",
+      child_count: 2,
+      running_child_count: 2,
+    })
+    const bufferedChild = conv(231, 10, {
+      parent_id: 23,
+      status: "in_progress",
+    })
+    expect(
+      countConversationTreePriority(
+        loadingRoot,
+        null,
+        new Map([[23, [bufferedChild]]]),
+        new Set([23]),
+        new Map(),
+        new Set()
+      )
+    ).toBe(2)
+  })
+
+  it("reports per-session count on Recent priorities header while keeping root-based pagination", () => {
+    const now = new Date(2026, 11, 19, 15, 0, 0).getTime()
+    const tree1Root = conv(30, 10, {
+      status: "in_progress",
+      child_count: 1,
+      running_child_count: 1,
+      updated_at: new Date(now - 5 * MINUTE).toISOString(),
+    })
+    const tree1Child = conv(31, 10, {
+      parent_id: 30,
+      status: "in_progress",
+    })
+    const tree2Root = conv(32, 10, {
+      status: "in_progress",
+      updated_at: new Date(now - 4 * MINUTE).toISOString(),
+    })
+    const idleSettled = Array.from({ length: 10 }, (_, i) =>
+      conv(40 + i, 10, {
+        status: "pending_review",
+        updated_at: new Date(now - (10 + i) * MINUTE).toISOString(),
+      })
+    )
+
+    const rows = buildRows({
+      pinned: [],
+      pinnedExpanded: true,
+      orderedFolderIds: [10],
+      byFolder: new Map(),
+      folderExpanded: { 10: true },
+      folderTotalCounts: new Map(),
+      foldersExpanded: true,
+      chatConversations: [],
+      chatsExpanded: true,
+      recentConversations: [tree2Root, tree1Root, ...idleSettled],
+      recentExpanded: true,
+      showRecent: true,
+      recentLimit: RECENT_PAGE_SIZE,
+      recentGroupingMode: "time",
+      conversationExpanded: new Set([30]),
+      childrenByParent: new Map([[30, [tree1Child]]]),
+      currentTime: now,
+    })
+
+    const prioritiesHeader = rows.find(
+      (r) => r.kind === "recent-time-group" && r.groupId === "priorities"
+    )
+    expect(prioritiesHeader).toEqual({
+      kind: "recent-time-group",
+      groupId: "priorities",
+      count: 3,
+    })
+    // Pagination quota still counts 2 root priority rows (leaving 8 dated rows on page 1, 2 remaining).
+    const recentMore = rows.find((r) => r.kind === "recent-more")
+    expect(recentMore).toEqual({ kind: "recent-more", remaining: 2 })
   })
 })
