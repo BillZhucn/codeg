@@ -16,7 +16,8 @@ export interface CodexExternalSessionRef {
 
 const COMPANION_CMD_RE =
   /(?:codex-companion(?:\.mjs)?\b|\/codex:(?:rescue|review|adversarial-review)\b)/i
-const EXEC_CMD_RE = /(?:^|[\s|&;("'`])codex(?:\.exe|\.cmd)?\b[\s\S]*\bexec\b/i
+const EXEC_CMD_RE =
+  /(?:^|[\s|&;("'`/\\])codex(?:\.exe|\.cmd)?["']?(?:\s|[;&|])[\s\S]*\bexec\b/i
 const COMPANION_BANNER_RE =
   /\[codex\]\s+(?:Thread ready|Resumed thread|Thread resumed)\s*\(\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*\)/gi
 const COMPANION_THREAD_JSON_RE =

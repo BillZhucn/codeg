@@ -43,8 +43,10 @@ fn companion_cmd_regex() -> &'static Regex {
 fn exec_cmd_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:^|[\s|&;("'`])codex(?:\.exe|\.cmd)?\b[\s\S]*\bexec\b"#)
-            .expect("codex exec command regex")
+        Regex::new(
+            r#"(?i)(?:^|[\s|&;("'`/\\])codex(?:\.exe|\.cmd)?["']?(?:\s|[;&|])[\s\S]*\bexec\b"#,
+        )
+        .expect("codex exec command regex")
     })
 }
 
@@ -420,6 +422,31 @@ mod tests {
                 origin: CodexExternalOrigin::Exec,
             }]
         );
+        assert_eq!(
+            extract_codex_external_sessions_for_shell_command(
+                "/usr/local/bin/codex exec -s read-only \"audit\"",
+                &format!("session id: {ID_B}\n")
+            ),
+            vec![CodexExternalSessionRef {
+                session_id: ID_B.to_string(),
+                origin: CodexExternalOrigin::Exec,
+            }]
+        );
+        assert_eq!(
+            extract_codex_external_sessions_for_shell_command(
+                r#"& "C:\tools\codex.exe" exec "audit""#,
+                &format!("session id: {ID_B}\n")
+            ),
+            vec![CodexExternalSessionRef {
+                session_id: ID_B.to_string(),
+                origin: CodexExternalOrigin::Exec,
+            }]
+        );
+        assert!(extract_codex_external_sessions_for_shell_command(
+            "git diff src/parsers/codex.rs && echo exec",
+            &noisy
+        )
+        .is_empty());
     }
 
     #[test]

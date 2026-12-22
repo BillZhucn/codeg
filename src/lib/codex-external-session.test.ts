@@ -218,6 +218,48 @@ describe("extractCodexExternalSessionsFromToolCall / resolveCodexExternalSession
     expect(
       extractCodexExternalSessionsFromToolCall(jsonWithoutCommand)
     ).toEqual([])
+
+    const unixPathCodex: AdaptedToolCallPart = {
+      type: "tool-call",
+      toolCallId: "cmd-unix-path",
+      toolName: "Bash",
+      input: JSON.stringify({
+        command: '/usr/local/bin/codex exec -s read-only "audit"',
+      }),
+      state: "output-available",
+      output: `session id: ${ID_B}\n`,
+    }
+    expect(extractCodexExternalSessionsFromToolCall(unixPathCodex)).toEqual([
+      { sessionId: ID_B, origin: "exec" },
+    ])
+
+    const winPathCodex: AdaptedToolCallPart = {
+      type: "tool-call",
+      toolCallId: "cmd-win-path",
+      toolName: "run_command",
+      input: JSON.stringify({
+        CommandLine: '& "C:\\tools\\codex.exe" exec "audit"',
+      }),
+      state: "output-available",
+      output: `session id: ${ID_B}\n`,
+    }
+    expect(extractCodexExternalSessionsFromToolCall(winPathCodex)).toEqual([
+      { sessionId: ID_B, origin: "exec" },
+    ])
+
+    const codexFileMention: AdaptedToolCallPart = {
+      type: "tool-call",
+      toolCallId: "cmd-file-mention",
+      toolName: "Bash",
+      input: JSON.stringify({
+        command: "git diff src/parsers/codex.rs && echo exec",
+      }),
+      state: "output-available",
+      output: `OpenAI Codex\nsession id: ${ID_B}\n`,
+    }
+    expect(extractCodexExternalSessionsFromToolCall(codexFileMention)).toEqual(
+      []
+    )
   })
 
   it("prefers stamped meta over live fallback", () => {
