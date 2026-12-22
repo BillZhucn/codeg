@@ -1058,6 +1058,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
   const filesFollowSession = useSessionFileTabsStore((s) => s.enabled)
   const sessionFileRefs = useSessionFileTabsStore((s) => s.fileRefs)
   const sessionFileSelection = useSessionFileTabsStore((s) => s.fileSelection)
+  const activeConvTabId = useTabStore((s) => s.activeTabId)
   const activeSessionScope = useTabStore((s) => {
     if (!s.activeTabId) return null
     const active =
@@ -1493,6 +1494,26 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       /* eslint-enable react-hooks/set-state-in-effect */
     }
   }, [visibleFileTabs.length, hasConversationTabs, maximizedPane])
+
+  // Switching to another session in files-follow-session mode reveals that
+  // session's restored file pane instead of keeping a stale maximized overlay
+  // from the previous session. Binding an active draft preserves maximize.
+  const prevSessionScopeRef = useRef<SessionFileScope | null>(
+    activeSessionScope
+  )
+  useEffect(() => {
+    const prevScope = prevSessionScopeRef.current
+    prevSessionScopeRef.current = activeSessionScope
+    if (!filesFollowSession || prevScope === activeSessionScope) return
+    const isSameTabDraftBind =
+      prevScope != null &&
+      activeSessionScope != null &&
+      activeConvTabId != null &&
+      prevScope === `draft:${activeConvTabId}` &&
+      activeSessionScope.startsWith("conv:")
+    if (isSameTabDraftBind) return
+    setMaximizedPane((prev) => (prev === null ? prev : null))
+  }, [filesFollowSession, activeSessionScope, activeConvTabId])
 
   // Latest-state mirror for `closeFileTab`, a stable callback (see the refs
   // above).
@@ -2198,6 +2219,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       // Folder-tabs selection is per scope and derived from its references
       // until the committed removal drops them (see `pendingForgetRef`).
       const followsFolder = useFolderTabsStore.getState().enabled
+      const followsSession = useSessionFileTabsStore.getState().enabled
       setFileTabs((prev) => {
         const duplicate =
           profile !== tab.browser.profile &&
@@ -2223,7 +2245,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         const idx = prev.findIndex((t) => t.id === tabId)
         const next = prev.filter((t) => t.id !== tabId)
         pendingForgetRef.current.add(tabId)
-        if (!followsFolder) {
+        if (!followsFolder && !followsSession) {
           setActiveFileTabId((current) => {
             if (current !== tabId) return current
             if (next.length === 0) return null
@@ -2282,11 +2304,12 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       const targetScope = folderTabs.enabled
         ? folderTabs.scope
         : openingScope(args.folderId)
-      const sessionScope =
-        resolveCurrentSessionScope() ??
-        (args.parentConversationId != null
+      const currentScope = resolveCurrentSessionScope()
+      const parentScope =
+        args.parentConversationId != null
           ? (`conv:${args.parentConversationId}` as SessionFileScope)
-          : null)
+          : null
+      const sessionScope = currentScope ?? parentScope
       const existing = fileTabsRef.current.find(
         (tab) =>
           tab.id === tabId ||
@@ -2300,6 +2323,15 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
               tab.id === existing.id ? { ...tab, title: nextTitle } : tab
             )
           )
+        }
+        if (
+          parentScope != null &&
+          sessionScope != null &&
+          parentScope !== sessionScope
+        ) {
+          useSessionFileTabsStore
+            .getState()
+            .addFile(existing.id, parentScope, false)
         }
         activateTab(existing.id, false, targetScope, sessionScope)
         return existing.id
@@ -2353,10 +2385,16 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       }
       openAskTabIdsRef.current.add(record.id)
       folderTabs.addFile(record.id, targetScope, true)
-      if (sessionScope != null) {
-        useSessionFileTabsStore
-          .getState()
-          .addFile(record.id, sessionScope, true)
+      const sessionStore = useSessionFileTabsStore.getState()
+      if (parentScope != null) {
+        sessionStore.addFile(
+          record.id,
+          parentScope,
+          currentScope == null || currentScope === parentScope
+        )
+      }
+      if (currentScope != null && currentScope !== parentScope) {
+        sessionStore.addFile(record.id, currentScope, true)
       }
       setFileTabs((prev) =>
         prev.some((tab) => tab.id === record.id) ? prev : [...prev, record]
@@ -2388,9 +2426,9 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       const targetScope = folderTabs.enabled
         ? folderTabs.scope
         : openingScope(args.folderId)
-      const sessionScope =
-        resolveCurrentSessionScope() ??
-        (`conv:${args.parentConversationId}` as SessionFileScope)
+      const currentScope = resolveCurrentSessionScope()
+      const parentScope =
+        `conv:${args.parentConversationId}` as SessionFileScope
       const convState = useTabStore.getState()
       const parentTab =
         convState.tabs.find(
@@ -2441,10 +2479,10 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       }
       openAskTabIdsRef.current.add(record.id)
       folderTabs.addFile(record.id, targetScope, true)
-      if (sessionScope != null) {
-        useSessionFileTabsStore
-          .getState()
-          .addFile(record.id, sessionScope, true)
+      const sessionStore = useSessionFileTabsStore.getState()
+      sessionStore.addFile(record.id, parentScope, true)
+      if (currentScope != null && currentScope !== parentScope) {
+        sessionStore.addFile(record.id, currentScope, true)
       }
       setFileTabs((prev) =>
         prev.some((tab) => tab.id === record.id) ? prev : [...prev, record]
@@ -5335,6 +5373,12 @@ export function useWorkspaceFileTabs(): WorkspaceFileTabsValue {
     )
   }
   return ctx
+}
+
+/** The file tabs slice, or `null` outside a `WorkspaceProvider` — for chrome
+ *  mounted in shared top bars and standalone test harnesses. */
+export function useOptionalWorkspaceFileTabs(): WorkspaceFileTabsValue | null {
+  return useContext(WorkspaceFileTabsContext)
 }
 
 /**

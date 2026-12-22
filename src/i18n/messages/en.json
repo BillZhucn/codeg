@@ -2980,6 +2980,7 @@
       "currentSessionBadge": "Current",
       "ungroupedFiles": "Other files",
       "closeSessionGroup": "Close this session's files",
+      "switchToSession": "Switch to session",
       "keepCurrentSessionFiles": "Keep current session",
       "closeSessionFilesMenu": "Close session files ({count})",
       "closeOtherSessionFilesMenu": "Close other sessions' files ({count})"

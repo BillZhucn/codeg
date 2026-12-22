@@ -140,6 +140,8 @@ vi.mock("@/contexts/workspace-context", () => ({
   useWorkspaceActions: () => ({
     toggleConversationMaximized: vi.fn(),
   }),
+  useOptionalWorkspaceFileTabs: () => null,
+  useOptionalWorkspaceActions: () => null,
 }))
 vi.mock("@/stores/app-workspace-store", () => ({
   useAppWorkspaceStore: <T,>(

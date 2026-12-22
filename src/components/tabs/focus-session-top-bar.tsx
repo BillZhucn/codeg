@@ -4,6 +4,7 @@ import { useCallback, useMemo } from "react"
 import { Maximize2, Minimize2, PanelTop, SquarePen, X } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { ConversationDetailHeader } from "@/components/conversations/conversation-detail-header"
+import { ConversationTopBarOpenFilesPopover } from "@/components/files/file-workspace-tab-bar"
 import {
   DropdownMenuItem,
   DropdownMenuSeparator,
@@ -47,6 +48,10 @@ export function FocusSessionTopBar({
   const { toggleConversationMaximized } = useWorkspaceActions()
   const isMobile = useIsMobile()
   const showMaximize = maximizeControl && mode === "fusion" && !isMobile
+  const showOpenFilesPopover =
+    maximizeControl &&
+    !isMobile &&
+    (mode === "conversation" || conversationMaximized)
   const tabsFollowFolder = useFolderTabsStore((s) => s.enabled)
   const tabs = useVisibleConversationTabs()
   const activeTabId = useTabStore((s) => s.activeTabId)
@@ -242,6 +247,9 @@ export function FocusSessionTopBar({
         <div data-tauri-drag-region className="h-full min-w-10 flex-1" />
         {(tabsFollowFolder || activeFolder != null) && newConversationButton}
         {showSwitchToTabsButton ? switchToTabsButton : null}
+        {showOpenFilesPopover ? (
+          <ConversationTopBarOpenFilesPopover variant="focus" />
+        ) : null}
         {splitCloseButton}
         {maximizeButton}
       </div>
@@ -268,6 +276,9 @@ export function FocusSessionTopBar({
       }
       afterMenuActions={
         <>
+          {showOpenFilesPopover ? (
+            <ConversationTopBarOpenFilesPopover variant="focus" />
+          ) : null}
           {splitCloseButton}
           {maximizeButton}
         </>

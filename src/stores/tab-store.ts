@@ -1825,7 +1825,13 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     )
     if (previewIndex >= 0) {
       const updated = [...prevState.rawTabs]
-      const replacedPreviewTabId = updated[previewIndex].id
+      const replacedPreviewTab = updated[previewIndex]
+      const replacedPreviewTabId = replacedPreviewTab.id
+      if (replacedPreviewTab.conversationId == null) {
+        useSessionFileTabsStore
+          .getState()
+          .dropScope(`draft:${replacedPreviewTabId}`)
+      }
       updated[previewIndex] = newTab
       set({
         rawTabs: updated,
@@ -1989,6 +1995,9 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
       (tab) => !keepIds.has(tab.id)
     )
     for (const [tab, slot] of closing) {
+      if (tab.conversationId == null) {
+        useSessionFileTabsStore.getState().dropScope(`draft:${tab.id}`)
+      }
       pushClosedTab(snapshotConversationTab(tab, slot))
     }
     set({ rawTabs: keep, activeTabId: tabId })
@@ -1999,6 +2008,9 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     if (useFolderTabsStore.getState().enabled) {
       const st = get()
       for (const [tab, slot] of batchCloseSlots(st.rawTabs, isTabInScope)) {
+        if (tab.conversationId == null) {
+          useSessionFileTabsStore.getState().dropScope(`draft:${tab.id}`)
+        }
         pushClosedTab(snapshotConversationTab(tab, slot))
       }
       set({
@@ -2014,6 +2026,9 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
         return
       }
       for (const [tab, slot] of batchCloseSlots(prevState.rawTabs)) {
+        if (tab.conversationId == null) {
+          useSessionFileTabsStore.getState().dropScope(`draft:${tab.id}`)
+        }
         pushClosedTab(snapshotConversationTab(tab, slot))
       }
       set({ rawTabs: [], activeTabId: null })
@@ -2028,6 +2043,9 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
       prevState.rawTabs[0]
     const replacementTab = makeReplacementDraftTab(seedTab)
     for (const [tab, slot] of batchCloseSlots(prevState.rawTabs)) {
+      if (tab.conversationId == null) {
+        useSessionFileTabsStore.getState().dropScope(`draft:${tab.id}`)
+      }
       pushClosedTab(snapshotConversationTab(tab, slot))
     }
     set({ rawTabs: [replacementTab], activeTabId: replacementTab.id })
@@ -2039,6 +2057,11 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
     const prevState = get()
     const remaining = prevState.rawTabs.filter((t) => t.folderId !== folderId)
     if (remaining.length === prevState.rawTabs.length) return
+    for (const tab of prevState.rawTabs) {
+      if (tab.folderId === folderId && tab.conversationId == null) {
+        useSessionFileTabsStore.getState().dropScope(`draft:${tab.id}`)
+      }
+    }
     // Deliberately not recorded for reopen: this runs when the folder itself
     // stops existing (a removed worktree, or the sidebar's "remove folder"),
     // so every tab it drops points at a cwd that is gone.

@@ -2980,6 +2980,7 @@
       "currentSessionBadge": "현재",
       "ungroupedFiles": "기타 파일",
       "closeSessionGroup": "이 세션의 파일 닫기",
+      "switchToSession": "이 세션으로 전환",
       "keepCurrentSessionFiles": "현재 세션만 유지",
       "closeSessionFilesMenu": "이 세션의 파일 닫기 ({count})",
       "closeOtherSessionFilesMenu": "다른 세션의 파일 닫기 ({count})"
