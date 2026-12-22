@@ -18,6 +18,8 @@ export const AGENT_TURN_FILES_EVENT = "folder://agent-turn-files"
 export interface AgentTurnFilesEvent {
   /** Absolute paths, as the filesystem spells them. */
   paths: string[]
+  /** Conversation that originated the turn, when known. */
+  conversation_id?: number | null
 }
 const AUTO_PREVIEW_EVENT = "codeg:office-auto-preview-changed"
 

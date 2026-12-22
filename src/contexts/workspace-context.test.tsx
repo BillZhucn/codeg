@@ -6940,4 +6940,58 @@ describe("WorkspaceProvider files-follow-session", () => {
       useSessionFileTabsStore.getState().fileRefs[`draft:${draftTab.id}`]
     ).toBeUndefined()
   })
+
+  it("routes office auto-preview events to the originating conversation scope", async () => {
+    const tabA: TabItem = {
+      id: "conv-office-a",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 1,
+      agentType: "codex",
+      title: "Session A",
+      isPinned: true,
+    }
+    const tabB: TabItem = {
+      id: "conv-office-b",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 2,
+      agentType: "codex",
+      title: "Session B",
+      isPinned: true,
+    }
+    act(() => {
+      useTabStore.setState({
+        rawTabs: [tabA, tabB],
+        tabs: [tabA, tabB],
+        activeTabId: tabB.id,
+      })
+    })
+    const ws = () => scopedWorkspace
+    expect(ws().fileTabs).toHaveLength(0)
+
+    await act(async () => {
+      platformEvents.emit("folder://agent-turn-files", {
+        paths: ["/repo/report.docx"],
+        conversation_id: 1,
+      })
+    })
+
+    // User stays on Session B with no stolen file tab or pane switch.
+    expect(ws().fileTabs).toHaveLength(0)
+    expect(ws().activePane).toBe("conversation")
+    expect(
+      useSessionFileTabsStore.getState().fileRefs["conv:2"]
+    ).toBeUndefined()
+    expect(useSessionFileTabsStore.getState().fileRefs["conv:1"]).toEqual([
+      fileTabId("/repo/report.docx"),
+    ])
+
+    // Switching to Session A reveals the auto-opened preview tab.
+    act(() => {
+      useTabStore.setState({ activeTabId: tabA.id })
+    })
+    expect(ws().fileTabs.map((t) => t.path)).toEqual(["/repo/report.docx"])
+    expect(ws().activeFileTab?.path).toBe("/repo/report.docx")
+  })
 })

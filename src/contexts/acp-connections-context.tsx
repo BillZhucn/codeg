@@ -4152,7 +4152,7 @@ export interface AcpActionsValue {
     contextKey: string,
     requestId: string,
     optionId: string
-  ): Promise<void>
+  ): Promise<boolean>
   answerQuestion(
     contextKey: string,
     questionId: string,
@@ -10105,14 +10105,18 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   )
 
   const respondPermission = useCallback(
-    async (contextKey: string, requestId: string, optionId: string) => {
+    async (
+      contextKey: string,
+      requestId: string,
+      optionId: string
+    ): Promise<boolean> => {
       const conn = storeRef.current.connections.get(contextKey)
       if (!conn) {
         console.error(
           "[AcpConnections] respondPermission: no connection for",
           contextKey
         )
-        return
+        return false
       }
       try {
         lastActivityRef.current.set(contextKey, Date.now())
@@ -10120,6 +10124,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         // request is already gone (answered elsewhere, withdrawn, ended).
         await acpRespondPermission(conn.connectionId, requestId, optionId)
         dispatch({ type: "PERMISSION_CLEARED", contextKey, requestId })
+        return true
       } catch (e) {
         // The agent that asked is gone: nobody is left to answer, so the card
         // goes and the entry settles (a reconnect resumes the session) instead
@@ -10127,7 +10132,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         if (isConnectionGoneError(e)) {
           dispatch({ type: "PERMISSION_CLEARED", contextKey, requestId })
           markConnectionGone(contextKey, conn.connectionId)
-          return
+          return false
         }
         console.error("[AcpConnections] respondPermission failed:", e)
         if (e instanceof PermissionAnswerRefusedError) {

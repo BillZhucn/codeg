@@ -913,6 +913,29 @@ fn parse_rule(rule: &str) -> Option<(RuleAction, &str)> {
     Some((action, arg))
 }
 
+fn command_cwd_within_workspace(command_cwd: Option<&str>, workspace_cwd: &str) -> bool {
+    let ws_raw = workspace_cwd.trim();
+    if ws_raw.is_empty() {
+        return true;
+    }
+    let Some(cmd_raw) = command_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let ws = resolve_path_for_match(ws_raw, "");
+    if !ws.is_absolute || ws.unresolved_traversal || ws.normalized.is_empty() {
+        return false;
+    }
+    let expanded = expand_tilde_path(cmd_raw);
+    let eff = resolve_path_for_match(expanded.as_deref().unwrap_or(cmd_raw), ws_raw);
+    if eff.normalized.is_empty() || eff.unresolved_traversal || !eff.is_absolute {
+        return false;
+    }
+    let case_ci = cfg!(windows)
+        || is_windows_drive_or_unc(&eff.normalized)
+        || is_windows_drive_or_unc(&ws.normalized);
+    path_eq_or_under(&eff.normalized, &ws.normalized, false, case_ci)
+}
+
 fn rule_matches_target(
     rule: &str,
     target: &ExtractedTarget,
@@ -927,6 +950,9 @@ fn rule_matches_target(
             let Some(cmd) = target.command.as_deref() else {
                 return false;
             };
+            if strict_single && !command_cwd_within_workspace(target.command_cwd.as_deref(), cwd) {
+                return false;
+            }
             command_matches(cmd, arg, strict_single)
         }
         RuleAction::Mcp => {
@@ -4410,20 +4436,69 @@ fn check_destructive_delete(tokens: &[String]) -> Option<HighRiskMatch> {
             let mut recursive = false;
             let mut force = false;
             let mut targets_root = false;
+            let mut end_of_options = false;
             for tok in tokens.iter().skip(1) {
                 let v = tok.as_str();
-                if v == "--recursive" {
-                    recursive = true;
-                } else if v == "--force" {
-                    force = true;
-                } else if v.starts_with('-') && !v.starts_with("--") {
-                    if v[1..].contains('r') || v[1..].contains('R') {
+                if !end_of_options && v == "--" {
+                    end_of_options = true;
+                    continue;
+                }
+                if !end_of_options {
+                    if v == "--recursive" {
                         recursive = true;
-                    }
-                    if v[1..].contains('f') {
+                        continue;
+                    } else if v == "--force" {
                         force = true;
+                        continue;
+                    } else if v.starts_with('-') && !v.starts_with("--") {
+                        let bool_false = tok.split_once(':').is_some_and(|(_, val)| {
+                            val.eq_ignore_ascii_case("$false")
+                                || val.eq_ignore_ascii_case("false")
+                                || val == "0"
+                        });
+                        if bool_false {
+                            continue;
+                        }
+                        let name = pwsh_flag_name(tok);
+                        if name == "-r"
+                            || (name.starts_with("-rec") && "-recurse".starts_with(name.as_str()))
+                        {
+                            recursive = true;
+                        } else if name == "-fo"
+                            || (name.starts_with("-for") && "-force".starts_with(name.as_str()))
+                        {
+                            force = true;
+                        } else if !v.contains(':')
+                            && v.len() > 1
+                            && v[1..].bytes().all(|b| {
+                                matches!(
+                                    b,
+                                    b'd' | b'f'
+                                        | b'i'
+                                        | b'I'
+                                        | b'P'
+                                        | b'r'
+                                        | b'R'
+                                        | b'v'
+                                        | b'W'
+                                        | b'x'
+                                )
+                            })
+                        {
+                            if v[1..].contains('r') || v[1..].contains('R') {
+                                recursive = true;
+                            }
+                            if v[1..].contains('f') {
+                                force = true;
+                            }
+                        }
+                        continue;
                     }
-                } else if matches!(v, "/" | "/*" | "~" | "~/" | "C:/" | "C:\\") {
+                }
+                if matches!(v, "/" | "/*" | "~" | "~/")
+                    || v.eq_ignore_ascii_case("c:/")
+                    || v.eq_ignore_ascii_case("c:\\")
+                {
                     targets_root = true;
                 }
             }
@@ -7898,14 +7973,14 @@ mod tests {
             );
         }
 
-        assert!(matches!(
+        assert_eq!(
             runtime.evaluate(
                 "c1",
                 &repo_str,
                 &cmd_req_with_cwd_key("cat notes.txt", "Cwd", &other_str)
             ),
-            AntigravityEvalDecision::AutoAllow { .. }
-        ));
+            AntigravityEvalDecision::Unmatched
+        );
         assert!(matches!(
             runtime.evaluate(
                 "c1",
@@ -8723,5 +8798,124 @@ mod tests {
             relative_path.unavailable_reason,
             Some(AntigravityRuleUnavailableReason::UnsupportedToolType)
         );
+    }
+
+    #[test]
+    fn rm_powershell_recurse_force_flags_are_high_risk_without_false_positives() {
+        let runtime = runtime_with_rules(true, &["command(rm)"], &[], &[]);
+        for cmd in [
+            "rm -Recurse -Force dist",
+            "rm -Force -Recurse dist",
+            "rm -r -fo dist",
+            "rm -Recurse:$true -Force:$true dist",
+            "rm -rf dist",
+            "rm -Rf dist",
+            "rm -irfv dist",
+            "rm --force --recursive dist",
+            "rm -r -f c:/",
+            "rm c:\\",
+        ] {
+            assert!(
+                matches!(
+                    runtime.evaluate("c1", "/repo", &cmd_req(cmd)),
+                    AntigravityEvalDecision::ForceAskHighRisk { code, .. }
+                        if code == "destructive_delete"
+                ),
+                "expected destructive_delete high-risk guard for: {cmd}"
+            );
+        }
+
+        for cmd in [
+            "rm -Recurse:$false -Force dist",
+            "rm -Filter *.tmp -Force dist",
+            "rm -- -rf",
+        ] {
+            assert!(
+                !matches!(
+                    runtime.evaluate("c1", "/repo", &cmd_req(cmd)),
+                    AntigravityEvalDecision::ForceAskHighRisk { .. }
+                ),
+                "did not expect high-risk guard for benign command: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_allow_rules_require_command_cwd_within_workspace_while_deny_and_ask_still_apply() {
+        let runtime = runtime_with_rules(
+            true,
+            &["command(pnpm test)"],
+            &["command(git push)"],
+            &["command(rm)"],
+        );
+
+        let cmd_in_cwd = |command: &str, command_cwd: Option<&str>| {
+            let mut raw = serde_json::json!({ "CommandLine": command });
+            if let Some(dir) = command_cwd {
+                raw["Cwd"] = serde_json::Value::String(dir.to_string());
+            }
+            RequestPermissionRequest::new(
+                "sess-1",
+                agent_client_protocol::schema::v1::ToolCallUpdate::new(
+                    "tc-1",
+                    agent_client_protocol::schema::v1::ToolCallUpdateFields::new()
+                        .kind(ToolKind::Execute)
+                        .title(command)
+                        .raw_input(raw),
+                ),
+                vec![
+                    agent_client_protocol::schema::v1::PermissionOption::new(
+                        "allow_once",
+                        "Allow once",
+                        PermissionOptionKind::AllowOnce,
+                    ),
+                    agent_client_protocol::schema::v1::PermissionOption::new(
+                        "reject_once",
+                        "Reject once",
+                        PermissionOptionKind::RejectOnce,
+                    ),
+                ],
+            )
+        };
+
+        // Allowed when Cwd is omitted, equals workspace, or is a subdirectory.
+        for cwd in [
+            None,
+            Some("/repo"),
+            Some("/repo/packages/web"),
+            Some("packages/web"),
+        ] {
+            assert!(
+                matches!(
+                    runtime.evaluate("c1", "/repo", &cmd_in_cwd("pnpm test", cwd)),
+                    AntigravityEvalDecision::AutoAllow { .. }
+                ),
+                "expected AutoAllow for command_cwd={cwd:?}"
+            );
+        }
+
+        // Not auto-allowed when Cwd escapes the workspace.
+        for cwd in [
+            Some("/other"),
+            Some("../other"),
+            Some("/repo-other"),
+            Some("C:/Windows"),
+        ] {
+            assert_eq!(
+                runtime.evaluate("c1", "/repo", &cmd_in_cwd("pnpm test", cwd)),
+                AntigravityEvalDecision::Unmatched,
+                "expected Unmatched for outside command_cwd={cwd:?}"
+            );
+        }
+
+        // Deny and Ask rules continue to apply regardless of Cwd.
+        assert!(matches!(
+            runtime.evaluate("c1", "/repo", &cmd_in_cwd("rm tmp.txt", Some("/other"))),
+            AntigravityEvalDecision::AutoReject { .. }
+        ));
+        assert!(matches!(
+            runtime.evaluate("c1", "/repo", &cmd_in_cwd("git push", Some("/other"))),
+            AntigravityEvalDecision::Ask { .. }
+        ));
     }
 }

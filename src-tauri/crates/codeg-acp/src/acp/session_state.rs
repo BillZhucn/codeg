@@ -1320,7 +1320,11 @@ impl SessionState {
         use crate::agent_turn_files as turn_files;
         let is_prompting = self.status == ConnectionStatus::Prompting;
         if !was_prompting && is_prompting {
-            turn_files::begin_turn(&self.connection_id, std::time::SystemTime::now());
+            turn_files::begin_turn(
+                &self.connection_id,
+                self.conversation_id,
+                std::time::SystemTime::now(),
+            );
         }
         if let Some(before) = &tool_call_before {
             match payload {

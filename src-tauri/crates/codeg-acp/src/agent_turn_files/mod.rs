@@ -64,10 +64,14 @@ fn earliest_credited(started_at: SystemTime) -> SystemTime {
 pub struct AgentTurnFilesEvent {
     /// Absolute paths, as the filesystem spells them.
     pub paths: Vec<String>,
+    /// Conversation that originated the turn, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<i32>,
 }
 
 struct TurnRecord {
     connection_id: String,
+    conversation_id: Option<i32>,
     started_at: SystemTime,
     mentioned: BTreeSet<PathBuf>,
     files: HashSet<PathBuf>,
@@ -101,6 +105,7 @@ pub enum TurnFileJob {
     /// one.
     Final {
         paths: Vec<PathBuf>,
+        conversation_id: Option<i32>,
         started_at: SystemTime,
         ended_at: SystemTime,
     },
@@ -108,7 +113,11 @@ pub enum TurnFileJob {
 
 /// Start a turn for `connection_id`, replacing any record it still holds (a
 /// missed end).
-pub fn begin_turn(connection_id: &str, started_at: SystemTime) -> u64 {
+pub fn begin_turn(
+    connection_id: &str,
+    conversation_id: Option<i32>,
+    started_at: SystemTime,
+) -> u64 {
     let mut reg = registry();
     if let Some(stale) = reg.by_connection.remove(connection_id) {
         reg.turns.remove(&stale);
@@ -119,6 +128,7 @@ pub fn begin_turn(connection_id: &str, started_at: SystemTime) -> u64 {
         turn_id,
         TurnRecord {
             connection_id: connection_id.to_string(),
+            conversation_id,
             started_at,
             mentioned: BTreeSet::new(),
             files: HashSet::new(),
@@ -149,6 +159,7 @@ pub fn end_turn(
         .collect();
     (!paths.is_empty()).then_some(TurnFileJob::Final {
         paths,
+        conversation_id: record.conversation_id,
         started_at: record.started_at,
         ended_at,
     })
@@ -189,7 +200,7 @@ pub fn confirm_job(connection_id: &str) -> Option<TurnFileJob> {
 
 /// Run a job: stat off-lock, then publish through `emitter`.
 pub fn run_job(job: TurnFileJob, emitter: &EventEmitter) {
-    run_job_with(job, written_files, |paths| {
+    run_job_with(job, written_files, |paths, conversation_id| {
         emit_event(
             emitter,
             AGENT_TURN_FILES_EVENT,
@@ -198,6 +209,7 @@ pub fn run_job(job: TurnFileJob, emitter: &EventEmitter) {
                     .iter()
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect(),
+                conversation_id,
             },
         );
     });
@@ -219,7 +231,7 @@ pub struct FoundFile {
 pub fn run_job_with(
     job: TurnFileJob,
     stat: impl FnOnce(&[PathBuf]) -> Vec<FoundFile>,
-    mut publish: impl FnMut(&[PathBuf]),
+    mut publish: impl FnMut(&[PathBuf], Option<i32>),
 ) {
     match job {
         TurnFileJob::Confirm { turn_id } => {
@@ -255,11 +267,12 @@ pub fn run_job_with(
             if !fresh.is_empty() {
                 // Still under the registry lock: `end_turn` cannot run between
                 // the liveness check above and this publication.
-                publish(&fresh);
+                publish(&fresh, record.conversation_id);
             }
         }
         TurnFileJob::Final {
             paths,
+            conversation_id,
             started_at,
             ended_at,
         } => {
@@ -270,7 +283,7 @@ pub fn run_job_with(
                 .map(|file| file.actual)
                 .collect();
             if !fresh.is_empty() {
-                publish(&fresh);
+                publish(&fresh, conversation_id);
             }
         }
     }
@@ -380,7 +393,7 @@ mod tests {
                         .map(|(path, at)| found(path, *at))
                         .collect()
                 },
-                |paths| published.extend_from_slice(paths),
+                |paths, _| published.extend_from_slice(paths),
             );
         }
         published
@@ -390,7 +403,7 @@ mod tests {
     fn written_mentions_confirm_once_and_the_end_clears_everything() {
         let c = conn("basic");
         let a = p("a.pptx");
-        begin_turn(&c, t(10));
+        begin_turn(&c, Some(42), t(10));
         mention(&c, set(&[&a]));
         assert_eq!(confirm(&c, &[(a.clone(), t(12))]), vec![a.clone()]);
         // Written again later in the same turn: already confirmed, not re-sent.
@@ -407,7 +420,7 @@ mod tests {
         let c = conn("readonly");
         let old = p("template.pptx");
         let last_turn = p("last.pptx");
-        begin_turn(&c, t(10));
+        begin_turn(&c, None, t(10));
         mention(&c, set(&[&old, &last_turn]));
         // `old` untouched for ages; `last_turn` written 1 s before this turn.
         assert!(confirm(&c, &[(old.clone(), t(0)), (last_turn.clone(), t(9))]).is_empty());
@@ -422,7 +435,7 @@ mod tests {
         let c = conn("slack");
         let tick = p("tick.docx");
         let before = p("before.docx");
-        begin_turn(&c, t(10));
+        begin_turn(&c, Some(7), t(10));
         mention(&c, set(&[&tick, &before]));
         let fs = [
             (tick.clone(), t(10) - Duration::from_millis(10)),
@@ -436,16 +449,22 @@ mod tests {
 
         // The final check uses the same lower bound.
         let mut published = Vec::new();
+        let mut seen_conv = None;
         run_job_with(
             TurnFileJob::Final {
                 paths: vec![tick.clone(), before.clone()],
+                conversation_id: Some(7),
                 started_at: t(10),
                 ended_at: t(11),
             },
             |_| fs.iter().map(|(path, at)| found(path, *at)).collect(),
-            |paths| published.extend_from_slice(paths),
+            |paths, conv_id| {
+                seen_conv = conv_id;
+                published.extend_from_slice(paths);
+            },
         );
         assert_eq!(published, vec![tick]);
+        assert_eq!(seen_conv, Some(7));
     }
 
     #[test]
@@ -453,7 +472,7 @@ mod tests {
         // Write `gen.py` naming out.docx (mention), run it in a later call.
         let c = conn("later");
         let out = p("out.docx");
-        begin_turn(&c, t(10));
+        begin_turn(&c, None, t(10));
         mention(&c, set(&[&out]));
         assert!(confirm(&c, &[]).is_empty());
         assert_eq!(confirm(&c, &[(out.clone(), t(30))]), vec![out]);
@@ -465,8 +484,8 @@ mod tests {
         let a = conn("a");
         let b = conn("b");
         let f = p("shared.xlsx");
-        begin_turn(&a, t(10));
-        begin_turn(&b, t(11));
+        begin_turn(&a, Some(1), t(10));
+        begin_turn(&b, Some(2), t(11));
         mention(&a, set(&[&f]));
         mention(&b, set(&[&f]));
         assert_eq!(confirm(&a, &[(f.clone(), t(12))]), vec![f.clone()]);
@@ -484,9 +503,9 @@ mod tests {
     fn a_missed_end_is_replaced_by_the_next_turn() {
         let c = conn("missed");
         let a = p("a.docx");
-        let first = begin_turn(&c, t(10));
+        let first = begin_turn(&c, Some(1), t(10));
         mention(&c, set(&[&a]));
-        let second = begin_turn(&c, t(20));
+        let second = begin_turn(&c, Some(2), t(20));
         assert_ne!(first, second);
         assert!(!registry().turns.contains_key(&first));
         assert!(
@@ -500,7 +519,7 @@ mod tests {
     fn a_turn_ending_during_the_stat_publishes_nothing() {
         let c = conn("cancel-mid-stat");
         let a = p("a.pptx");
-        begin_turn(&c, t(10));
+        begin_turn(&c, Some(3), t(10));
         mention(&c, set(&[&a]));
         let job = confirm_job(&c).expect("pending mention");
         let mut published = Vec::new();
@@ -511,7 +530,7 @@ mod tests {
                 assert_eq!(end_turn(&c, false, t(12)), None);
                 vec![found(&a, t(11))]
             },
-            |paths| published.extend_from_slice(paths),
+            |paths, _| published.extend_from_slice(paths),
         );
         assert!(published.is_empty());
     }
@@ -520,17 +539,17 @@ mod tests {
     fn a_stale_confirm_is_never_credited_to_the_next_turn() {
         let c = conn("stale");
         let a = p("a.pptx");
-        begin_turn(&c, t(10));
+        begin_turn(&c, Some(4), t(10));
         mention(&c, set(&[&a]));
         let job = confirm_job(&c).expect("pending mention");
         end_turn(&c, false, t(11));
-        begin_turn(&c, t(12));
+        begin_turn(&c, Some(5), t(12));
         mention(&c, set(&[&a]));
         let mut published = Vec::new();
         run_job_with(
             job,
             |_| vec![found(&a, t(13))],
-            |paths| published.extend_from_slice(paths),
+            |paths, _| published.extend_from_slice(paths),
         );
         assert!(published.is_empty());
         // The new turn still confirms it itself.
@@ -544,7 +563,7 @@ mod tests {
         let a = p("a.pptx");
         let b = p("b.pptx");
         let done = p("done.pptx");
-        begin_turn(&c, t(10));
+        begin_turn(&c, Some(99), t(10));
         mention(&c, set(&[&a, &b, &done]));
         assert_eq!(confirm(&c, &[(done.clone(), t(11))]), vec![done.clone()]);
         let job = end_turn(&c, true, t(20)).expect("unconfirmed mentions remain");
@@ -552,23 +571,46 @@ mod tests {
             job,
             TurnFileJob::Final {
                 paths: vec![a.clone(), b.clone()],
+                conversation_id: Some(99),
                 started_at: t(10),
                 ended_at: t(20),
             }
         );
         // `b` was written after the turn ended (the next turn's write).
         let mut published = Vec::new();
+        let mut published_conv = None;
         run_job_with(
             job,
             |_| vec![found(&a, t(19)), found(&b, t(25))],
-            |paths| published.extend_from_slice(paths),
+            |paths, conv_id| {
+                published_conv = conv_id;
+                published.extend_from_slice(paths);
+            },
         );
         assert_eq!(published, vec![a.clone()]);
+        assert_eq!(published_conv, Some(99));
 
         let c2 = conn("abort");
-        begin_turn(&c2, t(10));
+        begin_turn(&c2, None, t(10));
         mention(&c2, set(&[&a]));
         assert_eq!(end_turn(&c2, false, t(20)), None);
+    }
+
+    #[test]
+    fn agent_turn_files_event_serializes_conversation_id_only_when_present() {
+        let with_conv = serde_json::to_value(AgentTurnFilesEvent {
+            paths: vec!["/repo/a.docx".into()],
+            conversation_id: Some(12),
+        })
+        .unwrap();
+        assert_eq!(with_conv["conversation_id"], 12);
+
+        let without_conv = serde_json::to_value(AgentTurnFilesEvent {
+            paths: vec!["/repo/a.docx".into()],
+            conversation_id: None,
+        })
+        .unwrap();
+        assert!(without_conv.get("conversation_id").is_none());
     }
 
     #[test]
@@ -576,7 +618,7 @@ mod tests {
         let c = conn("cap");
         mention(&c, set(&[&p("x.docx")]));
         assert!(confirm_job(&c).is_none());
-        begin_turn(&c, t(10));
+        begin_turn(&c, None, t(10));
         let many: BTreeSet<PathBuf> = (0..MAX_MENTIONS_PER_TURN + 10)
             .map(|i| p(&format!("{i}.docx")))
             .collect();
@@ -677,7 +719,7 @@ mod tests {
     fn run_all(state: &mut SessionState) -> Vec<PathBuf> {
         let mut published = Vec::new();
         for job in std::mem::take(&mut state.turn_file_jobs) {
-            run_job_with(job, written_files, |paths| {
+            run_job_with(job, written_files, |paths, _| {
                 published.extend_from_slice(paths)
             });
         }

@@ -339,6 +339,7 @@ export interface WorkspaceActionsValue {
       folderId?: number
       background?: boolean
       index?: number
+      sessionScope?: SessionFileScope | null
     }
   ) => Promise<string | null>
   // Refetch the open tab matching the absolute `path` without changing
@@ -3094,10 +3095,12 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         folderId?: number
         background?: boolean
         index?: number
+        sessionScope?: SessionFileScope | null
       }
     ) => {
       const targetScope = openingScope(options?.folderId)
-      const originTab = getActiveSessionTab()
+      const hasExplicitSessionScope = options?.sessionScope !== undefined
+      const originTab = hasExplicitSessionScope ? null : getActiveSessionTab()
       const originTabId = originTab?.id ?? null
       const originSessionScope = sessionScopeForTab(originTab)
       const targetFolderId =
@@ -3107,10 +3110,9 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       if (!absPath) return null
       const io = splitAbsPath(absPath)
       if (!io) return null
-      const originResolution = resolveSessionScopeForTabId(
-        originTabId,
-        originSessionScope
-      )
+      const originResolution = hasExplicitSessionScope
+        ? { scope: options.sessionScope ?? null, closedOrigin: false }
+        : resolveSessionScopeForTabId(originTabId, originSessionScope)
       if (options?.background !== true && originResolution.closedOrigin) {
         return null
       }
@@ -3162,9 +3164,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
           binary ?? (office ? "office" : languageFromPath(absPath))
         )
 
-        useFolderTabsStore
-          .getState()
-          .addFile(tabId, targetScope, options?.background !== true)
+        useFolderTabsStore.getState().addFile(tabId, targetScope, !background)
         if (
           options?.reload !== true &&
           options?.background !== true &&
@@ -3313,6 +3313,12 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     let unlisten: (() => void) | null = null
     void subscribe<AgentTurnFilesEvent>(AGENT_TURN_FILES_EVENT, (event) => {
       if (cancelled) return
+      const eventSessionScope: SessionFileScope | undefined =
+        typeof event?.conversation_id === "number"
+          ? `conv:${event.conversation_id}`
+          : undefined
+      const sessionState = useSessionFileTabsStore.getState()
+      const scoped = sessionState.enabled && eventSessionScope != null
       for (const raw of event?.paths ?? []) {
         const abs = normalizeAbsPath(raw)
         // Another folder's document: that window's business.
@@ -3326,19 +3332,23 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
         // folder only, so a workspace that itself lives under a dot-directory
         // still previews.
         if (isHiddenPath(rel) || isOfficeOwnerFile(rel)) continue
-        if (autoOpened.has(abs)) continue
+        const seenKey = scoped ? `${eventSessionScope}::${abs}` : abs
+        if (autoOpened.has(seenKey)) continue
         // Counts as a sighting even when the tab is already open (say the
         // user opened it by hand): this feature surfaces documents the user
         // has not seen, so closing it must not make it a fresh auto-open.
-        autoOpened.add(abs)
-        if (
-          fileTabsRef.current.some(
-            (tab) => tab.kind === "file" && tab.path === abs
-          )
-        ) {
-          continue
-        }
-        void openFilePreview(abs)
+        autoOpened.add(seenKey)
+        const tabId = buildFileTabId({ kind: "file", path: abs })
+        const alreadyOpen = scoped
+          ? Boolean(sessionState.fileRefs[eventSessionScope]?.includes(tabId))
+          : fileTabsRef.current.some(
+              (tab) => tab.kind === "file" && tab.path === abs
+            )
+        if (alreadyOpen) continue
+        void openFilePreview(
+          abs,
+          eventSessionScope ? { sessionScope: eventSessionScope } : undefined
+        )
       }
     })
       .then((stop) => {

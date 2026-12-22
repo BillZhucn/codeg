@@ -152,7 +152,7 @@ export interface UseConnectionLifecycleReturn {
   handleRespondPermissionAsync: (
     requestId: string,
     optionId: string
-  ) => Promise<void>
+  ) => Promise<boolean | void>
   /**
    * A prompt this surface sent is still being admitted — the extensions'
    * `prompt.before` hooks run before the agent's turn starts, so the
