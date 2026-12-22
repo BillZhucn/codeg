@@ -154,19 +154,24 @@ export function extractCommandLineFromInput(
   rawInput: string | null | undefined
 ): string | null {
   if (!rawInput) return null
-  const parsed = tryParseJson(rawInput)
+  const trimmed = rawInput.trim()
+  if (!trimmed) return null
+  const parsed = tryParseJson(trimmed)
   const keys = ["command", "CommandLine", "command_line", "cmd"] as const
   for (const key of keys) {
     const fromParsed = parsed?.[key]
     if (typeof fromParsed === "string" && fromParsed.trim()) {
       return fromParsed
     }
-    const extracted = extractJsonField(rawInput, key)
+    const extracted = extractJsonField(trimmed, key)
     if (extracted && extracted.trim()) {
       return extracted
     }
   }
-  return null
+  if (parsed !== null || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    return null
+  }
+  return trimmed
 }
 
 /**

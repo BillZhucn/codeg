@@ -181,6 +181,43 @@ describe("extractCodexExternalSessionsFromToolCall / resolveCodexExternalSession
     expect(resolveCodexExternalSessions(null, codexExec)).toEqual([
       { sessionId: ID_B, origin: "exec" },
     ])
+
+    // Codex history parser stores `exec_command.input_preview` as a bare cmd string.
+    const bareExecCommand: AdaptedToolCallPart = {
+      type: "tool-call",
+      toolCallId: "cmd-bare-1",
+      toolName: "exec_command",
+      input: 'codex -a never exec -s read-only "audit"',
+      state: "output-available",
+      output: `OpenAI Codex\nsession id: ${ID_B}\n`,
+    }
+    expect(extractCodexExternalSessionsFromToolCall(bareExecCommand)).toEqual([
+      { sessionId: ID_B, origin: "exec" },
+    ])
+
+    const nonCodexBareCommand: AdaptedToolCallPart = {
+      type: "tool-call",
+      toolCallId: "cmd-bare-2",
+      toolName: "exec_command",
+      input: "git diff",
+      state: "output-available",
+      output: `OpenAI Codex\nsession id: ${ID_B}\n`,
+    }
+    expect(
+      extractCodexExternalSessionsFromToolCall(nonCodexBareCommand)
+    ).toEqual([])
+
+    const jsonWithoutCommand: AdaptedToolCallPart = {
+      type: "tool-call",
+      toolCallId: "cmd-json-nocmd",
+      toolName: "exec_command",
+      input: JSON.stringify({ description: "codex exec mentioned in note" }),
+      state: "output-available",
+      output: `OpenAI Codex\nsession id: ${ID_B}\n`,
+    }
+    expect(
+      extractCodexExternalSessionsFromToolCall(jsonWithoutCommand)
+    ).toEqual([])
   })
 
   it("prefers stamped meta over live fallback", () => {
