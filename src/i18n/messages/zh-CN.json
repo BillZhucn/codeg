@@ -184,6 +184,11 @@
       "sectionDescription": "新会话页面输入框上方显示的「代码开发 / 日常办公」快捷卡片区域。",
       "showQuickActions": "在新会话页面显示"
     },
+    "sessionMatrix": {
+      "sectionTitle": "会话列表",
+      "sectionDescription": "7×7 点阵用不同颜色显示运行阶段，细竖线标出子会话。关闭后立即恢复本机的原版列表。",
+      "enable": "点阵会话列表"
+    },
     "chatAnimations": {
       "sectionTitle": "聊天区域动画",
       "sectionDescription": "会话区域内的折叠/展开、工具调用、工作状态等动画，以及平滑滚动。关闭后界面立即更新、不再有过渡动画；加载转圈图标仍会旋转。",
@@ -2437,6 +2442,11 @@
       "runningCountBadge": "{count} 个会话进行中",
       "statusCancelledBadge": "已取消",
       "awaitingCountBadge": "{count, plural, other {# 个会话在等你}}",
+      "statusUnread": "未读",
+      "phaseThinking": "思考中",
+      "phaseTool": "执行工具",
+      "phaseDelegating": "并行委派",
+      "phaseWriting": "输出中",
       "statusAwaiting": {
         "permission": "待你授权",
         "question": "待你回答",

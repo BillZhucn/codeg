@@ -38,6 +38,7 @@ import {
   STORAGE_KEY_ZOOM_LEVEL,
   STORAGE_KEY_CHAT_ANIMATIONS,
   STORAGE_KEY_CHAT_CONTENT_WIDTH,
+  STORAGE_KEY_SESSION_MATRIX,
   STORAGE_KEY_WELCOME_QUICK_ACTIONS,
   STORAGE_KEY_UI_FONT,
   STORAGE_KEY_UI_FONT_CUSTOM,
@@ -137,6 +138,8 @@ type AppearanceContextValue = {
   /** 新会话欢迎页是否显示「模式选择区域」（QuickActions 快捷卡片），默认开启 */
   showWelcomeQuickActions: boolean
   setShowWelcomeQuickActions: (on: boolean) => void
+  sessionMatrix: boolean
+  setSessionMatrix: (on: boolean) => void
   /** 聊天区域动画总开关，默认开启；关闭时 <html> 带 data-chat-animations="off" */
   chatAnimations: boolean
   setChatAnimations: (on: boolean) => void
@@ -247,6 +250,9 @@ export const AppearanceContext = createContext<AppearanceContextValue | null>(
  * what a tree with no provider gets.
  */
 export const ChatAnimationsContext = createContext<boolean>(true)
+
+// Sidebar readers only need to re-render when their own layout changes.
+export const SessionMatrixContext = createContext(true)
 
 function persist(key: string, value: string) {
   try {
@@ -443,6 +449,10 @@ export function AppearanceProvider({
   const [showWelcomeQuickActions, setShowWelcomeQuickActionsState] =
     useState<boolean>(() => readBool(STORAGE_KEY_WELCOME_QUICK_ACTIONS, true))
 
+  const [sessionMatrix, setSessionMatrixState] = useState(() =>
+    readBool(STORAGE_KEY_SESSION_MATRIX, true)
+  )
+
   // 聊天区域动画开关：默认开启，键缺失即回退为 true。DOM 属性由 inline 脚本预置，
   // 这里的 effect 只负责让后续切换/跨窗口同步落到 <html>。
   const [chatAnimations, setChatAnimationsState] = useState<boolean>(() =>
@@ -620,6 +630,11 @@ export function AppearanceProvider({
   const setShowWelcomeQuickActions = useCallback((on: boolean) => {
     setShowWelcomeQuickActionsState(on)
     persist(STORAGE_KEY_WELCOME_QUICK_ACTIONS, on ? "1" : "0")
+  }, [])
+
+  const setSessionMatrix = useCallback((on: boolean) => {
+    setSessionMatrixState(on)
+    persistLocalOnly(STORAGE_KEY_SESSION_MATRIX, on ? "1" : "0")
   }, [])
 
   const setChatAnimations = useCallback((on: boolean) => {
@@ -1127,6 +1142,9 @@ export function AppearanceProvider({
           readBool(STORAGE_KEY_WELCOME_QUICK_ACTIONS, true)
         )
       }
+      if (e.key === STORAGE_KEY_SESSION_MATRIX || e.key === null) {
+        setSessionMatrixState(readBool(STORAGE_KEY_SESSION_MATRIX, true))
+      }
       if (e.key === STORAGE_KEY_CHAT_CONTENT_WIDTH) {
         const next = readChatContentWidth()
         chatContentWidthRef.current = next
@@ -1248,6 +1266,8 @@ export function AppearanceProvider({
         setZoomLevel,
         showWelcomeQuickActions,
         setShowWelcomeQuickActions,
+        sessionMatrix,
+        setSessionMatrix,
         chatAnimations,
         setChatAnimations,
         chatContentWidth,
@@ -1305,7 +1325,9 @@ export function AppearanceProvider({
       }}
     >
       <ChatAnimationsContext.Provider value={chatAnimations}>
-        {children}
+        <SessionMatrixContext.Provider value={sessionMatrix}>
+          {children}
+        </SessionMatrixContext.Provider>
       </ChatAnimationsContext.Provider>
     </AppearanceContext.Provider>
   )

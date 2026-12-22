@@ -56,6 +56,7 @@ const probes = vi.hoisted(() => ({
   folder: 0,
   root: 0,
   virtualizer: 0,
+  matrix: false,
 }))
 
 // Mutable backing store the mocked tab-context hook reads from (workspace data
@@ -225,6 +226,8 @@ vi.mock("next-themes", () => ({
 
 vi.mock("@/hooks/use-appearance", () => ({
   useThemeColor: () => ({ themeColor: "blue" }),
+  useSessionMatrixEnabled: () => probes.matrix,
+  useChatAnimationsEnabled: () => true,
   // 100% — the folder-drag row height reads this, so the drag cases below
   // measure against the same 32px row the real hook yields at that zoom.
   useZoomLevel: () => ({ zoomLevel: 100, setZoomLevel: () => {} }),
@@ -401,6 +404,7 @@ function tree() {
 // flips the loading flags off and installs the stable action spies, and each
 // describe's own beforeEach seeds its folders/conversations fixture on top.
 beforeEach(() => {
+  probes.matrix = false
   harness.sectionOrder = undefined
   harness.listMode = undefined
   harness.showCompleted = undefined
@@ -445,6 +449,35 @@ describe("SidebarConversationList — single status event re-render scope", () =
         isPinned: false,
       },
     ]
+  })
+
+  it("switches the same Activity rows back to the classic presentation without changing the list", () => {
+    probes.matrix = true
+    harness.listMode = "activity"
+    useAppWorkspaceStore.setState({
+      conversations: [
+        conv(11, 1, { status: "pending_review" }),
+        conv(12, 1, { status: "completed" }),
+      ],
+    })
+    const view = render(tree())
+    const row = () =>
+      view.container.querySelector('[data-conversation-id="11"]')!
+    expect(row().querySelector('[data-matrix-icon="review"]')).not.toBeNull()
+    expect(row().textContent).toContain("Claude Code")
+    expect(row().querySelector("[data-project-chip]")?.textContent).toBe(
+      "Folder 1"
+    )
+    expect(
+      view.container.querySelector('[data-matrix-icon="done"]')
+    ).not.toBeNull()
+    probes.matrix = false
+    act(() => harness.rerender())
+    expect(view.container.querySelector("[data-matrix-icon]")).toBeNull()
+    expect(row().textContent).toContain("conv-11")
+    expect(row().querySelector("[data-project-chip]")?.textContent).toBe(
+      "Folder 1"
+    )
   })
 
   afterEach(() => {
@@ -2822,112 +2855,137 @@ describe("SidebarConversationList — active sub-session trees", () => {
     localStorage.clear()
   })
 
-  it("pulls an idle root and its multi-level running sub-session tree into Recent In Progress and auto-expands all active levels", async () => {
-    const now = new Date(2026, 10, 21, 12).getTime()
-    vi.useFakeTimers({ now, shouldAdvanceTime: true })
+  it.each([false, true])(
+    "pulls an idle root and its multi-level running sub-session tree into Recent In Progress and auto-expands all active levels (matrix: %s)",
+    async (matrix) => {
+      probes.matrix = matrix
+      const now = new Date(2026, 10, 21, 12).getTime()
+      vi.useFakeTimers({ now, shouldAdvanceTime: true })
 
-    const newerIdleConvs = Array.from({ length: 12 }, (_, idx) =>
-      conv(200 + idx, 1, {
-        status: "pending_review",
-        updated_at: new Date(now - (idx + 1) * MINUTE).toISOString(),
+      const newerIdleConvs = Array.from({ length: 12 }, (_, idx) =>
+        conv(200 + idx, 1, {
+          status: "pending_review",
+          updated_at: new Date(now - (idx + 1) * MINUTE).toISOString(),
+        })
+      )
+      const olderCompletedRoot = conv(500, 1, {
+        title: "Root With Running Subtree",
+        status: "completed",
+        child_count: 2,
+        running_child_count: 1,
+        updated_at: new Date(2026, 9, 1, 12).toISOString(),
       })
-    )
-    const olderCompletedRoot = conv(500, 1, {
-      title: "Root With Running Subtree",
-      status: "completed",
-      child_count: 2,
-      running_child_count: 1,
-      updated_at: new Date(2026, 9, 1, 12).toISOString(),
-    })
-    const settledChild = conv(501, 1, {
-      title: "Intermediate Child",
-      parent_id: 500,
-      status: "pending_review",
-      child_count: 1,
-      running_child_count: 1,
-    })
-    const siblingChild = conv(502, 1, {
-      title: "Completed Sibling Child",
-      parent_id: 500,
-      status: "completed",
-      child_count: 0,
-    })
-    const runningGrandchild = conv(503, 1, {
-      title: "Running Grandchild",
-      parent_id: 501,
-      status: "in_progress",
-      child_count: 0,
-    })
+      const settledChild = conv(501, 1, {
+        title: "Intermediate Child",
+        parent_id: 500,
+        status: "pending_review",
+        child_count: 1,
+        running_child_count: 1,
+      })
+      const siblingChild = conv(502, 1, {
+        title: "Completed Sibling Child",
+        parent_id: 500,
+        status: "completed",
+        child_count: 0,
+      })
+      const runningGrandchild = conv(503, 1, {
+        title: "Running Grandchild",
+        parent_id: 501,
+        status: "in_progress",
+        child_count: 0,
+      })
 
-    listChildrenSpy.mockImplementation(async (parentId: number) => {
-      if (parentId === 500) return [settledChild, siblingChild]
-      if (parentId === 501) return [runningGrandchild]
-      return []
-    })
+      listChildrenSpy.mockImplementation(async (parentId: number) => {
+        if (parentId === 500) return [settledChild, siblingChild]
+        if (parentId === 501) return [runningGrandchild]
+        return []
+      })
 
-    useAppWorkspaceStore.setState({
-      conversations: [...newerIdleConvs, olderCompletedRoot],
-    })
+      useAppWorkspaceStore.setState({
+        conversations: [...newerIdleConvs, olderCompletedRoot],
+      })
 
-    render(
-      <NextIntlClientProvider locale="en" messages={enMessages}>
-        <SidebarConversationList showCompleted={false} showRecent />
-      </NextIntlClientProvider>
-    )
+      render(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <SidebarConversationList showCompleted={false} showRecent />
+        </NextIntlClientProvider>
+      )
 
-    // Flush both levels of lazy child loading (500 -> 501 -> 503).
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    await act(async () => {
-      await Promise.resolve()
-      await Promise.resolve()
-    })
+      // Flush both levels of lazy child loading (500 -> 501 -> 503).
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
 
-    const recentGroups = () =>
-      Array.from(
-        document.querySelectorAll<HTMLElement>("[data-recent-time-group]")
-      ).map((el) => el.dataset.recentTimeGroup)
+      const recentGroups = () =>
+        Array.from(
+          document.querySelectorAll<HTMLElement>("[data-recent-time-group]")
+        ).map((el) => el.dataset.recentTimeGroup)
 
-    expect(recentGroups()).toContain("priorities")
-    expect(listChildrenSpy).toHaveBeenCalledWith(500)
-    expect(listChildrenSpy).toHaveBeenCalledWith(501)
-    expect(
-      useAppWorkspaceStore.getState().parentByConversationId.get(501)
-    ).toBe(500)
-    expect(
-      useAppWorkspaceStore.getState().parentByConversationId.get(502)
-    ).toBe(500)
-    expect(
-      useAppWorkspaceStore.getState().parentByConversationId.get(503)
-    ).toBe(501)
+      expect(recentGroups()).toContain("priorities")
+      expect(listChildrenSpy).toHaveBeenCalledWith(500)
+      expect(listChildrenSpy).toHaveBeenCalledWith(501)
+      expect(
+        useAppWorkspaceStore.getState().parentByConversationId.get(501)
+      ).toBe(500)
+      expect(
+        useAppWorkspaceStore.getState().parentByConversationId.get(502)
+      ).toBe(500)
+      expect(
+        useAppWorkspaceStore.getState().parentByConversationId.get(503)
+      ).toBe(501)
 
-    // Entire running tree (root + children + running grandchild) is rendered.
-    expect(
-      document.querySelector('[data-conversation-id="500"]')
-    ).not.toBeNull()
-    expect(
-      document.querySelector('[data-conversation-id="501"]')
-    ).not.toBeNull()
-    expect(
-      document.querySelector('[data-conversation-id="502"]')
-    ).not.toBeNull()
-    expect(
-      document.querySelector('[data-conversation-id="503"]')
-    ).not.toBeNull()
+      // Entire running tree (root + children + running grandchild) is rendered.
+      expect(
+        document.querySelector('[data-conversation-id="500"]')
+      ).not.toBeNull()
+      expect(
+        document.querySelector('[data-conversation-id="501"]')
+      ).not.toBeNull()
+      expect(
+        document.querySelector('[data-conversation-id="502"]')
+      ).not.toBeNull()
+      expect(
+        document.querySelector('[data-conversation-id="503"]')
+      ).not.toBeNull()
 
-    // Folder header running badge counts the active sub-session tree.
-    const folderBtn = document.querySelector('[data-folder-id="1"]')
-    expect(folderBtn?.textContent).toContain("1")
+      if (matrix) {
+        const card = (id: number) =>
+          document
+            .querySelector(`[data-conversation-id="${id}"]`)!
+            .closest("[data-phase]")!
+        expect(card(500).getAttribute("data-phase")).toBe("done")
+        expect(
+          card(501).querySelectorAll("[data-subsession-rail]")
+        ).toHaveLength(1)
+        expect(
+          card(503).querySelectorAll("[data-subsession-rail]")
+        ).toHaveLength(2)
+        expect(
+          card(502)
+            .querySelector("[data-subsession-rail]")
+            ?.hasAttribute("data-end")
+        ).toBe(true)
+      }
 
-    // User can still manually collapse the auto-expanded root while running.
-    const collapseButtons = screen.getAllByLabelText(
-      enMessages.Folder.conversationCard.collapseSubsessions
-    )
-    fireEvent.click(collapseButtons[0])
-    expect(document.querySelector('[data-conversation-id="503"]')).toBeNull()
-  })
+      // Folder header running badge counts the active sub-session tree.
+      const folderBtn = document.querySelector('[data-folder-id="1"]')
+      expect(folderBtn?.textContent).toContain("1")
+
+      // User can still manually collapse the auto-expanded root while running.
+      const collapseButtons = screen.getAllByLabelText(
+        enMessages.Folder.conversationCard.collapseSubsessions
+      )
+      fireEvent.click(collapseButtons[0])
+      if (matrix)
+        expect(document.querySelector('[data-notice="running"]')).not.toBeNull()
+      expect(document.querySelector('[data-conversation-id="503"]')).toBeNull()
+    }
+  )
 
   it("registers parent links in the workspace store for all concurrently resolved child fetches", async () => {
     const rootA = conv(600, 1, {
