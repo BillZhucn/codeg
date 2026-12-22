@@ -313,8 +313,28 @@ vi.mock("@/components/layout/workspace-folder-dialog", () => ({
   },
 }))
 // The sub-session realtime sync hook reaches @/lib/platform (transport), which
-// these tests don't load; stub it to a no-op — it has its own unit tests.
-vi.mock("@/hooks/use-subsession-sync", () => ({ useSubsessionSync: () => {} }))
+// these tests don't load; capture its setter so sub-session lifecycle tests can
+// push live child updates without touching transport.
+const subsessionSyncCtl = vi.hoisted(() => ({
+  setChildrenByParent: null as
+    | ((
+        updater: (
+          prev: Map<number, DbConversationSummary[]>
+        ) => Map<number, DbConversationSummary[]>
+      ) => void)
+    | null,
+}))
+vi.mock("@/hooks/use-subsession-sync", () => ({
+  useSubsessionSync: (params: {
+    setChildrenByParent: (
+      updater: (
+        prev: Map<number, DbConversationSummary[]>
+      ) => Map<number, DbConversationSummary[]>
+    ) => void
+  }) => {
+    subsessionSyncCtl.setChildrenByParent = params.setChildrenByParent
+  },
+}))
 vi.mock("@/components/shared/directory-browser-dialog", () => ({
   DirectoryBrowserDialog: () => null,
 }))
@@ -2835,7 +2855,9 @@ describe("SidebarConversationList — active sub-session trees", () => {
   beforeEach(() => {
     localStorage.clear()
     resetAppWorkspaceStore()
+    resetConversationUncheckedStore()
     resetFolderTabsStore()
+    subsessionSyncCtl.setChildrenByParent = null
     store.activeTabId = null
     store.tabSpec = []
     const folders = [folder(1, "Folder 1")]
@@ -2851,12 +2873,13 @@ describe("SidebarConversationList — active sub-session trees", () => {
 
   afterEach(() => {
     listChildrenSpy.mockRestore()
+    resetConversationUncheckedStore()
     vi.useRealTimers()
     localStorage.clear()
   })
 
   it.each([false, true])(
-    "pulls an idle root and its multi-level running sub-session tree into Recent In Progress and auto-expands all active levels (matrix: %s)",
+    "pulls an idle root and its multi-level running sub-session tree into Recent In Progress and peeks only active children when collapsed (matrix: %s)",
     async (matrix) => {
       probes.matrix = matrix
       const now = new Date(2026, 10, 21, 12).getTime()
@@ -2939,25 +2962,24 @@ describe("SidebarConversationList — active sub-session trees", () => {
         useAppWorkspaceStore.getState().parentByConversationId.get(503)
       ).toBe(501)
 
-      // Entire running tree (root + children + running grandchild) is rendered.
+      const card = (id: number) =>
+        document
+          .querySelector(`[data-conversation-id="${id}"]`)!
+          .closest("[data-phase]")!
+
+      // Only the active chain (500 -> 501 -> 503) is peeked while collapsed.
       expect(
         document.querySelector('[data-conversation-id="500"]')
       ).not.toBeNull()
       expect(
         document.querySelector('[data-conversation-id="501"]')
       ).not.toBeNull()
-      expect(
-        document.querySelector('[data-conversation-id="502"]')
-      ).not.toBeNull()
+      expect(document.querySelector('[data-conversation-id="502"]')).toBeNull()
       expect(
         document.querySelector('[data-conversation-id="503"]')
       ).not.toBeNull()
 
       if (matrix) {
-        const card = (id: number) =>
-          document
-            .querySelector(`[data-conversation-id="${id}"]`)!
-            .closest("[data-phase]")!
         expect(card(500).getAttribute("data-phase")).toBe("done")
         expect(
           card(501).querySelectorAll("[data-subsession-rail]")
@@ -2965,6 +2987,33 @@ describe("SidebarConversationList — active sub-session trees", () => {
         expect(
           card(503).querySelectorAll("[data-subsession-rail]")
         ).toHaveLength(2)
+      }
+
+      // Folder header running badge counts the active sub-session tree.
+      const folderBtn = document.querySelector('[data-folder-id="1"]')
+      expect(folderBtn?.textContent).toContain("1")
+
+      // Intermediate child 501 (1/1 running child) hides its toggle; root 500 shows Expand.
+      const row501 = document.querySelector('[data-conv-key="claude_code:501"]')
+      expect(
+        row501?.querySelector(
+          `[aria-label="${enMessages.Folder.conversationCard.collapseSubsessions}"]`
+        )
+      ).toBeNull()
+      expect(
+        row501?.querySelector(
+          `[aria-label="${enMessages.Folder.conversationCard.expandSubsessions}"]`
+        )
+      ).toBeNull()
+
+      const expandButtons = screen.getAllByLabelText(
+        enMessages.Folder.conversationCard.expandSubsessions
+      )
+      fireEvent.click(expandButtons[0])
+      expect(
+        document.querySelector('[data-conversation-id="502"]')
+      ).not.toBeNull()
+      if (matrix) {
         expect(
           card(502)
             .querySelector("[data-subsession-rail]")
@@ -2972,18 +3021,21 @@ describe("SidebarConversationList — active sub-session trees", () => {
         ).toBe(true)
       }
 
-      // Folder header running badge counts the active sub-session tree.
-      const folderBtn = document.querySelector('[data-folder-id="1"]')
-      expect(folderBtn?.textContent).toContain("1")
-
-      // User can still manually collapse the auto-expanded root while running.
+      // Collapsing root 500 hides settled sibling 502 while keeping 501 and running 503 visible.
       const collapseButtons = screen.getAllByLabelText(
         enMessages.Folder.conversationCard.collapseSubsessions
       )
       fireEvent.click(collapseButtons[0])
-      if (matrix)
+      if (matrix) {
         expect(document.querySelector('[data-notice="running"]')).not.toBeNull()
-      expect(document.querySelector('[data-conversation-id="503"]')).toBeNull()
+      }
+      expect(document.querySelector('[data-conversation-id="502"]')).toBeNull()
+      expect(
+        document.querySelector('[data-conversation-id="501"]')
+      ).not.toBeNull()
+      expect(
+        document.querySelector('[data-conversation-id="503"]')
+      ).not.toBeNull()
     }
   )
 
@@ -3045,15 +3097,16 @@ describe("SidebarConversationList — active sub-session trees", () => {
     expect(parentMap.get(611)).toBe(610)
   })
 
-  it("keeps a manually collapsed active subtree closed when its pending initial child fetch resolves", async () => {
+  it("hides the toggle on a sole running child while loading and lets the user collapse it once settled via retention", async () => {
     const activeRoot = conv(700, 1, {
-      title: "Root With Pending Fetch",
+      title: "Root With Sole Running Child",
       status: "pending_review",
       child_count: 1,
       running_child_count: 1,
     })
     const runningChild = conv(701, 1, {
-      title: "Running Child After Collapse",
+      title: "Sole Running Delegate",
+      kind: "delegate",
       parent_id: 700,
       status: "in_progress",
     })
@@ -3074,13 +3127,21 @@ describe("SidebarConversationList — active sub-session trees", () => {
       </NextIntlClientProvider>
     )
 
-    // Auto-expanded while child fetch is still in flight; user collapses it now.
-    const collapseButtons = screen.getAllByLabelText(
-      enMessages.Folder.conversationCard.collapseSubsessions
-    )
-    fireEvent.click(collapseButtons[0])
+    // While loading a 1/1 running subtree, no toggle button is rendered.
+    const row700 = () =>
+      document.querySelector('[data-conv-key="claude_code:700"]')
+    expect(
+      row700()?.querySelector(
+        `[aria-label="${enMessages.Folder.conversationCard.collapseSubsessions}"]`
+      )
+    ).toBeNull()
+    expect(
+      row700()?.querySelector(
+        `[aria-label="${enMessages.Folder.conversationCard.expandSubsessions}"]`
+      )
+    ).toBeNull()
 
-    // Completing the pending fetch must register parent links without reopening.
+    // Resolving peeks the running child and registers its parent link; toggle stays hidden.
     await act(async () => {
       resolveChildren([runningChild])
       await Promise.resolve()
@@ -3090,7 +3151,124 @@ describe("SidebarConversationList — active sub-session trees", () => {
     expect(
       useAppWorkspaceStore.getState().parentByConversationId.get(701)
     ).toBe(700)
+    expect(
+      document.querySelector('[data-conversation-id="701"]')
+    ).not.toBeNull()
+    expect(
+      row700()?.querySelector(
+        `[aria-label="${enMessages.Folder.conversationCard.collapseSubsessions}"]`
+      )
+    ).toBeNull()
+
+    // Once the child settles to pending_review, it stays visible via session retention
+    // and the parent reveals a Collapse button.
+    act(() => {
+      subsessionSyncCtl.setChildrenByParent?.((prev) => {
+        const next = new Map(prev)
+        next.set(700, [{ ...runningChild, status: "pending_review" }])
+        return next
+      })
+    })
+
+    expect(
+      document.querySelector('[data-conversation-id="701"]')
+    ).not.toBeNull()
+    const collapseBtn = row700()?.querySelector(
+      `[aria-label="${enMessages.Folder.conversationCard.collapseSubsessions}"]`
+    ) as HTMLElement
+    expect(collapseBtn).not.toBeNull()
+
+    // Clicking Collapse hides the retained child and switches the toggle to Expand.
+    fireEvent.click(collapseBtn)
     expect(document.querySelector('[data-conversation-id="701"]')).toBeNull()
+    expect(
+      row700()?.querySelector(
+        `[aria-label="${enMessages.Folder.conversationCard.expandSubsessions}"]`
+      )
+    ).not.toBeNull()
+  })
+
+  it("clears retention when an ask child's unchecked mark is cleared while keeping explicitly expanded parents open", async () => {
+    const collapsedParent = conv(710, 1, {
+      title: "Collapsed Ask Parent",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const askChild = conv(711, 1, {
+      title: "Running Ask Child",
+      kind: "ask",
+      parent_id: 710,
+      status: "in_progress",
+    })
+    const expandedParent = conv(720, 1, {
+      title: "Expanded Ask Parent",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const expandedAskChild = conv(721, 1, {
+      title: "Expanded Running Ask Child",
+      kind: "ask",
+      parent_id: 720,
+      status: "in_progress",
+    })
+
+    localStorage.setItem(
+      "workspace:sidebar-conversation-expanded",
+      JSON.stringify([720])
+    )
+    listChildrenSpy.mockImplementation(async (parentId: number) => {
+      if (parentId === 710) return [askChild]
+      if (parentId === 720) return [expandedAskChild]
+      return []
+    })
+
+    useAppWorkspaceStore.setState({
+      conversations: [collapsedParent, expandedParent],
+    })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted />
+      </NextIntlClientProvider>
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // Both ask children finish into pending_review and are marked unchecked.
+    act(() => {
+      subsessionSyncCtl.setChildrenByParent?.((prev) => {
+        const next = new Map(prev)
+        next.set(710, [{ ...askChild, status: "pending_review" }])
+        next.set(720, [{ ...expandedAskChild, status: "pending_review" }])
+        return next
+      })
+      useConversationUncheckedStore.setState({
+        uncheckedIds: new Set([711, 721]),
+      })
+    })
+
+    expect(
+      document.querySelector('[data-conversation-id="711"]')
+    ).not.toBeNull()
+    expect(
+      document.querySelector('[data-conversation-id="721"]')
+    ).not.toBeNull()
+
+    // Marking both checked clears retention: collapsed parent 710 folds 711 away,
+    // while explicitly expanded parent 720 keeps 721 visible.
+    act(() => {
+      useConversationUncheckedStore.getState().markManyChecked([711, 721])
+    })
+
+    expect(document.querySelector('[data-conversation-id="711"]')).toBeNull()
+    expect(
+      document.querySelector('[data-conversation-id="721"]')
+    ).not.toBeNull()
   })
 
   it("repairs a stale pre-request parent mapping when fetching the new parent's children while rejecting mid-flight reattachments", async () => {

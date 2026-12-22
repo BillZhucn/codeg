@@ -22,11 +22,13 @@ import {
   classifyActivityConversation,
   classifyRecentConversation,
   collectActiveSubtreeParentIds,
+  collectSettledRetainedDescendantIds,
   conversationTreeUpdatedAt,
   countConversationTreeAwaiting,
   countConversationTreePriority,
   countConversationTreeRunning,
   countConversationTreeUnchecked,
+  getSubsessionToggleState,
   hasConversationActiveDescendant,
   isConversationActive,
   isConversationTreeAwaiting,
@@ -37,6 +39,7 @@ import {
   worktreeHeaderAlias,
   type ConversationRow,
   type SidebarRow,
+  type SubsessionVisibilityContext,
 } from "./sidebar-conversation-grouping"
 
 const MINUTE = 60_000
@@ -2975,5 +2978,323 @@ describe("per-session subtree counts", () => {
     // Pagination quota still counts 2 root priority rows (leaving 8 dated rows on page 1, 2 remaining).
     const recentMore = rows.find((r) => r.kind === "recent-more")
     expect(recentMore).toEqual({ kind: "recent-more", remaining: 2 })
+  })
+})
+
+describe("active sub-session peeking", () => {
+  const makeCtx = (
+    overrides: Partial<SubsessionVisibilityContext> = {}
+  ): SubsessionVisibilityContext => ({
+    conversationExpanded: new Set(),
+    childrenByParent: new Map(),
+    childrenLoading: new Set(),
+    attention: null,
+    parentByConversationId: new Map(),
+    uncheckedIds: new Set(),
+    sessionRetainedChildIds: new Set(),
+    ...overrides,
+  })
+
+  const buildFolderRows = (
+    roots: readonly DbConversationSummary[],
+    overrides: Partial<Parameters<typeof buildRows>[0]> = {}
+  ) =>
+    buildRows({
+      pinned: [],
+      pinnedExpanded: true,
+      orderedFolderIds: [10],
+      byFolder: new Map([[10, [...roots]]]),
+      folderExpanded: { 10: true },
+      folderTotalCounts: new Map([[10, roots.length]]),
+      foldersExpanded: true,
+      chatConversations: [],
+      chatsExpanded: true,
+      ...overrides,
+    }).filter((r): r is ConversationRow => r.kind === "conversation")
+
+  it("peeks only running, awaiting, or unchecked children when collapsed and reveals all siblings when expanded", () => {
+    const parent = conv(1, 10, { child_count: 3, running_child_count: 1 })
+    const runningChild = conv(11, 10, { parent_id: 1, status: "in_progress" })
+    const settledChildA = conv(12, 10, {
+      parent_id: 1,
+      status: "pending_review",
+    })
+    const settledChildB = conv(13, 10, { parent_id: 1, status: "completed" })
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [1, [runningChild, settledChildA, settledChildB]],
+    ])
+
+    // Collapsed: only the running child peeks out.
+    expect(
+      buildFolderRows([parent], { childrenByParent }).map(
+        (r) => r.conversation.id
+      )
+    ).toEqual([1, 11])
+
+    // Expanded: all three siblings are visible.
+    expect(
+      buildFolderRows([parent], {
+        childrenByParent,
+        conversationExpanded: new Set([1]),
+      }).map((r) => r.conversation.id)
+    ).toEqual([1, 11, 12, 13])
+
+    // Collapsing again hides settled siblings while keeping the running child visible.
+    expect(
+      buildFolderRows([parent], {
+        childrenByParent,
+        conversationExpanded: new Set(),
+      }).map((r) => r.conversation.id)
+    ).toEqual([1, 11])
+
+    // Awaiting and unchecked children also peek when collapsed.
+    const awaitingParent = conv(2, 10, { child_count: 2 })
+    const awaitingChild = conv(21, 10, {
+      parent_id: 2,
+      status: "pending_review",
+    })
+    const uncheckedChild = conv(22, 10, {
+      parent_id: 2,
+      kind: "ask",
+      status: "pending_review",
+    })
+    const settledOther = conv(23, 10, {
+      parent_id: 2,
+      status: "completed",
+    })
+    expect(
+      buildFolderRows([awaitingParent], {
+        childrenByParent: new Map([
+          [2, [awaitingChild, uncheckedChild, settledOther]],
+        ]),
+        attention: new Map([[21, "permission"]]),
+        uncheckedIds: new Set([22]),
+      }).map((r) => r.conversation.id)
+    ).toEqual([2, 21, 22])
+  })
+
+  it("peeks only the active branch in a multi-level tree without revealing settled siblings", () => {
+    const root = conv(1, 10, { child_count: 2, running_child_count: 1 })
+    const branch = conv(10, 10, {
+      parent_id: 1,
+      child_count: 2,
+      running_child_count: 1,
+    })
+    const settledSibling = conv(11, 10, { parent_id: 1, status: "completed" })
+    const runningGrandchild = conv(100, 10, {
+      parent_id: 10,
+      status: "in_progress",
+    })
+    const settledGrandchild = conv(101, 10, {
+      parent_id: 10,
+      status: "completed",
+    })
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [1, [branch, settledSibling]],
+      [10, [runningGrandchild, settledGrandchild]],
+    ])
+
+    expect(
+      buildFolderRows([root], { childrenByParent }).map(
+        (r) => `${r.conversation.id}@${r.depth}`
+      )
+    ).toEqual(["1@1", "10@2", "100@3"])
+  })
+
+  it("keeps session-retained descendants visible under collapsed parents without counting them as priorities", () => {
+    const root = conv(1, 10, { status: "pending_review", child_count: 2 })
+    const branch = conv(10, 10, {
+      parent_id: 1,
+      status: "pending_review",
+      child_count: 1,
+    })
+    const settledSibling = conv(11, 10, { parent_id: 1, status: "completed" })
+    const finishedGrandchild = conv(100, 10, {
+      parent_id: 10,
+      kind: "delegate",
+      status: "pending_review",
+    })
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [1, [branch, settledSibling]],
+      [10, [finishedGrandchild]],
+    ])
+    const now = new Date(2026, 11, 19, 15, 0, 0).getTime()
+
+    const rows = buildFolderRows([root], {
+      childrenByParent,
+      sessionRetainedChildIds: new Set([100]),
+    })
+    expect(rows.map((r) => `${r.conversation.id}@${r.depth}`)).toEqual([
+      "1@1",
+      "10@2",
+      "100@3",
+    ])
+
+    // Retention is strictly display-only: the settled tree does not enter Priorities.
+    expect(
+      classifyRecentConversation(root, now, { childrenByParent })
+    ).not.toBe("priorities")
+    expect(countConversationTreeRunning(root, childrenByParent)).toBe(0)
+  })
+
+  it("computes toggle visibility and state across unloaded, active, retained, and empty subtrees", () => {
+    // Unloaded 1/1 running child hides toggle to avoid flicker while loading.
+    const soleRunningUnloaded = conv(1, 10, {
+      child_count: 1,
+      running_child_count: 1,
+    })
+    expect(getSubsessionToggleState(soleRunningUnloaded, makeCtx())).toEqual({
+      canToggle: false,
+      expanded: false,
+    })
+
+    // Unloaded 2-child parent with 1 running descendant stays expandable.
+    const multiUnloaded = conv(2, 10, {
+      child_count: 2,
+      running_child_count: 1,
+    })
+    expect(getSubsessionToggleState(multiUnloaded, makeCtx())).toEqual({
+      canToggle: true,
+      expanded: false,
+    })
+
+    // Loaded 1/1 running child hides toggle (nothing collapsible).
+    const runningChild = conv(11, 10, { parent_id: 1, status: "in_progress" })
+    expect(
+      getSubsessionToggleState(
+        soleRunningUnloaded,
+        makeCtx({ childrenByParent: new Map([[1, [runningChild]]]) })
+      )
+    ).toEqual({ canToggle: false, expanded: false })
+
+    // Loaded 1 running + 1 settled: collapsed -> Expand, expanded -> Collapse.
+    const settledChild = conv(22, 10, { parent_id: 2, status: "completed" })
+    const mixedChildren = new Map<number, readonly DbConversationSummary[]>([
+      [
+        2,
+        [conv(21, 10, { parent_id: 2, status: "in_progress" }), settledChild],
+      ],
+    ])
+    expect(
+      getSubsessionToggleState(
+        multiUnloaded,
+        makeCtx({ childrenByParent: mixedChildren })
+      )
+    ).toEqual({ canToggle: true, expanded: false })
+    expect(
+      getSubsessionToggleState(
+        multiUnloaded,
+        makeCtx({
+          childrenByParent: mixedChildren,
+          conversationExpanded: new Set([2]),
+        })
+      )
+    ).toEqual({ canToggle: true, expanded: true })
+
+    // 1/1 just-finished retained child shows Collapse so one click hides it.
+    const finishedChild = conv(11, 10, {
+      parent_id: 1,
+      kind: "delegate",
+      status: "pending_review",
+    })
+    expect(
+      getSubsessionToggleState(
+        soleRunningUnloaded,
+        makeCtx({
+          childrenByParent: new Map([[1, [finishedChild]]]),
+          sessionRetainedChildIds: new Set([11]),
+        })
+      )
+    ).toEqual({ canToggle: true, expanded: true })
+
+    // 1 just-finished retained + 1 hidden settled child, collapsed -> Expand.
+    const retainedPlusHidden = new Map<
+      number,
+      readonly DbConversationSummary[]
+    >([
+      [
+        2,
+        [
+          conv(21, 10, {
+            parent_id: 2,
+            kind: "delegate",
+            status: "pending_review",
+          }),
+          settledChild,
+        ],
+      ],
+    ])
+    expect(
+      getSubsessionToggleState(
+        multiUnloaded,
+        makeCtx({
+          childrenByParent: retainedPlusHidden,
+          sessionRetainedChildIds: new Set([21]),
+        })
+      )
+    ).toEqual({ canToggle: true, expanded: false })
+
+    // Settled empty list (stale child_count) hides toggle.
+    expect(
+      getSubsessionToggleState(
+        soleRunningUnloaded,
+        makeCtx({ childrenByParent: new Map([[1, []]]) })
+      )
+    ).toEqual({ canToggle: false, expanded: false })
+
+    // Partially buffered fetch while loading reflects manual expansion immediately.
+    const partialBuffer = new Map<number, readonly DbConversationSummary[]>([
+      [2, [conv(21, 10, { parent_id: 2, status: "in_progress" })]],
+    ])
+    expect(
+      getSubsessionToggleState(
+        multiUnloaded,
+        makeCtx({
+          childrenByParent: partialBuffer,
+          childrenLoading: new Set([2]),
+          conversationExpanded: new Set([2]),
+        })
+      )
+    ).toEqual({ canToggle: true, expanded: true })
+    expect(
+      getSubsessionToggleState(
+        multiUnloaded,
+        makeCtx({
+          childrenByParent: partialBuffer,
+          childrenLoading: new Set([2]),
+        })
+      )
+    ).toEqual({ canToggle: true, expanded: false })
+  })
+
+  it("collects only settled retained descendants while preserving running or awaiting ones", () => {
+    const runningChild = conv(11, 10, { parent_id: 1, status: "in_progress" })
+    const awaitingChild = conv(12, 10, {
+      parent_id: 1,
+      status: "pending_review",
+      child_count: 1,
+    })
+    const settledRetainedChild = conv(13, 10, {
+      parent_id: 1,
+      kind: "delegate",
+      status: "pending_review",
+    })
+    const settledRetainedGrandchild = conv(121, 10, {
+      parent_id: 12,
+      kind: "delegate",
+      status: "pending_review",
+    })
+    const ctx = makeCtx({
+      childrenByParent: new Map<number, readonly DbConversationSummary[]>([
+        [1, [runningChild, awaitingChild, settledRetainedChild]],
+        [12, [settledRetainedGrandchild]],
+      ]),
+      attention: new Map([[12, "question"]]),
+      sessionRetainedChildIds: new Set([11, 12, 13, 121]),
+    })
+
+    expect(
+      collectSettledRetainedDescendantIds(1, ctx).sort((a, b) => a - b)
+    ).toEqual([13, 121])
   })
 })

@@ -1501,14 +1501,153 @@ export function mergeChildrenById(
   return [...byId.values()].sort(compareByChildCreatedAtDesc)
 }
 
+export interface SubsessionVisibilityContext {
+  conversationExpanded: ReadonlySet<number>
+  childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>
+  childrenLoading: ReadonlySet<number>
+  attention: AttentionIndex | null
+  parentByConversationId: ReadonlyMap<number, number>
+  uncheckedIds: ReadonlySet<number>
+  sessionRetainedChildIds: ReadonlySet<number>
+}
+
+export interface SubsessionToggleState {
+  canToggle: boolean
+  expanded: boolean
+}
+
+function isSubsessionLockedVisible(
+  kid: DbConversationSummary,
+  ctx: SubsessionVisibilityContext
+): boolean {
+  return isConversationPriority(
+    kid,
+    ctx.attention,
+    ctx.childrenByParent,
+    ctx.childrenLoading,
+    ctx.parentByConversationId,
+    ctx.uncheckedIds
+  )
+}
+
+function hasRetainedSubsession(
+  node: DbConversationSummary,
+  ctx: SubsessionVisibilityContext,
+  visited: Set<number> = new Set()
+): boolean {
+  if (ctx.sessionRetainedChildIds.size === 0) return false
+  if (visited.has(node.id)) return false
+  visited.add(node.id)
+  if (ctx.sessionRetainedChildIds.has(node.id)) return true
+  const kids = ctx.childrenByParent.get(node.id)
+  if (!kids) return false
+  for (const kid of kids) {
+    if (hasRetainedSubsession(kid, ctx, visited)) return true
+  }
+  return false
+}
+
 /**
- * Push a conversation row and — when it is expanded and its delegation children
- * are cached — recursively push its subtree (depth+1 per level). Bounded by
- * `conversationExpanded` (a finite, user-controlled set) and by what is actually
- * in `childrenByParent` (only fetched parents descend), so it always terminates;
- * `MAX_RENDER_DEPTH` is defense-in-depth against pathological data. The
- * `parent_id` chain is a tree by construction (set once at insert, never
- * updated), so cycles cannot occur.
+ * Collect loaded descendants of `parentId` that are currently kept visible only
+ * by session retention and are no longer running or awaiting user input.
+ */
+export function collectSettledRetainedDescendantIds(
+  parentId: number,
+  ctx: SubsessionVisibilityContext
+): number[] {
+  if (ctx.sessionRetainedChildIds.size === 0) return []
+  const collected: number[] = []
+  const visited = new Set<number>([parentId])
+  const walk = (id: number): void => {
+    const kids = ctx.childrenByParent.get(id)
+    if (!kids) return
+    for (const kid of kids) {
+      if (visited.has(kid.id)) continue
+      visited.add(kid.id)
+      if (
+        ctx.sessionRetainedChildIds.has(kid.id) &&
+        kid.status !== "in_progress" &&
+        !ctx.attention?.has(kid.id)
+      ) {
+        collected.push(kid.id)
+      }
+      walk(kid.id)
+    }
+  }
+  walk(parentId)
+  return collected
+}
+
+/**
+ * Resolve whether a conversation row offers a sub-session expand/collapse
+ * toggle and which state that toggle represents under active-subsession peeking.
+ *
+ * Collapsed parents keep active / awaiting / unchecked / session-retained
+ * descendants visible while hiding settled historical siblings; the toggle only
+ * governs collapsible non-locked rows. When every direct child is already
+ * locked visible (e.g. 1/1 running), the toggle is hidden so it never becomes
+ * a no-op control.
+ */
+export function getSubsessionToggleState(
+  conversation: DbConversationSummary,
+  ctx: SubsessionVisibilityContext,
+  depth = 0
+): SubsessionToggleState {
+  if (depth >= MAX_RENDER_DEPTH || conversation.child_count <= 0) {
+    return { canToggle: false, expanded: false }
+  }
+  const isManuallyExpanded = ctx.conversationExpanded.has(conversation.id)
+  const kids = ctx.childrenByParent.get(conversation.id)
+  const isLoading = ctx.childrenLoading.has(conversation.id)
+
+  if (kids === undefined || (kids.length === 0 && isLoading)) {
+    if (isManuallyExpanded) {
+      return { canToggle: true, expanded: true }
+    }
+    const hasActiveDesc = hasConversationActiveDescendant(
+      conversation,
+      ctx.attention,
+      ctx.childrenByParent,
+      ctx.childrenLoading,
+      ctx.parentByConversationId,
+      ctx.uncheckedIds
+    )
+    if (hasActiveDesc && conversation.child_count <= 1) {
+      return { canToggle: false, expanded: false }
+    }
+    return { canToggle: true, expanded: false }
+  }
+
+  if (kids.length === 0) {
+    return { canToggle: false, expanded: false }
+  }
+
+  if (isLoading && isManuallyExpanded) {
+    return { canToggle: true, expanded: true }
+  }
+
+  const visibleKids = isManuallyExpanded
+    ? kids
+    : kids.filter(
+        (kid) =>
+          isSubsessionLockedVisible(kid, ctx) || hasRetainedSubsession(kid, ctx)
+      )
+  const allShown =
+    (!isLoading || kids.length >= conversation.child_count) &&
+    visibleKids.length === kids.length
+  const hasCollapsibleVisible = visibleKids.some(
+    (kid) => !isSubsessionLockedVisible(kid, ctx)
+  )
+  const canToggle = !allShown || hasCollapsibleVisible
+  const expanded = canToggle && allShown
+  return { canToggle, expanded }
+}
+
+/**
+ * Push a conversation row and — when expanded or when it has active / retained
+ * descendants — recursively push its visible subtree (depth+1 per level).
+ * Bounded by `MAX_RENDER_DEPTH` and what is actually loaded in
+ * `childrenByParent`, so it always terminates.
  *
  * Child summaries are pushed by reference (never copied), exactly like root
  * rows, so a status event replacing one child keeps every sibling's identity and
@@ -1518,9 +1657,7 @@ function pushConversationRow(
   rows: SidebarRow[],
   conversation: DbConversationSummary,
   depth: number,
-  conversationExpanded: ReadonlySet<number>,
-  childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>,
-  childrenLoading: ReadonlySet<number>,
+  ctx: SubsessionVisibilityContext,
   // Tags this row — and its whole subtree — as a Recent-section copy. See
   // {@link ConversationRow.recent}.
   recent = false,
@@ -1531,43 +1668,47 @@ function pushConversationRow(
   if (recent) row.recent = true
   if (activity) row.activity = true
   rows.push(row)
-  if (
-    depth >= MAX_RENDER_DEPTH ||
-    conversation.child_count <= 0 ||
-    !conversationExpanded.has(conversation.id)
-  ) {
+  if (depth >= MAX_RENDER_DEPTH || conversation.child_count <= 0) {
     return
   }
-  const kids = childrenByParent.get(conversation.id)
+  const isManuallyExpanded = ctx.conversationExpanded.has(conversation.id)
+  const kids = ctx.childrenByParent.get(conversation.id)
+  const isLoading = ctx.childrenLoading.has(conversation.id)
   // Spinner while: not fetched yet (undefined), OR an in-flight placeholder
   // (empty array still loading — events may not have buffered any child yet).
-  if (
-    kids === undefined ||
-    (kids.length === 0 && childrenLoading.has(conversation.id))
-  ) {
-    const loadingRow: SubsessionLoadingRow = {
-      kind: "subsession-loading",
-      parentId: conversation.id,
-      depth: depth + 1,
+  if (kids === undefined || (kids.length === 0 && isLoading)) {
+    const needsLoadingRow =
+      isManuallyExpanded ||
+      hasConversationActiveDescendant(
+        conversation,
+        ctx.attention,
+        ctx.childrenByParent,
+        ctx.childrenLoading,
+        ctx.parentByConversationId,
+        ctx.uncheckedIds
+      )
+    if (needsLoadingRow) {
+      const loadingRow: SubsessionLoadingRow = {
+        kind: "subsession-loading",
+        parentId: conversation.id,
+        depth: depth + 1,
+      }
+      if (recent) loadingRow.recent = true
+      if (activity) loadingRow.activity = true
+      rows.push(loadingRow)
     }
-    if (recent) loadingRow.recent = true
-    if (activity) loadingRow.activity = true
-    rows.push(loadingRow)
     return
   }
   // Loaded (possibly merged with mid-flight events). An empty array that is NOT
-  // loading means a stale child_count → the `for` renders nothing, self-healing.
-  for (const kid of kids) {
-    pushConversationRow(
-      rows,
-      kid,
-      depth + 1,
-      conversationExpanded,
-      childrenByParent,
-      childrenLoading,
-      recent,
-      activity
-    )
+  // loading means a stale child_count → renders nothing, self-healing.
+  const visibleKids = isManuallyExpanded
+    ? kids
+    : kids.filter(
+        (kid) =>
+          isSubsessionLockedVisible(kid, ctx) || hasRetainedSubsession(kid, ctx)
+      )
+  for (const kid of visibleKids) {
+    pushConversationRow(rows, kid, depth + 1, ctx, recent, activity)
   }
 }
 
@@ -2204,6 +2345,7 @@ export function buildActivityRows(args: {
   childrenByParent?: ReadonlyMap<number, readonly DbConversationSummary[]>
   childrenLoading?: ReadonlySet<number>
   parentByConversationId?: ReadonlyMap<number, number>
+  sessionRetainedChildIds?: ReadonlySet<number>
   currentTime?: number
 }): SidebarRow[] {
   const {
@@ -2214,10 +2356,21 @@ export function buildActivityRows(args: {
     childrenByParent = EMPTY_CHILDREN,
     childrenLoading = EMPTY_EXPANDED,
     parentByConversationId = EMPTY_PARENT_BY_ID,
+    sessionRetainedChildIds = EMPTY_EXPANDED,
     currentTime = Date.now(),
   } = args
   if (conversations.length === 0) {
     return [{ kind: "activity-empty" }]
+  }
+
+  const subsessionCtx: SubsessionVisibilityContext = {
+    conversationExpanded,
+    childrenByParent,
+    childrenLoading,
+    attention,
+    parentByConversationId,
+    uncheckedIds,
+    sessionRetainedChildIds,
   }
 
   const boundaries = createDayBoundaries(currentTime)
@@ -2289,16 +2442,7 @@ export function buildActivityRows(args: {
     })
     emittedGroup = true
     for (const conv of bucket.items) {
-      pushConversationRow(
-        rows,
-        conv,
-        0,
-        conversationExpanded,
-        childrenByParent,
-        childrenLoading,
-        false,
-        true
-      )
+      pushConversationRow(rows, conv, 0, subsessionCtx, false, true)
     }
   }
   return rows
@@ -2456,6 +2600,9 @@ export function buildRows(args: {
   /** Child → parent links used to detect blocked descendant prompts before a
    *  collapsed subtree's children finish lazy-loading. Optional. */
   parentByConversationId?: ReadonlyMap<number, number>
+  /** Session-only retained child ids kept visible under collapsed parents after
+   *  transitioning out of running/awaiting. Display-only. Optional. */
+  sessionRetainedChildIds?: ReadonlySet<number>
   /** The instant the time groups are measured from; only its local calendar
    *  day matters. Defaults to `Date.now()`. */
   currentTime?: number
@@ -2491,9 +2638,19 @@ export function buildRows(args: {
     assistants,
     recentGroupingMode = "time",
     parentByConversationId = EMPTY_PARENT_BY_ID,
+    sessionRetainedChildIds = EMPTY_EXPANDED,
     currentTime = Date.now(),
   } = args
   const rows: SidebarRow[] = []
+  const subsessionCtx: SubsessionVisibilityContext = {
+    conversationExpanded,
+    childrenByParent,
+    childrenLoading,
+    attention,
+    parentByConversationId,
+    uncheckedIds,
+    sessionRetainedChildIds,
+  }
 
   // Under `hideEmptyFolders`: does this display bucket hold any row, and does
   // this folder entry — a container counts its worktrees too — hold any?
@@ -2512,14 +2669,7 @@ export function buildRows(args: {
     })
     if (pinnedExpanded) {
       for (const conv of pinned) {
-        pushConversationRow(
-          rows,
-          conv,
-          0,
-          conversationExpanded,
-          childrenByParent,
-          childrenLoading
-        )
+        pushConversationRow(rows, conv, 0, subsessionCtx)
       }
     }
   }
@@ -2577,14 +2727,7 @@ export function buildRows(args: {
       shown = rescued.length > 0 ? [...head, ...rescued] : head
     }
     for (const conv of shown) {
-      pushConversationRow(
-        rows,
-        conv,
-        baseDepth,
-        conversationExpanded,
-        childrenByParent,
-        childrenLoading
-      )
+      pushConversationRow(rows, conv, baseDepth, subsessionCtx)
     }
     if (shouldCap) {
       const remaining = convs.length - shown.length
@@ -2707,14 +2850,7 @@ export function buildRows(args: {
         rows.push({ kind: "chats-empty" })
       } else {
         for (const conv of chatConversations) {
-          pushConversationRow(
-            rows,
-            conv,
-            0,
-            conversationExpanded,
-            childrenByParent,
-            childrenLoading
-          )
+          pushConversationRow(rows, conv, 0, subsessionCtx)
         }
       }
     }
@@ -2738,15 +2874,7 @@ export function buildRows(args: {
           ? recentConversations
           : recentConversations.slice(0, Math.max(0, recentLimit))
       for (const conv of shown) {
-        pushConversationRow(
-          rows,
-          conv,
-          0,
-          conversationExpanded,
-          childrenByParent,
-          childrenLoading,
-          true
-        )
+        pushConversationRow(rows, conv, 0, subsessionCtx, true)
       }
       const remaining = recentConversations.length - shown.length
       const canReset = recentLimit != null && shown.length > RECENT_PAGE_SIZE
@@ -2848,15 +2976,7 @@ export function buildRows(args: {
           count,
         })
         for (const conv of bucket) {
-          pushConversationRow(
-            rows,
-            conv,
-            0,
-            conversationExpanded,
-            childrenByParent,
-            childrenLoading,
-            true
-          )
+          pushConversationRow(rows, conv, 0, subsessionCtx, true)
         }
       }
 

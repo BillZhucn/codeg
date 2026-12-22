@@ -141,10 +141,12 @@ import {
   buildRows,
   buildSidebarLayout,
   collectActiveSubtreeParentIds,
+  collectSettledRetainedDescendantIds,
   EMPTY_SIDEBAR_LAYOUT,
   countConversationTreeAwaiting,
   countConversationTreeRunning,
   countConversationTreeUnchecked,
+  getSubsessionToggleState,
   isConversationPriority,
   layoutFolderIds,
   layoutToEntries,
@@ -175,6 +177,7 @@ import {
   type SidebarEntry,
   type SidebarLayout,
   type SidebarRow,
+  type SubsessionVisibilityContext,
 } from "./sidebar-conversation-grouping"
 import { useRemoteWorkspaceConnections } from "@/hooks/use-remote-workspace-connections"
 import { useSubsessionSync } from "@/hooks/use-subsession-sync"
@@ -1113,6 +1116,37 @@ export interface SidebarConversationListProps {
 // (hover highlights, spinners, status badges) and Virtua item repositioning
 // styles so scrolling or streaming never triggers synchronous layout reads per
 // row; outer Virtualizer container height updates and drag surface stay observed.
+function reconcileRetainedChildIds(
+  prev: Set<number>,
+  childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>,
+  attention: SubsessionVisibilityContext["attention"]
+): Set<number> {
+  const loadedById = new Map<number, DbConversationSummary>()
+  for (const kids of childrenByParent.values()) {
+    for (const kid of kids) {
+      loadedById.set(kid.id, kid)
+    }
+  }
+  let next: Set<number> | null = null
+  for (const [id, kid] of loadedById) {
+    if (
+      (kid.status === "in_progress" || Boolean(attention?.has(id))) &&
+      !prev.has(id)
+    ) {
+      next = next ?? new Set(prev)
+      next.add(id)
+    }
+  }
+  for (const id of prev) {
+    const kid = loadedById.get(id)
+    if (!kid || (kid.status === "completed" && !attention?.has(id))) {
+      next = next ?? new Set(prev)
+      next.delete(id)
+    }
+  }
+  return next ?? prev
+}
+
 function ignoreSidebarItemMutation(mutation: MutationRecord): boolean {
   const el =
     mutation.target instanceof Element
@@ -1382,20 +1416,35 @@ export function SidebarConversationList({
   const [conversationExpanded, setConversationExpanded] = useState<Set<number>>(
     () => new Set()
   )
-  // Parents auto-opened during this session because a descendant sub-session
-  // was running/awaiting (kept open when the run settles so rows don't vanish
-  // under the pointer, without persisting transient runs to localStorage).
-  const [sessionAutoExpanded, setSessionAutoExpanded] = useState<Set<number>>(
-    () => new Set()
-  )
-  // Active parents explicitly collapsed by the user during their current active
-  // streak; cleared once the subtree settles so future runs auto-expand again.
-  const [dismissedActiveSubtrees, setDismissedActiveSubtrees] = useState<
+  const conversationExpandedRef = useRef(conversationExpanded)
+  // Loaded child ids that were running/awaiting in this session, kept visible
+  // under collapsed parents after finishing so they do not vanish under the
+  // pointer until explicitly collapsed, completed, checked, or removed.
+  const [sessionRetainedChildIds, setSessionRetainedChildIds] = useState<
     Set<number>
   >(() => new Set())
+  const sessionRetainedChildIdsRef = useRef(sessionRetainedChildIds)
   const [childrenByParent, setChildrenByParent] = useState<
     Map<number, DbConversationSummary[]>
   >(() => new Map())
+  // Retain loaded children that run or await user input during this session so
+  // they do not disappear under collapsed parents the instant they settle.
+  // Prune entries that become completed, or leave the loaded child cache (e.g.
+  // deleted, promoted to root, or cleared on reconnect). Adjusted during render
+  // when inputs change to avoid cascading effect renders and one-frame drops.
+  const [retainedTracker, setRetainedTracker] = useState<{
+    childrenByParent: Map<number, DbConversationSummary[]>
+    attention: SubsessionVisibilityContext["attention"]
+  }>(() => ({ childrenByParent, attention }))
+  if (
+    retainedTracker.childrenByParent !== childrenByParent ||
+    retainedTracker.attention !== attention
+  ) {
+    setRetainedTracker({ childrenByParent, attention })
+    setSessionRetainedChildIds((prev) =>
+      reconcileRetainedChildIds(prev, childrenByParent, attention)
+    )
+  }
   // Synced in the layout effect next to the other snapshot refs below.
   const childrenByParentRef = useRef(childrenByParent)
   const childrenInFlightRef = useRef<Set<number>>(new Set())
@@ -2161,30 +2210,26 @@ export function SidebarConversationList({
     ]
   )
 
-  const effectiveConversationExpanded = useMemo(() => {
-    if (activeSubtreeParentIds.size === 0 && sessionAutoExpanded.size === 0) {
-      return conversationExpanded
-    }
-    const next = new Set(conversationExpanded)
-    for (const id of sessionAutoExpanded) {
-      next.add(id)
-    }
-    for (const id of activeSubtreeParentIds) {
-      if (!dismissedActiveSubtrees.has(id)) {
-        next.add(id)
-      }
-    }
-    return next
-  }, [
-    conversationExpanded,
-    sessionAutoExpanded,
-    activeSubtreeParentIds,
-    dismissedActiveSubtrees,
-  ])
-
-  const activeSubtreeParentIdsRef = useRef(activeSubtreeParentIds)
-  const dismissedActiveSubtreesRef = useRef(dismissedActiveSubtrees)
-  const effectiveConversationExpandedRef = useRef(effectiveConversationExpanded)
+  const subsessionVisibilityCtx = useMemo<SubsessionVisibilityContext>(
+    () => ({
+      conversationExpanded,
+      childrenByParent,
+      childrenLoading,
+      attention,
+      parentByConversationId,
+      uncheckedIds,
+      sessionRetainedChildIds,
+    }),
+    [
+      conversationExpanded,
+      childrenByParent,
+      childrenLoading,
+      attention,
+      parentByConversationId,
+      uncheckedIds,
+      sessionRetainedChildIds,
+    ]
+  )
 
   // Flat row model for windowing — the pinned section, the folders section, and
   // every conversation live in this ONE array fed to the single Virtualizer (no
@@ -2196,10 +2241,11 @@ export function SidebarConversationList({
         conversations: activityConversations,
         attention,
         uncheckedIds,
-        conversationExpanded: effectiveConversationExpanded,
+        conversationExpanded,
         childrenByParent,
         childrenLoading,
         parentByConversationId,
+        sessionRetainedChildIds,
         currentTime: recentDayStart,
       })
     }
@@ -2225,7 +2271,7 @@ export function SidebarConversationList({
       attention,
       uncheckedIds,
       sectionOrder,
-      conversationExpanded: effectiveConversationExpanded,
+      conversationExpanded,
       childrenByParent,
       childrenLoading,
       containerChildren,
@@ -2236,6 +2282,7 @@ export function SidebarConversationList({
       assistants: { expanded: assistantsExpanded, count: assistantsCount },
       recentGroupingMode,
       parentByConversationId,
+      sessionRetainedChildIds,
       currentTime: recentDayStart,
     })
   }, [
@@ -2264,7 +2311,8 @@ export function SidebarConversationList({
     parentByConversationId,
     recentDayStart,
     sectionOrder,
-    effectiveConversationExpanded,
+    conversationExpanded,
+    sessionRetainedChildIds,
     childrenByParent,
     childrenLoading,
     containerChildren,
@@ -2321,9 +2369,8 @@ export function SidebarConversationList({
     attentionRef.current = attention
     childrenByParentRef.current = childrenByParent
     childrenLoadingRef.current = childrenLoading
-    activeSubtreeParentIdsRef.current = activeSubtreeParentIds
-    dismissedActiveSubtreesRef.current = dismissedActiveSubtrees
-    effectiveConversationExpandedRef.current = effectiveConversationExpanded
+    conversationExpandedRef.current = conversationExpanded
+    sessionRetainedChildIdsRef.current = sessionRetainedChildIds
     draggingRef.current = dragging
     rowsRef.current = rows
     layoutRef.current = layout
@@ -2650,17 +2697,6 @@ export function SidebarConversationList({
         next.set(id, merged)
         return next
       })
-      if (
-        activeSubtreeParentIdsRef.current.has(id) &&
-        !dismissedActiveSubtreesRef.current.has(id)
-      ) {
-        setSessionAutoExpanded((prev) => {
-          if (prev.has(id)) return prev
-          const next = new Set(prev)
-          next.add(id)
-          return next
-        })
-      }
     } catch {
       // Roll back the placeholder so a later toggle retries — unless live events
       // already populated it, in which case keep them.
@@ -2682,14 +2718,49 @@ export function SidebarConversationList({
     }
   }, [])
 
-  // Toggle a conversation's sub-session subtree. Expanding kicks off a lazy
-  // fetch; the Set identity changes so `rows` rebuilds, but the per-card
-  // `expanded` boolean is computed per row at render (never the Set passed in),
-  // so only the toggled card's prop flips and every other card memo holds.
+  // Toggle a conversation's sub-session subtree. Expanding shows all children
+  // and kicks off a lazy fetch; collapsing hides non-locked children and clears
+  // any just-finished retained descendants while leaving active / awaiting /
+  // unchecked sub-sessions visible. Keeping deps narrow keeps the card memo intact.
   const toggleConversation = useCallback(
     (id: number) => {
-      const wasExpanded = effectiveConversationExpandedRef.current.has(id)
-      if (wasExpanded) {
+      const findConversationInTree = (
+        roots: readonly DbConversationSummary[],
+        childrenMap: ReadonlyMap<number, readonly DbConversationSummary[]>,
+        targetId: number
+      ): DbConversationSummary | null => {
+        for (const root of roots) {
+          if (root.id === targetId) return root
+        }
+        for (const kids of childrenMap.values()) {
+          for (const kid of kids) {
+            if (kid.id === targetId) return kid
+          }
+        }
+        return null
+      }
+      const workspaceState = useAppWorkspaceStore.getState()
+      const ctx: SubsessionVisibilityContext = {
+        conversationExpanded: conversationExpandedRef.current,
+        childrenByParent: childrenByParentRef.current,
+        childrenLoading: childrenLoadingRef.current,
+        attention: attentionRef.current,
+        parentByConversationId: workspaceState.parentByConversationId,
+        uncheckedIds: useConversationUncheckedStore.getState().uncheckedIds,
+        sessionRetainedChildIds: sessionRetainedChildIdsRef.current,
+      }
+      const conv = findConversationInTree(
+        workspaceState.conversations,
+        ctx.childrenByParent,
+        id
+      )
+      const toggleState = conv
+        ? getSubsessionToggleState(conv, ctx)
+        : {
+            canToggle: true,
+            expanded: conversationExpandedRef.current.has(id),
+          }
+      if (toggleState.expanded) {
         setConversationExpanded((prev) => {
           if (!prev.has(id)) return prev
           const next = new Set(prev)
@@ -2697,28 +2768,23 @@ export function SidebarConversationList({
           saveConversationExpanded([...next])
           return next
         })
-        setSessionAutoExpanded((prev) => {
-          if (!prev.has(id)) return prev
-          const next = new Set(prev)
-          next.delete(id)
-          return next
-        })
-        if (activeSubtreeParentIdsRef.current.has(id)) {
-          setDismissedActiveSubtrees((prev) => {
-            if (prev.has(id)) return prev
-            const next = new Set(prev)
-            next.add(id)
-            return next
+        const settledRetained = collectSettledRetainedDescendantIds(id, ctx)
+        if (settledRetained.length > 0) {
+          setSessionRetainedChildIds((prev) => {
+            if (prev.size === 0) return prev
+            let next: Set<number> | null = null
+            for (const childId of settledRetained) {
+              if (prev.has(childId)) {
+                next = next ?? new Set(prev)
+                next.delete(childId)
+              }
+            }
+            return next ?? prev
           })
         }
       } else {
-        setDismissedActiveSubtrees((prev) => {
-          if (!prev.has(id)) return prev
-          const next = new Set(prev)
-          next.delete(id)
-          return next
-        })
         setConversationExpanded((prev) => {
+          if (prev.has(id)) return prev
           const next = new Set(prev)
           next.add(id)
           saveConversationExpanded([...next])
@@ -2730,74 +2796,38 @@ export function SidebarConversationList({
     [ensureChildrenLoaded]
   )
 
-  // Track active-streak auto-expansions and clear manual dismissals once a
-  // parent's subtree settles, so subsequent sub-session runs auto-expand again.
+  // Clear session retention for children whose unchecked mark was just cleared
+  // (mark checked / mark all checked / attended auto-clear) so checking an
+  // ask/check child lets it fold back under a collapsed parent.
   useEffect(() => {
-    const syncActiveSubtrees = () => {
-      const state = useAppWorkspaceStore.getState()
-      const dismissed = dismissedActiveSubtreesRef.current
-      const committedLoading = childrenLoadingRef.current
-      const inFlight = childrenInFlightRef.current
-      const effectiveLoading =
-        inFlight.size === 0
-          ? committedLoading
-          : committedLoading.size === 0
-            ? inFlight
-            : new Set([...committedLoading, ...inFlight])
-      const stillActive = collectActiveSubtreeParentIds({
-        conversations: state.conversations,
-        attention: attentionRef.current,
-        childrenByParent: childrenByParentRef.current,
-        childrenLoading: effectiveLoading,
-        parentByConversationId: state.parentByConversationId,
-        uncheckedIds: useConversationUncheckedStore.getState().uncheckedIds,
-      })
-      if (stillActive.size > 0) {
-        setSessionAutoExpanded((prev) => {
-          let next: Set<number> | null = null
-          for (const id of stillActive) {
-            if (!dismissed.has(id) && !prev.has(id)) {
-              next = next ?? new Set(prev)
-              next.add(id)
-            }
-          }
-          return next ?? prev
-        })
+    let prevUnchecked = useConversationUncheckedStore.getState().uncheckedIds
+    return useConversationUncheckedStore.subscribe((state) => {
+      const nextUnchecked = state.uncheckedIds
+      if (nextUnchecked === prevUnchecked) return
+      const cleared: number[] = []
+      for (const id of prevUnchecked) {
+        if (!nextUnchecked.has(id)) cleared.push(id)
       }
-      if (dismissed.size === 0) return
-      setDismissedActiveSubtrees((prev) => {
+      prevUnchecked = nextUnchecked
+      if (cleared.length === 0) return
+      setSessionRetainedChildIds((prev) => {
         if (prev.size === 0) return prev
-        let changed = false
-        const next = new Set<number>()
-        for (const id of prev) {
-          if (stillActive.has(id)) next.add(id)
-          else changed = true
+        let next: Set<number> | null = null
+        for (const id of cleared) {
+          if (prev.has(id)) {
+            next = next ?? new Set(prev)
+            next.delete(id)
+          }
         }
-        return changed ? next : prev
+        return next ?? prev
       })
-    }
-    const unsubWorkspace = useAppWorkspaceStore.subscribe((state, prev) => {
-      if (
-        state.conversations === prev.conversations &&
-        state.parentByConversationId === prev.parentByConversationId
-      ) {
-        return
-      }
-      syncActiveSubtrees()
     })
-    const unsubUnchecked =
-      useConversationUncheckedStore.subscribe(syncActiveSubtrees)
-    return () => {
-      unsubWorkspace()
-      unsubUnchecked()
-    }
   }, [])
 
   // Restore-time & active-subtree lazy load, driven by the RENDERED rows: fetch
-  // children for every expanded parent actually visible in `rows` (including
-  // ancestors auto-expanded because a descendant is running) that is not yet
-  // cached. Iterating `rows` materializes multi-level trees one level per pass
-  // instead of flooding startup with requests for stale ids.
+  // children for every expanded or active parent actually visible in `rows`
+  // that is not yet cached. Iterating `rows` materializes multi-level trees
+  // one level per pass instead of flooding startup with requests for stale ids.
   useEffect(() => {
     if (loading) return
     for (const row of rows) {
@@ -2805,14 +2835,20 @@ export function SidebarConversationList({
       const c = row.conversation
       if (
         c.child_count > 0 &&
-        effectiveConversationExpanded.has(c.id) &&
+        (conversationExpanded.has(c.id) || activeSubtreeParentIds.has(c.id)) &&
         !childrenByParentRef.current.has(c.id) &&
         !childrenInFlightRef.current.has(c.id)
       ) {
         void ensureChildrenLoaded(c.id)
       }
     }
-  }, [rows, effectiveConversationExpanded, loading, ensureChildrenLoaded])
+  }, [
+    rows,
+    conversationExpanded,
+    activeSubtreeParentIds,
+    loading,
+    ensureChildrenLoaded,
+  ])
 
   // ── Sticky folder header overlay ──────────────────────────────────────────
   // Resolve the folder currently scrolled through and the iOS handoff offset
@@ -3007,6 +3043,12 @@ export function SidebarConversationList({
   const handleDelete = useCallback(
     async (id: number, agentType: string, folderId: number) => {
       await deleteConversation(id)
+      setSessionRetainedChildIds((prev) => {
+        if (!prev.has(id)) return prev
+        const next = new Set(prev)
+        next.delete(id)
+        return next
+      })
       // No-op if no matching tab is open (the context guards on its tab ref).
       closeConversationTab(
         folderId,
@@ -3023,6 +3065,14 @@ export function SidebarConversationList({
       useConversationUncheckedStore
         .getState()
         .markManualStatusChange(id, status)
+      if (status === "completed") {
+        setSessionRetainedChildIds((prev) => {
+          if (!prev.has(id)) return prev
+          const next = new Set(prev)
+          next.delete(id)
+          return next
+        })
+      }
       updateConversationLocal(id, { status })
       await updateConversationStatus(id, status)
     },
@@ -4396,7 +4446,12 @@ export function SidebarConversationList({
       )
     }
     const conv = row.conversation
-    const expanded = effectiveConversationExpanded.has(conv.id)
+    const subsessionToggle = getSubsessionToggleState(
+      conv,
+      subsessionVisibilityCtx,
+      row.depth
+    )
+    const expanded = subsessionToggle.expanded
     const trackChildren = matrixEnabled && conv.child_count > 0
     const summarize = trackChildren && !expanded
     const activityProjectLabel =
@@ -4476,7 +4531,7 @@ export function SidebarConversationList({
               ) - Number(uncheckedIds.has(conv.id))
             : 0
         }
-        hasChildren={conv.child_count > 0}
+        hasChildren={subsessionToggle.canToggle}
         expanded={expanded}
         onToggleExpand={toggleConversation}
         awaiting={attention?.get(conv.id) ?? null}
