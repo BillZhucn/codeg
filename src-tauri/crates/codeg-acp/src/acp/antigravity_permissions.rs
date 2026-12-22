@@ -8879,10 +8879,15 @@ mod tests {
         };
 
         // Allowed when Cwd is omitted, equals workspace, or is a subdirectory.
-        for cwd in [None, Some("/repo/proj-a"), Some("/repo/proj-a/packages/web")] {
+        for cwd in [
+            None,
+            Some("/repo"),
+            Some("/repo/packages/web"),
+            Some("packages/web"),
+        ] {
             assert!(
                 matches!(
-                    runtime.evaluate("c1", "/repo/proj-a", &cmd_in_cwd("pnpm test", cwd)),
+                    runtime.evaluate("c1", "/repo", &cmd_in_cwd("pnpm test", cwd)),
                     AntigravityEvalDecision::AutoAllow { .. }
                 ),
                 "expected AutoAllow for command_cwd={cwd:?}"
@@ -8891,13 +8896,13 @@ mod tests {
 
         // Not auto-allowed when Cwd escapes the workspace.
         for cwd in [
-            Some("/repo/proj-b"),
-            Some("../proj-b"),
-            Some("/repo/proj-a-other"),
+            Some("/other"),
+            Some("../other"),
+            Some("/repo-other"),
             Some("C:/Windows"),
         ] {
             assert_eq!(
-                runtime.evaluate("c1", "/repo/proj-a", &cmd_in_cwd("pnpm test", cwd)),
+                runtime.evaluate("c1", "/repo", &cmd_in_cwd("pnpm test", cwd)),
                 AntigravityEvalDecision::Unmatched,
                 "expected Unmatched for outside command_cwd={cwd:?}"
             );
@@ -8905,15 +8910,11 @@ mod tests {
 
         // Deny and Ask rules continue to apply regardless of Cwd.
         assert!(matches!(
-            runtime.evaluate("c1", "/repo/proj-a", &cmd_in_cwd("rm tmp.txt", Some("/repo/proj-b"))),
+            runtime.evaluate("c1", "/repo", &cmd_in_cwd("rm tmp.txt", Some("/other"))),
             AntigravityEvalDecision::AutoReject { .. }
         ));
         assert!(matches!(
-            runtime.evaluate(
-                "c1",
-                "/repo/proj-a",
-                &cmd_in_cwd("git push", Some("/repo/proj-b"))
-            ),
+            runtime.evaluate("c1", "/repo", &cmd_in_cwd("git push", Some("/other"))),
             AntigravityEvalDecision::Ask { .. }
         ));
     }
