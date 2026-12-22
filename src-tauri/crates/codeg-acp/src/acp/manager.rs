@@ -6446,7 +6446,9 @@ impl ConnectionManager {
 
         let mut unconfirmed: Vec<String> = Vec::new();
         let mut handled_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let init_model_opt_id = find_model_option(&init_raw_opts).map(|o| o.id.as_str());
+        let init_model_prev = find_model_option(&init_raw_opts)
+            .map(|o| (o.id.clone(), current_option_value(o)));
+        let init_model_opt_id = init_model_prev.as_ref().map(|(id, _)| id.as_str());
         let mut rollback = OptionRollbackState {
             initial_dependents: init_raw_opts
                 .iter()
@@ -6467,6 +6469,12 @@ impl ConnectionManager {
                 .find(|o| o.id == id)
                 .map(current_option_value);
             if current.as_deref() != Some(resolved.as_str()) {
+                // Capture the pre-scope model before changing a scoping option
+                // (e.g. Goose `provider`) so rollback restores the original
+                // model after restoring the scope.
+                if rollback.model_prev.is_none() {
+                    rollback.model_prev = init_model_prev.clone();
+                }
                 // Record previous value BEFORE calling the setter so a
                 // rewritten/mismatched response is also included in rollback.
                 rollback.scope_prev.push((id.clone(), prev));
@@ -6535,8 +6543,11 @@ impl ConnectionManager {
                 };
                 let prev = current_option_value(model_opt);
                 if prev != resolved {
-                    // Record before calling so a rewritten answer rolls back too.
-                    rollback.model_prev = Some((model_opt.id.clone(), prev));
+                    // Record before calling so a rewritten answer rolls back too,
+                    // without overwriting an earlier pre-scope snapshot.
+                    if rollback.model_prev.is_none() {
+                        rollback.model_prev = Some((model_opt.id.clone(), prev));
+                    }
                     match self
                         .apply_single_config_override(
                             conn_id,
