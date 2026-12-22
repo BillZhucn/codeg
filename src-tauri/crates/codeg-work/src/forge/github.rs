@@ -1392,6 +1392,8 @@ struct RawActionsRun {
     head_branch: Option<String>,
     #[serde(default)]
     head_repository: Option<RawPullRepo>,
+    #[serde(default)]
+    pull_requests: Vec<RawRunPull>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1434,6 +1436,7 @@ struct ActionsWorkflowGroup {
     event: String,
     head_repo: Option<String>,
     head_branch: Option<String>,
+    pull_numbers: Vec<i64>,
 }
 
 struct SuiteRunMeta {
@@ -1455,15 +1458,17 @@ fn github_actions_suite_ids(runs: &[RawCheckRun]) -> HashSet<i64> {
 }
 
 /// Identify GitHub Actions check suites superseded by another run of the SAME
-/// workflow (`workflow_id`, `event`, `head_repository`, `head_branch`) already
-/// present on this commit — e.g. a Draft `opened`/`synchronize` skipped run
-/// superseded by a `ready_for_review` run.
+/// workflow (`workflow_id`, `event`, `head_repository`, `head_branch`,
+/// `pull_requests`) already present on this commit — e.g. a Draft
+/// `opened`/`synchronize` skipped run superseded by a `ready_for_review` run.
 ///
 /// Independent workflows that share a job name (such as `Rust checks (Linux)`
 /// in both `fork-test.yml` and `fork-release.yml`), distinct events, distinct
-/// branches/forks, suites unseen in `present_suite_ids`, and conflicting suite
-/// metadata are never collapsed. A newer all-skipped run never hides an older
-/// non-skipped run.
+/// branches/forks, distinct PRs sharing one head branch, `pull_request*` runs
+/// without PR numbers (e.g. fork PRs where GitHub omits `pull_requests`),
+/// suites unseen in `present_suite_ids`, and conflicting suite metadata are
+/// never collapsed. A newer all-skipped run never hides an older non-skipped
+/// run.
 fn find_superseded_actions_suites(
     workflow_runs: &[RawActionsRun],
     present_suite_ids: &HashSet<i64>,
@@ -1482,6 +1487,20 @@ fn find_superseded_actions_suites(
         if run.event.is_empty() || run.id <= 0 {
             continue;
         }
+        let mut pull_numbers: Vec<i64> = run
+            .pull_requests
+            .iter()
+            .map(|pr| pr.number)
+            .filter(|&n| n > 0)
+            .collect();
+        pull_numbers.sort_unstable();
+        pull_numbers.dedup();
+        // `pull_request*` runs execute against PR-specific merge refs; when
+        // GitHub omits `pull_requests` (e.g. fork PRs), fail closed instead of
+        // risking collapsing two PRs that share the same head branch.
+        if run.event.starts_with("pull_request") && pull_numbers.is_empty() {
+            continue;
+        }
         let group = ActionsWorkflowGroup {
             workflow_id,
             event: run.event.clone(),
@@ -1496,6 +1515,7 @@ fn find_superseded_actions_suites(
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string),
+            pull_numbers,
         };
         let skipped = run.status.as_deref() == Some("completed")
             && run.conclusion.as_deref() == Some("skipped");
@@ -4196,10 +4216,12 @@ mod tests {
                         "workflow_runs": [
                             { "id": 1001, "workflow_id": 111, "check_suite_id": 5001,
                               "event": "pull_request", "status": "completed", "conclusion": "skipped",
-                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" } },
+                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" },
+                              "pull_requests": [{ "number": 56 }] },
                             { "id": 1002, "workflow_id": 111, "check_suite_id": 5002,
                               "event": "pull_request", "status": "completed", "conclusion": "success",
-                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" } },
+                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" },
+                              "pull_requests": [{ "number": 56 }] },
                             { "id": 1003, "workflow_id": 222, "check_suite_id": 5003,
                               "event": "workflow_dispatch", "status": "completed", "conclusion": "failure",
                               "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" } },
@@ -4261,10 +4283,12 @@ mod tests {
                         "workflow_runs": [
                             { "id": 1001, "workflow_id": 111, "check_suite_id": 5001,
                               "event": "pull_request", "status": "completed", "conclusion": "skipped",
-                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" } },
+                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" },
+                              "pull_requests": [{ "number": 56 }] },
                             { "id": 1002, "workflow_id": 111, "check_suite_id": 5002,
                               "event": "pull_request", "status": "completed", "conclusion": "success",
-                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" } },
+                              "head_branch": "fork/fix", "head_repository": { "full_name": "acme/app" },
+                              "pull_requests": [{ "number": 56 }] },
                         ]
                     }))
                 }),
@@ -4325,45 +4349,76 @@ mod tests {
                 // Newer all-skipped run must not hide an older failure.
                 { "id": 100, "workflow_id": 111, "check_suite_id": 5001,
                   "event": "pull_request", "status": "completed", "conclusion": "failure",
-                  "head_branch": "fix", "head_repository": { "full_name": "acme/app" } },
+                  "head_branch": "fix", "head_repository": { "full_name": "acme/app" },
+                  "pull_requests": [{ "number": 1 }] },
                 { "id": 200, "workflow_id": 111, "check_suite_id": 5002,
                   "event": "pull_request", "status": "completed", "conclusion": "skipped",
-                  "head_branch": "fix", "head_repository": { "full_name": "acme/app" } },
+                  "head_branch": "fix", "head_repository": { "full_name": "acme/app" },
+                  "pull_requests": [{ "number": 1 }] },
                 // Newer run whose check suite is absent from present_suite_ids is ignored.
                 { "id": 300, "workflow_id": 111, "check_suite_id": 5009,
                   "event": "pull_request", "status": "completed", "conclusion": "success",
-                  "head_branch": "fix", "head_repository": { "full_name": "acme/app" } },
+                  "head_branch": "fix", "head_repository": { "full_name": "acme/app" },
+                  "pull_requests": [{ "number": 1 }] },
                 // Two skipped runs in the same group (case-insensitive repo match) keep the newer run.
                 { "id": 10, "workflow_id": 222, "check_suite_id": 6001,
                   "event": "pull_request", "status": "completed", "conclusion": "skipped",
-                  "head_branch": "fix", "head_repository": { "full_name": "acme/app" } },
+                  "head_branch": "fix", "head_repository": { "full_name": "acme/app" },
+                  "pull_requests": [{ "number": 2 }] },
                 { "id": 20, "workflow_id": 222, "check_suite_id": 6002,
                   "event": "pull_request", "status": "completed", "conclusion": "skipped",
-                  "head_branch": "fix", "head_repository": { "full_name": "Acme/App" } },
+                  "head_branch": "fix", "head_repository": { "full_name": "Acme/App" },
+                  "pull_requests": [{ "number": 2 }] },
                 // Different head_branch or head_repository stay separate.
                 { "id": 10, "workflow_id": 333, "check_suite_id": 7001,
                   "event": "pull_request", "status": "completed", "conclusion": "skipped",
-                  "head_branch": "a", "head_repository": { "full_name": "acme/app" } },
+                  "head_branch": "a", "head_repository": { "full_name": "acme/app" },
+                  "pull_requests": [{ "number": 3 }] },
                 { "id": 20, "workflow_id": 333, "check_suite_id": 7002,
                   "event": "pull_request", "status": "completed", "conclusion": "success",
-                  "head_branch": "b", "head_repository": { "full_name": "acme/app" } },
+                  "head_branch": "b", "head_repository": { "full_name": "acme/app" },
+                  "pull_requests": [{ "number": 3 }] },
                 { "id": 30, "workflow_id": 333, "check_suite_id": 7003,
                   "event": "pull_request", "status": "completed", "conclusion": "success",
-                  "head_branch": "a", "head_repository": { "full_name": "fork/app" } },
+                  "head_branch": "a", "head_repository": { "full_name": "fork/app" },
+                  "pull_requests": [{ "number": 3 }] },
                 // Conflicting workflow_id for the same check_suite_id fails closed.
                 { "id": 10, "workflow_id": 444, "check_suite_id": 8001,
                   "event": "pull_request", "status": "completed", "conclusion": "skipped",
-                  "head_branch": "c", "head_repository": { "full_name": "acme/app" } },
+                  "head_branch": "c", "head_repository": { "full_name": "acme/app" },
+                  "pull_requests": [{ "number": 4 }] },
                 { "id": 11, "workflow_id": 445, "check_suite_id": 8001,
                   "event": "pull_request", "status": "completed", "conclusion": "skipped",
-                  "head_branch": "c", "head_repository": { "full_name": "acme/app" } },
+                  "head_branch": "c", "head_repository": { "full_name": "acme/app" },
+                  "pull_requests": [{ "number": 4 }] },
                 { "id": 20, "workflow_id": 444, "check_suite_id": 8002,
                   "event": "pull_request", "status": "completed", "conclusion": "success",
-                  "head_branch": "c", "head_repository": { "full_name": "acme/app" } },
+                  "head_branch": "c", "head_repository": { "full_name": "acme/app" },
+                  "pull_requests": [{ "number": 4 }] },
+                // Distinct PR numbers sharing one head branch stay separate.
+                { "id": 10, "workflow_id": 555, "check_suite_id": 9001,
+                  "event": "pull_request", "status": "completed", "conclusion": "skipped",
+                  "head_branch": "shared", "head_repository": { "full_name": "acme/app" },
+                  "pull_requests": [{ "number": 10 }] },
+                { "id": 20, "workflow_id": 555, "check_suite_id": 9002,
+                  "event": "pull_request", "status": "completed", "conclusion": "success",
+                  "head_branch": "shared", "head_repository": { "full_name": "acme/app" },
+                  "pull_requests": [{ "number": 11 }] },
+                // `pull_request*` runs missing pull_requests (e.g. fork PRs) fail closed.
+                { "id": 10, "workflow_id": 666, "check_suite_id": 9101,
+                  "event": "pull_request", "status": "completed", "conclusion": "skipped",
+                  "head_branch": "fork-shared", "head_repository": { "full_name": "fork/app" },
+                  "pull_requests": [] },
+                { "id": 20, "workflow_id": 666, "check_suite_id": 9102,
+                  "event": "pull_request", "status": "completed", "conclusion": "success",
+                  "head_branch": "fork-shared", "head_repository": { "full_name": "fork/app" },
+                  "pull_requests": [] },
             ]
         }))
         .unwrap();
-        let present = HashSet::from([5001, 5002, 6001, 6002, 7001, 7002, 7003, 8001, 8002]);
+        let present = HashSet::from([
+            5001, 5002, 6001, 6002, 7001, 7002, 7003, 8001, 8002, 9001, 9002, 9101, 9102,
+        ]);
         let superseded = find_superseded_actions_suites(&page.workflow_runs, &present);
         assert_eq!(superseded, HashSet::from([5002, 6001]));
     }
