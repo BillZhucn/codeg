@@ -65,6 +65,14 @@ impl ResumedSpawn {
     }
 }
 
+/// Reservation returned by [`ConnectionSpawner::reserve_resume_options`] for
+/// a reused live child connection. Holding it keeps the connection's prompt
+/// lock across checkpoint checks and continuation enqueue.
+pub struct ResumeOptionReservation {
+    pub applied: codeg_protocol::acp::session_options::AppliedSessionOptions,
+    pub(crate) inner: Option<crate::acp::manager::IdleOptionReservation>,
+}
+
 /// Capabilities the delegation broker needs from whatever owns the ACP
 /// connections. v1 production impl is `Arc<ConnectionManager>` (see
 /// `acp/manager.rs`); tests use `mock::MockSpawner`.
@@ -169,6 +177,48 @@ pub trait ConnectionSpawner: Send + Sync {
         _rollback_on_error: bool,
     ) -> Result<codeg_protocol::acp::session_options::AppliedSessionOptions, SpawnerError> {
         Ok(codeg_protocol::acp::session_options::AppliedSessionOptions::default())
+    }
+
+    /// Reserve a reused live child connection (idle check + `prompt_lock`) and
+    /// apply explicit resume option overrides with rollback on failure.
+    async fn reserve_resume_options(
+        &self,
+        conn_id: &str,
+        _prompt: &str,
+        _folder_id: i32,
+        _child_conversation_id: i32,
+        overrides: &codeg_protocol::acp::session_options::SessionOptionOverrides,
+    ) -> Result<ResumeOptionReservation, SpawnerError> {
+        let applied = self.apply_option_overrides(conn_id, overrides, true).await?;
+        Ok(ResumeOptionReservation {
+            applied,
+            inner: None,
+        })
+    }
+
+    /// Send the resume continuation prompt while consuming a reservation from
+    /// [`Self::reserve_resume_options`], rolling back overrides if nothing is
+    /// enqueued.
+    async fn send_resume_prompt_with_reservation(
+        &self,
+        conn_id: &str,
+        _reservation: ResumeOptionReservation,
+        prompt: String,
+        folder_id: i32,
+        child_conversation_id: i32,
+        brief: Option<String>,
+    ) -> Result<(), SpawnerError> {
+        self.send_resume_prompt(conn_id, prompt, folder_id, child_conversation_id, brief)
+            .await
+    }
+
+    /// Best-effort rollback of a [`ResumeOptionReservation`] that will not be
+    /// sent (for example, when the parent cancels between option RPCs and send).
+    async fn rollback_resume_reservation(
+        &self,
+        _conn_id: &str,
+        _reservation: ResumeOptionReservation,
+    ) {
     }
 
     /// Cancel any in-flight prompt on the child connection. Idempotent:

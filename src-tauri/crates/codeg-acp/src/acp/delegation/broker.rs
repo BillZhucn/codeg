@@ -4804,12 +4804,32 @@ impl DelegationBroker {
             );
         }
 
+        let resume_prompt = build_resume_prompt(req.reason.as_deref());
+        let mut resume_reservation: Option<
+            crate::acp::delegation::spawner::ResumeOptionReservation,
+        > = None;
         let applied_options = if !req.options.is_empty() {
-            match self
-                .spawner
-                .apply_option_overrides(&child_connection_id, &req.options, spawned.reused)
-                .await
-            {
+            let override_res = if spawned.reused {
+                self.spawner
+                    .reserve_resume_options(
+                        &child_connection_id,
+                        &resume_prompt,
+                        ctx.folder_id,
+                        ctx.child_conversation_id,
+                        &req.options,
+                    )
+                    .await
+                    .map(|res| {
+                        let applied = res.applied.clone();
+                        resume_reservation = Some(res);
+                        applied
+                    })
+            } else {
+                self.spawner
+                    .apply_option_overrides(&child_connection_id, &req.options, false)
+                    .await
+            };
+            match override_res {
                 Ok(applied) => (!applied.is_empty()).then_some(applied),
                 Err(e) => {
                     if !spawned.reused {
@@ -4853,6 +4873,11 @@ impl DelegationBroker {
 
         // Checkpoint #2.5: parent cancel arriving while option RPCs ran.
         if self.take_inflight_cancel(inflight_id).await {
+            if let Some(res) = resume_reservation.take() {
+                self.spawner
+                    .rollback_resume_reservation(&child_connection_id, res)
+                    .await;
+            }
             if !spawned.reused {
                 let _ = self.spawner.disconnect(&child_connection_id).await;
             }
@@ -4896,20 +4921,33 @@ impl DelegationBroker {
             .await
             .reserve(&call_id, &child_connection_id);
 
-        if let Err(e) = self
-            .spawner
-            .send_resume_prompt(
-                &child_connection_id,
-                build_resume_prompt(req.reason.as_deref()),
-                ctx.folder_id,
-                ctx.child_conversation_id,
-                // The brief rides every resume prompt too: a second copy of the
-                // instructions costs nothing, and an agent that lost the
-                // session's history would otherwise lose them with it.
-                assistant.and_then(|a| render_assistant_brief(&a.name, &a.instructions)),
-            )
-            .await
-        {
+        // The brief rides every resume prompt too: a second copy of the
+        // instructions costs nothing, and an agent that lost the session's
+        // history would otherwise lose them with it.
+        let brief = assistant.and_then(|a| render_assistant_brief(&a.name, &a.instructions));
+        let send_res = if let Some(res) = resume_reservation.take() {
+            self.spawner
+                .send_resume_prompt_with_reservation(
+                    &child_connection_id,
+                    res,
+                    resume_prompt,
+                    ctx.folder_id,
+                    ctx.child_conversation_id,
+                    brief,
+                )
+                .await
+        } else {
+            self.spawner
+                .send_resume_prompt(
+                    &child_connection_id,
+                    resume_prompt,
+                    ctx.folder_id,
+                    ctx.child_conversation_id,
+                    brief,
+                )
+                .await
+        };
+        if let Err(e) = send_res {
             {
                 let mut inner = self.pending.inner.lock().await;
                 inner.unreserve(&call_id, &child_connection_id);

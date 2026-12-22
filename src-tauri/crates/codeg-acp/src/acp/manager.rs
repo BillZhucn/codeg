@@ -111,10 +111,13 @@ pub enum IdleOptionError {
 
 /// Proof that `prompt_lock` is held and session option overrides succeeded on
 /// an idle target connection; consume with
-/// [`ConnectionManager::send_prompt_linked_with_reservation`].
+/// [`ConnectionManager::send_prompt_linked_with_reservation`] or
+/// [`ConnectionManager::rollback_idle_reservation`].
 pub struct IdleOptionReservation {
     prompt_guard: tokio::sync::OwnedMutexGuard<()>,
     admission: Option<PromptAdmission>,
+    rollback_prev: Vec<(String, String)>,
+    rollback_prev_mode: Option<String>,
     pub applied: codeg_protocol::acp::session_options::AppliedSessionOptions,
 }
 
@@ -6221,6 +6224,25 @@ impl ConnectionManager {
         codeg_protocol::acp::session_options::AppliedSessionOptions,
         crate::acp::session_options::SessionOptionError,
     > {
+        let (applied, _, _) = self
+            .apply_session_option_overrides_inner(conn_id, overrides, rollback_on_error)
+            .await?;
+        Ok(applied)
+    }
+
+    async fn apply_session_option_overrides_inner(
+        &self,
+        conn_id: &str,
+        overrides: &codeg_protocol::acp::session_options::SessionOptionOverrides,
+        rollback_on_error: bool,
+    ) -> Result<
+        (
+            codeg_protocol::acp::session_options::AppliedSessionOptions,
+            Vec<(String, String)>,
+            Option<String>,
+        ),
+        crate::acp::session_options::SessionOptionError,
+    > {
         use crate::acp::session_options::{
             current_option_value, expect_landed, extract_model_override, find_effort_option,
             find_mode_option, find_model_option, format_available_options_summary,
@@ -6235,10 +6257,14 @@ impl ConnectionManager {
                 SessionOptionError::exited(format!("connection {conn_id} not found"))
             })?;
             let s = state_arc.read().await;
-            return Ok(snapshot_applied_options(
-                s.modes.as_ref(),
-                s.config_options.as_deref().unwrap_or(&[]),
+            return Ok((
+                snapshot_applied_options(
+                    s.modes.as_ref(),
+                    s.config_options.as_deref().unwrap_or(&[]),
+                    Vec::new(),
+                ),
                 Vec::new(),
+                None,
             ));
         }
 
@@ -6804,10 +6830,10 @@ impl ConnectionManager {
         }
 
         let (_, final_modes, _, final_visible, _) = read_state().await;
-        Ok(snapshot_applied_options(
-            final_modes.as_ref(),
-            &final_visible,
-            unconfirmed,
+        Ok((
+            snapshot_applied_options(final_modes.as_ref(), &final_visible, unconfirmed),
+            applied_prev,
+            applied_prev_mode,
         ))
     }
 
@@ -6890,19 +6916,39 @@ impl ConnectionManager {
             }
         }
 
-        let applied = self
-            .apply_session_option_overrides(conn_id, overrides, true)
+        let (applied, rollback_prev, rollback_prev_mode) = self
+            .apply_session_option_overrides_inner(conn_id, overrides, true)
             .await
             .map_err(IdleOptionError::Options)?;
         Ok(IdleOptionReservation {
             prompt_guard,
             admission,
+            rollback_prev,
+            rollback_prev_mode,
             applied,
         })
     }
 
+    /// Best-effort rollback of an unused [`IdleOptionReservation`] while
+    /// keeping `prompt_lock` held until restoration completes.
+    #[codeg_macros::boxed_async]
+    pub async fn rollback_idle_reservation(
+        &self,
+        conn_id: &str,
+        reservation: IdleOptionReservation,
+    ) {
+        self.rollback_overrides_if_needed(
+            conn_id,
+            true,
+            &reservation.rollback_prev,
+            reservation.rollback_prev_mode.as_deref(),
+        )
+        .await;
+    }
+
     /// Consume an [`IdleOptionReservation`] and enqueue a linked prompt while
     /// keeping `prompt_lock` held continuously since option overrides finished.
+    /// Rolls back the applied overrides best-effort if nothing is enqueued.
     #[allow(clippy::too_many_arguments)]
     #[codeg_macros::boxed_async]
     pub async fn send_prompt_linked_with_reservation(
@@ -6913,26 +6959,45 @@ impl ConnectionManager {
         blocks: Vec<PromptInputBlock>,
         folder_id: i32,
         conversation_id: i32,
+        internal_suffix: Vec<PromptInputBlock>,
         source: PromptSource,
     ) -> Result<PromptSendOutcome, AcpError> {
-        self.send_prompt_linked_full_inner(
-            db,
-            conn_id,
-            blocks,
-            Some(folder_id),
-            Some(conversation_id),
-            None,
-            None,
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-            source,
-            None,
-            Some((reservation.prompt_guard, reservation.admission)),
-        )
-        .await
+        let IdleOptionReservation {
+            prompt_guard,
+            admission,
+            rollback_prev,
+            rollback_prev_mode,
+            ..
+        } = reservation;
+        let result = self
+            .send_prompt_linked_full_inner(
+                db,
+                conn_id,
+                blocks,
+                Some(folder_id),
+                Some(conversation_id),
+                None,
+                None,
+                internal_suffix,
+                None,
+                None,
+                None,
+                None,
+                source,
+                None,
+                Some((prompt_guard, admission)),
+            )
+            .await;
+        if matches!(&result, Err(_) | Ok(PromptSendOutcome::Denied(_))) {
+            self.rollback_overrides_if_needed(
+                conn_id,
+                true,
+                &rollback_prev,
+                rollback_prev_mode.as_deref(),
+            )
+            .await;
+        }
+        result
     }
 
     /// Poll a connection's `SessionState` until the agent signals it has
@@ -9658,6 +9723,98 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 "invalid_options" | "option_pinned" => SpawnerError::InvalidOptions(e.message),
                 _ => SpawnerError::Spawn(e.message),
             })
+    }
+
+    async fn reserve_resume_options(
+        &self,
+        conn_id: &str,
+        prompt: &str,
+        folder_id: i32,
+        child_conversation_id: i32,
+        overrides: &codeg_protocol::acp::session_options::SessionOptionOverrides,
+    ) -> Result<
+        crate::acp::delegation::spawner::ResumeOptionReservation,
+        crate::acp::delegation::spawner::SpawnerError,
+    > {
+        use crate::acp::delegation::spawner::{ResumeOptionReservation, SpawnerError};
+        let blocks = [PromptInputBlock::Text {
+            text: prompt.to_string(),
+        }];
+        let inner = self
+            .manager
+            .reserve_idle_and_apply_options(
+                conn_id,
+                &blocks,
+                folder_id,
+                child_conversation_id,
+                &PromptSource::delegation(),
+                overrides,
+            )
+            .await
+            .map_err(|err| match err {
+                IdleOptionError::Options(e)
+                    if matches!(e.code, "invalid_options" | "option_pinned") =>
+                {
+                    SpawnerError::InvalidOptions(e.message)
+                }
+                IdleOptionError::Options(e) => SpawnerError::Spawn(e.message),
+                IdleOptionError::Busy => {
+                    SpawnerError::Send("the child session is busy with another turn".into())
+                }
+                IdleOptionError::BlockedOnUser => {
+                    SpawnerError::Send("the child session is waiting on user input".into())
+                }
+                IdleOptionError::Denied(reason) => SpawnerError::Send(reason),
+                IdleOptionError::Failed(e) => SpawnerError::Spawn(e.to_string()),
+            })?;
+        Ok(ResumeOptionReservation {
+            applied: inner.applied.clone(),
+            inner: Some(inner),
+        })
+    }
+
+    async fn send_resume_prompt_with_reservation(
+        &self,
+        conn_id: &str,
+        reservation: crate::acp::delegation::spawner::ResumeOptionReservation,
+        prompt: String,
+        folder_id: i32,
+        child_conversation_id: i32,
+        brief: Option<String>,
+    ) -> Result<(), crate::acp::delegation::spawner::SpawnerError> {
+        use crate::acp::delegation::spawner::SpawnerError;
+        match reservation.inner {
+            Some(inner) => self
+                .manager
+                .send_prompt_linked_with_reservation(
+                    &self.db,
+                    conn_id,
+                    inner,
+                    vec![PromptInputBlock::Text { text: prompt }],
+                    folder_id,
+                    child_conversation_id,
+                    brief_suffix(brief),
+                    PromptSource::delegation(),
+                )
+                .await
+                .and_then(PromptSendOutcome::into_result)
+                .map(|_| ())
+                .map_err(|e| SpawnerError::Send(e.to_string())),
+            None => {
+                self.send_resume_prompt(conn_id, prompt, folder_id, child_conversation_id, brief)
+                    .await
+            }
+        }
+    }
+
+    async fn rollback_resume_reservation(
+        &self,
+        conn_id: &str,
+        reservation: crate::acp::delegation::spawner::ResumeOptionReservation,
+    ) {
+        if let Some(inner) = reservation.inner {
+            self.manager.rollback_idle_reservation(conn_id, inner).await;
+        }
     }
 
     async fn has_live_connection_for_conversation(&self, conversation_id: i32) -> bool {

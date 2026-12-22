@@ -364,6 +364,7 @@ impl DbSessionMessaging {
                     blocks,
                     folder_id,
                     target_session_id,
+                    Vec::new(),
                     PromptSource::delegation(),
                 )
                 .await
