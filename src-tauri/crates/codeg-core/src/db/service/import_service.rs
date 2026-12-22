@@ -943,6 +943,7 @@ async fn import_one_with_pass(
     } = pass
     {
         if summary.message_count == 0
+            || summary.external_session_kind.is_some()
             || active_live_sessions.contains(&(*agent_type, summary.id.clone()))
         {
             return Ok(ImportOutcome::Skipped);
@@ -1121,6 +1122,132 @@ pub async fn reconcile_codex_inflated_timestamps_once(
     reconcile_codex_inflated_timestamps_with_scan(conn, &summaries, scan_complete).await
 }
 
+/// One-time migration marker recorded in `app_metadata` once historical
+/// Codex Companion (`codex-plugin-cc`) and headless `codex exec` root rows have
+/// been soft-deleted.
+pub const CODEX_EXTERNAL_SESSIONS_CLEANUP_KEY: &str = "fork.codex_external_sessions_cleaned_v1";
+
+/// Soft-delete already-imported root Codex rows matching a Companion or
+/// `codex exec` rollout on disk. Preserves rows that are already deleted,
+/// delegation children (`parent_id IS NOT NULL`), pinned rows
+/// (`pinned_at IS NOT NULL`), and `InProgress` rows.
+pub async fn reconcile_codex_external_sessions_from_summaries(
+    conn: &DatabaseConnection,
+    summaries: &[ConversationSummary],
+) -> Result<(u32, Vec<i32>), DbError> {
+    use sea_orm::sea_query::Expr;
+
+    let external_ids: HashSet<&str> = summaries
+        .iter()
+        .filter(|s| {
+            s.agent_type == AgentType::Codex
+                && s.parent_id.is_none()
+                && s.external_session_kind.is_some()
+        })
+        .map(|s| s.id.as_str())
+        .collect();
+
+    if external_ids.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+
+    let rows = conversation::Entity::find()
+        .filter(conversation::Column::AgentType.eq(agent_type_db_str(&AgentType::Codex)))
+        .filter(conversation::Column::DeletedAt.is_null())
+        .filter(conversation::Column::ParentId.is_null())
+        .filter(conversation::Column::PinnedAt.is_null())
+        .filter(conversation::Column::Status.ne(conversation::ConversationStatus::InProgress))
+        .filter(conversation::Column::ExternalId.is_not_null())
+        .all(conn)
+        .await?;
+
+    let now = chrono::Utc::now();
+    let mut cleaned: u32 = 0;
+    let mut touched_folder_ids: Vec<i32> = Vec::new();
+
+    for row in rows {
+        let Some(external_id) = row.external_id.as_deref() else {
+            continue;
+        };
+        if !external_ids.contains(external_id) {
+            continue;
+        }
+        let res = conversation::Entity::update_many()
+            .col_expr(conversation::Column::DeletedAt, Expr::value(Some(now)))
+            .filter(conversation::Column::Id.eq(row.id))
+            .filter(conversation::Column::DeletedAt.is_null())
+            .filter(conversation::Column::ParentId.is_null())
+            .filter(conversation::Column::PinnedAt.is_null())
+            .filter(conversation::Column::Status.ne(conversation::ConversationStatus::InProgress))
+            .exec(conn)
+            .await?;
+        if res.rows_affected > 0 {
+            cleaned = cleaned.saturating_add(1);
+            if !touched_folder_ids.contains(&row.folder_id) {
+                touched_folder_ids.push(row.folder_id);
+            }
+        }
+    }
+
+    Ok((cleaned, touched_folder_ids))
+}
+
+/// Run the Codex Companion / `codex exec` cleanup with an explicit
+/// `scan_complete` flag. [`CODEX_EXTERNAL_SESSIONS_CLEANUP_KEY`] is only
+/// recorded as `"true"` once `scan_complete` is `true` so an incomplete scan
+/// stays retryable on future startups while preserving zero writes afterwards.
+pub async fn reconcile_codex_external_sessions_with_scan(
+    conn: &DatabaseConnection,
+    summaries: &[ConversationSummary],
+    scan_complete: bool,
+) -> Result<Option<(u32, Vec<i32>)>, DbError> {
+    if crate::db::service::app_metadata_service::get_value(conn, CODEX_EXTERNAL_SESSIONS_CLEANUP_KEY)
+        .await?
+        .as_deref()
+        == Some("true")
+    {
+        return Ok(None);
+    }
+
+    let result = reconcile_codex_external_sessions_from_summaries(conn, summaries).await?;
+    if scan_complete {
+        crate::db::service::app_metadata_service::upsert_value(
+            conn,
+            CODEX_EXTERNAL_SESSIONS_CLEANUP_KEY,
+            "true",
+        )
+        .await?;
+    }
+
+    Ok(Some(result))
+}
+
+/// Run the one-shot Codex Companion / `codex exec` cleanup unless
+/// [`CODEX_EXTERNAL_SESSIONS_CLEANUP_KEY`] is already marked `"true"` in
+/// `app_metadata`. Returns `Ok(None)` when already complete.
+pub async fn reconcile_codex_external_sessions_once(
+    conn: &DatabaseConnection,
+) -> Result<Option<(u32, Vec<i32>)>, DbError> {
+    if crate::db::service::app_metadata_service::get_value(conn, CODEX_EXTERNAL_SESSIONS_CLEANUP_KEY)
+        .await?
+        .as_deref()
+        == Some("true")
+    {
+        return Ok(None);
+    }
+
+    let codex_env = agent_setting_service::load_agent_env(conn, AgentType::Codex).await;
+    let (summaries, scan_complete) = tokio::task::spawn_blocking(move || {
+        crate::parsers::codex::CodexParser::for_env(&codex_env)
+            .list_conversations_with_completeness()
+    })
+    .await
+    .map_err(|e| DbError::Io(std::io::Error::other(e.to_string())))?
+    .map_err(|e| DbError::Io(std::io::Error::other(e.to_string())))?;
+
+    reconcile_codex_external_sessions_with_scan(conn, &summaries, scan_complete).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1162,6 +1289,7 @@ mod tests {
             parent_id: None,
             parent_tool_use_id: None,
             delegation_call_id: None,
+            external_session_kind: None,
         }
     }
 
@@ -2658,5 +2786,283 @@ mod tests {
         }
         assert!(max_active.load(Ordering::SeqCst) <= LOCAL_SUMMARY_SCAN_CONCURRENCY);
         assert_eq!(sem.available_permits(), LOCAL_SUMMARY_SCAN_CONCURRENCY);
+    }
+
+    #[tokio::test]
+    async fn auto_sync_summaries_for_folders_skips_codex_companion_and_exec_sessions() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-autosync-ext").await;
+
+        let make_codex = |id: &str, kind: Option<crate::models::ExternalSessionKind>| {
+            let mut s = summary(id, Some(id));
+            s.agent_type = AgentType::Codex;
+            s.folder_path = Some("/tmp/codeg-autosync-ext".to_string());
+            s.message_count = 4;
+            s.external_session_kind = kind;
+            s
+        };
+
+        let existing_comp = make_codex(
+            "comp-existing",
+            Some(crate::models::ExternalSessionKind::CodexCompanion),
+        );
+        import_one(
+            &db.conn,
+            folder,
+            &AgentType::Codex,
+            &existing_comp,
+            DeletedPolicy::Skip,
+            &HashSet::new(),
+        )
+        .await
+        .expect("explicit seed existing companion");
+
+        let mut existing_comp_updated = existing_comp.clone();
+        existing_comp_updated.title = Some("Refreshed Title".to_string());
+
+        let summaries = vec![
+            (
+                AgentType::Codex,
+                make_codex(
+                    "comp-new",
+                    Some(crate::models::ExternalSessionKind::CodexCompanion),
+                ),
+            ),
+            (
+                AgentType::Codex,
+                make_codex(
+                    "exec-new",
+                    Some(crate::models::ExternalSessionKind::CodexExec),
+                ),
+            ),
+            (AgentType::Codex, make_codex("norm-new", None)),
+            (AgentType::Codex, existing_comp_updated),
+        ];
+
+        let result = auto_sync_summaries_for_folders(
+            &db.conn,
+            &[(folder, "/tmp/codeg-autosync-ext".to_string())],
+            &summaries,
+            &HashSet::new(),
+        )
+        .await
+        .expect("auto sync");
+
+        assert_eq!(result.imported, 1);
+        assert_eq!(result.updated, 1);
+        assert_eq!(result.skipped, 2);
+        assert!(conversation::Entity::find()
+            .filter(conversation::Column::ExternalId.eq("norm-new"))
+            .one(&db.conn)
+            .await
+            .expect("query")
+            .is_some());
+        assert!(conversation::Entity::find()
+            .filter(conversation::Column::ExternalId.eq("comp-new"))
+            .one(&db.conn)
+            .await
+            .expect("query")
+            .is_none());
+        assert!(conversation::Entity::find()
+            .filter(conversation::Column::ExternalId.eq("exec-new"))
+            .one(&db.conn)
+            .await
+            .expect("query")
+            .is_none());
+        assert_eq!(
+            find_row(&db.conn, "comp-existing").await.title.as_deref(),
+            Some("Refreshed Title")
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_import_allows_codex_companion_and_exec_sessions() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-explicit-ext").await;
+
+        let mut comp = summary("comp-explicit", Some("Companion"));
+        comp.agent_type = AgentType::Codex;
+        comp.external_session_kind = Some(crate::models::ExternalSessionKind::CodexCompanion);
+
+        let mut exec = summary("exec-explicit", Some("Exec"));
+        exec.agent_type = AgentType::Codex;
+        exec.external_session_kind = Some(crate::models::ExternalSessionKind::CodexExec);
+
+        assert_eq!(
+            import_one(
+                &db.conn,
+                folder,
+                &AgentType::Codex,
+                &comp,
+                DeletedPolicy::Restore,
+                &HashSet::new()
+            )
+            .await
+            .expect("import comp"),
+            ImportOutcome::Imported
+        );
+        assert_eq!(
+            import_one(
+                &db.conn,
+                folder,
+                &AgentType::Codex,
+                &exec,
+                DeletedPolicy::Restore,
+                &HashSet::new()
+            )
+            .await
+            .expect("import exec"),
+            ImportOutcome::Imported
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_codex_external_sessions_soft_deletes_settled_unpinned_only() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-reconcile-ext").await;
+        let now = Utc::now();
+
+        let insert = |ext: &str,
+                      status: conversation::ConversationStatus,
+                      parent_id: Option<i32>,
+                      pinned_at: Option<DateTime<Utc>>| {
+            let conn = db.conn.clone();
+            let ext = ext.to_string();
+            async move {
+                conversation::ActiveModel {
+                    id: NotSet,
+                    folder_id: Set(folder),
+                    title: Set(Some(ext.clone())),
+                    title_locked: Set(false),
+                    agent_type: Set(agent_type_db_str(&AgentType::Codex)),
+                    status: Set(status),
+                    kind: Set(conversation::ConversationKind::Regular),
+                    model: Set(None),
+                    git_branch: Set(None),
+                    external_id: Set(Some(ext)),
+                    parent_id: Set(parent_id),
+                    parent_tool_use_id: Set(None),
+                    delegation_call_id: Set(None),
+                    message_count: Set(4),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    deleted_at: Set(None),
+                    pinned_at: Set(pinned_at),
+                    origin_cwd: Set(None),
+                    assistant_id: Set(None),
+                    assistant_snapshot: Set(None),
+                    bot_uid: Set(None),
+                    source: Set(None),
+                    selector_state: Set(None),
+                }
+                .insert(&conn)
+                .await
+                .expect("insert")
+            }
+        };
+
+        let root_norm = insert("norm", conversation::ConversationStatus::PendingReview, None, None).await;
+        insert("comp-settled", conversation::ConversationStatus::PendingReview, None, None).await;
+        insert("exec-settled", conversation::ConversationStatus::Completed, None, None).await;
+        insert("comp-running", conversation::ConversationStatus::InProgress, None, None).await;
+        insert("comp-pinned", conversation::ConversationStatus::PendingReview, None, Some(now)).await;
+        insert("comp-child", conversation::ConversationStatus::PendingReview, Some(root_norm.id), None).await;
+
+        let ext_sum = |id: &str, kind: Option<crate::models::ExternalSessionKind>| {
+            let mut s = summary(id, Some(id));
+            s.agent_type = AgentType::Codex;
+            s.external_session_kind = kind;
+            s
+        };
+        let summaries = vec![
+            ext_sum("norm", None),
+            ext_sum(
+                "comp-settled",
+                Some(crate::models::ExternalSessionKind::CodexCompanion),
+            ),
+            ext_sum(
+                "exec-settled",
+                Some(crate::models::ExternalSessionKind::CodexExec),
+            ),
+            ext_sum(
+                "comp-running",
+                Some(crate::models::ExternalSessionKind::CodexCompanion),
+            ),
+            ext_sum(
+                "comp-pinned",
+                Some(crate::models::ExternalSessionKind::CodexCompanion),
+            ),
+            ext_sum(
+                "comp-child",
+                Some(crate::models::ExternalSessionKind::CodexCompanion),
+            ),
+        ];
+
+        let (cleaned, folders) =
+            reconcile_codex_external_sessions_from_summaries(&db.conn, &summaries)
+                .await
+                .expect("reconcile");
+        assert_eq!(cleaned, 2);
+        assert_eq!(folders, vec![folder]);
+        assert!(find_row(&db.conn, "comp-settled").await.deleted_at.is_some());
+        assert!(find_row(&db.conn, "exec-settled").await.deleted_at.is_some());
+        assert!(find_row(&db.conn, "norm").await.deleted_at.is_none());
+        assert!(find_row(&db.conn, "comp-running").await.deleted_at.is_none());
+        assert!(find_row(&db.conn, "comp-pinned").await.deleted_at.is_none());
+        assert!(find_row(&db.conn, "comp-child").await.deleted_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn reconcile_codex_external_sessions_defers_marker_until_scan_complete_and_converges() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-reconcile-defer-ext").await;
+
+        let mut comp = summary("comp-defer", Some("Comp"));
+        comp.agent_type = AgentType::Codex;
+        comp.external_session_kind = Some(crate::models::ExternalSessionKind::CodexCompanion);
+        import_one(
+            &db.conn,
+            folder,
+            &AgentType::Codex,
+            &comp,
+            DeletedPolicy::Skip,
+            &HashSet::new(),
+        )
+        .await
+        .expect("seed");
+
+        let incomplete = reconcile_codex_external_sessions_with_scan(&db.conn, &[], false)
+            .await
+            .expect("incomplete");
+        assert_eq!(incomplete, Some((0, vec![])));
+        assert_eq!(
+            crate::db::service::app_metadata_service::get_value(
+                &db.conn,
+                CODEX_EXTERNAL_SESSIONS_CLEANUP_KEY
+            )
+            .await
+            .expect("read key"),
+            None
+        );
+
+        let complete =
+            reconcile_codex_external_sessions_with_scan(&db.conn, &[comp], true)
+                .await
+                .expect("complete");
+        assert_eq!(complete, Some((1, vec![folder])));
+        assert_eq!(
+            crate::db::service::app_metadata_service::get_value(
+                &db.conn,
+                CODEX_EXTERNAL_SESSIONS_CLEANUP_KEY
+            )
+            .await
+            .expect("read key"),
+            Some("true".to_string())
+        );
+
+        let third = reconcile_codex_external_sessions_with_scan(&db.conn, &[], true)
+            .await
+            .expect("converged");
+        assert_eq!(third, None);
     }
 }

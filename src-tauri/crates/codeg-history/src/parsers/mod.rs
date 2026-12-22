@@ -9,6 +9,7 @@ pub mod codex;
 pub mod codex_code_mode;
 mod codex_desktop_attachments;
 mod codex_async_questions;
+pub(crate) mod codex_external_link;
 mod codex_file_citations;
 mod codex_heartbeat;
 mod codex_memory_citations;
@@ -2490,6 +2491,7 @@ mod route_sanitizer_tests {
             parent_id: None,
             parent_tool_use_id: None,
             delegation_call_id: None,
+            external_session_kind: None,
         }
     }
 

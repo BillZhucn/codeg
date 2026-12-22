@@ -10,6 +10,11 @@ import {
 } from "@/lib/background-agent"
 import { parseResumeTaskId } from "@/lib/codeg-mcp-tool"
 import {
+  isShellToolName,
+  parseCodexExternalSessionsFromMeta,
+  resolveCodexExternalSessions,
+} from "@/lib/codex-external-session"
+import {
   classifyCollabOp,
   classifyCollabStatus,
   isCodexCollabInput,
@@ -236,7 +241,24 @@ function parseChildSessionFromMeta(
   if (codexAgentId && isCodexThreadId(codexAgentId)) {
     return { sessionId: codexAgentId, agentType: "codex" }
   }
+  const codexExternal = parseCodexExternalSessionsFromMeta(meta)[0]
+  if (codexExternal) {
+    return { sessionId: codexExternal.sessionId, agentType: "codex" }
+  }
   return null
+}
+
+function extractCommandDescription(
+  rawInput: string | null | undefined
+): string | null {
+  if (!rawInput) return null
+  const parsed = tryParseJson(rawInput)
+  return (
+    asText(parsed?.description) ??
+    asText(parsed?.toolSummary) ??
+    asText(extractJsonField(rawInput, "description")) ??
+    asText(extractJsonField(rawInput, "toolSummary"))
+  )
 }
 
 function parseAgentFields(rawInput: string | null | undefined): {
@@ -523,7 +545,7 @@ function collectParts(
     // 4. Native `Agent` / `Task` sub-agents (Claude Code, Codex, agy, Grok…)
     if (stepKind === "agent") {
       const fields = parseAgentFields(part.input)
-      const childSession = parseChildSessionFromMeta(
+      const directChild = parseChildSessionFromMeta(
         part.meta,
         part.agentStats?.child_session_id,
         fields.codexLaunch || agentType === "codex" ? fields.agentId : null
@@ -533,39 +555,119 @@ function collectParts(
         fields,
         runningBackgroundAgents
       )
-      if (childSession) {
+      if (
+        directChild &&
+        !parseCodexExternalSessionsFromMeta(part.meta).length
+      ) {
         const index = out.length
-        if (childSession.agentType === "codex") {
-          codexCapsuleIndexByThread.set(childSession.sessionId, index)
+        if (directChild.agentType === "codex") {
+          codexCapsuleIndexByThread.set(directChild.sessionId, index)
         }
         out.push({
           kind: "agentSession",
-          key: `${part.toolCallId}:session:${childSession.sessionId}`,
+          key: `${part.toolCallId}:session:${directChild.sessionId}`,
           parentToolUseId: part.toolCallId,
-          agentType: childSession.agentType,
-          sessionId: childSession.sessionId,
+          agentType: directChild.agentType,
+          sessionId: directChild.sessionId,
           subagentType: fields.subagentType,
           description:
             fields.description ??
-            (childSession.agentType === "codex"
-              ? `#${shortAgentId(childSession.sessionId)}`
+            (directChild.agentType === "codex"
+              ? `#${shortAgentId(directChild.sessionId)}`
               : null),
           prompt: fields.prompt,
           status,
           live,
         })
       } else {
-        out.push({
-          kind: "inlineAgent",
-          key: `${part.toolCallId}:inline`,
-          parentToolUseId: part.toolCallId,
-          agentType,
-          subagentType: fields.subagentType,
-          description: fields.description,
-          prompt: fields.prompt,
-          status,
-          part,
-        })
+        const codexExternal = resolveCodexExternalSessions(part.meta, part)
+        if (codexExternal.length > 0) {
+          for (const ext of codexExternal) {
+            const index = out.length
+            codexCapsuleIndexByThread.set(ext.sessionId, index)
+            out.push({
+              kind: "agentSession",
+              key: `${part.toolCallId}:session:${ext.sessionId}`,
+              parentToolUseId: part.toolCallId,
+              agentType: "codex",
+              sessionId: ext.sessionId,
+              subagentType:
+                fields.subagentType ??
+                (ext.origin === "companion" ? "codex:companion" : "codex:exec"),
+              description:
+                fields.description ?? `#${shortAgentId(ext.sessionId)}`,
+              prompt: fields.prompt,
+              status,
+              live,
+            })
+          }
+        } else if (directChild) {
+          const index = out.length
+          if (directChild.agentType === "codex") {
+            codexCapsuleIndexByThread.set(directChild.sessionId, index)
+          }
+          out.push({
+            kind: "agentSession",
+            key: `${part.toolCallId}:session:${directChild.sessionId}`,
+            parentToolUseId: part.toolCallId,
+            agentType: directChild.agentType,
+            sessionId: directChild.sessionId,
+            subagentType: fields.subagentType,
+            description:
+              fields.description ??
+              (directChild.agentType === "codex"
+                ? `#${shortAgentId(directChild.sessionId)}`
+                : null),
+            prompt: fields.prompt,
+            status,
+            live,
+          })
+        } else {
+          out.push({
+            kind: "inlineAgent",
+            key: `${part.toolCallId}:inline`,
+            parentToolUseId: part.toolCallId,
+            agentType,
+            subagentType: fields.subagentType,
+            description: fields.description,
+            prompt: fields.prompt,
+            status,
+            part,
+          })
+        }
+      }
+      continue
+    }
+
+    // 5. Shell / command calls that spawned standalone Codex Companion or `codex exec` runs
+    if (stepKind === "command" || isShellToolName(norm)) {
+      const codexExternal = resolveCodexExternalSessions(part.meta, part)
+      if (codexExternal.length > 0) {
+        const isRunning =
+          part.state === "input-available" || part.state === "input-streaming"
+        const status: SubAgentDisplayStatus = isRunning
+          ? "running"
+          : part.state === "output-error"
+            ? "failed"
+            : "completed"
+        const cmdDescription = extractCommandDescription(part.input)
+        for (const ext of codexExternal) {
+          const index = out.length
+          codexCapsuleIndexByThread.set(ext.sessionId, index)
+          out.push({
+            kind: "agentSession",
+            key: `${part.toolCallId}:codex:${ext.sessionId}`,
+            parentToolUseId: part.toolCallId,
+            agentType: "codex",
+            sessionId: ext.sessionId,
+            subagentType:
+              ext.origin === "companion" ? "codex:companion" : "codex:exec",
+            description: cmdDescription ?? `#${shortAgentId(ext.sessionId)}`,
+            prompt: null,
+            status,
+            live: isRunning,
+          })
+        }
       }
     }
   }
@@ -756,23 +858,47 @@ export function extractOutlineTurnSubAgents(
         ? parseAgentFields(block.input_preview)
         : null
     if (fields && (norm2 === "agent" || fields.subagentType !== null)) {
+      const codexExternal = parseCodexExternalSessionsFromMeta(block.meta)
       const childSession = parseChildSessionFromMeta(
         block.meta,
         null,
         fields.codexLaunch || agentType === "codex" ? fields.agentId : null
       )
-      if (childSession) {
+      const status: SubAgentDisplayStatus = fields.codexLaunch
+        ? fields.codexState === "completed"
+          ? "completed"
+          : fields.codexState === "interrupted"
+            ? "cancelled"
+            : "launched"
+        : "completed"
+      if (
+        codexExternal.length > 0 &&
+        (!childSession || childSession.agentType === "codex")
+      ) {
+        for (const ext of codexExternal) {
+          const idx = out.length
+          codexCapsuleIndexByThread.set(ext.sessionId, idx)
+          out.push({
+            kind: "agentSession",
+            key: `${block.tool_use_id}:session:${ext.sessionId}`,
+            parentToolUseId: block.tool_use_id,
+            agentType: "codex",
+            sessionId: ext.sessionId,
+            subagentType:
+              fields.subagentType ??
+              (ext.origin === "companion" ? "codex:companion" : "codex:exec"),
+            description:
+              fields.description ?? `#${shortAgentId(ext.sessionId)}`,
+            prompt: fields.prompt,
+            status,
+            live: false,
+          })
+        }
+      } else if (childSession) {
         const idx = out.length
         if (childSession.agentType === "codex") {
           codexCapsuleIndexByThread.set(childSession.sessionId, idx)
         }
-        const status: SubAgentDisplayStatus = fields.codexLaunch
-          ? fields.codexState === "completed"
-            ? "completed"
-            : fields.codexState === "interrupted"
-              ? "cancelled"
-              : "launched"
-          : "completed"
         out.push({
           kind: "agentSession",
           key: `${block.tool_use_id}:session:${childSession.sessionId}`,
@@ -801,6 +927,31 @@ export function extractOutlineTurnSubAgents(
           status: "completed",
           part: null,
         })
+      }
+      continue
+    }
+
+    if (isShellToolName(norm1)) {
+      const codexExternal = parseCodexExternalSessionsFromMeta(block.meta)
+      if (codexExternal.length > 0) {
+        const cmdDescription = extractCommandDescription(block.input_preview)
+        for (const ext of codexExternal) {
+          const idx = out.length
+          codexCapsuleIndexByThread.set(ext.sessionId, idx)
+          out.push({
+            kind: "agentSession",
+            key: `${block.tool_use_id}:codex:${ext.sessionId}`,
+            parentToolUseId: block.tool_use_id,
+            agentType: "codex",
+            sessionId: ext.sessionId,
+            subagentType:
+              ext.origin === "companion" ? "codex:companion" : "codex:exec",
+            description: cmdDescription ?? `#${shortAgentId(ext.sessionId)}`,
+            prompt: null,
+            status: "completed",
+            live: false,
+          })
+        }
       }
     }
   }

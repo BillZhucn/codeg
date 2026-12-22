@@ -6,7 +6,12 @@ import { ChevronRight, FolderOpen } from "lucide-react"
 import { AgentIcon } from "@/components/agent-icon"
 import { Badge } from "@/components/ui/badge"
 import { Checkbox } from "@/components/ui/checkbox"
-import type { ScanFolder, ScanSession, ScanSessionStatus } from "@/lib/types"
+import type {
+  ExternalSessionKind,
+  ScanFolder,
+  ScanSession,
+  ScanSessionStatus,
+} from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { formatConversationTitle } from "@/lib/conversation-title"
 
@@ -28,9 +33,16 @@ export function sessionKey(session: {
  *  `imported` never is: there is nothing to do to a live row here (the scan
  *  already refreshed it in place). */
 export function isSessionSelectable(
-  session: { status: ScanSessionStatus },
-  includeDeleted: boolean
+  session: {
+    status: ScanSessionStatus
+    external_session_kind?: ExternalSessionKind | null
+  },
+  includeDeleted: boolean,
+  includeExternal = false
 ): boolean {
+  if (session.external_session_kind != null && !includeExternal) {
+    return false
+  }
   return (
     session.status === "new" || (includeDeleted && session.status === "deleted")
   )
@@ -145,6 +157,8 @@ interface SessionRowProps {
   disabled: boolean
   /** Whether deleted sessions are currently offered for restore. */
   includeDeleted: boolean
+  /** Whether companion/exec sessions are currently selectable. */
+  includeExternal?: boolean
   onToggle: (key: string) => void
 }
 
@@ -153,10 +167,16 @@ export const SessionRow = memo(function SessionRow({
   checked,
   disabled,
   includeDeleted,
+  includeExternal = false,
   onToggle,
 }: SessionRowProps) {
   const t = useTranslations("ImportSessions")
-  const selectable = isSessionSelectable(session, includeDeleted) && !disabled
+  const canSelect = isSessionSelectable(
+    session,
+    includeDeleted,
+    includeExternal
+  )
+  const selectable = canSelect && !disabled
   const key = sessionKey(session)
   const title = formatConversationTitle(session.title) || t("untitled")
 
@@ -171,7 +191,7 @@ export const SessionRow = memo(function SessionRow({
       data-session-key={key}
     >
       <Checkbox
-        checked={isSessionSelectable(session, includeDeleted) ? checked : false}
+        checked={canSelect ? checked : false}
         disabled={!selectable}
         onCheckedChange={() => onToggle(key)}
         onClick={(e) => e.stopPropagation()}
@@ -181,6 +201,16 @@ export const SessionRow = memo(function SessionRow({
       <span className="min-w-0 flex-1 truncate text-sm" title={title}>
         {title}
       </span>
+      {session.external_session_kind === "codex_companion" && (
+        <Badge variant="secondary" className="shrink-0 text-3xs">
+          {t("badgeCodexCompanion")}
+        </Badge>
+      )}
+      {session.external_session_kind === "codex_exec" && (
+        <Badge variant="secondary" className="shrink-0 text-3xs">
+          {t("badgeCodexExec")}
+        </Badge>
+      )}
       {session.status === "imported" && (
         <Badge variant="outline" className="shrink-0 text-3xs">
           {t("statusImported")}

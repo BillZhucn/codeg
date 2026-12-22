@@ -8,6 +8,13 @@ use serde::{Deserialize, Serialize};
 use super::message::{MessageTurn, TurnUsage};
 use codeg_protocol::models::agent::AgentType;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalSessionKind {
+    CodexCompanion,
+    CodexExec,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationSummary {
     pub id: String,
@@ -26,6 +33,8 @@ pub struct ConversationSummary {
     pub parent_tool_use_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegation_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_session_kind: Option<ExternalSessionKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -754,6 +754,7 @@ impl GeminiParser {
             parent_id,
             parent_tool_use_id: None,
             delegation_call_id: None,
+            external_session_kind: None,
         })
     }
 

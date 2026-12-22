@@ -36,7 +36,7 @@ pub use conversation::{
     AgentConversationCount, AgentStats, ConversationBranchTag, ConversationDetail,
     ConversationSelection,
     ConversationOutline, ConversationSummary, ConversationTagDetail, ConversationTurnsPage,
-    DbConversationDetail, DbConversationSummary, FolderInfo, ImportFolderOutcome, ImportResult,
+    DbConversationDetail, DbConversationSummary, ExternalSessionKind, FolderInfo, ImportFolderOutcome, ImportResult,
     ImportSelectedResult, ScanFolder, ScanResult, ScanSession, ScanSessionStatus,
     SelectedSessionKey, SessionStats, SidebarData,
 };

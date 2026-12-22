@@ -421,4 +421,127 @@ describe("ImportSessionsWindow", () => {
     expect(await screen.findByText("alpha")).toBeVisible()
     expect(scanMock).toHaveBeenCalledTimes(2)
   })
+
+  it("hides Companion / Exec sessions by default and opts them in via toolbar switch", async () => {
+    const extFixture: ScanResult = {
+      folders: [
+        {
+          path: "/tmp/alpha",
+          name: "alpha",
+          exists_in_codeg: true,
+          folder_id: 1,
+          agent_types: ["claude_code", "codex"],
+          sessions: [
+            session("a1", "claude_code", "Normal session", "new"),
+            {
+              ...session("c1", "codex", "Companion rescue", "new"),
+              external_session_kind: "codex_companion",
+            },
+            {
+              ...session("e1", "codex", "Headless exec audit", "deleted"),
+              external_session_kind: "codex_exec",
+            },
+          ],
+        },
+      ],
+      no_folder_count: 0,
+      total_sessions: 3,
+      importable_count: 1,
+    } as ScanResult
+    scanMock.mockResolvedValue(extFixture)
+    renderWindow("/tmp/alpha")
+
+    await screen.findByText("alpha")
+    // External rows are hidden by default and excluded from focusPath preselect
+    // and footer totals.
+    expect(screen.getByText("Normal session")).toBeVisible()
+    expect(screen.queryByText("Companion rescue")).toBeNull()
+    expect(screen.queryByText("Headless exec audit")).toBeNull()
+    expect(sessionCheckbox("Normal session")).toBeChecked()
+    expect(screen.getByText("1 selected")).toBeVisible()
+    expect(
+      screen.getByText("1 sessions · 1 importable · 1 folders")
+    ).toBeVisible()
+    // No visible deleted rows yet, so Include deleted stays disabled.
+    expect(
+      screen.getByRole("switch", { name: "Include deleted" })
+    ).toBeDisabled()
+
+    const includeExternal = screen.getByRole("switch", {
+      name: "Include Companion / Exec (2)",
+    })
+    fireEvent.click(includeExternal)
+
+    expect(screen.getByText("Companion rescue")).toBeVisible()
+    expect(screen.getByText("Headless exec audit")).toBeVisible()
+    expect(screen.getByText("CC Companion")).toBeVisible()
+    expect(screen.getByText("codex exec")).toBeVisible()
+    expect(
+      screen.getByText("3 sessions · 2 importable · 1 folders")
+    ).toBeVisible()
+    // Deleted external row now unlocks Include deleted.
+    const includeDeleted = screen.getByRole("switch", {
+      name: "Include deleted (1)",
+    })
+    expect(includeDeleted).toBeEnabled()
+
+    fireEvent.click(sessionCheckbox("Companion rescue"))
+    expect(screen.getByText("2 selected")).toBeVisible()
+
+    // Turning Include Companion / Exec back OFF hides them and un-stages
+    // external selections while keeping normal selections intact.
+    fireEvent.click(includeExternal)
+    expect(screen.queryByText("Companion rescue")).toBeNull()
+    expect(screen.queryByText("Headless exec audit")).toBeNull()
+    expect(screen.getByText("1 selected")).toBeVisible()
+    expect(sessionCheckbox("Normal session")).toBeChecked()
+    expect(
+      screen.getByText("1 sessions · 1 importable · 1 folders")
+    ).toBeVisible()
+  })
+
+  it("disables Include Companion / Exec switch when the scan found none", async () => {
+    renderWindow()
+    await screen.findByText("alpha")
+
+    expect(
+      screen.getByRole("switch", { name: "Include Companion / Exec" })
+    ).toBeDisabled()
+  })
+
+  it("keeps toolbar visible with noMatches when every scanned session is external", async () => {
+    const onlyExternal: ScanResult = {
+      folders: [
+        {
+          path: "/tmp/only-ext",
+          name: "only-ext",
+          exists_in_codeg: true,
+          folder_id: 2,
+          agent_types: ["codex"],
+          sessions: [
+            {
+              ...session("c-only", "codex", "Only companion", "new"),
+              external_session_kind: "codex_companion",
+            },
+          ],
+        },
+      ],
+      no_folder_count: 0,
+      total_sessions: 1,
+      importable_count: 0,
+    } as ScanResult
+    scanMock.mockResolvedValue(onlyExternal)
+    renderWindow()
+
+    expect(
+      await screen.findByText("No sessions match the current filters")
+    ).toBeVisible()
+    const toggle = screen.getByRole("switch", {
+      name: "Include Companion / Exec (1)",
+    })
+    expect(toggle).toBeEnabled()
+    fireEvent.click(toggle)
+    expect(screen.getByText("Only companion")).toBeVisible()
+    expect(screen.getByText("CC Companion")).toBeVisible()
+  })
 })

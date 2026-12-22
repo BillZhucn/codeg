@@ -102,6 +102,9 @@ export function ImportSessionsWindow({
   // deliberate, and select-all must never resurrect a whole history by
   // accident. Turning it on folds deleted rows into every selection helper.
   const [includeDeleted, setIncludeDeleted] = useState(false)
+  // Claude Code Codex Companion and headless `codex exec` runs are hidden by
+  // default so background/delegated runs never drown the sidebar or picker.
+  const [includeExternal, setIncludeExternal] = useState(false)
   const [importResult, setImportResult] = useState<ImportSelectedResult | null>(
     null
   )
@@ -143,7 +146,11 @@ export function ImportSessionsWindow({
           // the list yet, so it must not stage a restore they did not ask for.
           setSelected(
             new Set(
-              folder.sessions.filter((s) => s.status === "new").map(sessionKey)
+              folder.sessions
+                .filter(
+                  (s) => s.status === "new" && s.external_session_kind == null
+                )
+                .map(sessionKey)
             )
           )
           setCollapsed((prev) => {
@@ -232,12 +239,15 @@ export function ImportSessionsWindow({
     const entries: { folder: ScanFolder; sessions: ScanSession[] }[] = []
     for (const folder of scan.folders) {
       let sessions = folder.sessions
+      if (!includeExternal) {
+        sessions = sessions.filter((s) => s.external_session_kind == null)
+      }
       if (agentFilter !== "all") {
         sessions = sessions.filter((s) => s.agent_type === agentFilter)
       }
       if (onlyImportable) {
         sessions = sessions.filter((s) =>
-          isSessionSelectable(s, includeDeleted)
+          isSessionSelectable(s, includeDeleted, includeExternal)
         )
       }
       if (query) {
@@ -253,7 +263,14 @@ export function ImportSessionsWindow({
       if (sessions.length > 0) entries.push({ folder, sessions })
     }
     return entries
-  }, [scan, search, agentFilter, onlyImportable, includeDeleted])
+  }, [
+    scan,
+    search,
+    agentFilter,
+    onlyImportable,
+    includeDeleted,
+    includeExternal,
+  ])
 
   const rows = useMemo(() => {
     const out: Row[] = []
@@ -274,14 +291,14 @@ export function ImportSessionsWindow({
     const map = new Map<string, { selectable: string[]; selected: number }>()
     for (const { folder, sessions } of filteredFolders) {
       const selectable = sessions
-        .filter((s) => isSessionSelectable(s, includeDeleted))
+        .filter((s) => isSessionSelectable(s, includeDeleted, includeExternal))
         .map(sessionKey)
       let count = 0
       for (const key of selectable) if (selected.has(key)) count += 1
       map.set(folder.path, { selectable, selected: count })
     }
     return map
-  }, [filteredFolders, selected, includeDeleted])
+  }, [filteredFolders, selected, includeDeleted, includeExternal])
   const folderSelectionRef = useRef(folderSelection)
   useEffect(() => {
     folderSelectionRef.current = folderSelection
@@ -291,38 +308,61 @@ export function ImportSessionsWindow({
     const keys: string[] = []
     for (const { sessions } of filteredFolders) {
       for (const s of sessions) {
-        if (isSessionSelectable(s, includeDeleted)) keys.push(sessionKey(s))
+        if (isSessionSelectable(s, includeDeleted, includeExternal)) {
+          keys.push(sessionKey(s))
+        }
       }
     }
     return keys
-  }, [filteredFolders, includeDeleted])
+  }, [filteredFolders, includeDeleted, includeExternal])
 
-  // Footer total. Computed here rather than read from `scan.importable_count`
-  // (which only ever counts `new`) so the number the user reads matches what
-  // the checkboxes actually offer once deleted sessions are folded in. Spans
-  // the WHOLE scan, not the filtered view — same as `scan.total_sessions`.
-  const selectableTotal = useMemo(() => {
-    if (!scan) return 0
-    let total = 0
-    for (const folder of scan.folders) {
-      for (const s of folder.sessions) {
-        if (isSessionSelectable(s, includeDeleted)) total += 1
+  // Footer totals. Computed here so they always match what the active
+  // `includeExternal` and `includeDeleted` switches actually reveal/offer.
+  const {
+    visibleTotal,
+    visibleFolderCount,
+    selectableTotal,
+    deletedTotal,
+    externalTotal,
+  } = useMemo(() => {
+    if (!scan) {
+      return {
+        visibleTotal: 0,
+        visibleFolderCount: 0,
+        selectableTotal: 0,
+        deletedTotal: 0,
+        externalTotal: 0,
       }
     }
-    return total
-  }, [scan, includeDeleted])
-
-  // How many deleted sessions the scan found, across the whole scan. Drives the
-  // toggle's hint so a user who does not know deletion is reversible still sees
-  // there is something to recover.
-  const deletedTotal = useMemo(() => {
-    if (!scan) return 0
-    let total = 0
+    let visible = 0
+    let visibleFolders = 0
+    let selectable = 0
+    let deleted = 0
+    let external = 0
     for (const folder of scan.folders) {
-      for (const s of folder.sessions) if (s.status === "deleted") total += 1
+      let folderVisible = 0
+      for (const s of folder.sessions) {
+        const isExternal = s.external_session_kind != null
+        if (isExternal) external += 1
+        if (includeExternal || !isExternal) {
+          visible += 1
+          folderVisible += 1
+          if (s.status === "deleted") deleted += 1
+        }
+        if (isSessionSelectable(s, includeDeleted, includeExternal)) {
+          selectable += 1
+        }
+      }
+      if (folderVisible > 0) visibleFolders += 1
     }
-    return total
-  }, [scan])
+    return {
+      visibleTotal: visible,
+      visibleFolderCount: visibleFolders,
+      selectableTotal: selectable,
+      deletedTotal: deleted,
+      externalTotal: external,
+    }
+  }, [scan, includeDeleted, includeExternal])
 
   // Whether every visible folder is currently collapsed — drives the
   // expand/collapse-all toggle's icon and action.
@@ -376,6 +416,26 @@ export function ImportSessionsWindow({
     [scan]
   )
 
+  const toggleIncludeExternal = useCallback(
+    (next: boolean) => {
+      setIncludeExternal(next)
+      if (next || !scan) return
+      const externalKeys = new Set<string>()
+      for (const folder of scan.folders) {
+        for (const s of folder.sessions) {
+          if (s.external_session_kind != null) {
+            externalKeys.add(sessionKey(s))
+          }
+        }
+      }
+      setSelected((prev) => {
+        const kept = new Set([...prev].filter((k) => !externalKeys.has(k)))
+        return kept.size === prev.size ? prev : kept
+      })
+    },
+    [scan]
+  )
+
   const toggleCollapse = useCallback((path: string) => {
     setCollapsed((prev) => {
       const next = new Set(prev)
@@ -418,7 +478,7 @@ export function ImportSessionsWindow({
     for (const folder of scan.folders) {
       for (const s of folder.sessions) {
         if (
-          isSessionSelectable(s, includeDeleted) &&
+          isSessionSelectable(s, includeDeleted, includeExternal) &&
           selected.has(sessionKey(s))
         ) {
           selections.push({
@@ -438,7 +498,7 @@ export function ImportSessionsWindow({
       toast.error(t("toasts.importFailed", { message: toErrorMessage(err) }))
       setPhase("ready")
     }
-  }, [scan, selected, includeDeleted, t])
+  }, [scan, selected, includeDeleted, includeExternal, t])
 
   const handleContinue = useCallback(() => {
     setImportResult(null)
@@ -618,6 +678,19 @@ export function ImportSessionsWindow({
             ? t("includeDeletedWithCount", { count: deletedTotal })
             : t("includeDeleted")}
         </label>
+        <label
+          className="flex items-center gap-1.5 text-xs text-muted-foreground"
+          title={t("includeExternalHint")}
+        >
+          <Switch
+            checked={includeExternal && externalTotal > 0}
+            onCheckedChange={toggleIncludeExternal}
+            disabled={busy || externalTotal === 0}
+          />
+          {externalTotal > 0
+            ? t("includeExternalWithCount", { count: externalTotal })
+            : t("includeExternal")}
+        </label>
         <div className="flex-1" />
         <Button
           size="icon-sm"
@@ -716,6 +789,7 @@ export function ImportSessionsWindow({
                         checked={selected.has(sessionKey(row.session))}
                         disabled={busy}
                         includeDeleted={includeDeleted}
+                        includeExternal={includeExternal}
                         onToggle={toggleSession}
                       />
                     </div>
@@ -738,9 +812,9 @@ export function ImportSessionsWindow({
         {scan && (
           <span className="text-xs text-muted-foreground">
             {t("summaryCounts", {
-              total: scan.total_sessions,
+              total: visibleTotal,
               importable: selectableTotal,
-              folders: scan.folders.length,
+              folders: visibleFolderCount,
             })}
             {scan.no_folder_count > 0 && (
               <span className="ml-2">

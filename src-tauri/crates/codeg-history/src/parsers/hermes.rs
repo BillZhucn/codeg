@@ -668,6 +668,7 @@ fn parse_sqlite_summary_row(row: &QueryResult) -> Result<ConversationSummary, Pa
         parent_id: normalize_optional_string(parent_id),
         parent_tool_use_id: None,
         delegation_call_id: None,
+        external_session_kind: None,
     })
 }
 

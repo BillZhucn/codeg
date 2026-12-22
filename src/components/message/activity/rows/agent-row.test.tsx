@@ -1187,3 +1187,49 @@ describe("sub-agent row: Antigravity WIP payloads", () => {
     )
   })
 })
+
+describe("sub-agent row: Codex Companion / exec external sessions", () => {
+  const CODEX_COMPANION_ID = "01a299f4-bb52-7801-b252-7b98e76ee8aa"
+
+  it("offers Open conversation from meta.codexExternalSession", () => {
+    renderRow(
+      agent(
+        JSON.stringify({
+          subagent_type: "codex:codex-rescue",
+          description: "rescue build",
+        }),
+        "output-available",
+        {
+          output: "Finished investigating.",
+          meta: {
+            codexExternalSession: {
+              childSessionId: CODEX_COMPANION_ID,
+              origin: "companion",
+            },
+          },
+        }
+      )
+    )
+    expect(
+      screen.getByRole("button", { name: /Open conversation/ })
+    ).toBeInTheDocument()
+  })
+
+  it("offers Open conversation via live-stream fallback when meta is absent", () => {
+    renderRow(
+      agent(
+        JSON.stringify({
+          subagent_type: "codex:codex-rescue",
+          description: "rescue live",
+        }),
+        "output-available",
+        {
+          output: `[codex] Thread ready (${CODEX_COMPANION_ID}).`,
+        }
+      )
+    )
+    expect(
+      screen.getByRole("button", { name: /Open conversation/ })
+    ).toBeInTheDocument()
+  })
+})
