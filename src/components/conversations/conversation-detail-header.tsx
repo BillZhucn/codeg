@@ -299,7 +299,7 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
     // `@container` (extensions on only): the extension header buttons fold
     // into one menu when this row is narrow (extensions plan §8.5).
     <div
-      data-tauri-drag-region={embeddedInTopBar ? "" : undefined}
+      data-tauri-drag-region={embeddedInTopBar ? "deep" : undefined}
       className={cn(
         extensionsOn && "@container",
         "flex shrink-0 items-center gap-2 px-3",
@@ -309,7 +309,6 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
       )}
     >
       <div
-        data-tauri-drag-region={embeddedInTopBar ? "" : undefined}
         className={cn(
           "flex min-w-0 flex-1 items-center gap-1.5",
           embeddedInTopBar && "h-full"
@@ -319,14 +318,13 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
             folders for a draft; a static chip for a bound conversation. */}
         <ConversationHeaderFolderPicker tabId={tabId} />
         <ChevronRight
-          className="h-3.5 w-3.5 shrink-0 text-muted-foreground/50"
+          className="pointer-events-none h-3.5 w-3.5 shrink-0 text-muted-foreground/50"
           aria-hidden
         />
         {/* The title takes the ellipsis, so the folder crumb on the left stays
             fully visible — but grows only as far as its own text
             (`max-w-max`), so the tags follow it instead of the far edge. */}
         <span
-          data-tauri-drag-region={embeddedInTopBar ? "" : undefined}
           className={cn(
             "min-w-0 max-w-max truncate text-sm text-foreground/90",
             embeddedInTopBar ? "shrink" : "flex-1"
@@ -358,7 +356,6 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
         ) : null}
       </div>
       <div
-        data-tauri-drag-region={embeddedInTopBar ? "" : undefined}
         className={cn(
           "flex shrink-0 items-center",
           embeddedInTopBar && "h-full gap-0.5"

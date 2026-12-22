@@ -422,7 +422,7 @@ export function TabBar({ groupId, maximizeControl = false }: TabBarProps) {
           many-tab overflow the tabs shrink to reserve it instead of it
           collapsing to 0 and clipping the buttons. */}
       <div
-        data-tauri-drag-region
+        data-tauri-drag-region="deep"
         // `relative` anchors two decorative pseudo-elements: the
         // `data-adjacent-active` inset baseline (globals.css `.ws-strip-line`
         // `::after`) used when the last tab is active, and the `tab-strip-tail`

@@ -655,7 +655,7 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
               reserve, sliding with the sidebar like the tab strips' do, draws
               no strip hairline of its own. */}
           <div
-            data-tauri-drag-region
+            data-tauri-drag-region="deep"
             className={cn(
               "flex h-10 shrink-0 items-stretch",
               hasRouteStrip && "border-b border-border/50 ws-chrome-border"

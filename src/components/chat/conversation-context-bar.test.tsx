@@ -159,9 +159,10 @@ describe("ConversationHeaderFolderPicker", () => {
 
     const user = userEvent.setup()
     render(<ConversationHeaderFolderPicker tabId="tab-draft" />)
-    // Even a draft is static now: clicking the label opens no folder list, so
-    // the other repo is unreachable and no switch fires.
-    await user.click(screen.getByRole("button", { name: /repo/ }))
+    // Even a draft is static now: no button (so presses drag the window in
+    // focus top bars), and clicking the label opens no folder list.
+    expect(screen.queryByRole("button", { name: /repo/ })).toBeNull()
+    await user.click(screen.getByText("repo"))
     expect(screen.queryByText("other-repo")).toBeNull()
     expect(openNewConversationTab).not.toHaveBeenCalled()
   })
@@ -179,7 +180,8 @@ describe("ConversationHeaderFolderPicker", () => {
 
     const user = userEvent.setup()
     render(<ConversationHeaderFolderPicker tabId="tab-1" />)
-    await user.click(screen.getByRole("button", { name: /repo/ }))
+    expect(screen.queryByRole("button", { name: /repo/ })).toBeNull()
+    await user.click(screen.getByText("repo"))
     // Non-editable: clicking opens no folder list, so the other repo is
     // unreachable and no switch fires.
     expect(screen.queryByText("other-repo")).toBeNull()
@@ -195,7 +197,8 @@ describe("ConversationHeaderFolderPicker", () => {
     })
 
     render(<ConversationHeaderFolderPicker tabId="tab-chat" />)
-    expect(screen.getByRole("button", { name: /chatModeLabel/ })).toBeTruthy()
+    expect(screen.queryByRole("button", { name: /chatModeLabel/ })).toBeNull()
+    expect(screen.getByText("chatModeLabel")).toBeTruthy()
   })
 })
 

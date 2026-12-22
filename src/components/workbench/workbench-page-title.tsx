@@ -58,7 +58,7 @@ export function WorkbenchPageTitle({
     // pl-3, not pl-4: the icon button carries its own optical padding, so the
     // breadcrumb's glyph lands on the same rail a bare pl-4 title used to.
     <div
-      data-tauri-drag-region
+      data-tauri-drag-region="deep"
       className={cn(
         "flex h-10 min-w-0 shrink-0 items-center gap-1 pl-3",
         className
@@ -94,10 +94,7 @@ export function WorkbenchPageTitle({
           {title}
         </button>
       ) : title ? (
-        <h1
-          data-tauri-drag-region
-          className="min-w-0 truncate pl-1 text-[0.8125rem] font-semibold leading-none"
-        >
+        <h1 className="min-w-0 truncate pl-1 text-[0.8125rem] font-semibold leading-none">
           {title}
         </h1>
       ) : null}
