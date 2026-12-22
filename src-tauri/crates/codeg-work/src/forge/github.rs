@@ -1350,6 +1350,35 @@ struct RawCheckRun {
     html_url: Option<String>,
     #[serde(default)]
     output: Option<RawCheckOutput>,
+    #[serde(default)]
+    app: Option<RawCheckApp>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCheckApp {
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    slug: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum CheckAppKey {
+    Id(i64),
+    Slug(String),
+    None,
+}
+
+impl RawCheckApp {
+    fn dedup_key(&self) -> CheckAppKey {
+        if let Some(id) = self.id {
+            CheckAppKey::Id(id)
+        } else if let Some(slug) = self.slug.as_deref().filter(|s| !s.is_empty()) {
+            CheckAppKey::Slug(slug.to_string())
+        } else {
+            CheckAppKey::None
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1380,6 +1409,38 @@ struct RawCommitStatus {
     description: Option<String>,
     #[serde(default)]
     target_url: Option<String>,
+}
+
+/// Collapse repeated runs of the same check on one commit — e.g. a Draft
+/// `opened`/`synchronize` run whose jobs were skipped followed by a
+/// `ready_for_review` run on the same SHA — keeping the newest run (highest
+/// `id`) per `(app, name)`. Distinct GitHub Apps with the same check name
+/// stay separate so a green run from one app cannot hide a failure from
+/// another.
+fn deduplicate_check_runs(runs: Vec<RawCheckRun>) -> Vec<RawCheckRun> {
+    let mut kept: Vec<RawCheckRun> = Vec::with_capacity(runs.len());
+    let mut index_by_key: HashMap<(CheckAppKey, String), usize> = HashMap::new();
+    for run in runs {
+        if run.name.is_empty() {
+            kept.push(run);
+            continue;
+        }
+        let app_key = run
+            .app
+            .as_ref()
+            .map_or(CheckAppKey::None, RawCheckApp::dedup_key);
+        let key = (app_key, run.name.clone());
+        if let Some(&idx) = index_by_key.get(&key) {
+            if run.id > kept[idx].id {
+                kept[idx] = run;
+            }
+        } else {
+            let idx = kept.len();
+            index_by_key.insert(key, idx);
+            kept.push(run);
+        }
+    }
+    kept
 }
 
 /// The head commit's checks, from BOTH of GitHub's collections.
@@ -1415,7 +1476,7 @@ async fn head_checks(auth: &ResolvedAuth, repo: &str, sha: &str) -> ForgeCheckLi
             more = true;
         }
         Some(
-            page.check_runs
+            deduplicate_check_runs(page.check_runs)
                 .into_iter()
                 .map(|run| ForgeCheck {
                     id: format!("run-{}", run.id),
@@ -3915,6 +3976,117 @@ mod tests {
         let auth = auth_for(format!("{api_base}/detail"));
         let detail = change_detail(&auth, "acme/app", 7).await.expect("detail");
         assert!(detail.checks.available && !detail.checks.partial);
+    }
+
+    #[tokio::test]
+    async fn duplicate_check_runs_keep_latest_per_app_and_name() {
+        use axum::{routing::get, Json};
+
+        let app = axum::Router::new()
+            .route(
+                "/complete/repos/acme/app/commits/abc123/check-runs",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "total_count": 9,
+                        "check_runs": [
+                            { "id": 201, "name": "Frontend checks (Linux)", "status": "completed",
+                              "conclusion": "success",
+                              "app": { "id": 15368, "slug": "github-actions" } },
+                            { "id": 101, "name": "Frontend checks (Linux)", "status": "completed",
+                              "conclusion": "skipped",
+                              "app": { "id": 15368, "slug": "github-actions" } },
+                            { "id": 102, "name": "Rust checks (Linux)", "status": "completed",
+                              "conclusion": "skipped",
+                              "app": { "id": 15368, "slug": "github-actions" } },
+                            { "id": 202, "name": "Rust checks (Linux)", "status": "completed",
+                              "conclusion": "success",
+                              "app": { "id": 15368, "slug": "github-actions" } },
+                            { "id": 150, "name": "Frontend checks (Linux)", "status": "completed",
+                              "conclusion": "failure",
+                              "app": { "id": 99999, "slug": "external-ci" } },
+                            { "id": 10, "name": "legacy", "status": "completed",
+                              "conclusion": "skipped" },
+                            { "id": 20, "name": "legacy", "status": "completed",
+                              "conclusion": "success" },
+                            { "id": 30, "name": "lint", "status": "completed",
+                              "conclusion": "failure",
+                              "app": { "slug": "bot-ci" } },
+                            { "id": 40, "name": "lint", "status": "completed",
+                              "conclusion": "success",
+                              "app": { "slug": "bot-ci" } },
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/complete/repos/acme/app/commits/abc123/status",
+                get(|| async { Json(serde_json::json!({ "statuses": [] })) }),
+            )
+            .route(
+                "/paged/repos/acme/app/commits/abc123/check-runs",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "total_count": 5,
+                        "check_runs": [
+                            { "id": 10, "name": "ci", "status": "completed", "conclusion": "skipped" },
+                            { "id": 20, "name": "ci", "status": "completed", "conclusion": "success" },
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/paged/repos/acme/app/commits/abc123/status",
+                get(|| async { Json(serde_json::json!({ "statuses": [] })) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api_base = format!("http://{addr}");
+
+        let checks = head_checks(&auth_for(format!("{api_base}/complete")), "acme/app", "abc123").await;
+        assert!(checks.available);
+        assert!(
+            !checks.partial,
+            "local deduplication must not mark a single complete page as partial"
+        );
+        let actual: Vec<(&str, &str, ForgeCheckState)> = checks
+            .checks
+            .iter()
+            .map(|c| (c.id.as_str(), c.name.as_str(), c.state))
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                ("run-201", "Frontend checks (Linux)", ForgeCheckState::Success),
+                ("run-202", "Rust checks (Linux)", ForgeCheckState::Success),
+                ("run-150", "Frontend checks (Linux)", ForgeCheckState::Failure),
+                ("run-20", "legacy", ForgeCheckState::Success),
+                ("run-40", "lint", ForgeCheckState::Success),
+            ]
+        );
+
+        let paged = head_checks(&auth_for(format!("{api_base}/paged")), "acme/app", "abc123").await;
+        assert!(paged.available && paged.partial);
+        assert_eq!(paged.checks.len(), 1);
+        assert_eq!(paged.checks[0].id, "run-20");
+    }
+
+    #[test]
+    fn deduplicate_check_runs_preserves_unnamed_and_id_precedence() {
+        let page: RawCheckRunPage = serde_json::from_value(serde_json::json!({
+            "check_runs": [
+                { "id": 1, "name": "", "status": "completed", "conclusion": "skipped" },
+                { "id": 2, "name": "", "status": "completed", "conclusion": "success" },
+                { "id": 10, "name": "build", "status": "completed", "conclusion": "skipped",
+                  "app": { "id": 15368, "slug": "github-actions" } },
+                { "id": 20, "name": "build", "status": "completed", "conclusion": "success",
+                  "app": { "id": 15368 } },
+            ]
+        }))
+        .unwrap();
+        let deduped = deduplicate_check_runs(page.check_runs);
+        let ids: Vec<i64> = deduped.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![1, 2, 20]);
     }
 
     /// The file list is what "what does this touch" is read off, so a rename
