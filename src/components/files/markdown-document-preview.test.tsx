@@ -583,3 +583,16 @@ describe("MarkdownDocumentPreview image preview", () => {
     expect(screen.queryByRole("dialog")).toBeNull()
   })
 })
+
+describe("MarkdownDocumentPreview strikethrough", () => {
+  it("keeps single tildes literal while preserving double-tilde strikethrough", async () => {
+    const { container } = renderDocument(
+      "间隔 3~5 分钟，重试 1~2 次，~~旧方案~~"
+    )
+    await waitFor(() => {
+      expect(container.querySelector("del")?.textContent).toBe("旧方案")
+    })
+    expect(container.querySelectorAll("del")).toHaveLength(1)
+    expect(container.textContent).toContain("间隔 3~5 分钟，重试 1~2 次")
+  })
+})

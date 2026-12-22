@@ -46,6 +46,7 @@ import { rehypeListDirection } from "./rehype-list-direction"
 import { markdownLocalImageComponents } from "./markdown-local-image"
 import { markdownImageComponents } from "./markdown-image-zoom"
 import { rehypeLinkedImages } from "./rehype-linked-images"
+import { remarkPluginsWithoutSingleTilde } from "./remark-no-single-tilde"
 import { MATH_FENCE_PAD, useStreamdownPlugins } from "./streamdown-plugins"
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
@@ -482,7 +483,7 @@ function containerPrefixEnd(
 }
 
 const remarkPlugins = [
-  ...Object.values(defaultRemarkPlugins),
+  ...remarkPluginsWithoutSingleTilde(defaultRemarkPlugins),
   // Before remarkRewriteFileUriLinks, which reshapes a drive path's url.
   remarkRestoreWindowsPaths,
   remarkLocalImages,
@@ -550,8 +551,12 @@ const FINISHED_PARSE_INCOMPLETE_MARKDOWN = false
  *
  * A caller may tune remend's other repairs, but not this one.
  */
+// remark already disables single-tilde strikethrough, so remend skips `\~`
+// injection during streaming (avoiding `\` leaks into Windows paths/links and
+// keeping Streamdown's incremental cache intact).
 export const LIVE_REMEND = {
   linkMode: "text-only",
+  singleTilde: false,
 } as const satisfies NonNullable<MessageResponseProps["remend"]>
 
 function MessageResponseImpl({
