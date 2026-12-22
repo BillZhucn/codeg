@@ -1,10 +1,16 @@
 "use client"
 
+import type { ComponentProps } from "react"
 import ReactMarkdown, { type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
 
+import { GFM_NO_SINGLE_TILDE_OPTIONS } from "@/components/ai-elements/remark-no-single-tilde"
 import { BrowserLink } from "@/components/ui/browser-link"
 import { cn } from "@/lib/utils"
+
+const REMARK_PLUGINS: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
+  [remarkGfm, GFM_NO_SINGLE_TILDE_OPTIONS],
+]
 
 /**
  * A skill's links open in the system browser — a plain anchor would move the
@@ -50,7 +56,7 @@ export function SkillMarkdownBody({ markdown }: { markdown: string }) {
         "[&_blockquote]:border-s-2 [&_blockquote]:ps-3 [&_blockquote]:text-muted-foreground"
       )}
     >
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={COMPONENTS}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={COMPONENTS}>
         {markdown}
       </ReactMarkdown>
     </div>

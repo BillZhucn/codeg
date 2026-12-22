@@ -5,11 +5,20 @@ import type { Nodes } from "mdast"
 import remarkGfm from "remark-gfm"
 import remarkParse from "remark-parse"
 import { unified } from "unified"
-import { Streamdown, defaultRehypePlugins, type Components } from "streamdown"
+import {
+  Streamdown,
+  defaultRehypePlugins,
+  defaultRemarkPlugins,
+  type Components,
+} from "streamdown"
 import { readFileBase64 } from "@/lib/api"
 import { normalizeMathDelimiters } from "@/components/ai-elements/message"
 import { scrollportComponents } from "@/components/ai-elements/markdown-scrollport"
 import { mermaidComponents } from "@/components/ai-elements/mermaid-block"
+import {
+  GFM_NO_SINGLE_TILDE_OPTIONS,
+  remarkPluginsWithoutSingleTilde,
+} from "@/components/ai-elements/remark-no-single-tilde"
 import {
   useImageZoom,
   ZoomButton,
@@ -87,7 +96,12 @@ function joinUnder(base: string, relative: string): string {
  * paragraph of a footnote reads as an indented code block.
  * On a parse failure nothing is masked — the pre-masking behavior.
  */
-const documentParser = unified().use(remarkParse).use(remarkGfm)
+const documentParser = unified()
+  .use(remarkParse)
+  .use(remarkGfm, GFM_NO_SINGLE_TILDE_OPTIONS)
+
+const previewRemarkPlugins =
+  remarkPluginsWithoutSingleTilde(defaultRemarkPlugins)
 
 function maskDocumentCode(content: string): {
   masked: string
@@ -582,6 +596,7 @@ export function MarkdownDocumentPreview({
     >
       <Streamdown
         plugins={plugins}
+        remarkPlugins={previewRemarkPlugins}
         mode="static"
         parseIncompleteMarkdown={false}
         // Tables grow to their full height: no inner vertical scroll.
