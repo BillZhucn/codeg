@@ -2701,7 +2701,7 @@ impl ClaudeRecordAccumulator {
                             && item
                                 .get("name")
                                 .and_then(|n| n.as_str())
-                                .is_some_and(|n| n.eq_ignore_ascii_case("Bash"))
+                                .is_some_and(is_claude_shell_tool_name)
                         {
                             if let (Some(id), Some(cmd)) = (
                                 item.get("id")
@@ -4622,6 +4622,13 @@ pub fn parse_subagent_tool_calls(path: &PathBuf) -> SubagentTranscript {
     }
 }
 
+fn is_claude_shell_tool_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Bash")
+        || name.eq_ignore_ascii_case("PowerShell")
+        || name.eq_ignore_ascii_case("shell")
+        || name.eq_ignore_ascii_case("exec_command")
+}
+
 fn parse_subagent_lines<R: BufRead>(
     mut reader: R,
 ) -> Result<ParsedSubagentTranscript, detail_cache::ReadFailure> {
@@ -4748,10 +4755,7 @@ fn parse_subagent_lines<R: BufRead>(
                                 .get("input")
                                 .map(|v| truncate_str(&tool_input_json(&name, v), 500));
                             if !id.is_empty() {
-                                if name.eq_ignore_ascii_case("Bash")
-                                    || name.eq_ignore_ascii_case("shell")
-                                    || name.eq_ignore_ascii_case("exec_command")
-                                {
+                                if is_claude_shell_tool_name(&name) {
                                     if let Some(cmd) = item
                                         .pointer("/input/command")
                                         .and_then(|v| v.as_str())
@@ -11767,6 +11771,34 @@ mod tests {
                     }]
                 }
             }),
+            json!({
+                "type": "assistant",
+                "uuid": "a_ps",
+                "timestamp": "2026-12-21T22:04:20Z",
+                "message": {
+                    "id": "m_ps",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call_ps",
+                        "name": "PowerShell",
+                        "input": {"command": "& \"C:\\tools\\codex.exe\" exec -s read-only \"audit\""}
+                    }]
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u_ps",
+                "timestamp": "2026-12-21T22:04:22Z",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_ps",
+                        "content": format!("{pad}\nsession id: {bash_codex_id}\n")
+                    }]
+                }
+            }),
         ];
         std::fs::write(
             &transcript,
@@ -11811,6 +11843,15 @@ mod tests {
         );
         assert_eq!(
             meta_for("call_bash"),
+            Some(json!({
+                "codexExternalSession": {
+                    "childSessionId": bash_codex_id,
+                    "origin": "exec"
+                }
+            }))
+        );
+        assert_eq!(
+            meta_for("call_ps"),
             Some(json!({
                 "codexExternalSession": {
                     "childSessionId": bash_codex_id,
