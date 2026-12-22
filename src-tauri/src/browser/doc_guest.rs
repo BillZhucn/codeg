@@ -697,6 +697,16 @@ const MAX_LINK_HOPS: usize = 40;
 /// is no reason to distrust the document). Any component that cannot be
 /// read is an error: the caller refuses rather than serves.
 fn walk_links(root: &Path, rel: &Path) -> std::io::Result<(PathBuf, Option<SystemTime>)> {
+    walk_links_observing(root, rel, |_| {})
+}
+
+/// Report links themselves (including chains) and the first missing path
+/// to a live preview. A generator can replace any of them independently.
+fn walk_links_observing(
+    root: &Path,
+    rel: &Path,
+    mut observe: impl FnMut(&Path),
+) -> std::io::Result<(PathBuf, Option<SystemTime>)> {
     use std::collections::VecDeque;
     use std::ffi::OsString;
     use std::path::Component;
@@ -717,11 +727,16 @@ fn walk_links(root: &Path, rel: &Path) -> std::io::Result<(PathBuf, Option<Syste
             continue;
         }
         let candidate = current.join(&component);
-        let metadata = std::fs::symlink_metadata(&candidate)?;
+        let metadata = std::fs::symlink_metadata(&candidate).inspect_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                observe(&candidate);
+            }
+        })?;
         if !metadata.file_type().is_symlink() {
             current = candidate;
             continue;
         }
+        observe(&candidate);
         hops += 1;
         if hops > MAX_LINK_HOPS {
             return Err(std::io::Error::other("too many symbolic links"));

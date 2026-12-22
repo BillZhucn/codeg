@@ -41,21 +41,20 @@ fn relevant(event: &notify::Event, files: &HashSet<PathBuf>) -> bool {
     event.paths.iter().any(|path| files.contains(&event_key(path)))
 }
 
-/// Watch the first missing component below an existing directory. A retry
-/// after that component is created advances the watch down the path. Do
-/// not fall back past a resolved link outside the document's boundary.
-fn request_watch_target(root: &Path, rel: &Path) -> Option<PathBuf> {
-    for child in rel.ancestors() {
-        let parent = child.parent()?;
-        match root.join(parent).canonicalize() {
-            Ok(dir) if dir.starts_with(root) && dir.is_dir() => {
-                return Some(dir.join(child.file_name()?));
+/// Track each link and the first missing component along the actual walk.
+/// Only watch an in-root parent. The link itself can change even when the
+/// target is missing or outside the boundary.
+fn request_watch_targets(root: &Path, rel: &Path) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    let _ = super::walk_links_observing(root, rel, |path| {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return };
+        if let Ok(dir) = parent.canonicalize() {
+            if dir.starts_with(root) {
+                targets.push(dir.join(name));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            _ => return None,
         }
-    }
-    None
+    });
+    targets
 }
 
 impl LiveReload {
@@ -108,7 +107,7 @@ impl LiveReload {
     /// Observe an unresolved resource or link itself alongside its target.
     /// Only a real, confined parent may be added as a watch directory.
     pub(super) fn track_request(&mut self, root: &Path, rel: &Path) {
-        if let Some(target) = request_watch_target(root, rel) {
+        for target in request_watch_targets(root, rel) {
             if let Err(err) = self.track(&target) {
                 tracing::warn!("[browser] cannot watch pending HTML resource: {err}");
             }
@@ -160,8 +159,8 @@ mod tests {
         let root = temp.path().canonicalize().unwrap();
         let rel = Path::new("assets/charts/plot.js");
         for part in ["assets", "assets/charts", "assets/charts/plot.js"] {
-            let target = request_watch_target(&root, rel).unwrap();
-            assert_eq!(target, root.join(part));
+            let target = root.join(part);
+            assert_eq!(request_watch_targets(&root, rel), vec![target.clone()]);
             let event = notify::Event::new(EventKind::Create(notify::event::CreateKind::Any))
                 .add_path(target.clone());
             assert!(relevant(&event, &HashSet::from([event_key(&target)])));
@@ -178,7 +177,33 @@ mod tests {
         let root = temp.path().canonicalize().unwrap().join("site");
         std::fs::create_dir(&root).unwrap();
         std::os::unix::fs::symlink(temp.path(), root.join("assets")).unwrap();
-        assert!(request_watch_target(&root, Path::new("assets/missing/a.js")).is_none());
+        assert_eq!(
+            request_watch_targets(&root, Path::new("assets/missing/a.js")),
+            vec![root.join("assets")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_link_retargeting_and_dangling_targets_are_observed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let assets = root.join("assets");
+        let current = root.join("current");
+        let rel = Path::new("assets/chart.js");
+        std::fs::create_dir(root.join("v1")).unwrap();
+        std::fs::write(root.join("v1/chart.js"), "chart").unwrap();
+        std::os::unix::fs::symlink("current", &assets).unwrap();
+        std::os::unix::fs::symlink("v1", &current).unwrap();
+        let targets = request_watch_targets(&root, rel);
+        assert_eq!(targets, vec![assets.clone(), current.clone()]);
+        let files = targets.iter().map(|path| event_key(path)).collect();
+        let rename = notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(current.clone());
+        assert!(relevant(&rename, &files));
+        std::fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink("v2", &current).unwrap();
+        assert_eq!(request_watch_targets(&root, rel), vec![assets, current, root.join("v2")]);
     }
 
     #[test]
