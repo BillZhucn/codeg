@@ -109,6 +109,15 @@ pub enum IdleOptionError {
     Failed(AcpError),
 }
 
+#[derive(Default)]
+struct OptionRollbackState {
+    scope_prev: Vec<(String, String)>,
+    model_prev: Option<(String, String)>,
+    initial_dependents: Vec<(String, String)>,
+    mutated_non_model: Vec<(String, String)>,
+    mode_prev: Option<String>,
+}
+
 /// Proof that `prompt_lock` is held and session option overrides succeeded on
 /// an idle target connection; consume with
 /// [`ConnectionManager::send_prompt_linked_with_reservation`] or
@@ -116,8 +125,7 @@ pub enum IdleOptionError {
 pub struct IdleOptionReservation {
     prompt_guard: tokio::sync::OwnedMutexGuard<()>,
     admission: Option<PromptAdmission>,
-    rollback_prev: Vec<(String, String)>,
-    rollback_prev_mode: Option<String>,
+    rollback: OptionRollbackState,
     pub applied: codeg_protocol::acp::session_options::AppliedSessionOptions,
 }
 
@@ -2579,10 +2587,10 @@ impl ConnectionManager {
         // the handle's reservation: consumed once the prompt is enqueued,
         // refused or kept under a fresh handle; put back otherwise.
         prepared: Option<prompt_admission::PreparedSend>,
-        // A `prompt_lock` guard (and its pre-lock admission) already acquired
-        // by `reserve_idle_and_apply_options` so option overrides and prompt
-        // enqueue stay serialized against competing sends.
-        preacquired: Option<(tokio::sync::OwnedMutexGuard<()>, Option<PromptAdmission>)>,
+        // A `prompt_lock` guard (borrowed so the caller keeps it held across
+        // any failure rollback) and its pre-lock admission already acquired
+        // by `reserve_idle_and_apply_options`.
+        preacquired: Option<(&tokio::sync::OwnedMutexGuard<()>, Option<PromptAdmission>)>,
     ) -> Result<PromptSendOutcome, AcpError> {
         // Reject an empty prompt up front, BEFORE any side effects: linking /
         // creating the conversation row, flipping it to InProgress, or emitting
@@ -2630,9 +2638,9 @@ impl ConnectionManager {
         // before every state change below — the rewind, linking or creating
         // the row, `InProgress`, the display copy. Skipped outright while no
         // extension takes part in it: no input built, no lock, no await.
-        let (mut preacquired_guard, preacquired_adm, has_preacquired) = match preacquired {
-            Some((guard, adm)) => (Some(guard), adm, true),
-            None => (None, None, false),
+        let (has_preacquired, preacquired_adm) = match preacquired {
+            Some((_, adm)) => (true, adm),
+            None => (false, None),
         };
         let mut reservation: Option<prompt_admission::HandleReservation> = None;
         let mut admission = if has_preacquired {
@@ -2743,7 +2751,7 @@ impl ConnectionManager {
         // 3): an activation that changed while the chain ran voids its result,
         // and the prompt is admitted again before anything below happens.
         let prompt_lock = self.clone_prompt_lock(conn_id).await?;
-        let _prompt_guard = if let Some(guard) = preacquired_guard.take() {
+        let _prompt_guard = if has_preacquired {
             if let Some(admitted) = admission.as_ref() {
                 if !prompt_admission::still_current(admitted) {
                     return Err(AcpError::protocol(
@@ -2757,13 +2765,13 @@ impl ConnectionManager {
                     }
                 }
             }
-            guard
+            None
         } else if admission.is_some() {
             match self
                 .lock_admitted(conn_id, &prompt_lock, &mut admission)
                 .await?
             {
-                Ok(guard) => guard,
+                Ok(guard) => Some(guard),
                 Err(mut denial) => {
                     // A send by handle hands the person's own draft back with
                     // the refusal (CCR X3-3): its queue row only had the
@@ -2781,7 +2789,7 @@ impl ConnectionManager {
                 }
             }
         } else {
-            prompt_lock.lock_owned().await
+            Some(prompt_lock.lock_owned().await)
         };
         let mut extension_frames = Vec::new();
         if let Some(admitted) = admission.as_ref() {
@@ -6177,24 +6185,75 @@ impl ConnectionManager {
         &self,
         conn_id: &str,
         rollback_on_error: bool,
-        applied_prev: &[(String, String)],
-        applied_prev_mode: Option<&str>,
+        rollback: &OptionRollbackState,
     ) {
         if !rollback_on_error {
             return;
         }
         const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
-        for (id, val) in applied_prev.iter().rev() {
+        // Restore scope options first (dependency order), then model, so
+        // dependent selectors rebuilt by a model switch see the original
+        // parent values before their own initial values are replayed.
+        for (id, val) in &rollback.scope_prev {
             let _ = tokio::time::timeout(
                 ROLLBACK_TIMEOUT,
                 self.set_config_option_and_wait(conn_id, id.clone(), val.clone()),
             )
             .await;
         }
-        if let Some(prev_mode) = applied_prev_mode {
+        if let Some((model_id, prev)) = &rollback.model_prev {
             let _ = tokio::time::timeout(
                 ROLLBACK_TIMEOUT,
-                self.set_mode_and_wait(conn_id, prev_mode.to_string()),
+                self.set_config_option_and_wait(conn_id, model_id.clone(), prev.clone()),
+            )
+            .await;
+        }
+        if !rollback.scope_prev.is_empty() || rollback.model_prev.is_some() {
+            let current_opts = match self.get_state(conn_id).await {
+                Some(state_arc) => state_arc
+                    .read()
+                    .await
+                    .config_options
+                    .clone()
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            for (id, init_val) in &rollback.initial_dependents {
+                let current_val = current_opts
+                    .iter()
+                    .find(|o| o.id == *id)
+                    .map(crate::acp::session_options::current_option_value);
+                let was_mutated = rollback.mutated_non_model.iter().any(|(m, _)| m == id);
+                if was_mutated || current_val.as_deref() != Some(init_val.as_str()) {
+                    let _ = tokio::time::timeout(
+                        ROLLBACK_TIMEOUT,
+                        self.set_config_option_and_wait(conn_id, id.clone(), init_val.clone()),
+                    )
+                    .await;
+                }
+            }
+            for (id, prev) in rollback.mutated_non_model.iter().rev() {
+                if !rollback.initial_dependents.iter().any(|(i, _)| i == id) {
+                    let _ = tokio::time::timeout(
+                        ROLLBACK_TIMEOUT,
+                        self.set_config_option_and_wait(conn_id, id.clone(), prev.clone()),
+                    )
+                    .await;
+                }
+            }
+        } else {
+            for (id, prev) in rollback.mutated_non_model.iter().rev() {
+                let _ = tokio::time::timeout(
+                    ROLLBACK_TIMEOUT,
+                    self.set_config_option_and_wait(conn_id, id.clone(), prev.clone()),
+                )
+                .await;
+            }
+        }
+        if let Some(prev_mode) = &rollback.mode_prev {
+            let _ = tokio::time::timeout(
+                ROLLBACK_TIMEOUT,
+                self.set_mode_and_wait(conn_id, prev_mode.clone()),
             )
             .await;
         }
@@ -6212,8 +6271,8 @@ impl ConnectionManager {
     ///   5. Remaining `config_options`
     ///
     /// When `rollback_on_error` is true (reused live connections), a failure
-    /// after switching a scope option or `model` triggers a best-effort
-    /// rollback in reverse order before returning the error.
+    /// restores scope/model first and then dependent selectors from the
+    /// pre-change snapshot.
     #[codeg_macros::boxed_async]
     pub async fn apply_session_option_overrides(
         &self,
@@ -6224,7 +6283,7 @@ impl ConnectionManager {
         codeg_protocol::acp::session_options::AppliedSessionOptions,
         crate::acp::session_options::SessionOptionError,
     > {
-        let (applied, _, _) = self
+        let (applied, _) = self
             .apply_session_option_overrides_inner(conn_id, overrides, rollback_on_error)
             .await?;
         Ok(applied)
@@ -6238,8 +6297,7 @@ impl ConnectionManager {
     ) -> Result<
         (
             codeg_protocol::acp::session_options::AppliedSessionOptions,
-            Vec<(String, String)>,
-            Option<String>,
+            OptionRollbackState,
         ),
         crate::acp::session_options::SessionOptionError,
     > {
@@ -6263,8 +6321,7 @@ impl ConnectionManager {
                     s.config_options.as_deref().unwrap_or(&[]),
                     Vec::new(),
                 ),
-                Vec::new(),
-                None,
+                OptionRollbackState::default(),
             ));
         }
 
@@ -6389,8 +6446,18 @@ impl ConnectionManager {
 
         let mut unconfirmed: Vec<String> = Vec::new();
         let mut handled_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut applied_prev: Vec<(String, String)> = Vec::new();
-        let mut applied_prev_mode: Option<String> = None;
+        let init_model_opt_id = find_model_option(&init_raw_opts).map(|o| o.id.as_str());
+        let mut rollback = OptionRollbackState {
+            initial_dependents: init_raw_opts
+                .iter()
+                .filter(|o| {
+                    !scope_ids.iter().any(|sid| sid == &o.id)
+                        && init_model_opt_id != Some(o.id.as_str())
+                })
+                .map(|o| (o.id.clone(), current_option_value(o)))
+                .collect(),
+            ..Default::default()
+        };
 
         // 1. Scope options (e.g. provider).
         for (id, prev, resolved) in scope_plan {
@@ -6402,7 +6469,7 @@ impl ConnectionManager {
             if current.as_deref() != Some(resolved.as_str()) {
                 // Record previous value BEFORE calling the setter so a
                 // rewritten/mismatched response is also included in rollback.
-                applied_prev.push((id.clone(), prev));
+                rollback.scope_prev.push((id.clone(), prev));
                 let label = format!("config_options.{id}");
                 match self
                     .apply_single_config_override(conn_id, id.clone(), resolved, &label, &init_summary)
@@ -6413,13 +6480,8 @@ impl ConnectionManager {
                     }
                     Ok(false) => {}
                     Err(e) => {
-                        self.rollback_overrides_if_needed(
-                            conn_id,
-                            rollback_on_error,
-                            &applied_prev,
-                            applied_prev_mode.as_deref(),
-                        )
-                        .await;
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
                         return Err(e);
                     }
                 }
@@ -6434,13 +6496,8 @@ impl ConnectionManager {
             let step2_model_override = match extract_model_override(&raw_opts, overrides) {
                 Ok(v) => v,
                 Err(msg) => {
-                    self.rollback_overrides_if_needed(
-                        conn_id,
-                        rollback_on_error,
-                        &applied_prev,
-                        applied_prev_mode.as_deref(),
-                    )
-                    .await;
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
                     return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
                 }
             };
@@ -6448,13 +6505,8 @@ impl ConnectionManager {
                 let model_opt = match find_model_option(&raw_opts) {
                     Some(o) => o,
                     None => {
-                        self.rollback_overrides_if_needed(
-                            conn_id,
-                            rollback_on_error,
-                            &applied_prev,
-                            applied_prev_mode.as_deref(),
-                        )
-                        .await;
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
                         return Err(SessionOptionError::invalid(format!(
                             "{} does not expose a model selector.\n{summary}",
                             agent_type.as_wire()
@@ -6466,13 +6518,8 @@ impl ConnectionManager {
                     &pinned,
                     &model_opt.id,
                 ) {
-                    self.rollback_overrides_if_needed(
-                        conn_id,
-                        rollback_on_error,
-                        &applied_prev,
-                        applied_prev_mode.as_deref(),
-                    )
-                    .await;
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
                     return Err(SessionOptionError::pinned(format!(
                         "option '{}' is managed by environment/settings and cannot be overridden per call.\n{summary}",
                         model_opt.id
@@ -6481,20 +6528,15 @@ impl ConnectionManager {
                 let resolved = match resolve_option_value(model_opt, &wanted_model) {
                     Ok(v) => v,
                     Err(msg) => {
-                        self.rollback_overrides_if_needed(
-                            conn_id,
-                            rollback_on_error,
-                            &applied_prev,
-                            applied_prev_mode.as_deref(),
-                        )
-                        .await;
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
                         return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
                     }
                 };
                 let prev = current_option_value(model_opt);
                 if prev != resolved {
                     // Record before calling so a rewritten answer rolls back too.
-                    applied_prev.push((model_opt.id.clone(), prev));
+                    rollback.model_prev = Some((model_opt.id.clone(), prev));
                     match self
                         .apply_single_config_override(
                             conn_id,
@@ -6510,13 +6552,8 @@ impl ConnectionManager {
                         }
                         Ok(false) => {}
                         Err(e) => {
-                            self.rollback_overrides_if_needed(
-                                conn_id,
-                                rollback_on_error,
-                                &applied_prev,
-                                applied_prev_mode.as_deref(),
-                            )
-                            .await;
+                            self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                                .await;
                             return Err(e);
                         }
                     }
@@ -6535,13 +6572,8 @@ impl ConnectionManager {
             let effort_opt = match find_effort_option(&raw_opts) {
                 Some(o) => o,
                 None => {
-                    self.rollback_overrides_if_needed(
-                        conn_id,
-                        rollback_on_error,
-                        &applied_prev,
-                        applied_prev_mode.as_deref(),
-                    )
-                    .await;
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
                     return Err(SessionOptionError::invalid(format!(
                         "{} does not expose an effort selector.\n{summary}",
                         agent_type.as_wire()
@@ -6553,13 +6585,8 @@ impl ConnectionManager {
                 &pinned,
                 &effort_opt.id,
             ) {
-                self.rollback_overrides_if_needed(
-                    conn_id,
-                    rollback_on_error,
-                    &applied_prev,
-                    applied_prev_mode.as_deref(),
-                )
-                .await;
+                self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                    .await;
                 return Err(SessionOptionError::pinned(format!(
                     "option '{}' is managed by environment/settings and cannot be overridden per call.\n{summary}",
                     effort_opt.id
@@ -6568,19 +6595,14 @@ impl ConnectionManager {
             let resolved = match resolve_option_value(effort_opt, wanted_effort) {
                 Ok(v) => v,
                 Err(msg) => {
-                    self.rollback_overrides_if_needed(
-                        conn_id,
-                        rollback_on_error,
-                        &applied_prev,
-                        applied_prev_mode.as_deref(),
-                    )
-                    .await;
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
                     return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
                 }
             };
             let prev = current_option_value(effort_opt);
             if prev != resolved {
-                applied_prev.push((effort_opt.id.clone(), prev));
+                rollback.mutated_non_model.push((effort_opt.id.clone(), prev));
                 match self
                     .apply_single_config_override(
                         conn_id,
@@ -6596,13 +6618,8 @@ impl ConnectionManager {
                     }
                     Ok(false) => {}
                     Err(e) => {
-                        self.rollback_overrides_if_needed(
-                            conn_id,
-                            rollback_on_error,
-                            &applied_prev,
-                            applied_prev_mode.as_deref(),
-                        )
-                        .await;
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
                         return Err(e);
                     }
                 }
@@ -6620,13 +6637,8 @@ impl ConnectionManager {
                     &pinned,
                     &mode_opt.id,
                 ) {
-                    self.rollback_overrides_if_needed(
-                        conn_id,
-                        rollback_on_error,
-                        &applied_prev,
-                        applied_prev_mode.as_deref(),
-                    )
-                    .await;
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
                     return Err(SessionOptionError::pinned(format!(
                         "option '{}' is managed by environment/settings and cannot be overridden per call.\n{summary}",
                         mode_opt.id
@@ -6635,19 +6647,14 @@ impl ConnectionManager {
                 let resolved = match resolve_option_value(mode_opt, wanted_mode) {
                     Ok(v) => v,
                     Err(msg) => {
-                        self.rollback_overrides_if_needed(
-                            conn_id,
-                            rollback_on_error,
-                            &applied_prev,
-                            applied_prev_mode.as_deref(),
-                        )
-                        .await;
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
                         return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
                     }
                 };
                 let prev = current_option_value(mode_opt);
                 if prev != resolved {
-                    applied_prev.push((mode_opt.id.clone(), prev));
+                    rollback.mutated_non_model.push((mode_opt.id.clone(), prev));
                     match self
                         .apply_single_config_override(
                             conn_id,
@@ -6663,13 +6670,8 @@ impl ConnectionManager {
                         }
                         Ok(false) => {}
                         Err(e) => {
-                            self.rollback_overrides_if_needed(
-                                conn_id,
-                                rollback_on_error,
-                                &applied_prev,
-                                applied_prev_mode.as_deref(),
-                            )
-                            .await;
+                            self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                                .await;
                             return Err(e);
                         }
                     }
@@ -6679,18 +6681,13 @@ impl ConnectionManager {
                 let resolved = match resolve_mode_value(mode_state, wanted_mode) {
                     Ok(v) => v,
                     Err(msg) => {
-                        self.rollback_overrides_if_needed(
-                            conn_id,
-                            rollback_on_error,
-                            &applied_prev,
-                            applied_prev_mode.as_deref(),
-                        )
-                        .await;
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
                         return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
                     }
                 };
                 if mode_state.current_mode_id != resolved {
-                    applied_prev_mode = Some(mode_state.current_mode_id.clone());
+                    rollback.mode_prev = Some(mode_state.current_mode_id.clone());
                     let outcome = match tokio::time::timeout(
                         SETTER_TIMEOUT,
                         self.set_mode_and_wait(conn_id, resolved.clone()),
@@ -6699,25 +6696,15 @@ impl ConnectionManager {
                     {
                         Ok(Ok(o)) => o,
                         Ok(Err(e)) => {
-                            self.rollback_overrides_if_needed(
-                                conn_id,
-                                rollback_on_error,
-                                &applied_prev,
-                                applied_prev_mode.as_deref(),
-                            )
-                            .await;
+                            self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                                .await;
                             return Err(SessionOptionError::failed(format!(
                                 "mode: failed to apply {resolved:?}: {e}"
                             )));
                         }
                         Err(_) => {
-                            self.rollback_overrides_if_needed(
-                                conn_id,
-                                rollback_on_error,
-                                &applied_prev,
-                                applied_prev_mode.as_deref(),
-                            )
-                            .await;
+                            self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                                .await;
                             return Err(SessionOptionError::timeout(format!(
                                 "mode: timed out waiting for the agent to confirm {resolved:?}"
                             )));
@@ -6729,25 +6716,15 @@ impl ConnectionManager {
                         }
                         Ok(false) => {}
                         Err(e) => {
-                            self.rollback_overrides_if_needed(
-                                conn_id,
-                                rollback_on_error,
-                                &applied_prev,
-                                applied_prev_mode.as_deref(),
-                            )
-                            .await;
+                            self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                                .await;
                             return Err(e);
                         }
                     }
                 }
             } else {
-                self.rollback_overrides_if_needed(
-                    conn_id,
-                    rollback_on_error,
-                    &applied_prev,
-                    applied_prev_mode.as_deref(),
-                )
-                .await;
+                self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                    .await;
                 return Err(SessionOptionError::invalid(format!(
                     "{} does not expose session modes.\n{summary}",
                     agent_type.as_wire()
@@ -6763,13 +6740,8 @@ impl ConnectionManager {
             let (_, modes, raw_opts, visible, pinned) = read_state().await;
             let summary = format_available_options_summary(agent_type, modes.as_ref(), &visible);
             if crate::acp::connection::config_option_never_replayed(agent_type, &pinned, id) {
-                self.rollback_overrides_if_needed(
-                    conn_id,
-                    rollback_on_error,
-                    &applied_prev,
-                    applied_prev_mode.as_deref(),
-                )
-                .await;
+                self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                    .await;
                 return Err(SessionOptionError::pinned(format!(
                     "option '{id}' is managed by environment/settings and cannot be overridden per call.\n{summary}"
                 )));
@@ -6777,13 +6749,8 @@ impl ConnectionManager {
             let opt = match raw_opts.iter().find(|o| o.id == *id) {
                 Some(o) => o,
                 None => {
-                    self.rollback_overrides_if_needed(
-                        conn_id,
-                        rollback_on_error,
-                        &applied_prev,
-                        applied_prev_mode.as_deref(),
-                    )
-                    .await;
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
                     return Err(SessionOptionError::invalid(format!(
                         "{} has no option '{id}'.\n{summary}",
                         agent_type.as_wire()
@@ -6793,19 +6760,14 @@ impl ConnectionManager {
             let resolved = match resolve_option_value(opt, wanted) {
                 Ok(v) => v,
                 Err(msg) => {
-                    self.rollback_overrides_if_needed(
-                        conn_id,
-                        rollback_on_error,
-                        &applied_prev,
-                        applied_prev_mode.as_deref(),
-                    )
-                    .await;
+                    self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                        .await;
                     return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
                 }
             };
             let prev = current_option_value(opt);
             if prev != resolved {
-                applied_prev.push((id.clone(), prev));
+                rollback.mutated_non_model.push((id.clone(), prev));
                 let label = format!("config_options.{id}");
                 match self
                     .apply_single_config_override(conn_id, id.clone(), resolved, &label, &summary)
@@ -6816,13 +6778,8 @@ impl ConnectionManager {
                     }
                     Ok(false) => {}
                     Err(e) => {
-                        self.rollback_overrides_if_needed(
-                            conn_id,
-                            rollback_on_error,
-                            &applied_prev,
-                            applied_prev_mode.as_deref(),
-                        )
-                        .await;
+                        self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
+                            .await;
                         return Err(e);
                     }
                 }
@@ -6832,8 +6789,7 @@ impl ConnectionManager {
         let (_, final_modes, _, final_visible, _) = read_state().await;
         Ok((
             snapshot_applied_options(final_modes.as_ref(), &final_visible, unconfirmed),
-            applied_prev,
-            applied_prev_mode,
+            rollback,
         ))
     }
 
@@ -6916,15 +6872,14 @@ impl ConnectionManager {
             }
         }
 
-        let (applied, rollback_prev, rollback_prev_mode) = self
+        let (applied, rollback) = self
             .apply_session_option_overrides_inner(conn_id, overrides, true)
             .await
             .map_err(IdleOptionError::Options)?;
         Ok(IdleOptionReservation {
             prompt_guard,
             admission,
-            rollback_prev,
-            rollback_prev_mode,
+            rollback,
             applied,
         })
     }
@@ -6937,18 +6892,14 @@ impl ConnectionManager {
         conn_id: &str,
         reservation: IdleOptionReservation,
     ) {
-        self.rollback_overrides_if_needed(
-            conn_id,
-            true,
-            &reservation.rollback_prev,
-            reservation.rollback_prev_mode.as_deref(),
-        )
-        .await;
+        self.rollback_overrides_if_needed(conn_id, true, &reservation.rollback)
+            .await;
     }
 
     /// Consume an [`IdleOptionReservation`] and enqueue a linked prompt while
     /// keeping `prompt_lock` held continuously since option overrides finished.
-    /// Rolls back the applied overrides best-effort if nothing is enqueued.
+    /// Rolls back the applied overrides best-effort while still holding
+    /// `prompt_lock` if nothing is enqueued.
     #[allow(clippy::too_many_arguments)]
     #[codeg_macros::boxed_async]
     pub async fn send_prompt_linked_with_reservation(
@@ -6965,8 +6916,7 @@ impl ConnectionManager {
         let IdleOptionReservation {
             prompt_guard,
             admission,
-            rollback_prev,
-            rollback_prev_mode,
+            rollback,
             ..
         } = reservation;
         let result = self
@@ -6985,18 +6935,15 @@ impl ConnectionManager {
                 None,
                 source,
                 None,
-                Some((prompt_guard, admission)),
+                Some((&prompt_guard, admission)),
             )
             .await;
         if matches!(&result, Err(_) | Ok(PromptSendOutcome::Denied(_))) {
-            self.rollback_overrides_if_needed(
-                conn_id,
-                true,
-                &rollback_prev,
-                rollback_prev_mode.as_deref(),
-            )
-            .await;
+            // Keep `prompt_guard` locked until failure rollback completes.
+            self.rollback_overrides_if_needed(conn_id, true, &rollback)
+                .await;
         }
+        drop(prompt_guard);
         result
     }
 
