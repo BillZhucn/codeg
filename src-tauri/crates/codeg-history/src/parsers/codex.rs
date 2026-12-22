@@ -3850,6 +3850,39 @@ fn call_chunk_stride(chunks: &[String], calls: usize, text_run: Option<usize>) -
 /// back to the script card rather than misattributing output, including the
 /// collapsed blob codex renders in place of the chunks when the stream is long,
 /// unless `uncollapse_truncated_chunks` can prove the chunks back out of it.
+fn code_mode_shell_command_line(call: &CodeModeCall) -> Option<String> {
+    if !matches!(
+        call.tool_name.as_str(),
+        "exec_command" | "shell" | "shell_command"
+    ) {
+        return None;
+    }
+    let trimmed = call.input_preview.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return extract_codex_command_field(&parsed);
+    }
+    (!trimmed.starts_with('{') && !trimmed.starts_with('[')).then(|| trimmed.to_string())
+}
+
+fn stamp_recovered_code_mode_codex_link(
+    meta: &mut Option<serde_json::Value>,
+    call: &CodeModeCall,
+    output: &str,
+) {
+    let Some(command) = code_mode_shell_command_line(call) else {
+        return;
+    };
+    let links = super::codex_external_link::extract_codex_external_sessions_for_shell_command(
+        &command, output,
+    );
+    if !links.is_empty() {
+        super::codex_external_link::stamp_codex_external_sessions_meta(meta, &links);
+    }
+}
+
 fn unwrap_code_mode_script(
     call_id: &str,
     script: &CodeModeScript,
@@ -3902,6 +3935,8 @@ fn unwrap_code_mode_script(
     if calls.len() == 1 {
         let call = &calls[0];
         let joined = chunks.join("\n");
+        let mut meta = codex_script_meta(call.label.as_deref(), false, &[], false);
+        stamp_recovered_code_mode_codex_link(&mut meta, call, &joined);
         let uses = vec![ContentBlock::ToolUse {
             tool_use_id: Some(call_id.to_string()),
             tool_name: call.tool_name.clone(),
@@ -3912,7 +3947,7 @@ fn unwrap_code_mode_script(
                 poll_origins,
             )),
             status: None,
-            meta: codex_script_meta(call.label.as_deref(), false, &[], false),
+            meta,
         }];
         register_shell_sessions(call, call_id, &joined, sessions);
         let results = vec![result_block(
@@ -3938,6 +3973,9 @@ fn unwrap_code_mode_script(
                 None
             };
             let group = &chunks[index * stride..(index + 1) * stride];
+            let raw_group = group.join("\n");
+            let mut meta = codex_script_meta(call.label.as_deref(), false, &[], false);
+            stamp_recovered_code_mode_codex_link(&mut meta, call, &raw_group);
             uses.push(ContentBlock::ToolUse {
                 tool_use_id: Some(id.clone()),
                 tool_name: call.tool_name.clone(),
@@ -3948,11 +3986,11 @@ fn unwrap_code_mode_script(
                     poll_origins,
                 )),
                 status: None,
-                meta: codex_script_meta(call.label.as_deref(), false, &[], false),
+                meta,
             });
             // Announcements are read from the chunks as written: unwrapping an
             // envelope drops the `session_id` that names the session.
-            register_shell_sessions(call, &id, &group.join("\n"), sessions);
+            register_shell_sessions(call, &id, &raw_group, sessions);
             let shown = group
                 .iter()
                 .map(|chunk| exec_chunk_display(call, chunk.clone()))
@@ -3984,6 +4022,20 @@ fn unwrap_code_mode_script(
                 .filter_map(|other| calls.get(*other))
                 .map(call_display_name)
                 .collect();
+            let mut meta = codex_script_meta(
+                call.label.as_deref(),
+                // A command that ran and printed nothing is not a command
+                // whose output went missing; only the second is worth a
+                // notice, and saying it of the first would be false.
+                !slot.placed,
+                &shared,
+                truncated,
+            );
+            if slot.shares_with.is_empty() {
+                if let Some(text) = &slot.text {
+                    stamp_recovered_code_mode_codex_link(&mut meta, call, text);
+                }
+            }
             uses.push(ContentBlock::ToolUse {
                 tool_use_id: Some(id.clone()),
                 tool_name: call.tool_name.clone(),
@@ -3994,15 +4046,7 @@ fn unwrap_code_mode_script(
                     poll_origins,
                 )),
                 status: None,
-                meta: codex_script_meta(
-                    call.label.as_deref(),
-                    // A command that ran and printed nothing is not a command
-                    // whose output went missing; only the second is worth a
-                    // notice, and saying it of the first would be false.
-                    !slot.placed,
-                    &shared,
-                    truncated,
-                ),
+                meta,
             });
             if let Some(text) = &slot.text {
                 register_shell_sessions(call, &id, text, sessions);
@@ -24404,6 +24448,28 @@ MEMORY.md:1-2|note=[ctx]
                     "output": format!("session id: {child_id}\n")
                 }
             }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:08Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "call_code_mode",
+                    "input": "text(await tools.exec_command({cmd: \"codex exec audit\"}));\n"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:09Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_code_mode",
+                    "output": [
+                        {"type": "input_text", "text": "Script completed\nWall time 0.5 seconds\nOutput:\n"},
+                        {"type": "input_text", "text": format!("{pad}\nsession id: {child_id}\n")}
+                    ]
+                }
+            }),
         ];
         std::fs::write(
             &path,
@@ -24438,6 +24504,15 @@ MEMORY.md:1-2|note=[ctx]
         );
         assert_eq!(
             meta_for("call_shell_array"),
+            Some(serde_json::json!({
+                "codexExternalSession": {
+                    "childSessionId": child_id,
+                    "origin": "exec"
+                }
+            }))
+        );
+        assert_eq!(
+            meta_for("call_code_mode"),
             Some(serde_json::json!({
                 "codexExternalSession": {
                     "childSessionId": child_id,
