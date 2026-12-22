@@ -14113,6 +14113,7 @@ fn codeg_submit_auto_allow_option(req: &RequestPermissionRequest, given: bool) -
 const CODEG_READ_ONLY_TOOLS: &[&str] = &[
     "get_session_info",
     "list_sessions",
+    "get_agent_options",
     "project_list",
     "item_list",
     "item_read",
@@ -16720,6 +16721,13 @@ fn order_preferred_config_values<'a>(
 /// model list can hang off — goose's `provider` (#1504): anything but the mode
 /// and thought-level selectors, which never decide which models are offered.
 /// The frontend's `buildOptionRows` puts the same rows ahead of the model.
+pub(crate) fn option_info_scopes_model_list(option: &SessionConfigOptionInfo) -> bool {
+    let is_model =
+        option.category.as_deref() == Some("model") || option.id == MODEL_CONFIG_OPTION_ID;
+    let is_mode = option.category.as_deref() == Some("mode") || option.id == "mode";
+    !is_model && !is_mode && option.category.as_deref() != Some("thought_level")
+}
+
 fn option_scopes_model_list(option: &SessionConfigOption) -> bool {
     !is_model_config_option(option)
         && !is_mode_config_option(option)

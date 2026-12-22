@@ -4812,6 +4812,9 @@
       "codegMcpTool": {
         "getSessionInfo": "读取会话 {session}",
         "getSessionInfoNoId": "读取会话",
+        "getAgentOptions": "查看智能体选项：{agent}",
+        "getAgentOptionsWithModel": "查看智能体选项：{agent} · {model}",
+        "getAgentOptionsNoAgent": "查看智能体选项",
         "openSessionTarget": "打开会话 {session}",
         "listSessions": "正在查看会话列表",
         "listSessionsWithFilter": "正在查看会话列表（{filter}）",

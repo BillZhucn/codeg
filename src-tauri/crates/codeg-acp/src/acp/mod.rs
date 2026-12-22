@@ -1,6 +1,7 @@
 pub use codeg_history::acp::agent_mentions;
 pub use codeg_history::acp::air_contract;
 pub use codeg_core::acp::agent_family;
+pub mod agent_options_tool;
 pub mod agent_process;
 pub mod agent_session;
 pub mod antigravity_gateway;
@@ -86,6 +87,7 @@ pub mod selection;
 pub use codeg_history::acp::service_error;
 pub mod session_info;
 pub mod session_messaging;
+pub mod session_options;
 pub mod session_title;
 pub mod session_state;
 pub mod stderr_tail;

@@ -4812,6 +4812,9 @@
       "codegMcpTool": {
         "getSessionInfo": "Lendo a sessão {session}",
         "getSessionInfoNoId": "Lendo uma sessão",
+        "getAgentOptions": "Verificando opções de {agent}",
+        "getAgentOptionsWithModel": "Verificando opções de {agent} · {model}",
+        "getAgentOptionsNoAgent": "Verificando opções do agente",
         "openSessionTarget": "Abrir sessão {session}",
         "listSessions": "Listando sessões",
         "listSessionsWithFilter": "Listando sessões ({filter})",

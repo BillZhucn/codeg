@@ -1123,3 +1123,42 @@ describe("resolveDelegationStatus and a later check", () => {
     ).toBe("waiting")
   })
 })
+
+describe("per-call session option overrides on delegation cards", () => {
+  it("parses requested options from input and applied_options from output", () => {
+    const input = parseInput(
+      JSON.stringify({
+        agent_type: "codex",
+        task: "review diff",
+        model: "gpt-5.4",
+        effort: "high",
+        mode: "plan",
+      })
+    )
+    expect(input.model).toBe("gpt-5.4")
+    expect(input.effort).toBe("high")
+    expect(input.mode).toBe("plan")
+
+    const output = parseToolOutput(
+      JSON.stringify({
+        content: [{ type: "text", text: "Delegation successful. task_id=t1." }],
+        isError: false,
+        structuredContent: {
+          status: "running",
+          task_id: "t1",
+          child_conversation_id: 7,
+          applied_options: {
+            model: "gpt-5.5",
+            effort: "xhigh",
+            mode: "plan",
+          },
+        },
+      })
+    )
+    expect(output?.appliedOptions).toEqual({
+      model: "gpt-5.5",
+      effort: "xhigh",
+      mode: "plan",
+    })
+  })
+})

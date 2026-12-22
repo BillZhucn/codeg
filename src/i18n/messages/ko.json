@@ -4812,6 +4812,9 @@
       "codegMcpTool": {
         "getSessionInfo": "세션 {session} 읽는 중",
         "getSessionInfoNoId": "세션 읽는 중",
+        "getAgentOptions": "{agent} 옵션 확인 중",
+        "getAgentOptionsWithModel": "{agent} · {model} 옵션 확인 중",
+        "getAgentOptionsNoAgent": "에이전트 옵션 확인 중",
         "openSessionTarget": "세션 {session} 열기",
         "listSessions": "세션 목록 조회",
         "listSessionsWithFilter": "세션 목록 조회 ({filter})",

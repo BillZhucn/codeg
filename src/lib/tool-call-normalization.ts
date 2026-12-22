@@ -149,6 +149,7 @@ const EXACT_TOOL_NAME_ALIASES: Record<string, string> = {
   // generic "task" tool and strand them on the generic tool shell. The suffix
   // rules in `normalizeToolName` cover the `mcp__<server>__…` forms.
   get_session_info: "get_session_info",
+  get_agent_options: "get_agent_options",
   list_sessions: "list_sessions",
   send_session_message: "send_session_message",
   task_progress: "task_progress",
@@ -718,6 +719,7 @@ function normalizeUncached(toolName: string): string {
   // codeg-mcp workbench companions — same host-prefix story as the delegation
   // tools above (`mcp__<server>__get_session_info`, `<server>/task_progress`, …).
   if (/[^a-z0-9]get_session_info$/.test(canonical)) return "get_session_info"
+  if (/[^a-z0-9]get_agent_options$/.test(canonical)) return "get_agent_options"
   if (/[^a-z0-9]list_sessions$/.test(canonical)) return "list_sessions"
   if (/[^a-z0-9]send_session_message$/.test(canonical))
     return "send_session_message"
@@ -764,6 +766,7 @@ const DELEGATION_COMPANION_TOOLS: ReadonlySet<string> = new Set([
   "cancel_delegation",
   "resume_delegation",
   "steer_delegation",
+  "get_agent_options",
   "list_sessions",
   "send_session_message",
 ])

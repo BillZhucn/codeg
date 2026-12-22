@@ -127,6 +127,8 @@ pub struct SendSessionMessageOutcome {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_options: Option<crate::acp::session_options::AppliedSessionOptions>,
 }
 
 impl SendSessionMessageOutcome {
@@ -148,6 +150,7 @@ impl SendSessionMessageOutcome {
             max_hops: Some(max_hops),
             error_code: None,
             message: None,
+            applied_options: None,
         }
     }
 
@@ -166,6 +169,17 @@ impl SendSessionMessageOutcome {
             max_hops: None,
             error_code: Some(error_code.into()),
             message: Some(message.into()),
+            applied_options: None,
         }
+    }
+
+    pub fn with_applied_options(
+        mut self,
+        applied: crate::acp::session_options::AppliedSessionOptions,
+    ) -> Self {
+        if !applied.is_empty() {
+            self.applied_options = Some(applied);
+        }
+        self
     }
 }

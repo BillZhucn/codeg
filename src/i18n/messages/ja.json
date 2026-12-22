@@ -4812,6 +4812,9 @@
       "codegMcpTool": {
         "getSessionInfo": "セッション {session} を読み取り中",
         "getSessionInfoNoId": "セッションを読み取り中",
+        "getAgentOptions": "{agent} のオプションを確認中",
+        "getAgentOptionsWithModel": "{agent} · {model} のオプションを確認中",
+        "getAgentOptionsNoAgent": "エージェントのオプションを確認中",
         "openSessionTarget": "セッション {session} を開く",
         "listSessions": "セッション一覧を取得",
         "listSessionsWithFilter": "セッション一覧を取得 ({filter})",
