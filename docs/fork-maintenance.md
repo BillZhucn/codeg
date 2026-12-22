@@ -131,6 +131,10 @@
 
 ## 8. Fork 定制模块速查表
 
+- **本机 HTML 预览**：在「设置 → 内置浏览器 → HTML 可信目录」添加生成报告的专用目录，确认解析后的真实路径。仅本机内置预览默认运行该目录及子目录的脚本。脚本不能联网，文件读取限于工作区和可信目录的交集。关闭某份文件的脚本后，本次会话保留该选择。移除目录时，如果仍有上级目录被信任，子目录仍在其范围内。
+  - `src-tauri/src/browser/doc_guest/{trust,watch}.rs` 管理本机数据目录下的 `html-preview-trust.json` 和文件变更监听。连续写入合并 180 毫秒后刷新，单文档最多监听 128 个目录和 4096 个文件。监听无法启动时沿用文件保存触发的刷新。
+  - `src/components/files/doc-guest-cache.ts` 每个窗口最多保留两个已隐藏的可信预览，30 秒后释放。切换回来时仅复用同一文件和根目录中仍指向原页面的视图。内联预览、远程文件和未信任目录不继承此授权。
+
 - **底栏多智能体额度胶囊**（`5h`/`7d` 窗口区分、Codex 订阅回退）：`src-tauri/crates/codeg-acp/src/usage_limits/`（`service.rs`、`sources/*.rs`）、`src/components/usage-limits/status-bar-summary.tsx`、`src/components/layout/status-bar.tsx`
 - **外部会话自动同步与 Codex 被动事件防虚高/自愈**：`src-tauri/src/auto_sync.rs`、`src-tauri/crates/codeg-core/src/db/service/import_service.rs`、`src-tauri/crates/codeg-core/src/db/service/conversation_service.rs`、`src-tauri/crates/codeg-core/src/git_credential.rs`、`src-tauri/crates/codeg-history/src/parsers/codex.rs`、`antigravity.rs`、`cursor.rs`、`sqlite_ro.rs`、`summary_cache.rs`
 - **会话详情「子智能体」统一分区与 Antigravity `run_workflow` 适配**：`src/lib/session-subagents.ts`、`src/components/layout/session-details-insights.tsx`、`src-tauri/crates/codeg-history/src/parsers/antigravity.rs`

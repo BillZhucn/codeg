@@ -42,6 +42,11 @@
 //!
 //! A grant lives for the session: switching files and coming back keeps the
 //! mode the user chose (and the approval time it was chosen at).
+//! A user-selected trusted directory instead approves future edits within
+//! its canonical boundary. The document CSP and host isolation still apply.
+
+mod trust;
+mod watch;
 
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
@@ -242,6 +247,8 @@ pub struct DocReset {
 pub struct DocGuestState {
     pub tab_id: String,
     pub mode: DocMode,
+    pub trusted: bool,
+    pub live_reload: bool,
     /// Absolute directory every request is confined to.
     pub root: String,
     /// Absolute path of the document.
@@ -265,6 +272,9 @@ struct Approval {
 }
 
 struct GrantInner {
+    trusted: bool,
+    retired: bool,
+    watches: HashMap<String, watch::LiveReload>,
     /// `None` = safe mode.
     approval: Option<Approval>,
     reset: Option<DocReset>,
@@ -322,6 +332,9 @@ impl DocGrant {
             entry,
             entry_rel,
             inner: Mutex::new(GrantInner {
+                trusted: false,
+                retired: false,
+                watches: HashMap::new(),
                 approval: None,
                 reset: None,
             }),
@@ -357,6 +370,9 @@ impl DocGrant {
     /// served before it counts — and either way a pending reset is done with.
     pub fn set_mode(&self, mode: DocMode) {
         let mut inner = self.lock();
+        if inner.retired {
+            return;
+        }
         inner.reset = None;
         inner.approval = match mode {
             DocMode::Safe => None,
@@ -395,6 +411,8 @@ impl DocGrant {
         let inner = self.lock();
         DocGuestState {
             tab_id: tab_id.to_string(),
+            trusted: inner.trusted,
+            live_reload: inner.watches.contains_key(tab_id),
             mode: if inner.approval.is_some() {
                 DocMode::Dynamic
             } else {
@@ -409,7 +427,7 @@ impl DocGrant {
 
     /// Answer one request from the guest. Never fails: every outcome is a
     /// response, and `reset` says when this request ended dynamic mode.
-    pub fn serve(&self, request: &Request<Vec<u8>>) -> Served {
+    pub fn serve(&self, tab_id: &str, request: &Request<Vec<u8>>) -> Served {
         let mode = self.mode();
         if !self.owns_request(request.uri()) {
             return Served::error(
@@ -418,15 +436,37 @@ impl DocGrant {
                 DocMode::Safe,
             );
         }
-        let Some(rel) = request_rel_path(request.uri()) else {
+        let Some(mut rel) = request_rel_path(request.uri()) else {
             return Served::error(StatusCode::BAD_REQUEST, "not a document path", mode);
         };
-        let (canonical, rel, links_changed, mut file, metadata) = match self.open_confined(&rel) {
+        let (canonical, links_changed, mut file, metadata) = match self.open_confined(&mut rel) {
             Ok(opened) => opened,
             Err(status) => {
-                return Served::error(status, status.canonical_reason().unwrap_or("error"), mode)
+                if status == StatusCode::NOT_FOUND {
+                    if let Some(watch) = self.lock().watches.get_mut(tab_id) {
+                        watch.track_request(&self.root, &rel);
+                    }
+                }
+                return Served::error(status, status.canonical_reason().unwrap_or("error"), mode);
             }
         };
+        if let Some(watch) = self.lock().watches.get_mut(tab_id) {
+            // A fetch of the report source is not a new page.
+            if rel == self.entry_rel && request.headers().get("sec-fetch-dest")
+                .is_none_or(|dest| dest == "document")
+            {
+                if let Err(err) = watch.begin_page() {
+                    tracing::warn!("[browser] cannot reattach HTML preview watch: {err}");
+                }
+            }
+            // Register before reading, including the target of an in-root link.
+            if links_changed.is_some() {
+                watch.track_request(&self.root, &rel);
+            }
+            if let Err(err) = watch.track(&canonical) {
+                tracing::warn!("[browser] cannot watch HTML resource: {err}");
+            }
+        }
         if metadata.len() > MAX_BODY_BYTES {
             return Served::error(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -502,21 +542,26 @@ impl DocGrant {
     /// for a link after the check is refused rather than followed. Also
     /// returns the newest change time of any symlink the REQUESTED path goes
     /// through (a leaf or a directory link), which the approval check needs:
-    /// retargeting a link is a change of what the path names.
-    #[allow(clippy::type_complexity)]
+    /// retargeting a link is a change of what the path names. Expand the
+    /// directory index in place, even on a miss, so the watcher can observe
+    /// a generator writing index.html into an already existing directory.
     fn open_confined(
         &self,
-        rel: &Path,
-    ) -> Result<(PathBuf, PathBuf, Option<SystemTime>, File, Metadata), StatusCode> {
-        let mut rel = rel.to_path_buf();
+        rel: &mut PathBuf,
+    ) -> Result<(PathBuf, Option<SystemTime>, File, Metadata), StatusCode> {
         let mut canonical =
-            std::fs::canonicalize(self.root.join(&rel)).map_err(|_| StatusCode::NOT_FOUND)?;
+            std::fs::canonicalize(self.root.join(rel.as_path())).map_err(|_| StatusCode::NOT_FOUND)?;
         if canonical.is_dir() {
             rel.push("index.html");
             canonical = std::fs::canonicalize(canonical.join("index.html"))
                 .map_err(|_| StatusCode::NOT_FOUND)?;
         }
-        if !crate::commands::folders::is_within_workspace(&self.root, &canonical) {
+        // A user-approved workspace link outside this directory is not
+        // permission to run the linked file as trusted script.
+        if !canonical.starts_with(&self.root)
+            && (self.lock().trusted
+                || !crate::commands::folders::is_within_workspace(&self.root, &canonical))
+        {
             return Err(StatusCode::FORBIDDEN);
         }
         // Every symlink on the way — lexical components and the links their
@@ -524,13 +569,13 @@ impl DocGrant {
         // cannot be walked (a component gone, a loop) is refused, never
         // served on the strength of the canonicalization alone.
         let (walked, links_changed) =
-            walk_links(&self.root, &rel).map_err(|_| StatusCode::NOT_FOUND)?;
+            walk_links(&self.root, rel).map_err(|_| StatusCode::NOT_FOUND)?;
         let file = open_beneath(&canonical).map_err(|_| StatusCode::NOT_FOUND)?;
         let metadata = file.metadata().map_err(|_| StatusCode::NOT_FOUND)?;
         if !metadata.is_file() || !same_file(&walked, &metadata) {
             return Err(StatusCode::NOT_FOUND);
         }
-        Ok((canonical, rel, links_changed, file, metadata))
+        Ok((canonical, links_changed, file, metadata))
     }
 
     /// Decide the mode a file is served under, and in dynamic mode check
@@ -550,6 +595,9 @@ impl DocGrant {
         bytes: &[u8],
     ) -> Result<DocMode, DocReset> {
         let mut inner = self.lock();
+        if inner.trusted && inner.approval.is_some() {
+            return Ok(DocMode::Dynamic);
+        }
         let Some(approval) = inner.approval.as_mut() else {
             // Safe mode — including a request that started while scripts
             // were on and finds them off: it answers under the safe policy.
@@ -657,6 +705,16 @@ const MAX_LINK_HOPS: usize = 40;
 /// is no reason to distrust the document). Any component that cannot be
 /// read is an error: the caller refuses rather than serves.
 fn walk_links(root: &Path, rel: &Path) -> std::io::Result<(PathBuf, Option<SystemTime>)> {
+    walk_links_observing(root, rel, |_| {})
+}
+
+/// Report links themselves (including chains) and the first missing path
+/// to a live preview. A generator can replace any of them independently.
+fn walk_links_observing(
+    root: &Path,
+    rel: &Path,
+    mut observe: impl FnMut(&Path),
+) -> std::io::Result<(PathBuf, Option<SystemTime>)> {
     use std::collections::VecDeque;
     use std::ffi::OsString;
     use std::path::Component;
@@ -677,11 +735,16 @@ fn walk_links(root: &Path, rel: &Path) -> std::io::Result<(PathBuf, Option<Syste
             continue;
         }
         let candidate = current.join(&component);
-        let metadata = std::fs::symlink_metadata(&candidate)?;
+        let metadata = std::fs::symlink_metadata(&candidate).inspect_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                observe(&candidate);
+            }
+        })?;
         if !metadata.file_type().is_symlink() {
             current = candidate;
             continue;
         }
+        observe(&candidate);
         hops += 1;
         if hops > MAX_LINK_HOPS {
             return Err(std::io::Error::other("too many symbolic links"));
@@ -920,6 +983,7 @@ pub fn content_type(path: &Path) -> &'static str {
 /// the user chose — with the approval time it was chosen at — must not be.
 #[derive(Default)]
 pub struct DocGuests {
+    trust: Mutex<trust::TrustedDirs>,
     grants: Mutex<HashMap<(PathBuf, PathBuf), Arc<DocGrant>>>,
     by_tab: Mutex<HashMap<String, Arc<DocGrant>>>,
 }
@@ -927,11 +991,21 @@ pub struct DocGuests {
 impl DocGuests {
     /// The grant for a document, created on first sight.
     pub fn grant_for(&self, root: PathBuf, entry: PathBuf) -> Result<Arc<DocGrant>, String> {
+        let trust = self.trust.lock().unwrap_or_else(|p| p.into_inner());
+        let scope = trust.scope(&entry);
+        let root = match scope {
+            Some(dir) if dir.starts_with(&root) => dir.to_path_buf(),
+            _ => root,
+        };
         let mut grants = self.grants.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(grant) = grants.get(&(root.clone(), entry.clone())) {
             return Ok(grant.clone());
         }
         let grant = Arc::new(DocGrant::new(root.clone(), entry.clone())?);
+        if scope.is_some() {
+            grant.lock().trusted = true;
+            grant.set_mode(DocMode::Dynamic);
+        }
         grants.insert((root, entry), grant.clone());
         Ok(grant)
     }
@@ -944,10 +1018,10 @@ impl DocGuests {
     }
 
     pub fn unbind(&self, tab_id: &str) {
-        self.by_tab
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(tab_id);
+        let mut tabs = self.by_tab.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(grant) = tabs.remove(tab_id) {
+            grant.lock().watches.remove(tab_id);
+        }
     }
 
     pub fn for_tab(&self, tab_id: &str) -> Option<Arc<DocGrant>> {
@@ -989,12 +1063,12 @@ mod tests {
 
     /// A request the way a guest makes it: to its OWN host, which is the
     /// only one its grant answers.
-    fn get(grant: &DocGrant, path: &str) -> Served {
+    pub(super) fn get(grant: &DocGrant, path: &str) -> Served {
         let request = Request::builder()
             .uri(format!("{DOC_SCHEME}://{}{path}", grant.host()))
             .body(Vec::new())
             .unwrap();
-        grant.serve(&request)
+        grant.serve("t", &request)
     }
 
     fn grant_in(dir: &Path) -> DocGrant {
@@ -1012,6 +1086,17 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn missing_directory_index_keeps_the_expanded_watch_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let grant = grant_in(dir.path());
+        let mut rel = PathBuf::from("img");
+        assert_eq!(grant.open_confined(&mut rel).unwrap_err(), StatusCode::NOT_FOUND);
+        assert_eq!(rel, Path::new("img/index.html"));
+        write(grant.root(), "img/index.html", b"ready");
+        assert_eq!(get(&grant, "/img/").response.body().as_slice(), b"ready");
     }
 
     #[test]
@@ -1270,7 +1355,7 @@ mod tests {
             .header(header::RANGE, "bytes=10-19")
             .body(Vec::new())
             .unwrap();
-        let served = grant.serve(&request);
+        let served = grant.serve("t", &request);
         assert_eq!(served.response.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(served.response.headers()[header::CONTENT_RANGE], "bytes 10-19/100");
         assert_eq!(served.response.body().len(), 10);
@@ -1311,7 +1396,7 @@ mod tests {
                 .uri(format!("{DOC_SCHEME}://{host}/index.html"))
                 .body(Vec::new())
                 .unwrap();
-            let served = mine.serve(&request);
+            let served = mine.serve("t", &request);
             assert_eq!(served.response.status(), StatusCode::FORBIDDEN, "{host}");
             assert!(csp(&served).contains("script-src 'none'"), "{host}");
         }
@@ -1324,7 +1409,7 @@ mod tests {
             .body(Vec::new())
             .unwrap();
         assert_eq!(
-            mine.serve(&rootless).response.status(),
+            mine.serve("t", &rootless).response.status(),
             StatusCode::FORBIDDEN
         );
         // The mapped spelling of its OWN host is its own: wry reverts it
@@ -1334,7 +1419,7 @@ mod tests {
             .uri(format!("{DOC_SCHEME}://{}/index.html", mapped_host(mine.host())))
             .body(Vec::new())
             .unwrap();
-        assert_eq!(mine.serve(&mapped).response.status(), StatusCode::OK);
+        assert_eq!(mine.serve("t", &mapped).response.status(), StatusCode::OK);
     }
 
     #[test]

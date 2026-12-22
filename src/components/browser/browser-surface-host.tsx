@@ -36,7 +36,6 @@ import {
   markBrowserHostShowing,
   markBrowserTabHidden,
   markBrowserTabShown,
-  releaseBrowserTab,
   runSurfaceOp,
   setBrowserTabState,
   settleBrowserCreate,
@@ -159,11 +158,9 @@ export interface NativeSurfaceHostProps {
    *  life of the mount (memoize it): a new identity only re-syncs, never
    *  re-creates. */
   create: (bounds: Bounds, zoom: number | null) => Promise<BrowserTabState>
-  /** Tear the surface down when this host unmounts. A browser tab's surface
-   *  belongs to its tab record and merely hides (the record outlives every
-   *  host); a document guest belongs to the preview on screen and goes with
-   *  it — the document comes back the same from disk. */
-  destroyOnUnmount?: boolean
+  /** When supplied, the owner hides or closes the surface on detach.
+   *  Keep stable for the lifetime of the surface. */
+  onDetach?: (storeKey: string) => void
   /** Force-hide (e.g. while a DOM error page replaces the page). */
   hidden?: boolean
   className?: string
@@ -201,7 +198,7 @@ export function NativeSurfaceHost({
   backendId,
   storeKey,
   create,
-  destroyOnUnmount = false,
+  onDetach,
   hidden = false,
   className,
   showCreateError = true,
@@ -542,8 +539,7 @@ export function NativeSurfaceHost({
   // the pane, the drawer closed, the panel went away). A browser tab's
   // surface hides, never dies — the record owns it, and the store keeps the
   // timestamps so the optional background unload knows how long a page has
-  // been off screen. A document guest is torn down: it is the preview's, and
-  // the preview is gone.
+  // been off screen. Document previews manage their own idle surfaces.
   useEffect(() => {
     markBrowserTabShown(storeKey)
     return () => {
@@ -553,15 +549,15 @@ export function NativeSurfaceHost({
       lastVisibleRef.current = null
       hideSeqRef.current += 1
       markBrowserTabHidden(storeKey)
-      if (destroyOnUnmount) {
-        releaseBrowserTab(storeKey)
+      if (onDetach) {
+        onDetach(storeKey)
       } else if (browserHostsShowing(storeKey) === 0) {
         // Hidden only once no host shows the tab: another one still showing
         // it (the side panel and a pane at once) keeps it where it is.
         void browserSetVisible(backendId, false, false).catch(() => {})
       }
     }
-  }, [backendId, destroyOnUnmount, storeKey])
+  }, [backendId, onDetach, storeKey])
 
   // Reaching for a page a notice is sitting on: a press or a wheel event only
   // reaches this element while the native view is hidden, so while THAT is
