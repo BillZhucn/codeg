@@ -44,7 +44,7 @@ export function HarnessPageTitle() {
               own 10px after it. */}
           <span
             aria-hidden="true"
-            className="ms-2.5 h-4 w-px shrink-0 bg-border"
+            className="pointer-events-none ms-2.5 h-4 w-px shrink-0 bg-border"
           />
           <HarnessSectionNav />
         </>

@@ -13,6 +13,7 @@ import {
   resetSessionFileTabsStore,
   useSessionFileTabsStore,
 } from "@/stores/session-file-tabs-store"
+import { isWindowDragPress } from "@/lib/window-drag-region"
 
 const mocks = vi.hoisted(() => ({
   openBrowserTab: vi.fn(() => "browser:new"),
@@ -908,5 +909,28 @@ describe("FileWorkspaceTabBar — session groups & quick close", () => {
     expect(mocks.closeFileTabsByIds).toHaveBeenCalledWith([tab1.id, tab2.id], {
       allScopes: true,
     })
+  })
+
+  it("keeps FileWorkspaceTabBar trailing wrapper draggable while tab buttons stay clickable", () => {
+    mocks.fileTabs = [fileTab("/repo/a.ts")]
+    mocks.activeFileTabId = mocks.fileTabs[0].id
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <FileWorkspaceTabBar />
+      </NextIntlClientProvider>
+    )
+    const closeAllBtn = screen.getByTestId("file-tabs-close-all")
+    const trailingWrapper = closeAllBtn.parentElement as HTMLElement
+    const tabEl = screen.getByRole("tab")
+    const pathOf = (el: Element): EventTarget[] => {
+      const path: EventTarget[] = []
+      for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+        path.push(cur)
+      }
+      return path
+    }
+    expect(isWindowDragPress(pathOf(trailingWrapper))).toBe(true)
+    expect(isWindowDragPress(pathOf(closeAllBtn))).toBe(false)
+    expect(isWindowDragPress(pathOf(tabEl))).toBe(false)
   })
 })

@@ -76,22 +76,16 @@ export function AppTitleBar({
       <div data-tauri-drag-region className="absolute inset-0" />
 
       <div
-        data-tauri-drag-region
+        data-tauri-drag-region="deep"
         className={cn(
           "relative z-10 flex h-full items-center",
           rowPadding,
           rowClassName
         )}
       >
-        <div
-          data-tauri-drag-region
-          className="flex h-full min-w-0 flex-1 items-center"
-        >
-          {left}
-        </div>
+        <div className="flex h-full min-w-0 flex-1 items-center">{left}</div>
         {right || showsInPlaceClose ? (
           <div
-            data-tauri-drag-region
             className={cn(
               "ml-auto flex h-full shrink-0 items-center gap-1",
               usesRightControls && "mr-4"

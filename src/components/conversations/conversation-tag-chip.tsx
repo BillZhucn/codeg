@@ -81,7 +81,10 @@ export const ConversationBranchChip = memo(function ConversationBranchChip({
     >
       <GitBranch
         aria-hidden
-        className={cn("shrink-0", size === "xs" ? "size-2.5" : "size-3")}
+        className={cn(
+          "pointer-events-none shrink-0",
+          size === "xs" ? "size-2.5" : "size-3"
+        )}
       />
       <span className="sr-only">{label}</span>
       <span aria-hidden dir="ltr" className="min-w-0 truncate">

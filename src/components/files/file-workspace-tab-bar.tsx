@@ -710,7 +710,7 @@ export function FileWorkspaceTabBar() {
           this wrapper, and a full-width border-bottom would show through under
           that foot. */}
       <div
-        data-tauri-drag-region
+        data-tauri-drag-region="deep"
         data-adjacent-active={lastTabActive ? "after" : undefined}
         className="relative flex h-full flex-1 items-stretch ws-strip-line"
       >

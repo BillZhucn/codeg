@@ -129,7 +129,7 @@ export function CanvasPageTitle() {
       trail={
         <>
           <ChevronRight
-            className="size-3 shrink-0 text-muted-foreground/50"
+            className="pointer-events-none size-3 shrink-0 text-muted-foreground/50"
             aria-hidden="true"
           />
           <BoardTitleMenu summary={summary} />

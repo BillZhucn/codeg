@@ -5,6 +5,7 @@ import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import type { AuxPanelTab } from "@/lib/aux-panel-tab-order"
+import { isWindowDragPress } from "@/lib/window-drag-region"
 
 // jsdom has no layout, so Motion can never decide that a dragged tab crossed
 // its neighbour. The fake keeps the wiring that matters here — the order the
@@ -1035,5 +1036,20 @@ describe("AuxPanel", () => {
       renderPanel()
       expect(railTabs()).toEqual(BUILT_IN)
     })
+  })
+
+  it("keeps the desktop AuxPanel header title and filler draggable", () => {
+    renderPanel()
+    const heading = screen.getByRole("heading", { level: 2 })
+    const header = heading.parentElement as HTMLElement
+    const pathOf = (el: Element): EventTarget[] => {
+      const path: EventTarget[] = []
+      for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+        path.push(cur)
+      }
+      return path
+    }
+    expect(isWindowDragPress(pathOf(header))).toBe(true)
+    expect(isWindowDragPress(pathOf(heading))).toBe(true)
   })
 })

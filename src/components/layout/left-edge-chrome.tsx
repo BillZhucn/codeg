@@ -48,7 +48,7 @@ export function LeftEdgeChrome() {
 
   return (
     <div
-      data-tauri-drag-region
+      data-tauri-drag-region="deep"
       className="flex h-full items-center"
       style={{ width: leftChromeReserve(showMacInset, zoomLevel) }}
     >
@@ -59,10 +59,7 @@ export function LeftEdgeChrome() {
           style={{ width: MAC_TRAFFIC_LIGHT_INSET }}
         />
       )}
-      <div
-        data-tauri-drag-region
-        className="flex h-full items-center gap-1 pl-3"
-      >
+      <div className="flex h-full items-center gap-1 pl-3">
         <Button
           variant="ghost"
           size="icon"
