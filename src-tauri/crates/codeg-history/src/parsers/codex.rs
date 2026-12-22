@@ -3867,6 +3867,81 @@ fn code_mode_shell_command_line(call: &CodeModeCall) -> Option<String> {
     (!trimmed.starts_with('{') && !trimmed.starts_with('[')).then(|| trimmed.to_string())
 }
 
+fn collect_shell_codex_external_links(
+    messages: &[UnifiedMessage],
+    call_id_commands: &HashMap<String, String>,
+    poll_origins: &HashMap<String, String>,
+    out: &mut HashMap<String, Vec<super::codex_external_link::CodexExternalSessionRef>>,
+) {
+    let mut commands: HashMap<&str, String> = HashMap::new();
+    for msg in messages {
+        for block in &msg.content {
+            if let ContentBlock::ToolUse {
+                tool_use_id: Some(id),
+                tool_name,
+                input_preview: Some(inp),
+                ..
+            } = block
+            {
+                if !matches!(
+                    tool_name.as_str(),
+                    "exec_command" | "shell" | "shell_command"
+                ) {
+                    continue;
+                }
+                if let Some(cmd) = call_id_commands.get(id) {
+                    commands.insert(id.as_str(), cmd.clone());
+                    continue;
+                }
+                let trimmed = inp.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let cmd = if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    extract_codex_command_field(&parsed)
+                } else {
+                    (!trimmed.starts_with('{') && !trimmed.starts_with('['))
+                        .then(|| trimmed.to_string())
+                };
+                if let Some(cmd) = cmd {
+                    commands.insert(id.as_str(), cmd);
+                }
+            }
+        }
+    }
+    if commands.is_empty() {
+        return;
+    }
+    for msg in messages {
+        for block in &msg.content {
+            if let ContentBlock::ToolResult {
+                tool_use_id: Some(id),
+                output_preview: Some(text),
+                ..
+            } = block
+            {
+                let target = poll_origins
+                    .get(id)
+                    .map(String::as_str)
+                    .unwrap_or(id.as_str());
+                let Some(command) = commands.get(target) else {
+                    continue;
+                };
+                let links =
+                    super::codex_external_link::extract_codex_external_sessions_for_shell_command(
+                        command, text,
+                    );
+                if !links.is_empty() {
+                    super::codex_external_link::merge_codex_external_refs(
+                        out.entry(target.to_string()).or_default(),
+                        links,
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn stamp_recovered_code_mode_codex_link(
     meta: &mut Option<serde_json::Value>,
     call: &CodeModeCall,
@@ -8768,6 +8843,12 @@ impl CodexParser {
             &task_start_markers
         };
         fold_shell_session_polls(&mut messages, &poll_origins);
+        collect_shell_codex_external_links(
+            &messages,
+            &call_id_commands,
+            &poll_origins,
+            &mut codex_external_links,
+        );
         // Drops the messages that were only a heartbeat block, so it runs
         // ahead of the merge below; after the promotion and dedupe passes,
         // which compare the raw text of a record's twins.
@@ -24470,6 +24551,50 @@ MEMORY.md:1-2|note=[ctx]
                     ]
                 }
             }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:10Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "call_cm_start",
+                    "input": "text(await tools.exec_command({cmd: \"codex exec audit\"}));\n"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:11Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_cm_start",
+                    "output": [
+                        {"type": "input_text", "text": "Script completed\nWall time 0.2 seconds\nOutput:\n"},
+                        {"type": "input_text", "text": "Chunk ID: 1a\nWall time: 0.2 seconds\nProcess running with session ID 42\nOutput:\nstarting…"}
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:12Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "call_cm_poll",
+                    "input": "text(await tools.write_stdin({session_id: 42, chars: \"\"}));\n"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:13Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_cm_poll",
+                    "output": [
+                        {"type": "input_text", "text": "Script completed\nWall time 0.5 seconds\nOutput:\n"},
+                        {"type": "input_text", "text": format!("Chunk ID: 1b\nWall time: 0.5 seconds\nOutput:\n{pad}\nsession id: {child_id}\n")}
+                    ]
+                }
+            }),
         ];
         std::fs::write(
             &path,
@@ -24513,6 +24638,15 @@ MEMORY.md:1-2|note=[ctx]
         );
         assert_eq!(
             meta_for("call_code_mode"),
+            Some(serde_json::json!({
+                "codexExternalSession": {
+                    "childSessionId": child_id,
+                    "origin": "exec"
+                }
+            }))
+        );
+        assert_eq!(
+            meta_for("call_cm_start"),
             Some(serde_json::json!({
                 "codexExternalSession": {
                     "childSessionId": child_id,
