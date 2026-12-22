@@ -436,10 +436,10 @@ impl DocGrant {
                 DocMode::Safe,
             );
         }
-        let Some(rel) = request_rel_path(request.uri()) else {
+        let Some(mut rel) = request_rel_path(request.uri()) else {
             return Served::error(StatusCode::BAD_REQUEST, "not a document path", mode);
         };
-        let (canonical, rel, links_changed, mut file, metadata) = match self.open_confined(&rel) {
+        let (canonical, links_changed, mut file, metadata) = match self.open_confined(&mut rel) {
             Ok(opened) => opened,
             Err(status) => {
                 if status == StatusCode::NOT_FOUND {
@@ -534,15 +534,15 @@ impl DocGrant {
     /// for a link after the check is refused rather than followed. Also
     /// returns the newest change time of any symlink the REQUESTED path goes
     /// through (a leaf or a directory link), which the approval check needs:
-    /// retargeting a link is a change of what the path names.
-    #[allow(clippy::type_complexity)]
+    /// retargeting a link is a change of what the path names. Expand the
+    /// directory index in place, even on a miss, so the watcher can observe
+    /// a generator writing index.html into an already existing directory.
     fn open_confined(
         &self,
-        rel: &Path,
-    ) -> Result<(PathBuf, PathBuf, Option<SystemTime>, File, Metadata), StatusCode> {
-        let mut rel = rel.to_path_buf();
+        rel: &mut PathBuf,
+    ) -> Result<(PathBuf, Option<SystemTime>, File, Metadata), StatusCode> {
         let mut canonical =
-            std::fs::canonicalize(self.root.join(&rel)).map_err(|_| StatusCode::NOT_FOUND)?;
+            std::fs::canonicalize(self.root.join(rel.as_path())).map_err(|_| StatusCode::NOT_FOUND)?;
         if canonical.is_dir() {
             rel.push("index.html");
             canonical = std::fs::canonicalize(canonical.join("index.html"))
@@ -561,13 +561,13 @@ impl DocGrant {
         // cannot be walked (a component gone, a loop) is refused, never
         // served on the strength of the canonicalization alone.
         let (walked, links_changed) =
-            walk_links(&self.root, &rel).map_err(|_| StatusCode::NOT_FOUND)?;
+            walk_links(&self.root, rel).map_err(|_| StatusCode::NOT_FOUND)?;
         let file = open_beneath(&canonical).map_err(|_| StatusCode::NOT_FOUND)?;
         let metadata = file.metadata().map_err(|_| StatusCode::NOT_FOUND)?;
         if !metadata.is_file() || !same_file(&walked, &metadata) {
             return Err(StatusCode::NOT_FOUND);
         }
-        Ok((canonical, rel, links_changed, file, metadata))
+        Ok((canonical, links_changed, file, metadata))
     }
 
     /// Decide the mode a file is served under, and in dynamic mode check
@@ -1065,6 +1065,17 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn missing_directory_index_keeps_the_expanded_watch_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let grant = grant_in(dir.path());
+        let mut rel = PathBuf::from("img");
+        assert_eq!(grant.open_confined(&mut rel).unwrap_err(), StatusCode::NOT_FOUND);
+        assert_eq!(rel, Path::new("img/index.html"));
+        write(grant.root(), "img/index.html", b"ready");
+        assert_eq!(get(&grant, "/img/").response.body().as_slice(), b"ready");
     }
 
     #[test]
