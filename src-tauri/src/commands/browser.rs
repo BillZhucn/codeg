@@ -594,6 +594,7 @@ pub fn doc_open_core(
         return Err(err);
     }
     guests.bind(&params.tab_id, grant.clone());
+    guests.watch_document(app, &grant);
     let mut state = state;
     match surface.install_channel() {
         Ok(true) => {}
@@ -647,19 +648,36 @@ pub fn doc_set_mode_core(
     let grant = guests
         .for_tab(tab_id)
         .ok_or_else(|| AppCommandError::not_found(format!("document guest {tab_id} not found")))?;
-    let surface = surface_of(registry, tab_id)?;
+    surface_of(registry, tab_id)?;
     grant.set_mode(mode);
-    let doc = grant.state(tab_id);
-    events::emit_doc_state(app, &doc);
-    reload_document(app, registry, tab_id, &surface, &grant.document_url())?;
-    Ok(doc)
+    apply_document_policy(app, registry, guests, &grant)?;
+    Ok(grant.state(tab_id))
+}
+
+/// A grant is shared by every preview of this document, including idle
+/// surfaces. Never leave an old page running after its permission changed.
+fn apply_document_policy(
+    app: &AppHandle,
+    registry: &BrowserRegistry,
+    guests: &DocGuests,
+    grant: &std::sync::Arc<doc_guest::DocGrant>,
+) -> Result<(), AppCommandError> {
+    for id in guests.tabs_of(grant) {
+        let Some(surface) = registry.surface(&id) else { continue };
+        events::emit_doc_state(app, &grant.state(&id));
+        if let Err(err) = reload_document(app, registry, &id, &surface, &grant.document_url()) {
+            tracing::warn!("[browser] closing document after policy reload failed: {err}");
+            close_core(app, registry, &id, None)?;
+        }
+    }
+    Ok(())
 }
 
 /// Load a document guest's page again so the policy in force travels with
 /// it. Nothing committed yet (the first load still in flight, or refused):
 /// navigate to the document instead — a reload has nothing to reload, and
 /// the general retry path would refuse a `codeg-doc:` address.
-fn reload_document(
+pub(crate) fn reload_document(
     app: &AppHandle,
     registry: &BrowserRegistry,
     tab_id: &str,
@@ -3884,6 +3902,39 @@ pub async fn browser_doc_open(
             devtools: devtools.unwrap_or(false),
         },
     )
+}
+
+#[tauri::command]
+pub async fn browser_doc_trusted_dirs(
+    guests: State<'_, DocGuests>,
+) -> Result<Vec<String>, AppCommandError> {
+    Ok(guests.trusted_dirs())
+}
+
+#[tauri::command]
+pub async fn browser_doc_resolve_dir(path: String) -> Result<String, AppCommandError> {
+    DocGuests::resolve_trust_dir(std::path::Path::new(&path))
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .map_err(AppCommandError::invalid_input)
+}
+
+#[tauri::command]
+pub async fn browser_doc_trust_dir(
+    app: AppHandle,
+    registry: State<'_, BrowserRegistry>,
+    guests: State<'_, DocGuests>,
+    path: String,
+    trusted: bool,
+) -> Result<Vec<String>, AppCommandError> {
+    let retired = guests
+        .set_trusted_dir(std::path::Path::new(&path), trusted)
+        .map_err(AppCommandError::invalid_input)?;
+    // Stop old scripts in every window (including pooled surfaces) even
+    // if the settings window closes before notifying the other windows.
+    for grant in retired {
+        apply_document_policy(&app, &registry, &guests, &grant)?;
+    }
+    Ok(guests.trusted_dirs())
 }
 
 #[tauri::command]

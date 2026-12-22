@@ -6,6 +6,9 @@ const mocks = vi.hoisted(() => ({
   browserClearData: vi.fn(),
   browserRemoveProfile: vi.fn(),
   browserCapabilitiesNow: vi.fn(),
+  call: vi.fn(),
+  openFileDialog: vi.fn(),
+  remote: { value: false },
   /** Which runtime the page thinks it is in; a box so the mock reads it at
    *  call time rather than closing over the value it had when hoisted. */
   desktop: { value: true },
@@ -17,7 +20,14 @@ vi.mock("@/lib/browser/browser-api", () => ({
   browserRemoveProfile: mocks.browserRemoveProfile,
   browserCapabilitiesNow: mocks.browserCapabilitiesNow,
 }))
-vi.mock("@/lib/platform", () => ({ isDesktop: () => mocks.desktop.value }))
+vi.mock("@/lib/platform", () => ({
+  isDesktop: () => mocks.desktop.value,
+  openFileDialog: mocks.openFileDialog,
+}))
+vi.mock("@/lib/transport", () => ({
+  getShellTransport: () => ({ call: mocks.call }),
+  isRemoteDesktopMode: () => mocks.remote.value,
+}))
 vi.mock("sonner", () => ({ toast: mocks.toast }))
 
 import { BrowserSettings } from "./browser-settings"
@@ -87,6 +97,9 @@ function capabilitiesWithoutProfiles() {
 beforeEach(() => {
   resetBrowserPrefsForTests()
   mocks.desktop.value = true
+  mocks.remote.value = false
+  mocks.call.mockReset().mockResolvedValue([])
+  mocks.openFileDialog.mockReset()
   mocks.browserClearData.mockReset()
   mocks.browserRemoveProfile.mockReset()
   mocks.browserCapabilitiesNow.mockReset()
@@ -273,6 +286,81 @@ describe("BrowserSettings", () => {
     expect(getBrowserPrefs().htmlPreviewEngine).toBe("guest")
   })
 
+  it("confirms the resolved directory and uses it for grant and removal", async () => {
+    const selected = "C:\\link"
+    const displayPath = "D:\\work\\preview"
+    const path = "\\\\?\\" + displayPath
+    mocks.openFileDialog.mockResolvedValue(selected)
+    await renderSection()
+    expect(mocks.call).toHaveBeenCalledWith("browser_doc_trusted_dirs", {})
+    const add = screen.getByRole("button", { name: "Add folder" })
+    mocks.call.mockResolvedValueOnce(path)
+    fireEvent.click(add)
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+      displayPath
+    )
+    expect(screen.queryByText(selected)).toBeNull()
+    expect(mocks.call).toHaveBeenCalledWith("browser_doc_resolve_dir", {
+      path: selected,
+    })
+    expect(mocks.openFileDialog).toHaveBeenCalledWith({
+      directory: true,
+      multiple: false,
+    })
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+    expect(mocks.call).not.toHaveBeenCalledWith(
+      "browser_doc_trust_dir",
+      expect.anything()
+    )
+    mocks.call.mockResolvedValueOnce(path).mockResolvedValue([path])
+    fireEvent.click(add)
+    fireEvent.click(await screen.findByRole("button", { name: "Trust folder" }))
+    const remove = await screen.findByRole("button", {
+      name: "Remove trust for " + displayPath,
+    })
+    expect(mocks.call).toHaveBeenCalledWith("browser_doc_trust_dir", {
+      path,
+      trusted: true,
+    })
+    expect(localStorage.getItem("codeg:doc-trust-changed")).toBeTruthy()
+    mocks.call.mockResolvedValue([])
+    fireEvent.click(remove)
+    await waitFor(() => expect(screen.queryByText(displayPath)).toBeNull())
+    expect(mocks.call).toHaveBeenCalledWith("browser_doc_trust_dir", {
+      path,
+      trusted: false,
+    })
+  })
+
+  it("does not offer trust if resolving the selected directory fails", async () => {
+    mocks.openFileDialog.mockResolvedValue("/missing")
+    await renderSection()
+    mocks.call.mockRejectedValueOnce(new Error("Missing directory"))
+    fireEvent.click(screen.getByRole("button", { name: "Add folder" }))
+    await waitFor(() => expect(mocks.toast.error).toHaveBeenCalled())
+    expect(screen.queryByRole("alertdialog")).toBeNull()
+    expect(mocks.call).not.toHaveBeenCalledWith(
+      "browser_doc_trust_dir",
+      expect.anything()
+    )
+  })
+
+  it("refreshes trust from the shell when another window changes it", async () => {
+    await renderSection()
+    mocks.call.mockResolvedValue(["/trusted"])
+    window.dispatchEvent(
+      new StorageEvent("storage", { key: "codeg:doc-trust-changed" })
+    )
+    expect(await screen.findByText("/trusted")).toBeInTheDocument()
+  })
+
+  it("does not offer local folder trust in a remote desktop window", async () => {
+    mocks.remote.value = true
+    await renderSection()
+    expect(screen.queryByText("Trusted HTML folders")).toBeNull()
+    expect(mocks.call).not.toHaveBeenCalled()
+  })
+
   it("leaves the HTML preview switch inert where no document guest exists", async () => {
     mocks.browserCapabilitiesNow.mockResolvedValue({
       ...capabilitiesWith({ url: null, applies: "live", reason: null }),
@@ -286,6 +374,7 @@ describe("BrowserSettings", () => {
     await waitFor(() =>
       expect(screen.getByLabelText("HTML file previews")).toBeDisabled()
     )
+    expect(mocks.call).not.toHaveBeenCalled()
   })
 
   it("persists the inspector switch and follows a change made elsewhere", async () => {
@@ -584,6 +673,7 @@ describe("BrowserSettings in a browser session", () => {
     expect(screen.queryByRole("combobox", { name: "Tab surface" })).toBeNull()
     expect(screen.queryByLabelText("Unload background tabs")).toBeNull()
     expect(screen.queryByLabelText("HTML file previews")).toBeNull()
+    expect(mocks.call).not.toHaveBeenCalled()
     expect(
       screen.queryByRole("combobox", { name: "Default sharing level" })
     ).toBeNull()

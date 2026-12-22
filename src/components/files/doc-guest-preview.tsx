@@ -1,6 +1,13 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import { useTranslations } from "next-intl"
 import {
   Copy,
@@ -31,8 +38,14 @@ import {
   browserReload,
 } from "@/lib/browser/browser-api"
 import { getBrowserPrefs } from "@/lib/browser/browser-prefs"
+import { subscribeDocTrust } from "@/lib/browser/doc-trust"
+import { parkGuest, takeGuest } from "./doc-guest-cache"
 import {
+  browserTabHiddenAt,
   browserWorkspaceTabId,
+  getDocGuestState,
+  hasSurfaceClaim,
+  releaseBrowserTab,
   setBrowserTabNotice,
   setDocGuestState,
   useBrowserTabNotice,
@@ -61,24 +74,7 @@ const headerBtn =
 const iconBtn =
   "flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-primary/8 disabled:opacity-50"
 
-/**
- * An HTML file shown through the document guest (see the Rust `doc_guest`
- * module): a native surface in the preview's slot, served by the backend
- * from the file's folder. Safe mode by default — no script, no connection —
- * and a per-file switch to dynamic mode, which the backend revokes on its
- * own if any served file changes afterwards.
- *
- * Deliberately NOT a browser tab: the file column, the viewer drawer and
- * the canvas card all render `HtmlPreview`, so hosting the guest inside it
- * switches every entrance at once, keeps one tab per file, and needs no new
- * persistence — a guest is recreated from disk whenever its preview mounts.
- */
-export function DocGuestPreview({
-  tab,
-  rootPath,
-  chrome = "bar",
-  onUseInline,
-}: {
+interface PreviewProps {
   tab: FileWorkspaceTab
   /** Sub-resource resolution root: the owning workspace folder, else null
    *  (the file's own directory). Same value the inline preview takes. */
@@ -87,18 +83,65 @@ export function DocGuestPreview({
   chrome?: HtmlPreviewChrome
   /** The user prefers the inline preview for this file. */
   onUseInline: () => void
-}) {
+}
+
+function attachGuest(key: string, path: string, fresh = false) {
+  const id = fresh ? "doc-" + crypto.randomUUID() : takeGuest(key, path)
+  let invalidated = false
+  return {
+    id,
+    invalidate: () => {
+      invalidated = true
+    },
+    detach(storeKey: string) {
+      // StrictMode replays the host effect without actually leaving the file.
+      queueMicrotask(() => {
+        if (browserTabHiddenAt(storeKey) === null) return
+        if (invalidated) releaseBrowserTab(storeKey)
+        else parkGuest(key, path, id)
+      })
+    },
+  }
+}
+
+type Guest = ReturnType<typeof attachGuest>
+
+export function DocGuestPreview(props: PreviewProps) {
+  const path = props.tab.path ?? ""
+  const root = props.rootPath ?? dirname(path)
+  const slot = JSON.stringify([root, path, getBrowserPrefs().devtools])
+  return <GuestSlot key={slot} {...props} slot={slot} />
+}
+
+function GuestSlot(props: PreviewProps & { slot: string }) {
+  const { slot, tab } = props
+  const path = tab.path ?? ""
+  const [guest, setGuest] = useState<Guest | null>(null)
+  const current = useRef<Guest | null>(null)
+  // Claim once the mount commits. A render that React abandons must never
+  // take a hidden guest out of the idle set or compete with a second host.
+  useLayoutEffect(() => {
+    current.current ??= attachGuest(slot, path)
+    setGuest(current.current)
+    return subscribeDocTrust(() => {
+      current.current?.invalidate()
+      current.current = attachGuest(slot, path, true)
+      setGuest(current.current)
+    })
+  }, [path, slot])
+  return guest ? <GuestView key={guest.id} {...props} guest={guest} /> : null
+}
+
+function GuestView({
+  tab,
+  rootPath,
+  chrome = "bar",
+  onUseInline,
+  guest,
+}: PreviewProps & { guest: Guest }) {
   const t = useTranslations("Browser.doc")
   const path = tab.path ?? ""
-  // One backend id per MOUNT. The guest is torn down when its preview
-  // unmounts and created afresh when a preview mounts again, so two previews
-  // of one file at the same time — the file column kept mounted (hidden)
-  // behind a full-page route and the viewer drawer on that route — are two
-  // guests, each fitted to its own placeholder and each with its own state,
-  // sharing nothing but the document's grant on the backend. A fresh id per
-  // mount also means a create that answers after its preview is gone lands
-  // under an id nobody is looking at.
-  const [backendId] = useState(() => `doc-${crypto.randomUUID()}`)
+  const backendId = guest.id
   const storeKey = browserWorkspaceTabId(backendId)
   const state = useBrowserTabState(storeKey)
   const doc = useDocGuestState(storeKey)
@@ -126,10 +169,13 @@ export function DocGuestPreview({
         bounds,
         devtools: getBrowserPrefs().devtools,
       }).then((result) => {
-        setDocGuestState(result.doc)
+        // A newer mode change can arrive over the event channel first.
+        if (hasSurfaceClaim(backendId) && !getDocGuestState(storeKey)) {
+          setDocGuestState(result.doc)
+        }
         return result.state
       }),
-    [backendId, path, root]
+    [backendId, path, root, storeKey]
   )
 
   // The file on disk changed under the guest — a save from the editor, an
@@ -139,11 +185,12 @@ export function DocGuestPreview({
   // the guest is still being created is applied as soon as it exists.
   const savedRef = useRef(tab.savedContent)
   useEffect(() => {
-    if (!state) return
+    if (!state || !doc) return
     if (savedRef.current === tab.savedContent) return
     savedRef.current = tab.savedContent
-    void browserReload(backendId).catch(() => {})
-  }, [backendId, state, tab.savedContent])
+    // The native watcher also follows saves while a trusted guest is idle.
+    if (!doc.liveReload) void browserReload(backendId).catch(() => {})
+  }, [backendId, doc, state, tab.savedContent])
 
   // When the backend drops the guest back to safe mode (a served file
   // changed after scripts were enabled) it reloads the document itself; the
@@ -153,7 +200,8 @@ export function DocGuestPreview({
     async (next: DocMode) => {
       setSwitching(true)
       try {
-        setDocGuestState(await browserDocSetMode(backendId, next))
+        const nextDoc = await browserDocSetMode(backendId, next)
+        if (hasSurfaceClaim(backendId)) setDocGuestState(nextDoc)
       } catch {
         /* the guest is gone; the next mount starts over */
       } finally {
@@ -177,6 +225,7 @@ export function DocGuestPreview({
     [mode, setMode]
   )
   const scriptsLabel = mode === "dynamic" ? t("scriptsOn") : t("scriptsOff")
+  const scriptsHint = doc?.trusted ? t("scriptsTrustedHint") : t("scriptsHint")
   // Whether there is a guest behind the surface at all. A BOOLEAN, not `state`
   // itself: the published controls only care that one exists, and `state` is a
   // fresh object on every page event (url, title, loading), which would
@@ -197,7 +246,7 @@ export function DocGuestPreview({
                 on: mode === "dynamic",
                 disabled: scriptsDisabled,
                 label: scriptsLabel,
-                hint: t("scriptsHint"),
+                hint: scriptsHint,
                 toggle: toggleScripts,
               },
               reload: guestReady ? { label: t("reload"), run: reload } : null,
@@ -215,6 +264,7 @@ export function DocGuestPreview({
         onUseInline,
         reload,
         scriptsDisabled,
+        scriptsHint,
         scriptsLabel,
         t,
         tab.isDirty,
@@ -244,7 +294,7 @@ export function DocGuestPreview({
               onClick={toggleScripts}
               aria-pressed={mode === "dynamic"}
               disabled={scriptsDisabled}
-              title={t("scriptsHint")}
+              title={scriptsHint}
               className={cn(
                 headerBtn,
                 mode === "dynamic" &&
@@ -352,7 +402,7 @@ export function DocGuestPreview({
           backendId={backendId}
           storeKey={storeKey}
           create={create}
-          destroyOnUnmount
+          onDetach={guest.detach}
           hidden={error !== null}
           className={error ? "invisible" : undefined}
         />

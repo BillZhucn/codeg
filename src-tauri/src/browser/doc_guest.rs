@@ -42,6 +42,11 @@
 //!
 //! A grant lives for the session: switching files and coming back keeps the
 //! mode the user chose (and the approval time it was chosen at).
+//! A user-selected trusted directory instead approves future edits within
+//! its canonical boundary. The document CSP and host isolation still apply.
+
+mod trust;
+mod watch;
 
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
@@ -242,6 +247,8 @@ pub struct DocReset {
 pub struct DocGuestState {
     pub tab_id: String,
     pub mode: DocMode,
+    pub trusted: bool,
+    pub live_reload: bool,
     /// Absolute directory every request is confined to.
     pub root: String,
     /// Absolute path of the document.
@@ -265,6 +272,9 @@ struct Approval {
 }
 
 struct GrantInner {
+    trusted: bool,
+    retired: bool,
+    watch: Option<watch::LiveReload>,
     /// `None` = safe mode.
     approval: Option<Approval>,
     reset: Option<DocReset>,
@@ -322,6 +332,9 @@ impl DocGrant {
             entry,
             entry_rel,
             inner: Mutex::new(GrantInner {
+                trusted: false,
+                retired: false,
+                watch: None,
                 approval: None,
                 reset: None,
             }),
@@ -357,6 +370,9 @@ impl DocGrant {
     /// served before it counts — and either way a pending reset is done with.
     pub fn set_mode(&self, mode: DocMode) {
         let mut inner = self.lock();
+        if inner.retired {
+            return;
+        }
         inner.reset = None;
         inner.approval = match mode {
             DocMode::Safe => None,
@@ -395,6 +411,8 @@ impl DocGrant {
         let inner = self.lock();
         DocGuestState {
             tab_id: tab_id.to_string(),
+            trusted: inner.trusted,
+            live_reload: inner.watch.is_some(),
             mode: if inner.approval.is_some() {
                 DocMode::Dynamic
             } else {
@@ -424,9 +442,23 @@ impl DocGrant {
         let (canonical, rel, links_changed, mut file, metadata) = match self.open_confined(&rel) {
             Ok(opened) => opened,
             Err(status) => {
-                return Served::error(status, status.canonical_reason().unwrap_or("error"), mode)
+                if status == StatusCode::NOT_FOUND {
+                    if let Some(watch) = self.lock().watch.as_mut() {
+                        watch.track_request(&self.root, &rel);
+                    }
+                }
+                return Served::error(status, status.canonical_reason().unwrap_or("error"), mode);
             }
         };
+        if let Some(watch) = self.lock().watch.as_mut() {
+            // Register before reading, including the target of an in-root link.
+            if links_changed.is_some() {
+                watch.track_request(&self.root, &rel);
+            }
+            if let Err(err) = watch.track(&canonical) {
+                tracing::warn!("[browser] cannot watch HTML resource: {err}");
+            }
+        }
         if metadata.len() > MAX_BODY_BYTES {
             return Served::error(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -516,7 +548,12 @@ impl DocGrant {
             canonical = std::fs::canonicalize(canonical.join("index.html"))
                 .map_err(|_| StatusCode::NOT_FOUND)?;
         }
-        if !crate::commands::folders::is_within_workspace(&self.root, &canonical) {
+        // A user-approved workspace link outside this directory is not
+        // permission to run the linked file as trusted script.
+        if !canonical.starts_with(&self.root)
+            && (self.lock().trusted
+                || !crate::commands::folders::is_within_workspace(&self.root, &canonical))
+        {
             return Err(StatusCode::FORBIDDEN);
         }
         // Every symlink on the way — lexical components and the links their
@@ -550,6 +587,9 @@ impl DocGrant {
         bytes: &[u8],
     ) -> Result<DocMode, DocReset> {
         let mut inner = self.lock();
+        if inner.trusted && inner.approval.is_some() {
+            return Ok(DocMode::Dynamic);
+        }
         let Some(approval) = inner.approval.as_mut() else {
             // Safe mode — including a request that started while scripts
             // were on and finds them off: it answers under the safe policy.
@@ -920,6 +960,7 @@ pub fn content_type(path: &Path) -> &'static str {
 /// the user chose — with the approval time it was chosen at — must not be.
 #[derive(Default)]
 pub struct DocGuests {
+    trust: Mutex<trust::TrustedDirs>,
     grants: Mutex<HashMap<(PathBuf, PathBuf), Arc<DocGrant>>>,
     by_tab: Mutex<HashMap<String, Arc<DocGrant>>>,
 }
@@ -927,11 +968,21 @@ pub struct DocGuests {
 impl DocGuests {
     /// The grant for a document, created on first sight.
     pub fn grant_for(&self, root: PathBuf, entry: PathBuf) -> Result<Arc<DocGrant>, String> {
+        let trust = self.trust.lock().unwrap_or_else(|p| p.into_inner());
+        let scope = trust.scope(&entry);
+        let root = match scope {
+            Some(dir) if dir.starts_with(&root) => dir.to_path_buf(),
+            _ => root,
+        };
         let mut grants = self.grants.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(grant) = grants.get(&(root.clone(), entry.clone())) {
             return Ok(grant.clone());
         }
         let grant = Arc::new(DocGrant::new(root.clone(), entry.clone())?);
+        if scope.is_some() {
+            grant.lock().trusted = true;
+            grant.set_mode(DocMode::Dynamic);
+        }
         grants.insert((root, entry), grant.clone());
         Ok(grant)
     }
@@ -944,10 +995,12 @@ impl DocGuests {
     }
 
     pub fn unbind(&self, tab_id: &str) {
-        self.by_tab
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(tab_id);
+        let mut tabs = self.by_tab.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(grant) = tabs.remove(tab_id) {
+            if !tabs.values().any(|g| Arc::ptr_eq(g, &grant)) {
+                grant.lock().watch = None;
+            }
+        }
     }
 
     pub fn for_tab(&self, tab_id: &str) -> Option<Arc<DocGrant>> {
@@ -989,7 +1042,7 @@ mod tests {
 
     /// A request the way a guest makes it: to its OWN host, which is the
     /// only one its grant answers.
-    fn get(grant: &DocGrant, path: &str) -> Served {
+    pub(super) fn get(grant: &DocGrant, path: &str) -> Served {
         let request = Request::builder()
             .uri(format!("{DOC_SCHEME}://{}{path}", grant.host()))
             .body(Vec::new())
