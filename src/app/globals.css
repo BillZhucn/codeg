@@ -3805,6 +3805,10 @@ div.monaco-diff-editor.side-by-side .editor.modified {
   white-space: normal;
 }
 .codeg-composer
+  .ProseMirror-selectednode
+  .codeg-reference
+  [data-reference-badge],
+.codeg-composer
   .codeg-reference.ProseMirror-selectednode
   [data-reference-badge] {
   outline: 2px solid var(--ring);

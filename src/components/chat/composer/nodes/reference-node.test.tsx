@@ -1,7 +1,8 @@
 import { generateJSON, type Editor, type JSONContent } from "@tiptap/core"
+import { TextSelection } from "@tiptap/pm/state"
 import { act, render, waitFor } from "@testing-library/react"
 import { createRef } from "react"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import { buildComposerExtensions } from "../editor-config"
 import { RichComposer, type RichComposerHandle } from "../rich-composer"
@@ -158,6 +159,217 @@ describe("Reference node", () => {
 
     expect(findReference(editor.getJSON())).toBeUndefined()
     expect(ref.current?.isEmpty()).toBe(true)
+  })
+
+  it("steps across a badge with ArrowLeft/ArrowRight and keeps it when typing Space before it", async () => {
+    const { ref } = await mountEditor()
+    const editor = editorOf(ref)
+    act(() => {
+      editor.chain().focus().insertReference(fileRef).insertContent(" ").run()
+      editor.commands.setTextSelection(2)
+    })
+
+    act(() => {
+      editor.view.dom.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowLeft",
+          keyCode: 37,
+          bubbles: true,
+          cancelable: true,
+        })
+      )
+    })
+
+    expect(editor.state.selection).toBeInstanceOf(TextSelection)
+    expect(editor.state.selection.empty).toBe(true)
+    expect(editor.state.selection.from).toBe(1)
+
+    act(() => {
+      editor.view.dispatch(editor.state.tr.insertText(" "))
+    })
+
+    expect(findReference(editor.getJSON())).toBeDefined()
+    expect(serializeDocToText(editor.state.doc)).toBe(
+      " [app.ts](file:///repo/src/app.ts) "
+    )
+
+    act(() => {
+      editor.commands.setTextSelection(2)
+      editor.view.dom.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowRight",
+          keyCode: 39,
+          bubbles: true,
+          cancelable: true,
+        })
+      )
+    })
+
+    expect(editor.state.selection).toBeInstanceOf(TextSelection)
+    expect(editor.state.selection.empty).toBe(true)
+    expect(editor.state.selection.from).toBe(3)
+  })
+
+  it("places a TextSelection before/after the badge on click and keeps it when typing Space", async () => {
+    const { ref, container } = await mountEditor()
+    const editor = editorOf(ref)
+    act(() => {
+      editor.chain().focus().insertReference(fileRef).insertContent(" ").run()
+    })
+    const badge = await waitFor(
+      () => {
+        const el = container.querySelector("[data-reference-badge]")
+        expect(el).not.toBeNull()
+        return el as HTMLElement
+      },
+      { timeout: 5000 }
+    )
+    const nodeDom = editor.view.nodeDOM(1) as HTMLElement
+    expect(nodeDom).not.toBeNull()
+
+    const posSpy = vi
+      .spyOn(editor.view, "posAtCoords")
+      .mockReturnValue({ pos: 1, inside: 1 })
+    const rectSpy = vi.spyOn(nodeDom, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      right: 160,
+      width: 60,
+      top: 0,
+      bottom: 20,
+      height: 20,
+      x: 100,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect)
+
+    const clickBadge = (init: MouseEventInit) => {
+      act(() => {
+        badge.dispatchEvent(
+          new MouseEvent("mousedown", {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            clientY: 10,
+            ...init,
+          })
+        )
+        badge.dispatchEvent(
+          new MouseEvent("mouseup", {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            clientY: 10,
+            ...init,
+          })
+        )
+      })
+    }
+
+    try {
+      // LTR left half -> before badge (pos 1), Space preserves the badge.
+      clickBadge({ clientX: 110, clientY: 10 })
+      expect(editor.state.selection).toBeInstanceOf(TextSelection)
+      expect(editor.state.selection.empty).toBe(true)
+      expect(editor.state.selection.from).toBe(1)
+
+      act(() => {
+        editor.view.dispatch(editor.state.tr.insertText(" "))
+      })
+      expect(findReference(editor.getJSON())).toBeDefined()
+      expect(serializeDocToText(editor.state.doc)).toBe(
+        " [app.ts](file:///repo/src/app.ts) "
+      )
+
+      // Undo the inserted space so nodePos returns to 1 for remaining checks.
+      act(() => {
+        editor.commands.deleteRange({ from: 1, to: 2 })
+      })
+
+      // LTR right half -> after badge (pos 2).
+      clickBadge({ clientX: 150, clientY: 30 })
+      expect(editor.state.selection).toBeInstanceOf(TextSelection)
+      expect(editor.state.selection.empty).toBe(true)
+      expect(editor.state.selection.from).toBe(2)
+
+      // RTL mirrors the side mapping (separate coords avoid double-click grouping).
+      nodeDom.style.direction = "rtl"
+      clickBadge({ clientX: 150, clientY: 50 })
+      expect(editor.state.selection).toBeInstanceOf(TextSelection)
+      expect(editor.state.selection.from).toBe(1)
+
+      clickBadge({ clientX: 110, clientY: 70 })
+      expect(editor.state.selection).toBeInstanceOf(TextSelection)
+      expect(editor.state.selection.from).toBe(2)
+      nodeDom.style.direction = ""
+
+      // Modifier clicks, non-left clicks, and read-only editors do not hijack.
+      act(() => {
+        editor.commands.setTextSelection(3)
+      })
+      clickBadge({ clientX: 110, clientY: 90, shiftKey: true })
+      expect(editor.state.selection.from).toBe(3)
+
+      clickBadge({ clientX: 110, clientY: 110, button: 2 })
+      expect(editor.state.selection.from).toBe(3)
+
+      act(() => {
+        editor.setEditable(false)
+      })
+      clickBadge({ clientX: 110, clientY: 130 })
+      expect(editor.state.selection.from).toBe(3)
+    } finally {
+      posSpy.mockRestore()
+      rectSpy.mockRestore()
+    }
+  })
+
+  it("supports Backspace, Delete, and Shift+ArrowLeft around a non-selectable badge", async () => {
+    const { ref } = await mountEditor()
+    const editor = editorOf(ref)
+
+    // Backspace directly after [badge]| deletes the badge.
+    act(() => {
+      editor.chain().focus().insertReference(fileRef).run()
+      editor.view.dom.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Backspace",
+          keyCode: 8,
+          bubbles: true,
+          cancelable: true,
+        })
+      )
+    })
+    expect(findReference(editor.getJSON())).toBeUndefined()
+
+    // Delete directly before |[badge] deletes the badge.
+    act(() => {
+      editor.chain().focus().insertReference(fileRef).setTextSelection(1).run()
+      editor.view.dom.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Delete",
+          keyCode: 46,
+          bubbles: true,
+          cancelable: true,
+        })
+      )
+    })
+    expect(findReference(editor.getJSON())).toBeUndefined()
+
+    // Shift+ArrowLeft from [badge]| selects across the badge.
+    act(() => {
+      editor.chain().focus().insertReference(fileRef).setTextSelection(2).run()
+      editor.view.dom.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowLeft",
+          keyCode: 37,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      )
+    })
+    expect(editor.state.selection.from).toBe(1)
+    expect(editor.state.selection.to).toBe(2)
   })
 
   it("round-trips through HTML (renderHTML → parseHTML)", async () => {
