@@ -8003,12 +8003,16 @@ async fn apply_kiro_preferred_options(
     let mut model_switched = false;
     if let Some(pref) = preferred_config_values.get(KIRO_MODEL_OPTION_ID) {
         if wanted(KIRO_MODEL_OPTION_ID, pref, opts) {
+            state.write().await.kiro_metadata_pending = true;
             match set_legacy_session_model(cx, session_id, pref).await {
                 Ok(()) => {
                     set_select_current(opts, KIRO_MODEL_OPTION_ID, pref);
                     model_switched = true;
                 }
-                Err(e) => tracing::error!(target: "codeg_lib::acp::connection", "[ACP] failed to apply preferred kiro model '{pref}': {e}"),
+                Err(e) => {
+                    state.write().await.kiro_metadata_pending = false;
+                    tracing::error!(target: "codeg_lib::acp::connection", "[ACP] failed to apply preferred kiro model '{pref}': {e}");
+                }
             }
         }
     }
@@ -8087,14 +8091,21 @@ async fn apply_kiro_metadata(
     emitter: &EventEmitter,
     reasoning: KiroReasoning,
 ) {
-    {
+    let changed = {
         let mut guard = state.write().await;
         if guard.kiro_reasoning.as_ref() == Some(&reasoning) {
-            return;
+            false
+        } else {
+            guard.kiro_reasoning = Some(reasoning);
+            true
         }
-        guard.kiro_reasoning = Some(reasoning);
+    };
+    if changed {
+        rebuild_kiro_reasoning_selectors(state, emitter).await;
     }
-    rebuild_kiro_reasoning_selectors(state, emitter).await;
+    let mut guard = state.write().await;
+    guard.kiro_metadata_pending = false;
+    guard.kiro_metadata_seq = guard.kiro_metadata_seq.wrapping_add(1);
 }
 
 /// Put the reasoning selectors in their slot — right after the model
@@ -30556,6 +30567,51 @@ mod kiro_ext_tests {
             panic!("select expected");
         };
         assert_eq!(sel.current_value, "auto");
+    }
+
+    #[tokio::test]
+    async fn apply_kiro_metadata_advances_seq_even_when_reasoning_is_unchanged() {
+        let state = kiro_state();
+        let opts = vec![synthesize_kiro_model_option(Some(&kiro_models())).unwrap()];
+        emit_with_state(
+            &state,
+            &EventEmitter::Noop,
+            AcpEvent::SessionConfigOptions {
+                config_options: opts,
+            },
+        )
+        .await;
+        state.write().await.kiro_metadata_pending = true;
+
+        let reasoning = KiroReasoning {
+            levels: vec!["low".into(), "high".into()],
+            current: None,
+            thinking_toggleable: false,
+            thinking: None,
+        };
+        apply_kiro_metadata(&state, &EventEmitter::Noop, reasoning.clone()).await;
+        {
+            let guard = state.read().await;
+            assert_eq!(guard.kiro_metadata_seq, 1);
+            assert!(!guard.kiro_metadata_pending);
+            let ids: Vec<_> = guard
+                .config_options
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect();
+            assert_eq!(ids, ["model", "reasoning_effort"]);
+        }
+
+        // Switching to another model with identical reasoning still advances seq.
+        state.write().await.kiro_metadata_pending = true;
+        apply_kiro_metadata(&state, &EventEmitter::Noop, reasoning).await;
+        {
+            let guard = state.read().await;
+            assert_eq!(guard.kiro_metadata_seq, 2);
+            assert!(!guard.kiro_metadata_pending);
+        }
     }
 }
 

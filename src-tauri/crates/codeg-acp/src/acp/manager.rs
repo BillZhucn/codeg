@@ -6091,6 +6091,58 @@ impl ConnectionManager {
         }
     }
 
+    /// Wait briefly for Kiro's asynchronous `_kiro.dev/metadata` notification
+    /// (which rebuilds model-dependent `thinking` / `reasoning_effort`
+    /// selectors) to advance past `after_seq` and clear any pending setup
+    /// refresh.
+    ///
+    /// Returns `Ok(true)` once fresh metadata has been folded into
+    /// `SessionState::config_options`, `Ok(false)` if `timeout` elapses, or
+    /// `Err(SessionOptionError::exited(..))` if the connection disconnects
+    /// while waiting.
+    async fn wait_for_kiro_metadata_after(
+        &self,
+        conn_id: &str,
+        after_seq: u64,
+        wait_pending: bool,
+        timeout: Duration,
+    ) -> Result<bool, crate::acp::session_options::SessionOptionError> {
+        use crate::acp::session_options::SessionOptionError;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let state_arc = self.get_state(conn_id).await.ok_or_else(|| {
+                SessionOptionError::exited(format!(
+                    "connection {conn_id} disappeared while waiting for Kiro metadata"
+                ))
+            })?;
+            {
+                let s = state_arc.read().await;
+                let advanced = s.kiro_metadata_seq != after_seq;
+                let cleared = !wait_pending || !s.kiro_metadata_pending;
+                if advanced && cleared {
+                    return Ok(true);
+                }
+                if matches!(
+                    s.status,
+                    ConnectionStatus::Disconnected | ConnectionStatus::Error
+                ) {
+                    let detail = s
+                        .last_error
+                        .as_ref()
+                        .map(|e| e.message.clone())
+                        .unwrap_or_else(|| {
+                            "the Kiro process ended while refreshing model options".to_string()
+                        });
+                    return Err(SessionOptionError::exited(detail));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     /// Read-only snapshot of an already-ready live connection for `agent_type`,
     /// avoiding a transient probe spawn when possible. When `wanted_model` is
     /// specified, only returns a connection whose active model matches it.
@@ -6202,11 +6254,28 @@ impl ConnectionManager {
             .await;
         }
         if let Some((model_id, prev)) = &rollback.model_prev {
+            let kiro_seq_before = match self.get_state(conn_id).await {
+                Some(state_arc) => {
+                    let s = state_arc.read().await;
+                    (s.agent_type == AgentType::Kiro).then_some(s.kiro_metadata_seq)
+                }
+                None => None,
+            };
             let _ = tokio::time::timeout(
                 ROLLBACK_TIMEOUT,
                 self.set_config_option_and_wait(conn_id, model_id.clone(), prev.clone()),
             )
             .await;
+            if let Some(seq_before) = kiro_seq_before {
+                let _ = self
+                    .wait_for_kiro_metadata_after(
+                        conn_id,
+                        seq_before,
+                        true,
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            }
         }
         if !rollback.scope_prev.is_empty() || rollback.model_prev.is_some() {
             let current_opts = match self.get_state(conn_id).await {
@@ -6331,6 +6400,29 @@ impl ConnectionManager {
         let state_arc = self.get_state(conn_id).await.ok_or_else(|| {
             SessionOptionError::exited(format!("connection {conn_id} disappeared"))
         })?;
+
+        const KIRO_METADATA_WAIT: Duration = Duration::from_secs(5);
+        {
+            let (is_kiro, needs_initial_metadata, init_seq) = {
+                let s = state_arc.read().await;
+                (
+                    s.agent_type == AgentType::Kiro,
+                    s.kiro_metadata_pending
+                        || (s.kiro_metadata_seq == 0 && s.kiro_reasoning.is_none()),
+                    s.kiro_metadata_seq,
+                )
+            };
+            if is_kiro && needs_initial_metadata {
+                let _ = self
+                    .wait_for_kiro_metadata_after(
+                        conn_id,
+                        init_seq,
+                        true,
+                        Duration::from_secs(2),
+                    )
+                    .await?;
+            }
+        }
 
         let read_state = || async {
             let s = state_arc.read().await;
@@ -6542,17 +6634,30 @@ impl ConnectionManager {
                     }
                 };
                 let prev = current_option_value(model_opt);
+                handled_ids.insert(model_opt.id.clone());
+                if let Some(k) = cfg_key {
+                    handled_ids.insert(k);
+                }
                 if prev != resolved {
                     // Record before calling so a rewritten answer rolls back too,
                     // without overwriting an earlier pre-scope snapshot.
                     if rollback.model_prev.is_none() {
                         rollback.model_prev = Some((model_opt.id.clone(), prev));
                     }
+                    let kiro_before = if agent_type == AgentType::Kiro {
+                        let s = state_arc.read().await;
+                        Some((
+                            s.kiro_metadata_seq,
+                            s.kiro_metadata_seq > 0 || s.kiro_reasoning.is_some(),
+                        ))
+                    } else {
+                        None
+                    };
                     match self
                         .apply_single_config_override(
                             conn_id,
                             model_opt.id.clone(),
-                            resolved,
+                            resolved.clone(),
                             "model",
                             &summary,
                         )
@@ -6568,10 +6673,50 @@ impl ConnectionManager {
                             return Err(e);
                         }
                     }
-                }
-                handled_ids.insert(model_opt.id.clone());
-                if let Some(k) = cfg_key {
-                    handled_ids.insert(k);
+                    // Kiro's `set_kiro_config_option` for `model` returns
+                    // `Accepted` immediately; dependent reasoning selectors
+                    // (`thinking`, `reasoning_effort`) are rebuilt later when
+                    // `_kiro.dev/metadata` arrives. Wait for that refresh
+                    // before validating dependent overrides.
+                    if let Some((seq_before, had_metadata)) = kiro_before {
+                        let has_dependent_overrides = overrides.effort.is_some()
+                            || overrides
+                                .config_options
+                                .keys()
+                                .any(|k| !handled_ids.contains(k));
+                        let wait_budget = if has_dependent_overrides {
+                            KIRO_METADATA_WAIT
+                        } else {
+                            Duration::from_secs(1)
+                        };
+                        match self
+                            .wait_for_kiro_metadata_after(conn_id, seq_before, true, wait_budget)
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) if has_dependent_overrides && had_metadata => {
+                                self.rollback_overrides_if_needed(
+                                    conn_id,
+                                    rollback_on_error,
+                                    &rollback,
+                                )
+                                .await;
+                                return Err(SessionOptionError::timeout(format!(
+                                    "model: timed out waiting for Kiro to refresh model-dependent options after switching to {resolved:?}"
+                                )));
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                self.rollback_overrides_if_needed(
+                                    conn_id,
+                                    rollback_on_error,
+                                    &rollback,
+                                )
+                                .await;
+                                return Err(e);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -15198,6 +15343,153 @@ mod tests {
             matches!(err, AcpError::ConnectionNotFound(_)),
             "expected ConnectionNotFound, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn kiro_model_switch_waits_for_delayed_metadata_before_applying_effort() {
+        let mgr = ConnectionManager::new();
+        let mut rx = mgr
+            .insert_test_connection_live(
+                "kiro-delayed-1",
+                crate::models::agent::AgentType::Kiro,
+                None,
+                EventEmitter::Noop,
+            )
+            .await;
+
+        let model_opt = |current: &str| SessionConfigOptionInfo {
+            id: "model".into(),
+            name: "Model".into(),
+            description: None,
+            category: Some("model".into()),
+            kind: SessionConfigKindInfo::Select(SessionConfigSelectInfo {
+                current_value: current.into(),
+                options: vec![
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "auto".into(),
+                        name: "Auto".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "claude-opus-5.5".into(),
+                        name: "Claude Opus 5.5".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                ],
+                groups: vec![],
+            }),
+            recommended_value: None,
+        };
+        let effort_opt = |current: &str| SessionConfigOptionInfo {
+            id: "reasoning_effort".into(),
+            name: "Reasoning effort".into(),
+            description: None,
+            category: Some("thought_level".into()),
+            kind: SessionConfigKindInfo::Select(SessionConfigSelectInfo {
+                current_value: current.into(),
+                options: vec![
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "low".into(),
+                        name: "low".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "high".into(),
+                        name: "high".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                ],
+                groups: vec![],
+            }),
+            recommended_value: None,
+        };
+
+        let state = mgr.get_state("kiro-delayed-1").await.expect("state");
+        {
+            let mut s = state.write().await;
+            s.selectors_ready = true;
+            s.kiro_reasoning = Some(crate::acp::types::KiroReasoning::default());
+            s.kiro_metadata_seq = 1;
+            s.config_options = Some(vec![model_opt("auto")]);
+        }
+
+        let state_for_stub = Arc::clone(&state);
+        let stub = tokio::spawn(async move {
+            match rx.recv().await.expect("model set command") {
+                crate::acp::connection::ConnectionCommand::SetConfigOption {
+                    config_id,
+                    value_id,
+                    reply,
+                } => {
+                    assert_eq!(config_id, "model");
+                    assert_eq!(value_id, "claude-opus-5.5");
+                    state_for_stub.write().await.config_options =
+                        Some(vec![model_opt("claude-opus-5.5")]);
+                    let _ = reply
+                        .expect("reply")
+                        .send(Ok(crate::acp::connection::SetterOutcome::Accepted));
+
+                    let delayed_state = Arc::clone(&state_for_stub);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let mut s = delayed_state.write().await;
+                        s.kiro_reasoning = Some(crate::acp::types::KiroReasoning {
+                            levels: vec!["low".into(), "high".into()],
+                            current: None,
+                            thinking_toggleable: false,
+                            thinking: None,
+                        });
+                        s.config_options = Some(vec![
+                            model_opt("claude-opus-5.5"),
+                            effort_opt("default"),
+                        ]);
+                        s.kiro_metadata_pending = false;
+                        s.kiro_metadata_seq = s.kiro_metadata_seq.wrapping_add(1);
+                    });
+                }
+                _ => panic!("expected model SetConfigOption"),
+            }
+
+            match rx.recv().await.expect("effort set command") {
+                crate::acp::connection::ConnectionCommand::SetConfigOption {
+                    config_id,
+                    value_id,
+                    reply,
+                } => {
+                    assert_eq!(config_id, "reasoning_effort");
+                    assert_eq!(value_id, "high");
+                    state_for_stub.write().await.config_options = Some(vec![
+                        model_opt("claude-opus-5.5"),
+                        effort_opt("high"),
+                    ]);
+                    let _ = reply
+                        .expect("reply")
+                        .send(Ok(crate::acp::connection::SetterOutcome::Accepted));
+                }
+                _ => panic!("expected reasoning_effort SetConfigOption"),
+            }
+        });
+
+        let applied = mgr
+            .apply_session_option_overrides(
+                "kiro-delayed-1",
+                &codeg_protocol::acp::session_options::SessionOptionOverrides {
+                    model: Some("claude-opus-5.5".into()),
+                    effort: Some("high".into()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .expect("waits for delayed Kiro metadata before validating effort");
+        stub.await.expect("stub finished");
+
+        assert_eq!(applied.model.as_deref(), Some("claude-opus-5.5"));
+        assert_eq!(applied.effort.as_deref(), Some("high"));
     }
 
     #[tokio::test]
