@@ -403,6 +403,12 @@ pub struct TaskEngine {
     /// winner now depends on — that would hand a live delivery to the
     /// reconcile sweep, which would bounce it mid-push.
     merging: Arc<Mutex<HashMap<i32, u64>>>,
+    /// Per `(task_id, run_seq)` guard for automatic preflight re-runs when
+    /// `auto_merge_sweep` hits `PreflightLiveError::TargetMoved`: stores
+    /// `(last_target_head, rerun_count)` so we re-run once per distinct target
+    /// advance (up to `MAX_TARGET_MOVED_PREFLIGHT_RERUNS`) without looping on
+    /// an unchanged head.
+    target_moved_reruns: Arc<Mutex<HashMap<(i32, i32), (String, usize)>>>,
     /// Source of `merging` ownership tokens.
     in_flight_token: Arc<std::sync::atomic::AtomicU64>,
     /// Push + pull-request calls, behind a trait so engine tests can drive the
@@ -470,6 +476,7 @@ pub fn build_task_engine(
         guides: Arc::new(Mutex::new(HashMap::new())),
         hold_timing: turn_end_hold::HoldTiming::from_env(),
         merging: Arc::new(Mutex::new(HashMap::new())),
+        target_moved_reruns: Arc::new(Mutex::new(HashMap::new())),
         in_flight_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         forge: Arc::new(crate::forge::deliver::ForgeDelivery),
         task_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -541,6 +548,7 @@ fn test_engine_full(
             cap: Duration::from_secs(30),
         }),
         merging: Arc::new(Mutex::new(HashMap::new())),
+        target_moved_reruns: Arc::new(Mutex::new(HashMap::new())),
         in_flight_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         forge,
         task_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -5148,6 +5156,7 @@ impl TaskEngine {
     ) -> Result<MergeDispatch, String> {
         self.merge_task_inner(task_id, message, delete_worktree, instructions, auto, None, None)
             .await
+            .map_err(MergeDispatchError::into_message)
     }
 
     /// [`Self::merge_task`] (by hand) of run `expect_run_seq` only — the one
@@ -5172,6 +5181,7 @@ impl TaskEngine {
             expect_run_seq,
         )
         .await
+        .map_err(MergeDispatchError::into_message)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5184,15 +5194,15 @@ impl TaskEngine {
         auto: bool,
         claim: Option<&QueuedMergeClaim>,
         expect_run_seq: Option<i32>,
-    ) -> Result<MergeDispatch, String> {
+    ) -> Result<MergeDispatch, MergeDispatchError> {
         let task = work_task_service::get_model(&self.db.conn, task_id)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| MergeDispatchError::Other(e.to_string()))?;
         if task.status != WorkTaskStatus::Review {
-            return Err("task is not in review".to_string());
+            return Err(MergeDispatchError::Other("task is not in review".to_string()));
         }
         if expect_run_seq.is_some_and(|r| r != task.run_seq) {
-            return Err(RAN_AGAIN.to_string());
+            return Err(MergeDispatchError::Other(RAN_AGAIN.to_string()));
         }
         // A pull-request task's work belongs on the pull request's own branch,
         // where its author and reviewers are looking. Landing it straight onto
@@ -5202,11 +5212,11 @@ impl TaskEngine {
         // this path is reachable by id (an old frontend, a direct API call) and
         // because it covers queueing and the pump's later dispatch too.
         if task.source_kind.as_deref() == Some(SOURCE_KIND_PR) {
-            return Err(
+            return Err(MergeDispatchError::Other(
                 "this task came from a pull request — deliver it back to that pull request \
                  instead of merging it here"
                     .to_string(),
-            );
+            ));
         }
         let message = message
             .map(|m| m.trim().to_string())
@@ -5216,7 +5226,10 @@ impl TaskEngine {
         let instructions = instructions
             .map(|i| i.trim().to_string())
             .filter(|i| !i.is_empty());
-        let (root, _wt, base_branch, work_branch) = self.merge_coordinates(&task).await?;
+        let (root, _wt, base_branch, work_branch) = self
+            .merge_coordinates(&task)
+            .await
+            .map_err(MergeDispatchError::Other)?;
 
         // Dispatch under the per-folder git lock: one merge per project at a
         // time, with the settings and base state validated right before the CAS.
@@ -5242,12 +5255,14 @@ impl TaskEngine {
         if auto {
             let fresh = work_task_service::get_model(&self.db.conn, task_id)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| MergeDispatchError::Other(e.to_string()))?;
             if fresh.status != WorkTaskStatus::Review
                 || fresh.run_seq != task.run_seq
                 || !auto_merge_candidate(&fresh, &settings)
             {
-                return Err(AUTO_MERGE_NO_LONGER_ELIGIBLE.to_string());
+                return Err(MergeDispatchError::Other(
+                    AUTO_MERGE_NO_LONGER_ELIGIBLE.to_string(),
+                ));
             }
             // Someone is still working in the task's session or worktree — a
             // reply sent from the conversation list, say. Landing now would
@@ -5260,10 +5275,12 @@ impl TaskEngine {
                 .has_turn_in_flight_for(fresh.conversation_id, fresh.worktree_folder_id)
                 .await
             {
-                return Err(AUTO_MERGE_NO_LONGER_ELIGIBLE.to_string());
+                return Err(MergeDispatchError::Other(
+                    AUTO_MERGE_NO_LONGER_ELIGIBLE.to_string(),
+                ));
             }
             if !settings.auto_merge {
-                return Err(AUTO_MERGE_DISABLED.to_string());
+                return Err(MergeDispatchError::Other(AUTO_MERGE_DISABLED.to_string()));
             }
             auto_fresh = Some(fresh);
         }
@@ -5271,7 +5288,7 @@ impl TaskEngine {
         let another_merging =
             work_task_service::list_by_status(&self.db.conn, &[WorkTaskStatus::Merging])
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| MergeDispatchError::Other(e.to_string()))?
                 .into_iter()
                 .any(|t| t.folder_id == task.folder_id);
         if another_merging {
@@ -5279,9 +5296,9 @@ impl TaskEngine {
                 // The sweep drains its column one landing at a time and
                 // re-sweeps on every settle; a parked unattended intent would
                 // outlive the setting that asked for it.
-                return Err(
-                    "another task of this project is already merging — wait for it".to_string()
-                );
+                return Err(MergeDispatchError::Other(
+                    "another task of this project is already merging — wait for it".to_string(),
+                ));
             }
             // Take (or keep) a place in line. Reusing the existing `queued_at`
             // is what makes re-queuing — the user reopening the dialog to
@@ -5308,37 +5325,39 @@ impl TaskEngine {
                 claim.map(|c| c.raw.as_str()),
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| MergeDispatchError::Other(e.to_string()))?;
             if !queued {
-                return Err(missed_queue_cas(claim));
+                return Err(MergeDispatchError::Other(missed_queue_cas(claim)));
             }
             self.emit_upsert(task_id);
             return Ok(MergeDispatch::Queued);
         }
-        let head = resolve_git_head(&root.path).await.map_err(|e| e.to_string())?;
+        let head = resolve_git_head(&root.path)
+            .await
+            .map_err(|e| MergeDispatchError::Other(e.to_string()))?;
         if head.branch.as_deref() != Some(base_branch.as_str()) {
             // Not necessarily a branch the user wandered off: a task created
             // FOR another branch has a base the project folder may never have
             // been on. So the ask is "put it there", not "put it back".
-            return Err(format!(
+            return Err(MergeDispatchError::Other(format!(
                 "project folder is on '{}', expected '{base_branch}' — switch it to \
                  '{base_branch}' to merge",
                 head.branch.as_deref().unwrap_or("detached HEAD")
-            ));
+            )));
         }
         match task_git::staged_clean(&root.path).await {
             Ok(true) => {}
             Ok(false) => {
-                return Err(
+                return Err(MergeDispatchError::Other(
                     "the project folder has staged changes — commit or unstage them first"
                         .to_string(),
-                )
+                ))
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(MergeDispatchError::Other(e.to_string())),
         }
         let pre_merge_head = task_git::rev_parse(&root.path, "HEAD")
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| MergeDispatchError::Other(e.to_string()))?;
         // An unattended landing verifies live preflight attestation (when
         // configured) and personal-assistant acceptance under the folder lock
         // against the exact worktree and target commit being landed.
@@ -5362,10 +5381,20 @@ impl TaskEngine {
                             self.emit_upsert(task_id);
                         }
                     }
-                    return Err(err.into_message(&base_branch));
+                    let is_target_moved = matches!(err, PreflightLiveError::TargetMoved(_));
+                    let message = err.into_message(&base_branch);
+                    if is_target_moved {
+                        return Err(MergeDispatchError::TargetMoved {
+                            pre_merge_head,
+                            message,
+                        });
+                    }
+                    return Err(MergeDispatchError::Other(message));
                 }
             }
-            crate::work_task::acceptance_gates::merge_gate(&self.db, current, &_wt.path).await?;
+            crate::work_task::acceptance_gates::merge_gate(&self.db, current, &_wt.path)
+                .await
+                .map_err(MergeDispatchError::Other)?;
         }
 
         let state = WorkTaskMergeState {
@@ -5387,9 +5416,9 @@ impl TaskEngine {
         // cover. The wording keeps `is_benign_merge_race` true, so the
         // unattended sweep skips this round instead of bannering the card.
         let Some(in_flight) = self.claim_in_flight(task_id).await else {
-            return Err(
+            return Err(MergeDispatchError::Other(
                 "this task is already merging — wait for the operation in flight".to_string(),
-            );
+            ));
         };
         // `task.run_seq` was read before the folder lock; the CAS binds the
         // dispatch to that exact generation, so waiting out the lock behind an
@@ -5410,11 +5439,11 @@ impl TaskEngine {
         // TASK lock — which `remove_worktree_locked` takes before this one.
         drop(_guard);
         let result = match began {
-            Err(e) => Err(e.to_string()),
-            Ok(None) => Err(match claim {
+            Err(e) => Err(MergeDispatchError::Other(e.to_string())),
+            Ok(None) => Err(MergeDispatchError::Other(match claim {
                 Some(_) => missed_queue_cas(claim),
                 None => "task left review before the merge began".to_string(),
-            }),
+            })),
             Ok(Some(_run_seq)) => {
                 self.emit_upsert(task_id);
                 // The claim goes with it: from here the launch owns this
@@ -5434,7 +5463,8 @@ impl TaskEngine {
                         },
                         in_flight,
                     )
-                    .await;
+                    .await
+                    .map_err(MergeDispatchError::Other);
             }
         };
         // Only a dispatch that never spent the CAS gets here, so the claim is
@@ -7346,6 +7376,7 @@ impl TaskEngine {
                     None,
                 )
                 .await
+                .map_err(MergeDispatchError::into_message)
             {
                 // Queued again: the slot was taken between the scan and the
                 // folder lock. The row keeps its place in line untouched.
@@ -7452,6 +7483,23 @@ impl TaskEngine {
     /// (wrong base branch, staged changes, …) leaves that reason on the row as
     /// the card's error banner — and a row with an error is no longer
     /// eligible, so a hopeless dispatch is attempted once, not looped.
+    async fn should_auto_rerun_target_moved(
+        &self,
+        task_id: i32,
+        run_seq: i32,
+        pre_merge_head: &str,
+    ) -> bool {
+        let mut map = self.target_moved_reruns.lock().await;
+        map.retain(|&(id, seq), _| id != task_id || seq >= run_seq);
+        let entry = map.entry((task_id, run_seq)).or_insert_with(|| (String::new(), 0));
+        if entry.0 == pre_merge_head || entry.1 >= MAX_TARGET_MOVED_PREFLIGHT_RERUNS {
+            return false;
+        }
+        entry.0 = pre_merge_head.to_string();
+        entry.1 += 1;
+        true
+    }
+
     async fn auto_merge_sweep(self: &Arc<Self>, folder_id: i32) {
         let settings = work_task_service::settings_get_effective(&self.db.conn, folder_id)
             .await
@@ -7497,18 +7545,59 @@ impl TaskEngine {
             }
             match self
                 // No instructions: nobody was at the keyboard to write any.
-                .merge_task(task.id, None, settings.delete_worktree_default, None, true)
+                .merge_task_inner(
+                    task.id,
+                    None,
+                    settings.delete_worktree_default,
+                    None,
+                    true,
+                    None,
+                    None,
+                )
                 .await
             {
                 // An unattended dispatch never queues (see `merge_task`), so
                 // this is always the live generation.
                 Ok(_) => {}
+                Err(MergeDispatchError::TargetMoved {
+                    pre_merge_head,
+                    message,
+                }) => {
+                    if self
+                        .should_auto_rerun_target_moved(task.id, task.run_seq, &pre_merge_head)
+                        .await
+                    {
+                        tracing::info!(
+                            target: "codeg_lib::work_task::engine",
+                            "[work_task] auto-merge of task {} invalidated by moved target ({pre_merge_head}); re-running preflight",
+                            task.id
+                        );
+                        self.spawn_post_review(task.id, task.run_seq);
+                    } else {
+                        tracing::warn!(
+                            target: "codeg_lib::work_task::engine",
+                            "[work_task] auto-merge of task {} refused after target-moved preflight retry cap: {message}",
+                            task.id
+                        );
+                        if work_task_service::set_review_error(
+                            &self.db.conn,
+                            task.id,
+                            task.run_seq,
+                            &format!("auto-merge failed: {message}"),
+                        )
+                        .await
+                        .unwrap_or(false)
+                        {
+                            self.emit_upsert(task.id);
+                        }
+                    }
+                }
                 // This one changed (or got busy) between the read above and the
                 // dispatch's own check under the folder lock — the next
                 // candidate may still land.
-                Err(e) if e == AUTO_MERGE_NO_LONGER_ELIGIBLE => continue,
-                Err(e) if is_benign_merge_race(&e) => {}
-                Err(e) => {
+                Err(MergeDispatchError::Other(e)) if e == AUTO_MERGE_NO_LONGER_ELIGIBLE => continue,
+                Err(MergeDispatchError::Other(e)) if is_benign_merge_race(&e) => {}
+                Err(MergeDispatchError::Other(e)) => {
                     tracing::warn!(target: "codeg_lib::work_task::engine", 
                         "[work_task] auto-merge of task {} refused: {e}",
                         task.id
@@ -8533,6 +8622,25 @@ fn preflight_matches_task_and_settings(
                     .command_digest
                     .as_deref()
                     .is_some_and(|d| !d.is_empty())
+        }
+    }
+}
+
+const MAX_TARGET_MOVED_PREFLIGHT_RERUNS: usize = 16;
+
+enum MergeDispatchError {
+    Other(String),
+    TargetMoved {
+        pre_merge_head: String,
+        message: String,
+    },
+}
+
+impl MergeDispatchError {
+    fn into_message(self) -> String {
+        match self {
+            MergeDispatchError::Other(msg) => msg,
+            MergeDispatchError::TargetMoved { message, .. } => message,
         }
     }
 }
@@ -16526,6 +16634,84 @@ mod tests {
         let after = row(&f.engine, f.task_id).await;
         assert_eq!(after.status, WorkTaskStatus::Review);
         assert!(after.preflight.is_none(), "stale green light must be cleared");
+    }
+
+    #[tokio::test]
+    async fn auto_merge_sweep_reruns_preflight_on_target_moved_without_erroring() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+        let f = delivery_fixture(FakeForge::default()).await;
+        stale_empty_review_row(&f, None).await;
+        let mut active = row(&f.engine, f.task_id).await.into_active_model();
+        active.files_changed = Set(Some(1));
+        active.update(&f.engine.db.conn).await.unwrap();
+        let folder_id = row(&f.engine, f.task_id).await.folder_id;
+        work_task_service::settings_set(
+            &f.engine.db.conn,
+            folder_id,
+            &WorkTaskFolderSettings {
+                auto_merge: true,
+                preflight_command: Some("exit 0".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let task = row(&f.engine, f.task_id).await;
+        f.engine.run_preflight(f.task_id, task.run_seq).await;
+
+        // Advance target branch (simulating an earlier task landing first).
+        std::fs::write(f.root.join("sibling.txt"), "sibling landed\n").unwrap();
+        git_run(&f.root, &["add", "sibling.txt"]);
+        git_run(&f.root, &["commit", "-q", "-m", "sibling landed"]);
+        let new_head = task_git::rev_parse(f.root.to_str().unwrap(), "HEAD")
+            .await
+            .unwrap();
+
+        // First target advance triggers an automatic preflight re-run (no error).
+        f.engine.auto_merge_sweep(folder_id).await;
+        let right_after = row(&f.engine, f.task_id).await;
+        assert!(
+            right_after
+                .last_error
+                .as_deref()
+                .is_none_or(|e| !e.contains("target branch 'main' moved")),
+            "target-moved must re-run preflight instead of stamping an error: {:?}",
+            right_after.last_error
+        );
+
+        let mut passed_new_head = false;
+        for _ in 0..100 {
+            let cur = row(&f.engine, f.task_id).await;
+            if let Some(pf) = cur
+                .preflight
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<WorkTaskPreflight>(s).ok())
+            {
+                if pf.status == "passed" && pf.target_head.as_deref() == Some(new_head.as_str()) {
+                    passed_new_head = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            passed_new_head,
+            "expected preflight to re-run and pass on new target head {new_head}"
+        );
+
+        // Retrying the exact same head after a previous automatic re-run is bounded.
+        assert!(
+            !f.engine
+                .should_auto_rerun_target_moved(f.task_id, task.run_seq, &new_head)
+                .await
+        );
+        // Advancing to a distinct head allows another automatic re-run.
+        assert!(
+            f.engine
+                .should_auto_rerun_target_moved(f.task_id, task.run_seq, "deadbeef")
+                .await
+        );
     }
 
     #[tokio::test]

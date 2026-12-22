@@ -803,6 +803,42 @@ describe("CanvasConversationSurface live-feedback steering and message queue", (
     expect(toast.info).toHaveBeenCalledWith("steerQueuedInstead")
   })
 
+  it("hands rejection note back to composer instead of queuing when disconnected or connection is gone", async () => {
+    vi.useFakeTimers()
+    const { unmount } = renderSurface("disconnected")
+    const reject = shell.props?.onRejectPermissionWithNote as (
+      requestId: string,
+      optionId: string,
+      message: string
+    ) => Promise<void>
+
+    await act(async () => {
+      await reject("req-disc", "deny", "do not run this")
+    })
+    expect(shell.props?.queue).toHaveLength(0)
+    expect(feedback.steer).not.toHaveBeenCalled()
+    expect(shell.props?.injectContent).toMatchObject({
+      handBack: [{ type: "text", text: "do not run this" }],
+    })
+    unmount()
+
+    lifecycle.handleRespondPermissionAsync.mockResolvedValueOnce(false)
+    renderSurface("prompting")
+    const rejectLive = shell.props?.onRejectPermissionWithNote as (
+      requestId: string,
+      optionId: string,
+      message: string
+    ) => Promise<void>
+    await act(async () => {
+      await rejectLive("req-gone", "deny", "preserve draft")
+    })
+    expect(shell.props?.queue).toHaveLength(0)
+    expect(feedback.steer).not.toHaveBeenCalled()
+    expect(shell.props?.injectContent).toMatchObject({
+      handBack: [{ type: "text", text: "preserve draft" }],
+    })
+  })
+
   it("retains queued messages across remounts when retainQueueOnUnmount returns true and drops them when false", () => {
     const view1 = render(
       <CanvasConversationSurface
