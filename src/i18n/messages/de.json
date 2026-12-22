@@ -184,6 +184,11 @@
       "sectionDescription": "Die Shortcut-Karten „Code-Entwicklung / Büroarbeit“ über dem Eingabefeld auf der Seite für eine neue Konversation.",
       "showQuickActions": "Auf der Seite für neue Konversationen anzeigen"
     },
+    "sessionMatrix": {
+      "sectionTitle": "Konversationsliste",
+      "sectionDescription": "Farbige 7×7-Punktmuster zeigen die aktuelle Phase. Feine Linien gruppieren Unterkonversationen. Schalte die Option aus, um auf diesem Gerät sofort zur klassischen Liste zurückzukehren.",
+      "enable": "Konversationsliste mit Punktmatrix"
+    },
     "chatAnimations": {
       "sectionTitle": "Chat-Animationen",
       "sectionDescription": "Animationen für Ein-/Ausklappen, Tool-Aufrufe und Arbeitsstatus im Unterhaltungsbereich sowie sanftes Scrollen. Wenn deaktiviert, werden Änderungen sofort angezeigt. Ladeanzeigen drehen sich weiterhin.",
@@ -2437,6 +2442,11 @@
       "runningCountBadge": "{count, plural, one {# laufende Sitzung} other {# laufende Sitzungen}}",
       "statusCancelledBadge": "Abgebrochen",
       "awaitingCountBadge": "{count, plural, one {# Sitzung wartet auf dich} other {# Sitzungen warten auf dich}}",
+      "statusUnread": "Ungelesen",
+      "phaseThinking": "Denkt nach",
+      "phaseTool": "Tool-Aufruf",
+      "phaseDelegating": "Delegiert",
+      "phaseWriting": "Schreibt",
       "statusAwaiting": {
         "permission": "Wartet auf Freigabe",
         "question": "Wartet auf Antwort",
