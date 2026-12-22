@@ -191,28 +191,36 @@ impl AgentOptionsAccess for LiveAgentOptionsAccess {
         }
 
         let mut preferred = BTreeMap::new();
-        let requested_model: Option<String> = if let Some(raw_model) = model_key.as_deref() {
-            let mut resolved_model = if !refresh {
+        let requested_pair: Option<(String, String)> = if let Some(raw_model) = model_key.as_deref()
+        {
+            let mut resolved_pair = if !refresh {
                 let cached_base = {
                     let mut cache = self.cache.lock().await;
                     cache.get(&(agent_type, None), Instant::now(), CACHE_TTL)
                 };
                 cached_base.and_then(|base| {
-                    find_model_option(&base.config_options)
-                        .and_then(|opt| resolve_option_value(opt, raw_model).ok())
+                    find_model_option(&base.config_options).and_then(|opt| {
+                        resolve_option_value(opt, raw_model)
+                            .ok()
+                            .map(|wire_id| (opt.id.clone(), wire_id))
+                    })
                 })
             } else {
                 None
             };
-            if resolved_model.is_none() && !refresh {
+            if resolved_pair.is_none() && !refresh {
                 if let Some(live) = self.manager.live_options_snapshot(agent_type, None).await {
-                    resolved_model = find_model_option(&live.config_options)
-                        .and_then(|opt| resolve_option_value(opt, raw_model).ok());
+                    resolved_pair = find_model_option(&live.config_options).and_then(|opt| {
+                        resolve_option_value(opt, raw_model)
+                            .ok()
+                            .map(|wire_id| (opt.id.clone(), wire_id))
+                    });
                 }
             }
-            let model_for_probe = resolved_model.unwrap_or_else(|| raw_model.to_string());
-            preferred.insert("model".to_string(), model_for_probe.clone());
-            Some(model_for_probe)
+            let (req_id, req_val) =
+                resolved_pair.unwrap_or_else(|| ("model".to_string(), raw_model.to_string()));
+            preferred.insert(req_id.clone(), req_val.clone());
+            Some((req_id, req_val))
         } else {
             None
         };
@@ -240,31 +248,35 @@ impl AgentOptionsAccess for LiveAgentOptionsAccess {
             Err(err) => return probe_error(err),
         };
 
-        let mut unapplied_model = model_key.is_some()
-            && snapshot
+        let mut unapplied_model = requested_pair.as_ref().is_some_and(|(req_id, _)| {
+            snapshot
                 .unapplied_config_ids
                 .iter()
-                .any(|id| id == "model");
+                .any(|id| id == req_id)
+        });
 
-        // On a cold cache, callers may pass a display name (e.g. "GPT-5 Mini")
-        // or differently cased id that `apply_preferred_session_options` skips.
-        // Resolve it against the freshly discovered model selector and re-probe
-        // once with the canonical wire id when needed.
+        // On a cold cache, callers may pass a display name (e.g. "GPT-5 Mini"),
+        // differently cased id, or hit an agent whose model selector id is not
+        // literally "model". Resolve against the freshly discovered model
+        // selector and re-probe once with `(opt.id, wire_id)` when needed.
         if unapplied_model {
             if let Some(raw_model) = model_key.as_deref() {
-                if let Some(resolved_id) = find_model_option(&snapshot.config_options)
-                    .and_then(|opt| {
+                if let Some((opt_id, wire_id, active_id)) =
+                    find_model_option(&snapshot.config_options).and_then(|opt| {
                         resolve_option_value(opt, raw_model)
                             .ok()
-                            .map(|id| (id, current_option_value(opt)))
+                            .map(|id| (opt.id.clone(), id, current_option_value(opt)))
                     })
                 {
-                    let (wire_id, active_id) = resolved_id;
                     if active_id == wire_id {
                         unapplied_model = false;
-                    } else if requested_model.as_deref() != Some(wire_id.as_str()) {
+                    } else if requested_pair
+                        .as_ref()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        != Some((opt_id.as_str(), wire_id.as_str()))
+                    {
                         let mut retry_preferred = BTreeMap::new();
-                        retry_preferred.insert("model".to_string(), wire_id);
+                        retry_preferred.insert(opt_id.clone(), wire_id);
                         snapshot = match crate::commands::acp::acp_describe_agent_options_core(
                             &self.manager,
                             &self.db,
@@ -281,7 +293,7 @@ impl AgentOptionsAccess for LiveAgentOptionsAccess {
                         unapplied_model = snapshot
                             .unapplied_config_ids
                             .iter()
-                            .any(|id| id == "model");
+                            .any(|id| id == &opt_id);
                     }
                 }
             }
