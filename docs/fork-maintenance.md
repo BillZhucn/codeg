@@ -29,7 +29,7 @@
 
 ### 2.2 先审后测闭环（Draft Review → Ready CI，CI 失败回退重审）
 
-1. 所有 PR 默认先通过 `node scripts/fork-pr-workflow.mjs create ...` 以 **Draft PR** 创建（`.github/workflows/fork-test.yml` 在 Draft 阶段仅运行秒级 `Fork metadata & guardrails (Draft)` 校验，跳过耗时前端构建与 6 单元 Rust 编译）。
+1. 所有 PR 默认先通过 `node scripts/fork-pr-workflow.mjs create ...` 以 **Draft PR** 创建（`.github/workflows/fork-test.yml` 在 Draft 阶段全部跳过、不消耗 Runner 算力；元数据与磁盘 I/O 守卫在本地轻量检查及转 Ready 后的 `Frontend checks (Linux)` 中执行）。
 2. 创建后立即调用 `node scripts/fork-pr-workflow.mjs review <pr>` 触发 `@codex review`。
 3. 若 Codex 提出审查意见，直接在 Draft 阶段完成本地修复与轻量检查、单次提交推送并再次 `review <pr>`，直至最新 `HEAD` 上 `codexClean === true` 且通过 `resolve <pr> --all` 清空全部未解决线程。
 4. 调用 `node scripts/fork-pr-workflow.mjs ready <pr>` 转为 **Ready for review**，仅触发一次完整 CI。

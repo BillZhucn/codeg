@@ -17,31 +17,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check-guardrails:
-    if: github.repository != 'spacering-net/codeg' && github.event_name == 'pull_request' && github.event.pull_request.draft == true
-    name: Fork metadata & guardrails (Draft)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-
-      - name: Verify fork metadata and 10-locale parity
-        run: node scripts/verify-fork-metadata.mjs
-
-      - name: Verify background disk I/O and PR workflow guardrails
-        run: |
-          node scripts/verify-disk-io-guardrails.mjs
-          node --test scripts/verify-disk-io-guardrails.test.mjs
-          node --test scripts/generate-fork-updater-manifest.test.mjs
-          node --test scripts/with-fork-gh.test.mjs
-          node --test scripts/fork-pr-workflow.test.mjs
-          node --test scripts/acp-upstream-verify.test.mjs
-
   check-frontend:
     if: github.repository != 'spacering-net/codeg' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     name: Frontend checks (Linux)
@@ -187,7 +162,7 @@ jobs:
   check-rust-matrix:
     needs: rust-scope
     if: github.repository != 'spacering-net/codeg' && needs.rust-scope.outputs.run_rust == 'true'
-    name: Rust ${{ matrix.mode }} (${{ matrix.os }})
+    name: Rust matrix
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
