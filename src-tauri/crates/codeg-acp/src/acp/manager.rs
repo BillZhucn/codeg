@@ -6374,7 +6374,8 @@ impl ConnectionManager {
             current_option_value, expect_landed, extract_model_override, find_effort_option,
             find_mode_option, find_model_option, format_available_options_summary,
             model_scope_option_ids, resolve_mode_value, resolve_option_value,
-            snapshot_applied_options, visible_option_infos, SessionOptionError,
+            resolve_override_with_config_duplicate, snapshot_applied_options,
+            visible_option_infos, SessionOptionError,
         };
 
         const SETTER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -6465,9 +6466,13 @@ impl ConnectionManager {
         if let Some(wanted_mode) = overrides.mode.as_deref() {
             if let Some(mode_opt) = find_mode_option(&init_raw_opts) {
                 check_not_pinned(&mode_opt.id)?;
-                resolve_option_value(mode_opt, wanted_mode).map_err(|msg| {
-                    SessionOptionError::invalid(format!("{msg}\n{init_summary}"))
-                })?;
+                resolve_override_with_config_duplicate(
+                    mode_opt,
+                    "mode",
+                    wanted_mode,
+                    &overrides.config_options,
+                )
+                .map_err(|msg| SessionOptionError::invalid(format!("{msg}\n{init_summary}")))?;
             } else if let Some(modes) = init_modes.as_ref() {
                 resolve_mode_value(modes, wanted_mode).map_err(|msg| {
                     SessionOptionError::invalid(format!("{msg}\n{init_summary}"))
@@ -6517,8 +6522,13 @@ impl ConnectionManager {
                     ))
                 })?;
                 check_not_pinned(&effort_opt.id)?;
-                resolve_option_value(effort_opt, wanted_effort)
-                    .map_err(|msg| SessionOptionError::invalid(format!("{msg}\n{init_summary}")))?;
+                resolve_override_with_config_duplicate(
+                    effort_opt,
+                    "effort",
+                    wanted_effort,
+                    &overrides.config_options,
+                )
+                .map_err(|msg| SessionOptionError::invalid(format!("{msg}\n{init_summary}")))?;
             }
             for (id, wanted) in &overrides.config_options {
                 if init_model_cfg_key.as_deref() == Some(id.as_str()) {
@@ -6748,7 +6758,12 @@ impl ConnectionManager {
                     effort_opt.id
                 )));
             }
-            let resolved = match resolve_option_value(effort_opt, wanted_effort) {
+            let resolved = match resolve_override_with_config_duplicate(
+                effort_opt,
+                "effort",
+                wanted_effort,
+                &overrides.config_options,
+            ) {
                 Ok(v) => v,
                 Err(msg) => {
                     self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
@@ -6800,7 +6815,12 @@ impl ConnectionManager {
                         mode_opt.id
                     )));
                 }
-                let resolved = match resolve_option_value(mode_opt, wanted_mode) {
+                let resolved = match resolve_override_with_config_duplicate(
+                    mode_opt,
+                    "mode",
+                    wanted_mode,
+                    &overrides.config_options,
+                ) {
                     Ok(v) => v,
                     Err(msg) => {
                         self.rollback_overrides_if_needed(conn_id, rollback_on_error, &rollback)
@@ -15490,6 +15510,144 @@ mod tests {
 
         assert_eq!(applied.model.as_deref(), Some("claude-opus-5.5"));
         assert_eq!(applied.effort.as_deref(), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn conflicting_effort_and_config_option_rejects_and_rolls_back_model() {
+        let mgr = ConnectionManager::new();
+        let mut rx = mgr
+            .insert_test_connection_live(
+                "codex-conflict-1",
+                crate::models::agent::AgentType::Codex,
+                None,
+                EventEmitter::Noop,
+            )
+            .await;
+
+        let model_opt = |current: &str| SessionConfigOptionInfo {
+            id: "model".into(),
+            name: "Model".into(),
+            description: None,
+            category: Some("model".into()),
+            kind: SessionConfigKindInfo::Select(SessionConfigSelectInfo {
+                current_value: current.into(),
+                options: vec![
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "m1".into(),
+                        name: "M1".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "m2".into(),
+                        name: "M2".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                ],
+                groups: vec![],
+            }),
+            recommended_value: None,
+        };
+        let effort_opt = |current: &str| SessionConfigOptionInfo {
+            id: "reasoning_effort".into(),
+            name: "Reasoning effort".into(),
+            description: None,
+            category: Some("thought_level".into()),
+            kind: SessionConfigKindInfo::Select(SessionConfigSelectInfo {
+                current_value: current.into(),
+                options: vec![
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "low".into(),
+                        name: "Low".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                    crate::acp::types::SessionConfigSelectOptionInfo {
+                        value: "high".into(),
+                        name: "High".into(),
+                        description: None,
+                        reasoning_efforts: None,
+                    },
+                ],
+                groups: vec![],
+            }),
+            recommended_value: None,
+        };
+
+        let state = mgr.get_state("codex-conflict-1").await.expect("state");
+        {
+            let mut s = state.write().await;
+            s.selectors_ready = true;
+            s.config_options = Some(vec![model_opt("m1"), effort_opt("low")]);
+        }
+
+        let state_for_stub = Arc::clone(&state);
+        let stub = tokio::spawn(async move {
+            match rx.recv().await.expect("model set command") {
+                crate::acp::connection::ConnectionCommand::SetConfigOption {
+                    config_id,
+                    value_id,
+                    reply,
+                } => {
+                    assert_eq!(config_id, "model");
+                    assert_eq!(value_id, "m2");
+                    state_for_stub.write().await.config_options =
+                        Some(vec![model_opt("m2"), effort_opt("low")]);
+                    let _ = reply.expect("reply").send(Ok(
+                        crate::acp::connection::SetterOutcome::Confirmed {
+                            current: "m2".into(),
+                        },
+                    ));
+                }
+                _ => panic!("expected model SetConfigOption"),
+            }
+            match rx.recv().await.expect("model rollback command") {
+                crate::acp::connection::ConnectionCommand::SetConfigOption {
+                    config_id,
+                    value_id,
+                    reply,
+                } => {
+                    assert_eq!(config_id, "model");
+                    assert_eq!(value_id, "m1");
+                    state_for_stub.write().await.config_options =
+                        Some(vec![model_opt("m1"), effort_opt("low")]);
+                    let _ = reply.expect("reply").send(Ok(
+                        crate::acp::connection::SetterOutcome::Confirmed {
+                            current: "m1".into(),
+                        },
+                    ));
+                }
+                _ => panic!("expected model rollback SetConfigOption"),
+            }
+            rx
+        });
+
+        let err = mgr
+            .apply_session_option_overrides(
+                "codex-conflict-1",
+                &codeg_protocol::acp::session_options::SessionOptionOverrides {
+                    model: Some("m2".into()),
+                    effort: Some("high".into()),
+                    config_options: BTreeMap::from([("reasoning_effort".into(), "low".into())]),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .expect_err("conflicting effort overrides must be rejected");
+        let mut rx = stub.await.expect("stub finished");
+
+        assert_eq!(err.code, "invalid_options");
+        assert!(
+            err.message.contains("conflicting effort overrides"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "no effort or extra command should be enqueued"
+        );
     }
 
     #[tokio::test]

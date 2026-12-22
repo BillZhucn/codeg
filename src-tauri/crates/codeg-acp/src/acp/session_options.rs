@@ -587,6 +587,33 @@ pub fn extract_model_override(
     }
 }
 
+/// Resolve a canonical top-level override (`effort` / `mode`) against its
+/// target config option and reject any duplicate `config_options.<opt.id>`
+/// entry whose value is unsupported or resolves to a different wire value.
+pub fn resolve_override_with_config_duplicate(
+    option: &SessionConfigOptionInfo,
+    field: &str,
+    wanted: &str,
+    config_options: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let resolved = resolve_option_value(option, wanted)?;
+    if let Some(cfg_val) = config_options.get(&option.id) {
+        let cfg_resolved = resolve_option_value(option, cfg_val).map_err(|msg| {
+            format!(
+                "conflicting {field} overrides (`config_options.{}` invalid): {msg}",
+                option.id
+            )
+        })?;
+        if cfg_resolved != resolved {
+            return Err(format!(
+                "conflicting {field} overrides: `{field}`={wanted:?} (resolved {resolved:?}) vs `config_options.{}`={cfg_val:?} (resolved {cfg_resolved:?})",
+                option.id
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,5 +937,38 @@ mod tests {
         };
         conflict.config_options.insert("model_id".into(), "m2".into());
         assert!(extract_model_override(&opts, &conflict).is_err());
+    }
+
+    #[test]
+    fn resolve_override_with_config_duplicate_validates_and_rejects_conflicts() {
+        let effort = select_opt(
+            "reasoning_effort",
+            "Reasoning Effort",
+            Some("thought_level"),
+            "low",
+            &[("low", "Low"), ("high", "High")],
+        );
+
+        let agreeing = BTreeMap::from([("reasoning_effort".to_string(), "High".to_string())]);
+        assert_eq!(
+            resolve_override_with_config_duplicate(&effort, "effort", "high", &agreeing).unwrap(),
+            "high"
+        );
+
+        let conflicting = BTreeMap::from([("reasoning_effort".to_string(), "low".to_string())]);
+        let err = resolve_override_with_config_duplicate(&effort, "effort", "high", &conflicting)
+            .unwrap_err();
+        assert!(
+            err.contains("conflicting effort overrides"),
+            "unexpected error: {err}"
+        );
+
+        let invalid_dup = BTreeMap::from([("reasoning_effort".to_string(), "bogus".to_string())]);
+        let err = resolve_override_with_config_duplicate(&effort, "effort", "high", &invalid_dup)
+            .unwrap_err();
+        assert!(
+            err.contains("conflicting effort overrides"),
+            "unexpected error: {err}"
+        );
     }
 }
