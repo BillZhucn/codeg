@@ -451,6 +451,11 @@ impl DocGrant {
             }
         };
         if let Some(watch) = self.lock().watch.as_mut() {
+            if rel == self.entry_rel {
+                if let Err(err) = watch.begin_page() {
+                    tracing::warn!("[browser] cannot reattach HTML preview watch: {err}");
+                }
+            }
             // Register before reading, including the target of an in-root link.
             if links_changed.is_some() {
                 watch.track_request(&self.root, &rel);

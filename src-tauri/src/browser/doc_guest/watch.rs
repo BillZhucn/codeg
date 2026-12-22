@@ -14,9 +14,19 @@ use crate::browser::registry::BrowserRegistry;
 use crate::commands::browser::reload_document;
 
 pub(super) struct LiveReload {
+    root: PathBuf,
+    entry: PathBuf,
+    changes: mpsc::Sender<()>,
     watcher: RecommendedWatcher,
     directories: HashSet<PathBuf>,
-    files: Arc<Mutex<HashSet<PathBuf>>>,
+    filter: Arc<Mutex<WatchFilter>>,
+    loaded: bool,
+}
+
+#[derive(Default)]
+struct WatchFilter {
+    files: HashSet<PathBuf>,
+    directories: HashSet<PathBuf>,
 }
 
 // Windows watchers may return the spelling without the extended path
@@ -57,26 +67,53 @@ fn request_watch_targets(root: &Path, rel: &Path) -> Vec<PathBuf> {
     targets
 }
 
+impl WatchFilter {
+    fn accepts(&self, event: &notify::Event) -> bool {
+        use notify::event::ModifyKind;
+        // Directory writes caused by unrelated siblings must not reload a
+        // report. Renaming/removing an entire resource tree is different.
+        relevant(event, &self.files)
+            || (matches!(
+                event.kind,
+                EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+            ) && relevant(event, &self.directories))
+    }
+}
+
 impl LiveReload {
-    fn start(app: &AppHandle, grant: &Arc<DocGrant>) -> notify::Result<Self> {
-        let files = Arc::new(Mutex::new(HashSet::new()));
-        let filter = files.clone();
-        let (tx, mut rx) = mpsc::channel::<()>(1);
+    fn attach(root: &Path, entry: &Path, changes: mpsc::Sender<()>) -> notify::Result<Self> {
+        let filter = Arc::new(Mutex::new(WatchFilter::default()));
+        let subscribed = filter.clone();
+        let tx = changes.clone();
         let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
             match result {
                 Ok(event) => {
-                    if relevant(&event, &filter.lock().unwrap_or_else(|p| p.into_inner())) {
+                    if subscribed.lock().unwrap_or_else(|p| p.into_inner()).accepts(&event) {
                         let _ = tx.try_send(());
                     }
                 }
                 Err(err) => tracing::warn!("[browser] HTML preview watch error: {err}"),
             }
         })?;
-        let mut live = Self { watcher, directories: HashSet::new(), files };
-        live.track(grant.entry())?;
+        let mut live = Self {
+            root: root.to_owned(),
+            entry: entry.to_owned(),
+            changes,
+            watcher,
+            directories: HashSet::new(),
+            filter,
+            loaded: false,
+        };
+        live.track(entry)?;
+        Ok(live)
+    }
+
+    fn start(app: &AppHandle, grant: &Arc<DocGrant>) -> notify::Result<Self> {
+        let (tx, mut rx) = mpsc::channel::<()>(1);
+        let live = Self::attach(grant.root(), grant.entry(), tx)?;
         let weak = Arc::downgrade(grant);
         let app = app.clone();
-        // Only the watcher owns the sender. Dropping it on last unbind or
+        // Only LiveReload owns senders. Dropping it on last unbind or
         // revocation cancels the pending work and releases the app handle.
         tauri::async_runtime::spawn(async move {
             while rx.recv().await.is_some() {
@@ -114,19 +151,39 @@ impl LiveReload {
         }
     }
 
+    /// A pathname may now name a different directory. Install the new
+    /// entry watch before dropping the previous handles. Resources that
+    /// are still used re-register as the fresh document requests them.
+    pub(super) fn begin_page(&mut self) -> notify::Result<()> {
+        if self.loaded {
+            *self = Self::attach(&self.root, &self.entry, self.changes.clone())?;
+        }
+        self.loaded = true;
+        Ok(())
+    }
+
     pub(super) fn track(&mut self, file: &Path) -> notify::Result<()> {
         let Some(parent) = file.parent() else { return Ok(()) };
-        // A looping fetch must not allocate a watcher per directory forever.
-        if !self.directories.contains(parent) {
-            if self.directories.len() >= 128 {
-                return Ok(());
-            }
-            self.watcher.watch(parent, RecursiveMode::NonRecursive)?;
-            self.directories.insert(parent.to_owned());
+        if !parent.starts_with(&self.root) {
+            return Ok(());
         }
-        let mut files = self.files.lock().unwrap_or_else(|p| p.into_inner());
-        if files.len() < 4096 {
-            files.insert(event_key(file));
+        // Watch the parent of each intermediate directory for replacement,
+        // never the entire subtree or anything above the preview root.
+        for dir in parent.ancestors() {
+            if self.directories.contains(dir) || self.directories.len() >= 128 {
+                break;
+            }
+            self.watcher.watch(dir, RecursiveMode::NonRecursive)?;
+            self.directories.insert(dir.to_owned());
+            self.filter.lock().unwrap_or_else(|p| p.into_inner())
+                .directories.insert(event_key(dir));
+            if dir == self.root {
+                break;
+            }
+        }
+        let mut filter = self.filter.lock().unwrap_or_else(|p| p.into_inner());
+        if filter.files.len() < 4096 {
+            filter.files.insert(event_key(file));
         }
         Ok(())
     }
@@ -152,6 +209,36 @@ impl DocGuests {
 mod tests {
     use super::*;
     use notify::event::{AccessKind, ModifyKind, RenameMode};
+
+    #[test]
+    fn directory_replacement_rebinds_the_watch_and_drops_stale_resources() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let entry = root.join("index.html");
+        let assets = root.join("assets");
+        let script = assets.join("plot.js");
+        std::fs::create_dir(&assets).unwrap();
+        std::fs::write(&entry, "preview").unwrap();
+        std::fs::write(&script, "v1").unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let mut live = LiveReload::attach(&root, &entry, tx).unwrap();
+        live.begin_page().unwrap();
+        live.track(&script).unwrap();
+        let old = live.filter.clone();
+        let rename = notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(assets.clone());
+        assert!(old.lock().unwrap().accepts(&rename));
+        std::fs::rename(&assets, root.join("old")).unwrap();
+        std::fs::create_dir(&assets).unwrap();
+        std::fs::write(&script, "v2").unwrap();
+        live.begin_page().unwrap();
+        assert!(!Arc::ptr_eq(&live.filter, &old));
+        assert!(!live.directories.contains(&assets));
+        live.track(&script).unwrap();
+        assert!(live.directories.contains(&assets));
+        let edit = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(script);
+        assert!(live.filter.lock().unwrap().accepts(&edit));
+    }
 
     #[test]
     fn generated_asset_follows_missing_directories_one_at_a_time() {
