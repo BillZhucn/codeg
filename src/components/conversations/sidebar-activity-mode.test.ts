@@ -699,4 +699,61 @@ describe("buildActivityRows", () => {
       { kind: "activity-group", groupId: "today", count: 1 },
     ])
   })
+
+  it("counts all running sessions across subtrees in the Priorities header", () => {
+    // Scenario 1: running root + running child (tree A) and running root (tree B) = 3.
+    const runningRootA = conv(1, 10, {
+      status: "in_progress",
+      child_count: 1,
+      running_child_count: 1,
+      updated_at: dayIso(0, 11),
+    })
+    const runningChildA = conv(11, 10, {
+      parent_id: 1,
+      status: "in_progress",
+      updated_at: dayIso(0, 12),
+    })
+    const runningRootB = conv(2, 10, {
+      status: "in_progress",
+      updated_at: dayIso(0, 10),
+    })
+    const rowsA = buildActivityRows({
+      conversations: [runningRootA, runningRootB],
+      childrenByParent: new Map([[1, [runningChildA]]]),
+      conversationExpanded: new Set([1]),
+      currentTime: NOW,
+    })
+    expect(
+      rowsA.find(
+        (r) => r.kind === "activity-group" && r.groupId === "priorities"
+      )
+    ).toEqual({
+      kind: "activity-group",
+      groupId: "priorities",
+      count: 3,
+      isFirst: true,
+    })
+
+    // Scenario 2: idle root with 2 unloaded running children + running root = 3.
+    const idleRootWithTwoRunning = conv(3, 10, {
+      status: "pending_review",
+      child_count: 2,
+      running_child_count: 2,
+      updated_at: dayIso(0, 13),
+    })
+    const rowsB = buildActivityRows({
+      conversations: [idleRootWithTwoRunning, runningRootB],
+      currentTime: NOW,
+    })
+    expect(
+      rowsB.find(
+        (r) => r.kind === "activity-group" && r.groupId === "priorities"
+      )
+    ).toEqual({
+      kind: "activity-group",
+      groupId: "priorities",
+      count: 3,
+      isFirst: true,
+    })
+  })
 })

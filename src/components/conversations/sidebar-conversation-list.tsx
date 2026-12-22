@@ -134,10 +134,10 @@ import {
   buildSidebarLayout,
   collectActiveSubtreeParentIds,
   EMPTY_SIDEBAR_LAYOUT,
+  countConversationTreeAwaiting,
+  countConversationTreeRunning,
+  countConversationTreeUnchecked,
   isConversationPriority,
-  isConversationTreeAwaiting,
-  isConversationTreeRunning,
-  isConversationTreeUnchecked,
   layoutFolderIds,
   layoutToEntries,
   locateEntry,
@@ -1902,14 +1902,24 @@ export function SidebarConversationList({
   const folderRunningCounts = useMemo(() => {
     const map = new Map<number, number>()
     for (const conv of conversations) {
-      if (!isConversationTreeRunning(conv, childrenByParent, childrenLoading)) {
-        continue
-      }
+      if (!showAssistant && conv.source === "personal_agent") continue
+      const count = countConversationTreeRunning(
+        conv,
+        childrenByParent,
+        childrenLoading
+      )
+      if (count <= 0) continue
       const groupId = displayChildToParent.get(conv.folder_id) ?? conv.folder_id
-      map.set(groupId, (map.get(groupId) ?? 0) + 1)
+      map.set(groupId, (map.get(groupId) ?? 0) + count)
     }
     return map
-  }, [conversations, displayChildToParent, childrenByParent, childrenLoading])
+  }, [
+    conversations,
+    displayChildToParent,
+    showAssistant,
+    childrenByParent,
+    childrenLoading,
+  ])
 
   // Blocked sessions per display group — same shape and the same "count the FULL
   // list" rule as the running badge above, so neither the completed filter nor a
@@ -1919,23 +1929,22 @@ export function SidebarConversationList({
     const map = new Map<number, number>()
     if (!attention || attention.size === 0) return map
     for (const conv of conversations) {
-      if (
-        !isConversationTreeAwaiting(
-          conv,
-          attention,
-          childrenByParent,
-          parentByConversationId
-        )
-      ) {
-        continue
-      }
+      if (!showAssistant && conv.source === "personal_agent") continue
+      const count = countConversationTreeAwaiting(
+        conv,
+        attention,
+        childrenByParent,
+        parentByConversationId
+      )
+      if (count <= 0) continue
       const groupId = displayChildToParent.get(conv.folder_id) ?? conv.folder_id
-      map.set(groupId, (map.get(groupId) ?? 0) + 1)
+      map.set(groupId, (map.get(groupId) ?? 0) + count)
     }
     return map
   }, [
     conversations,
     displayChildToParent,
+    showAssistant,
     attention,
     childrenByParent,
     parentByConversationId,
@@ -1946,18 +1955,15 @@ export function SidebarConversationList({
     if (uncheckedIds.size === 0) return map
     for (const conv of conversations) {
       if (!showAssistant && conv.source === "personal_agent") continue
-      if (
-        !isConversationTreeUnchecked(
-          conv,
-          uncheckedIds,
-          childrenByParent,
-          parentByConversationId
-        )
-      ) {
-        continue
-      }
+      const count = countConversationTreeUnchecked(
+        conv,
+        uncheckedIds,
+        childrenByParent,
+        parentByConversationId
+      )
+      if (count <= 0) continue
       const groupId = displayChildToParent.get(conv.folder_id) ?? conv.folder_id
-      map.set(groupId, (map.get(groupId) ?? 0) + 1)
+      map.set(groupId, (map.get(groupId) ?? 0) + count)
     }
     return map
   }, [

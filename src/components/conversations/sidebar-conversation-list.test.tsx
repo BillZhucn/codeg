@@ -2131,6 +2131,38 @@ describe("SidebarConversationList — folder groups", () => {
     ).not.toBeNull()
   })
 
+  it("badges folders and groups with actual running session counts inside subtrees", () => {
+    groupWith(
+      [5, 6],
+      [
+        conv(11, 5, {
+          status: "in_progress",
+          child_count: 1,
+          running_child_count: 1,
+        }),
+        conv(12, 6, {
+          status: "pending_review",
+          child_count: 2,
+          running_child_count: 2,
+        }),
+      ]
+    )
+    const { container } = render(tree())
+
+    const folder5 = container.querySelector('[data-folder-id="5"]')
+    expect(
+      folder5?.querySelector('[title="2 sessions running"]')
+    ).not.toBeNull()
+    const folder6 = container.querySelector('[data-folder-id="6"]')
+    expect(
+      folder6?.querySelector('[title="2 sessions running"]')
+    ).not.toBeNull()
+    const heading = container.querySelector('[data-folder-group-id="7"]')
+    expect(
+      heading?.querySelector('[title="4 sessions running"]')
+    ).not.toBeNull()
+  })
+
   it("renders no group badge when nothing in it is running", () => {
     groupWith([5], [conv(11, 5, { status: "done" })])
     const { container } = render(tree())
@@ -3053,6 +3085,54 @@ describe("SidebarConversationList — active sub-session trees", () => {
     ).toBe(810)
     expect(
       document.querySelector('[data-conversation-id="801"]')
+    ).not.toBeNull()
+  })
+
+  it("counts all running sessions across subtrees in Recent priorities header and folder badge", async () => {
+    const runningRoot = conv(900, 1, {
+      title: "Running Root",
+      status: "in_progress",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const runningChild = conv(901, 1, {
+      title: "Running Child",
+      parent_id: 900,
+      status: "in_progress",
+    })
+    const secondRoot = conv(910, 1, {
+      title: "Second Running Root",
+      status: "in_progress",
+    })
+
+    listChildrenSpy.mockImplementation(async (parentId: number) => {
+      if (parentId === 900) return [runningChild]
+      return []
+    })
+
+    useAppWorkspaceStore.setState({
+      conversations: [runningRoot, secondRoot],
+    })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent />
+      </NextIntlClientProvider>
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const prioritiesHeader = document.querySelector(
+      '[data-recent-time-group="priorities"]'
+    )
+    expect(prioritiesHeader?.textContent).toContain("3")
+
+    const folderBtn = document.querySelector('[data-folder-id="1"]')
+    expect(
+      folderBtn?.querySelector('[title="3 sessions running"]')
     ).not.toBeNull()
   })
 })
