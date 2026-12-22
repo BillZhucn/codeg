@@ -48,9 +48,9 @@ import {
   type SidebarConversationListHandle,
 } from "@/components/conversations/sidebar-conversation-list"
 import {
-  isConversationTreeAwaiting,
-  isConversationTreeRunning,
-  isConversationTreeUnchecked,
+  countConversationTreeAwaiting,
+  countConversationTreeRunning,
+  countConversationTreeUnchecked,
 } from "@/components/conversations/sidebar-conversation-grouping"
 import { HarnessUpdatesBadge } from "@/components/harness/harness-updates-badge"
 import { ExtensionIcon } from "@/components/extensions/extension-icon"
@@ -331,27 +331,19 @@ export function Sidebar() {
       if (conv.kind !== "chat" && !openFolderIds.has(conv.folder_id)) continue
       if (!showAssistant && conv.source === "personal_agent") continue
       if (tagActive && !matchesTagFilter(conv, tagFilter)) continue
-      if (
-        isConversationTreeAwaiting(
-          conv,
-          attention,
-          undefined,
-          parentByConversationId
-        )
-      ) {
-        awaiting += 1
-      } else if (isConversationTreeRunning(conv)) {
-        running += 1
-      } else if (
-        isConversationTreeUnchecked(
-          conv,
-          uncheckedIds,
-          undefined,
-          parentByConversationId
-        )
-      ) {
-        unchecked += 1
-      }
+      awaiting += countConversationTreeAwaiting(
+        conv,
+        attention,
+        undefined,
+        parentByConversationId
+      )
+      running += countConversationTreeRunning(conv)
+      unchecked += countConversationTreeUnchecked(
+        conv,
+        uncheckedIds,
+        undefined,
+        parentByConversationId
+      )
     }
     return {
       awaitingCount: awaiting,

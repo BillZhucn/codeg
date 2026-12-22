@@ -1082,6 +1082,132 @@ describe("Sidebar — Activity mode switcher & Focus session toggle", () => {
     })
   })
 
+  it("counts all running sessions across subtrees on the Activity tab badge", () => {
+    // Scenario 1: running root + 1 unloaded running child + another running root = 3.
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 7 } as FolderDetail],
+      conversations: [
+        {
+          id: 50,
+          folder_id: 7,
+          status: "in_progress",
+          kind: "regular",
+          source: "ui",
+          child_count: 1,
+          running_child_count: 1,
+          tag_ids: [],
+        } as unknown as DbConversationSummary,
+        {
+          id: 51,
+          folder_id: 7,
+          status: "in_progress",
+          kind: "regular",
+          source: "ui",
+          tag_ids: [],
+        } as unknown as DbConversationSummary,
+      ],
+    })
+    const { rerender } = renderSidebar()
+    let activityTab = screen.getByRole("tab", { name: /Activity/ })
+    let badge = activityTab.querySelector('[data-activity-badge="running"]')
+    expect(badge?.getAttribute("title")).toBe("3 sessions running")
+    expect(badge?.querySelector("[aria-hidden]")?.textContent).toBe("3")
+
+    // Scenario 2: idle root with 2 unloaded running children + another running root = 3.
+    act(() => {
+      useAppWorkspaceStore.setState({
+        conversations: [
+          {
+            id: 52,
+            folder_id: 7,
+            status: "pending_review",
+            kind: "regular",
+            source: "ui",
+            child_count: 2,
+            running_child_count: 2,
+            tag_ids: [],
+          } as unknown as DbConversationSummary,
+          {
+            id: 53,
+            folder_id: 7,
+            status: "in_progress",
+            kind: "regular",
+            source: "ui",
+            tag_ids: [],
+          } as unknown as DbConversationSummary,
+        ],
+      })
+    })
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <HarnessViewProvider>
+          <Sidebar />
+        </HarnessViewProvider>
+      </NextIntlClientProvider>
+    )
+    activityTab = screen.getByRole("tab", { name: /Activity/ })
+    badge = activityTab.querySelector('[data-activity-badge="running"]')
+    expect(badge?.getAttribute("title")).toBe("3 sessions running")
+    expect(badge?.querySelector("[aria-hidden]")?.textContent).toBe("3")
+  })
+
+  it("counts multiple awaiting and unchecked sessions within a single tree on the Activity tab badge", () => {
+    resetConversationUncheckedStore({ clearPredicate: true })
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 7 } as FolderDetail],
+      conversations: [
+        {
+          id: 60,
+          folder_id: 7,
+          status: "pending_review",
+          kind: "regular",
+          source: "ui",
+          child_count: 2,
+          running_child_count: 0,
+          tag_ids: [],
+        } as unknown as DbConversationSummary,
+      ],
+    })
+    useAppWorkspaceStore.getState().recordConversationParents([
+      { id: 61, parent_id: 60 },
+      { id: 62, parent_id: 60 },
+    ])
+    mockState.attention = new Map([
+      [60, "permission"],
+      [62, "question"],
+    ])
+    const { rerender } = renderSidebar()
+    let activityTab = screen.getByRole("tab", { name: /Activity/ })
+    const awaitingBadge = activityTab.querySelector(
+      '[data-activity-badge="awaiting"]'
+    )
+    expect(awaitingBadge?.querySelector("[aria-hidden]")?.textContent).toBe("2")
+
+    mockState.attention = null
+    act(() => {
+      useConversationUncheckedStore.setState({
+        uncheckedIds: new Set([61, 62]),
+      })
+    })
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <HarnessViewProvider>
+          <Sidebar />
+        </HarnessViewProvider>
+      </NextIntlClientProvider>
+    )
+    activityTab = screen.getByRole("tab", { name: /Activity/ })
+    const uncheckedBadge = activityTab.querySelector(
+      '[data-activity-badge="unchecked"]'
+    )
+    expect(uncheckedBadge?.querySelector("[aria-hidden]")?.textContent).toBe(
+      "2"
+    )
+    act(() => {
+      resetConversationUncheckedStore({ clearPredicate: true })
+    })
+  })
+
   it("toggles Focus session view from View options", async () => {
     renderSidebar()
     await userEvent.click(screen.getByRole("button", { name: "View options" }))
