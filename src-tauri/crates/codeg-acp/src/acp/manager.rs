@@ -99,6 +99,25 @@ impl From<AcpError> for SendGateError {
     }
 }
 
+/// Returned when reserving an idle session for per-call option overrides fails.
+#[derive(Debug)]
+pub enum IdleOptionError {
+    Busy,
+    BlockedOnUser,
+    Denied(String),
+    Options(crate::acp::session_options::SessionOptionError),
+    Failed(AcpError),
+}
+
+/// Proof that `prompt_lock` is held and session option overrides succeeded on
+/// an idle target connection; consume with
+/// [`ConnectionManager::send_prompt_linked_with_reservation`].
+pub struct IdleOptionReservation {
+    prompt_guard: tokio::sync::OwnedMutexGuard<()>,
+    admission: Option<PromptAdmission>,
+    pub applied: codeg_protocol::acp::session_options::AppliedSessionOptions,
+}
+
 impl From<SendGateError> for AcpError {
     fn from(error: SendGateError) -> Self {
         match error {
@@ -2499,6 +2518,44 @@ impl ConnectionManager {
         &self,
         db: &AppDatabase,
         conn_id: &str,
+        blocks: Vec<PromptInputBlock>,
+        folder_id: Option<i32>,
+        conversation_id: Option<i32>,
+        delegation: Option<crate::acp::delegation::spawner::DelegationLink>,
+        client_message_id: Option<String>,
+        internal_suffix: Vec<PromptInputBlock>,
+        reply_token: Option<String>,
+        receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
+        rewind: Option<crate::acp::rewind::RewindTarget>,
+        branch_edit: Option<crate::acp::edit_branch::BranchEditTarget>,
+        source: PromptSource,
+        prepared: Option<prompt_admission::PreparedSend>,
+    ) -> Result<PromptSendOutcome, AcpError> {
+        self.send_prompt_linked_full_inner(
+            db,
+            conn_id,
+            blocks,
+            folder_id,
+            conversation_id,
+            delegation,
+            client_message_id,
+            internal_suffix,
+            reply_token,
+            receipt,
+            rewind,
+            branch_edit,
+            source,
+            prepared,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_prompt_linked_full_inner(
+        &self,
+        db: &AppDatabase,
+        conn_id: &str,
         mut blocks: Vec<PromptInputBlock>,
         folder_id: Option<i32>,
         conversation_id: Option<i32>,
@@ -2519,6 +2576,10 @@ impl ConnectionManager {
         // the handle's reservation: consumed once the prompt is enqueued,
         // refused or kept under a fresh handle; put back otherwise.
         prepared: Option<prompt_admission::PreparedSend>,
+        // A `prompt_lock` guard (and its pre-lock admission) already acquired
+        // by `reserve_idle_and_apply_options` so option overrides and prompt
+        // enqueue stay serialized against competing sends.
+        preacquired: Option<(tokio::sync::OwnedMutexGuard<()>, Option<PromptAdmission>)>,
     ) -> Result<PromptSendOutcome, AcpError> {
         // Reject an empty prompt up front, BEFORE any side effects: linking /
         // creating the conversation row, flipping it to InProgress, or emitting
@@ -2566,33 +2627,41 @@ impl ConnectionManager {
         // before every state change below — the rewind, linking or creating
         // the row, `InProgress`, the display copy. Skipped outright while no
         // extension takes part in it: no input built, no lock, no await.
+        let (mut preacquired_guard, preacquired_adm, has_preacquired) = match preacquired {
+            Some((guard, adm)) => (Some(guard), adm, true),
+            None => (None, None, false),
+        };
         let mut reservation: Option<prompt_admission::HandleReservation> = None;
-        let mut admission = match prepared {
-            Some(prepared) => {
-                reservation = prepared.reservation;
-                Some(prepared.admission)
-            }
-            None if prompt_admission::admits_prompts() && source.is_admitted() => {
-                match prompt_admission::admit_prompt(
-                    self,
-                    PromptAdmissionRequest {
-                        conn_id,
-                        kind: PromptKind::Prompt,
-                        source: &source,
-                        blocks: &blocks,
-                        folder_id,
-                        conversation_id,
-                    },
-                )
-                .await?
-                {
-                    AdmissionDecision::Admit(admitted) => Some(admitted),
-                    AdmissionDecision::Deny(denial) => {
-                        return Ok(PromptSendOutcome::Denied(denial));
+        let mut admission = if has_preacquired {
+            preacquired_adm
+        } else {
+            match prepared {
+                Some(prepared) => {
+                    reservation = prepared.reservation;
+                    Some(prepared.admission)
+                }
+                None if prompt_admission::admits_prompts() && source.is_admitted() => {
+                    match prompt_admission::admit_prompt(
+                        self,
+                        PromptAdmissionRequest {
+                            conn_id,
+                            kind: PromptKind::Prompt,
+                            source: &source,
+                            blocks: &blocks,
+                            folder_id,
+                            conversation_id,
+                        },
+                    )
+                    .await?
+                    {
+                        AdmissionDecision::Admit(admitted) => Some(admitted),
+                        AdmissionDecision::Deny(denial) => {
+                            return Ok(PromptSendOutcome::Denied(denial));
+                        }
                     }
                 }
+                None => None,
             }
-            None => None,
         };
 
         // Extensions' `conversation.create.before` (plan §7.6): when this send
@@ -2671,7 +2740,22 @@ impl ConnectionManager {
         // 3): an activation that changed while the chain ran voids its result,
         // and the prompt is admitted again before anything below happens.
         let prompt_lock = self.clone_prompt_lock(conn_id).await?;
-        let _prompt_guard = if admission.is_some() {
+        let _prompt_guard = if let Some(guard) = preacquired_guard.take() {
+            if let Some(admitted) = admission.as_ref() {
+                if !prompt_admission::still_current(admitted) {
+                    return Err(AcpError::protocol(
+                        "the extensions that admit this prompt changed while applying session options; nothing was sent"
+                            .to_string(),
+                    ));
+                }
+                if let Some(state) = self.get_state(conn_id).await {
+                    if prompt_admission::stopped_since_admitted(admitted, &*state.read().await) {
+                        return Ok(PromptSendOutcome::Denied(prompt_admission::stopped_denial()));
+                    }
+                }
+            }
+            guard
+        } else if admission.is_some() {
             match self
                 .lock_admitted(conn_id, &prompt_lock, &mut admission)
                 .await?
@@ -6138,10 +6222,10 @@ impl ConnectionManager {
         crate::acp::session_options::SessionOptionError,
     > {
         use crate::acp::session_options::{
-            current_option_value, expect_landed, find_effort_option, find_mode_option,
-            find_model_option, format_available_options_summary, model_scope_option_ids,
-            resolve_mode_value, resolve_option_value, snapshot_applied_options,
-            visible_option_infos, SessionOptionError,
+            current_option_value, expect_landed, extract_model_override, find_effort_option,
+            find_mode_option, find_model_option, format_available_options_summary,
+            model_scope_option_ids, resolve_mode_value, resolve_option_value,
+            snapshot_applied_options, visible_option_infos, SessionOptionError,
         };
 
         const SETTER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -6221,9 +6305,14 @@ impl ConnectionManager {
             }
         }
 
-        // Pre-validate `model` before any mutation.
+        // Pre-validate `model` (including `config_options.model` or the
+        // model selector's own id inside `config_options`) before any mutation.
+        let init_model_override = extract_model_override(&init_raw_opts, overrides)
+            .map_err(|msg| SessionOptionError::invalid(format!("{msg}\n{init_summary}")))?;
         let mut model_planned = false;
-        if let Some(wanted_model) = overrides.model.as_deref() {
+        let mut init_model_cfg_key: Option<String> = None;
+        if let Some((cfg_key, wanted_model)) = init_model_override {
+            init_model_cfg_key = cfg_key;
             if scope_plan.is_empty() {
                 let model_opt = find_model_option(&init_raw_opts).ok_or_else(|| {
                     SessionOptionError::invalid(format!(
@@ -6232,7 +6321,7 @@ impl ConnectionManager {
                     ))
                 })?;
                 check_not_pinned(&model_opt.id)?;
-                resolve_option_value(model_opt, wanted_model)
+                resolve_option_value(model_opt, &wanted_model)
                     .map_err(|msg| SessionOptionError::invalid(format!("{msg}\n{init_summary}")))?;
                 model_planned = true;
             } else if let Some(model_opt) = find_model_option(&init_raw_opts) {
@@ -6257,6 +6346,9 @@ impl ConnectionManager {
                     .map_err(|msg| SessionOptionError::invalid(format!("{msg}\n{init_summary}")))?;
             }
             for (id, wanted) in &overrides.config_options {
+                if init_model_cfg_key.as_deref() == Some(id.as_str()) {
+                    continue;
+                }
                 check_not_pinned(id)?;
                 let opt = init_raw_opts.iter().find(|o| o.id == *id).ok_or_else(|| {
                     SessionOptionError::invalid(format!(
@@ -6282,18 +6374,18 @@ impl ConnectionManager {
                 .find(|o| o.id == id)
                 .map(current_option_value);
             if current.as_deref() != Some(resolved.as_str()) {
+                // Record previous value BEFORE calling the setter so a
+                // rewritten/mismatched response is also included in rollback.
+                applied_prev.push((id.clone(), prev));
                 let label = format!("config_options.{id}");
                 match self
                     .apply_single_config_override(conn_id, id.clone(), resolved, &label, &init_summary)
                     .await
                 {
                     Ok(true) => {
-                        applied_prev.push((id.clone(), prev));
                         unconfirmed.push(id.clone());
                     }
-                    Ok(false) => {
-                        applied_prev.push((id.clone(), prev));
-                    }
+                    Ok(false) => {}
                     Err(e) => {
                         self.rollback_overrides_if_needed(
                             conn_id,
@@ -6309,44 +6401,11 @@ impl ConnectionManager {
             handled_ids.insert(id);
         }
 
-        // 2. Model option.
-        if let Some(wanted_model) = overrides.model.as_deref() {
+        // 2. Model option (including `config_options.model` or selector id).
+        {
             let (_, modes, raw_opts, visible, pinned) = read_state().await;
             let summary = format_available_options_summary(agent_type, modes.as_ref(), &visible);
-            let model_opt = match find_model_option(&raw_opts) {
-                Some(o) => o,
-                None => {
-                    self.rollback_overrides_if_needed(
-                        conn_id,
-                        rollback_on_error,
-                        &applied_prev,
-                        applied_prev_mode.as_deref(),
-                    )
-                    .await;
-                    return Err(SessionOptionError::invalid(format!(
-                        "{} does not expose a model selector.\n{summary}",
-                        agent_type.as_wire()
-                    )));
-                }
-            };
-            if crate::acp::connection::config_option_never_replayed(
-                agent_type,
-                &pinned,
-                &model_opt.id,
-            ) {
-                self.rollback_overrides_if_needed(
-                    conn_id,
-                    rollback_on_error,
-                    &applied_prev,
-                    applied_prev_mode.as_deref(),
-                )
-                .await;
-                return Err(SessionOptionError::pinned(format!(
-                    "option '{}' is managed by environment/settings and cannot be overridden per call.\n{summary}",
-                    model_opt.id
-                )));
-            }
-            let resolved = match resolve_option_value(model_opt, wanted_model) {
+            let step2_model_override = match extract_model_override(&raw_opts, overrides) {
                 Ok(v) => v,
                 Err(msg) => {
                     self.rollback_overrides_if_needed(
@@ -6359,26 +6418,10 @@ impl ConnectionManager {
                     return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
                 }
             };
-            let prev = current_option_value(model_opt);
-            if prev != resolved {
-                match self
-                    .apply_single_config_override(
-                        conn_id,
-                        model_opt.id.clone(),
-                        resolved,
-                        "model",
-                        &summary,
-                    )
-                    .await
-                {
-                    Ok(true) => {
-                        applied_prev.push((model_opt.id.clone(), prev));
-                        unconfirmed.push("model".to_string());
-                    }
-                    Ok(false) => {
-                        applied_prev.push((model_opt.id.clone(), prev));
-                    }
-                    Err(e) => {
+            if let Some((cfg_key, wanted_model)) = step2_model_override {
+                let model_opt = match find_model_option(&raw_opts) {
+                    Some(o) => o,
+                    None => {
                         self.rollback_overrides_if_needed(
                             conn_id,
                             rollback_on_error,
@@ -6386,11 +6429,77 @@ impl ConnectionManager {
                             applied_prev_mode.as_deref(),
                         )
                         .await;
-                        return Err(e);
+                        return Err(SessionOptionError::invalid(format!(
+                            "{} does not expose a model selector.\n{summary}",
+                            agent_type.as_wire()
+                        )));
+                    }
+                };
+                if crate::acp::connection::config_option_never_replayed(
+                    agent_type,
+                    &pinned,
+                    &model_opt.id,
+                ) {
+                    self.rollback_overrides_if_needed(
+                        conn_id,
+                        rollback_on_error,
+                        &applied_prev,
+                        applied_prev_mode.as_deref(),
+                    )
+                    .await;
+                    return Err(SessionOptionError::pinned(format!(
+                        "option '{}' is managed by environment/settings and cannot be overridden per call.\n{summary}",
+                        model_opt.id
+                    )));
+                }
+                let resolved = match resolve_option_value(model_opt, &wanted_model) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.rollback_overrides_if_needed(
+                            conn_id,
+                            rollback_on_error,
+                            &applied_prev,
+                            applied_prev_mode.as_deref(),
+                        )
+                        .await;
+                        return Err(SessionOptionError::invalid(format!("{msg}\n{summary}")));
+                    }
+                };
+                let prev = current_option_value(model_opt);
+                if prev != resolved {
+                    // Record before calling so a rewritten answer rolls back too.
+                    applied_prev.push((model_opt.id.clone(), prev));
+                    match self
+                        .apply_single_config_override(
+                            conn_id,
+                            model_opt.id.clone(),
+                            resolved,
+                            "model",
+                            &summary,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            unconfirmed.push("model".to_string());
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.rollback_overrides_if_needed(
+                                conn_id,
+                                rollback_on_error,
+                                &applied_prev,
+                                applied_prev_mode.as_deref(),
+                            )
+                            .await;
+                            return Err(e);
+                        }
                     }
                 }
+                handled_ids.insert(model_opt.id.clone());
+                if let Some(k) = cfg_key {
+                    handled_ids.insert(k);
+                }
             }
-            handled_ids.insert(model_opt.id.clone());
         }
 
         // 3. Effort option (re-read after any model switch).
@@ -6445,6 +6554,7 @@ impl ConnectionManager {
             };
             let prev = current_option_value(effort_opt);
             if prev != resolved {
+                applied_prev.push((effort_opt.id.clone(), prev));
                 match self
                     .apply_single_config_override(
                         conn_id,
@@ -6456,12 +6566,9 @@ impl ConnectionManager {
                     .await
                 {
                     Ok(true) => {
-                        applied_prev.push((effort_opt.id.clone(), prev));
                         unconfirmed.push("effort".to_string());
                     }
-                    Ok(false) => {
-                        applied_prev.push((effort_opt.id.clone(), prev));
-                    }
+                    Ok(false) => {}
                     Err(e) => {
                         self.rollback_overrides_if_needed(
                             conn_id,
@@ -6514,6 +6621,7 @@ impl ConnectionManager {
                 };
                 let prev = current_option_value(mode_opt);
                 if prev != resolved {
+                    applied_prev.push((mode_opt.id.clone(), prev));
                     match self
                         .apply_single_config_override(
                             conn_id,
@@ -6525,12 +6633,9 @@ impl ConnectionManager {
                         .await
                     {
                         Ok(true) => {
-                            applied_prev.push((mode_opt.id.clone(), prev));
                             unconfirmed.push("mode".to_string());
                         }
-                        Ok(false) => {
-                            applied_prev.push((mode_opt.id.clone(), prev));
-                        }
+                        Ok(false) => {}
                         Err(e) => {
                             self.rollback_overrides_if_needed(
                                 conn_id,
@@ -6559,7 +6664,7 @@ impl ConnectionManager {
                     }
                 };
                 if mode_state.current_mode_id != resolved {
-                    let prev_mode = mode_state.current_mode_id.clone();
+                    applied_prev_mode = Some(mode_state.current_mode_id.clone());
                     let outcome = match tokio::time::timeout(
                         SETTER_TIMEOUT,
                         self.set_mode_and_wait(conn_id, resolved.clone()),
@@ -6594,12 +6699,9 @@ impl ConnectionManager {
                     };
                     match expect_landed("mode", &resolved, &outcome, &summary) {
                         Ok(true) => {
-                            applied_prev_mode = Some(prev_mode);
                             unconfirmed.push("mode".to_string());
                         }
-                        Ok(false) => {
-                            applied_prev_mode = Some(prev_mode);
-                        }
+                        Ok(false) => {}
                         Err(e) => {
                             self.rollback_overrides_if_needed(
                                 conn_id,
@@ -6677,18 +6779,16 @@ impl ConnectionManager {
             };
             let prev = current_option_value(opt);
             if prev != resolved {
+                applied_prev.push((id.clone(), prev));
                 let label = format!("config_options.{id}");
                 match self
                     .apply_single_config_override(conn_id, id.clone(), resolved, &label, &summary)
                     .await
                 {
                     Ok(true) => {
-                        applied_prev.push((id.clone(), prev));
                         unconfirmed.push(id.clone());
                     }
-                    Ok(false) => {
-                        applied_prev.push((id.clone(), prev));
-                    }
+                    Ok(false) => {}
                     Err(e) => {
                         self.rollback_overrides_if_needed(
                             conn_id,
@@ -6709,6 +6809,130 @@ impl ConnectionManager {
             &final_visible,
             unconfirmed,
         ))
+    }
+
+    /// Run `prompt_admission` (outside `prompt_lock`), acquire `prompt_lock`,
+    /// verify the target connection is still idle, and apply `overrides` with
+    /// best-effort rollback while keeping `prompt_lock` held so no competing
+    /// send can start a turn before the caller enqueues its prompt via
+    /// [`Self::send_prompt_linked_with_reservation`].
+    #[allow(clippy::too_many_arguments)]
+    #[codeg_macros::boxed_async]
+    pub async fn reserve_idle_and_apply_options(
+        &self,
+        conn_id: &str,
+        blocks: &[PromptInputBlock],
+        folder_id: i32,
+        conversation_id: i32,
+        source: &PromptSource,
+        overrides: &codeg_protocol::acp::session_options::SessionOptionOverrides,
+    ) -> Result<IdleOptionReservation, IdleOptionError> {
+        let mut admitted_blocks = blocks.to_vec();
+        strip_route_separator_from_prompt(&mut admitted_blocks);
+        let mut admission = if prompt_admission::admits_prompts() && source.is_admitted() {
+            match prompt_admission::admit_prompt(
+                self,
+                PromptAdmissionRequest {
+                    conn_id,
+                    kind: PromptKind::Prompt,
+                    source,
+                    blocks: &admitted_blocks,
+                    folder_id: Some(folder_id),
+                    conversation_id: Some(conversation_id),
+                },
+            )
+            .await
+            {
+                Ok(AdmissionDecision::Admit(admitted)) => Some(admitted),
+                Ok(AdmissionDecision::Deny(denial)) => {
+                    return Err(IdleOptionError::Denied(denial.reason));
+                }
+                Err(err) => return Err(IdleOptionError::Failed(err)),
+            }
+        } else {
+            None
+        };
+
+        let prompt_lock = self
+            .clone_prompt_lock(conn_id)
+            .await
+            .map_err(IdleOptionError::Failed)?;
+        let prompt_guard = if admission.is_some() {
+            match self
+                .lock_admitted(conn_id, &prompt_lock, &mut admission)
+                .await
+                .map_err(IdleOptionError::Failed)?
+            {
+                Ok(guard) => guard,
+                Err(denial) => return Err(IdleOptionError::Denied(denial.reason)),
+            }
+        } else {
+            prompt_lock.lock_owned().await
+        };
+
+        let state_arc = self
+            .get_state(conn_id)
+            .await
+            .ok_or_else(|| IdleOptionError::Failed(AcpError::ConnectionNotFound(conn_id.into())))?;
+        {
+            let s = state_arc.read().await;
+            if s.pending_permission.is_some()
+                || s.pending_question.is_some()
+                || s.pending_plan_approval.is_some()
+            {
+                return Err(IdleOptionError::BlockedOnUser);
+            }
+            if s.turn_in_flight
+                || matches!(s.status, ConnectionStatus::Prompting)
+                || crate::acp::rewind::hold_blocks(s.rewind_hold.as_ref(), None)
+            {
+                return Err(IdleOptionError::Busy);
+            }
+        }
+
+        let applied = self
+            .apply_session_option_overrides(conn_id, overrides, true)
+            .await
+            .map_err(IdleOptionError::Options)?;
+        Ok(IdleOptionReservation {
+            prompt_guard,
+            admission,
+            applied,
+        })
+    }
+
+    /// Consume an [`IdleOptionReservation`] and enqueue a linked prompt while
+    /// keeping `prompt_lock` held continuously since option overrides finished.
+    #[allow(clippy::too_many_arguments)]
+    #[codeg_macros::boxed_async]
+    pub async fn send_prompt_linked_with_reservation(
+        &self,
+        db: &AppDatabase,
+        conn_id: &str,
+        reservation: IdleOptionReservation,
+        blocks: Vec<PromptInputBlock>,
+        folder_id: i32,
+        conversation_id: i32,
+        source: PromptSource,
+    ) -> Result<PromptSendOutcome, AcpError> {
+        self.send_prompt_linked_full_inner(
+            db,
+            conn_id,
+            blocks,
+            Some(folder_id),
+            Some(conversation_id),
+            None,
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            source,
+            None,
+            Some((reservation.prompt_guard, reservation.admission)),
+        )
+        .await
     }
 
     /// Poll a connection's `SessionState` until the agent signals it has

@@ -552,6 +552,40 @@ pub fn expect_landed(
     }
 }
 
+/// Extract the effective model override from top-level `overrides.model` or a
+/// model-selector entry inside `overrides.config_options` (`model_opt.id` or
+/// literal `"model"`). Rejects conflicting values when both specify the model
+/// under different values, and returns `(matched_config_key, value)` so the
+/// caller marks that `config_options` entry handled during the model phase.
+pub fn extract_model_override(
+    options: &[SessionConfigOptionInfo],
+    overrides: &SessionOptionOverrides,
+) -> Result<Option<(Option<String>, String)>, String> {
+    let model_opt_id = find_model_option(options).map(|o| o.id.as_str());
+    let cfg_entry = model_opt_id
+        .and_then(|id| overrides.config_options.get(id).map(|v| (id.to_string(), v.as_str())))
+        .or_else(|| {
+            overrides
+                .config_options
+                .get("model")
+                .map(|v| ("model".to_string(), v.as_str()))
+        });
+    match (overrides.model.as_deref(), cfg_entry) {
+        (Some(top), Some((cfg_key, cfg_val))) => {
+            if !top.eq_ignore_ascii_case(cfg_val) {
+                Err(format!(
+                    "conflicting model overrides: `model`={top:?} vs `config_options.{cfg_key}`={cfg_val:?}"
+                ))
+            } else {
+                Ok(Some((Some(cfg_key), top.to_string())))
+            }
+        }
+        (Some(top), None) => Ok(Some((None, top.to_string()))),
+        (None, Some((cfg_key, cfg_val))) => Ok(Some((Some(cfg_key), cfg_val.to_string()))),
+        (None, None) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -812,5 +846,47 @@ mod tests {
             .code,
             "invalid_options"
         );
+    }
+
+    #[test]
+    fn extract_model_override_normalizes_config_options_and_rejects_conflicts() {
+        let opts = vec![select_opt(
+            "model_id",
+            "Model",
+            Some("model"),
+            "m1",
+            &[("m1", "M1"), ("m2", "M2")],
+        )];
+
+        let mut cfg_only = SessionOptionOverrides::default();
+        cfg_only.config_options.insert("model_id".into(), "m2".into());
+        assert_eq!(
+            extract_model_override(&opts, &cfg_only).unwrap(),
+            Some((Some("model_id".into()), "m2".into()))
+        );
+
+        let mut literal_model = SessionOptionOverrides::default();
+        literal_model.config_options.insert("model".into(), "m2".into());
+        assert_eq!(
+            extract_model_override(&opts, &literal_model).unwrap(),
+            Some((Some("model".into()), "m2".into()))
+        );
+
+        let mut same = SessionOptionOverrides {
+            model: Some("m2".into()),
+            ..Default::default()
+        };
+        same.config_options.insert("model_id".into(), "M2".into());
+        assert_eq!(
+            extract_model_override(&opts, &same).unwrap(),
+            Some((Some("model_id".into()), "m2".into()))
+        );
+
+        let mut conflict = SessionOptionOverrides {
+            model: Some("m1".into()),
+            ..Default::default()
+        };
+        conflict.config_options.insert("model_id".into(), "m2".into());
+        assert!(extract_model_override(&opts, &conflict).is_err());
     }
 }
