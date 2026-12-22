@@ -1,4 +1,5 @@
 import { mergeAttributes, Node, type JSONContent } from "@tiptap/core"
+import { Plugin, PluginKey, TextSelection } from "@tiptap/pm/state"
 import { ReactNodeViewRenderer } from "@tiptap/react"
 
 import { deleteReferenceThroughGap } from "../reference-backspace"
@@ -66,7 +67,10 @@ export const Reference = Node.create({
   group: "inline",
   inline: true,
   atom: true,
-  selectable: true,
+  // Keep inline reference badges out of NodeSelection so ArrowLeft/click before
+  // a badge leave a collapsed TextSelection instead of selecting the atom and
+  // letting the next Space/character replace the badge.
+  selectable: false,
   draggable: false,
 
   addAttributes() {
@@ -121,7 +125,55 @@ export const Reference = Node.create({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(ReferenceView)
+    // @tiptap/core swallows mousedown on non-selectable node views by default;
+    // the badge has no interactive inner controls, so let ProseMirror see
+    // pointer, drag-selection, and clipboard events.
+    return ReactNodeViewRenderer(ReferenceView, { stopEvent: () => false })
+  },
+
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: new PluginKey("referenceClickCaret"),
+        props: {
+          handleClickOn(view, pos, node, nodePos, event, direct) {
+            if (!direct || !view.editable || node?.type.name !== NODE_NAME) {
+              return false
+            }
+            if (
+              event.button !== 0 ||
+              event.shiftKey ||
+              event.ctrlKey ||
+              event.metaKey ||
+              event.altKey
+            ) {
+              return false
+            }
+            const dom = view.nodeDOM(nodePos)
+            const rect =
+              dom instanceof Element ? dom.getBoundingClientRect() : null
+            let targetPos: number
+            if (dom instanceof Element && rect && rect.width > 0) {
+              const mid = (rect.left + rect.right) / 2
+              const isRtl =
+                typeof window !== "undefined" &&
+                window.getComputedStyle(dom).direction === "rtl"
+              const before = isRtl ? event.clientX >= mid : event.clientX < mid
+              targetPos = before ? nodePos : nodePos + node.nodeSize
+            } else {
+              targetPos = pos <= nodePos ? nodePos : nodePos + node.nodeSize
+            }
+            if (!view.hasFocus()) view.focus()
+            view.dispatch(
+              view.state.tr
+                .setSelection(TextSelection.create(view.state.doc, targetPos))
+                .setMeta("pointer", true)
+            )
+            return true
+          },
+        },
+      }),
+    ]
   },
 
   addKeyboardShortcuts() {
