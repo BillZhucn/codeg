@@ -756,4 +756,56 @@ describe("buildActivityRows", () => {
       isFirst: true,
     })
   })
+
+  it("peeks only running, awaiting, or unchecked children under collapsed parents in Activity mode", () => {
+    const parent = conv(1, 10, {
+      status: "pending_review",
+      child_count: 4,
+      running_child_count: 1,
+      updated_at: dayIso(0, 11),
+    })
+    const runningChild = conv(11, 10, { parent_id: 1, status: "in_progress" })
+    const awaitingChild = conv(12, 10, {
+      parent_id: 1,
+      status: "pending_review",
+    })
+    const uncheckedChild = conv(13, 10, {
+      parent_id: 1,
+      kind: "ask",
+      status: "pending_review",
+    })
+    const settledChild = conv(14, 10, { parent_id: 1, status: "completed" })
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [1, [runningChild, awaitingChild, uncheckedChild, settledChild]],
+    ])
+    const attention: AttentionIndex = new Map([[12, "permission"]])
+    const uncheckedIds = new Set([13])
+
+    const collapsedRows = buildActivityRows({
+      conversations: [parent],
+      attention,
+      uncheckedIds,
+      childrenByParent,
+      currentTime: NOW,
+    })
+    expect(
+      collapsedRows
+        .filter((r): r is ConversationRow => r.kind === "conversation")
+        .map((r) => `${r.conversation.id}@${r.depth}`)
+    ).toEqual(["1@0", "11@1", "12@1", "13@1"])
+
+    const expandedRows = buildActivityRows({
+      conversations: [parent],
+      attention,
+      uncheckedIds,
+      conversationExpanded: new Set([1]),
+      childrenByParent,
+      currentTime: NOW,
+    })
+    expect(
+      expandedRows
+        .filter((r): r is ConversationRow => r.kind === "conversation")
+        .map((r) => `${r.conversation.id}@${r.depth}`)
+    ).toEqual(["1@0", "11@1", "12@1", "13@1", "14@1"])
+  })
 })
