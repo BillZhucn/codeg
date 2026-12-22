@@ -3895,6 +3895,8 @@
         "steerQueuedInstead": "Mis en file d'attente — il sera envoyé au tour suivant.",
         "sendingMessage": "Envoi en cours…",
         "queuedWhileOffline": "Hors ligne — mis en file d'attente pour être envoyé dès la reconnexion.",
+        "sendWhenConnected": "Envoyer dès la connexion",
+        "waitingToSend": "En attente de connexion. Modifier le message annule l’envoi automatique.",
         "heldWhileResponding": "Réponse en cours — votre message reste dans la zone de saisie. Envoyez-le une fois la réponse terminée.",
         "steerFailed": "Impossible d'insérer dans le tour en cours",
         "steerNoteFailed": "Impossible d'envoyer votre note",

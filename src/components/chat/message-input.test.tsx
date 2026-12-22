@@ -266,6 +266,99 @@ const nextFrame = () =>
     await new Promise((resolve) => requestAnimationFrame(() => resolve(null)))
   })
 
+describe("MessageInput first send during startup", () => {
+  afterEach(() => {
+    cleanup()
+    composerHandle.current = null
+  })
+
+  async function setup(agentType = "codex") {
+    const onSend = vi.fn()
+    const tree = (props: Partial<ComponentProps<typeof MessageInput>>) => (
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <MessageInput
+          onSend={onSend}
+          promptCapabilities={CAPS}
+          agentType={agentType}
+          defaultPath="/project"
+          firstSendState="waiting"
+          disabled
+          {...props}
+        />
+      </NextIntlClientProvider>
+    )
+    const view = render(tree({}))
+    await waitFor(() =>
+      expect(composerHandle.current?.getEditor()).toBeTruthy()
+    )
+    const editor = composerHandle.current!.getEditor()!
+    act(() => {
+      editor.commands.setContent("hello")
+    })
+    const enter = () => fireEvent.keyDown(editor.view.dom, { key: "Enter" })
+    const update = (props: Partial<ComponentProps<typeof MessageInput>>) =>
+      view.rerender(tree(props))
+    const ready = () => update({ firstSendState: () => true, disabled: false })
+    return { editor, onSend, enter, update, ready }
+  }
+
+  it.each(["codex", "antigravity", "claude_code"])(
+    "sends once after %s is ready, even after repeated Enter",
+    async (agent) => {
+      const { editor, onSend, enter, update, ready } = await setup(agent)
+      enter()
+      enter()
+      expect(
+        screen.getByText(enMessages.Folder.chat.messageInput.waitingToSend)
+      ).toBeInTheDocument()
+      update({ disabled: false })
+      await nextFrame()
+      expect(onSend).not.toHaveBeenCalled()
+      ready()
+      await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1))
+      expect(onSend.mock.calls[0][0].displayText).toBe("hello")
+      expect(editor.isEmpty).toBe(true)
+      ready()
+      await nextFrame()
+      expect(onSend).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it("rechecks the live target at dispatch instead of trusting a ready render", async () => {
+    const { editor, onSend, enter, update } = await setup()
+    enter()
+    const check = vi.fn(() => false)
+    update({ firstSendState: check, disabled: false })
+    await waitFor(() => expect(check).toHaveBeenCalledOnce())
+    expect(onSend).not.toHaveBeenCalled()
+    expect(editor.getText()).toBe("hello")
+  })
+
+  it.each(["cancel", "edit", "agent", "directory", "error", "tab"])(
+    "preserves the draft without auto-sending after %s",
+    async (reason) => {
+      const { editor, onSend, update, ready } = await setup()
+      const labels = enMessages.Folder.chat.messageInput
+      fireEvent.click(screen.getByTitle(labels.sendWhenConnected))
+      expect(screen.getByText(labels.waitingToSend)).toBeInTheDocument()
+      if (reason === "cancel") fireEvent.click(screen.getByText(labels.cancel))
+      if (reason === "edit")
+        act(() => {
+          editor.commands.setContent("changed")
+        })
+      if (reason === "agent") update({ agentType: "antigravity" })
+      if (reason === "directory") update({ defaultPath: "/other" })
+      if (reason === "error") update({ firstSendState: undefined })
+      if (reason === "tab") update({ draftStorageKey: "other-tab" })
+      expect(screen.queryByText(labels.waitingToSend)).toBeNull()
+      ready()
+      await nextFrame()
+      expect(onSend).not.toHaveBeenCalled()
+      expect(editor.getText()).toBe(reason === "edit" ? "changed" : "hello")
+    }
+  )
+})
+
 describe("MessageInput (RichComposer integration)", () => {
   afterEach(() => cleanup())
 

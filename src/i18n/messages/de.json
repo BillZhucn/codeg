@@ -3895,6 +3895,8 @@
         "steerQueuedInstead": "Stattdessen in die Warteschlange gestellt – wird mit dem nächsten Turn gesendet.",
         "sendingMessage": "Wird gesendet…",
         "queuedWhileOffline": "Offline — in die Warteschlange gestellt und wird nach Wiederverbindung gesendet.",
+        "sendWhenConnected": "Nach Verbindungsaufbau senden",
+        "waitingToSend": "Wird nach dem Verbinden gesendet. Bearbeiten bricht den automatischen Versand ab.",
         "heldWhileResponding": "Antwortet noch – deine Nachricht bleibt im Eingabefeld. Sende sie, sobald die Antwort fertig ist.",
         "steerFailed": "Konnte nicht in den laufenden Turn eingefügt werden",
         "steerNoteFailed": "Deine Notiz konnte nicht gesendet werden",

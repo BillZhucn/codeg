@@ -5,8 +5,9 @@ import { create } from "zustand"
 import { acpListAgents } from "@/lib/api"
 import { setCustomAgentDisplay } from "@/lib/custom-agents"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
+import { refreshOnFocus } from "@/lib/refresh-on-focus"
 import type { UnsubscribeFn } from "@/lib/transport/types"
-import type { AcpAgentInfo } from "@/lib/types"
+import type { AcpAgentInfo, AgentType } from "@/lib/types"
 
 const ACP_AGENTS_UPDATED_EVENT = "app://acp-agents-updated"
 
@@ -117,9 +118,7 @@ function startSharedSubscription(): void {
   // and has no user-visible cost (still resolves before paint).
   queueMicrotask(reload)
 
-  const onFocus = () => reload()
-  window.addEventListener("focus", onFocus)
-  disposers.push(() => window.removeEventListener("focus", onFocus))
+  disposers.push(refreshOnFocus(() => useAcpAgentsStore.getState().reload()))
 
   let eventUnsub: UnsubscribeFn | null = null
   let eventDisposed = false
@@ -203,6 +202,22 @@ export function useAcpAgents(): UseAcpAgentsResult {
   const fresh = useAcpAgentsStore((s) => s.fresh)
   const refresh = useAcpAgentsStore((s) => s.reload)
   return { agents, fresh, refresh }
+}
+
+/** An early start must never probe a provisional or missing install. The ACP
+ * connect path still performs its authoritative preflight. */
+export function isAgentReadyForDraftLaunch(agent: AgentType): boolean {
+  const { fresh, agents } = useAcpAgentsStore.getState()
+  return (
+    fresh &&
+    agents.some(
+      (a) =>
+        a.agent_type === agent &&
+        a.enabled &&
+        a.available &&
+        a.installed_version
+    )
+  )
 }
 
 /** Test-only: reset the shared store + module race/refcount state to a clean

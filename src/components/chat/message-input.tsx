@@ -210,8 +210,13 @@ export type ComposerInjectContent =
       handBack: PromptInputBlock[]
     }
 
+/** A welcome draft may wait, then recheck its live target before dispatch.
+ * Undefined withdraws the intent without touching the editor. */
+export type FirstSendGate = "waiting" | (() => boolean)
+
 interface MessageInputProps {
   onSend: (draft: PromptDraft, modeId?: string | null) => void
+  firstSendState?: FirstSendGate
   placeholder?: string
   defaultPath?: string
   disabled?: boolean
@@ -381,6 +386,7 @@ function SelectorLoadingChip({ label }: { label: string }) {
 
 export function MessageInput({
   onSend,
+  firstSendState,
   placeholder,
   defaultPath,
   disabled = false,
@@ -1027,7 +1033,33 @@ export function MessageInput({
     return () => cancelAnimationFrame(raf)
   }, [skillPrefix, expertInvocation, effectiveComposerReady])
 
+  // Keep the draft in its existing editor and normal draft storage. Only the
+  // user's intent to send is transient. Never copy the prompt or its images
+  // into another queue, or replay it on a different tab, agent or workspace.
+  const [firstSend, setFirstSend] = useState<{
+    doc: Editor["state"]["doc"]
+    attachments: typeof attachments
+    agentType: typeof agentType
+    path: typeof defaultPath
+    draftKey: typeof effectiveDraftStorageKey
+  } | null>(null)
+  if (
+    firstSend &&
+    (!firstSendState ||
+      firstSend.agentType !== agentType ||
+      firstSend.path !== defaultPath ||
+      firstSend.draftKey !== effectiveDraftStorageKey ||
+      firstSend.attachments !== attachments ||
+      injectContent ||
+      isPrompting ||
+      isEditingQueueItem ||
+      isAdmitting ||
+      lazyMountComposer)
+  ) {
+    setFirstSend(null)
+  }
   const handleComposerChange = useCallback(() => {
+    if (firstSend) setFirstSend(null)
     // The history's own writes are not edits. They must not end navigation, and
     // they must not be saved as the draft: overwriting the stored draft with a
     // recalled prompt would lose what the user had typed if they closed the tab
@@ -1042,7 +1074,7 @@ export function MessageInput({
     }
     syncComposerEmpty()
     detectSlashTriggerRef.current?.()
-  }, [syncComposerEmpty, scheduleDraftSave])
+  }, [syncComposerEmpty, scheduleDraftSave, firstSend])
 
   // Arrow-key prompt history. RichComposer only calls this from the document
   // edge, so the caret keeps moving line by line inside a multi-line entry. A
@@ -1988,6 +2020,22 @@ export function MessageInput({
 
   const handleSend = useCallback(() => {
     triggerUserInteraction()
+    if (firstSendState === "waiting") {
+      const editor = editorRef.current?.getEditor()
+      if (!editor || !hasSendableContent || injectContent) return
+      if (hasUploadingImage) {
+        toast.error(tAttach("attachUploadInProgress"))
+        return
+      }
+      setFirstSend({
+        doc: editor.state.doc,
+        attachments,
+        agentType,
+        path: defaultPath,
+        draftKey: effectiveDraftStorageKey,
+      })
+      return
+    }
     // The editor stays editable while `disabled` (the agent is busy) so the user
     // can keep typing, but a plain send is blocked — only enqueue / queue-edit
     // save go through. Mirrors the legacy textarea's keydown guard.
@@ -2049,7 +2097,33 @@ export function MessageInput({
     effectiveDraftStorageKey,
     resetComposer,
     triggerUserInteraction,
+    firstSendState,
+    agentType,
+    defaultPath,
+    attachments,
+    hasSendableContent,
+    injectContent,
   ])
+
+  // Run after the parent's connection/mode refs have caught up. Recheck the
+  // exact document even for programmatic edits which suppress onChange.
+  useLayoutEffect(() => {
+    if (!firstSend || typeof firstSendState !== "function" || disabled) return
+    const timer = setTimeout(() => {
+      setFirstSend(null)
+      const editor = editorRef.current?.getEditor()
+      if (
+        !editor ||
+        editor.isDestroyed ||
+        editor.view.composing ||
+        editor.state.doc !== firstSend.doc ||
+        !firstSendState()
+      )
+        return
+      handleSend()
+    }, 0)
+    return () => clearTimeout(timer)
+  }, [firstSend, firstSendState, disabled, handleSend])
 
   // Mid-turn send over the session's live-feedback channel: a native push
   // inserts into the running turn; a pull-tool session records a waiting note
@@ -2420,10 +2494,16 @@ export function MessageInput({
       )}
       <Button
         onClick={handleSend}
-        disabled={disabled || !hasSendableContent}
+        disabled={
+          (disabled && firstSendState !== "waiting") ||
+          !hasSendableContent ||
+          !!firstSend
+        }
         size="icon"
         className="h-8 w-8"
-        title={t("send")}
+        title={
+          firstSendState === "waiting" ? t("sendWhenConnected") : t("send")
+        }
       >
         <Send className="size-4" />
       </Button>
@@ -2443,6 +2523,9 @@ export function MessageInput({
         !disabled ? (attachmentTabId ?? undefined) : undefined
       }
       onPointerDownCapture={triggerUserInteraction}
+      onCompositionStartCapture={
+        firstSend ? () => setFirstSend(null) : undefined
+      }
       onPaste={triggerUserInteraction}
       onKeyDown={handleContainerKeyDown}
       {...attach.containerDragProps}
@@ -2605,6 +2688,21 @@ export function MessageInput({
             >
               {showActiveFlow && (
                 <span aria-hidden="true" className="codeg-composer-flow-ring" />
+              )}
+              {firstSend && (
+                <div className="flex items-center gap-2 px-3 pt-2 text-xs text-muted-foreground">
+                  <Clock className="size-3.5 shrink-0" />
+                  <span role="status" className="flex-1">
+                    {t("waitingToSend")}
+                  </span>
+                  <button
+                    type="button"
+                    className="text-foreground hover:underline"
+                    onClick={() => setFirstSend(null)}
+                  >
+                    {t("cancel")}
+                  </button>
+                </div>
               )}
               <ConversationContextBar
                 hasExtraContent={hasImageAttachments}

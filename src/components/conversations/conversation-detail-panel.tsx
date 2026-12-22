@@ -561,6 +561,11 @@ const ConversationTabView = memo(function ConversationTabView({
   const ownTab = useTabStore(
     (s) => s.tabs.find((tab) => tab.id === tabId) ?? null
   )
+  const retargeting = useTabStore(
+    (s) =>
+      conversationId == null &&
+      s.draftRetargetRequests.some((r) => r.tabId === tabId)
+  )
   // Resolve this panel's folder from ITS OWN tab, not the global active folder.
   // A keep-alive panel for a background tab must NOT re-render when the active
   // tab switches to a different folder. For the active tab this equals the old
@@ -1293,6 +1298,68 @@ const ConversationTabView = memo(function ConversationTabView({
         { agent: getAgentLabel(selectedAgent) }
       )
     : (autoConnectError ?? agentConnectError)
+
+  // Re-check both stores at dispatch. A disconnect or tab retarget can start
+  // after the ready render, before the editor's deferred submit runs.
+  const liveConnections = useConnectionStore()
+  const confirmFirstSend = useCallback(() => {
+    const tabs = useTabStore.getState()
+    const target = tabs.rawTabs.find((tab) => tab.id === tabId)
+    const live = liveConnections.getConnection(tabId)
+    return Boolean(
+      target &&
+      target.conversationId == null &&
+      !target.agentTypeProvisional &&
+      target.agentType === selectedAgent &&
+      target.folderId === folderId &&
+      (target.workingDir ?? folder?.path) === workingDirForConnection &&
+      !tabs.draftRetargetRequests.some((r) => r.tabId === tabId) &&
+      live &&
+      live.connectionId === conn.connectionId &&
+      live.sessionId === connSessionId &&
+      live.status === "connected" &&
+      live.agentType === selectedAgent &&
+      live.workingDir === workingDirForConnection &&
+      live.selectorsReady &&
+      !live.selectorsLocked &&
+      !live.isViewer &&
+      getWebConnectionSnapshot() === "connected"
+    )
+  }, [
+    liveConnections,
+    tabId,
+    selectedAgent,
+    folderId,
+    folder?.path,
+    workingDirForConnection,
+    conn.connectionId,
+    connSessionId,
+  ])
+
+  // Only a new draft with a settled destination may arm a first send. Cached
+  // selectors are useful for display, but cannot authorize automatic dispatch.
+  const firstSendState =
+    !hasPersistedConversation &&
+    ownTab &&
+    !retargeting &&
+    !ownTab.agentTypeProvisional &&
+    ownTab.agentType === selectedAgent &&
+    workingDirForConnection &&
+    canAutoConnect &&
+    !composerBlockedMessage &&
+    webConnOnline &&
+    !conn.isViewer &&
+    !conn.selectorsLocked &&
+    (composerConnStatus === "connecting" ||
+      composerConnStatus === "connected" ||
+      composerConnStatus == null)
+      ? connectionReady &&
+        conn.sessionId &&
+        conn.selectorsReady &&
+        conn.agentType === selectedAgent
+        ? confirmFirstSend
+        : "waiting"
+      : undefined
 
   useEffect(() => {
     if (connSessionId) {
@@ -4169,10 +4236,8 @@ const ConversationTabView = memo(function ConversationTabView({
                 </div>
               ) : null}
               <ChatInput
-                // composerConnStatus (not connStatus): a chat draft mid-reconnect
-                // reads "connecting" until the connection's cwd matches, so the
-                // send affordance stays disabled until handleSend would accept it.
-                status={composerConnStatus}
+                firstSendState={firstSendState}
+                status={retargeting ? "connecting" : composerConnStatus}
                 promptCapabilities={conn.promptCapabilities}
                 defaultPath={workingDirForConnection}
                 agentName={getAgentLabel(selectedAgent)}
@@ -4783,7 +4848,8 @@ export function ConversationDetailPanel() {
     ) {
       openNewConversationTab(
         folder.id,
-        newConversation?.workingDir ?? folder.path
+        newConversation?.workingDir ?? folder.path,
+        { restoring: true }
       )
     }
   }, [

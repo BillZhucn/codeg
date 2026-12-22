@@ -57,6 +57,25 @@ describe("the install commands", () => {
     ])
   })
 
+  it("requests only plugins when asked and keeps plugin record errors", async () => {
+    mocks.call.mockResolvedValue({
+      mcp: [],
+      skills: [],
+      plugins: [],
+      plugins_problem: { code: "record_unreadable", detail: "plugins.json" },
+    })
+    const result = await harnessInstalled({ pluginsOnly: true })
+    expect(mocks.call).toHaveBeenCalledWith("harness_installed", {
+      pluginsOnly: true,
+    })
+    expect(result.plugins_problem).toMatchObject({
+      code: "record_unreadable",
+      detail: "plugins.json",
+    })
+    await harnessInstalled({ pluginsOnly: false })
+    expect(mocks.call).toHaveBeenLastCalledWith("harness_installed")
+  })
+
   it("refuses an address that cannot be one before it leaves", async () => {
     await expect(harnessMcpPlan("not an address")).rejects.toBeInstanceOf(
       HarnessClientError
