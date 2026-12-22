@@ -2145,6 +2145,7 @@ impl WatchState {
         // ack+notification pairs seen within this episode, same as the
         // detail parse does.
         episode.acc.apply_background_lifecycle(&mut messages);
+        episode.acc.apply_codex_external_links(&mut messages);
         let mut turns = group_into_turns(messages);
         crate::parsers::relocate_orphaned_tool_results(&mut turns);
         crate::parsers::structurize_read_tool_output(&mut turns);
@@ -6195,6 +6196,74 @@ mod tests {
         assert_eq!(
             ws.pending_title.take().as_deref(),
             Some("Find current vLLM stable release tag")
+        );
+    }
+
+    #[test]
+    fn collect_changed_turns_stamps_codex_external_session_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp_session(&dir);
+        let codex_id = "01a29aa1-f0e5-7873-9f67-6af5057b4b20";
+        let pad = "x".repeat(700);
+        let mut ws = WatchState::new();
+        ws.file = Some(path.clone());
+        ws.mode = Mode::Background;
+        let mut acc = ClaudeRecordAccumulator::new(path);
+        acc.feed_value(serde_json::json!({
+            "type": "assistant",
+            "uuid": "a-bg-bash",
+            "timestamp": "2026-12-21T22:03:50Z",
+            "message": {
+                "id": "m-bg-bash",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "call_bg_bash",
+                    "name": "Bash",
+                    "input": {"command": "codex -a never exec -s read-only \"audit\""}
+                }]
+            }
+        }));
+        acc.feed_value(serde_json::json!({
+            "type": "user",
+            "uuid": "u-bg-bash",
+            "timestamp": "2026-12-21T22:04:00Z",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_bg_bash",
+                    "content": format!("{pad}\nsession id: {codex_id}\n")
+                }]
+            }
+        }));
+        ws.episode = Some(Episode {
+            start_offset: 0,
+            acc,
+            emitted_hashes: HashMap::new(),
+            origin_task_id: None,
+        });
+        let mut turns = Vec::new();
+        ws.collect_changed_turns("/tmp", &mut turns);
+        let meta = turns
+            .iter()
+            .flat_map(|t| t.blocks.iter())
+            .find_map(|b| match b {
+                crate::models::ContentBlock::ToolUse {
+                    tool_use_id: Some(id),
+                    meta,
+                    ..
+                } if id == "call_bg_bash" => meta.clone(),
+                _ => None,
+            });
+        assert_eq!(
+            meta,
+            Some(serde_json::json!({
+                "codexExternalSession": {
+                    "childSessionId": codex_id,
+                    "origin": "exec"
+                }
+            }))
         );
     }
 }

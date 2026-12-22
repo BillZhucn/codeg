@@ -210,6 +210,175 @@ describe("extractPartsSubAgents", () => {
       "task-abc"
     )
   })
+
+  it("extracts Claude Agent stamped with single and multiple codexExternalSessions", () => {
+    const secondId = "01a29aa1-f0e5-7873-9f67-6af5057b4b20"
+    const single: AdaptedContentPart[] = [
+      {
+        type: "tool-call",
+        toolCallId: "cc-ext-1",
+        toolName: "Agent",
+        input: JSON.stringify({
+          subagent_type: "codex:codex-rescue",
+          description: "Rescue build",
+          prompt: "Investigate test failure",
+        }),
+        state: "output-available",
+        output: "Done",
+        meta: {
+          codexExternalSession: {
+            childSessionId: CODEX_UUID,
+            origin: "companion",
+          },
+        },
+      },
+    ]
+    const singleItems = extractPartsSubAgents(single, "claude_code")
+    expect(singleItems).toHaveLength(1)
+    expect(singleItems[0]).toMatchObject({
+      kind: "agentSession",
+      agentType: "codex",
+      sessionId: CODEX_UUID,
+      subagentType: "codex:codex-rescue",
+      description: "Rescue build",
+      prompt: "Investigate test failure",
+      status: "completed",
+    })
+
+    const multi: AdaptedContentPart[] = [
+      {
+        type: "tool-call",
+        toolCallId: "cc-ext-2",
+        toolName: "Agent",
+        input: JSON.stringify({
+          subagent_type: "codex:codex-rescue",
+          description: "Two Codex threads",
+        }),
+        state: "output-available",
+        output: "Done",
+        meta: {
+          codexExternalSession: {
+            childSessionId: CODEX_UUID,
+            origin: "companion",
+          },
+          codexExternalSessions: [
+            { childSessionId: CODEX_UUID, origin: "companion" },
+            { childSessionId: secondId, origin: "exec" },
+          ],
+        },
+      },
+    ]
+    const multiItems = extractPartsSubAgents(multi, "claude_code")
+    expect(multiItems).toHaveLength(2)
+    expect(multiItems[0]).toMatchObject({
+      kind: "agentSession",
+      agentType: "codex",
+      sessionId: CODEX_UUID,
+    })
+    expect(multiItems[1]).toMatchObject({
+      kind: "agentSession",
+      agentType: "codex",
+      sessionId: secondId,
+    })
+  })
+
+  it("falls back to live-stream extraction for unstamped Claude Agent and Antigravity run_command", () => {
+    const parts: AdaptedContentPart[] = [
+      {
+        type: "tool-call",
+        toolCallId: "cc-live",
+        toolName: "Agent",
+        input: JSON.stringify({
+          subagent_type: "codex:codex-rescue",
+          description: "Live rescue",
+        }),
+        state: "output-available",
+        output: `[codex] Thread ready (${CODEX_UUID}).`,
+      },
+      {
+        type: "tool-call",
+        toolCallId: "agy-live",
+        toolName: "run_command",
+        input: JSON.stringify({
+          CommandLine: 'codex -a never exec -s read-only "audit"',
+          toolSummary: "Read-only Codex audit",
+        }),
+        state: "output-available",
+        output: `session id: 01a29aa1-f0e5-7873-9f67-6af5057b4b20\n`,
+      },
+    ]
+    const items = extractPartsSubAgents(parts, "claude_code")
+    expect(items).toHaveLength(2)
+    expect(items[0]).toMatchObject({
+      kind: "agentSession",
+      agentType: "codex",
+      sessionId: CODEX_UUID,
+      subagentType: "codex:codex-rescue",
+      description: "Live rescue",
+    })
+    expect(items[1]).toMatchObject({
+      kind: "agentSession",
+      agentType: "codex",
+      sessionId: "01a29aa1-f0e5-7873-9f67-6af5057b4b20",
+      subagentType: "codex:exec",
+      description: "Read-only Codex audit",
+    })
+  })
+
+  it("extracts direct Bash and run_command calls stamped with codexExternalSession", () => {
+    const parts: AdaptedContentPart[] = [
+      {
+        type: "tool-call",
+        toolCallId: "bash-exec",
+        toolName: "Bash",
+        input: JSON.stringify({
+          command: "codex exec audit",
+          description: "Audit diff",
+        }),
+        state: "output-available",
+        output: "ok",
+        meta: {
+          codexExternalSession: {
+            childSessionId: CODEX_UUID,
+            origin: "exec",
+          },
+        },
+      },
+      {
+        type: "tool-call",
+        toolCallId: "cmd-comp",
+        toolName: "run_command",
+        input: JSON.stringify({
+          CommandLine: "node scripts/codex-companion.mjs task",
+          toolSummary: "Companion task",
+        }),
+        state: "output-available",
+        output: "ok",
+        meta: {
+          codexExternalSession: {
+            childSessionId: "01a29aa1-f0e5-7873-9f67-6af5057b4b20",
+            origin: "companion",
+          },
+        },
+      },
+    ]
+    const items = extractPartsSubAgents(parts, "antigravity")
+    expect(items).toHaveLength(2)
+    expect(items[0]).toMatchObject({
+      kind: "agentSession",
+      agentType: "codex",
+      sessionId: CODEX_UUID,
+      subagentType: "codex:exec",
+      description: "Audit diff",
+    })
+    expect(items[1]).toMatchObject({
+      kind: "agentSession",
+      agentType: "codex",
+      sessionId: "01a29aa1-f0e5-7873-9f67-6af5057b4b20",
+      subagentType: "codex:companion",
+      description: "Companion task",
+    })
+  })
 })
 
 describe("extractOutlineTurnSubAgents", () => {
@@ -282,6 +451,86 @@ describe("extractOutlineTurnSubAgents", () => {
       expect(inline.turnId).toBe("user-outline-0")
       expect(inline.turnIndex).toBe(2)
     }
+  })
+
+  it("extracts stamped codexExternalSession entries on outline Agent and shell blocks", () => {
+    const secondId = "01a29aa1-f0e5-7873-9f67-6af5057b4b20"
+    const turn: MessageTurn = {
+      id: "turn-outline-codex",
+      role: "assistant",
+      timestamp: "2026-12-21T19:00:00Z",
+      blocks: [
+        {
+          type: "tool_use",
+          tool_use_id: "tu-cc-agent",
+          tool_name: "Agent",
+          input_preview: JSON.stringify({
+            subagent_type: "codex:codex-rescue",
+            description: "Outline rescue",
+          }),
+          meta: {
+            codexExternalSession: {
+              childSessionId: CODEX_UUID,
+              origin: "companion",
+            },
+          },
+        },
+        {
+          type: "tool_use",
+          tool_use_id: "tu-bash",
+          tool_name: "Bash",
+          input_preview: JSON.stringify({
+            command: "codex exec audit",
+            description: "Outline bash exec",
+          }),
+          meta: {
+            codexExternalSession: {
+              childSessionId: secondId,
+              origin: "exec",
+            },
+          },
+        },
+        {
+          type: "tool_use",
+          tool_use_id: "tu-agy-cmd",
+          tool_name: "run_command",
+          input_preview: JSON.stringify({
+            CommandLine: "codex exec check",
+            toolSummary: "Outline run_command",
+          }),
+          meta: {
+            codexExternalSession: {
+              childSessionId: secondId,
+              origin: "exec",
+            },
+          },
+        },
+      ],
+    }
+
+    const items = extractOutlineTurnSubAgents(turn, "claude_code")
+    expect(items).toHaveLength(3)
+    expect(items[0]).toMatchObject({
+      kind: "agentSession",
+      agentType: "codex",
+      sessionId: CODEX_UUID,
+      subagentType: "codex:codex-rescue",
+      description: "Outline rescue",
+    })
+    expect(items[1]).toMatchObject({
+      kind: "agentSession",
+      agentType: "codex",
+      sessionId: secondId,
+      subagentType: "codex:exec",
+      description: "Outline bash exec",
+    })
+    expect(items[2]).toMatchObject({
+      kind: "agentSession",
+      agentType: "codex",
+      sessionId: secondId,
+      subagentType: "codex:exec",
+      description: "Outline run_command",
+    })
   })
 })
 

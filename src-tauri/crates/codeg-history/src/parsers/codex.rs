@@ -2653,6 +2653,7 @@ impl CodexParser {
         let mut conversation_id: Option<String> = None;
         let mut cwd: Option<String> = None;
         let mut parent_id: Option<String> = None;
+        let mut external_session_kind: Option<ExternalSessionKind> = None;
         let mut session_header_seen = false;
         let mut git_branch: Option<String> = None;
         let mut model: Option<String> = None;
@@ -2759,6 +2760,7 @@ impl CodexParser {
                             .and_then(|s| s.as_str())
                             .map(|s| s.to_string());
                         parent_id = codex_parent_thread_id(payload);
+                        external_session_kind = codex_external_session_kind(payload);
                         _cli_version = payload
                             .get("cli_version")
                             .and_then(|s| s.as_str())
@@ -3138,6 +3140,7 @@ impl CodexParser {
             parent_id,
             parent_tool_use_id: None,
             delegation_call_id: None,
+            external_session_kind,
         }))
     }
 }
@@ -3847,6 +3850,114 @@ fn call_chunk_stride(chunks: &[String], calls: usize, text_run: Option<usize>) -
 /// back to the script card rather than misattributing output, including the
 /// collapsed blob codex renders in place of the chunks when the stream is long,
 /// unless `uncollapse_truncated_chunks` can prove the chunks back out of it.
+fn code_mode_shell_command_line(call: &CodeModeCall) -> Option<String> {
+    if !matches!(
+        call.tool_name.as_str(),
+        "exec_command" | "shell" | "shell_command"
+    ) {
+        return None;
+    }
+    let trimmed = call.input_preview.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return extract_codex_command_field(&parsed);
+    }
+    (!trimmed.starts_with('{') && !trimmed.starts_with('[')).then(|| trimmed.to_string())
+}
+
+fn collect_shell_codex_external_links(
+    messages: &[UnifiedMessage],
+    call_id_commands: &HashMap<String, String>,
+    poll_origins: &HashMap<String, String>,
+    out: &mut HashMap<String, Vec<super::codex_external_link::CodexExternalSessionRef>>,
+) {
+    let mut commands: HashMap<&str, String> = HashMap::new();
+    for msg in messages {
+        for block in &msg.content {
+            if let ContentBlock::ToolUse {
+                tool_use_id: Some(id),
+                tool_name,
+                input_preview: Some(inp),
+                ..
+            } = block
+            {
+                if !matches!(
+                    tool_name.as_str(),
+                    "exec_command" | "shell" | "shell_command"
+                ) {
+                    continue;
+                }
+                if let Some(cmd) = call_id_commands.get(id) {
+                    commands.insert(id.as_str(), cmd.clone());
+                    continue;
+                }
+                let trimmed = inp.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let cmd = if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    extract_codex_command_field(&parsed)
+                } else {
+                    (!trimmed.starts_with('{') && !trimmed.starts_with('['))
+                        .then(|| trimmed.to_string())
+                };
+                if let Some(cmd) = cmd {
+                    commands.insert(id.as_str(), cmd);
+                }
+            }
+        }
+    }
+    if commands.is_empty() {
+        return;
+    }
+    for msg in messages {
+        for block in &msg.content {
+            if let ContentBlock::ToolResult {
+                tool_use_id: Some(id),
+                output_preview: Some(text),
+                ..
+            } = block
+            {
+                let target = poll_origins
+                    .get(id)
+                    .map(String::as_str)
+                    .unwrap_or(id.as_str());
+                let Some(command) = commands.get(target) else {
+                    continue;
+                };
+                let links =
+                    super::codex_external_link::extract_codex_external_sessions_for_shell_command(
+                        command, text,
+                    );
+                if !links.is_empty() {
+                    super::codex_external_link::merge_codex_external_refs(
+                        out.entry(target.to_string()).or_default(),
+                        links,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn stamp_recovered_code_mode_codex_link(
+    meta: &mut Option<serde_json::Value>,
+    call: &CodeModeCall,
+    output: &str,
+) {
+    let Some(command) = code_mode_shell_command_line(call) else {
+        return;
+    };
+    let links = super::codex_external_link::extract_codex_external_sessions_for_shell_command(
+        &command, output,
+    );
+    if !links.is_empty() {
+        super::codex_external_link::stamp_codex_external_sessions_meta(meta, &links);
+    }
+}
+
 fn unwrap_code_mode_script(
     call_id: &str,
     script: &CodeModeScript,
@@ -3899,6 +4010,8 @@ fn unwrap_code_mode_script(
     if calls.len() == 1 {
         let call = &calls[0];
         let joined = chunks.join("\n");
+        let mut meta = codex_script_meta(call.label.as_deref(), false, &[], false);
+        stamp_recovered_code_mode_codex_link(&mut meta, call, &joined);
         let uses = vec![ContentBlock::ToolUse {
             tool_use_id: Some(call_id.to_string()),
             tool_name: call.tool_name.clone(),
@@ -3909,7 +4022,7 @@ fn unwrap_code_mode_script(
                 poll_origins,
             )),
             status: None,
-            meta: codex_script_meta(call.label.as_deref(), false, &[], false),
+            meta,
         }];
         register_shell_sessions(call, call_id, &joined, sessions);
         let results = vec![result_block(
@@ -3935,6 +4048,9 @@ fn unwrap_code_mode_script(
                 None
             };
             let group = &chunks[index * stride..(index + 1) * stride];
+            let raw_group = group.join("\n");
+            let mut meta = codex_script_meta(call.label.as_deref(), false, &[], false);
+            stamp_recovered_code_mode_codex_link(&mut meta, call, &raw_group);
             uses.push(ContentBlock::ToolUse {
                 tool_use_id: Some(id.clone()),
                 tool_name: call.tool_name.clone(),
@@ -3945,11 +4061,11 @@ fn unwrap_code_mode_script(
                     poll_origins,
                 )),
                 status: None,
-                meta: codex_script_meta(call.label.as_deref(), false, &[], false),
+                meta,
             });
             // Announcements are read from the chunks as written: unwrapping an
             // envelope drops the `session_id` that names the session.
-            register_shell_sessions(call, &id, &group.join("\n"), sessions);
+            register_shell_sessions(call, &id, &raw_group, sessions);
             let shown = group
                 .iter()
                 .map(|chunk| exec_chunk_display(call, chunk.clone()))
@@ -3981,6 +4097,20 @@ fn unwrap_code_mode_script(
                 .filter_map(|other| calls.get(*other))
                 .map(call_display_name)
                 .collect();
+            let mut meta = codex_script_meta(
+                call.label.as_deref(),
+                // A command that ran and printed nothing is not a command
+                // whose output went missing; only the second is worth a
+                // notice, and saying it of the first would be false.
+                !slot.placed,
+                &shared,
+                truncated,
+            );
+            if slot.shares_with.is_empty() {
+                if let Some(text) = &slot.text {
+                    stamp_recovered_code_mode_codex_link(&mut meta, call, text);
+                }
+            }
             uses.push(ContentBlock::ToolUse {
                 tool_use_id: Some(id.clone()),
                 tool_name: call.tool_name.clone(),
@@ -3991,15 +4121,7 @@ fn unwrap_code_mode_script(
                     poll_origins,
                 )),
                 status: None,
-                meta: codex_script_meta(
-                    call.label.as_deref(),
-                    // A command that ran and printed nothing is not a command
-                    // whose output went missing; only the second is worth a
-                    // notice, and saying it of the first would be false.
-                    !slot.placed,
-                    &shared,
-                    truncated,
-                ),
+                meta,
             });
             if let Some(text) = &slot.text {
                 register_shell_sessions(call, &id, text, sessions);
@@ -5387,6 +5509,68 @@ fn codex_parent_thread_id(payload: &serde_json::Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn extract_codex_command_field(args: &serde_json::Value) -> Option<String> {
+    ["command", "cmd", "CommandLine", "command_line"]
+        .into_iter()
+        .find_map(|key| match args.get(key) {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            Some(serde_json::Value::Array(items)) => {
+                let joined = items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (!joined.is_empty()).then_some(joined)
+            }
+            _ => None,
+        })
+}
+
+pub(crate) fn codex_external_session_kind(
+    payload: &serde_json::Value,
+) -> Option<ExternalSessionKind> {
+    let originator = payload
+        .get("originator")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    if let Some(orig) = originator.as_deref() {
+        if matches!(
+            orig,
+            "claude code"
+                | "codex_claude_code"
+                | "codex-claude-code"
+                | "codex_claude_code_plugin"
+                | "codex-plugin-cc"
+                | "codex_plugin_cc"
+                | "codex-companion"
+                | "codex_companion"
+        ) || orig.starts_with("codex_claude_code")
+            || orig.starts_with("codex-plugin-cc")
+            || orig.starts_with("codex_plugin_cc")
+        {
+            return Some(ExternalSessionKind::CodexCompanion);
+        }
+    }
+
+    let source = payload
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    if source.as_deref() == Some("exec") || originator.as_deref() == Some("codex_exec") {
+        return Some(ExternalSessionKind::CodexExec);
+    }
+
+    None
+}
+
 /// Whether a transcript's opening record declares it a FORKED thread — codex
 /// 0.147's `fork_turns` sub-agent shape, where the child is a rollout of its own
 /// and the parent's history is copied into its head.
@@ -6179,6 +6363,7 @@ impl CodexParser {
         let mut messages = Vec::new();
         let mut cwd: Option<String> = None;
         let mut parent_id: Option<String> = None;
+        let mut external_session_kind: Option<ExternalSessionKind> = None;
         let mut session_header_seen = false;
         let mut git_branch: Option<String> = None;
         let mut model: Option<String> = None;
@@ -6343,6 +6528,10 @@ impl CodexParser {
         // what lets its card be titled by the command it is waiting on instead
         // of a bare `wait`. See `extract_shell_session_ids`.
         let mut call_id_commands: HashMap<String, String> = HashMap::new();
+        let mut codex_external_links: HashMap<
+            String,
+            Vec<super::codex_external_link::CodexExternalSessionRef>,
+        > = HashMap::new();
         let mut shell_sessions: HashMap<String, ShellSession> = HashMap::new();
         // Calls that only collect more of an earlier command's output: poll
         // `tool_use_id` → `tool_use_id` of the card holding that command. The
@@ -6490,6 +6679,7 @@ impl CodexParser {
                             .and_then(|s| s.as_str())
                             .map(|s| s.to_string());
                         parent_id = codex_parent_thread_id(payload);
+                        external_session_kind = codex_external_session_kind(payload);
                         git_branch = payload
                             .get("git")
                             .and_then(|g| g.get("branch"))
@@ -7546,6 +7736,18 @@ impl CodexParser {
                                                 call_id_commands.insert(id.clone(), cmd.clone());
                                             }
                                             cmd.or_else(raw_args)
+                                        } else if matches!(
+                                            raw_tool_name,
+                                            "shell" | "shell_command"
+                                        ) {
+                                            if let Some(cmd) = parse_codex_json_arg(payload)
+                                                .and_then(|a| extract_codex_command_field(&a))
+                                            {
+                                                if let Some(id) = tool_use_id.as_ref() {
+                                                    call_id_commands.insert(id.clone(), cmd);
+                                                }
+                                            }
+                                            raw_args()
                                         } else if is_shell_session_tool(raw_tool_name) {
                                             // `wait` / `write_stdin`: carry the
                                             // command that started the session
@@ -7948,6 +8150,28 @@ impl CodexParser {
                                     } else {
                                         raw_output
                                     };
+                                    if let (Some(id), Some(out_text)) =
+                                        (tool_use_id.as_ref(), output.as_deref())
+                                    {
+                                        let target = poll_origins
+                                            .get(id)
+                                            .map(String::as_str)
+                                            .unwrap_or(id.as_str());
+                                        if let Some(command) = call_id_commands.get(target) {
+                                            let links =
+                                                super::codex_external_link::extract_codex_external_sessions_for_shell_command(
+                                                    command, out_text,
+                                                );
+                                            if !links.is_empty() {
+                                                super::codex_external_link::merge_codex_external_refs(
+                                                    codex_external_links
+                                                        .entry(target.to_string())
+                                                        .or_default(),
+                                                    links,
+                                                );
+                                            }
+                                        }
+                                    }
                                     let is_error = envelope_error
                                         || infer_tool_call_output_is_error(
                                             payload,
@@ -8619,6 +8843,12 @@ impl CodexParser {
             &task_start_markers
         };
         fold_shell_session_polls(&mut messages, &poll_origins);
+        collect_shell_codex_external_links(
+            &messages,
+            &call_id_commands,
+            &poll_origins,
+            &mut codex_external_links,
+        );
         // Drops the messages that were only a heartbeat block, so it runs
         // ahead of the merge below; after the promotion and dedupe passes,
         // which compare the raw text of a record's twins.
@@ -8672,6 +8902,24 @@ impl CodexParser {
             &mut attr_tracker,
         );
         super::relocate_orphaned_tool_results(&mut turns);
+        if !codex_external_links.is_empty() {
+            for turn in &mut turns {
+                for block in &mut turn.blocks {
+                    if let ContentBlock::ToolUse {
+                        tool_use_id: Some(id),
+                        meta,
+                        ..
+                    } = block
+                    {
+                        if let Some(refs) = codex_external_links.get(id) {
+                            super::codex_external_link::stamp_codex_external_sessions_meta(
+                                meta, refs,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         super::structurize_read_tool_output(&mut turns);
         super::resolve_patch_line_numbers_tracking(&mut turns, cwd.as_deref());
         // After relocation every turn's `completed_at` is final — tile the
@@ -8719,6 +8967,7 @@ impl CodexParser {
             parent_id,
             parent_tool_use_id: None,
             delegation_call_id: None,
+            external_session_kind,
         };
 
         let detail = ConversationDetail {
@@ -12379,6 +12628,7 @@ mod tests {
     use super::extract_turn_usage_from_codex_usage;
     use super::codex_usage_counters;
     use super::codex_line_ordinal;
+    use super::{codex_external_session_kind, ExternalSessionKind};
     use super::codex_parent_thread_id;
     use super::codex_truncated_mcp_result_preview;
     use super::completed_mcp_call;
@@ -24010,5 +24260,401 @@ MEMORY.md:1-2|note=[ctx]
             detail_cache::test_hooks::snapshot_counters().attribution_lineage_repair_opens,
             0
         );
+    }
+
+    #[test]
+    fn codex_external_session_kind_classifies_companion_and_exec_headers() {
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "Claude Code",
+                "source": "vscode"
+            })),
+            Some(ExternalSessionKind::CodexCompanion)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "  codex_claude_code_v2  ",
+                "source": "vscode"
+            })),
+            Some(ExternalSessionKind::CodexCompanion)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "Codex-Plugin-CC",
+                "source": "cli"
+            })),
+            Some(ExternalSessionKind::CodexCompanion)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "codex_plugin_cc_helper"
+            })),
+            Some(ExternalSessionKind::CodexCompanion)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "codex-companion"
+            })),
+            Some(ExternalSessionKind::CodexCompanion)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "codex_exec",
+                "source": "exec"
+            })),
+            Some(ExternalSessionKind::CodexExec)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "custom_wrapper",
+                "source": "exec"
+            })),
+            Some(ExternalSessionKind::CodexExec)
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "Codex Desktop",
+                "source": "vscode"
+            })),
+            None
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "@agentclientprotocol/codex-acp",
+                "source": "vscode"
+            })),
+            None
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "codeg",
+                "source": "vscode"
+            })),
+            None
+        );
+        assert_eq!(
+            codex_external_session_kind(&serde_json::json!({
+                "originator": "codex_cli_rs",
+                "source": "cli"
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn forked_rollout_latches_external_session_kind_from_first_header_only() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("create sessions");
+        let child_id = "01a299f4-bb52-7801-b252-7b98e76ee8aa";
+        let parent_id = "01a299f4-0000-7000-8000-000000000001";
+        let child_path = sessions.join(format!("rollout-2026-12-21T18-54-42-{child_id}.jsonl"));
+        let lines = [
+            serde_json::json!({
+                "timestamp": "2026-12-21T18:54:42Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": child_id,
+                    "cwd": "/tmp/proj",
+                    "originator": "Codex Desktop",
+                    "source": "vscode"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-21T18:54:43Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": parent_id,
+                    "cwd": "/tmp/other",
+                    "originator": "Claude Code",
+                    "source": "vscode"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-21T18:54:44Z",
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "hello"}
+            }),
+        ];
+        std::fs::write(
+            &child_path,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .expect("write rollout");
+
+        let parser = CodexParser::with_base_dir(sessions);
+        let listed = parser.list_conversations().expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].external_session_kind, None);
+        let detail = parser.get_conversation(child_id).expect("detail");
+        assert_eq!(detail.summary.external_session_kind, None);
+
+        // And a companion rollout latches `CodexCompanion` even if it replays a Desktop parent header.
+        let companion_id = "01a299f4-bb52-7801-b252-7b98e76ee8bb";
+        let companion_path =
+            parser.base_dir.join(format!("rollout-2026-12-21T18-55-00-{companion_id}.jsonl"));
+        let companion_lines = [
+            serde_json::json!({
+                "timestamp": "2026-12-21T18:55:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": companion_id,
+                    "cwd": "/tmp/proj",
+                    "originator": "Claude Code",
+                    "source": "vscode"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-21T18:55:01Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": parent_id,
+                    "cwd": "/tmp/other",
+                    "originator": "Codex Desktop",
+                    "source": "vscode"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-21T18:55:02Z",
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "rescue task"}
+            }),
+        ];
+        std::fs::write(
+            &companion_path,
+            companion_lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .expect("write companion rollout");
+        let listed2 = parser.list_conversations().expect("list2");
+        let comp = listed2
+            .iter()
+            .find(|s| s.id == companion_id)
+            .expect("companion listed");
+        assert_eq!(
+            comp.external_session_kind,
+            Some(ExternalSessionKind::CodexCompanion)
+        );
+        let detail2 = parser.get_conversation(companion_id).expect("detail2");
+        assert_eq!(
+            detail2.summary.external_session_kind,
+            Some(ExternalSessionKind::CodexCompanion)
+        );
+    }
+
+    #[test]
+    fn exec_command_stamps_codex_external_session_meta_and_rejects_non_codex_cmd() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("create sessions");
+        let parent_id = "01a299f4-0000-7000-8000-000000000010";
+        let child_id = "01a29aa1-f0e5-7873-9f67-6af5057b4b20";
+        let pad = "x".repeat(700);
+        let path = sessions.join(format!("rollout-2026-12-22T00-10-00-{parent_id}.jsonl"));
+        let lines = [
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": parent_id,
+                    "cwd": "/tmp/proj",
+                    "originator": "Codex Desktop",
+                    "source": "vscode"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:01Z",
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "run audit"}
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": "call_codex_exec",
+                    "arguments": serde_json::json!({
+                        "cmd": "/usr/local/bin/codex exec -s read-only \"audit\""
+                    }).to_string()
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:03Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_codex_exec",
+                    "output": format!("Chunk ID: a\nWall time: 1.0 seconds\nOutput:\n{pad}\nsession id: {child_id}\n")
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:04Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": "call_plain",
+                    "arguments": serde_json::json!({"cmd": "git diff"}).to_string()
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:05Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_plain",
+                    "output": format!("Output:\nOpenAI Codex\nsession id: {child_id}\n")
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:06Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "shell",
+                    "call_id": "call_shell_array",
+                    "arguments": serde_json::json!({
+                        "command": ["bash", "-lc", "codex exec audit"]
+                    }).to_string()
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:07Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_shell_array",
+                    "output": format!("session id: {child_id}\n")
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:08Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "call_code_mode",
+                    "input": "text(await tools.exec_command({cmd: \"codex exec audit\"}));\n"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:09Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_code_mode",
+                    "output": [
+                        {"type": "input_text", "text": "Script completed\nWall time 0.5 seconds\nOutput:\n"},
+                        {"type": "input_text", "text": format!("{pad}\nsession id: {child_id}\n")}
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:10Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "call_cm_start",
+                    "input": "text(await tools.exec_command({cmd: \"codex exec audit\"}));\n"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:11Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_cm_start",
+                    "output": [
+                        {"type": "input_text", "text": "Script completed\nWall time 0.2 seconds\nOutput:\n"},
+                        {"type": "input_text", "text": "Chunk ID: 1a\nWall time: 0.2 seconds\nProcess running with session ID 42\nOutput:\nstarting…"}
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:12Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "call_cm_poll",
+                    "input": "text(await tools.write_stdin({session_id: 42, chars: \"\"}));\n"
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:13Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_cm_poll",
+                    "output": [
+                        {"type": "input_text", "text": "Script completed\nWall time 0.5 seconds\nOutput:\n"},
+                        {"type": "input_text", "text": format!("Chunk ID: 1b\nWall time: 0.5 seconds\nOutput:\n{pad}\nsession id: {child_id}\n")}
+                    ]
+                }
+            }),
+        ];
+        std::fs::write(
+            &path,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .expect("write rollout");
+
+        let parser = CodexParser::with_base_dir(sessions);
+        let detail = parser.get_conversation(parent_id).expect("detail");
+        let meta_for = |call_id: &str| {
+            detail
+                .turns
+                .iter()
+                .flat_map(|t| t.blocks.iter())
+                .find_map(|b| match b {
+                    ContentBlock::ToolUse {
+                        tool_use_id: Some(id),
+                        meta,
+                        ..
+                    } if id == call_id => meta.clone(),
+                    _ => None,
+                })
+        };
+        assert_eq!(
+            meta_for("call_codex_exec"),
+            Some(serde_json::json!({
+                "codexExternalSession": {
+                    "childSessionId": child_id,
+                    "origin": "exec"
+                }
+            }))
+        );
+        assert_eq!(
+            meta_for("call_shell_array"),
+            Some(serde_json::json!({
+                "codexExternalSession": {
+                    "childSessionId": child_id,
+                    "origin": "exec"
+                }
+            }))
+        );
+        assert_eq!(
+            meta_for("call_code_mode"),
+            Some(serde_json::json!({
+                "codexExternalSession": {
+                    "childSessionId": child_id,
+                    "origin": "exec"
+                }
+            }))
+        );
+        assert_eq!(
+            meta_for("call_cm_start"),
+            Some(serde_json::json!({
+                "codexExternalSession": {
+                    "childSessionId": child_id,
+                    "origin": "exec"
+                }
+            }))
+        );
+        assert_eq!(meta_for("call_plain"), None);
     }
 }

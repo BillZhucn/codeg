@@ -804,6 +804,7 @@ fn build_scan_result(
             model: summary.model,
             git_branch: summary.git_branch,
             status,
+            external_session_kind: summary.external_session_kind,
         });
     }
 
@@ -826,7 +827,9 @@ fn build_scan_result(
     fn importable(f: &ScanFolder) -> u32 {
         f.sessions
             .iter()
-            .filter(|s| s.status == ScanSessionStatus::New)
+            .filter(|s| {
+                s.status == ScanSessionStatus::New && s.external_session_kind.is_none()
+            })
             .count() as u32
     }
     folders.sort_by(|a, b| {
@@ -5157,6 +5160,7 @@ mod tests {
                 parent_id: None,
                 parent_tool_use_id: None,
                 delegation_call_id: None,
+                external_session_kind: None,
             },
         )
     }
@@ -7017,5 +7021,34 @@ mod tests {
         .await
         .expect("find")
         .map(|info| info.connection_id)
+    }
+
+    #[test]
+    fn build_scan_result_preserves_external_kind_and_excludes_from_default_importable_count() {
+        let ts = chrono::Utc::now();
+        let mut companion = scan_summary("comp-1", AgentType::Codex, Some("/tmp/proj"), ts);
+        companion.1.external_session_kind = Some(ExternalSessionKind::CodexCompanion);
+        let mut exec = scan_summary("exec-1", AgentType::Codex, Some("/tmp/proj"), ts);
+        exec.1.external_session_kind = Some(ExternalSessionKind::CodexExec);
+        let normal = scan_summary("norm-1", AgentType::Codex, Some("/tmp/proj"), ts);
+
+        let result = build_scan_result(vec![companion, exec, normal], &HashMap::new(), &[]);
+        assert_eq!(result.total_sessions, 3);
+        assert_eq!(result.importable_count, 1);
+        assert_eq!(result.folders.len(), 1);
+        let by_id: HashMap<&str, Option<ExternalSessionKind>> = result.folders[0]
+            .sessions
+            .iter()
+            .map(|s| (s.external_id.as_str(), s.external_session_kind))
+            .collect();
+        assert_eq!(
+            by_id.get("comp-1").copied(),
+            Some(Some(ExternalSessionKind::CodexCompanion))
+        );
+        assert_eq!(
+            by_id.get("exec-1").copied(),
+            Some(Some(ExternalSessionKind::CodexExec))
+        );
+        assert_eq!(by_id.get("norm-1").copied(), Some(None));
     }
 }

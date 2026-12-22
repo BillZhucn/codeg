@@ -903,6 +903,7 @@ impl Session {
             parent_id: None,
             parent_tool_use_id: None,
             delegation_call_id: None,
+            external_session_kind: None,
         })
     }
 }
@@ -976,6 +977,7 @@ impl AgentParser for KiroParser {
                 parent_id: None,
                 parent_tool_use_id: None,
                 delegation_call_id: None,
+                external_session_kind: None,
             });
 
         let Session { meta, transcript } = session;

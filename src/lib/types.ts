@@ -830,6 +830,8 @@ export interface ImportResult {
  *  "include deleted" opt-in so a select-all can never mass-resurrect. */
 export type ScanSessionStatus = "new" | "imported" | "deleted"
 
+export type ExternalSessionKind = "codex_companion" | "codex_exec"
+
 /** Mirrors Rust `ScanSession`: one locally-discovered agent session in the
  *  import-picker scan. */
 export interface ScanSession {
@@ -842,6 +844,7 @@ export interface ScanSession {
   model: string | null
   git_branch: string | null
   status: ScanSessionStatus
+  external_session_kind?: ExternalSessionKind | null
 }
 
 /** Mirrors Rust `ScanFolder`: sessions sharing a normalize-matched cwd, plus

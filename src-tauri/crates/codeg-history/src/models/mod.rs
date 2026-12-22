@@ -5,7 +5,7 @@ pub mod conversation;
 pub mod message;
 
 pub use codeg_protocol::models::agent::AgentType;
-pub use conversation::{ConversationDetail, ConversationSummary, SessionStats};
+pub use conversation::{ConversationDetail, ConversationSummary, ExternalSessionKind, SessionStats};
 pub use message::{
     AgentExecutionStats, AgentTimelineEntry, AgentToolCall, ContentBlock, ImageData, MessageRole,
     MessageTurn, TurnRole, TurnUsage, UnifiedMessage,

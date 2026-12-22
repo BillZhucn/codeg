@@ -324,6 +324,8 @@ pub struct ScanSession {
     pub model: Option<String>,
     pub git_branch: Option<String>,
     pub status: ScanSessionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_session_kind: Option<ExternalSessionKind>,
 }
 
 /// One folder group in the import-picker scan: all sessions sharing a
