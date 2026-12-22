@@ -260,6 +260,34 @@ describe("extractCodexExternalSessionsFromToolCall / resolveCodexExternalSession
     expect(extractCodexExternalSessionsFromToolCall(codexFileMention)).toEqual(
       []
     )
+
+    const shellArrayCodex: AdaptedToolCallPart = {
+      type: "tool-call",
+      toolCallId: "cmd-shell-array",
+      toolName: "shell",
+      input: JSON.stringify({
+        command: ["bash", "-lc", "codex exec audit"],
+      }),
+      state: "output-available",
+      output: `session id: ${ID_B}\n`,
+    }
+    expect(extractCodexExternalSessionsFromToolCall(shellArrayCodex)).toEqual([
+      { sessionId: ID_B, origin: "exec" },
+    ])
+
+    const shellArrayPlain: AdaptedToolCallPart = {
+      type: "tool-call",
+      toolCallId: "cmd-shell-array-plain",
+      toolName: "shell",
+      input: JSON.stringify({
+        command: ["bash", "-lc", "git diff"],
+      }),
+      state: "output-available",
+      output: `OpenAI Codex\nsession id: ${ID_B}\n`,
+    }
+    expect(extractCodexExternalSessionsFromToolCall(shellArrayPlain)).toEqual(
+      []
+    )
   })
 
   it("prefers stamped meta over live fallback", () => {

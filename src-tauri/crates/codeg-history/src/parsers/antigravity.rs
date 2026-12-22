@@ -6717,8 +6717,7 @@ fn extract_codex_external_links_for_step(
     let command_from_step = step
         .run_command
         .as_ref()
-        .and_then(|run| first_non_empty([run.command_line.as_str(), run.command.as_str()]))
-        .map(str::to_string);
+        .and_then(|run| first_non_empty([run.command_line.as_str(), run.command.as_str()]));
     let command_line = command_from_step.or_else(|| {
         let parsed = serde_json::from_str::<serde_json::Value>(call.arguments_json.trim()).ok()?;
         ["CommandLine", "command_line", "command"]
@@ -6746,7 +6745,7 @@ fn extract_codex_external_links_for_step(
                 .as_ref()
                 .and_then(|o| first_non_empty([o.full.as_str(), o.truncated.as_str()]))
             {
-                raw_output.push_str(combined);
+                raw_output.push_str(&combined);
             } else {
                 if !run.stdout.is_empty() {
                     raw_output.push_str(&run.stdout);

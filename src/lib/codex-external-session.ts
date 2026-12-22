@@ -164,6 +164,16 @@ export function extractCommandLineFromInput(
     if (typeof fromParsed === "string" && fromParsed.trim()) {
       return fromParsed
     }
+    if (Array.isArray(fromParsed)) {
+      const joined = fromParsed
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .join(" ")
+      if (joined) {
+        return joined
+      }
+    }
     const extracted = extractJsonField(trimmed, key)
     if (extracted && extracted.trim()) {
       return extracted

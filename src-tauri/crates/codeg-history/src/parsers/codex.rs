@@ -5390,6 +5390,25 @@ fn codex_parent_thread_id(payload: &serde_json::Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn extract_codex_command_field(args: &serde_json::Value) -> Option<String> {
+    ["command", "cmd", "CommandLine", "command_line"]
+        .into_iter()
+        .find_map(|key| match args.get(key) {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            Some(serde_json::Value::Array(items)) => {
+                let joined = items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (!joined.is_empty()).then_some(joined)
+            }
+            _ => None,
+        })
+}
+
 pub(crate) fn codex_external_session_kind(
     payload: &serde_json::Value,
 ) -> Option<ExternalSessionKind> {
@@ -7598,6 +7617,18 @@ impl CodexParser {
                                                 call_id_commands.insert(id.clone(), cmd.clone());
                                             }
                                             cmd.or_else(raw_args)
+                                        } else if matches!(
+                                            raw_tool_name,
+                                            "shell" | "shell_command"
+                                        ) {
+                                            if let Some(cmd) = parse_codex_json_arg(payload)
+                                                .and_then(|a| extract_codex_command_field(&a))
+                                            {
+                                                if let Some(id) = tool_use_id.as_ref() {
+                                                    call_id_commands.insert(id.clone(), cmd);
+                                                }
+                                            }
+                                            raw_args()
                                         } else if is_shell_session_tool(raw_tool_name) {
                                             // `wait` / `write_stdin`: carry the
                                             // command that started the session
@@ -24352,6 +24383,27 @@ MEMORY.md:1-2|note=[ctx]
                     "output": format!("Output:\nOpenAI Codex\nsession id: {child_id}\n")
                 }
             }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:06Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "shell",
+                    "call_id": "call_shell_array",
+                    "arguments": serde_json::json!({
+                        "command": ["bash", "-lc", "codex exec audit"]
+                    }).to_string()
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2026-12-22T00:10:07Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_shell_array",
+                    "output": format!("session id: {child_id}\n")
+                }
+            }),
         ];
         std::fs::write(
             &path,
@@ -24377,6 +24429,15 @@ MEMORY.md:1-2|note=[ctx]
         };
         assert_eq!(
             meta_for("call_codex_exec"),
+            Some(serde_json::json!({
+                "codexExternalSession": {
+                    "childSessionId": child_id,
+                    "origin": "exec"
+                }
+            }))
+        );
+        assert_eq!(
+            meta_for("call_shell_array"),
             Some(serde_json::json!({
                 "codexExternalSession": {
                     "childSessionId": child_id,
