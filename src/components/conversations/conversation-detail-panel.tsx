@@ -3924,9 +3924,18 @@ const ConversationTabView = memo(function ConversationTabView({
 
   const handleRejectPermissionWithNote = useCallback(
     async (requestId: string, optionId: string, message: string) => {
-      await handleRespondPermissionAsync(requestId, optionId)
+      const answered = await handleRespondPermissionAsync(requestId, optionId)
       const trimmed = message.trim()
       if (!trimmed) return
+
+      if (
+        answered === false ||
+        (connStatusRef.current !== "prompting" &&
+          connStatusRef.current !== "connected")
+      ) {
+        handBackToComposer([{ type: "text", text: trimmed }])
+        return
+      }
 
       const enqueueRejectionNote = (text: string, held?: HeldPrompt | null) => {
         const modeId = selectedModeIdRef.current

@@ -203,7 +203,10 @@ export interface UseConnectionReturn {
   beginFirstSend: () => number
   releaseFirstSend: (token: number) => void
   cancel: () => Promise<void>
-  respondPermission: (requestId: string, optionId: string) => Promise<void>
+  respondPermission: (
+    requestId: string,
+    optionId: string
+  ) => Promise<boolean | void>
   answerQuestion: (questionId: string, answer: QuestionAnswer) => Promise<void>
 }
 
