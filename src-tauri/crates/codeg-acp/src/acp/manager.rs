@@ -6103,7 +6103,7 @@ impl ConnectionManager {
         use crate::acp::session_options::{
             find_model_option, resolve_option_value, visible_option_infos,
         };
-        let states: Vec<Arc<RwLock<SessionState>>> = {
+        let states: Vec<Arc<tokio::sync::RwLock<crate::acp::SessionState>>> = {
             let conns = self.connections.lock().await;
             conns
                 .values()
@@ -6840,7 +6840,7 @@ impl ConnectionManager {
                 Ok(AdmissionDecision::Deny(denial)) => {
                     return Err(IdleOptionError::Denied(denial.reason));
                 }
-                Err(err) => return Err(IdleOptionError::Failed(err)),
+                Err(err) => return Err(IdleOptionError::Failed(err.into())),
             }
         } else {
             None
