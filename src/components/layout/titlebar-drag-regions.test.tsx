@@ -8,6 +8,10 @@ import type { TabItem as TabItemData } from "@/contexts/tab-context"
 import { appNavigation } from "@/lib/relay/open-app-path"
 import { enterRelayShell, leaveRelayShell } from "@/lib/relay/testing"
 import { isWindowDragPress } from "@/lib/window-drag-region"
+import {
+  resetConversationTagsStore,
+  useConversationTagsStore,
+} from "@/stores/conversation-tags-store"
 
 const h = vi.hoisted(() => ({
   isMac: false,
@@ -15,6 +19,38 @@ const h = vi.hoisted(() => ({
   isLinux: false,
   isMobile: false,
   openConversations: vi.fn(),
+  allFolders: [
+    {
+      id: 1,
+      name: "codeg",
+      alias: "Main",
+      path: "/repo",
+      parent_id: null,
+      kind: "regular",
+    },
+  ] as Array<{
+    id: number
+    name: string
+    alias: string | null
+    path: string
+    parent_id: number | null
+    kind: string
+  }>,
+  conversations: [
+    {
+      id: 1,
+      folder_id: 1,
+      tag_ids: [],
+      git_branch: "fork/personal",
+      pinned_at: null,
+    },
+  ] as Array<{
+    id: number
+    folder_id: number
+    tag_ids: number[]
+    git_branch: string | null
+    pinned_at: string | null
+  }>,
   tabs: [
     {
       id: "conv-1",
@@ -119,6 +155,18 @@ vi.mock("@tauri-apps/api/window", () => ({
 vi.mock("@/lib/platform", () => ({ isDesktop: () => true }))
 vi.mock("@/lib/api", () => ({
   openSettingsWindow: vi.fn(async () => {}),
+  updateConversationTitle: vi.fn(async () => {}),
+  deleteConversation: vi.fn(async () => {}),
+  updateConversationStatus: vi.fn(async () => {}),
+  updateConversationPinned: vi.fn(async () => {}),
+  listConversationTags: vi.fn(async () => []),
+  moveConversations: vi.fn(async () => ({ moved: [], skipped: [] })),
+}))
+vi.mock("@/components/conversations/session-details-dialog", () => ({
+  SessionDetailsDialog: () => null,
+}))
+vi.mock("@/components/layout/branch-dropdown", () => ({
+  BranchDropdown: () => null,
 }))
 vi.mock("@/components/workbench/workbench-content", () => ({
   WorkbenchRouteChromeActions: () => null,
@@ -143,25 +191,40 @@ vi.mock("@/contexts/workspace-context", () => ({
   useOptionalWorkspaceFileTabs: () => null,
   useOptionalWorkspaceActions: () => null,
 }))
-vi.mock("@/stores/app-workspace-store", () => ({
-  useAppWorkspaceStore: <T,>(
-    selector: (s: { allFolders: never[]; branches: Map<number, string> }) => T
-  ) => selector({ allFolders: [], branches: new Map() }),
-}))
+vi.mock("@/stores/app-workspace-store", () => {
+  const getSnapshot = () => ({
+    folders: h.allFolders,
+    allFolders: h.allFolders,
+    conversations: h.conversations,
+    branches: new Map<number, string>(),
+    updateConversationLocal: vi.fn(),
+    refreshConversations: vi.fn(),
+  })
+  const useAppWorkspaceStore = <T,>(
+    selector: (s: ReturnType<typeof getSnapshot>) => T
+  ) => selector(getSnapshot())
+  useAppWorkspaceStore.getState = getSnapshot
+  return { useAppWorkspaceStore }
+})
 vi.mock("@/stores/tab-store", () => ({
   groupOfTab: () => "g-main",
   useVisibleConversationTabs: () => h.tabs,
   useVisibleConversationLayout: () => ({ type: "group", id: "g-main" }),
 }))
 vi.mock("@/contexts/tab-context", () => {
-  const store = {
+  const getSnapshot = () => ({
     activeTabId: "conv-1",
     groupOf: {},
     groupLayout: { type: "group", id: "g-main" },
     groupSelection: { "g-main": "conv-1" },
     tileByGroup: {},
     tabDrag: null,
-  }
+    tabs: h.tabs,
+  })
+  const useTabStore = <T,>(
+    selector: (s: ReturnType<typeof getSnapshot>) => T
+  ) => selector(getSnapshot())
+  useTabStore.getState = getSnapshot
   return {
     useTabActions: () => ({
       switchTab: vi.fn(),
@@ -182,8 +245,7 @@ vi.mock("@/contexts/tab-context", () => {
       openNewConversationTab: vi.fn(),
       openChatModeTab: vi.fn(),
     }),
-    useTabStore: <T,>(selector: (s: Record<string, unknown>) => T) =>
-      selector({ ...store, tabs: h.tabs }),
+    useTabStore,
   }
 })
 vi.mock("@/components/tabs/tab-item", () => ({
@@ -197,6 +259,7 @@ vi.mock("@/components/tabs/tab-item", () => ({
 import { AppTitleBar } from "./app-title-bar"
 import { LeftEdgeChrome } from "./left-edge-chrome"
 import { RightEdgeChrome } from "./right-edge-chrome"
+import { FocusSessionTopBar } from "@/components/tabs/focus-session-top-bar"
 import { TabBar } from "@/components/tabs/tab-bar"
 import { WorkbenchPageTitle } from "@/components/workbench/workbench-page-title"
 
@@ -228,6 +291,7 @@ describe("Top-bar window drag regions", () => {
   })
 
   afterEach(() => {
+    resetConversationTagsStore()
     leaveRelayShell()
     delete tauri.__TAURI_INTERNALS__
     vi.restoreAllMocks()
@@ -317,5 +381,102 @@ describe("Top-bar window drag regions", () => {
     expect(isWindowDragPress(composedPathOf(newBtn))).toBe(false)
     expect(isWindowDragPress(composedPathOf(maxBtn))).toBe(false)
     expect(isWindowDragPress(composedPathOf(tabEl))).toBe(false)
+  })
+
+  it("keeps FocusSessionTopBar static breadcrumb, alias, chevron, title, branch chip, and gaps draggable while buttons stay clickable", () => {
+    useConversationTagsStore.setState({
+      branchTag: { enabled: true, color: "#0969da" },
+    })
+    const { container } = renderWithIntl(<FocusSessionTopBar maximizeControl />)
+    const root = container.firstElementChild as HTMLElement
+    const aliasText = screen.getByText(/Main/)
+    const bracketName = screen.getByText(/\[ codeg \]/)
+    const titleEl = screen.getByText("Session 1")
+    const branchChip = container.querySelector(
+      "[data-branch-chip]"
+    ) as HTMLElement
+    const branchIcon = branchChip.querySelector("svg") as SVGElement
+    const branchText = branchChip.querySelector("[dir='ltr']") as HTMLElement
+    const tagsWrapper = branchChip.parentElement as HTMLElement
+    const chevron = root.querySelector("svg.lucide-chevron-right") as SVGElement
+    const tagsBtn = screen.getByRole("button", { name: "Add tags" })
+    const newBtn = screen.getByRole("button", { name: "New Conversation" })
+    const switchBtn = screen.getByRole("button", { name: "Show tab bar" })
+    const moreBtn = screen.getByRole("button", { name: "More actions" })
+    const maxBtn = screen.getByRole("button", { name: "Maximize" })
+    const rightActions = newBtn.parentElement as HTMLElement
+    const trailingSpacer = tagsWrapper.nextElementSibling as HTMLElement
+
+    expect(isWindowDragPress(composedPathOf(root))).toBe(true)
+    expect(isWindowDragPress(composedPathOf(aliasText))).toBe(true)
+    expect(isWindowDragPress(composedPathOf(bracketName))).toBe(true)
+    expect(chevron).toHaveClass("pointer-events-none")
+    expect(isWindowDragPress(composedPathOf(titleEl))).toBe(true)
+    expect(isWindowDragPress(composedPathOf(branchChip))).toBe(true)
+    expect(branchIcon).toHaveClass("pointer-events-none")
+    expect(isWindowDragPress(composedPathOf(branchText))).toBe(true)
+    expect(isWindowDragPress(composedPathOf(tagsWrapper))).toBe(true)
+    expect(isWindowDragPress(composedPathOf(rightActions))).toBe(true)
+    expect(isWindowDragPress(composedPathOf(trailingSpacer))).toBe(true)
+    expect(isWindowDragPress(composedPathOf(tagsBtn))).toBe(false)
+    expect(isWindowDragPress(composedPathOf(newBtn))).toBe(false)
+    expect(isWindowDragPress(composedPathOf(switchBtn))).toBe(false)
+    expect(isWindowDragPress(composedPathOf(moreBtn))).toBe(false)
+    expect(isWindowDragPress(composedPathOf(maxBtn))).toBe(false)
+  })
+
+  it("keeps WorkbenchPageTitle static leading, heading, subtitle, and tablist gaps draggable while buttons and tabs stay clickable", () => {
+    renderWithIntl(
+      <WorkbenchPageTitle
+        title="Harness"
+        leading={<span data-testid="leading-chip">Lead</span>}
+        trail={
+          <>
+            <span data-testid="trail-subtitle">Sub</span>
+            <div role="tablist" data-testid="trail-tablist">
+              <button type="button" role="tab">
+                MCP
+              </button>
+            </div>
+          </>
+        }
+      />
+    )
+    const leading = screen.getByTestId("leading-chip")
+    const heading = screen.getByRole("heading", { name: "Harness" })
+    const subtitle = screen.getByTestId("trail-subtitle")
+    const tablist = screen.getByTestId("trail-tablist")
+    const tabBtn = screen.getByRole("tab", { name: "MCP" })
+    const backBtn = screen.getByRole("button", {
+      name: "Back to Conversations",
+    })
+
+    expect(isWindowDragPress(composedPathOf(leading))).toBe(true)
+    expect(isWindowDragPress(composedPathOf(heading))).toBe(true)
+    expect(isWindowDragPress(composedPathOf(subtitle))).toBe(true)
+    expect(isWindowDragPress(composedPathOf(tablist))).toBe(true)
+    expect(isWindowDragPress(composedPathOf(tabBtn))).toBe(false)
+    expect(isWindowDragPress(composedPathOf(backBtn))).toBe(false)
+  })
+
+  it("keeps nested static elements inside AppTitleBar left slot draggable while buttons stay clickable", () => {
+    renderWithIntl(
+      <AppTitleBar
+        left={
+          <div>
+            <button type="button">Menu</button>
+            <span data-testid="left-static">Workspace</span>
+          </div>
+        }
+        center={<span>Settings</span>}
+      />
+    )
+    const menuBtn = screen.getByRole("button", { name: "Menu" })
+    const staticLabel = screen.getByTestId("left-static")
+    const slotWrapper = staticLabel.parentElement?.parentElement as HTMLElement
+
+    expect(isWindowDragPress(composedPathOf(staticLabel))).toBe(true)
+    expect(isWindowDragPress(composedPathOf(slotWrapper))).toBe(true)
+    expect(isWindowDragPress(composedPathOf(menuBtn))).toBe(false)
   })
 })

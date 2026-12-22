@@ -241,7 +241,7 @@ export function FocusSessionTopBar({
   if (!displayTab) {
     return (
       <div
-        data-tauri-drag-region
+        data-tauri-drag-region="deep"
         className="flex h-full min-w-0 flex-1 items-center gap-0.5 px-3"
       >
         <div data-tauri-drag-region className="h-full min-w-10 flex-1" />
@@ -293,7 +293,7 @@ export function FocusSessionTopBar({
 
   return (
     <div
-      data-tauri-drag-region
+      data-tauri-drag-region="deep"
       className={cn(
         "flex h-full min-w-0 flex-1 items-stretch",
         !isFocusedGroup && "opacity-75 transition-opacity hover:opacity-100"

@@ -12,6 +12,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { useEffect, type Ref } from "react"
 
 import { Sidebar } from "./sidebar"
+import { isWindowDragPress } from "@/lib/window-drag-region"
 // Type-only (erased at runtime, so it does not defeat the mock below): pins the
 // stub's imperative handle to the real component's contract.
 import type { SidebarConversationListHandle } from "@/components/conversations/sidebar-conversation-list"
@@ -1232,5 +1233,24 @@ describe("Sidebar — Activity mode switcher & Focus session toggle", () => {
     expect(localStorage.getItem("workspace:files-follow-session:local")).toBe(
       "false"
     )
+  })
+
+  it("keeps desktop Sidebar header gaps draggable while header buttons stay clickable", () => {
+    renderSidebar()
+    const locateBtn = screen.getByRole("button", {
+      name: "Locate Active Conversation",
+    })
+    const btnGroup = locateBtn.parentElement as HTMLElement
+    const header = btnGroup.parentElement as HTMLElement
+    const pathOf = (el: Element): EventTarget[] => {
+      const path: EventTarget[] = []
+      for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+        path.push(cur)
+      }
+      return path
+    }
+    expect(isWindowDragPress(pathOf(header))).toBe(true)
+    expect(isWindowDragPress(pathOf(btnGroup))).toBe(true)
+    expect(isWindowDragPress(pathOf(locateBtn))).toBe(false)
   })
 })

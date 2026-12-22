@@ -562,21 +562,27 @@ const FolderPicker = memo(function FolderPicker({
 
   const trigger =
     variant === "header" ? (
-      <button
-        type="button"
-        title={title}
-        className={cn(
-          "flex shrink-0 items-center rounded-sm text-sm outline-none transition-colors",
-          editable
-            ? "cursor-pointer text-primary hover:text-primary/80 focus-visible:ring-[3px] focus-visible:ring-ring/50"
-            : "cursor-default text-muted-foreground"
-        )}
-      >
-        {/* Full display — the folder crumb never truncates; the neighbouring
-            conversation title takes the ellipsis when the header runs out of
-            room (see conversation-detail-header). */}
-        <span className="whitespace-nowrap">{headerLabel}</span>
-      </button>
+      editable ? (
+        <button
+          type="button"
+          title={title}
+          className="flex shrink-0 cursor-pointer items-center rounded-sm text-sm text-primary outline-none transition-colors hover:text-primary/80 focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        >
+          {/* Full display — the folder crumb never truncates; the neighbouring
+              conversation title takes the ellipsis when the header runs out of
+              room (see conversation-detail-header). */}
+          <span className="whitespace-nowrap">{headerLabel}</span>
+        </button>
+      ) : (
+        <span
+          title={title}
+          className="flex shrink-0 cursor-default items-center rounded-sm text-sm text-muted-foreground"
+        >
+          {/* Full display — static non-interactive breadcrumb so presses on the
+              folder label in a hoisted focus top bar still drag the window. */}
+          <span className="whitespace-nowrap">{headerLabel}</span>
+        </span>
+      )
     ) : (
       <Button
         variant="ghost"
