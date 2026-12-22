@@ -22,7 +22,7 @@ function canonicalEntryMatches(path: string, entry: string): boolean {
   // Windows canonicalization adds a verbatim path prefix. Don't fold case
   // or resolve "../" aliases for reuse; a miss just opens a fresh guest.
   return (
-    entry.startsWith("\\\\?\\") && entry.slice(4) === path.replaceAll("/", "\\")
+    entry.startsWith("\\\\?\\") && entry.slice(4) === path.replace(/\//g, "\\")
   )
 }
 
