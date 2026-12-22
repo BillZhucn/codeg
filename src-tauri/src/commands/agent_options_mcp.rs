@@ -20,7 +20,8 @@ use crate::acp::error::AcpError;
 use crate::acp::manager::ConnectionManager;
 use crate::acp::session_messaging::SessionMessagingRuntimeConfig;
 use crate::acp::session_options::{
-    find_model_option, project_agent_options_outcome, resolve_option_value, AgentOptionsSource,
+    current_option_value, find_model_option, project_agent_options_outcome, resolve_option_value,
+    AgentOptionsSource,
 };
 use crate::acp::types::AgentOptionsSnapshot;
 use crate::db::service::agent_setting_service;
@@ -190,21 +191,42 @@ impl AgentOptionsAccess for LiveAgentOptionsAccess {
         }
 
         let mut preferred = BTreeMap::new();
-        if let Some(raw_model) = model_key.as_deref() {
-            let resolved_model = {
-                let mut cache = self.cache.lock().await;
-                cache
-                    .get(&(agent_type, None), Instant::now(), CACHE_TTL)
-                    .and_then(|base| {
-                        find_model_option(&base.config_options)
-                            .and_then(|opt| resolve_option_value(opt, raw_model).ok())
-                    })
+        let requested_model: Option<String> = if let Some(raw_model) = model_key.as_deref() {
+            let mut resolved_model = if !refresh {
+                let cached_base = {
+                    let mut cache = self.cache.lock().await;
+                    cache.get(&(agent_type, None), Instant::now(), CACHE_TTL)
+                };
+                cached_base.and_then(|base| {
+                    find_model_option(&base.config_options)
+                        .and_then(|opt| resolve_option_value(opt, raw_model).ok())
+                })
+            } else {
+                None
+            };
+            if resolved_model.is_none() && !refresh {
+                if let Some(live) = self.manager.live_options_snapshot(agent_type, None).await {
+                    resolved_model = find_model_option(&live.config_options)
+                        .and_then(|opt| resolve_option_value(opt, raw_model).ok());
+                }
             }
-            .unwrap_or_else(|| raw_model.to_string());
-            preferred.insert("model".to_string(), resolved_model);
-        }
+            let model_for_probe = resolved_model.unwrap_or_else(|| raw_model.to_string());
+            preferred.insert("model".to_string(), model_for_probe.clone());
+            Some(model_for_probe)
+        } else {
+            None
+        };
 
-        let snapshot = match crate::commands::acp::acp_describe_agent_options_core(
+        let probe_error = |err: AcpError| {
+            let code = match &err {
+                AcpError::ProbeTimedOut => "probe_timed_out",
+                AcpError::SdkNotInstalled(_) => "agent_not_installed",
+                _ => "probe_failed",
+            };
+            AgentOptionsOutcome::refused(agent_type.as_wire(), code, err.to_string())
+        };
+
+        let mut snapshot = match crate::commands::acp::acp_describe_agent_options_core(
             &self.manager,
             &self.db,
             self.data_dir.as_path(),
@@ -215,21 +237,56 @@ impl AgentOptionsAccess for LiveAgentOptionsAccess {
         .await
         {
             Ok(s) => s,
-            Err(err) => {
-                let code = match &err {
-                    AcpError::ProbeTimedOut => "probe_timed_out",
-                    AcpError::SdkNotInstalled(_) => "agent_not_installed",
-                    _ => "probe_failed",
-                };
-                return AgentOptionsOutcome::refused(agent_type.as_wire(), code, err.to_string());
-            }
+            Err(err) => return probe_error(err),
         };
 
-        let unapplied_model = model_key.is_some()
+        let mut unapplied_model = model_key.is_some()
             && snapshot
                 .unapplied_config_ids
                 .iter()
                 .any(|id| id == "model");
+
+        // On a cold cache, callers may pass a display name (e.g. "GPT-5 Mini")
+        // or differently cased id that `apply_preferred_session_options` skips.
+        // Resolve it against the freshly discovered model selector and re-probe
+        // once with the canonical wire id when needed.
+        if unapplied_model {
+            if let Some(raw_model) = model_key.as_deref() {
+                if let Some(resolved_id) = find_model_option(&snapshot.config_options)
+                    .and_then(|opt| {
+                        resolve_option_value(opt, raw_model)
+                            .ok()
+                            .map(|id| (id, current_option_value(opt)))
+                    })
+                {
+                    let (wire_id, active_id) = resolved_id;
+                    if active_id == wire_id {
+                        unapplied_model = false;
+                    } else if requested_model.as_deref() != Some(wire_id.as_str()) {
+                        let mut retry_preferred = BTreeMap::new();
+                        retry_preferred.insert("model".to_string(), wire_id);
+                        snapshot = match crate::commands::acp::acp_describe_agent_options_core(
+                            &self.manager,
+                            &self.db,
+                            self.data_dir.as_path(),
+                            agent_type,
+                            None,
+                            retry_preferred,
+                        )
+                        .await
+                        {
+                            Ok(s) => s,
+                            Err(err) => return probe_error(err),
+                        };
+                        unapplied_model = snapshot
+                            .unapplied_config_ids
+                            .iter()
+                            .any(|id| id == "model");
+                    }
+                }
+            }
+        }
+
         let note = if unapplied_model {
             Some(format!(
                 "Requested model {:?} was not applied by {}; showing options for its active model instead.",
