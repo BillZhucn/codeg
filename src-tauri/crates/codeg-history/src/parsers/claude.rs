@@ -3178,7 +3178,7 @@ impl ClaudeRecordAccumulator {
     /// its POSITION is deferred, and at the end of a complete file the tail is
     /// that position: nothing follows for the card to wrap, and the card belongs
     /// under the prompt that set it, which is exactly where the tail is.
-    fn apply_codex_external_links(&mut self, messages: &mut [UnifiedMessage]) {
+    pub fn apply_codex_external_links(&mut self, messages: &mut [UnifiedMessage]) {
         let acks: Vec<(String, String)> = self
             .background_acks
             .iter()
@@ -3186,7 +3186,7 @@ impl ClaudeRecordAccumulator {
             .collect();
         for (ack_tool_use_id, agent_id) in acks {
             let mut subagent_present = false;
-            if is_safe_subagent_id(&agent_id) {
+            if !self.session_path.as_os_str().is_empty() && is_safe_subagent_id(&agent_id) {
                 let subagent_dir = self.session_path.with_extension("").join("subagents");
                 let subagent_path = subagent_dir.join(format!("agent-{}.jsonl", agent_id));
                 #[cfg(unix)]
