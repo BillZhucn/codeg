@@ -2980,6 +2980,7 @@
       "currentSessionBadge": "当前",
       "ungroupedFiles": "其它文件",
       "closeSessionGroup": "关闭此会话的文件",
+      "switchToSession": "切换到此会话",
       "keepCurrentSessionFiles": "仅保留当前会话",
       "closeSessionFilesMenu": "关闭同会话文件（{count}）",
       "closeOtherSessionFilesMenu": "关闭其它会话文件（{count}）"

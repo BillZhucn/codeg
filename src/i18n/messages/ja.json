@@ -2980,6 +2980,7 @@
       "currentSessionBadge": "現在",
       "ungroupedFiles": "その他のファイル",
       "closeSessionGroup": "このセッションのファイルを閉じる",
+      "switchToSession": "このセッションに切り替え",
       "keepCurrentSessionFiles": "現在のセッションのみ残す",
       "closeSessionFilesMenu": "このセッションのファイルを閉じる（{count}）",
       "closeOtherSessionFilesMenu": "他のセッションのファイルを閉じる（{count}）"

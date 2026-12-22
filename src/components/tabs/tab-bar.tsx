@@ -32,6 +32,7 @@ import {
 } from "@/lib/tab-drag-drop"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useIsCoarsePointer } from "@/hooks/use-is-coarse-pointer"
+import { ConversationTopBarOpenFilesPopover } from "@/components/files/file-workspace-tab-bar"
 import { STRIP_ICON_BTN } from "./strip-icon-button"
 import { TabItem, type TabMoveTarget } from "./tab-item"
 
@@ -59,6 +60,10 @@ export function TabBar({ groupId, maximizeControl = false }: TabBarProps) {
   // there is one (fusion) — the file strip's own button follows the same rule.
   // Mobile shows one pane at a time and has nothing to cover.
   const showMaximize = maximizeControl && mode === "fusion" && !isMobile
+  const showOpenFilesPopover =
+    maximizeControl &&
+    !isMobile &&
+    (mode === "conversation" || conversationMaximized)
   const tabsFollowFolder = useFolderTabsStore((s) => s.enabled)
   const tabs = useVisibleConversationTabs()
   const activeTabId = useTabStore((s) => s.activeTabId)
@@ -457,6 +462,14 @@ export function TabBar({ groupId, maximizeControl = false }: TabBarProps) {
             for the top row it IS the title bar, and lower rows offer the same
             grab area, mirroring the unsplit strip. */}
         <div data-tauri-drag-region className="h-full min-w-10 flex-1" />
+        {showOpenFilesPopover && (
+          <ConversationTopBarOpenFilesPopover
+            variant="strip"
+            className={
+              showMaximize && groupTabs.length > 0 ? "mr-0.5" : "mr-1.5"
+            }
+          />
+        )}
         {/* Maximize/restore, flush right like the file strip's own: the
             conversation column over the whole middle area with the file column
             hidden under it, and back. `mr-1.5` gives it the 6px inset from the
