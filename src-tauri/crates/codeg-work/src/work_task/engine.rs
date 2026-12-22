@@ -16792,9 +16792,10 @@ mod tests {
         active.update(&f.engine.db.conn).await.unwrap();
         let folder_id = row(&f.engine, f.task_id).await.folder_id;
         let root_path = f.root.to_str().unwrap();
-        let move_main = format!(
-            "git -C \"{root_path}\" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit --allow-empty -q -m \"advance during preflight\""
-        );
+        // `delivery_fixture` places the task worktree at `<root>/wt`, so `..`
+        // targets `f.root` without embedded quotes (which `cmd.exe /C` does
+        // not unescape when `Command::arg` escapes `"` as `\"` on Windows).
+        let move_main = "git -C .. -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit --allow-empty -q -m advance";
         let task = row(&f.engine, f.task_id).await;
 
         work_task_service::settings_set(
@@ -16802,7 +16803,7 @@ mod tests {
             folder_id,
             &WorkTaskFolderSettings {
                 auto_merge: false,
-                preflight_command: Some(move_main.clone()),
+                preflight_command: Some(move_main.to_string()),
                 ..Default::default()
             },
         )
@@ -16840,7 +16841,7 @@ mod tests {
             folder_id,
             &WorkTaskFolderSettings {
                 auto_merge: true,
-                preflight_command: Some(move_main),
+                preflight_command: Some(move_main.to_string()),
                 ..Default::default()
             },
         )
