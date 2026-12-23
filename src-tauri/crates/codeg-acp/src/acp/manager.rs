@@ -357,6 +357,10 @@ fn delegation_child_title_seed(blocks: &[PromptInputBlock]) -> Option<String> {
         .map(|names| crate::parsers::title_from_user_text(&names))
 }
 
+fn normalize_dedup_working_dir(dir: Option<&std::path::Path>) -> Option<String> {
+    dir.map(|p| crate::parsers::normalize_path_for_matching(&p.to_string_lossy()))
+}
+
 /// Composite key identifying a logical agent session for spawn-time dedup.
 /// Two `acp_connect` calls with the same triple race for the same `Mutex`,
 /// so the second one observes the first's freshly-spawned connection in
@@ -364,7 +368,7 @@ fn delegation_child_title_seed(blocks: &[PromptInputBlock]) -> Option<String> {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct SpawnDedupKey {
     agent_type: AgentType,
-    working_dir: Option<PathBuf>,
+    working_dir: Option<String>,
     session_id: String,
 }
 
@@ -453,11 +457,20 @@ async fn wait_for_session_started(
 /// A connection that has left the map while its process may still be running.
 struct DrainingChild {
     agent: AgentType,
+    session_id: Option<String>,
     /// The connection's live pid cell. `on_spawn` publishes the pid and
     /// `on_exit` zeroes it on a real reap.
     pid: Arc<std::sync::atomic::AtomicU32>,
+    exited_notify: Arc<tokio::sync::Notify>,
     parked_at: std::time::Instant,
 }
+
+/// Max wait before spawning a new Codex process while a matching draining
+/// Codex child is still exiting.
+const CODEX_DRAIN_PRE_SPAWN_WAIT: Duration = Duration::from_secs(2);
+/// Window in which a recently parked matching Codex child keeps the full
+/// active-writer retry budget (local handoff / work-task / reconnect).
+const CODEX_LOCAL_DRAIN_RECENT_WINDOW: Duration = Duration::from_secs(15);
 
 type DrainingChildren = Vec<DrainingChild>;
 
@@ -1451,7 +1464,7 @@ impl ConnectionManager {
         let dedup_lock = if let Some(sid) = session_id.as_deref() {
             let key = SpawnDedupKey {
                 agent_type,
-                working_dir: working_dir_path.clone(),
+                working_dir: normalize_dedup_working_dir(working_dir_path.as_deref()),
                 session_id: sid.to_string(),
             };
             let mu = {
@@ -1480,6 +1493,12 @@ impl ConnectionManager {
                 reused: true,
                 aborted_error: None,
             });
+        }
+
+        if seed.codex_active_writer_retry_budget.is_none() {
+            seed.codex_active_writer_retry_budget = self
+                .prepare_codex_session_spawn(agent_type, session_id.as_deref())
+                .await;
         }
 
         // Extension seam (§7.2): a real launch for a session asks the
@@ -1816,7 +1835,9 @@ impl ConnectionManager {
             if state.external_id.as_deref() != Some(session_id) {
                 continue;
             }
-            if state.working_dir.as_ref() != working_dir {
+            if normalize_dedup_working_dir(state.working_dir.as_deref())
+                != normalize_dedup_working_dir(working_dir.map(|p| p.as_path()))
+            {
                 continue;
             }
             if matches!(
@@ -5877,13 +5898,121 @@ impl ConnectionManager {
     /// Remember a connection's child until it is provably finished. Call while
     /// holding the connections lock, immediately after removing the entry.
     async fn park_draining(&self, conn: &AgentConnection) {
+        let (session_id, exited_notify) = {
+            let state = conn.state.read().await;
+            (
+                state
+                    .external_id
+                    .clone()
+                    .or_else(|| state.requested_session_id.clone()),
+                Arc::clone(&state.child_exited),
+            )
+        };
         let mut draining = self.draining.lock().await;
         prune_reaped(&mut draining);
         draining.push(DrainingChild {
             agent: conn.agent_type,
+            session_id,
             pid: conn.child_pid.clone(),
+            exited_notify,
             parked_at: std::time::Instant::now(),
         });
+    }
+
+    /// Coordinate a Codex session spawn with any local Codex connection or
+    /// draining child for the same session.
+    ///
+    /// Returns `None` when Codeg recently owned or still owns a local Codex
+    /// process for `session_id` (so the handshake keeps the full retry budget),
+    /// or `Some(CODEX_EXTERNAL_BUSY_RETRY_BUDGET)` when no local Codex activity
+    /// exists (so an externally held session surfaces `session_busy` promptly).
+    async fn prepare_codex_session_spawn(
+        &self,
+        agent_type: AgentType,
+        session_id: Option<&str>,
+    ) -> Option<Duration> {
+        let sid = session_id?;
+        if crate::acp::connection::LaunchSnapshot::capture(agent_type).family != AgentType::Codex {
+            return None;
+        }
+
+        let mut has_local_codex_activity = false;
+        {
+            let states: Vec<_> = {
+                let connections = self.connections.lock().await;
+                connections
+                    .values()
+                    .filter(|conn| {
+                        crate::acp::connection::LaunchSnapshot::capture(conn.agent_type).family
+                            == AgentType::Codex
+                    })
+                    .map(|conn| conn.state.clone())
+                    .collect()
+            };
+            for state in states {
+                let s = state.read().await;
+                if s.external_id.as_deref() == Some(sid)
+                    || s.requested_session_id.as_deref() == Some(sid)
+                {
+                    has_local_codex_activity = true;
+                    break;
+                }
+            }
+        }
+
+        let mut live_drainers: Vec<(
+            Arc<std::sync::atomic::AtomicU32>,
+            Arc<tokio::sync::Notify>,
+        )> = Vec::new();
+        {
+            let mut draining = self.draining.lock().await;
+            prune_reaped(&mut draining);
+            for child in draining.iter() {
+                if crate::acp::connection::LaunchSnapshot::capture(child.agent).family
+                    != AgentType::Codex
+                {
+                    continue;
+                }
+                let matches_session =
+                    child.session_id.as_deref() == Some(sid) || child.session_id.is_none();
+                if !matches_session {
+                    continue;
+                }
+                let pid_live = child.pid.load(std::sync::atomic::Ordering::SeqCst) != 0;
+                if pid_live || child.parked_at.elapsed() < CODEX_LOCAL_DRAIN_RECENT_WINDOW {
+                    has_local_codex_activity = true;
+                }
+                if pid_live {
+                    live_drainers.push((child.pid.clone(), child.exited_notify.clone()));
+                }
+            }
+        }
+
+        let wait_deadline = tokio::time::Instant::now() + CODEX_DRAIN_PRE_SPAWN_WAIT;
+        for (pid, exited_notify) in live_drainers {
+            if pid.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                continue;
+            }
+            let remaining = wait_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let notified = exited_notify.notified();
+            tokio::pin!(notified);
+            // Register the waiter before rechecking `pid` to avoid missing a
+            // concurrent `on_exit` wakeup.
+            notified.as_mut().enable();
+            if pid.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                continue;
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+
+        if has_local_codex_activity {
+            None
+        } else {
+            Some(crate::acp::connection::CODEX_EXTERNAL_BUSY_RETRY_BUDGET)
+        }
     }
 
     /// Every agent that could still be writing to its own files: connected or
@@ -14284,7 +14413,7 @@ mod tests {
         // observe via the other.
         let key = SpawnDedupKey {
             agent_type: AgentType::ClaudeCode,
-            working_dir: Some(PathBuf::from("/tmp/dedup-test")),
+            working_dir: normalize_dedup_working_dir(Some(std::path::Path::new("/tmp/dedup-test"))),
             session_id: "ext-shared".into(),
         };
         {
@@ -14297,6 +14426,128 @@ mod tests {
         assert!(
             cloned_locks.contains_key(&key),
             "spawn_locks must be shared between original and clone_ref"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_connection_for_reuse_normalizes_working_dir() {
+        let mgr = ConnectionManager::new();
+        mgr.insert_test_connection(
+            "reuse-norm",
+            AgentType::Codex,
+            Some(PathBuf::from("/tmp/project/")),
+            EventEmitter::Noop,
+        )
+        .await;
+        {
+            let conns = mgr.connections.lock().await;
+            let state = conns.get("reuse-norm").unwrap().state.clone();
+            drop(conns);
+            state.write().await.external_id = Some("sid-norm".to_string());
+        }
+
+        let query = PathBuf::from("/tmp/project");
+        assert_eq!(
+            mgr.find_connection_for_reuse(AgentType::Codex, Some(&query), Some("sid-norm"))
+                .await
+                .as_deref(),
+            Some("reuse-norm")
+        );
+
+        let key_a = SpawnDedupKey {
+            agent_type: AgentType::Codex,
+            working_dir: normalize_dedup_working_dir(Some(std::path::Path::new("/tmp/project/"))),
+            session_id: "sid-norm".into(),
+        };
+        let key_b = SpawnDedupKey {
+            agent_type: AgentType::Codex,
+            working_dir: normalize_dedup_working_dir(Some(std::path::Path::new("/tmp/project"))),
+            session_id: "sid-norm".into(),
+        };
+        assert_eq!(key_a, key_b);
+        #[cfg(windows)]
+        {
+            let win_a = SpawnDedupKey {
+                agent_type: AgentType::Codex,
+                working_dir: normalize_dedup_working_dir(Some(std::path::Path::new(
+                    r"D:\PhD\Git\Dataset_HPC\",
+                ))),
+                session_id: "sid-norm".into(),
+            };
+            let win_b = SpawnDedupKey {
+                agent_type: AgentType::Codex,
+                working_dir: normalize_dedup_working_dir(Some(std::path::Path::new(
+                    "d:/phd/git/dataset_hpc",
+                ))),
+                session_id: "sid-norm".into(),
+            };
+            assert_eq!(win_a, win_b);
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_codex_session_spawn_uses_short_budget_only_without_local_drainer() {
+        let mgr = ConnectionManager::new();
+        assert_eq!(
+            mgr.prepare_codex_session_spawn(AgentType::Codex, Some("sid-ext"))
+                .await,
+            Some(crate::acp::connection::CODEX_EXTERNAL_BUSY_RETRY_BUDGET)
+        );
+        // Non-Codex sessions keep default handling.
+        assert_eq!(
+            mgr.prepare_codex_session_spawn(AgentType::ClaudeCode, Some("sid-ext"))
+                .await,
+            None
+        );
+
+        // A recently parked matching Codex drainer keeps the full retry budget.
+        let pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let exited = Arc::new(tokio::sync::Notify::new());
+        mgr.draining.lock().await.push(DrainingChild {
+            agent: AgentType::Codex,
+            session_id: Some("sid-local".to_string()),
+            pid: Arc::clone(&pid),
+            exited_notify: Arc::clone(&exited),
+            parked_at: std::time::Instant::now(),
+        });
+        assert_eq!(
+            mgr.prepare_codex_session_spawn(AgentType::Codex, Some("sid-local"))
+                .await,
+            None
+        );
+        // Unrelated session still fails fast.
+        assert_eq!(
+            mgr.prepare_codex_session_spawn(AgentType::Codex, Some("sid-other"))
+                .await,
+            Some(crate::acp::connection::CODEX_EXTERNAL_BUSY_RETRY_BUDGET)
+        );
+
+        // A live drainer wakes pre-spawn wait promptly when pid zeroes and notifies.
+        let live_pid = Arc::new(std::sync::atomic::AtomicU32::new(4242));
+        let live_exited = Arc::new(tokio::sync::Notify::new());
+        mgr.draining.lock().await.push(DrainingChild {
+            agent: AgentType::Codex,
+            session_id: Some("sid-live".to_string()),
+            pid: Arc::clone(&live_pid),
+            exited_notify: Arc::clone(&live_exited),
+            parked_at: std::time::Instant::now(),
+        });
+        let pid_clone = Arc::clone(&live_pid);
+        let exited_clone = Arc::clone(&live_exited);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            pid_clone.store(0, std::sync::atomic::Ordering::SeqCst);
+            exited_clone.notify_waiters();
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(
+            mgr.prepare_codex_session_spawn(AgentType::Codex, Some("sid-live"))
+                .await,
+            None
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "pre-spawn wait must wake promptly on child_exited"
         );
     }
 

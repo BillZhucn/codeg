@@ -357,6 +357,148 @@ describe("MessageInput first send during startup", () => {
       expect(editor.getText()).toBe(reason === "edit" ? "changed" : "hello")
     }
   )
+
+  it.each(["codex", "antigravity", "claude_code"])(
+    "unlocks editing/menus/paste/drop while %s is disabled with allowCompose, without sending",
+    async (agent) => {
+      const originalClipboard = navigator.clipboard
+      const originalClipboardEvent = (
+        globalThis as unknown as { ClipboardEvent?: typeof Event }
+      ).ClipboardEvent
+      Object.defineProperty(globalThis, "ClipboardEvent", {
+        configurable: true,
+        value: class PolyfillClipboardEvent extends Event {
+          clipboardData: DataTransfer
+          constructor(type: string, init?: { clipboardData?: DataTransfer }) {
+            super(type, { bubbles: true, cancelable: true })
+            this.clipboardData =
+              init?.clipboardData ??
+              ({
+                types: [],
+                files: [] as unknown as FileList,
+                getData: () => "",
+                setData: () => {},
+              } as unknown as DataTransfer)
+          }
+        },
+      })
+      const readText = vi.fn(async () => "pasted while connecting")
+      const writeText = vi.fn(async () => {})
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { readText, writeText },
+      })
+      try {
+        const onSend = vi.fn()
+        const { container } = renderInput({
+          agentType: agent,
+          attachmentTabId: "tab-compose",
+          promptCapabilities: {
+            image: true,
+            audio: false,
+            embedded_context: true,
+          },
+          disabled: true,
+          allowCompose: true,
+          onSend,
+        })
+        await waitFor(() =>
+          expect(composerHandle.current?.getEditor()).toBeTruthy()
+        )
+        const editor = composerHandle.current!.getEditor()!
+        const labels = enMessages.Folder.chat.messageInput
+
+        // File-tree drop zone and `+` Add menu stay active while connecting.
+        expect(
+          container.querySelector('[data-tree-drop-composer="tab-compose"]')
+        ).not.toBeNull()
+        const addBtn = screen.getByTitle(labels.addActions)
+        expect(addBtn).not.toBeDisabled()
+
+        // Ctrl+Shift+V plain paste runs instead of being suppressed.
+        const pasteKey = new KeyboardEvent("keydown", {
+          key: "V",
+          ctrlKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        })
+        editor.view.dom.dispatchEvent(pasteKey)
+        expect(pasteKey.defaultPrevented).toBe(true)
+        await waitFor(() => expect(readText).toHaveBeenCalledTimes(1))
+        await waitFor(() =>
+          expect(editor.getText()).toContain("pasted while connecting")
+        )
+
+        // Right-click menu Cut / Paste / Select All / Quick Messages are enabled.
+        act(() => {
+          editor.commands.setContent("draft text")
+          editor.commands.selectAll()
+        })
+        fireEvent.contextMenu(editor.view.dom)
+        for (const label of [
+          labels.cut,
+          labels.pasteAsPlainText,
+          labels.selectAll,
+          labels.quickMessages,
+        ]) {
+          const item = await screen.findByText(label)
+          expect(item.closest("[data-disabled]")).toBeNull()
+        }
+
+        // Send stays blocked without firstSendState.
+        fireEvent.keyDown(editor.view.dom, { key: "Enter" })
+        expect(onSend).not.toHaveBeenCalled()
+      } finally {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: originalClipboard,
+        })
+        Object.defineProperty(globalThis, "ClipboardEvent", {
+          configurable: true,
+          value: originalClipboardEvent,
+        })
+      }
+    }
+  )
+
+  it("supports deferred send for reopened persisted conversations and cancels when conversationId changes", async () => {
+    const { editor, onSend, enter, update } = await setup("codex")
+    update({ conversationId: 42, allowCompose: true })
+    enter()
+    const labels = enMessages.Folder.chat.messageInput
+    expect(screen.getByText(labels.waitingToSend)).toBeInTheDocument()
+
+    update({
+      conversationId: 42,
+      firstSendState: () => true,
+      disabled: false,
+      allowCompose: true,
+    })
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1))
+    expect(onSend.mock.calls[0][0].displayText).toBe("hello")
+    expect(editor.isEmpty).toBe(true)
+
+    // Re-arm and switch conversationId before readiness: must cancel without sending.
+    onSend.mockClear()
+    update({
+      conversationId: 42,
+      firstSendState: "waiting",
+      disabled: true,
+      allowCompose: true,
+    })
+    act(() => {
+      editor.commands.setContent("stay on 42")
+    })
+    enter()
+    expect(screen.getByText(labels.waitingToSend)).toBeInTheDocument()
+    update({ conversationId: 99 })
+    expect(screen.queryByText(labels.waitingToSend)).toBeNull()
+    update({ conversationId: 99, firstSendState: () => true, disabled: false })
+    await nextFrame()
+    expect(onSend).not.toHaveBeenCalled()
+    expect(editor.getText()).toBe("stay on 42")
+  })
 })
 
 describe("MessageInput (RichComposer integration)", () => {

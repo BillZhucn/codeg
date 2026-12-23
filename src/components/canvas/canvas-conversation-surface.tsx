@@ -24,6 +24,7 @@ import {
 import {
   getCachedSelectors,
   useAcpActions,
+  useConnectionStore,
 } from "@/contexts/acp-connections-context"
 import { useAcpAgents } from "@/hooks/use-acp-agents"
 import { useConnectionLifecycle } from "@/hooks/use-connection-lifecycle"
@@ -589,6 +590,11 @@ export function CanvasConversationSurface({
   const effectiveConfigOptions = connIsForOtherAgent
     ? (getCachedSelectors(agentType)?.configOptions ?? null)
     : conn.configOptions
+  const effectivePromptCapabilities =
+    connIsForOtherAgent || !conn.connectionId
+      ? (getCachedSelectors(agentType)?.promptCapabilities ??
+        conn.promptCapabilities)
+      : conn.promptCapabilities
   const connectionCommands = connIsForOtherAgent ? null : conn.availableCommands
   const isDraft = dbConversationId == null
   const surfaceAcpLoadError =
@@ -732,6 +738,49 @@ export function CanvasConversationSurface({
   useEffect(() => {
     connectionReadyRef.current = connectionReady
   }, [connectionReady])
+  const liveConnections = useConnectionStore()
+  const confirmFirstSend = useCallback(() => {
+    const live = liveConnections.getConnection(contextKey)
+    return Boolean(
+      live &&
+      live.connectionId === conn.connectionId &&
+      live.sessionId === connSessionId &&
+      live.status === "connected" &&
+      live.agentType === agentType &&
+      live.workingDir === workingDir &&
+      live.selectorsReady &&
+      !live.selectorsLocked &&
+      !live.isViewer &&
+      !surfaceAcpLoadError &&
+      !awaitingHistoricalSessionId
+    )
+  }, [
+    liveConnections,
+    contextKey,
+    conn.connectionId,
+    connSessionId,
+    agentType,
+    workingDir,
+    surfaceAcpLoadError,
+    awaitingHistoricalSessionId,
+  ])
+  const firstSendState =
+    !surfaceAcpLoadError &&
+    !conn.isViewer &&
+    !conn.selectorsLocked &&
+    !initialSend &&
+    mqEditingItemId == null &&
+    (composerStatus === "connecting" ||
+      composerStatus === "connected" ||
+      composerStatus == null)
+      ? connectionReady &&
+        conn.sessionId &&
+        conn.selectorsReady &&
+        conn.agentType === agentType &&
+        !awaitingHistoricalSessionId
+        ? confirmFirstSend
+        : "waiting"
+      : undefined
 
   /**
    * Re-entry repair: let the database have the last word on a session this
@@ -1633,7 +1682,8 @@ export function CanvasConversationSurface({
       <div className="nowheel flex min-h-0 flex-1 flex-col">
         <ConversationShell
           status={composerStatus}
-          promptCapabilities={conn.promptCapabilities}
+          firstSendState={firstSendState}
+          promptCapabilities={effectivePromptCapabilities}
           defaultPath={workingDir}
           agentName={getAgentLabel(agentType)}
           claudeApiRetry={conn.claudeApiRetry}

@@ -381,6 +381,8 @@ export interface ConnectionState {
   workingDir: string | null
   status: ConnectionStatus
   promptCapabilities: PromptCapabilitiesInfo
+  /** True once a live event or snapshot supplied `promptCapabilities`. */
+  promptCapabilitiesKnown?: boolean
   supportsFork: boolean
   /** Whether a sent message can be edited and resent in place
    *  (`_session/rewind`; see the `rewind_supported` event). */
@@ -1282,8 +1284,21 @@ const selectorsCache = new Map<
   {
     modes: SessionModeStateInfo | null
     configOptions: SessionConfigOptionInfo[] | null
+    promptCapabilities?: PromptCapabilitiesInfo | null
   }
 >()
+
+function rememberPromptCapabilities(
+  agentType: string,
+  promptCapabilities: PromptCapabilitiesInfo
+) {
+  const entry = selectorsCache.get(agentType) ?? {
+    modes: null,
+    configOptions: null,
+  }
+  entry.promptCapabilities = promptCapabilities
+  selectorsCache.set(agentType, entry)
+}
 
 export interface RemoteAttentionEntry {
   connectionId: string
@@ -2351,6 +2366,7 @@ function connectionsReducer(
           audio: false,
           embedded_context: false,
         },
+        promptCapabilitiesKnown: false,
         supportsFork: false,
         supportsRewind: false,
         supportsBranchEdit: false,
@@ -2425,6 +2441,7 @@ function connectionsReducer(
           audio: false,
           embedded_context: false,
         },
+        promptCapabilitiesKnown: false,
         supportsFork: false,
         supportsRewind: false,
         supportsBranchEdit: false,
@@ -2521,6 +2538,9 @@ function connectionsReducer(
         current.availableCommands ?? action.patch.availableCommands
       const mergedPromptCapabilities =
         action.patch.promptCapabilities ?? current.promptCapabilities
+      const mergedPromptCapabilitiesKnown =
+        current.promptCapabilitiesKnown === true ||
+        action.patch.promptCapabilities != null
       const mergedSnapshotFeedbackToolAvailable =
         (current.snapshotFeedbackToolAvailable ?? false) ||
         action.patch.feedbackToolAvailable === true
@@ -2596,6 +2616,8 @@ function connectionsReducer(
           mergedConfigOptions === current.configOptions &&
           mergedAvailableCommands === current.availableCommands &&
           mergedPromptCapabilities === current.promptCapabilities &&
+          mergedPromptCapabilitiesKnown ===
+            (current.promptCapabilitiesKnown === true) &&
           mergedHasPrompted === current.hasPrompted &&
           mergedSessionFailures === current.sessionFailures &&
           mergedToolApprovals === current.toolApprovals &&
@@ -2614,6 +2636,7 @@ function connectionsReducer(
           configOptions: mergedConfigOptions,
           availableCommands: mergedAvailableCommands,
           promptCapabilities: mergedPromptCapabilities,
+          promptCapabilitiesKnown: mergedPromptCapabilitiesKnown,
           selectorsReady: mergedSelectorsReady,
           supportsFork: mergedSupportsFork,
           supportsRewind: mergedSupportsRewind,
@@ -2688,6 +2711,7 @@ function connectionsReducer(
         askDelegate: action.patch.askDelegate ?? null,
         pendingUserMessage: action.patch.pendingUserMessage,
         promptCapabilities: mergedPromptCapabilities,
+        promptCapabilitiesKnown: mergedPromptCapabilitiesKnown,
         selectorsReady: mergedSelectorsReady,
         // Current state like `status`: the backend's recorded composer pick.
         composerModeId: action.patch.composerModeId,
@@ -3476,6 +3500,7 @@ function connectionsReducer(
       const conn = state.get(action.contextKey)
       if (!conn) return state
       if (
+        conn.promptCapabilitiesKnown === true &&
         samePromptCapabilities(
           conn.promptCapabilities,
           action.promptCapabilities
@@ -3487,6 +3512,7 @@ function connectionsReducer(
       next.set(action.contextKey, {
         ...conn,
         promptCapabilities: action.promptCapabilities,
+        promptCapabilitiesKnown: true,
       })
       return next
     }
@@ -5367,6 +5393,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           if (action.type === "HYDRATE_FROM_SNAPSHOT") {
             const before = prev.get(key)
             const after = next.get(key)
+            if (after && action.patch.promptCapabilities != null) {
+              rememberPromptCapabilities(
+                after.agentType,
+                action.patch.promptCapabilities
+              )
+            }
             if (before?.status === "prompting" && after?.status !== "prompting")
               noteTurnEndedUnseen(before)
           }
@@ -6837,14 +6869,19 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           }
           break
         }
-        case "prompt_capabilities":
+        case "prompt_capabilities": {
           flushStreamingQueue(contextKey)
           dispatch({
             type: "PROMPT_CAPABILITIES",
             contextKey,
             promptCapabilities: e.prompt_capabilities,
           })
+          const capConn = storeRef.current.connections.get(contextKey)
+          if (capConn) {
+            rememberPromptCapabilities(capConn.agentType, e.prompt_capabilities)
+          }
           break
+        }
         case "fork_supported":
           flushStreamingQueue(contextKey)
           dispatch({
@@ -8826,7 +8863,15 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             acpDisconnect(connectionId).catch(() => {})
           }
         }
-        if (!connectingKeysRef.current.has(contextKey)) {
+        const inFlight = inFlightConnectRequestsRef.current.get(contextKey)
+        const mayShareConnection =
+          connectingKeysRef.current.has(contextKey) &&
+          sessionId != null &&
+          inFlight != null &&
+          inFlight.agentType === agentType &&
+          (inFlight.workingDir ?? null) === (workingDir ?? null) &&
+          inFlight.sessionId === sessionId
+        if (!mayShareConnection) {
           release()
           return
         }

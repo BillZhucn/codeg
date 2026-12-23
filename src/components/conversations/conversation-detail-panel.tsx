@@ -1008,6 +1008,14 @@ const ConversationTabView = memo(function ConversationTabView({
   // briefly exposes the previous folder's path to the ACP auto-connect
   // effect, and the connection sticks with the wrong cwd.
   const workingDirForConnection = workingDir ?? folder?.path
+  const awaitingDraftReady =
+    !hasPersistedConversation &&
+    !selectedAgentNotInstalled &&
+    !agentConnectError &&
+    (!agentsLoaded ||
+      retargeting ||
+      Boolean(ownTab?.agentTypeProvisional) ||
+      (isChatDraft && !workingDirForConnection && usableAgentCount > 0))
 
   const isPreviewTab = Boolean(ownTab && !ownTab.isPinned)
   const {
@@ -1042,7 +1050,7 @@ const ConversationTabView = memo(function ConversationTabView({
     // composer and the status bar can show the conversation is opening instead
     // of an empty, connection-less composer. Scoped to the active tab — the
     // status bar is global.
-    preparing: isActive && awaitingHistoricalSessionId,
+    preparing: isActive && (awaitingHistoricalSessionId || awaitingDraftReady),
     // A cross-group move / unsplit reparents this view (React remounts it) or
     // an LRU hibernation evicts an idle tab while it stays open — those
     // unmounts must not tear the warm ACP connection down. See
@@ -1182,6 +1190,11 @@ const ConversationTabView = memo(function ConversationTabView({
   const effectiveConfigOptions = connIsForOtherAgent
     ? (getCachedSelectors(selectedAgent)?.configOptions ?? null)
     : conn.configOptions
+  const effectivePromptCapabilities =
+    connIsForOtherAgent || !conn.connectionId
+      ? (getCachedSelectors(selectedAgent)?.promptCapabilities ??
+        conn.promptCapabilities)
+      : conn.promptCapabilities
   // The live connection is ready for THIS tab only when it's connected AND its
   // cwd matches the tab's intended working dir. A just-retargeted chat draft (or
   // any mid-reconnect) can briefly read a stale "connected" for the PREVIOUS cwd;
@@ -1306,14 +1319,11 @@ const ConversationTabView = memo(function ConversationTabView({
     const tabs = useTabStore.getState()
     const target = tabs.rawTabs.find((tab) => tab.id === tabId)
     const live = liveConnections.getConnection(tabId)
-    return Boolean(
+    const sharedOk =
       target &&
-      target.conversationId == null &&
-      !target.agentTypeProvisional &&
       target.agentType === selectedAgent &&
       target.folderId === folderId &&
       (target.workingDir ?? folder?.path) === workingDirForConnection &&
-      !tabs.draftRetargetRequests.some((r) => r.tabId === tabId) &&
       live &&
       live.connectionId === conn.connectionId &&
       live.sessionId === connSessionId &&
@@ -1323,7 +1333,22 @@ const ConversationTabView = memo(function ConversationTabView({
       live.selectorsReady &&
       !live.selectorsLocked &&
       !live.isViewer &&
-      getWebConnectionSnapshot() === "connected"
+      getWebConnectionSnapshot() === "connected" &&
+      !editInFlightRef.current
+    if (!sharedOk) return false
+    if (hasPersistedConversation) {
+      return Boolean(
+        target.conversationId === dbConversationId &&
+        !detailError &&
+        !acpLoadError &&
+        !awaitingHistoricalSessionId
+      )
+    }
+    return Boolean(
+      target.conversationId == null &&
+      !target.agentTypeProvisional &&
+      !tabs.draftRetargetRequests.some((r) => r.tabId === tabId) &&
+      canAutoConnect
     )
   }, [
     liveConnections,
@@ -1334,32 +1359,58 @@ const ConversationTabView = memo(function ConversationTabView({
     workingDirForConnection,
     conn.connectionId,
     connSessionId,
+    hasPersistedConversation,
+    dbConversationId,
+    detailError,
+    acpLoadError,
+    awaitingHistoricalSessionId,
+    canAutoConnect,
   ])
 
-  // Only a new draft with a settled destination may arm a first send. Cached
-  // selectors are useful for display, but cannot authorize automatic dispatch.
-  const firstSendState =
-    !hasPersistedConversation &&
-    ownTab &&
-    !retargeting &&
-    !ownTab.agentTypeProvisional &&
-    ownTab.agentType === selectedAgent &&
-    workingDirForConnection &&
-    canAutoConnect &&
-    !composerBlockedMessage &&
-    webConnOnline &&
-    !conn.isViewer &&
-    !conn.selectorsLocked &&
-    (composerConnStatus === "connecting" ||
-      composerConnStatus === "connected" ||
-      composerConnStatus == null)
-      ? connectionReady &&
-        conn.sessionId &&
-        conn.selectorsReady &&
-        conn.agentType === selectedAgent
-        ? confirmFirstSend
-        : "waiting"
-      : undefined
+  // New drafts and reopened offline persisted sessions may arm a deferred send
+  // while connecting. Cached selectors are useful for display/attachments, but
+  // cannot authorize automatic dispatch.
+  const canArmFirstSend = hasPersistedConversation
+    ? Boolean(
+        ownTab &&
+        workingDirForConnection &&
+        !detailError &&
+        !acpLoadError &&
+        !composerBlockedMessage &&
+        webConnOnline &&
+        !conn.isViewer &&
+        !conn.selectorsLocked &&
+        !editInFlight &&
+        mqEditingItemId == null &&
+        (canAutoConnect || awaitingHistoricalSessionId) &&
+        (composerConnStatus === "connecting" ||
+          composerConnStatus === "connected" ||
+          composerConnStatus == null)
+      )
+    : Boolean(
+        ownTab &&
+        !retargeting &&
+        !ownTab.agentTypeProvisional &&
+        ownTab.agentType === selectedAgent &&
+        workingDirForConnection &&
+        (canAutoConnect || !agentsLoaded) &&
+        !composerBlockedMessage &&
+        webConnOnline &&
+        !conn.isViewer &&
+        !conn.selectorsLocked &&
+        (composerConnStatus === "connecting" ||
+          composerConnStatus === "connected" ||
+          composerConnStatus == null)
+      )
+  const firstSendState = canArmFirstSend
+    ? connectionReady &&
+      conn.sessionId &&
+      conn.selectorsReady &&
+      conn.agentType === selectedAgent &&
+      (!hasPersistedConversation || !awaitingHistoricalSessionId)
+      ? confirmFirstSend
+      : "waiting"
+    : undefined
 
   useEffect(() => {
     if (connSessionId) {
@@ -4106,8 +4157,9 @@ const ConversationTabView = memo(function ConversationTabView({
       getSentHistory={getSentHistory}
       topBanner={topBanner}
       status={composerConnStatus}
+      firstSendState={firstSendState}
       webReconnecting={webConnState === "reconnecting"}
-      promptCapabilities={conn.promptCapabilities}
+      promptCapabilities={effectivePromptCapabilities}
       defaultPath={workingDirForConnection}
       agentName={getAgentLabel(selectedAgent)}
       claudeApiRetry={conn.claudeApiRetry}
@@ -4257,7 +4309,7 @@ const ConversationTabView = memo(function ConversationTabView({
               <ChatInput
                 firstSendState={firstSendState}
                 status={retargeting ? "connecting" : composerConnStatus}
-                promptCapabilities={conn.promptCapabilities}
+                promptCapabilities={effectivePromptCapabilities}
                 defaultPath={workingDirForConnection}
                 agentName={getAgentLabel(selectedAgent)}
                 onFocus={handleFocus}

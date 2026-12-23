@@ -133,10 +133,40 @@ describe("ChatInput slash-command loading window", () => {
     })
     expect(pending?.firstSendState).toBe("waiting")
     expect(pending?.disabled).toBe(true)
+    expect(pending?.allowCompose).toBe(true)
     expect(pending?.placeholder).toBe("sendMessage")
     const history = renderStatus({ status: "connecting" })
     expect(history?.firstSendState).toBeUndefined()
+    expect(history?.disabled).toBe(true)
+    expect(history?.allowCompose).toBe(true)
     expect(history?.placeholder).toBe("connecting")
+  })
+
+  it("unlocks composing while connecting or loading selectors, and locks dead/cold states", () => {
+    expect(
+      renderStatus({ status: "connected", selectorsLoading: true })
+        ?.allowCompose
+    ).toBe(true)
+    expect(
+      renderStatus({ status: "connected", selectorsLoading: true })?.disabled
+    ).toBe(true)
+    expect(
+      renderStatus({ status: null, selectorsLoading: false })?.allowCompose
+    ).toBe(false)
+    expect(
+      renderStatus({ status: "disconnected", selectorsLoading: false })
+        ?.allowCompose
+    ).toBe(false)
+    expect(
+      renderStatus({ status: "error", selectorsLoading: false })?.allowCompose
+    ).toBe(false)
+    expect(
+      renderStatus({
+        status: null,
+        selectorsLoading: false,
+        allowOfflineCompose: true,
+      })?.allowCompose
+    ).toBe(true)
   })
 
   it("keeps loading through session init (connected, selectors not ready)", () => {
