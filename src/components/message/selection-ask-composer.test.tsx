@@ -307,6 +307,39 @@ describe("SelectionAskComposer", () => {
     send()
     expect(inputProps.injectContent).toEqual({ handBack: draft.blocks })
   })
+
+  it("ignores stale persisted mode while keeping saved model and explicit ask mode picks", () => {
+    probeSnapshots.codex = snapshotOf([
+      select("model", "gpt-6", ["gpt-6", "gpt-6.2"]),
+      select("mode", "auto", ["auto", "default", "plan"]),
+    ])
+    localStorage.setItem(
+      "codeg:selector-prefs",
+      JSON.stringify({
+        codex: {
+          modeId: "plan",
+          configValues: { mode: "plan", model: "gpt-6.2" },
+        },
+      })
+    )
+    const onSubmit = renderComposer()
+    fireEvent.click(screen.getByText("pick codex"))
+
+    send()
+    expect(onSubmit.mock.calls[0][1]).toEqual({
+      agentType: "codex",
+      modeId: null,
+      configValues: { model: "gpt-6.2", mode: "auto" },
+    })
+
+    pickOption("mode", "plan")
+    send()
+    expect(onSubmit.mock.calls[1][1]).toEqual({
+      agentType: "codex",
+      modeId: null,
+      configValues: { model: "gpt-6.2", mode: "plan" },
+    })
+  })
 })
 
 describe("askConfigOptions", () => {

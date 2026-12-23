@@ -394,6 +394,27 @@ describe("a draft card whose connection still belongs to the previous agent", ()
     expect(prefs.saveModePreference).not.toHaveBeenCalled()
   })
 
+  it("updates a draft card's mode locally without persisting it as the default", () => {
+    lifecycle.conn = {
+      ...connection("codex", "connected"),
+      modes: {
+        current_mode_id: "auto",
+        available_modes: [
+          { id: "auto", name: "Auto" },
+          { id: "plan", name: "Plan" },
+        ],
+      },
+    }
+    renderDraftCard()
+
+    expect(shell.props?.selectedModeId).toBe("auto")
+    const onModeChange = shell.props?.onModeChange as (id: string) => void
+    act(() => onModeChange("plan"))
+
+    expect(shell.props?.selectedModeId).toBe("plan")
+    expect(prefs.saveModePreference).not.toHaveBeenCalled()
+  })
+
   it("still sends once the connection is the picked agent's", async () => {
     api.createConversation.mockResolvedValue(42)
     lifecycle.conn = connection("codex", "connected")

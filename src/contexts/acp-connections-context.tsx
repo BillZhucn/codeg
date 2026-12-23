@@ -1801,6 +1801,25 @@ function isModeOption(option: SessionConfigOptionInfo): boolean {
   return option.category === "mode" || option.id === "mode"
 }
 
+const EFFORT_OPTION_IDS = new Set([
+  "reasoning_effort",
+  "effort",
+  "thought_level",
+])
+
+function isSessionModeConfigTarget(
+  configId: string,
+  configOptions: SessionConfigOptionInfo[] | null | undefined
+): boolean {
+  if (configId === "mode") return true
+  const option = configOptions?.find((o) => o.id === configId)
+  return (
+    option != null &&
+    option.category === "mode" &&
+    !EFFORT_OPTION_IDS.has(option.id)
+  )
+}
+
 /**
  * The options with every mode selector that lists `modeId` pointed at it —
  * the live twin of `SessionState`'s handling of `ModeChanged`: Antigravity
@@ -9969,10 +9988,14 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         configId,
         valueId,
       })
-      // Only an explicit pick in a draft becomes the new-conversation
-      // default; an existing conversation's pick is stored on its own row by
-      // the backend.
-      if (opts?.saveAsDefault) {
+      // Only an explicit non-mode pick in a draft becomes the new-conversation
+      // default; session mode always starts from the backend default auto mode,
+      // and an existing conversation's pick is stored on its own row by the
+      // backend.
+      if (
+        opts?.saveAsDefault &&
+        !isSessionModeConfigTarget(configId, conn.configOptions)
+      ) {
         saveConfigPreference(conn.agentType, configId, valueId)
       }
       lastActivityRef.current.set(contextKey, Date.now())

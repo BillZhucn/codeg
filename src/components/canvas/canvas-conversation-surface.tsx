@@ -67,10 +67,7 @@ import {
   getPromptDraftWireProjection,
   promptDraftTitleSeed,
 } from "@/lib/prompt-draft"
-import {
-  getSavedModeId,
-  saveModePreference,
-} from "@/lib/selector-prefs-storage"
+import { getSavedModeId } from "@/lib/selector-prefs-storage"
 import type {
   AgentType,
   ContentBlock,
@@ -889,18 +886,10 @@ export function CanvasConversationSurface({
         return
       }
       setModeId(nextModeId)
-      // The preference stores the whole mode SHAPE, not just the id, so it can
-      // be shipped to the backend at connect time. Reconciled to the selected
-      // agent, so a change made mid-switch can't save the previous agent's
-      // mode list under this one.
-      if (effectiveModes) {
-        saveModePreference(agentType, {
-          ...effectiveModes,
-          current_mode_id: nextModeId,
-        })
-      }
+      // A draft's mode pick applies only to this conversation; new sessions
+      // always start from the backend's default auto mode.
     },
-    [agentType, effectiveModes, isDraftForDefaults]
+    [isDraftForDefaults]
   )
 
   const handleSend = useCallback(
