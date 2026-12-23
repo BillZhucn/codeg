@@ -169,6 +169,11 @@ export function AppWorkspaceProvider({ children }: AppWorkspaceProviderProps) {
             if (change.folder.git_branch) {
               store.setBranch(change.folder.id, change.folder.git_branch)
             }
+          } else if (change.kind === "upsert_known") {
+            store.upsertKnownFolder(change.folder)
+            if (change.folder.git_branch) {
+              store.setBranch(change.folder.id, change.folder.git_branch)
+            }
           } else if (change.kind === "deleted") {
             // A folder that stops existing takes its tabs with it — the same
             // pairing the sidebar's own "remove folder" makes (it calls

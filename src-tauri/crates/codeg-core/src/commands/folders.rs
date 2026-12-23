@@ -611,6 +611,19 @@ pub fn emit_folder_upsert(emitter: &EventEmitter, detail: FolderDetail) {
     );
 }
 
+/// Emit a `folder://changed` `UpsertKnown` so clients seed/update the folder
+/// in their by-id catalog (`allFolders`) without adding a closed folder to
+/// the open sidebar list (`folders`).
+pub fn emit_folder_known(emitter: &EventEmitter, detail: FolderDetail) {
+    crate::web::event_bridge::emit_event(
+        emitter,
+        crate::web::event_bridge::FOLDER_CHANGED_EVENT,
+        crate::web::event_bridge::FolderChange::UpsertKnown {
+            folder: Box::new(detail),
+        },
+    );
+}
+
 /// Emit a `folder://changed` Deleted so every client drops the folder from its
 /// workspace list in real time. The counterpart of [`emit_folder_upsert`], for
 /// rows that are soft-deleted for good — a work task's worktree folder once the
@@ -8274,6 +8287,74 @@ mod tests {
         assert!(
             !open.iter().any(|f| f.id == opened.id),
             "reviving the row must not put it back in the sidebar"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_folder_detail_for_path_reports_closed_creation_and_existing_open_state() {
+        let db = fresh_in_memory_db().await;
+
+        let created = folder_service::ensure_folder_detail_for_path(&db.conn, "/tmp/codeg-known-new")
+            .await
+            .expect("create closed folder");
+        assert!(!created.is_open);
+        assert!(created.created_or_revived);
+
+        let existing_closed =
+            folder_service::ensure_folder_detail_for_path(&db.conn, "/tmp/codeg-known-new")
+                .await
+                .expect("existing closed folder");
+        assert_eq!(existing_closed.detail.id, created.detail.id);
+        assert!(!existing_closed.is_open);
+        assert!(!existing_closed.created_or_revived);
+
+        let opened = open_folder_core(&db, "/tmp/codeg-known-open".into())
+            .await
+            .expect("open folder");
+        let existing_open =
+            folder_service::ensure_folder_detail_for_path(&db.conn, "/tmp/codeg-known-open")
+                .await
+                .expect("existing open folder");
+        assert_eq!(existing_open.detail.id, opened.id);
+        assert!(existing_open.is_open);
+        assert!(!existing_open.created_or_revived);
+
+        remove_folder_from_history_core(&db, "/tmp/codeg-known-open".into())
+            .await
+            .expect("soft delete");
+        let revived =
+            folder_service::ensure_folder_detail_for_path(&db.conn, "/tmp/codeg-known-open")
+                .await
+                .expect("revive closed folder");
+        assert_eq!(revived.detail.id, opened.id);
+        assert!(!revived.is_open);
+        assert!(revived.created_or_revived);
+    }
+
+    #[tokio::test]
+    async fn emit_folder_known_broadcasts_upsert_known_without_upsert() {
+        use crate::web::event_bridge::{WebEventBroadcaster, FOLDER_CHANGED_EVENT};
+
+        let db = fresh_in_memory_db().await;
+        let ensured =
+            folder_service::ensure_folder_detail_for_path(&db.conn, "/tmp/codeg-known-emit")
+                .await
+                .expect("create closed folder");
+        let folder_id = ensured.detail.id;
+
+        let broadcaster = std::sync::Arc::new(WebEventBroadcaster::new());
+        let mut rx = broadcaster.subscribe();
+        let emitter = EventEmitter::test_web_only(broadcaster);
+
+        emit_folder_known(&emitter, ensured.detail);
+
+        let evt = rx.try_recv().expect("upsert_known event");
+        assert_eq!(evt.channel, FOLDER_CHANGED_EVENT);
+        assert_eq!(evt.payload["kind"], "upsert_known");
+        assert_eq!(evt.payload["folder"]["id"], folder_id);
+        assert!(
+            rx.try_recv().is_err(),
+            "emit_folder_known must not emit an open-sidebar upsert event"
         );
     }
 

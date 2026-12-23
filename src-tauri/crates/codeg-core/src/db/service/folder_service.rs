@@ -227,12 +227,35 @@ async fn add_folder_inner(
 ///   back in their sidebar.
 /// - A new row starts `is_open = false`. It still takes a `sort_order` so that
 ///   opening it later (deliberately, by the user) lands it in a sane position.
+/// Result of ensuring a closed-by-default folder row exists for a path.
+#[derive(Debug, Clone)]
+pub struct EnsuredFolder {
+    pub detail: FolderDetail,
+    pub is_open: bool,
+    pub created_or_revived: bool,
+}
+
 #[codeg_macros::boxed_async]
 pub async fn ensure_folder_for_path(
     conn: &DatabaseConnection,
     path: &str,
 ) -> Result<FolderHistoryEntry, DbError> {
-    ensure_folder_inner(conn, path, None).await
+    let (model, _) = ensure_folder_inner(conn, path, None).await?;
+    Ok(to_entry(model))
+}
+
+#[codeg_macros::boxed_async]
+pub async fn ensure_folder_detail_for_path(
+    conn: &DatabaseConnection,
+    path: &str,
+) -> Result<EnsuredFolder, DbError> {
+    let (model, created_or_revived) = ensure_folder_inner(conn, path, None).await?;
+    let is_open = model.is_open;
+    Ok(EnsuredFolder {
+        detail: to_detail(model),
+        is_open,
+        created_or_revived,
+    })
 }
 
 /// [`ensure_folder_for_path`] for a worktree a background producer made under
@@ -244,7 +267,23 @@ pub async fn ensure_worktree_folder_closed(
     path: &str,
     root_id: i32,
 ) -> Result<FolderHistoryEntry, DbError> {
-    ensure_folder_inner(conn, path, Some(root_id)).await
+    let (model, _) = ensure_folder_inner(conn, path, Some(root_id)).await?;
+    Ok(to_entry(model))
+}
+
+#[codeg_macros::boxed_async]
+pub async fn ensure_worktree_folder_closed_detail(
+    conn: &DatabaseConnection,
+    path: &str,
+    root_id: i32,
+) -> Result<EnsuredFolder, DbError> {
+    let (model, created_or_revived) = ensure_folder_inner(conn, path, Some(root_id)).await?;
+    let is_open = model.is_open;
+    Ok(EnsuredFolder {
+        detail: to_detail(model),
+        is_open,
+        created_or_revived,
+    })
 }
 
 /// Whether the live folder `folder_id` is open in the workspace.
@@ -260,7 +299,7 @@ async fn ensure_folder_inner(
     conn: &DatabaseConnection,
     path: &str,
     parent_on_insert: Option<i32>,
-) -> Result<FolderHistoryEntry, DbError> {
+) -> Result<(folder::Model, bool), DbError> {
     let now = Utc::now();
 
     let existing = folder::Entity::find()
@@ -268,15 +307,15 @@ async fn ensure_folder_inner(
         .one(conn)
         .await?;
 
-    let model = if let Some(row) = existing {
+    let (model, created_or_revived) = if let Some(row) = existing {
         if row.deleted_at.is_none() {
-            return Ok(to_entry(row));
+            return Ok((row, false));
         }
         let mut active = row.into_active_model();
         active.deleted_at = Set(None);
         active.is_open = Set(false);
         active.updated_at = Set(now);
-        active.update(conn).await?
+        (active.update(conn).await?, true)
     } else {
         let name = std::path::Path::new(path)
             .file_name()
@@ -302,7 +341,7 @@ async fn ensure_folder_inner(
             group_id: Set(None),
         };
         match active.insert(conn).await {
-            Ok(model) => model,
+            Ok(model) => (model, true),
             // Another caller made the row meanwhile — the runs of one
             // `codeg-cli -a x -a y` in a new workspace, started together, say
             // (`UNIQUE(path)`): the row it made is this caller's too.
@@ -311,13 +350,13 @@ async fn ensure_folder_inner(
                 .one(conn)
                 .await?
             {
-                Some(row) if row.deleted_at.is_none() => row,
+                Some(row) if row.deleted_at.is_none() => (row, false),
                 _ => return Err(err.into()),
             },
         }
     };
 
-    Ok(to_entry(model))
+    Ok((model, created_or_revived))
 }
 
 /// Create a dedicated hidden folder backing a single chat-mode conversation.

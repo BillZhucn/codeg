@@ -722,13 +722,17 @@ export interface MoveConversationsResult {
 /** Payload for the global `folder://changed` side-channel. A folder created or
  *  updated headlessly — e.g. the automation engine minting a per-run worktree —
  *  reaches every client's workspace list so a conversation produced inside it can
- *  be grouped/rendered in the sidebar. `deleted` is its mirror image: a folder
- *  row that is gone for good (a work task's worktree, once removed from disk) is
- *  dropped from the list without waiting for a full refetch. Mirrors the Rust
- *  `FolderChange` enum (serde `tag = "kind"`). Distinct from
- *  `folder://open-in-workspace`, whose listener also opens + focuses a tab. */
+ *  be grouped/rendered in the sidebar. `upsert_known` updates only the client's
+ *  by-id catalog (`allFolders`) without adding a closed folder to the sidebar
+ *  `folders` list (used when a delegation child or `codeg-cli` run ensures a
+ *  closed folder row). `deleted` is the mirror image: a folder row that is gone
+ *  for good (a work task's worktree, once removed from disk) is dropped from the
+ *  list without waiting for a full refetch. Mirrors the Rust `FolderChange` enum
+ *  (serde `tag = "kind"`). Distinct from `folder://open-in-workspace`, whose
+ *  listener also opens + focuses a tab. */
 export type FolderChange =
   | { kind: "upsert"; folder: FolderDetail }
+  | { kind: "upsert_known"; folder: FolderDetail }
   | { kind: "deleted"; id: number }
 
 export const FOLDER_CHANGED_EVENT = "folder://changed"

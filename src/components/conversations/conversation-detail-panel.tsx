@@ -579,6 +579,13 @@ const ConversationTabView = memo(function ConversationTabView({
       ? (s.allFolders.find((f) => f.id === ownFolderId) ?? null)
       : null
   )
+  const foldersHydrated = useAppWorkspaceStore((s) => s.foldersHydrated)
+  useEffect(() => {
+    if (!foldersHydrated) return
+    if (ownFolderId == null || ownFolderId <= 0) return
+    if (folder != null) return
+    void useAppWorkspaceStore.getState().ensureFolderLoaded(ownFolderId)
+  }, [foldersHydrated, ownFolderId, folder])
   const folderId = ownFolderId ?? 0
   const {
     bindConversationTab,

@@ -469,6 +469,124 @@ describe("applyFolderRemove", () => {
   })
 })
 
+describe("upsertKnownFolder and ensureFolderLoaded", () => {
+  beforeEach(() => {
+    mockGetFolder.mockReset()
+    mockListOpenFolders.mockReset()
+    mockListAllFolders.mockReset()
+    mockListFolderGroups.mockReset()
+    mockListOpenFolders.mockResolvedValue([])
+    mockListAllFolders.mockResolvedValue([])
+    mockListFolderGroups.mockResolvedValue([])
+  })
+
+  it("inserts into allFolders only, updates in place, and no-ops on identical payload", () => {
+    const store = useAppWorkspaceStore.getState()
+    const closed = makeFolder({ id: 30, name: "wt-a", path: "/wt/a" })
+    store.upsertKnownFolder(closed)
+
+    expect(useAppWorkspaceStore.getState().folders).toEqual([])
+    expect(useAppWorkspaceStore.getState().allFolders).toEqual([closed])
+
+    const beforeSame = useAppWorkspaceStore.getState().allFolders
+    store.upsertKnownFolder({ ...closed })
+    expect(useAppWorkspaceStore.getState().allFolders).toBe(beforeSame)
+
+    const updated = { ...closed, name: "wt-a-renamed", git_branch: "fix/x" }
+    store.upsertKnownFolder(updated)
+    expect(useAppWorkspaceStore.getState().folders).toEqual([])
+    expect(useAppWorkspaceStore.getState().allFolders).toEqual([updated])
+    expect(useAppWorkspaceStore.getState().branches.get(30)).toBe("fix/x")
+  })
+
+  it("fetches a missing folder once into allFolders, deduplicates concurrent calls, and caches misses until fetchFolders", async () => {
+    let resolveFolder: ((f: FolderDetail) => void) | null = null
+    mockGetFolder.mockImplementationOnce(
+      () =>
+        new Promise<FolderDetail>((resolve) => {
+          resolveFolder = resolve
+        })
+    )
+
+    const p1 = useAppWorkspaceStore.getState().ensureFolderLoaded(41)
+    const p2 = useAppWorkspaceStore.getState().ensureFolderLoaded(41)
+    expect(mockGetFolder).toHaveBeenCalledTimes(1)
+    expect(mockGetFolder).toHaveBeenCalledWith(41)
+
+    const loaded = makeFolder({ id: 41, path: "/wt/41" })
+    resolveFolder!(loaded)
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1).toEqual(loaded)
+    expect(r2).toEqual(loaded)
+    expect(useAppWorkspaceStore.getState().folders).toEqual([])
+    expect(useAppWorkspaceStore.getState().allFolders).toEqual([loaded])
+
+    // Short-circuits when already present in allFolders.
+    const r3 = await useAppWorkspaceStore.getState().ensureFolderLoaded(41)
+    expect(r3).toEqual(loaded)
+    expect(mockGetFolder).toHaveBeenCalledTimes(1)
+
+    // Failed lookup is cached until the next fetchFolders snapshot.
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+    mockGetFolder.mockRejectedValueOnce(new Error("not found"))
+    expect(await useAppWorkspaceStore.getState().ensureFolderLoaded(99)).toBe(
+      null
+    )
+    expect(await useAppWorkspaceStore.getState().ensureFolderLoaded(99)).toBe(
+      null
+    )
+    expect(mockGetFolder).toHaveBeenCalledTimes(2)
+
+    await useAppWorkspaceStore.getState().fetchFolders()
+    const revived = makeFolder({ id: 99, path: "/wt/99" })
+    mockGetFolder.mockResolvedValueOnce(revived)
+    expect(
+      await useAppWorkspaceStore.getState().ensureFolderLoaded(99)
+    ).toEqual(revived)
+    expect(mockGetFolder).toHaveBeenCalledTimes(3)
+    errSpy.mockRestore()
+  })
+
+  it("discards an in-flight ensureFolderLoaded response if applyFolderRemove runs mid-request", async () => {
+    let resolveFolder: ((f: FolderDetail) => void) | null = null
+    mockGetFolder.mockImplementationOnce(
+      () =>
+        new Promise<FolderDetail>((resolve) => {
+          resolveFolder = resolve
+        })
+    )
+
+    const pending = useAppWorkspaceStore.getState().ensureFolderLoaded(52)
+    useAppWorkspaceStore.getState().applyFolderRemove(52)
+    resolveFolder!(makeFolder({ id: 52, path: "/wt/52" }))
+
+    expect(await pending).toBe(null)
+    expect(useAppWorkspaceStore.getState().allFolders).toEqual([])
+  })
+
+  it("preserves a newly upserted closed folder in allFolders across a stale fetchFolders snapshot", async () => {
+    let resolveAll: ((list: FolderDetail[]) => void) | null = null
+    mockListOpenFolders.mockResolvedValueOnce([])
+    mockListFolderGroups.mockResolvedValueOnce([])
+    mockListAllFolders.mockImplementationOnce(
+      () =>
+        new Promise<FolderDetail[]>((resolve) => {
+          resolveAll = resolve
+        })
+    )
+
+    const fetchPromise = useAppWorkspaceStore.getState().fetchFolders()
+    const closed = makeFolder({ id: 63, path: "/wt/63" })
+    useAppWorkspaceStore.getState().upsertKnownFolder(closed)
+
+    resolveAll!([])
+    await fetchPromise
+
+    expect(useAppWorkspaceStore.getState().folders).toEqual([])
+    expect(useAppWorkspaceStore.getState().allFolders).toEqual([closed])
+  })
+})
+
 describe("applyFolderRemove — in-flight fetch resurrection guard", () => {
   it("subtracts a removed folder from a snapshot that was already in flight", async () => {
     // Mount / reconnect `fetchFolders` replaces both lists wholesale. A
