@@ -808,4 +808,41 @@ describe("buildActivityRows", () => {
         .map((r) => `${r.conversation.id}@${r.depth}`)
     ).toEqual(["1@0", "11@1", "12@1", "13@1", "14@1"])
   })
+
+  it("keeps a selected settled sub-session visible under a collapsed Activity parent without moving the tree into Priorities", () => {
+    const parent = conv(1, 10, {
+      status: "pending_review",
+      child_count: 2,
+      updated_at: dayIso(0, 11),
+    })
+    const selectedAsk = conv(11, 10, {
+      parent_id: 1,
+      kind: "ask",
+      status: "pending_review",
+    })
+    const otherChild = conv(12, 10, { parent_id: 1, status: "completed" })
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [1, [selectedAsk, otherChild]],
+    ])
+
+    const rows = buildActivityRows({
+      conversations: [parent],
+      childrenByParent,
+      activeConversation: { id: 11, agentType: "codex" },
+      currentTime: NOW,
+    })
+    expect(
+      rows
+        .filter((r): r is ConversationRow => r.kind === "conversation")
+        .map((r) => `${r.conversation.id}@${r.depth}`)
+    ).toEqual(["1@0", "11@1"])
+    expect(
+      rows.find(
+        (r) => r.kind === "activity-group" && r.groupId === "priorities"
+      )
+    ).toBeUndefined()
+    expect(
+      rows.find((r) => r.kind === "activity-group" && r.groupId === "today")
+    ).toBeDefined()
+  })
 })

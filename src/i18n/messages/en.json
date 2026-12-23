@@ -2710,6 +2710,7 @@
       "reopen": "Reopen",
       "expandSubsessions": "Expand sub-conversations",
       "collapseSubsessions": "Collapse sub-conversations",
+      "subsessionCountBadge": "{count, plural, one {Expand # sub-conversation} other {Expand # sub-conversations}}",
       "switchToTabsMode": "Show tab bar",
       "switchToFocusMode": "Focus session view",
       "markChecked": "Mark as checked"

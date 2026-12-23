@@ -123,6 +123,7 @@ export interface AppWorkspaceStoreState {
     summaries: readonly Pick<DbConversationSummary, "id" | "parent_id">[],
     reconcileParent?: { parentId: number; seqAtRequest: number }
   ) => void
+  ensureConversationParentKnown: (id: number) => void
   getParentMutationSeq: () => number
   wasParentMutatedSince: (id: number, seq: number) => boolean
   getBranch: (folderId: number) => string | null | undefined
@@ -1115,6 +1116,10 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
         }
       }
       if (nextParents) set({ parentByConversationId: nextParents })
+    },
+
+    ensureConversationParentKnown: (id) => {
+      scheduleUnknownConversationMetadataFetch(id)
     },
 
     getParentMutationSeq: () => parentMutationSeq,

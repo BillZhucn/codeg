@@ -189,4 +189,70 @@ describe("SidebarConversationCard Activity presentation & Ask docking", () => {
     )
     expect(onMarkChecked).toHaveBeenCalledWith(55)
   })
+
+  it("renders a clickable persistent sub-session count pill only when collapsed with children", () => {
+    const onSelect = vi.fn()
+    const onToggleExpand = vi.fn()
+    const { container, rerender } = render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationCard
+          conversation={makeConv({ id: 70, child_count: 3 })}
+          isSelected={false}
+          hasChildren
+          expanded={false}
+          onToggleExpand={onToggleExpand}
+          timeLabel="2h"
+          onSelect={onSelect}
+          onRename={vi.fn(async () => {})}
+          onDelete={vi.fn(async () => {})}
+          onStatusChange={vi.fn(async () => {})}
+        />
+      </NextIntlClientProvider>
+    )
+
+    const pill = container.querySelector(
+      "[data-subsession-count-badge]"
+    ) as HTMLElement
+    expect(pill).not.toBeNull()
+    expect(pill.textContent).toBe("3")
+    fireEvent.click(pill)
+    expect(onToggleExpand).toHaveBeenCalledWith(70)
+    expect(onSelect).not.toHaveBeenCalled()
+
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationCard
+          conversation={makeConv({ id: 70, child_count: 3 })}
+          isSelected={false}
+          hasChildren
+          expanded
+          onToggleExpand={onToggleExpand}
+          timeLabel="2h"
+          onSelect={onSelect}
+          onRename={vi.fn(async () => {})}
+          onDelete={vi.fn(async () => {})}
+          onStatusChange={vi.fn(async () => {})}
+        />
+      </NextIntlClientProvider>
+    )
+    expect(container.querySelector("[data-subsession-count-badge]")).toBeNull()
+
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationCard
+          conversation={makeConv({ id: 70, child_count: 3 })}
+          isSelected={false}
+          hasChildren={false}
+          expanded={false}
+          onToggleExpand={onToggleExpand}
+          timeLabel="2h"
+          onSelect={onSelect}
+          onRename={vi.fn(async () => {})}
+          onDelete={vi.fn(async () => {})}
+          onStatusChange={vi.fn(async () => {})}
+        />
+      </NextIntlClientProvider>
+    )
+    expect(container.querySelector("[data-subsession-count-badge]")).toBeNull()
+  })
 })

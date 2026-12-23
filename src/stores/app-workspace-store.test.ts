@@ -1473,4 +1473,30 @@ describe("unknown child metadata resolution for unchecked status events", () => 
     ).toBe(10)
     localStorage.clear()
   })
+
+  it("ensureConversationParentKnown fetches metadata and records parentByConversationId for an unknown sub-session", async () => {
+    mockListAllConversations.mockResolvedValueOnce([
+      makeSummary({ id: 10, child_count: 1 }),
+      makeSummary({
+        id: 555,
+        kind: "ask",
+        parent_id: 10,
+        status: "pending_review",
+      }),
+    ])
+    useAppWorkspaceStore.setState({
+      conversations: [makeSummary({ id: 10, child_count: 1 })],
+    })
+
+    useAppWorkspaceStore.getState().ensureConversationParentKnown(555)
+
+    await vi.waitFor(() => {
+      expect(
+        useAppWorkspaceStore.getState().parentByConversationId.get(555)
+      ).toBe(10)
+    })
+    expect(mockListAllConversations).toHaveBeenCalledWith({
+      include_children: true,
+    })
+  })
 })

@@ -2710,6 +2710,7 @@
       "reopen": "Rouvrir",
       "expandSubsessions": "Développer les sous-conversations",
       "collapseSubsessions": "Réduire les sous-conversations",
+      "subsessionCountBadge": "{count, plural, one {Développer # sous-conversation} other {Développer # sous-conversations}}",
       "switchToTabsMode": "Afficher la barre d’onglets",
       "switchToFocusMode": "Vue session concentrée",
       "markChecked": "Marquer comme vérifié"
