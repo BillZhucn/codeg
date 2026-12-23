@@ -4,7 +4,6 @@ import { useContext } from "react"
 import {
   AppearanceContext,
   ChatAnimationsContext,
-  SessionMatrixContext,
 } from "@/components/appearance-provider"
 import {
   applyChatContentWidth,
@@ -53,11 +52,6 @@ export function useChatAnimationsSetting() {
  */
 export function useChatAnimationsEnabled(): boolean {
   return useContext(ChatAnimationsContext)
-}
-
-/** 点阵会话列表默认开启。侧栏仅订阅这个布尔值，避免跟随其它外观设置重渲染。 */
-export function useSessionMatrixEnabled(): boolean {
-  return useContext(SessionMatrixContext)
 }
 
 /**

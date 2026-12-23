@@ -184,11 +184,6 @@
       "sectionDescription": "새 대화 페이지에서 입력창 위에 표시되는 '코드 개발 / 일상 업무' 바로가기 카드입니다.",
       "showQuickActions": "새 대화 페이지에 표시"
     },
-    "sessionMatrix": {
-      "sectionTitle": "대화 목록",
-      "sectionDescription": "7×7 도트 패턴과 색상으로 실행 단계를 표시하고 가는 세로선으로 하위 대화을 묶습니다. 끄면 이 기기에서 기존 목록으로 즉시 돌아갑니다.",
-      "enable": "도트 매트릭스 대화 목록"
-    },
     "chatAnimations": {
       "sectionTitle": "채팅 애니메이션",
       "sectionDescription": "대화 영역의 접기/펼치기, 도구 호출, 작업 상태 등의 애니메이션과 부드러운 스크롤을 제어합니다. 끄면 즉시 갱신됩니다. 스피너는 계속 회전합니다.",
@@ -2442,11 +2437,6 @@
       "runningCountBadge": "{count}개 세션 실행 중",
       "statusCancelledBadge": "취소됨",
       "awaitingCountBadge": "{count, plural, other {#개 세션이 답변을 기다리는 중}}",
-      "statusUnread": "읽지 않음",
-      "phaseThinking": "생각 중",
-      "phaseTool": "도구 실행",
-      "phaseDelegating": "병렬 위임",
-      "phaseWriting": "출력 중",
       "statusAwaiting": {
         "permission": "권한 대기",
         "question": "답변 대기",

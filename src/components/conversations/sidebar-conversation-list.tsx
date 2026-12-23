@@ -60,15 +60,7 @@ import {
 import { useTabActions, useTabStore } from "@/contexts/tab-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useTerminalContext } from "@/contexts/terminal-context"
-import {
-  useThemeColor,
-  useZoomLevel,
-  useSessionMatrixEnabled,
-  useChatAnimationsEnabled,
-} from "@/hooks/use-appearance"
-import { createMatrixMotion } from "./session-matrix-icon"
-import { MatrixRails } from "./session-matrix-row"
-import matrixStyles from "./session-matrix.module.css"
+import { useThemeColor, useZoomLevel } from "@/hooks/use-appearance"
 import { useSortedAvailableAgents } from "@/hooks/use-sorted-available-agents"
 import { useImeGuard } from "@/hooks/use-ime-guard"
 import { OpenInSubContent } from "@/components/layout/open-in-menu"
@@ -1229,12 +1221,6 @@ export function SidebarConversationList({
   // Which conversations are parked on the user (see `conversation-attention`).
   // ONE subscription for the whole list: each card is then handed a plain value
   // and a re-render touches only the rows whose mark actually changed.
-  const matrixEnabled = useSessionMatrixEnabled()
-  const animations = useChatAnimationsEnabled()
-  const matrixMotion = useMemo(
-    () => (animations ? createMatrixMotion() : () => undefined),
-    [animations]
-  )
   const attention = useConversationAttentionIndex()
   const attentionRef = useRef(attention)
   const uncheckedIds = useConversationUncheckedStore((s) => s.uncheckedIds)
@@ -1293,17 +1279,6 @@ export function SidebarConversationList({
   }, [tabs, activeTabId])
   /* eslint-enable react-hooks/refs */
 
-  // A draft can keep its original tab id after acquiring a conversation.
-  // Use the actual connection key rather than deriving one from the id.
-  const connectionKeys = useMemo(() => {
-    const map = new Map<string, string>()
-    if (matrixEnabled)
-      for (const tab of tabs) {
-        if (tab.conversationId != null)
-          map.set(`${tab.agentType}:${tab.conversationId}`, tab.id)
-      }
-    return map
-  }, [matrixEnabled, tabs])
   const openTabKeysRef = useRef<Set<string>>(new Set())
   /* eslint-disable react-hooks/refs -- render-time identity cache: reuses the previous value when equal so memoised children skip work */
   const openTabKeys = useMemo(() => {
@@ -3899,22 +3874,7 @@ export function SidebarConversationList({
     )
   }
 
-  // Grouped rows also count folder and worktree headers in depth. Matrix
-  // guides track delegation only. Keep neighbour information outside the
-  // mounted DOM: a virtual window may start halfway through a child group.
-  const matrixDepths = useMemo(() => {
-    if (!matrixEnabled) return null
-    let rootDepth = 0
-    return rows.map((row) => {
-      if (row.kind === "conversation" && row.conversation.parent_id == null)
-        rootDepth = row.depth
-      if (row.kind !== "conversation" && row.kind !== "subsession-loading")
-        return 0
-      return Math.max(0, row.depth - rootDepth)
-    })
-  }, [rows, matrixEnabled])
-
-  const renderRow = (row: SidebarRow, index = 0) => {
+  const renderRow = (row: SidebarRow) => {
     if (row.kind === "assistants") {
       return <SidebarAssistants dialogs={rosterDialogs.api} />
     }
@@ -4396,33 +4356,7 @@ export function SidebarConversationList({
         </div>
       )
     }
-    const matrixDepth = matrixDepths?.[index] ?? 0
-    const previousDepth = matrixDepths?.[index - 1] ?? 0
-    const nextDepth = matrixDepths?.[index + 1] ?? 0
     if (row.kind === "subsession-loading") {
-      if (matrixEnabled) {
-        return (
-          <div className={matrixStyles.box} data-child="">
-            <MatrixRails
-              depth={matrixDepth}
-              previousDepth={previousDepth}
-              nextDepth={nextDepth}
-            />
-            <span
-              className={matrixStyles.loading}
-              style={{
-                paddingInlineStart: `calc(${matrixDepth} * var(--step) + 2rem)`,
-              }}
-            >
-              <Loader2
-                className="h-3 w-3 motion-safe:animate-spin"
-                aria-hidden
-              />
-              {t("loadingSubsessions")}
-            </span>
-          </div>
-        )
-      }
       // Transient spinner at the child indent while children are fetched. The
       // left inset matches a depth-`row.depth` card's text start: rail axis
       // (0.875rem + depth·CONV_RAIL_DEPTH_STEP) plus the button's extra 0.875rem.
@@ -4452,8 +4386,6 @@ export function SidebarConversationList({
       row.depth
     )
     const expanded = subsessionToggle.expanded
-    const trackChildren = matrixEnabled && conv.child_count > 0
-    const summarize = trackChildren && !expanded
     const activityProjectLabel =
       row.activity && conv.parent_id == null
         ? conv.kind === "chat"
@@ -4493,44 +4425,7 @@ export function SidebarConversationList({
         onTogglePin={handleTogglePin}
         onMoveToFolder={handleMoveToFolder}
         onManageConversations={handleManageConversationsFor}
-        depth={matrixEnabled ? matrixDepth : row.depth}
-        previousDepth={previousDepth}
-        nextDepth={nextDepth}
-        matrixMotion={matrixEnabled ? matrixMotion : undefined}
-        connectionKey={
-          matrixEnabled && conv.status === "in_progress"
-            ? connectionKeys.get(`${conv.agent_type}:${conv.id}`)
-            : undefined
-        }
-        runningChildren={
-          trackChildren
-            ? countConversationTreeRunning(
-                conv,
-                childrenByParent,
-                childrenLoading
-              ) - Number(conv.status === "in_progress")
-            : 0
-        }
-        waitingChildren={
-          summarize
-            ? countConversationTreeAwaiting(
-                conv,
-                attention,
-                childrenByParent,
-                parentByConversationId
-              ) - Number(!!attention?.has(conv.id))
-            : 0
-        }
-        unreadChildren={
-          summarize
-            ? countConversationTreeUnchecked(
-                conv,
-                uncheckedIds,
-                childrenByParent,
-                parentByConversationId
-              ) - Number(uncheckedIds.has(conv.id))
-            : 0
-        }
+        depth={row.depth}
         hasChildren={subsessionToggle.canToggle}
         expanded={expanded}
         onToggleExpand={toggleConversation}
@@ -4724,13 +4619,13 @@ export function SidebarConversationList({
                     ref={virtualizerRef}
                     scrollRef={viewportRef}
                     data={rows}
-                    itemSize={matrixEnabled ? undefined : 32}
+                    itemSize={32}
                     bufferSize={400}
                     onScroll={handleVirtuaScroll}
                   >
-                    {(row: SidebarRow, index: number) => (
+                    {(row: SidebarRow) => (
                       <div key={rowKey(row)} data-sidebar-virt-item="">
-                        {renderRow(row, index)}
+                        {renderRow(row)}
                       </div>
                     )}
                   </Virtualizer>

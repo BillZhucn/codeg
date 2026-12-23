@@ -12,18 +12,15 @@ import {
 
 import { AppearanceProvider } from "./appearance-provider"
 import {
-  useAppearance,
   useChatAnimationsEnabled,
   useChatAnimationsSetting,
   useChatContentWidth,
   useCustomStyle,
-  useSessionMatrixEnabled,
 } from "@/hooks/use-appearance"
 import {
   STORAGE_KEY_CHAT_ANIMATIONS,
   STORAGE_KEY_CHAT_CONTENT_WIDTH,
   STORAGE_KEY_CUSTOM_THEME,
-  STORAGE_KEY_SESSION_MATRIX,
   STORAGE_KEY_ZOOM_LEVEL,
 } from "@/lib/appearance-script"
 
@@ -254,65 +251,6 @@ describe("window zoom keys", () => {
     })
 
     expect(currentZoomPx()).toBe("16px")
-  })
-})
-
-describe("session matrix preference", () => {
-  function Probe() {
-    const { sessionMatrix, setSessionMatrix } = useAppearance()
-    const enabled = useSessionMatrixEnabled()
-    return (
-      <button
-        aria-pressed={sessionMatrix}
-        onClick={() => setSessionMatrix(!sessionMatrix)}
-      >
-        {enabled ? "matrix" : "classic"}
-      </button>
-    )
-  }
-
-  function mount() {
-    return render(
-      <AppearanceProvider>
-        <Probe />
-      </AppearanceProvider>
-    )
-  }
-
-  it("defaults to on, switches immediately and remembers the rollback", () => {
-    const view = mount()
-    expect(localStorage.getItem(STORAGE_KEY_SESSION_MATRIX)).toBeNull()
-    fireEvent.click(
-      screen.getByRole("button", { name: "matrix", pressed: true })
-    )
-    expect(
-      screen.getByRole("button", { name: "classic", pressed: false })
-    ).toBeTruthy()
-    expect(localStorage.getItem(STORAGE_KEY_SESSION_MATRIX)).toBe("0")
-    view.unmount()
-    mount()
-    fireEvent.click(
-      screen.getByRole("button", { name: "classic", pressed: false })
-    )
-    expect(
-      screen.getByRole("button", { name: "matrix", pressed: true })
-    ).toBeTruthy()
-    expect(localStorage.getItem(STORAGE_KEY_SESSION_MATRIX)).toBe("1")
-  })
-
-  it("follows changes and removal in another window", () => {
-    mount()
-    const key = STORAGE_KEY_SESSION_MATRIX
-    localStorage.setItem(key, "0")
-    act(() => {
-      window.dispatchEvent(new StorageEvent("storage", { key, newValue: "0" }))
-    })
-    expect(screen.getByText("classic")).toBeTruthy()
-    localStorage.removeItem(key)
-    act(() => {
-      window.dispatchEvent(new StorageEvent("storage", { key }))
-    })
-    expect(screen.getByText("matrix")).toBeTruthy()
   })
 })
 

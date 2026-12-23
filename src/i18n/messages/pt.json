@@ -184,11 +184,6 @@
       "sectionDescription": "Os cartões de atalho «Desenvolvimento / Escritório» exibidos acima do campo de entrada na página de nova conversa.",
       "showQuickActions": "Mostrar na página de nova conversa"
     },
-    "sessionMatrix": {
-      "sectionTitle": "Lista de conversas",
-      "sectionDescription": "Padrões de 7×7 pontos coloridos indicam a fase atual. Linhas finas agrupam as subconversas. Desative esta opção para restaurar imediatamente a lista clássica neste dispositivo.",
-      "enable": "Lista de conversas com matriz de pontos"
-    },
     "chatAnimations": {
       "sectionTitle": "Animações do chat",
       "sectionDescription": "Animações de recolher/expandir, chamadas de ferramentas e estado de trabalho na área de conversa, além da rolagem suave. Desative para atualizações instantâneas. Os indicadores de carregamento continuam girando.",
@@ -2442,11 +2437,6 @@
       "runningCountBadge": "{count, plural, one {# sessão em execução} other {# sessões em execução}}",
       "statusCancelledBadge": "Cancelado",
       "awaitingCountBadge": "{count, plural, one {# sessão espera por você} other {# sessões esperam por você}}",
-      "statusUnread": "Não lida",
-      "phaseThinking": "Pensando",
-      "phaseTool": "Ferramenta",
-      "phaseDelegating": "Delegando",
-      "phaseWriting": "Escrevendo",
       "statusAwaiting": {
         "permission": "Espera sua permissão",
         "question": "Espera sua resposta",
