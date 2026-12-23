@@ -321,6 +321,41 @@ const subsessionSyncCtl = vi.hoisted(() => ({
       ) => void)
     | null,
 }))
+const webConnectionCtl = vi.hoisted(() => {
+  let state:
+    | "connected"
+    | "reconnecting"
+    | "unauthorized"
+    | "proxyUnauthorized" = "connected"
+  const listeners = new Set<() => void>()
+  return {
+    getState: () => state,
+    setState: (
+      next: "connected" | "reconnecting" | "unauthorized" | "proxyUnauthorized"
+    ) => {
+      if (state === next) return
+      state = next
+      for (const listener of listeners) {
+        listener()
+      }
+    },
+    subscribe: (listener: () => void) => {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    reset: () => {
+      state = "connected"
+      listeners.clear()
+    },
+  }
+})
+vi.mock("@/lib/transport/web-connection-store", () => ({
+  getWebConnectionSnapshot: () => webConnectionCtl.getState(),
+  subscribeWebConnection: (listener: () => void) =>
+    webConnectionCtl.subscribe(listener),
+}))
 vi.mock("@/hooks/use-subsession-sync", () => ({
   useSubsessionSync: (params: {
     setChildrenByParent: (
@@ -433,6 +468,7 @@ beforeEach(() => {
   virtuaCtl.scrollOffset = 0
   virtuaCtl.onScroll = null
   virtuaCtl.scrollToIndex.mockClear()
+  webConnectionCtl.reset()
 })
 
 describe("SidebarConversationList — single status event re-render scope", () => {
@@ -3308,6 +3344,315 @@ describe("SidebarConversationList — active sub-session trees", () => {
     expect(
       folderBtn?.querySelector('[title="3 sessions running"]')
     ).not.toBeNull()
+  })
+
+  it("stops infinite automatic retries after failed child loads and allows manual retry", async () => {
+    vi.useFakeTimers({ now: FIXED })
+    const failingRoot = conv(950, 1, {
+      title: "Failing Root",
+      status: "pending_review",
+      child_count: 2,
+      running_child_count: 1,
+    })
+    listChildrenSpy.mockRejectedValue(new Error("temporary 500"))
+    useAppWorkspaceStore.setState({ conversations: [failingRoot] })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent />
+      </NextIntlClientProvider>
+    )
+
+    // Initial attempt fails — must NOT loop synchronously.
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(1)
+
+    // Retry 1 after 1500ms backoff.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_499)
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(2)
+
+    // Retry 2 after 3000ms backoff.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(3)
+
+    // Exhausted: no more automatic retries even far later.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(3)
+
+    // Explicit manual expand clears the failure block and retries once.
+    const expandButtons = screen.getAllByLabelText(
+      enMessages.Folder.conversationCard.expandSubsessions
+    )
+    listChildrenSpy.mockResolvedValueOnce([])
+    fireEvent.click(expandButtons[0])
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(4)
+  })
+
+  it("exposes a retry button when a single-child active parent exhausts auto-retries without a toggle", async () => {
+    vi.useFakeTimers({ now: FIXED })
+    const parent = conv(951, 1, {
+      title: "Single Child Parent",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const runningChild = conv(952, 1, {
+      title: "Running Child",
+      parent_id: 951,
+      status: "in_progress",
+      child_count: 0,
+    })
+    listChildrenSpy.mockRejectedValue(new Error("temporary 500"))
+    useAppWorkspaceStore.setState({ conversations: [parent] })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent />
+      </NextIntlClientProvider>
+    )
+
+    // No expand/collapse toggle is rendered for an unloaded 1/1 active parent.
+    expect(
+      screen.queryByLabelText(
+        enMessages.Folder.conversationCard.expandSubsessions
+      )
+    ).toBeNull()
+    expect(
+      screen.queryByLabelText(
+        enMessages.Folder.conversationCard.collapseSubsessions
+      )
+    ).toBeNull()
+
+    // Exhaust initial attempt + 1500ms + 3000ms auto-retries.
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(3)
+
+    // Spinner is replaced by an actionable retry button.
+    expect(
+      screen.queryByText(enMessages.Folder.sidebar.loadingSubsessions)
+    ).toBeNull()
+    const retryBtn = document.querySelector(
+      '[data-subsession-retry="951"]'
+    ) as HTMLButtonElement | null
+    expect(retryBtn).not.toBeNull()
+    expect(retryBtn?.textContent).toContain(
+      enMessages.Folder.workspaceStatus.retry
+    )
+
+    listChildrenSpy.mockResolvedValueOnce([runningChild])
+    fireEvent.click(retryBtn!)
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(4)
+    expect(document.querySelector('[data-subsession-retry="951"]')).toBeNull()
+    expect(
+      document.querySelector('[data-conversation-id="952"]')
+    ).not.toBeNull()
+  })
+
+  it("resumes automatic child loads when initial WebSocket connection recovers without firing onReconnect", async () => {
+    webConnectionCtl.setState("reconnecting")
+    const parent = conv(960, 1, {
+      title: "Delayed WS Parent",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const recoveredChild = conv(961, 1, {
+      title: "Recovered Child",
+      parent_id: 960,
+      status: "in_progress",
+      child_count: 0,
+    })
+    listChildrenSpy.mockResolvedValueOnce([recoveredChild])
+    useAppWorkspaceStore.setState({ conversations: [parent] })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent />
+      </NextIntlClientProvider>
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(0)
+
+    await act(async () => {
+      webConnectionCtl.setState("connected")
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(1)
+    expect(listChildrenSpy).toHaveBeenCalledWith(960)
+    expect(
+      document.querySelector('[data-conversation-id="961"]')
+    ).not.toBeNull()
+  })
+
+  it("caps concurrent automatic child loads at 4 and drains queued parents", async () => {
+    const roots = Array.from({ length: 7 }, (_, i) =>
+      conv(1000 + i, 1, {
+        title: `Parent ${i}`,
+        status: "pending_review",
+        child_count: 1,
+        running_child_count: 1,
+      })
+    )
+    let inFlight = 0
+    let peakInFlight = 0
+    const resolvers = new Map<number, () => void>()
+    listChildrenSpy.mockImplementation((parentId: number) => {
+      inFlight += 1
+      peakInFlight = Math.max(peakInFlight, inFlight)
+      return new Promise<DbConversationSummary[]>((resolve) => {
+        resolvers.set(parentId, () => {
+          inFlight -= 1
+          resolve([])
+        })
+      })
+    })
+    useAppWorkspaceStore.setState({ conversations: roots })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent={false} />
+      </NextIntlClientProvider>
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(4)
+    expect(peakInFlight).toBe(4)
+
+    // Finish first wave of 4 -> remaining 3 drain automatically.
+    await act(async () => {
+      for (const resolve of Array.from(resolvers.values())) {
+        resolve()
+      }
+      resolvers.clear()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(7)
+    expect(peakInFlight).toBe(4)
+
+    await act(async () => {
+      for (const resolve of Array.from(resolvers.values())) {
+        resolve()
+      }
+      resolvers.clear()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(inFlight).toBe(0)
+  })
+
+  it("pauses queued automatic child loads when WebSocket disconnects mid-wave and resumes on recovery", async () => {
+    const roots = Array.from({ length: 6 }, (_, i) =>
+      conv(1050 + i, 1, {
+        title: `Queued Parent ${i}`,
+        status: "pending_review",
+        child_count: 1,
+        running_child_count: 1,
+      })
+    )
+    const resolvers = new Map<number, () => void>()
+    listChildrenSpy.mockImplementation(
+      (parentId: number) =>
+        new Promise<DbConversationSummary[]>((resolve) => {
+          resolvers.set(parentId, () => resolve([]))
+        })
+    )
+    useAppWorkspaceStore.setState({ conversations: roots })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent={false} />
+      </NextIntlClientProvider>
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(4)
+
+    // Disconnect while the first wave of 4 is in flight.
+    act(() => {
+      webConnectionCtl.setState("reconnecting")
+    })
+
+    // Resolve the first wave: the 2 queued parents must remain paused.
+    await act(async () => {
+      for (const resolve of Array.from(resolvers.values())) {
+        resolve()
+      }
+      resolvers.clear()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(4)
+    expect(document.querySelectorAll("[data-subsession-retry]")).toHaveLength(0)
+
+    // Recovery resumes automatic loading for the remaining 2 parents.
+    await act(async () => {
+      webConnectionCtl.setState("connected")
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(6)
+
+    await act(async () => {
+      for (const resolve of Array.from(resolvers.values())) {
+        resolve()
+      }
+      resolvers.clear()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
   })
 })
 

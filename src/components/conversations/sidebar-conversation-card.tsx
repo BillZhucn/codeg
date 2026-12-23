@@ -1129,50 +1129,56 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
         </HoverCardContent>
       </HoverCard>
 
-      <Dialog open={renameOpen} onOpenChange={setRenameOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t("renameConversation")}</DialogTitle>
-          </DialogHeader>
-          <Input
-            value={renameValue}
-            onChange={(e) => setRenameValue(e.target.value)}
-            {...ime.props}
-            onKeyDown={(e) => {
-              if (ime.isComposing(e)) return
-              if (e.key === "Enter") handleRenameConfirm()
-            }}
-            autoFocus
-          />
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setRenameOpen(false)}>
-              {t("cancel")}
-            </Button>
-            <Button onClick={handleRenameConfirm}>{t("save")}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {renameOpen && (
+        <Dialog open onOpenChange={setRenameOpen}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>{t("renameConversation")}</DialogTitle>
+            </DialogHeader>
+            <Input
+              value={renameValue}
+              onChange={(e) => setRenameValue(e.target.value)}
+              {...ime.props}
+              onKeyDown={(e) => {
+                if (ime.isComposing(e)) return
+                if (e.key === "Enter") handleRenameConfirm()
+              }}
+              autoFocus
+            />
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setRenameOpen(false)}>
+                {t("cancel")}
+              </Button>
+              <Button onClick={handleRenameConfirm}>{t("save")}</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
 
-      <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t("deleteConversationTitle")}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("deleteConversationDescription", {
-                title:
-                  formatConversationTitle(conversation.title) ||
-                  t("untitledConversation"),
-              })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDeleteConfirm}>
-              {t("delete")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      {deleteOpen && (
+        <AlertDialog open onOpenChange={setDeleteOpen}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>
+                {t("deleteConversationTitle")}
+              </AlertDialogTitle>
+              <AlertDialogDescription>
+                {t("deleteConversationDescription", {
+                  title:
+                    formatConversationTitle(conversation.title) ||
+                    t("untitledConversation"),
+                })}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
+              <AlertDialogAction onClick={handleDeleteConfirm}>
+                {t("delete")}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
 
       {detailsOpen && (
         <SessionDetailsDialog
