@@ -22,6 +22,7 @@ import {
   classifyActivityConversation,
   classifyRecentConversation,
   collectActiveSubtreeParentIds,
+  collectSelectedSubtreeParentIds,
   collectSettledRetainedDescendantIds,
   conversationTreeUpdatedAt,
   countConversationTreeAwaiting,
@@ -30,8 +31,10 @@ import {
   countConversationTreeUnchecked,
   getSubsessionToggleState,
   hasConversationActiveDescendant,
+  hasSelectedDescendant,
   isConversationActive,
   isConversationTreeAwaiting,
+  resolveRootConversationForId,
   selectActivityConversationsWithReuse,
   selectRecentConversationsWithReuse,
   stickyBoundaryFlatIndices,
@@ -3407,5 +3410,246 @@ describe("active sub-session peeking", () => {
         bigParents
       )
     ).toBe(0)
+  })
+
+  it("peeks the selected sub-session chain when collapsed without entering Priorities and folds back on deselect", () => {
+    const root = conv(1, 10, { status: "pending_review", child_count: 2 })
+    const branch = conv(10, 10, {
+      parent_id: 1,
+      status: "pending_review",
+      child_count: 2,
+    })
+    const settledSibling = conv(11, 10, { parent_id: 1, status: "completed" })
+    const selectedGrandchild = conv(100, 10, {
+      parent_id: 10,
+      kind: "ask",
+      status: "pending_review",
+    })
+    const otherGrandchild = conv(101, 10, {
+      parent_id: 10,
+      status: "completed",
+    })
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [1, [branch, settledSibling]],
+      [10, [selectedGrandchild, otherGrandchild]],
+    ])
+    const selected = { id: 100, agentType: "claude_code" }
+    const now = new Date(2026, 11, 19, 15, 0, 0).getTime()
+
+    expect(
+      buildFolderRows([root], {
+        childrenByParent,
+        activeConversation: selected,
+      }).map((r) => `${r.conversation.id}@${r.depth}`)
+    ).toEqual(["1@1", "10@2", "100@3"])
+
+    expect(
+      classifyRecentConversation(root, now, { childrenByParent })
+    ).not.toBe("priorities")
+
+    expect(
+      buildFolderRows([root], {
+        childrenByParent,
+        activeConversation: { id: 999, agentType: "claude_code" },
+      }).map((r) => `${r.conversation.id}@${r.depth}`)
+    ).toEqual(["1@1"])
+  })
+
+  it("preserves completed parents with a selected descendant when showCompleted is false while still hiding childless completed roots", () => {
+    const completedParent = conv(1, 10, {
+      status: "completed",
+      child_count: 1,
+    })
+    const completedChatParent = conv(2, 99, {
+      kind: "chat",
+      status: "completed",
+      child_count: 1,
+    })
+    const completedLeaf = conv(3, 10, { status: "completed", child_count: 0 })
+    const child = conv(11, 10, {
+      parent_id: 1,
+      kind: "ask",
+      status: "pending_review",
+    })
+    const chatChild = conv(21, 99, {
+      parent_id: 2,
+      kind: "ask",
+      status: "pending_review",
+    })
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [1, [child]],
+      [2, [chatChild]],
+    ])
+    const selectedFolderChild = { id: 11, agentType: "claude_code" }
+    const selectedChatChild = { id: 21, agentType: "claude_code" }
+    const selectedLeaf = { id: 3, agentType: "claude_code" }
+
+    expect(
+      hasSelectedDescendant(
+        completedParent,
+        selectedFolderChild,
+        childrenByParent
+      )
+    ).toBe(true)
+    expect(
+      hasSelectedDescendant(
+        completedParent,
+        selectedFolderChild,
+        new Map(),
+        new Map([[11, 1]])
+      )
+    ).toBe(true)
+
+    expect(
+      selectActivityConversationsWithReuse(
+        [completedParent, completedLeaf],
+        false,
+        new Set([10]),
+        null,
+        [],
+        childrenByParent,
+        new Set(),
+        new Map(),
+        new Set(),
+        selectedFolderChild
+      ).map((c) => c.id)
+    ).toEqual([1])
+    expect(
+      selectActivityConversationsWithReuse(
+        [completedParent, completedLeaf],
+        false,
+        new Set([10]),
+        null,
+        [],
+        childrenByParent,
+        new Set(),
+        new Map(),
+        new Set(),
+        selectedLeaf
+      )
+    ).toEqual([])
+
+    expect(
+      selectRecentConversationsWithReuse(
+        [completedParent, completedLeaf],
+        false,
+        new Set([10]),
+        [],
+        "all",
+        null,
+        childrenByParent,
+        new Set(),
+        new Map(),
+        new Set(),
+        selectedFolderChild
+      ).map((c) => c.id)
+    ).toEqual([1])
+    expect(
+      selectRecentConversationsWithReuse(
+        [completedParent, completedLeaf],
+        false,
+        new Set([10]),
+        [],
+        "all",
+        null,
+        childrenByParent,
+        new Set(),
+        new Map(),
+        new Set(),
+        null
+      )
+    ).toEqual([])
+
+    expect(
+      selectChatConversationsWithReuse(
+        [completedChatParent],
+        false,
+        [],
+        null,
+        childrenByParent,
+        new Set(),
+        new Map(),
+        new Set(),
+        selectedChatChild
+      ).map((c) => c.id)
+    ).toEqual([2])
+    expect(
+      selectChatConversationsWithReuse(
+        [completedChatParent],
+        false,
+        [],
+        null,
+        childrenByParent,
+        new Set(),
+        new Map(),
+        new Set(),
+        null
+      )
+    ).toEqual([])
+  })
+
+  it("resolves root conversations and ancestor chains for selected sub-sessions", () => {
+    const root = conv(1, 10, { child_count: 1 })
+    const mid = conv(10, 10, { parent_id: 1, child_count: 1 })
+    const leaf = conv(100, 10, { parent_id: 10, kind: "ask" })
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [1, [mid]],
+      [10, [leaf]],
+    ])
+    const parentByConversationId = new Map<number, number>([
+      [10, 1],
+      [100, 10],
+    ])
+
+    expect(resolveRootConversationForId(1, "claude_code", [root])).toEqual({
+      root,
+      ancestorIds: [],
+    })
+    expect(
+      resolveRootConversationForId(
+        100,
+        "claude_code",
+        [root],
+        childrenByParent,
+        new Map()
+      )
+    ).toEqual({ root, ancestorIds: [1, 10] })
+    expect(
+      resolveRootConversationForId(
+        100,
+        "claude_code",
+        [root],
+        new Map(),
+        parentByConversationId
+      )
+    ).toEqual({ root, ancestorIds: [1, 10] })
+    expect(
+      resolveRootConversationForId(
+        999,
+        "claude_code",
+        [root],
+        new Map(),
+        new Map()
+      )
+    ).toBeNull()
+
+    expect(
+      collectSelectedSubtreeParentIds({
+        selectedConversation: { id: 100, agentType: "claude_code" },
+        childrenByParent,
+      })
+    ).toEqual(new Set([1, 10]))
+    expect(
+      collectSelectedSubtreeParentIds({
+        selectedConversation: { id: 100, agentType: "claude_code" },
+        parentByConversationId,
+      })
+    ).toEqual(new Set([1, 10]))
+    expect(
+      collectSelectedSubtreeParentIds({
+        selectedConversation: null,
+        parentByConversationId,
+      })
+    ).toEqual(new Set())
   })
 })

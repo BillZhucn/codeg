@@ -3856,4 +3856,279 @@ describe("SidebarConversationList — Activity mode pinned group", () => {
       document.querySelector('[data-activity-group="today"]')
     ).not.toBeNull()
   })
+
+  it("keeps a clicked unchecked ask child visible while selected even under a completed parent, then folds it back on deselect", async () => {
+    harness.showCompleted = false
+    const origOpenTab = stableTabFns.openTab
+    const parent = conv(101, 1, {
+      title: "Completed Parent",
+      status: "completed",
+      child_count: 1,
+      updated_at: new Date(FIXED - 120_000).toISOString(),
+    })
+    const askChild = conv(102, 1, {
+      title: "Finished Ask Child",
+      kind: "ask",
+      parent_id: 101,
+      status: "pending_review",
+      updated_at: new Date(FIXED - 60_000).toISOString(),
+    })
+    const otherRoot = conv(103, 1, {
+      title: "Other Active Root",
+      status: "pending_review",
+      updated_at: new Date(FIXED - 30_000).toISOString(),
+    })
+    const listSpy = vi
+      .spyOn(api, "listChildConversations")
+      .mockResolvedValue([askChild])
+
+    try {
+      useAppWorkspaceStore.setState({
+        conversations: [parent, otherRoot],
+        parentByConversationId: new Map([[102, 101]]),
+      })
+      useConversationUncheckedStore.setState({
+        uncheckedIds: new Set([102]),
+      })
+
+      let rerenderFn: (ui: ReactNode) => void = () => {}
+      stableTabFns.openTab = (
+        folderId: number,
+        conversationId: number,
+        agentType: string
+      ) => {
+        useConversationUncheckedStore.getState().markChecked(conversationId)
+        store.activeTabId = `tab-${conversationId}`
+        store.tabSpec = [
+          {
+            id: `tab-${conversationId}`,
+            conversationId,
+            agentType,
+            folderId,
+            title: `conv-${conversationId}`,
+            isPinned: false,
+          },
+        ]
+        rerenderFn(tree())
+      }
+      const { rerender } = render(tree())
+      rerenderFn = rerender
+
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      expect(
+        document.querySelector('[data-conversation-id="101"]')
+      ).not.toBeNull()
+      expect(
+        document.querySelector('[data-conversation-id="102"]')
+      ).not.toBeNull()
+
+      // Clicking the unchecked ask child marks it checked, yet keeps both the
+      // completed parent and selected child visible.
+      fireEvent.click(
+        document.querySelector('[data-conversation-id="102"]') as HTMLElement
+      )
+      expect(
+        useConversationUncheckedStore.getState().uncheckedIds.has(102)
+      ).toBe(false)
+      expect(
+        document.querySelector('[data-conversation-id="101"]')
+      ).not.toBeNull()
+      expect(
+        document.querySelector('[data-conversation-id="102"]')
+      ).not.toBeNull()
+
+      // Switching away hides the completed parent and child when showCompleted is false.
+      fireEvent.click(
+        document.querySelector('[data-conversation-id="103"]') as HTMLElement
+      )
+      expect(document.querySelector('[data-conversation-id="101"]')).toBeNull()
+      expect(document.querySelector('[data-conversation-id="102"]')).toBeNull()
+
+      // Re-showing with showCompleted=true displays the persistent count pill on the collapsed parent.
+      harness.showCompleted = true
+      rerender(tree())
+      const parentRow = document.querySelector(
+        '[data-conv-key="claude_code:101"]'
+      )
+      expect(
+        parentRow?.querySelector("[data-subsession-count-badge]")?.textContent
+      ).toBe("1")
+    } finally {
+      stableTabFns.openTab = origOpenTab
+      listSpy.mockRestore()
+    }
+  })
+
+  it("auto-follows a clicked unchecked row when it drops out of Priorities past the viewport, and skips short shifts", () => {
+    const origOpenTab = stableTabFns.openTab
+    try {
+      const target = conv(201, 1, {
+        title: "Unchecked Jumping",
+        status: "pending_review",
+        updated_at: new Date(FIXED - 10 * 86_400_000).toISOString(),
+      })
+      const fillers = Array.from({ length: 24 }, (_, idx) =>
+        conv(300 + idx, 1, {
+          title: `Today Filler ${idx}`,
+          status: "pending_review",
+          updated_at: new Date(FIXED - (idx + 1) * 60_000).toISOString(),
+        })
+      )
+      useAppWorkspaceStore.setState({ conversations: [target, ...fillers] })
+      useConversationUncheckedStore.setState({ uncheckedIds: new Set([201]) })
+      virtuaCtl.scrollOffset = 0
+      virtuaCtl.scrollToIndex.mockClear()
+
+      let rerenderFn: (ui: ReactNode) => void = () => {}
+      stableTabFns.openTab = (
+        folderId: number,
+        conversationId: number,
+        agentType: string
+      ) => {
+        useConversationUncheckedStore.getState().markChecked(conversationId)
+        store.activeTabId = `tab-${conversationId}`
+        store.tabSpec = [
+          {
+            id: `tab-${conversationId}`,
+            conversationId,
+            agentType,
+            folderId,
+            title: `conv-${conversationId}`,
+            isPinned: false,
+          },
+        ]
+        rerenderFn(tree())
+      }
+      const { rerender } = render(tree())
+      rerenderFn = rerender
+
+      fireEvent.click(
+        document.querySelector('[data-conversation-id="201"]') as HTMLElement
+      )
+      expect(virtuaCtl.scrollToIndex).toHaveBeenCalledTimes(1)
+      expect(virtuaCtl.scrollToIndex).toHaveBeenCalledWith(expect.any(Number), {
+        align: "center",
+        smooth: true,
+      })
+
+      // Short shift inside viewport must not trigger scroll.
+      virtuaCtl.scrollToIndex.mockClear()
+      const shortTarget = conv(202, 1, {
+        title: "Short Jump",
+        status: "pending_review",
+        updated_at: new Date(FIXED - 2 * 60_000).toISOString(),
+      })
+      useAppWorkspaceStore.setState({
+        conversations: [shortTarget, fillers[0]],
+      })
+      useConversationUncheckedStore.setState({ uncheckedIds: new Set([202]) })
+      rerender(tree())
+
+      fireEvent.click(
+        document.querySelector('[data-conversation-id="202"]') as HTMLElement
+      )
+      expect(virtuaCtl.scrollToIndex).not.toHaveBeenCalled()
+    } finally {
+      stableTabFns.openTab = origOpenTab
+    }
+  })
+
+  it("scrollToActive expands collapsed folder state and loads unloaded ancestors for a selected sub-session", async () => {
+    const ref = createRef<SidebarConversationListHandle>()
+    const parent = conv(401, 1, {
+      title: "Root With Child",
+      status: "pending_review",
+      child_count: 1,
+      updated_at: new Date(FIXED - 120_000).toISOString(),
+    })
+    const child = conv(402, 1, {
+      title: "Nested Ask",
+      kind: "ask",
+      parent_id: 401,
+      status: "pending_review",
+      updated_at: new Date(FIXED - 60_000).toISOString(),
+    })
+    let resolveChildren!: (items: DbConversationSummary[]) => void
+    const listSpy = vi.spyOn(api, "listChildConversations").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveChildren = resolve
+        })
+    )
+
+    try {
+      harness.listMode = "default"
+      localStorage.setItem(
+        "workspace:sidebar-folder-expanded",
+        JSON.stringify({ 1: false })
+      )
+      useAppWorkspaceStore.setState({
+        conversations: [parent],
+        parentByConversationId: new Map([[402, 401]]),
+      })
+      store.activeTabId = "tab-402"
+      store.tabSpec = [
+        {
+          id: "tab-402",
+          conversationId: 402,
+          agentType: "claude_code",
+          folderId: 1,
+          title: "Nested Ask",
+          isPinned: false,
+        },
+      ]
+      virtuaCtl.scrollToIndex.mockClear()
+
+      const { rerender } = render(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <SidebarConversationList
+            showCompleted
+            showRecent={false}
+            sortMode="created"
+            ref={ref}
+          />
+        </NextIntlClientProvider>
+      )
+
+      act(() => {
+        ref.current?.scrollToActive()
+      })
+
+      await act(async () => {
+        resolveChildren([child])
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      expect(
+        document.querySelector('[data-conversation-id="402"]')
+      ).not.toBeNull()
+      expect(virtuaCtl.scrollToIndex).toHaveBeenCalled()
+
+      // Also works in Activity mode.
+      virtuaCtl.scrollToIndex.mockClear()
+      harness.listMode = "activity"
+      rerender(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <SidebarConversationList
+            showCompleted
+            showRecent={false}
+            sortMode="created"
+            listMode="activity"
+            ref={ref}
+          />
+        </NextIntlClientProvider>
+      )
+      act(() => {
+        ref.current?.scrollToActive()
+      })
+      expect(virtuaCtl.scrollToIndex).toHaveBeenCalled()
+    } finally {
+      listSpy.mockRestore()
+    }
+  })
 })

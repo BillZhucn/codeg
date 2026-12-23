@@ -2706,6 +2706,7 @@
       "reopen": "다시 열기",
       "expandSubsessions": "하위 대화 펼치기",
       "collapseSubsessions": "하위 대화 접기",
+      "subsessionCountBadge": "하위 대화 {count}개 펼치기",
       "switchToTabsMode": "탭 막대 표시",
       "switchToFocusMode": "집중 단일 페이지 보기",
       "markChecked": "확인됨으로 표시"

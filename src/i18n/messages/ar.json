@@ -2706,6 +2706,7 @@
       "reopen": "إعادة فتح",
       "expandSubsessions": "توسيع المحادثات الفرعية",
       "collapseSubsessions": "طي المحادثات الفرعية",
+      "subsessionCountBadge": "{count, plural, one {توسيع محادثة فرعية واحدة} other {توسيع # محادثات فرعية}}",
       "switchToTabsMode": "إظهار شريط الألسنة",
       "switchToFocusMode": "وضع الجلسة المركزة",
       "markChecked": "تحديد كمراجَع"

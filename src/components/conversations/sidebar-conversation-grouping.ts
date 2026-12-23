@@ -484,7 +484,8 @@ export function selectChatConversationsWithReuse(
   > = EMPTY_CHILDREN,
   childrenLoading?: ReadonlySet<number>,
   parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID,
-  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED,
+  selectedConversation?: SelectedConversationRef | null
 ): DbConversationSummary[] {
   const next: DbConversationSummary[] = []
   for (const conv of conversations) {
@@ -500,6 +501,12 @@ export function selectChatConversationsWithReuse(
         childrenLoading,
         parentByConversationId,
         uncheckedIds
+      ) &&
+      !hasSelectedDescendant(
+        conv,
+        selectedConversation,
+        childrenByParent,
+        parentByConversationId
       )
     ) {
       continue
@@ -625,7 +632,8 @@ export function selectRecentConversationsWithReuse(
   > = EMPTY_CHILDREN,
   childrenLoading?: ReadonlySet<number>,
   parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID,
-  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED,
+  selectedConversation?: SelectedConversationRef | null
 ): DbConversationSummary[] {
   const next: DbConversationSummary[] = []
   for (const conv of conversations) {
@@ -640,6 +648,12 @@ export function selectRecentConversationsWithReuse(
         childrenLoading,
         parentByConversationId,
         uncheckedIds
+      ) &&
+      !hasSelectedDescendant(
+        conv,
+        selectedConversation,
+        childrenByParent,
+        parentByConversationId
       )
     ) {
       continue
@@ -1509,6 +1523,7 @@ export interface SubsessionVisibilityContext {
   parentByConversationId: ReadonlyMap<number, number>
   uncheckedIds: ReadonlySet<number>
   sessionRetainedChildIds: ReadonlySet<number>
+  selectedConversation?: SelectedConversationRef | null
 }
 
 export interface SubsessionToggleState {
@@ -1520,13 +1535,21 @@ function isSubsessionLockedVisible(
   kid: DbConversationSummary,
   ctx: SubsessionVisibilityContext
 ): boolean {
-  return isConversationPriority(
-    kid,
-    ctx.attention,
-    ctx.childrenByParent,
-    ctx.childrenLoading,
-    ctx.parentByConversationId,
-    ctx.uncheckedIds
+  return (
+    isConversationPriority(
+      kid,
+      ctx.attention,
+      ctx.childrenByParent,
+      ctx.childrenLoading,
+      ctx.parentByConversationId,
+      ctx.uncheckedIds
+    ) ||
+    isConversationSelectedOrHasSelectedDescendant(
+      kid,
+      ctx.selectedConversation,
+      ctx.childrenByParent,
+      ctx.parentByConversationId
+    )
   )
 }
 
@@ -1604,14 +1627,21 @@ export function getSubsessionToggleState(
     if (isManuallyExpanded) {
       return { canToggle: true, expanded: true }
     }
-    const hasActiveDesc = hasConversationActiveDescendant(
-      conversation,
-      ctx.attention,
-      ctx.childrenByParent,
-      ctx.childrenLoading,
-      ctx.parentByConversationId,
-      ctx.uncheckedIds
-    )
+    const hasActiveDesc =
+      hasConversationActiveDescendant(
+        conversation,
+        ctx.attention,
+        ctx.childrenByParent,
+        ctx.childrenLoading,
+        ctx.parentByConversationId,
+        ctx.uncheckedIds
+      ) ||
+      hasSelectedDescendant(
+        conversation,
+        ctx.selectedConversation,
+        ctx.childrenByParent,
+        ctx.parentByConversationId
+      )
     if (hasActiveDesc && conversation.child_count <= 1) {
       return { canToggle: false, expanded: false }
     }
@@ -1686,6 +1716,12 @@ function pushConversationRow(
         ctx.childrenLoading,
         ctx.parentByConversationId,
         ctx.uncheckedIds
+      ) ||
+      hasSelectedDescendant(
+        conversation,
+        ctx.selectedConversation,
+        ctx.childrenByParent,
+        ctx.parentByConversationId
       )
     if (needsLoadingRow) {
       const loadingRow: SubsessionLoadingRow = {
@@ -1927,6 +1963,170 @@ function hasMatchingSelectedDescendant(
     }
   }
   return false
+}
+
+function findParentInChildrenMap(
+  childId: number,
+  childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>
+): number | undefined {
+  for (const [parentId, kids] of childrenByParent) {
+    if (kids.some((kid) => kid.id === childId)) {
+      return parentId
+    }
+  }
+  return undefined
+}
+
+/**
+ * True when `selectedConversation` is a strict descendant of `conv` (using
+ * loaded `childrenByParent` first, then upward `parentByConversationId` links
+ * so collapsed / unloaded trees stay visible and load their active branch).
+ */
+export function hasSelectedDescendant(
+  conv: DbConversationSummary,
+  selectedConversation?: SelectedConversationRef | null,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
+): boolean {
+  if (!selectedConversation) return false
+  if (conv.child_count <= 0 && !childrenByParent.has(conv.id)) {
+    return false
+  }
+  if (
+    childrenByParent.size > 0 &&
+    hasMatchingSelectedDescendant(
+      conv,
+      selectedConversation,
+      childrenByParent,
+      new Set()
+    )
+  ) {
+    return true
+  }
+  if (parentByConversationId.size > 0) {
+    const visited = new Set<number>([selectedConversation.id])
+    let cur = parentByConversationId.get(selectedConversation.id)
+    for (
+      let depth = 0;
+      depth < MAX_RENDER_DEPTH && cur !== undefined;
+      depth += 1
+    ) {
+      if (cur === conv.id) return true
+      if (visited.has(cur)) break
+      visited.add(cur)
+      cur = parentByConversationId.get(cur)
+    }
+  }
+  return false
+}
+
+/**
+ * True when `conv` itself matches `selectedConversation` or has it as a
+ * strict descendant. Display-only: never elevates a settled tree into
+ * Priorities.
+ */
+export function isConversationSelectedOrHasSelectedDescendant(
+  conv: DbConversationSummary,
+  selectedConversation?: SelectedConversationRef | null,
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
+): boolean {
+  if (!selectedConversation) return false
+  if (
+    conv.id === selectedConversation.id &&
+    conv.agent_type === selectedConversation.agentType
+  ) {
+    return true
+  }
+  return hasSelectedDescendant(
+    conv,
+    selectedConversation,
+    childrenByParent,
+    parentByConversationId
+  )
+}
+
+/**
+ * Every strict ancestor conversation id above `selectedConversation`, walking
+ * `parentByConversationId` first and falling back to reverse lookup in
+ * `childrenByParent`.
+ */
+export function collectSelectedSubtreeParentIds(args: {
+  selectedConversation?: SelectedConversationRef | null
+  childrenByParent?: ReadonlyMap<number, readonly DbConversationSummary[]>
+  parentByConversationId?: ReadonlyMap<number, number>
+}): Set<number> {
+  const {
+    selectedConversation = null,
+    childrenByParent = EMPTY_CHILDREN,
+    parentByConversationId = EMPTY_PARENT_BY_ID,
+  } = args
+  const out = new Set<number>()
+  if (!selectedConversation) return out
+  const visited = new Set<number>([selectedConversation.id])
+  let cur = selectedConversation.id
+  for (let depth = 0; depth < MAX_RENDER_DEPTH; depth += 1) {
+    let parentId = parentByConversationId.get(cur)
+    if (parentId === undefined && childrenByParent.size > 0) {
+      parentId = findParentInChildrenMap(cur, childrenByParent)
+    }
+    if (parentId === undefined || visited.has(parentId)) break
+    visited.add(parentId)
+    out.add(parentId)
+    cur = parentId
+  }
+  return out
+}
+
+/**
+ * Resolve the root conversation in `conversations` and the top-down ancestor
+ * chain `[root.id, ..., directParentId]` for `targetId` (or `[]` when
+ * `targetId` is itself a root). Returns `null` when no root can be reached.
+ */
+export function resolveRootConversationForId(
+  targetId: number,
+  targetAgent: string,
+  conversations: readonly DbConversationSummary[],
+  childrenByParent: ReadonlyMap<
+    number,
+    readonly DbConversationSummary[]
+  > = EMPTY_CHILDREN,
+  parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID
+): { root: DbConversationSummary; ancestorIds: number[] } | null {
+  const directRoot = conversations.find(
+    (c) => c.id === targetId && c.agent_type === targetAgent
+  )
+  if (directRoot) {
+    return { root: directRoot, ancestorIds: [] }
+  }
+  const rootById = new Map<number, DbConversationSummary>()
+  for (const conv of conversations) {
+    rootById.set(conv.id, conv)
+  }
+  const visited = new Set<number>([targetId])
+  const chain: number[] = []
+  let cur = targetId
+  for (let depth = 0; depth < MAX_RENDER_DEPTH; depth += 1) {
+    let parentId = parentByConversationId.get(cur)
+    if (parentId === undefined && childrenByParent.size > 0) {
+      parentId = findParentInChildrenMap(cur, childrenByParent)
+    }
+    if (parentId === undefined || visited.has(parentId)) return null
+    visited.add(parentId)
+    chain.push(parentId)
+    const root = rootById.get(parentId)
+    if (root) {
+      return { root, ancestorIds: chain.reverse() }
+    }
+    cur = parentId
+  }
+  return null
 }
 
 export function countConversationTreeUnchecked(
@@ -2327,7 +2527,8 @@ export function selectActivityConversationsWithReuse(
   > = EMPTY_CHILDREN,
   childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED,
   parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID,
-  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED
+  uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED,
+  selectedConversation?: SelectedConversationRef | null
 ): DbConversationSummary[] {
   const next: DbConversationSummary[] = []
   for (const conv of conversations) {
@@ -2346,7 +2547,13 @@ export function selectActivityConversationsWithReuse(
       !showCompleted &&
       conv.status === "completed" &&
       !priority &&
-      !isPinned
+      !isPinned &&
+      !hasSelectedDescendant(
+        conv,
+        selectedConversation,
+        childrenByParent,
+        parentByConversationId
+      )
     ) {
       continue
     }
@@ -2451,6 +2658,7 @@ export function buildActivityRows(args: {
   childrenLoading?: ReadonlySet<number>
   parentByConversationId?: ReadonlyMap<number, number>
   sessionRetainedChildIds?: ReadonlySet<number>
+  activeConversation?: SelectedConversationRef | null
   currentTime?: number
 }): SidebarRow[] {
   const {
@@ -2462,6 +2670,7 @@ export function buildActivityRows(args: {
     childrenLoading = EMPTY_EXPANDED,
     parentByConversationId = EMPTY_PARENT_BY_ID,
     sessionRetainedChildIds = EMPTY_EXPANDED,
+    activeConversation = null,
     currentTime = Date.now(),
   } = args
   if (conversations.length === 0) {
@@ -2476,6 +2685,7 @@ export function buildActivityRows(args: {
     parentByConversationId,
     uncheckedIds,
     sessionRetainedChildIds,
+    selectedConversation: activeConversation,
   }
 
   const boundaries = createDayBoundaries(currentTime)
@@ -2755,6 +2965,7 @@ export function buildRows(args: {
     parentByConversationId,
     uncheckedIds,
     sessionRetainedChildIds,
+    selectedConversation: activeConversation,
   }
 
   // Under `hideEmptyFolders`: does this display bucket hold any row, and does
@@ -2811,15 +3022,12 @@ export function buildRows(args: {
         .slice(folderPreviewLimit)
         .filter(
           (conv) =>
-            (activeConversation != null &&
-              ((conv.id === activeConversation.id &&
-                conv.agent_type === activeConversation.agentType) ||
-                hasMatchingSelectedDescendant(
-                  conv,
-                  activeConversation,
-                  childrenByParent,
-                  new Set()
-                ))) ||
+            isConversationSelectedOrHasSelectedDescendant(
+              conv,
+              activeConversation,
+              childrenByParent,
+              parentByConversationId
+            ) ||
             isConversationPriority(
               conv,
               attention,

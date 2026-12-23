@@ -2706,6 +2706,7 @@
       "reopen": "重新開啟",
       "expandSubsessions": "展開子會話",
       "collapseSubsessions": "摺疊子會話",
+      "subsessionCountBadge": "展開 {count} 個子會話",
       "switchToTabsMode": "切換到多分頁",
       "switchToFocusMode": "切換到專注單頁",
       "markChecked": "標為已檢視"

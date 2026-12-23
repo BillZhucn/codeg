@@ -2706,6 +2706,7 @@
       "reopen": "再開する",
       "expandSubsessions": "サブ会話を展開",
       "collapseSubsessions": "サブ会話を折りたたむ",
+      "subsessionCountBadge": "{count} 件のサブ会話を展開",
       "switchToTabsMode": "タブバーを表示",
       "switchToFocusMode": "フォーカス表示に切替",
       "markChecked": "確認済みにする"

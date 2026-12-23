@@ -139,12 +139,14 @@ import {
   buildRows,
   buildSidebarLayout,
   collectActiveSubtreeParentIds,
+  collectSelectedSubtreeParentIds,
   collectSettledRetainedDescendantIds,
   EMPTY_SIDEBAR_LAYOUT,
   countConversationTreeAwaiting,
   countConversationTreeRunning,
   countConversationTreeUnchecked,
   getSubsessionToggleState,
+  hasSelectedDescendant,
   isConversationPriority,
   layoutFolderIds,
   layoutToEntries,
@@ -162,6 +164,7 @@ import {
   nextHeaderAfter,
   pointerYToTargetIndex,
   RECENT_PAGE_SIZE,
+  resolveRootConversationForId,
   reuseSelected,
   reuseSet,
   selectActivityConversationsWithReuse,
@@ -172,6 +175,7 @@ import {
   worktreeHeaderAlias,
   type DragSlot,
   type RecentTimeGroupId,
+  type SelectedConversationRef,
   type SidebarEntry,
   type SidebarLayout,
   type SidebarRow,
@@ -1150,6 +1154,24 @@ function reconcileRetainedChildIds(
   return next ?? prev
 }
 
+function findFollowIndex(
+  targetRows: readonly SidebarRow[],
+  id: number,
+  agentType: string,
+  recentOnly: boolean
+): number {
+  if (!recentOnly) {
+    return flatIndexOfConversation(targetRows, id, agentType)
+  }
+  return targetRows.findIndex(
+    (r) =>
+      r.kind === "conversation" &&
+      r.recent === true &&
+      r.conversation.id === id &&
+      r.conversation.agent_type === agentType
+  )
+}
+
 function ignoreSidebarItemMutation(mutation: MutationRecord): boolean {
   const el =
     mutation.target instanceof Element
@@ -1235,6 +1257,7 @@ export function SidebarConversationList({
   // and a re-render touches only the rows whose mark actually changed.
   const attention = useConversationAttentionIndex()
   const attentionRef = useRef(attention)
+  const selectedConversationRef = useRef<SelectedConversationRef | null>(null)
   const uncheckedIds = useConversationUncheckedStore((s) => s.uncheckedIds)
 
   const activeTabId = useTabStore((s) => s.activeTabId)
@@ -1745,6 +1768,17 @@ export function SidebarConversationList({
   const virtualizerRef = useRef<VirtualizerHandle>(null)
   const scrollToActiveRef = useRef<() => void>(() => {})
   const pendingScrollRef = useRef(false)
+  const pendingScrollMetaTargetRef = useRef<number | null>(null)
+  const pendingScrollRetryIdsRef = useRef<Set<number>>(new Set())
+  const handleRetryChildLoadRef = useRef<(parentId: number) => void>(() => {})
+  const pendingUncheckedFollowRef = useRef<{
+    id: number
+    agentType: string
+    recentOnly: boolean
+    prevIndex: number
+  } | null>(null)
+  const listModeRef = useRef(listMode)
+  const recentGroupingModeRef = useRef(recentGroupingMode)
 
   // Share one clock without scheduling a list render on every tick.
   const [relativeClock] = useState(createSidebarRelativeClock)
@@ -1810,6 +1844,12 @@ export function SidebarConversationList({
           childrenLoading,
           parentByConversationId,
           uncheckedIds
+        ) ||
+        hasSelectedDescendant(
+          c,
+          selectedConversation,
+          childrenByParent,
+          parentByConversationId
         )
     )
   }, [
@@ -1820,6 +1860,7 @@ export function SidebarConversationList({
     childrenLoading,
     parentByConversationId,
     uncheckedIds,
+    selectedConversation,
   ])
 
   // Flat "Chat" bucket: folderless chat-mode conversations, most-recently-updated
@@ -1836,7 +1877,8 @@ export function SidebarConversationList({
       childrenByParent,
       childrenLoading,
       parentByConversationId,
-      uncheckedIds
+      uncheckedIds,
+      selectedConversation
     )
     chatConvsRef.current = next
     return next
@@ -1848,6 +1890,7 @@ export function SidebarConversationList({
     childrenLoading,
     parentByConversationId,
     uncheckedIds,
+    selectedConversation,
   ])
   /* eslint-enable react-hooks/refs */
 
@@ -1891,7 +1934,8 @@ export function SidebarConversationList({
       childrenByParent,
       childrenLoading,
       parentByConversationId,
-      uncheckedIds
+      uncheckedIds,
+      selectedConversation
     )
     recentConvsRef.current = next
     return next
@@ -1905,6 +1949,7 @@ export function SidebarConversationList({
     childrenLoading,
     parentByConversationId,
     uncheckedIds,
+    selectedConversation,
   ])
   /* eslint-enable react-hooks/refs */
 
@@ -1921,7 +1966,8 @@ export function SidebarConversationList({
       childrenByParent,
       childrenLoading,
       parentByConversationId,
-      uncheckedIds
+      uncheckedIds,
+      selectedConversation
     )
     activityConvsRef.current = next
     return next
@@ -1935,6 +1981,7 @@ export function SidebarConversationList({
     childrenLoading,
     parentByConversationId,
     uncheckedIds,
+    selectedConversation,
   ])
   /* eslint-enable react-hooks/refs */
 
@@ -2242,6 +2289,16 @@ export function SidebarConversationList({
     ]
   )
 
+  const selectedSubtreeParentIds = useMemo(
+    () =>
+      collectSelectedSubtreeParentIds({
+        selectedConversation,
+        childrenByParent,
+        parentByConversationId,
+      }),
+    [selectedConversation, childrenByParent, parentByConversationId]
+  )
+
   const subsessionVisibilityCtx = useMemo<SubsessionVisibilityContext>(
     () => ({
       conversationExpanded,
@@ -2251,6 +2308,7 @@ export function SidebarConversationList({
       parentByConversationId,
       uncheckedIds,
       sessionRetainedChildIds,
+      selectedConversation,
     }),
     [
       conversationExpanded,
@@ -2260,6 +2318,7 @@ export function SidebarConversationList({
       parentByConversationId,
       uncheckedIds,
       sessionRetainedChildIds,
+      selectedConversation,
     ]
   )
 
@@ -2278,6 +2337,7 @@ export function SidebarConversationList({
         childrenLoading,
         parentByConversationId,
         sessionRetainedChildIds,
+        activeConversation: selectedConversation,
         currentTime: recentDayStart,
       })
     }
@@ -2399,6 +2459,7 @@ export function SidebarConversationList({
   // so syncing them here, before paint, is as fresh as a render-time write.
   useIsomorphicLayoutEffect(() => {
     attentionRef.current = attention
+    selectedConversationRef.current = selectedConversation
     childrenByParentRef.current = childrenByParent
     childrenLoadingRef.current = childrenLoading
     conversationExpandedRef.current = conversationExpanded
@@ -2411,10 +2472,39 @@ export function SidebarConversationList({
     dragSlotsRef.current = dragSlots
     ownerHeaderIndexRef.current = ownerHeaderIndex
     stickyBoundaryIndicesRef.current = stickyBoundaryIndices
+    listModeRef.current = listMode
+    recentGroupingModeRef.current = recentGroupingMode
   })
+
+  useIsomorphicLayoutEffect(() => {
+    const pending = pendingUncheckedFollowRef.current
+    if (!pending || uncheckedIds.has(pending.id)) return
+    pendingUncheckedFollowRef.current = null
+    const nextIndex = findFollowIndex(
+      rows,
+      pending.id,
+      pending.agentType,
+      pending.recentOnly
+    )
+    if (nextIndex < 0 || nextIndex === pending.prevIndex) return
+    const handle = virtualizerRef.current
+    if (!handle) return
+    const itemTop = handle.getItemOffset(nextIndex)
+    const itemHeight = handle.getItemSize(nextIndex) || 32
+    const viewTop = handle.scrollOffset
+    const viewBottom = viewTop + handle.viewportSize
+    const pad = handle.viewportSize > itemHeight * 3 ? itemHeight : 0
+    const topEdge = viewTop > 0 ? viewTop + pad : 0
+    const bottomEdge = viewBottom - pad
+    if (itemTop < topEdge || itemTop + itemHeight > bottomEdge) {
+      handle.scrollToIndex(nextIndex, { align: "center", smooth: true })
+    }
+  }, [rows, uncheckedIds])
 
   useImperativeHandle(ref, () => ({
     scrollToActive() {
+      pendingScrollMetaTargetRef.current = null
+      pendingScrollRetryIdsRef.current.clear()
       scrollToActiveRef.current()
     },
     expandAll() {
@@ -2454,142 +2544,166 @@ export function SidebarConversationList({
       if (!selectedConversation) return
       const targetId = selectedConversation.id
       const targetAgent = selectedConversation.agentType
-      const conv = conversations.find(
-        (c) => c.id === targetId && c.agent_type === targetAgent
+      const resolved = resolveRootConversationForId(
+        targetId,
+        targetAgent,
+        conversations,
+        childrenByParentRef.current,
+        parentByConversationId
       )
-      if (!conv) return
-      if (listMode === "activity") {
-        const index = flatIndexOfConversation(
-          rowsRef.current,
-          targetId,
-          targetAgent
-        )
-        if (index < 0) return
-        virtualizerRef.current?.scrollToIndex(index, {
-          align: "center",
-          smooth: true,
-        })
+      if (!resolved) {
+        if (
+          conversations.some((c) => c.child_count > 0) &&
+          pendingScrollMetaTargetRef.current !== targetId
+        ) {
+          pendingScrollMetaTargetRef.current = targetId
+          useAppWorkspaceStore
+            .getState()
+            .ensureConversationParentKnown(targetId)
+          pendingScrollRef.current = true
+        }
         return
       }
-      // Each expansion step below defers the actual scroll to the next render
-      // (the row only exists in the flat model once visible); this effect re-runs
-      // on the expansion-state change with the rebuilt rows available via
-      // rowsRef, and chains through multiple steps via pendingScrollRef.
-      if (conv.pinned_at != null) {
-        // Pinned conversations live in the Pinned section — gated only by that
-        // section's collapse, never by any folder.
-        if (!pinnedExpanded) {
-          setSectionCollapsed((prev) => {
-            const next = { ...prev, pinned: false }
-            saveSectionCollapsed(next)
-            return next
-          })
-          pendingScrollRef.current = true
-          return
-        }
-      } else if (conv.kind === "chat") {
-        // Chat conversations live in the flat Chat section — gated only by that
-        // section's collapse, never by any folder.
-        if (!chatsExpanded) {
-          setSectionCollapsed((prev) => {
-            const next = { ...prev, chats: false }
-            saveSectionCollapsed(next)
-            return next
-          })
-          pendingScrollRef.current = true
-          return
-        }
-      } else {
-        // A folder conversation appears only when the Folders section AND its
-        // (display) folder are expanded.
-        if (!foldersExpanded) {
-          setSectionCollapsed((prev) => {
-            const next = { ...prev, folders: false }
-            saveSectionCollapsed(next)
-            return next
-          })
-          pendingScrollRef.current = true
-          return
-        }
-        const topFolderId = showWorktrees
-          ? (childToParent.get(conv.folder_id) ?? conv.folder_id)
-          : (displayChildToParent.get(conv.folder_id) ?? conv.folder_id)
-        for (const [groupId, members] of layout.membersByGroup) {
-          if (
-            members.includes(topFolderId) &&
-            !(folderGroupExpanded[groupId] ?? true)
-          ) {
-            expandFolderGroup(groupId)
-            pendingScrollRef.current = true
-            return
-          }
-        }
-        // Under "Show worktrees" the conversation may sit inside a container's
-        // subtree, which is gated top-down: the container (repo root) must be
-        // expanded first, then — for the repo's OWN sessions — its root
-        // sub-group. Each step defers the scroll one render (pendingScrollRef).
-        if (showWorktrees) {
-          const containerRepoId = childToParent.get(conv.folder_id) ?? null
-          if (
-            containerRepoId != null &&
-            !(folderExpanded[containerRepoId] ?? true)
-          ) {
-            setFolderExpanded((prev) => {
-              const next = { ...prev, [containerRepoId]: true }
-              saveFolderExpanded(next)
+      pendingScrollMetaTargetRef.current = null
+      const conv = resolved.root
+      if (listMode !== "activity") {
+        // Each expansion step below defers the actual scroll to the next render
+        // (the row only exists in the flat model once visible); this effect re-runs
+        // on the expansion-state change with the rebuilt rows available via
+        // rowsRef, and chains through multiple steps via pendingScrollRef.
+        if (conv.pinned_at != null) {
+          // Pinned conversations live in the Pinned section — gated only by that
+          // section's collapse, never by any folder.
+          if (!pinnedExpanded) {
+            setSectionCollapsed((prev) => {
+              const next = { ...prev, pinned: false }
+              saveSectionCollapsed(next)
               return next
             })
             pendingScrollRef.current = true
             return
           }
-          // The repo's own conversation lives in the indented root sub-group.
-          if (containerRepoIds.has(conv.folder_id)) {
-            if (!(folderExpanded[conv.folder_id] ?? true)) {
+        } else if (conv.kind === "chat") {
+          // Chat conversations live in the flat Chat section — gated only by that
+          // section's collapse, never by any folder.
+          if (!chatsExpanded) {
+            setSectionCollapsed((prev) => {
+              const next = { ...prev, chats: false }
+              saveSectionCollapsed(next)
+              return next
+            })
+            pendingScrollRef.current = true
+            return
+          }
+        } else {
+          // A folder conversation appears only when the Folders section AND its
+          // (display) folder are expanded.
+          if (!foldersExpanded) {
+            setSectionCollapsed((prev) => {
+              const next = { ...prev, folders: false }
+              saveSectionCollapsed(next)
+              return next
+            })
+            pendingScrollRef.current = true
+            return
+          }
+          const topFolderId = showWorktrees
+            ? (childToParent.get(conv.folder_id) ?? conv.folder_id)
+            : (displayChildToParent.get(conv.folder_id) ?? conv.folder_id)
+          for (const [groupId, members] of layout.membersByGroup) {
+            if (
+              members.includes(topFolderId) &&
+              !(folderGroupExpanded[groupId] ?? true)
+            ) {
+              expandFolderGroup(groupId)
+              pendingScrollRef.current = true
+              return
+            }
+          }
+          // Under "Show worktrees" the conversation may sit inside a container's
+          // subtree, which is gated top-down: the container (repo root) must be
+          // expanded first, then — for the repo's OWN sessions — its root
+          // sub-group. Each step defers the scroll one render (pendingScrollRef).
+          if (showWorktrees) {
+            const containerRepoId = childToParent.get(conv.folder_id) ?? null
+            if (
+              containerRepoId != null &&
+              !(folderExpanded[containerRepoId] ?? true)
+            ) {
               setFolderExpanded((prev) => {
-                const next = { ...prev, [conv.folder_id]: true }
+                const next = { ...prev, [containerRepoId]: true }
                 saveFolderExpanded(next)
                 return next
               })
               pendingScrollRef.current = true
               return
             }
-            if (rootGroupCollapsed.has(conv.folder_id)) {
-              setRootGroupCollapsed((prev) => {
-                const next = new Set(prev)
-                next.delete(conv.folder_id)
-                return next
-              })
-              pendingScrollRef.current = true
-              return
+            // The repo's own conversation lives in the indented root sub-group.
+            if (containerRepoIds.has(conv.folder_id)) {
+              if (!(folderExpanded[conv.folder_id] ?? true)) {
+                setFolderExpanded((prev) => {
+                  const next = { ...prev, [conv.folder_id]: true }
+                  saveFolderExpanded(next)
+                  return next
+                })
+                pendingScrollRef.current = true
+                return
+              }
+              if (rootGroupCollapsed.has(conv.folder_id)) {
+                setRootGroupCollapsed((prev) => {
+                  const next = new Set(prev)
+                  next.delete(conv.folder_id)
+                  return next
+                })
+                pendingScrollRef.current = true
+                return
+              }
             }
           }
+          // A worktree conversation is rendered under its display group's header,
+          // so the row's visibility is gated by that group's expansion. With
+          // "Show worktrees" off the display group is the parent repo; on, the
+          // worktree folder renders its own header, so expand the folder itself.
+          const displayFolderId =
+            displayChildToParent.get(conv.folder_id) ?? conv.folder_id
+          if (!(folderExpanded[displayFolderId] ?? true)) {
+            setFolderExpanded((prev) => {
+              const next = { ...prev, [displayFolderId]: true }
+              saveFolderExpanded(next)
+              return next
+            })
+            pendingScrollRef.current = true
+            return
+          }
+          if (
+            !tagFilterActive &&
+            !folderShowAll.has(displayFolderId) &&
+            flatIndexOfConversation(rowsRef.current, conv.id, conv.agent_type) <
+              0
+          ) {
+            setFolderShowAll((prev) => {
+              const next = new Set(prev)
+              next.add(displayFolderId)
+              return next
+            })
+            pendingScrollRef.current = true
+            return
+          }
         }
-        // A worktree conversation is rendered under its display group's header,
-        // so the row's visibility is gated by that group's expansion. With
-        // "Show worktrees" off the display group is the parent repo; on, the
-        // worktree folder renders its own header, so expand the folder itself.
-        const displayFolderId =
-          displayChildToParent.get(conv.folder_id) ?? conv.folder_id
-        if (!(folderExpanded[displayFolderId] ?? true)) {
-          setFolderExpanded((prev) => {
-            const next = { ...prev, [displayFolderId]: true }
-            saveFolderExpanded(next)
-            return next
-          })
+      }
+      // Ensure every ancestor along the selected sub-session chain is loaded
+      // before attempting to locate the row in the flat virtualized model.
+      for (const ancestorId of resolved.ancestorIds) {
+        if (childrenLoadingRef.current.has(ancestorId)) {
           pendingScrollRef.current = true
           return
         }
-        if (
-          !tagFilterActive &&
-          !folderShowAll.has(displayFolderId) &&
-          flatIndexOfConversation(rowsRef.current, targetId, targetAgent) < 0
-        ) {
-          setFolderShowAll((prev) => {
-            const next = new Set(prev)
-            next.add(displayFolderId)
-            return next
-          })
-          pendingScrollRef.current = true
+        if (!childrenByParentRef.current.has(ancestorId)) {
+          if (!pendingScrollRetryIdsRef.current.has(ancestorId)) {
+            pendingScrollRetryIdsRef.current.add(ancestorId)
+            handleRetryChildLoadRef.current(ancestorId)
+            pendingScrollRef.current = true
+          }
           return
         }
       }
@@ -2614,6 +2728,10 @@ export function SidebarConversationList({
   }, [
     selectedConversation,
     conversations,
+    childrenByParent,
+    childrenLoading,
+    parentByConversationId,
+    rows,
     folderExpanded,
     displayChildToParent,
     showWorktrees,
@@ -2860,6 +2978,10 @@ export function SidebarConversationList({
     [startChildLoadBatch]
   )
 
+  useIsomorphicLayoutEffect(() => {
+    handleRetryChildLoadRef.current = handleRetryChildLoad
+  })
+
   // Toggle a conversation's sub-session subtree. Expanding shows all children
   // and kicks off a lazy fetch; collapsing hides non-locked children and clears
   // any just-finished retained descendants while leaving active / awaiting /
@@ -2890,6 +3012,7 @@ export function SidebarConversationList({
         parentByConversationId: workspaceState.parentByConversationId,
         uncheckedIds: useConversationUncheckedStore.getState().uncheckedIds,
         sessionRetainedChildIds: sessionRetainedChildIdsRef.current,
+        selectedConversation: selectedConversationRef.current,
       }
       const conv = findConversationInTree(
         workspaceState.conversations,
@@ -2989,6 +3112,35 @@ export function SidebarConversationList({
     })
   }, [handleSubsessionReconnect])
 
+  useEffect(() => {
+    if (
+      loading ||
+      !selectedConversation ||
+      conversations.length === 0 ||
+      !conversations.some((c) => c.child_count > 0)
+    ) {
+      return
+    }
+    const resolved = resolveRootConversationForId(
+      selectedConversation.id,
+      selectedConversation.agentType,
+      conversations,
+      childrenByParent,
+      parentByConversationId
+    )
+    if (!resolved) {
+      useAppWorkspaceStore
+        .getState()
+        .ensureConversationParentKnown(selectedConversation.id)
+    }
+  }, [
+    loading,
+    selectedConversation,
+    conversations,
+    childrenByParent,
+    parentByConversationId,
+  ])
+
   // Restore-time & active-subtree lazy load, driven by the RENDERED rows:
   // enqueue eligible uncached parents into the bounded scheduler so expanding
   // a large project or switching to Activity cannot fan out unbounded requests
@@ -3002,7 +3154,9 @@ export function SidebarConversationList({
       const c = row.conversation
       if (
         c.child_count > 0 &&
-        (conversationExpanded.has(c.id) || activeSubtreeParentIds.has(c.id)) &&
+        (conversationExpanded.has(c.id) ||
+          activeSubtreeParentIds.has(c.id) ||
+          selectedSubtreeParentIds.has(c.id)) &&
         !childrenByParentRef.current.has(c.id) &&
         !eligibleSet.has(c.id)
       ) {
@@ -3033,6 +3187,7 @@ export function SidebarConversationList({
     rows,
     conversationExpanded,
     activeSubtreeParentIds,
+    selectedSubtreeParentIds,
     loading,
     childRetryTick,
     startChildLoadBatch,
@@ -3202,14 +3357,53 @@ export function SidebarConversationList({
   // these callbacks. That removes the `conversations` closure dependency, which
   // is what keeps these references stable across status events — the linchpin
   // for the card `memo` actually bailing out (see Phase 1 of the perf plan).
-  const handleSelect = useCallback(
-    (id: number, agentType: string, folderId: number) => {
+  const handleSelectInternal = useCallback(
+    (id: number, agentType: string, folderId: number, fromRecent: boolean) => {
+      const wasUnchecked = useConversationUncheckedStore
+        .getState()
+        .uncheckedIds.has(id)
+      const currentListMode = listModeRef.current
+      const currentRecentGroupingMode = recentGroupingModeRef.current
+      if (
+        wasUnchecked &&
+        (currentListMode === "activity" ||
+          (fromRecent && currentRecentGroupingMode === "time"))
+      ) {
+        const recentOnly = currentListMode !== "activity" && fromRecent
+        pendingUncheckedFollowRef.current = {
+          id,
+          agentType,
+          recentOnly,
+          prevIndex: findFollowIndex(
+            rowsRef.current,
+            id,
+            agentType,
+            recentOnly
+          ),
+        }
+      } else {
+        pendingUncheckedFollowRef.current = null
+      }
       // Selecting a conversation returns to the conversation workspace if a
       // workbench route (e.g. Automations) was taking over the content region.
       openConversations()
       openTab(folderId, id, agentType as Parameters<typeof openTab>[2], false)
     },
     [openTab, openConversations]
+  )
+
+  const handleSelect = useCallback(
+    (id: number, agentType: string, folderId: number) => {
+      handleSelectInternal(id, agentType, folderId, false)
+    },
+    [handleSelectInternal]
+  )
+
+  const handleSelectRecent = useCallback(
+    (id: number, agentType: string, folderId: number) => {
+      handleSelectInternal(id, agentType, folderId, true)
+    },
+    [handleSelectInternal]
   )
 
   const handleDoubleClick = useCallback(
@@ -4643,7 +4837,7 @@ export function SidebarConversationList({
           childrenByParent
         )}
         relativeTimeClock={relativeClock}
-        onSelect={handleSelect}
+        onSelect={row.recent ? handleSelectRecent : handleSelect}
         onDoubleClick={handleDoubleClick}
         onRename={handleRename}
         onDelete={handleDelete}

@@ -2706,6 +2706,7 @@
       "reopen": "Reabrir",
       "expandSubsessions": "Expandir subconversas",
       "collapseSubsessions": "Recolher subconversas",
+      "subsessionCountBadge": "{count, plural, one {Expandir # subconversa} other {Expandir # subconversas}}",
       "switchToTabsMode": "Mostrar barra de abas",
       "switchToFocusMode": "Modo de sessão em foco",
       "markChecked": "Marcar como verificado"
