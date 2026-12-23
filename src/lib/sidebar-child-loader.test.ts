@@ -120,4 +120,25 @@ describe("SidebarChildLoadScheduler", () => {
     scheduler.markSucceeded(4)
     expect(scheduler.isAutoRetryExhausted(4)).toBe(false)
   })
+
+  it("excludes queued retries from retry-timer scheduling when all slots are saturated", () => {
+    let now = 10_000
+    const scheduler = createSidebarChildLoadScheduler({
+      maxConcurrent: 1,
+      retryBaseMs: CHILD_LOAD_RETRY_BASE_MS,
+      now: () => now,
+    })
+
+    expect(scheduler.syncEligible([1])).toEqual([1])
+    scheduler.markFailed(1)
+
+    expect(scheduler.syncEligible([2, 1])).toEqual([2])
+    now += CHILD_LOAD_RETRY_BASE_MS
+    expect(scheduler.syncEligible([2, 1])).toEqual([])
+
+    expect(scheduler.getNextRetryDelayMs(new Set([2, 1]))).toBeNull()
+
+    scheduler.markSucceeded(2)
+    expect(scheduler.dequeueNextBatch()).toEqual([1])
+  })
 })

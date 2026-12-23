@@ -61,7 +61,7 @@ export class SidebarChildLoadScheduler {
   ): number | null {
     let earliest: number | null = null
     for (const id of eligibleIds) {
-      if (this.inFlight.has(id)) continue
+      if (this.inFlight.has(id) || this.queuedSet.has(id)) continue
       const record = this.failures.get(id)
       if (!record || !Number.isFinite(record.nextRetryAt)) continue
       const delay = Math.max(0, record.nextRetryAt - currentTime)
