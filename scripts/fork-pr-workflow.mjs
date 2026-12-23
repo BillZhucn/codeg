@@ -848,7 +848,7 @@ function runGitInherit(dir, gitArgs, { env, spawn, token = null }) {
   }
 }
 
-function runGhJson(ghArgs, { repoRoot, env, execFile, token }) {
+export function runGhJson(ghArgs, { repoRoot, env, execFile, token }) {
   const childEnv = buildChildEnv(buildPlainSubprocessEnv(env), token)
   let raw
   try {
@@ -865,7 +865,7 @@ function runGhJson(ghArgs, { repoRoot, env, execFile, token }) {
   }
 }
 
-function runGhCapture(ghArgs, { repoRoot, env, execFile, token }) {
+export function runGhCapture(ghArgs, { repoRoot, env, execFile, token }) {
   const childEnv = buildChildEnv(buildPlainSubprocessEnv(env), token)
   try {
     return execFile("gh", ghArgs, { cwd: repoRoot, env: childEnv })
@@ -1024,7 +1024,7 @@ function parseWorktreeList(porcelainText) {
   return entries
 }
 
-function ghPaginateArray(apiPath, ctx) {
+export function ghPaginateArray(apiPath, ctx) {
   const all = []
   const sep = apiPath.includes("?") ? "&" : "?"
   for (let page = 1; page <= 50; page += 1) {
@@ -1109,7 +1109,7 @@ function fetchGraphqlPrData(prNumber, ctx) {
   return { isDraft, mergeable, mergeStateStatus, reviewThreads: threads }
 }
 
-function pollPrSnapshot(prNumber, ctx) {
+export function pollPrSnapshot(prNumber, ctx) {
   const pr = runGhJson(
     ["api", `repos/${FORK_FULL_REPO}/pulls/${prNumber}`],
     ctx
