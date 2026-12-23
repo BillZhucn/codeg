@@ -345,30 +345,34 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
     let disposed = false
     let unlisten: (() => void) | undefined
     void (async () => {
-      const dispose = await subscribe<ConversationChange>(
-        CONVERSATION_CHANGED_EVENT,
-        (change) => {
-          const store = useDelegatedConversationStatusStore.getState()
-          if (change.kind === "upsert") {
-            const { summary } = change
-            if (
-              summary.kind === "delegate" ||
-              summary.parent_id != null ||
-              store.byId.has(summary.id)
-            ) {
-              store.observeSummary(summary)
+      try {
+        const dispose = await subscribe<ConversationChange>(
+          CONVERSATION_CHANGED_EVENT,
+          (change) => {
+            const store = useDelegatedConversationStatusStore.getState()
+            if (change.kind === "upsert") {
+              const { summary } = change
+              if (
+                summary.kind === "delegate" ||
+                summary.parent_id != null ||
+                store.byId.has(summary.id)
+              ) {
+                store.observeSummary(summary)
+              }
+              reconcile(summary.id, summary.status)
+            } else if (change.kind === "status") {
+              store.observeStatus(change.id, change.status)
+              reconcile(change.id, change.status)
+            } else {
+              store.observeDeleted(change.id)
             }
-            reconcile(summary.id, summary.status)
-          } else if (change.kind === "status") {
-            store.observeStatus(change.id, change.status)
-            reconcile(change.id, change.status)
-          } else {
-            store.observeDeleted(change.id)
           }
-        }
-      )
-      if (disposed) dispose()
-      else unlisten = dispose
+        )
+        if (disposed) dispose()
+        else unlisten = dispose
+      } catch {
+        // Ignore transport unavailability in isolated environments.
+      }
     })()
 
     return () => {

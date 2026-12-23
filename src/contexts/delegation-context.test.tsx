@@ -7,7 +7,8 @@ import {
   DelegationProvider,
   useDelegation,
 } from "@/contexts/delegation-context"
-import type { EventEnvelope } from "@/lib/types"
+import type { ConversationChange, EventEnvelope } from "@/lib/types"
+import { resetDelegatedConversationStatusStore } from "@/stores/delegated-conversation-status-store"
 
 // Capture the envelope handler the provider registers via `useAcpEvent` so
 // each test can drive the provider with synthetic acp://event envelopes.
@@ -18,9 +19,22 @@ type CapturedHandler = (
   delivery?: AcpEventDelivery
 ) => void
 let capturedHandler: CapturedHandler | null = null
+let capturedChangeHandler: ((change: ConversationChange) => void) | null = null
 
 const mockAttach = vi.fn()
 const mockDetach = vi.fn()
+
+vi.mock("@/lib/platform", () => ({
+  subscribe: async (
+    _event: string,
+    handler: (change: ConversationChange) => void
+  ) => {
+    capturedChangeHandler = handler
+    return () => {
+      if (capturedChangeHandler === handler) capturedChangeHandler = null
+    }
+  },
+}))
 
 vi.mock("@/contexts/acp-connections-context", () => ({
   useAcpActions: () => ({
@@ -99,6 +113,8 @@ describe("DelegationProvider", () => {
     // subscribe-handler capture has resolved. Doing it in beforeEach
     // breaks waitFor (which polls via setTimeout) and stalls every test.
     capturedHandler = null
+    capturedChangeHandler = null
+    resetDelegatedConversationStatusStore()
     mockAttach.mockReset()
     mockDetach.mockReset()
   })
@@ -432,5 +448,63 @@ describe("DelegationProvider", () => {
       connectionId: "c-seeded",
       hydrate: true,
     })
+  })
+
+  it("reconciles stale canceled bindings on conversation://changed while preserving genuine failures", async () => {
+    renderProvider()
+    await awaitHandlerCaptured()
+    await waitFor(() => expect(capturedChangeHandler).not.toBeNull())
+
+    dispatch({
+      type: "delegation_completed",
+      parent_connection_id: "p1",
+      parent_tool_use_id: "pt-1",
+      child_connection_id: "c1",
+      child_conversation_id: 370,
+      agent_type: "codex",
+      result: { kind: "err", error_code: "canceled" },
+    } as unknown as EventEnvelope)
+    expect(screen.getByTestId("status")).toHaveTextContent("err")
+    expect(screen.getByTestId("error-code")).toHaveTextContent("canceled")
+
+    act(() => {
+      capturedChangeHandler!({
+        kind: "status",
+        id: 370,
+        status: "in_progress",
+      })
+    })
+    expect(screen.getByTestId("status")).toHaveTextContent("running")
+    expect(screen.getByTestId("error-code")).toHaveTextContent("-")
+
+    act(() => {
+      capturedChangeHandler!({
+        kind: "status",
+        id: 370,
+        status: "pending_review",
+      })
+    })
+    expect(screen.getByTestId("status")).toHaveTextContent("ok")
+    expect(screen.getByTestId("error-code")).toHaveTextContent("-")
+
+    // A genuine runtime failure must remain err on pending_review.
+    dispatch({
+      type: "delegation_completed",
+      parent_connection_id: "p1",
+      parent_tool_use_id: "pt-1",
+      child_connection_id: "c1",
+      child_conversation_id: 370,
+      agent_type: "codex",
+      result: { kind: "err", error_code: "agent_error" },
+    } as unknown as EventEnvelope)
+    act(() => {
+      capturedChangeHandler!({
+        kind: "status",
+        id: 370,
+        status: "pending_review",
+      })
+    })
+    expect(screen.getByTestId("status")).toHaveTextContent("err")
+    expect(screen.getByTestId("error-code")).toHaveTextContent("agent_error")
   })
 })
