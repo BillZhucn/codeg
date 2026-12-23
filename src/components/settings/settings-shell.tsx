@@ -37,7 +37,7 @@ import { AppTitleBar } from "@/components/layout/app-title-bar"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer"
 
-interface SettingsNavItem {
+export interface SettingsNavItem {
   href: string
   labelKey:
     | "general"

@@ -106,6 +106,7 @@ import {
 import { HarnessLinkBootstrap } from "@/components/workspace/harness-link-bootstrap"
 import { ExtensionUiEvents } from "@/components/extensions/ui-events"
 import { CommandPaletteHost } from "@/components/extensions/command-palette"
+import { SettingsModalHost } from "@/components/settings/settings-modal-host"
 import { WorkspaceOpenFolderListener } from "@/components/workspace/workspace-open-folder-listener"
 import { WorkbenchRouteConversationSync } from "@/components/workspace/workbench-route-conversation-sync"
 import { PersonalAgentOpenBridge } from "@/components/personal-agent/open-bridge"
@@ -1667,6 +1668,7 @@ function WorkspaceLayoutInner({ children }: { children: React.ReactNode }) {
                                                 "Experimental: Extensions" is off. */}
                                             <ExtensionUiEvents />
                                             <CommandPaletteHost />
+                                            <SettingsModalHost />
                                             <FolderLayoutShell>
                                               {children}
                                             </FolderLayoutShell>

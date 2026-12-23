@@ -25,10 +25,12 @@ import { popClosedTab } from "@/lib/closed-tab-stack"
 import { isAssistantsPageCurrent } from "@/lib/assistants-page"
 import {
   assistantShortcutFromEvent,
+  isShortcutRecorderArmed,
   matchShortcutEvent,
   numberedTabIndexFromEvent,
   pickNumberedTabId,
 } from "@/lib/keyboard-shortcuts"
+import { closeSettingsModal, isSettingsModalOpen } from "@/lib/settings-modal"
 import {
   CLOSE_SHORTCUT_EVENT,
   closeShortcutOrigin,
@@ -211,6 +213,14 @@ export function WorkspaceChromeController() {
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
+      if (e.defaultPrevented || isShortcutRecorderArmed()) return
+      if (isSettingsModalOpen()) {
+        if (matchShortcutEvent(e, shortcuts.open_settings)) {
+          e.preventDefault()
+          closeSettingsModal()
+        }
+        return
+      }
       if (matchShortcutEvent(e, shortcuts.toggle_search)) {
         e.preventDefault()
         setSearchOpen((prev) => !prev)

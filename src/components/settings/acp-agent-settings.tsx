@@ -5363,7 +5363,15 @@ function ClaudePromptCacheFields({
   )
 }
 
-export function AcpAgentSettings() {
+export interface AcpAgentSettingsProps {
+  requestedAgentType?: AgentType | null
+  requestedAgentRequestId?: number
+}
+
+export function AcpAgentSettings({
+  requestedAgentType: requestedAgentTypeProp,
+  requestedAgentRequestId,
+}: AcpAgentSettingsProps = {}) {
   const ime = useImeGuard()
   const locale = useLocale()
   const t = useTranslations("AcpAgentSettings")
@@ -5561,8 +5569,18 @@ export function AcpAgentSettings() {
     [agents]
   )
   const requestedAgentType = useMemo(
-    () => searchParams.get("agent"),
-    [searchParams]
+    () =>
+      requestedAgentTypeProp !== undefined
+        ? requestedAgentTypeProp
+        : searchParams.get("agent"),
+    [requestedAgentTypeProp, searchParams]
+  )
+  const requestedAgentKey = useMemo(
+    () =>
+      requestedAgentType
+        ? `${requestedAgentRequestId ?? 0}:${requestedAgentType}`
+        : null,
+    [requestedAgentRequestId, requestedAgentType]
   )
 
   const refreshAgents = useCallback(async () => {
@@ -5755,7 +5773,7 @@ export function AcpAgentSettings() {
     if (sortedAgents.length === 0) {
       return
     }
-    if (handledSearchAgentRef.current === requestedAgentType) {
+    if (handledSearchAgentRef.current === requestedAgentKey) {
       return
     }
     const matched = sortedAgents.find(
@@ -5765,8 +5783,8 @@ export function AcpAgentSettings() {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- applies the `?agent=` URL request once per value (ref-guarded)
       setSelectedAgentType(matched.agent_type)
     }
-    handledSearchAgentRef.current = requestedAgentType
-  }, [requestedAgentType, sortedAgents])
+    handledSearchAgentRef.current = requestedAgentKey
+  }, [requestedAgentKey, requestedAgentType, sortedAgents])
 
   // Bring the selected agent into view when the selection changes, and again
   // when a reload returns the list: it is unmounted while agents load and

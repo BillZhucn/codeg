@@ -1,11 +1,30 @@
 "use client"
 
-import { useCallback } from "react"
+import { createContext, createElement, useCallback, useContext } from "react"
+import type { ReactNode } from "react"
 import { useRouter } from "next/navigation"
 
 /** Where the SpaceRing account is managed: its card heads Settings →
  *  System. */
 export const SRN_ACCOUNT_SETTINGS_HREF = "/settings/system"
+
+const SettingsNavigationContext = createContext<
+  ((href: string) => void) | null
+>(null)
+
+export function SettingsNavigationProvider({
+  onNavigate,
+  children,
+}: {
+  onNavigate: (href: string) => void
+  children: ReactNode
+}) {
+  return createElement(
+    SettingsNavigationContext.Provider,
+    { value: onNavigate },
+    children
+  )
+}
 
 function isWindowsRuntime(): boolean {
   if (typeof navigator === "undefined") return false
@@ -21,8 +40,13 @@ function isWindowsRuntime(): boolean {
  */
 export function useSettingsNavigate(): (href: string) => void {
   const router = useRouter()
+  const modalNavigate = useContext(SettingsNavigationContext)
   return useCallback(
     (href: string) => {
+      if (modalNavigate) {
+        modalNavigate(href)
+        return
+      }
       if (typeof window === "undefined") return
       const search = window.location.search
       const target = search ? `${href}${search}` : href
@@ -32,6 +56,6 @@ export function useSettingsNavigate(): (href: string) => void {
       }
       router.push(target)
     },
-    [router]
+    [modalNavigate, router]
   )
 }

@@ -45,6 +45,7 @@ import {
   matchShortcutEvent,
   setDynamicShortcuts,
 } from "@/lib/keyboard-shortcuts"
+import { isSettingsModalOpen } from "@/lib/settings-modal"
 import { cn } from "@/lib/utils"
 import { selectCommands, useExtensionsStore } from "@/stores/extensions-store"
 
@@ -221,7 +222,13 @@ function EnabledCommandPaletteHost() {
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.defaultPrevented || isShortcutRecorderArmed()) return
+      if (
+        event.defaultPrevented ||
+        isShortcutRecorderArmed() ||
+        isSettingsModalOpen()
+      ) {
+        return
+      }
       // A Ctrl chord belongs to a focused terminal (as in
       // WorkspaceChromeController); Cmd carries no shell meaning.
       if (

@@ -12,6 +12,11 @@ import {
   CLOSE_SHORTCUT_EVENT,
   type CloseShortcutPayload,
 } from "@/lib/menu-close-shortcut"
+import {
+  isSettingsModalOpen,
+  openSettingsModal,
+  resetSettingsModalForTests,
+} from "@/lib/settings-modal"
 
 import { WorkspaceChromeController } from "./workspace-chrome-controller"
 
@@ -370,5 +375,33 @@ describe("WorkspaceChromeController — ⌘W the page hears", () => {
     fireEvent(document, event)
     expect(spies.closeFileTab).not.toHaveBeenCalled()
     expect(event.defaultPrevented).toBe(false)
+  })
+})
+
+describe("WorkspaceChromeController — Settings modal open", () => {
+  afterEach(() => {
+    resetSettingsModalForTests()
+  })
+
+  it("closes the settings modal on open_settings and suppresses other shortcuts", () => {
+    openSettingsModal({ section: "appearance" })
+    render(<WorkspaceChromeController />)
+
+    const closeTabEvent = createEvent.keyDown(document, {
+      key: "w",
+      metaKey: true,
+    })
+    fireEvent(document, closeTabEvent)
+    expect(spies.closeTab).not.toHaveBeenCalled()
+    expect(closeTabEvent.defaultPrevented).toBe(false)
+    expect(isSettingsModalOpen()).toBe(true)
+
+    const settingsEvent = createEvent.keyDown(document, {
+      key: ",",
+      metaKey: true,
+    })
+    fireEvent(document, settingsEvent)
+    expect(settingsEvent.defaultPrevented).toBe(true)
+    expect(isSettingsModalOpen()).toBe(false)
   })
 })
