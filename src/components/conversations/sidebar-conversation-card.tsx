@@ -93,7 +93,10 @@ import { useIdentityAssistant } from "@/components/message/delegation-identity"
 import { BotAvatar } from "@/components/personal-agent/bot-avatar"
 import { useBranchChip, useResolvedTags } from "@/hooks/use-conversation-tags"
 import type { BlockingPromptKind } from "@/lib/blocking-prompts"
-import { useDetachAskConversation } from "./use-detach-ask-conversation"
+import {
+  useDetachAskConversation,
+  useDetachDelegatedConversation,
+} from "./use-detach-ask-conversation"
 import { useAttachAskConversation } from "./use-attach-ask-conversation"
 import { ExtensionSessionMenuItems } from "@/components/extensions/mounts/session-actions"
 
@@ -350,6 +353,7 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
   const tAsk = useTranslations("Folder.askConversations")
   const tCheck = useTranslations("Folder.checkConversations")
   const detachAsk = useDetachAskConversation()
+  const detachDelegate = useDetachDelegatedConversation()
   const attachAsk = useAttachAskConversation()
   const openAskTab = useOptionalWorkspaceActions()?.openAskTab ?? null
   const timeLabelClassName = cn(
@@ -381,6 +385,7 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
   // its messages, under the conversation it checks.
   const isAsk = conversation.kind === "ask"
   const isCheck = conversation.kind === "check"
+  const isDelegate = conversation.kind === "delegate"
   const branch = useBranchChip(isSubsession ? null : conversation.git_branch)
 
   const handleClick = useCallback(() => {
@@ -1025,6 +1030,12 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                   {tAsk("convertToRegular")}
                 </ContextMenuItem>
               </>
+            )}
+            {isDelegate && (
+              <ContextMenuItem onSelect={() => detachDelegate(conversation.id)}>
+                <Unlink className="h-4 w-4" />
+                {tAsk("convertToRegular")}
+              </ContextMenuItem>
             )}
             {!isSubsession &&
               (conversation.kind === "regular" ||

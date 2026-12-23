@@ -43,6 +43,7 @@ import {
   useDelegationCardModel,
   type DelegationCardSource,
 } from "@/hooks/use-delegation-card-model"
+import { useOpenConversationTab } from "@/hooks/use-open-conversation-tab"
 import type { AdaptedToolCallPart } from "@/lib/adapters/ai-elements-adapter"
 import { blockingPrompts } from "@/lib/blocking-prompts"
 import { formatElapsedLabel } from "@/lib/format-elapsed"
@@ -358,6 +359,7 @@ function BoundDelegationRunRow({
   onNavigate: () => void
 }) {
   const viewerHost = useSessionViewerHost()
+  const { canOpenTab, openConversationById } = useOpenConversationTab()
   const source = useMemo<DelegationCardSource>(
     () => ({
       parentToolUseId: binding.parentToolUseId,
@@ -384,14 +386,16 @@ function BoundDelegationRunRow({
       </span>
     </>
   )
-  // The viewer lives on the transcript (`SessionViewerHost`), so it outlasts
-  // this row — which goes as soon as the list closes.
-  return viewerHost && childConversationId != null ? (
+  return (canOpenTab || viewerHost != null) && childConversationId != null ? (
     <button
       type="button"
       onClick={() => {
         onNavigate()
-        viewerHost.open({ kind: "delegation", source })
+        if (canOpenTab) {
+          void openConversationById(childConversationId)
+          return
+        }
+        viewerHost?.open({ kind: "delegation", source })
       }}
       className={cn(
         RUN_ROW_BOX,

@@ -131,6 +131,10 @@ export type ParsedMeta = {
   /** The owner's assistant it ran as (its uid); with it, `assistantId` is
    *  that assistant's row, not a collaboration settings' assistant. */
   botUid: string | null
+  /** True when the historical snapshot came from a detached delegation
+   *  record, so subsequent standalone conversation events never mutate
+   *  the former parent's card. */
+  detached?: boolean
 }
 
 /**
@@ -186,6 +190,7 @@ export function parseDelegationMeta(
     assistantId: coerceAssistantId(obj["assistant_id"]),
     assistantName: coerceAssistantName(obj["assistant_name"]),
     botUid: coerceBotUid(obj["bot_uid"]),
+    ...(obj["detached"] === true ? { detached: true } : {}),
   }
 }
 
@@ -1760,6 +1765,9 @@ export function resolveDelegationStatus({
   errorText,
   childAwaitingUser,
   ended = null,
+  childLiveStatus = null,
+  childLiveStatusSeq = null,
+  childSawRunning = false,
 }: {
   binding: DelegationBinding | undefined
   parsedMeta: ParsedMeta | null
@@ -1771,7 +1779,59 @@ export function resolveDelegationStatus({
   /** How the task ended, as a `get_delegation_status` check made after the
    *  call reported it (`taskEnding`). */
   ended?: { status: "ok" | "err" } | null
+  /** Live child conversation DB status observed via `conversation://changed`
+   *  or `listDelegatedConversations`. */
+  childLiveStatus?: string | null
+  /** Monotonic sequence stamp of `childLiveStatus`, compared against
+   *  `binding.settledAtSeq` so a pre-existing `in_progress` entry cannot
+   *  briefly mask a fresh cancel event. */
+  childLiveStatusSeq?: number | null
+  /** Whether this card itself observed the child enter `in_progress` while
+   *  showing a metadata-only `failed` snapshot (no live binding), allowing a
+   *  subsequent `pending_review`/`completed` status to settle as `ok` without
+   *  letting an earlier turn's running history mask a fresh failure. */
+  childSawRunning?: boolean
 }): DelegationCardStatus {
+  const isCanceledErrCode = (code: string | null | undefined) =>
+    code === "canceled" || code === "cancelled"
+  const isDetached =
+    Boolean(binding?.detached) ||
+    Boolean(parsedMeta?.detached) ||
+    (binding
+      ? binding.status === "err" && binding.errorCode === "detached"
+      : parsedMeta?.status === "err" && parsedMeta.errorCode === "detached")
+  if (childLiveStatus != null && !isDetached) {
+    const isCanceledErr = binding
+      ? binding.status === "err" && isCanceledErrCode(binding.errorCode)
+      : parsedMeta?.status === "err" && isCanceledErrCode(parsedMeta.errorCode)
+    const isGenuineFailure = binding
+      ? binding.status === "err" && !isCanceledErrCode(binding.errorCode)
+      : parsedMeta?.status === "err" && !isCanceledErrCode(parsedMeta.errorCode)
+    const isFinishedDbStatus =
+      childLiveStatus === "pending_review" || childLiveStatus === "completed"
+    const isNewerThanSettle =
+      !binding ||
+      binding.settledAtSeq == null ||
+      (childLiveStatusSeq ?? 0) > binding.settledAtSeq
+    const finishedOverStaleCancel = isFinishedDbStatus && isCanceledErr
+    const continuedPastFailure = !binding && childSawRunning
+    // A child turn that ends with `end_turn` + `last_turn_error` still writes
+    // DB status `pending_review`; preserve the real failure outcome unless the
+    // child subsequently ran again (`in_progress`).
+    if (isFinishedDbStatus && isGenuineFailure && !continuedPastFailure) {
+      // Fall through to the binding / persisted meta error outcome.
+    } else if (isNewerThanSettle || finishedOverStaleCancel) {
+      if (childLiveStatus === "in_progress") {
+        return childAwaitingUser ? "waiting" : "running"
+      }
+      if (isFinishedDbStatus) {
+        return "ok"
+      }
+      if (childLiveStatus === "cancelled") {
+        return "err"
+      }
+    }
+  }
   // A child awaiting a decision is blocked until the user acts; surface it
   // over the plain running state so the card cues opening "查看会话".
   if (childAwaitingUser) return "waiting"

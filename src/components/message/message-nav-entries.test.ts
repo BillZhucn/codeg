@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import type { DelegationCardSource } from "@/hooks/use-delegation-card-model"
+import type { SessionSubAgentItem } from "@/lib/session-subagents"
 import type { FileChangeStat } from "@/lib/session-files"
 import type { MessageTurn } from "@/lib/types"
 import {
@@ -54,8 +54,10 @@ function edits(
   }
 }
 
-const DELEGATION_META = {
-  "codeg.delegation": { status: "completed", child_conversation_id: 7 },
+const AGY_WF_META = {
+  antigravityWorkflowAgents: [
+    { childSessionId: "wf-child-1", role: "Worker 1", subagentType: "self" },
+  ],
 }
 
 /** An assistant turn of the outline: tool calls kept, results dropped. */
@@ -69,16 +71,34 @@ function delegations(
     blocks: calls.map((call) => ({
       type: "tool_use" as const,
       tool_use_id: call.id,
-      tool_name: call.name ?? "mcp__codeg-mcp__delegate_to_agent",
-      input_preview: JSON.stringify({ agent_type: "codex", task: call.id }),
+      tool_name: call.name ?? "Agent",
+      input_preview: JSON.stringify({
+        subagent_type: "Explore",
+        description: call.id,
+      }),
       meta: call.meta ?? null,
     })),
     timestamp: "2026-10-01T08:00:01Z",
   }
 }
 
-function loaded(id: string): DelegationCardSource {
-  return { parentToolUseId: id, input: null, state: "output-available" }
+function loaded(
+  id: string,
+  over: Partial<Extract<SessionSubAgentItem, { kind: "agentSession" }>> = {}
+): SessionSubAgentItem {
+  return {
+    kind: "agentSession",
+    key: `${id}:session:${id}`,
+    parentToolUseId: id,
+    agentType: "antigravity",
+    sessionId: id,
+    subagentType: "self",
+    description: id,
+    prompt: null,
+    status: "completed",
+    live: false,
+    ...over,
+  }
 }
 
 function reply(id: string): MessageTurn {
@@ -248,19 +268,26 @@ describe("buildMessageNavEntries", () => {
     expect(entries[1].subAgents).toEqual([])
   })
 
-  it("lists the sub-agents history above the window shows ran", () => {
+  it("lists the native sub-agents history above the window shows ran", () => {
     const entries = buildMessageNavEntries({
       earlierTurns: [
         user("turn-0", "first"),
         delegations("turn-1", [
-          { id: "ran", meta: DELEGATION_META },
-          // Refused before it started: no snapshot of a run.
-          { id: "refused" },
-          // Its result, which says whether it was refused, isn't outlined.
+          { id: "ran", name: "run_workflow", meta: AGY_WF_META },
+          // Codeg delegation calls are excluded from sub-agents.
+          {
+            id: "delegated",
+            name: "mcp__codeg-mcp__delegate_to_agent",
+            meta: {
+              "codeg.delegation": {
+                status: "completed",
+                child_conversation_id: 7,
+              },
+            },
+          },
           {
             id: "resumed",
             name: "mcp__codeg-mcp__resume_delegation",
-            meta: DELEGATION_META,
           },
         ]),
       ],
@@ -270,75 +297,27 @@ describe("buildMessageNavEntries", () => {
     })
     expect(entries[0].subAgents).toEqual([
       {
+        kind: "agentSession",
+        key: "ran:wf:wf-child-1",
         parentToolUseId: "ran",
-        input: JSON.stringify({ agent_type: "codex", task: "ran" }),
-        output: null,
-        errorText: null,
-        state: "output-available",
-        meta: DELEGATION_META,
+        agentType: "antigravity",
+        sessionId: "wf-child-1",
+        subagentType: "self",
+        description: "Worker 1",
+        prompt: "ran",
+        status: "completed",
+        live: false,
       },
     ])
   })
 
-  it("lists an OpenCode code-mode delegation history above the window ran", () => {
-    // OpenCode 2.x runs MCP calls inside its `execute` tool: the block keeps
-    // that name and carries the real call in its `code` source.
-    const input = JSON.stringify({
-      code: 'await tools["codeg-mcp"].delegate_to_agent({ agent_type: "codex", task: `t` })',
-    })
+  it("collects a round's native sub-agents across the window start", () => {
     const entries = buildMessageNavEntries({
       earlierTurns: [
         user("turn-0", "first"),
-        {
-          id: "turn-1",
-          role: "assistant",
-          blocks: [
-            {
-              type: "tool_use",
-              tool_use_id: "exec-ran",
-              tool_name: "execute",
-              input_preview: input,
-              meta: DELEGATION_META,
-            },
-            // Any other script is no delegation, whatever meta it carries.
-            {
-              type: "tool_use",
-              tool_use_id: "exec-other",
-              tool_name: "execute",
-              input_preview: JSON.stringify({ code: "return 1 + 1" }),
-              meta: DELEGATION_META,
-            },
-            // Nor is another tool's `code` argument shaped like the call.
-            {
-              type: "tool_use",
-              tool_use_id: "browser-1",
-              tool_name: "mcp__playwright__browser_run_code",
-              input_preview: input,
-              meta: DELEGATION_META,
-            },
-          ],
-          timestamp: "2026-10-01T08:00:01Z",
-        },
-      ],
-      earlierUserCount: 1,
-      loadedTurns: [],
-      threadIndexByTurnId: new Map(),
-    })
-    expect(entries[0].subAgents.map((s) => s.parentToolUseId)).toEqual([
-      "exec-ran",
-    ])
-    const firstSubAgent = entries[0].subAgents[0]
-    if (!firstSubAgent || "kind" in firstSubAgent) {
-      throw new Error("Expected delegation subagent card source")
-    }
-    expect(firstSubAgent.input).toBe(input)
-  })
-
-  it("collects a round's sub-agents across the window start", () => {
-    const entries = buildMessageNavEntries({
-      earlierTurns: [
-        user("turn-0", "first"),
-        delegations("turn-1", [{ id: "above", meta: DELEGATION_META }]),
+        delegations("turn-1", [
+          { id: "above", name: "run_workflow", meta: AGY_WF_META },
+        ]),
       ],
       earlierUserCount: 1,
       loadedTurns: [reply("turn-2"), user("turn-3", "next")],
@@ -363,7 +342,9 @@ describe("buildMessageNavEntries across the window start", () => {
     const entries = buildMessageNavEntries({
       earlierTurns: [
         user("turn-0", "first"),
-        delegations("turn-1", [{ id: "above", meta: DELEGATION_META }]),
+        delegations("turn-1", [
+          { id: "above", name: "run_workflow", meta: AGY_WF_META },
+        ]),
       ],
       earlierUserCount: 1,
       loadedTurns: [
@@ -390,23 +371,12 @@ describe("buildMessageNavEntries across the window start", () => {
     ])
   })
 
-  // The resume re-binds the child to the call above the window, whose row
-  // tracks the resumed run — as it does when the whole round is loaded.
-  it("lists a sub-agent resumed across the window start once", () => {
+  it("deduplicates the same native agentSession across the window boundary", () => {
     const entries = buildMessageNavEntries({
       earlierTurns: [
         user("turn-0", "first"),
         delegations("turn-1", [
-          {
-            id: "started",
-            meta: {
-              "codeg.delegation": {
-                status: "running",
-                child_conversation_id: 7,
-                task_id: "task-1",
-              },
-            },
-          },
+          { id: "started", name: "run_workflow", meta: AGY_WF_META },
         ]),
       ],
       earlierUserCount: 1,
@@ -415,14 +385,14 @@ describe("buildMessageNavEntries across the window start", () => {
       loadedSubAgents: {
         byUserTurnId: new Map(),
         leading: [
-          { ...loaded("resumed"), taskIdHint: "task-1" },
-          { ...loaded("other-resume"), taskIdHint: "task-2" },
+          loaded("loaded-dup", { sessionId: "wf-child-1" }),
+          loaded("other-child", { sessionId: "wf-child-2" }),
         ],
       },
     })
     expect(entries[0].subAgents.map((s) => s.parentToolUseId)).toEqual([
-      "started",
-      "other-resume",
+      "loaded-dup",
+      "other-child",
     ])
   })
 })
@@ -478,7 +448,7 @@ describe("buildMessageNavEntries across rebuilds", () => {
   it("builds a message's entry anew once its sub-agents change", () => {
     const turns = [first, edit, second]
     const tu1 = loaded("tu-1")
-    const listed = (sources: DelegationCardSource[]) => ({
+    const listed = (sources: SessionSubAgentItem[]) => ({
       byUserTurnId: new Map([["turn-0", sources]]),
       leading: [],
     })

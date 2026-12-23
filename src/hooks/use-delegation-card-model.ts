@@ -14,7 +14,7 @@
  * decision (so the card can badge "waiting").
  */
 
-import { useCallback, useMemo, useSyncExternalStore } from "react"
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react"
 
 import { type AgentType } from "@/lib/types"
 import type { ToolCallState } from "@/lib/adapters/ai-elements-adapter"
@@ -35,6 +35,7 @@ import {
   type ParsedToolOutput,
 } from "@/lib/delegation-card"
 import { taskEnding, type StatusReport } from "@/lib/delegation-status"
+import { useChildConversationLiveStatus } from "@/stores/delegated-conversation-status-store"
 
 /** The raw inputs a `delegate_to_agent` tool call carries — what the
  *  delegation row reads off its call, and the shape `SubAgentOverlay`
@@ -223,7 +224,11 @@ export function useDelegationCardModel(
   const childLive = useDelegationChildLive(childConnectionId)
   // Parked on ANY decision — a permission, a question, a plan approval — as
   // the backend's `blocked_on` and the `get_delegation_status` row count it.
-  const childAwaitingUser = blockingPrompts(childLive) != null
+  // Never badge a detached historical card from subsequent standalone prompts.
+  const isDetachedCard = Boolean(binding?.detached || parsedMeta?.detached)
+  const childAwaitingUser = isDetachedCard
+    ? false
+    : blockingPrompts(childLive) != null
 
   // The assistant the task runs as: the live binding → the call's own
   // `assistant_id` → the broker report → the historical meta. Its name comes
@@ -262,6 +267,41 @@ export function useDelegationCardModel(
     () => ({ agentType, assistantId, assistantName, botUid }),
     [agentType, assistantId, assistantName, botUid]
   )
+  const childLiveEntry = useChildConversationLiveStatus(childConversationId)
+  // Ignore live DB status once the store knows this conversation was detached
+  // into a standalone non-delegate root row, so later turns never flip the
+  // former parent's historical card back to running.
+  const effectiveChildLiveEntry =
+    isDetachedCard ||
+    (childLiveEntry?.summary &&
+      childLiveEntry.summary.kind !== "delegate" &&
+      childLiveEntry.summary.parent_id == null)
+      ? null
+      : childLiveEntry
+  // Remember continuation only when THIS metadata-only failed card actually
+  // observes the child in `in_progress` (and clear it on `cancelled`), so a
+  // prior turn's historical `in_progress` observed before mounting cannot mask
+  // a genuine persisted failure when the child DB row is `pending_review`.
+  const failedMetaKey =
+    !binding && parsedMeta?.status === "err"
+      ? `${childConversationId ?? ""}:${parsedMeta.taskId ?? ""}:${parsedMeta.errorCode ?? ""}`
+      : null
+  const [continuedMetaKey, setContinuedMetaKey] = useState<string | null>(null)
+  if (failedMetaKey != null) {
+    if (
+      effectiveChildLiveEntry?.status === "in_progress" &&
+      continuedMetaKey !== failedMetaKey
+    ) {
+      setContinuedMetaKey(failedMetaKey)
+    } else if (
+      effectiveChildLiveEntry?.status === "cancelled" &&
+      continuedMetaKey === failedMetaKey
+    ) {
+      setContinuedMetaKey(null)
+    }
+  }
+  const childContinuedAfterFailure =
+    failedMetaKey != null && continuedMetaKey === failedMetaKey
   const ended = useMemo(() => taskEnding(laterReport), [laterReport])
   const status = resolveDelegationStatus({
     binding,
@@ -271,16 +311,21 @@ export function useDelegationCardModel(
     errorText,
     childAwaitingUser,
     ended,
+    childLiveStatus: effectiveChildLiveEntry?.status ?? null,
+    childLiveStatusSeq: effectiveChildLiveEntry?.seq ?? null,
+    childSawRunning: childContinuedAfterFailure,
   })
   // The report is the only source for a call refused before any delegation
   // started (`assistant_not_found`, the companion's local refusals): no
   // binding, no meta.
   const errorCode =
-    binding?.errorCode ??
-    parsedMeta?.errorCode ??
-    toolOutput?.errorCode ??
-    ended?.errorCode ??
-    undefined
+    status === "err"
+      ? (binding?.errorCode ??
+        parsedMeta?.errorCode ??
+        toolOutput?.errorCode ??
+        ended?.errorCode ??
+        undefined)
+      : undefined
 
   const optionSummary = useMemo(() => {
     const applied = toolOutput?.appliedOptions

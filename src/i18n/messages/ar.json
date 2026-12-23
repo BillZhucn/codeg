@@ -2684,6 +2684,10 @@
       "untitled": "تحقق",
       "drawerDescription": "عمليات تحقق الوكيل الشخصي من رسائل هذه المحادثة"
     },
+    "delegatedConversations": {
+      "title": "الجلسات المفوّضة",
+      "untitled": "جلسة مفوّضة"
+    },
     "conversationCard": {
       "untitledConversation": "محادثة بدون عنوان",
       "newConversation": "محادثة جديدة",

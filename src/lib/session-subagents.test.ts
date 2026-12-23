@@ -3,16 +3,13 @@ import type { AdaptedContentPart } from "@/lib/adapters/ai-elements-adapter"
 import { COLLAB_OP_KEY } from "@/lib/collab-tool"
 import { indexOutlineSubAgents } from "@/components/message/message-nav-entries"
 import {
-  dedupeDbChildSubAgents,
   extractOutlineTurnSubAgents,
   extractPartsSubAgents,
   extractTranscriptSwarmEntries,
-  isDelegationSubAgent,
-  mergeConversationSubAgents,
   mergeTranscriptSwarmSummaries,
   sameSubAgentItem,
 } from "./session-subagents"
-import type { DbConversationSummary, MessageTurn } from "@/lib/types"
+import type { MessageTurn } from "@/lib/types"
 
 const CODEX_UUID = "019f07aa-f57b-72a1-9980-4e3a2c11bb44"
 const AGY_WF_1 = "fe58ede7-3446-417b-af22-8a80919b2797"
@@ -119,8 +116,8 @@ describe("extractPartsSubAgents", () => {
     const items = extractPartsSubAgents(parts, "codex")
     expect(items).toHaveLength(1)
     const [only] = items
-    expect(!isDelegationSubAgent(only) && only.kind).toBe("agentSession")
-    if (!isDelegationSubAgent(only) && only.kind === "agentSession") {
+    expect(only?.kind).toBe("agentSession")
+    if (only?.kind === "agentSession") {
       expect(only.sessionId).toBe(CODEX_UUID)
       expect(only.subagentType).toBe("explorer")
       expect(only.description).toBe("Inspect auth module")
@@ -149,8 +146,8 @@ describe("extractPartsSubAgents", () => {
     const items = extractPartsSubAgents(parts, "codex")
     expect(items).toHaveLength(1)
     const [only] = items
-    expect(!isDelegationSubAgent(only) && only.kind).toBe("agentSession")
-    if (!isDelegationSubAgent(only) && only.kind === "agentSession") {
+    expect(only?.kind).toBe("agentSession")
+    if (only?.kind === "agentSession") {
       expect(only.subagentType).toBe("worker")
       expect(only.description).toBe("#019f07aa")
       expect(only.prompt).toBeNull()
@@ -173,8 +170,8 @@ describe("extractPartsSubAgents", () => {
     const items = extractPartsSubAgents([part], "claude_code")
     expect(items).toHaveLength(1)
     const [item] = items
-    expect(!isDelegationSubAgent(item) && item.kind).toBe("inlineAgent")
-    if (!isDelegationSubAgent(item) && item.kind === "inlineAgent") {
+    expect(item?.kind).toBe("inlineAgent")
+    if (item?.kind === "inlineAgent") {
       expect(item.agentType).toBe("claude_code")
       expect(item.subagentType).toBe("Explore")
       expect(item.description).toBe("Audit parser modules")
@@ -193,8 +190,26 @@ describe("extractPartsSubAgents", () => {
     }
   })
 
-  it("extracts resume_delegation calls by taskIdHint", () => {
+  it("excludes codeg-mcp delegate_to_agent, code-mode delegation, and resume_delegation calls", () => {
     const parts: AdaptedContentPart[] = [
+      {
+        type: "tool-call",
+        toolCallId: "del-1",
+        toolName: "mcp__codeg-mcp__delegate_to_agent",
+        input: JSON.stringify({ agent_type: "codex", task: "audit" }),
+        state: "output-available",
+        output: JSON.stringify({ task_id: "t-1", status: "running" }),
+      },
+      {
+        type: "tool-call",
+        toolCallId: "exec-1",
+        toolName: "execute",
+        input: JSON.stringify({
+          code: 'await tools["codeg-mcp"].delegate_to_agent({ agent_type: "codex", task: "audit" })',
+        }),
+        state: "output-available",
+        output: null,
+      },
       {
         type: "tool-call",
         toolCallId: "res-1",
@@ -204,11 +219,7 @@ describe("extractPartsSubAgents", () => {
         output: "Resumed",
       },
     ]
-    const items = extractPartsSubAgents(parts, "claude_code")
-    expect(items).toHaveLength(1)
-    expect(isDelegationSubAgent(items[0]!) && items[0]!.taskIdHint).toBe(
-      "task-abc"
-    )
+    expect(extractPartsSubAgents(parts, "claude_code")).toEqual([])
   })
 
   it("extracts Claude Agent stamped with single and multiple codexExternalSessions", () => {
@@ -413,12 +424,8 @@ describe("extractOutlineTurnSubAgents", () => {
 
     const items = extractOutlineTurnSubAgents(turn, "claude_code")
     expect(items).toHaveLength(2)
-    expect(!isDelegationSubAgent(items[0]!) && items[0]!.kind).toBe(
-      "inlineAgent"
-    )
-    expect(!isDelegationSubAgent(items[1]!) && items[1]!.kind).toBe(
-      "agentSession"
-    )
+    expect(items[0]?.kind).toBe("inlineAgent")
+    expect(items[1]?.kind).toBe("agentSession")
 
     const userTurn: MessageTurn = {
       id: "user-outline-0",
@@ -446,11 +453,34 @@ describe("extractOutlineTurnSubAgents", () => {
     )
     expect(indexed).toHaveLength(2)
     const inline = indexed[0]!
-    expect(!isDelegationSubAgent(inline) && inline.kind).toBe("inlineAgent")
-    if (!isDelegationSubAgent(inline) && inline.kind === "inlineAgent") {
+    expect(inline.kind).toBe("inlineAgent")
+    if (inline.kind === "inlineAgent") {
       expect(inline.turnId).toBe("user-outline-0")
       expect(inline.turnIndex).toBe(2)
     }
+  })
+
+  it("excludes delegation blocks from outline sub-agent extraction", () => {
+    const turn: MessageTurn = {
+      id: "turn-outline-delegation",
+      role: "assistant",
+      timestamp: "2026-12-01T00:00:00Z",
+      blocks: [
+        {
+          type: "tool_use",
+          tool_use_id: "tu-del",
+          tool_name: "mcp__codeg-mcp__delegate_to_agent",
+          input_preview: JSON.stringify({ agent_type: "codex", task: "x" }),
+          meta: {
+            "codeg.delegation": {
+              status: "completed",
+              child_conversation_id: 7,
+            },
+          },
+        },
+      ],
+    }
+    expect(extractOutlineTurnSubAgents(turn, "claude_code")).toEqual([])
   })
 
   it("extracts stamped codexExternalSession entries on outline Agent and shell blocks", () => {
@@ -531,70 +561,6 @@ describe("extractOutlineTurnSubAgents", () => {
       subagentType: "codex:exec",
       description: "Outline run_command",
     })
-  })
-})
-
-describe("dedupeDbChildSubAgents", () => {
-  function makeChild(
-    over: Partial<DbConversationSummary> & { id: number }
-  ): DbConversationSummary {
-    return {
-      folder_id: 1,
-      title: `Child ${over.id}`,
-      title_locked: false,
-      agent_type: "antigravity",
-      status: "completed",
-      kind: "regular",
-      model: null,
-      git_branch: null,
-      external_id: null,
-      message_count: 2,
-      child_count: 0,
-      created_at: "2026-12-12T00:00:00Z",
-      updated_at: "2026-12-12T00:00:00Z",
-      pinned_at: null,
-      parent_id: 159,
-      ...over,
-    }
-  }
-
-  it("keeps unrepresented regular/delegate DB children and drops duplicates and ask/check rows", () => {
-    const transcript = mergeConversationSubAgents([
-      {
-        parentToolUseId: "del-1",
-        input: null,
-        state: "output-available",
-        meta: { "codeg.delegation": { child_conversation_id: 201 } },
-      },
-      {
-        kind: "agentSession",
-        key: `wf-1:wf:${AGY_WF_1}`,
-        parentToolUseId: "wf-1",
-        agentType: "antigravity",
-        sessionId: AGY_WF_1,
-        subagentType: "self",
-        description: "Translate day0_intro",
-        prompt: null,
-        status: "completed",
-        live: false,
-      },
-    ])
-
-    const dbRows: DbConversationSummary[] = [
-      makeChild({ id: 201, kind: "delegate" }),
-      makeChild({ id: 160, kind: "regular", external_id: AGY_WF_1 }),
-      makeChild({
-        id: 161,
-        kind: "regular",
-        external_id: AGY_WF_2,
-        title: "Translate day1_morning",
-      }),
-      makeChild({ id: 300, kind: "ask" }),
-      makeChild({ id: 301, kind: "check" }),
-    ]
-
-    const remaining = dedupeDbChildSubAgents(transcript, dbRows)
-    expect(remaining.map((row) => row.id)).toEqual([161])
   })
 })
 

@@ -1,8 +1,13 @@
 "use client"
 
 import { useEffect, useState } from "react"
-import { listAskConversations, listCheckConversations } from "@/lib/api"
+import {
+  listAskConversations,
+  listCheckConversations,
+  listDelegatedConversations,
+} from "@/lib/api"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
+import { useDelegatedConversationStatusStore } from "@/stores/delegated-conversation-status-store"
 import {
   CONVERSATION_CHANGED_EVENT,
   type ConversationChange,
@@ -10,13 +15,15 @@ import {
 } from "@/lib/types"
 
 /** The kinds of conversation a conversation lists as its own in Session
- *  Details: its asks, and the personal agent's checks of its messages. */
-export type LinkedConversationKind = "ask" | "check"
+ *  Details: its delegated sessions, its asks, and the personal agent's checks
+ *  of its messages. */
+export type LinkedConversationKind = "ask" | "check" | "delegate"
 
 function listOf(
   kind: LinkedConversationKind,
   parentId: number
 ): Promise<DbConversationSummary[]> {
+  if (kind === "delegate") return listDelegatedConversations(parentId)
   return kind === "check"
     ? listCheckConversations(parentId)
     : listAskConversations(parentId)
@@ -102,7 +109,15 @@ export function useCheckConversations(
   return useLinkedConversations(parentId, "check")
 }
 
-/** `parentId`'s asks or its checks, by `kind` (see
+/** The delegated conversations of `parentId`, kept live the way
+ *  {@link useAskConversations} keeps its asks. */
+export function useDelegatedConversations(
+  parentId: number | null
+): readonly DbConversationSummary[] | null {
+  return useLinkedConversations(parentId, "delegate")
+}
+
+/** `parentId`'s delegates, asks, or checks, by `kind` (see
  *  {@link useAskConversations}). */
 export function useLinkedConversations(
   parentId: number | null,
@@ -127,6 +142,11 @@ export function useLinkedConversations(
             rows = applyAskConversationChange(rows, parentId, change, kind)
           }
           early = null
+          if (kind === "delegate") {
+            useDelegatedConversationStatusStore
+              .getState()
+              .observeSummaries(rows)
+          }
           setLoaded({ parentId, kind, rows })
         })
         .catch((error: unknown) => {
@@ -149,6 +169,21 @@ export function useLinkedConversations(
           if (early) {
             early.push(change)
             return
+          }
+          if (kind === "delegate") {
+            const statusStore = useDelegatedConversationStatusStore.getState()
+            if (change.kind === "upsert") {
+              if (
+                change.summary.kind === "delegate" &&
+                change.summary.parent_id === parentId
+              ) {
+                statusStore.observeSummary(change.summary)
+              }
+            } else if (change.kind === "status") {
+              statusStore.observeStatus(change.id, change.status)
+            } else {
+              statusStore.observeDeleted(change.id)
+            }
           }
           setLoaded((prev) => {
             if (prev?.parentId !== parentId || prev.kind !== kind) return prev

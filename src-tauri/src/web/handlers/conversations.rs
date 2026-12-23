@@ -428,6 +428,18 @@ pub async fn list_check_conversations(
     Ok(Json(rows))
 }
 
+pub async fn list_delegated_conversations(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<ListAskConversationsParams>,
+) -> Result<Json<Vec<DbConversationSummary>>, AppCommandError> {
+    let rows = conv_commands::list_delegated_conversations_core(
+        &state.db.conn,
+        params.parent_conversation_id,
+    )
+    .await?;
+    Ok(Json(rows))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DetachAskConversationParams {
@@ -441,6 +453,20 @@ pub async fn detach_ask_conversation(
     conv_commands::detach_ask_conversation_core(
         &state.emitter,
         &state.db.conn,
+        params.conversation_id,
+    )
+    .await?;
+    Ok(Json(()))
+}
+
+pub async fn detach_delegated_conversation(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(params): Json<DetachAskConversationParams>,
+) -> Result<Json<()>, AppCommandError> {
+    conv_commands::detach_delegated_conversation_core(
+        &state.emitter,
+        &state.db.conn,
+        Some(state.delegation_broker.as_ref()),
         params.conversation_id,
     )
     .await?;

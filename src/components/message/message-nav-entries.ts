@@ -1,5 +1,4 @@
 import type { MessageNavEntry } from "@/components/message/conversation-message-nav"
-import { parseDelegationMeta } from "@/lib/delegation-card"
 import { normalizeSlashPath } from "@/lib/file-path-display"
 import {
   extractSessionFilesGrouped,
@@ -8,7 +7,6 @@ import {
 import {
   EMPTY_SUB_AGENT_ITEMS,
   extractOutlineTurnSubAgents,
-  isDelegationSubAgent,
   subAgentItemKey,
   type SessionSubAgentItem,
 } from "@/lib/session-subagents"
@@ -183,7 +181,7 @@ function indexOutline(
     const userTurnId = current
     const userTurnIndex = currentTurnIndex
     const items = rawItems.map((item) =>
-      !isDelegationSubAgent(item) && item.kind === "inlineAgent"
+      item.kind === "inlineAgent"
         ? { ...item, turnId: userTurnId, turnIndex: userTurnIndex }
         : item
     )
@@ -298,29 +296,17 @@ function joinRoundSubAgents(
   if (above.length === 0) return below
   if (below.length === 0) return above
   const belowKeys = new Set(below.map(subAgentItemKey))
-  const belowCalls = new Set(below.map((item) => item.parentToolUseId))
   const belowSessions = new Set(
     below.flatMap((item) =>
-      !isDelegationSubAgent(item) && item.kind === "agentSession"
+      item.kind === "agentSession"
         ? [`${item.agentType}:${item.sessionId}`]
         : []
     )
   )
-  const startedTasks = new Set<string>()
-  for (const item of above) {
-    if (isDelegationSubAgent(item)) {
-      const taskId = parseDelegationMeta(item.meta)?.taskId
-      if (taskId) startedTasks.add(taskId)
-    }
-  }
   return [
     ...above.filter((item) => {
       if (belowKeys.has(subAgentItemKey(item))) return false
-      if (isDelegationSubAgent(item) && belowCalls.has(item.parentToolUseId)) {
-        return false
-      }
       if (
-        !isDelegationSubAgent(item) &&
         item.kind === "agentSession" &&
         belowSessions.has(`${item.agentType}:${item.sessionId}`)
       ) {
@@ -328,12 +314,7 @@ function joinRoundSubAgents(
       }
       return true
     }),
-    ...below.filter(
-      (item) =>
-        !isDelegationSubAgent(item) ||
-        item.taskIdHint == null ||
-        !startedTasks.has(item.taskIdHint)
-    ),
+    ...below,
   ]
 }
 

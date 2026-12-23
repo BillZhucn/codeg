@@ -1175,3 +1175,377 @@ describe("per-call session option overrides on delegation cards", () => {
     })
   })
 })
+
+describe("resolveDelegationStatus live child DB reconciliation", () => {
+  const canceledBinding = {
+    parentConnectionId: "p1",
+    parentToolUseId: "pt-1",
+    childConnectionId: "c1",
+    childConversationId: 370,
+    agentType: "codex" as const,
+    status: "err" as const,
+    errorCode: "canceled",
+    settledAtSeq: 10,
+    task: "Analyze upstream",
+    taskId: "t-1",
+    assistantId: null,
+    assistantName: null,
+    botUid: null,
+  }
+
+  it("overrides a stale canceled binding when live child status advances", () => {
+    expect(
+      resolveDelegationStatus({
+        binding: canceledBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 11,
+      })
+    ).toBe("running")
+    expect(
+      resolveDelegationStatus({
+        binding: canceledBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: true,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 11,
+      })
+    ).toBe("waiting")
+    expect(
+      resolveDelegationStatus({
+        binding: canceledBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "pending_review",
+        childLiveStatusSeq: 5,
+      })
+    ).toBe("ok")
+    expect(
+      resolveDelegationStatus({
+        binding: canceledBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "completed",
+        childLiveStatusSeq: 5,
+      })
+    ).toBe("ok")
+  })
+
+  it("keeps a fresh cancel when an older in_progress snapshot is still cached", () => {
+    expect(
+      resolveDelegationStatus({
+        binding: canceledBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 9,
+      })
+    ).toBe("err")
+  })
+
+  it("preserves genuine failure outcomes over child pending_review/completed status", () => {
+    const failedBinding = {
+      ...canceledBinding,
+      errorCode: "agent_error",
+    }
+    expect(
+      resolveDelegationStatus({
+        binding: failedBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "pending_review",
+        childLiveStatusSeq: 20,
+      })
+    ).toBe("err")
+    expect(
+      resolveDelegationStatus({
+        binding: failedBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "completed",
+        childLiveStatusSeq: 20,
+      })
+    ).toBe("err")
+    expect(
+      resolveDelegationStatus({
+        binding: { ...canceledBinding, errorCode: undefined },
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "pending_review",
+        childLiveStatusSeq: 20,
+      })
+    ).toBe("err")
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: parseDelegationMeta({
+          "codeg.delegation": {
+            status: "failed",
+            child_conversation_id: 370,
+            error_code: "agent_error",
+          },
+        }),
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "pending_review",
+        childLiveStatusSeq: 20,
+      })
+    ).toBe("err")
+    // Continuing the child explicitly (`in_progress`) after a failure still moves it to running.
+    expect(
+      resolveDelegationStatus({
+        binding: failedBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 21,
+      })
+    ).toBe("running")
+  })
+
+  it("allows metadata-only failed cards without error_code to settle ok after observed continuation", () => {
+    const metaWithoutCode = parseDelegationMeta({
+      "codeg.delegation": {
+        status: "failed",
+        child_conversation_id: 372,
+      },
+    })
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: metaWithoutCode,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "pending_review",
+        childLiveStatusSeq: 5,
+        childSawRunning: false,
+      })
+    ).toBe("err")
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: metaWithoutCode,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "pending_review",
+        childLiveStatusSeq: 6,
+        childSawRunning: true,
+      })
+    ).toBe("ok")
+  })
+
+  it("reconciles running/canceled from live child DB status without a binding", () => {
+    const canceledMeta = parseDelegationMeta({
+      "codeg.delegation": { status: "failed", child_conversation_id: 371 },
+    })
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: canceledMeta,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 1,
+      })
+    ).toBe("running")
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: parseDelegationMeta({
+          "codeg.delegation": { status: "running", child_conversation_id: 371 },
+        }),
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "cancelled",
+        childLiveStatusSeq: 2,
+      })
+    ).toBe("err")
+  })
+
+  it("keeps detached cards pinned to err even when live DB status is in_progress", () => {
+    const detachedMeta = parseDelegationMeta({
+      "codeg.delegation": {
+        status: "failed",
+        error_code: "detached",
+        child_conversation_id: 375,
+      },
+    })
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: detachedMeta,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 99,
+      })
+    ).toBe("err")
+
+    expect(
+      resolveDelegationStatus({
+        binding: {
+          parentToolUseId: "pt-detached",
+          childConnectionId: "c-detached",
+          childConversationId: 375,
+          agentType: "codex",
+          status: "err",
+          errorCode: "detached",
+          settledAtSeq: 1,
+        },
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 99,
+      })
+    ).toBe("err")
+  })
+
+  it("preserves settled ok and err bindings marked detached even on newer live in_progress status", () => {
+    expect(
+      resolveDelegationStatus({
+        binding: {
+          parentToolUseId: "pt-detached-ok",
+          childConnectionId: "c-detached-ok",
+          childConversationId: 380,
+          agentType: "codex",
+          status: "ok",
+          detached: true,
+          settledAtSeq: 1,
+        },
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 99,
+      })
+    ).toBe("ok")
+
+    expect(
+      resolveDelegationStatus({
+        binding: {
+          parentToolUseId: "pt-detached-canceled",
+          childConnectionId: "c-detached-canceled",
+          childConversationId: 381,
+          agentType: "codex",
+          status: "err",
+          errorCode: "canceled",
+          detached: true,
+          settledAtSeq: 1,
+        },
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 99,
+      })
+    ).toBe("err")
+  })
+
+  it("parses detached flag on historical meta and ignores live status updates without a binding", () => {
+    const liveMeta = parseDelegationMeta({
+      "codeg.delegation": { status: "completed", child_conversation_id: 377 },
+    })
+    expect(liveMeta?.detached).toBeUndefined()
+
+    const detachedOk = parseDelegationMeta({
+      "codeg.delegation": {
+        status: "completed",
+        detached: true,
+        child_conversation_id: 377,
+      },
+    })
+    expect(detachedOk?.detached).toBe(true)
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: detachedOk,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 10,
+      })
+    ).toBe("ok")
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: detachedOk,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "cancelled",
+        childLiveStatusSeq: 11,
+      })
+    ).toBe("ok")
+
+    const detachedErr = parseDelegationMeta({
+      "codeg.delegation": {
+        status: "failed",
+        detached: true,
+        child_conversation_id: 378,
+      },
+    })
+    expect(detachedErr?.detached).toBe(true)
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: detachedErr,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 12,
+      })
+    ).toBe("err")
+  })
+})

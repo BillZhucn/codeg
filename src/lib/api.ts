@@ -5134,12 +5134,31 @@ export async function listCheckConversations(
   })
 }
 
+/** The delegated conversations of `parentConversationId`, newest first. */
+export async function listDelegatedConversations(
+  parentConversationId: number
+): Promise<DbConversationSummary[]> {
+  return getTransport().call("list_delegated_conversations", {
+    parentConversationId,
+  })
+}
+
 /** Turn an ask (or check) conversation into an ordinary one (it becomes a
  *  root of the sidebar). */
 export async function detachAskConversation(
   conversationId: number
 ): Promise<void> {
   return getTransport().call("detach_ask_conversation", { conversationId })
+}
+
+/** Turn a delegated conversation into an ordinary one (it becomes a root of
+ *  the sidebar without canceling or disconnecting its session). */
+export async function detachDelegatedConversation(
+  conversationId: number
+): Promise<void> {
+  return getTransport().call("detach_delegated_conversation", {
+    conversationId,
+  })
 }
 
 /** Re-link a previously unlinked conversation back under `parentConversationId`

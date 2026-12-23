@@ -21,6 +21,7 @@ export type SessionDetailsSection =
   | "swarm"
   | "teamwork"
   | "subAgents"
+  | "delegatedConversations"
   | "askConversations"
   | "checkConversations"
   | "messageNav"

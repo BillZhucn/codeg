@@ -2684,6 +2684,10 @@
       "untitled": "Vérification",
       "drawerDescription": "Les vérifications de l’agent personnel sur des messages de cette conversation"
     },
+    "delegatedConversations": {
+      "title": "Sessions déléguées",
+      "untitled": "Session déléguée"
+    },
     "conversationCard": {
       "untitledConversation": "Conversation sans titre",
       "newConversation": "Nouvelle conversation",
