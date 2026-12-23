@@ -8,7 +8,6 @@ import {
   isAsyncLaunchAckText,
   parseBackgroundTaskMarker,
 } from "@/lib/background-agent"
-import { parseResumeTaskId } from "@/lib/codeg-mcp-tool"
 import {
   isShellToolName,
   parseCodexExternalSessionsFromMeta,
@@ -24,19 +23,11 @@ import {
   shortAgentId,
 } from "@/lib/collab-tool"
 import {
-  isCodeModeDelegationCall,
-  isDelegateToAgentToolName,
-  isRefusedResume,
-  parseDelegateTaskId,
-  parseDelegationMeta,
-} from "@/lib/delegation-card"
-import {
   normalizeToolName,
   PARENT_TOOL_CALL_META_KEY,
 } from "@/lib/tool-call-normalization"
 import { fileNameOf, normalizeSlashPath } from "@/lib/file-path-display"
-import type { DelegationCardSource } from "@/hooks/use-delegation-card-model"
-import type { AgentType, DbConversationSummary, MessageTurn } from "@/lib/types"
+import type { AgentType, MessageTurn } from "@/lib/types"
 
 export type SubAgentDisplayStatus =
   | "running"
@@ -88,26 +79,16 @@ export interface InlineSubAgentItem {
 }
 
 /**
- * Unified descriptor for every kind of sub-agent a session can run:
- * - `DelegationCardSource` (`codeg-mcp` `delegate_to_agent` / `resume_delegation`)
+ * Unified descriptor for native sub-agents spawned by an ACP agent itself:
  * - `AgentSessionSubAgentItem` (standalone session on disk: Codex, agy, Grok)
  * - `InlineSubAgentItem` (inline transcript: Claude Code, Cursor, OpenCode…)
  */
-export type SessionSubAgentItem =
-  | DelegationCardSource
-  | AgentSessionSubAgentItem
-  | InlineSubAgentItem
+export type SessionSubAgentItem = AgentSessionSubAgentItem | InlineSubAgentItem
 
 export const EMPTY_SUB_AGENT_ITEMS: readonly SessionSubAgentItem[] = []
 
-export function isDelegationSubAgent(
-  item: SessionSubAgentItem
-): item is DelegationCardSource {
-  return !("kind" in item)
-}
-
 export function subAgentItemKey(item: SessionSubAgentItem): string {
-  return isDelegationSubAgent(item) ? item.parentToolUseId : item.key
+  return item.key
 }
 
 function asText(value: unknown): string | null {
@@ -150,19 +131,7 @@ export function sameSubAgentItem(
   b: SessionSubAgentItem
 ): boolean {
   if (a === b) return true
-  if (isDelegationSubAgent(a)) {
-    if (!isDelegationSubAgent(b)) return false
-    return (
-      a.parentToolUseId === b.parentToolUseId &&
-      (a.taskIdHint ?? null) === (b.taskIdHint ?? null) &&
-      (a.input ?? null) === (b.input ?? null) &&
-      (a.output ?? null) === (b.output ?? null) &&
-      (a.errorText ?? null) === (b.errorText ?? null) &&
-      a.state === b.state &&
-      sameJsonValue(a.meta, b.meta)
-    )
-  }
-  if (isDelegationSubAgent(b) || a.kind !== b.kind) return false
+  if (a.kind !== b.kind) return false
   if (a.kind === "agentSession" && b.kind === "agentSession") {
     return (
       a.key === b.key &&
@@ -392,7 +361,6 @@ function collectParts(
   agentType: AgentType,
   runningBackgroundAgents: ReadonlySet<string> | undefined,
   out: SessionSubAgentItem[],
-  seenResumeTaskIds: Set<string>,
   codexCapsuleIndexByThread: Map<string, number>,
   collabByThread: Map<string, CollabThreadRecord>
 ): void {
@@ -403,7 +371,6 @@ function collectParts(
         agentType,
         runningBackgroundAgents,
         out,
-        seenResumeTaskIds,
         codexCapsuleIndexByThread,
         collabByThread
       )
@@ -415,41 +382,7 @@ function collectParts(
 
     const norm = normalizeToolName(part.toolName)
 
-    // 1. codeg-mcp delegate_to_agent / code-mode delegation / resume_delegation
-    if (
-      isDelegateToAgentToolName(norm) ||
-      isCodeModeDelegationCall(norm, part.input ?? null)
-    ) {
-      out.push({
-        parentToolUseId: part.toolCallId,
-        input: part.input ?? null,
-        output: part.output ?? null,
-        errorText: part.errorText ?? null,
-        state: part.state,
-        meta: part.meta ?? null,
-      })
-      continue
-    }
-    if (norm === "resume_delegation") {
-      if (isRefusedResume(part.output ?? null, part.errorText ?? null)) {
-        continue
-      }
-      const taskId = parseResumeTaskId(part.input ?? null)
-      if (!taskId || seenResumeTaskIds.has(taskId)) continue
-      seenResumeTaskIds.add(taskId)
-      out.push({
-        parentToolUseId: part.toolCallId,
-        taskIdHint: taskId,
-        input: null,
-        output: part.output ?? null,
-        errorText: part.errorText ?? null,
-        state: part.state,
-        meta: part.meta ?? null,
-      })
-      continue
-    }
-
-    // 2. Antigravity `run_workflow` multi-agent fan-out
+    // 1. Antigravity `run_workflow` multi-agent fan-out
     const workflowAgents = parseAntigravityWorkflowAgents(part.meta)
     if (workflowAgents.length > 0) {
       const fields = parseAgentFields(part.input)
@@ -688,7 +621,7 @@ function finalizeCollabThreads(
     const existingIdx = codexCapsuleIndexByThread.get(threadId)
     if (existingIdx !== undefined) {
       const prev = out[existingIdx]
-      if (prev && !isDelegationSubAgent(prev) && prev.kind === "agentSession") {
+      if (prev && prev.kind === "agentSession") {
         // Upgrade launch-only capsule status once later wait/close ops report.
         const upgradedStatus =
           prev.status === "launched" || prev.status === "unknown"
@@ -722,7 +655,7 @@ function finalizeCollabThreads(
 }
 
 /**
- * Extract every sub-agent (delegations, standalone sub-agent sessions, inline
+ * Extract every native ACP sub-agent (standalone sub-agent sessions, inline
  * sub-agent runs, and multi-agent workflows) from an adapted parts list.
  */
 export function extractPartsSubAgents(
@@ -738,7 +671,6 @@ export function extractPartsSubAgents(
     agentType,
     runningBackgroundAgents,
     out,
-    new Set(),
     codexCapsuleIndexByThread,
     collabByThread
   )
@@ -749,9 +681,9 @@ export function extractPartsSubAgents(
 }
 
 /**
- * Extract sub-agents from an unloaded outline `MessageTurn` (history above the
- * loaded window, where `ToolUse` blocks and their `meta` survive while
- * `ToolResult` blocks are stripped).
+ * Extract native ACP sub-agents from an unloaded outline `MessageTurn` (history
+ * above the loaded window, where `ToolUse` blocks and their `meta` survive
+ * while `ToolResult` blocks are stripped).
  */
 export function extractOutlineTurnSubAgents(
   turn: MessageTurn,
@@ -767,26 +699,6 @@ export function extractOutlineTurnSubAgents(
 
     const rawName = block.tool_name
     const norm1 = normalizeToolName(rawName)
-    if (
-      isDelegateToAgentToolName(norm1) ||
-      isCodeModeDelegationCall(norm1, block.input_preview)
-    ) {
-      if (parseDelegationMeta(block.meta) == null) continue
-      out.push({
-        parentToolUseId: block.tool_use_id,
-        input: block.input_preview,
-        output: null,
-        errorText: null,
-        state: "output-available",
-        meta: block.meta ?? null,
-      })
-      continue
-    }
-    if (norm1 === "resume_delegation") {
-      // Without ToolResult we cannot tell whether the resume was refused, and
-      // the task is already listed under the turn that started it.
-      continue
-    }
 
     // Antigravity `run_workflow`
     const workflowAgents = parseAntigravityWorkflowAgents(block.meta)
@@ -963,11 +875,10 @@ export function extractOutlineTurnSubAgents(
 }
 
 /**
- * Deduplicate a conversation's sub-agent items across multiple rounds (for the
- * conversation-level "Sub-agents" section in Session Details):
- * - Resumed delegations collapse onto their original `delegate_to_agent` item
- * - Codex `collab_agent` ops across turns merge status onto the single threadId
- *   entry rather than listing one row per `wait_agent` / `close_agent` turn.
+ * Deduplicate a conversation's native ACP sub-agent items across multiple
+ * rounds (for the conversation-level "Sub-agents" section in Session Details):
+ * Codex `collab_agent` ops across turns merge status onto the single threadId
+ * entry rather than listing one row per `wait_agent` / `close_agent` turn.
  */
 export function mergeConversationSubAgents(
   items: readonly SessionSubAgentItem[]
@@ -976,42 +887,14 @@ export function mergeConversationSubAgents(
   const out: SessionSubAgentItem[] = []
   const indexByKey = new Map<string, number>()
   const indexBySessionId = new Map<string, number>()
-  const startedDelegationTasks = new Set<string>()
 
   for (const item of items) {
-    if (isDelegationSubAgent(item)) {
-      const resumed = item.taskIdHint ?? null
-      if (resumed == null) {
-        const metaTask = parseDelegationMeta(item.meta)?.taskId ?? null
-        const parsedTask =
-          metaTask ?? parseDelegateTaskId(item.output, item.errorText)
-        if (parsedTask) startedDelegationTasks.add(parsedTask)
-      }
-      const key = subAgentItemKey(item)
-      const existing = indexByKey.get(key)
-      if (existing !== undefined) {
-        out[existing] = item
-        continue
-      }
-      if (resumed != null) {
-        if (startedDelegationTasks.has(resumed)) continue
-        startedDelegationTasks.add(resumed)
-      }
-      indexByKey.set(key, out.length)
-      out.push(item)
-      continue
-    }
-
     if (item.kind === "agentSession") {
       const sessionKey = `${item.agentType}:${item.sessionId}`
       const existing = indexBySessionId.get(sessionKey)
       if (existing !== undefined) {
         const prev = out[existing]
-        if (
-          prev &&
-          !isDelegationSubAgent(prev) &&
-          prev.kind === "agentSession"
-        ) {
+        if (prev && prev.kind === "agentSession") {
           // Prefer non-placeholder description/subagentType from the launch
           // capsule while adopting terminal status from later collab ops.
           const preferItemDesc =
@@ -1047,7 +930,6 @@ export function mergeConversationSubAgents(
       // Keep a loaded `part` over an outline placeholder.
       if (
         prev &&
-        !isDelegationSubAgent(prev) &&
         prev.kind === "inlineAgent" &&
         prev.part != null &&
         item.part == null
@@ -1062,58 +944,6 @@ export function mergeConversationSubAgents(
   }
 
   return out
-}
-
-/**
- * Filter persisted DB child conversations (`parent_id === dbConversationId`)
- * down to sub-agent child rows not already represented in `transcriptItems`
- * (e.g. legacy or re-parented sub-agent sessions, or children whose launching
- * turn lies outside the loaded window before outline hydration).
- */
-export function dedupeDbChildSubAgents(
-  transcriptItems: readonly SessionSubAgentItem[],
-  dbChildren: readonly DbConversationSummary[] | null | undefined
-): DbConversationSummary[] {
-  if (!dbChildren || dbChildren.length === 0) return []
-  const seenDbIds = new Set<number>()
-  const seenExternalIds = new Set<string>()
-  const seenToolUseIds = new Set<string>()
-
-  for (const item of transcriptItems) {
-    if (item.parentToolUseId) seenToolUseIds.add(item.parentToolUseId)
-    if (isDelegationSubAgent(item)) {
-      const parsedChildId = parseDelegationMeta(item.meta)?.childConversationId
-      const rawDelegation = item.meta?.["codeg.delegation"]
-      const rawChildId =
-        rawDelegation &&
-        typeof rawDelegation === "object" &&
-        !Array.isArray(rawDelegation)
-          ? (rawDelegation as Record<string, unknown>).child_conversation_id
-          : null
-      const childId =
-        typeof parsedChildId === "number"
-          ? parsedChildId
-          : typeof rawChildId === "number"
-            ? rawChildId
-            : null
-      if (childId !== null) seenDbIds.add(childId)
-    } else if (item.kind === "agentSession") {
-      seenExternalIds.add(item.sessionId)
-    }
-  }
-
-  return dbChildren.filter((row) => {
-    if (row.kind === "ask" || row.kind === "check") return false
-    if (seenDbIds.has(row.id)) return false
-    if (row.external_id && seenExternalIds.has(row.external_id)) return false
-    if (row.parent_tool_use_id && seenToolUseIds.has(row.parent_tool_use_id)) {
-      return false
-    }
-    if (row.delegation_call_id && seenToolUseIds.has(row.delegation_call_id)) {
-      return false
-    }
-    return true
-  })
 }
 
 function runWorkflowFallbackDescription(

@@ -1,0 +1,90 @@
+import { act, renderHook } from "@testing-library/react"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+
+import type { DelegationBinding } from "@/contexts/delegation-context"
+import {
+  resetDelegatedConversationStatusStore,
+  useDelegatedConversationStatusStore,
+} from "@/stores/delegated-conversation-status-store"
+import { useDelegationCardModel } from "./use-delegation-card-model"
+
+let mockBinding: DelegationBinding | undefined
+
+vi.mock("@/hooks/use-delegated-sub-session", () => ({
+  useDelegatedSubSession: () => ({
+    binding: mockBinding,
+    detail: null,
+    loading: false,
+    error: null,
+  }),
+}))
+
+vi.mock("@/contexts/acp-connections-context", async () => {
+  const actual = await vi.importActual<
+    typeof import("@/contexts/acp-connections-context")
+  >("@/contexts/acp-connections-context")
+  return {
+    ...actual,
+    useConnectionStore: () => ({
+      subscribeKey: () => () => {},
+      getConnection: () => undefined,
+      getConnectPending: () => undefined,
+      getConnectError: () => undefined,
+      getActiveKey: () => null,
+      subscribeActiveKey: () => () => {},
+    }),
+  }
+})
+
+describe("useDelegationCardModel live child status reconciliation", () => {
+  beforeEach(() => {
+    resetDelegatedConversationStatusStore()
+    mockBinding = {
+      parentConnectionId: "p1",
+      parentToolUseId: "pt-1",
+      childConnectionId: "c1",
+      childConversationId: 370,
+      agentType: "codex",
+      status: "err",
+      errorCode: "canceled",
+      settledAtSeq: 0,
+      task: "Analyze upstream",
+      taskId: "t-1",
+      assistantId: null,
+      assistantName: null,
+      botUid: null,
+    }
+  })
+
+  it("flips a canceled delegation card to running and ok without stale canceled errorCode", () => {
+    const { result } = renderHook(() =>
+      useDelegationCardModel({
+        parentToolUseId: "pt-1",
+        input: JSON.stringify({
+          agent_type: "codex",
+          task: "Analyze upstream",
+        }),
+        state: "output-available",
+      })
+    )
+
+    expect(result.current.status).toBe("err")
+    expect(result.current.errorCode).toBe("canceled")
+
+    act(() => {
+      useDelegatedConversationStatusStore
+        .getState()
+        .observeStatus(370, "in_progress")
+    })
+    expect(result.current.status).toBe("running")
+    expect(result.current.errorCode).toBeUndefined()
+
+    act(() => {
+      useDelegatedConversationStatusStore
+        .getState()
+        .observeStatus(370, "pending_review")
+    })
+    expect(result.current.status).toBe("ok")
+    expect(result.current.errorCode).toBeUndefined()
+  })
+})

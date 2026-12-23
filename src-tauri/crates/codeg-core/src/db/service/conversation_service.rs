@@ -2537,6 +2537,15 @@ pub async fn list_check_children(
     list_children_of_kind(conn, parent_conversation_id, ConversationKind::Check).await
 }
 
+/// The delegated conversations of `parent_conversation_id` — its children of
+/// kind `delegate` — in the order [`list_ask_children`] lists asks.
+pub async fn list_delegated_children(
+    conn: &DatabaseConnection,
+    parent_conversation_id: i32,
+) -> Result<Vec<DbConversationSummary>, DbError> {
+    list_children_of_kind(conn, parent_conversation_id, ConversationKind::Delegate).await
+}
+
 async fn list_children_of_kind(
     conn: &DatabaseConnection,
     parent_conversation_id: i32,
@@ -2603,6 +2612,65 @@ pub async fn detach_ask(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DetachedAsk {
     /// The conversation the ask was linked to — its `child_count` just
+    /// dropped.
+    pub former_parent_id: Option<i32>,
+}
+
+/// Turn a live delegated conversation into an ordinary one: drop its
+/// `parent_id`, `parent_tool_use_id`, and `delegation_call_id` and give it the
+/// kind of the folder it runs in (`chat` in a hidden chat folder, `regular`
+/// anywhere else), so it becomes a root row of the sidebar. Never bumps
+/// `updated_at` — unlinking is not activity. `None` for a row that is missing,
+/// deleted, or not a `delegate`.
+#[codeg_macros::boxed_async]
+pub async fn detach_delegate(
+    conn: &DatabaseConnection,
+    conversation_id: i32,
+) -> Result<Option<DetachedDelegate>, DbError> {
+    use sea_orm::sea_query::Expr;
+    let Some(row) = conversation::Entity::find_by_id(conversation_id)
+        .filter(conversation::Column::Kind.eq(ConversationKind::Delegate))
+        .filter(conversation::Column::DeletedAt.is_null())
+        .one(conn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let in_chat_folder = folder::Entity::find_by_id(row.folder_id)
+        .one(conn)
+        .await?
+        .is_some_and(|f| f.kind == crate::db::entities::folder::FolderKind::Chat);
+    let kind = if in_chat_folder {
+        ConversationKind::Chat
+    } else {
+        ConversationKind::Regular
+    };
+    let res = conversation::Entity::update_many()
+        .col_expr(conversation::Column::ParentId, Expr::value(None::<i32>))
+        .col_expr(conversation::Column::Kind, Expr::value(kind))
+        .col_expr(
+            conversation::Column::ParentToolUseId,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            conversation::Column::DelegationCallId,
+            Expr::value(None::<String>),
+        )
+        .filter(conversation::Column::Id.eq(conversation_id))
+        .filter(conversation::Column::Kind.eq(ConversationKind::Delegate))
+        .filter(conversation::Column::FolderId.eq(row.folder_id))
+        .filter(conversation::Column::DeletedAt.is_null())
+        .exec(conn)
+        .await?;
+    Ok((res.rows_affected > 0).then_some(DetachedDelegate {
+        former_parent_id: row.parent_id,
+    }))
+}
+
+/// What [`detach_delegate`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetachedDelegate {
+    /// The conversation the delegate was linked to — its `child_count` just
     /// dropped.
     pub former_parent_id: Option<i32>,
 }
@@ -2874,6 +2942,75 @@ mod tests {
         let child_row = get_by_id(&db.conn, child).await.expect("child");
         assert_eq!(child_row.kind, ConversationKind::Delegate);
         assert_eq!(child_row.parent_id, Some(parent));
+    }
+
+    #[tokio::test]
+    async fn detach_delegate_converts_regular_and_chat_and_clears_links() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-detach-delegate").await;
+        let (parent, child) = seed_parent_with_child(&db.conn, folder).await;
+        let ask = create_ask(&db.conn, parent, folder, AgentType::ClaudeCode, None, None)
+            .await
+            .expect("ask");
+
+        let delegates = list_delegated_children(&db.conn, parent)
+            .await
+            .expect("list delegates");
+        assert_eq!(delegates.iter().map(|s| s.id).collect::<Vec<_>>(), vec![child]);
+
+        assert_eq!(detach_delegate(&db.conn, ask.id).await.expect("ask"), None);
+        assert_eq!(detach_delegate(&db.conn, parent).await.expect("root"), None);
+
+        let detached = detach_delegate(&db.conn, child)
+            .await
+            .expect("detach delegate");
+        assert_eq!(
+            detached,
+            Some(DetachedDelegate {
+                former_parent_id: Some(parent)
+            })
+        );
+        assert_eq!(
+            detach_delegate(&db.conn, child)
+                .await
+                .expect("detach twice"),
+            None
+        );
+        let row = get_by_id(&db.conn, child).await.expect("row");
+        assert_eq!(row.kind, ConversationKind::Regular);
+        assert_eq!(row.parent_id, None);
+        assert_eq!(row.parent_tool_use_id, None);
+        assert_eq!(row.delegation_call_id, None);
+        assert!(list_delegated_children(&db.conn, parent)
+            .await
+            .expect("empty delegates")
+            .is_empty());
+
+        let chat_folder = seed_folder(&db, "/tmp/codeg-chat-del").await;
+        folder::Entity::update_many()
+            .col_expr(
+                folder::Column::Kind,
+                sea_orm::sea_query::Expr::value(crate::db::entities::folder::FolderKind::Chat),
+            )
+            .filter(folder::Column::Id.eq(chat_folder))
+            .exec(&db.conn)
+            .await
+            .expect("make chat folder");
+        let (chat_parent, chat_child) = seed_parent_with_child(&db.conn, chat_folder).await;
+        let chat_detached = detach_delegate(&db.conn, chat_child)
+            .await
+            .expect("detach chat delegate");
+        assert_eq!(
+            chat_detached,
+            Some(DetachedDelegate {
+                former_parent_id: Some(chat_parent)
+            })
+        );
+        let chat_row = get_by_id(&db.conn, chat_child).await.expect("chat row");
+        assert_eq!(chat_row.kind, ConversationKind::Chat);
+        assert_eq!(chat_row.parent_id, None);
+        assert_eq!(chat_row.parent_tool_use_id, None);
+        assert_eq!(chat_row.delegation_call_id, None);
     }
 
     #[tokio::test]

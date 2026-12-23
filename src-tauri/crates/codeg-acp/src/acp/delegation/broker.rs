@@ -1283,6 +1283,8 @@ fn unknown_report(task_id: &str) -> DelegationTaskReport {
 fn db_report(task_id: &str, rec: &ChildStatusRecord, stranded: bool) -> DelegationTaskReport {
     let message = if stranded {
         with_resume_hint(None)
+    } else if rec.status == TaskStatus::Running {
+        "Running.".to_string()
     } else {
         let cached = format!(
             "Result no longer cached; open child session {} for the full output.",
@@ -1335,6 +1337,10 @@ struct ClaimedBlocks {
 enum StatusClass {
     /// Terminal/owned-cached, or a cross-parent `unknown` — the report is final.
     Settled(DelegationTaskReport),
+    /// Owned cached `Canceled` entry — verify against the DB row in
+    /// `assemble_reports` in case the user manually continued the child
+    /// session outside `resume_delegation`.
+    CachedCanceled(DelegationTaskReport),
     /// Running and owned — the bare running snapshot plus its child connection
     /// id, so `assemble_reports` can attach the latest live reply out of lock.
     Running {
@@ -1355,7 +1361,12 @@ enum StatusClass {
 fn classify_locked(inner: &PendingInner, parent_connection_id: &str, task_id: &str) -> StatusClass {
     if let Some(c) = inner.completed.get(task_id) {
         if c.parent_connection_id == parent_connection_id {
-            return StatusClass::Settled(completed_report(task_id, c));
+            let report = completed_report(task_id, c);
+            return if c.status == TaskStatus::Canceled {
+                StatusClass::CachedCanceled(report)
+            } else {
+                StatusClass::Settled(report)
+            };
         }
         return StatusClass::Settled(unknown_report(task_id));
     }
@@ -3914,6 +3925,66 @@ impl DelegationBroker {
         let _ = self.spawner.disconnect(&task.child_connection_id).await;
     }
 
+    /// Drop cached terminal results for `child_conversation_id` when the user
+    /// continues the child session directly (outside `resume_delegation`), so
+    /// subsequent status/cancel/steer lookups read the child's live DB status
+    /// instead of a stale `Canceled` snapshot.
+    pub async fn invalidate_completed_for_child(&self, child_conversation_id: i32) {
+        let removed_any = {
+            let mut inner = self.pending.inner.lock().await;
+            let completed_keys: Vec<String> = inner
+                .completed
+                .iter()
+                .filter(|(_, task)| task.child_conversation_id == child_conversation_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut removed = false;
+            for key in completed_keys {
+                if inner.remove_completed(&key).is_some() {
+                    removed = true;
+                }
+            }
+            removed
+        };
+        if removed_any {
+            self.result_notify.notify_waiters();
+        }
+    }
+
+    /// Forget any in-memory delegation tracking for `child_conversation_id`
+    /// after the user detaches it into a standalone regular session.
+    /// Deliberately does NOT cancel or disconnect the child connection: the
+    /// detached conversation keeps running independently and must not be
+    /// cascade-canceled when its former parent closes.
+    pub async fn detach_child(&self, child_conversation_id: i32) {
+        let removed_any = {
+            let mut inner = self.pending.inner.lock().await;
+            let completed_keys: Vec<String> = inner
+                .completed
+                .iter()
+                .filter(|(_, task)| task.child_conversation_id == child_conversation_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut removed = false;
+            for key in completed_keys {
+                if inner.remove_completed(&key).is_some() {
+                    removed = true;
+                }
+            }
+            let before_running = inner.running.len();
+            inner
+                .running
+                .retain(|_, task| task.child_conversation_id != child_conversation_id);
+            if inner.running.len() != before_running {
+                removed = true;
+            }
+            removed
+        };
+        if removed_any {
+            self.result_notify.notify_waiters();
+        }
+    }
+
     /// Backs the `get_delegation_status` tool for a single task id — a thin
     /// wrapper over [`Self::get_tasks_status`] so the single- and batch-poll
     /// paths share one snapshot/wait implementation. A one-id batch's
@@ -4174,6 +4245,33 @@ impl DelegationBroker {
             let blocked = blocked.next().flatten();
             let report = match class {
                 StatusClass::Settled(report) => report,
+                StatusClass::CachedCanceled(cached_report) => {
+                    match self.status_lookup.find_by_call_id(id).await {
+                        Some(rec)
+                            if parent_conversation_id.is_some()
+                                && rec.parent_id == parent_conversation_id
+                                && rec.status != TaskStatus::Canceled =>
+                        {
+                            {
+                                let mut inner = self.pending.inner.lock().await;
+                                if inner
+                                    .completed
+                                    .get(id)
+                                    .is_some_and(|c| c.status == TaskStatus::Canceled)
+                                {
+                                    inner.remove_completed(id);
+                                }
+                            }
+                            let stranded = rec.status == TaskStatus::Running
+                                && !self
+                                    .spawner
+                                    .has_live_connection_for_conversation(rec.child_conversation_id)
+                                    .await;
+                            db_report(id, &rec, stranded)
+                        }
+                        _ => cached_report,
+                    }
+                }
                 StatusClass::Running {
                     mut report,
                     child_connection_id,
@@ -11656,6 +11754,121 @@ mod tests {
         );
         assert!(mock.override_args.lock().await[0].rollback_on_error);
         assert!(mock.resume_send_args.lock().await.is_empty());
+        assert!(mock.disconnects.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalidate_completed_for_child_clears_stale_canceled_and_reports_running() {
+        let (mock, lookup, broker) = resume_harness(Some(resume_ctx(TaskStatus::Canceled))).await;
+        mock.queue_spawn(Ok("child-conn-1".into())).await;
+        mock.queue_send(Ok(42)).await;
+        let ack = broker.start_delegation(request(1, "pt-1")).await;
+        let task_id = ack.task_id.unwrap();
+        broker
+            .cancel_task_by_id("parent-conn", Some(1), &task_id)
+            .await;
+
+        // User manually continued the child in its own tab.
+        *lookup.ctx.lock().await = Some(resume_ctx(TaskStatus::Running));
+        mock.mark_conversation_live(42).await;
+        broker.invalidate_completed_for_child(42).await;
+
+        let report = broker
+            .get_task_status("parent-conn", Some(1), &task_id, StatusWait::Immediate)
+            .await;
+        assert_eq!(report.status, TaskStatus::Running);
+        assert_eq!(report.message.as_deref(), Some("Running."));
+        assert_eq!(report.error_code, None);
+
+        *lookup.ctx.lock().await = Some(resume_ctx(TaskStatus::Completed));
+        let report = broker
+            .get_task_status("parent-conn", Some(1), &task_id, StatusWait::Immediate)
+            .await;
+        assert_eq!(report.status, TaskStatus::Completed);
+        assert_eq!(report.error_code, None);
+    }
+
+    #[tokio::test]
+    async fn cached_canceled_reconciles_against_diverged_db_status() {
+        // When DB moved past Canceled, get_task_status evicts the stale cache
+        // entry and returns the live DB status.
+        let (mock, lookup, broker) = resume_harness(Some(resume_ctx(TaskStatus::Canceled))).await;
+        mock.queue_spawn(Ok("child-conn-1".into())).await;
+        mock.queue_send(Ok(42)).await;
+        let ack = broker.start_delegation(request(1, "pt-1")).await;
+        let task_id = ack.task_id.unwrap();
+        broker
+            .cancel_task_by_id("parent-conn", Some(1), &task_id)
+            .await;
+
+        // Still Canceled in DB → cached report stays intact.
+        let report = broker
+            .get_task_status("parent-conn", Some(1), &task_id, StatusWait::Immediate)
+            .await;
+        assert_eq!(report.status, TaskStatus::Canceled);
+        assert_eq!(report.error_code.as_deref(), Some("canceled"));
+
+        // DB transitioned to Running with live connection → reconciles and evicts.
+        *lookup.ctx.lock().await = Some(resume_ctx(TaskStatus::Running));
+        mock.mark_conversation_live(42).await;
+        let report = broker
+            .get_task_status("parent-conn", Some(1), &task_id, StatusWait::Immediate)
+            .await;
+        assert_eq!(report.status, TaskStatus::Running);
+        assert_eq!(report.message.as_deref(), Some("Running."));
+        assert!(!broker.pending.inner.lock().await.completed.contains_key(&task_id));
+
+        // NoopChildStatusLookup (no DB row) keeps cached Canceled untouched.
+        let mock2 = Arc::new(MockSpawner::new());
+        mock2.queue_spawn(Ok("child-conn-2".into())).await;
+        mock2.queue_send(Ok(99)).await;
+        let broker2 =
+            DelegationBroker::new(mock2.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
+        enable_delegation(&broker2).await;
+        let ack2 = broker2.start_delegation(request(1, "pt-2")).await;
+        let task_id2 = ack2.task_id.unwrap();
+        broker2
+            .cancel_task_by_id("parent-conn", Some(1), &task_id2)
+            .await;
+        let report2 = broker2
+            .get_task_status("parent-conn", Some(1), &task_id2, StatusWait::Immediate)
+            .await;
+        assert_eq!(report2.status, TaskStatus::Canceled);
+        assert_eq!(report2.error_code.as_deref(), Some("canceled"));
+    }
+
+    #[tokio::test]
+    async fn detach_child_clears_broker_state_without_canceling_or_disconnecting() {
+        let mock = Arc::new(MockSpawner::new());
+        mock.queue_spawn(Ok("child-run".into())).await;
+        mock.queue_send(Ok(50)).await;
+        mock.queue_spawn(Ok("child-done".into())).await;
+        mock.queue_send(Ok(51)).await;
+        let broker =
+            DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
+        enable_delegation(&broker).await;
+
+        let ack_run = broker.start_delegation(request(1, "pt-run")).await;
+        let run_id = ack_run.task_id.unwrap();
+        let ack_done = broker.start_delegation(request(1, "pt-done")).await;
+        let done_id = ack_done.task_id.unwrap();
+        broker
+            .cancel_task_by_id("parent-conn", Some(1), &done_id)
+            .await;
+        mock.cancels.lock().await.clear();
+        mock.disconnects.lock().await.clear();
+
+        // Detach running child 50 and completed child 51.
+        broker.detach_child(50).await;
+        broker.detach_child(51).await;
+        assert!(mock.cancels.lock().await.is_empty());
+        assert!(mock.disconnects.lock().await.is_empty());
+        assert!(!broker.pending.inner.lock().await.running.contains_key(&run_id));
+        assert!(!broker.pending.inner.lock().await.completed.contains_key(&done_id));
+
+        // Closing the former parent must not cancel/disconnect detached child 50.
+        broker.cancel_by_parent("parent-conn").await;
+        assert!(mock.cancels.lock().await.is_empty());
         assert!(mock.disconnects.lock().await.is_empty());
     }
 }

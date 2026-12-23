@@ -3862,6 +3862,11 @@ impl ConnectionManager {
                 cid,
             )
             .await;
+            if delegation.is_none() {
+                if let Some(inj) = self.delegation_snapshot() {
+                    inj.broker.invalidate_completed_for_child(cid).await;
+                }
+            }
         }
 
         // Capture a bounded preview of the user's message BEFORE `blocks` is

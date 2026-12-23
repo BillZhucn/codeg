@@ -10,6 +10,7 @@ import { subscribeAskReattached } from "@/lib/ask-reattach-events"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
+import { useDelegatedConversationStatusStore } from "@/stores/delegated-conversation-status-store"
 import {
   CONVERSATION_CHANGED_EVENT,
   type ConversationChange,
@@ -116,6 +117,9 @@ export function useSubsessionSync(params: {
       // resurrect it (mirrors the root list's tombstone guard).
       if (deletedChildIdsRef.current.has(summary.id)) return
       if (rootIdsRef.current.has(summary.id)) return
+      if (summary.kind === "delegate") {
+        useDelegatedConversationStatusStore.getState().observeSummary(summary)
+      }
       setChildrenByParent((prev) => {
         const existing = prev.get(parentId)
         if (existing === undefined) return prev
@@ -140,6 +144,7 @@ export function useSubsessionSync(params: {
     // drift and no ref read during render. Unknown ids (a root, or a child whose
     // parent isn't loaded) leave the map untouched (identity stable).
     const applyChildStatus = (id: number, status: string) => {
+      useDelegatedConversationStatusStore.getState().observeStatus(id, status)
       setChildrenByParent((prev) => {
         for (const [parentId, kids] of prev) {
           const idx = kids.findIndex((c) => c.id === id)
@@ -168,6 +173,7 @@ export function useSubsessionSync(params: {
     }
 
     const applyChildRemove = (id: number) => {
+      useDelegatedConversationStatusStore.getState().observeDeleted(id)
       // Tombstone the deleted id (FIFO-bounded) so a stale fetch snapshot or a
       // late upsert can't bring it back. Descendants need no tombstone: their
       // parent's cache entry is dropped below, so a late descendant upsert finds

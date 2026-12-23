@@ -2113,6 +2113,69 @@ pub async fn list_check_conversations(
     list_check_conversations_core(&db.conn, parent_conversation_id).await
 }
 
+/// The delegated conversations listed under `parent_conversation_id`'s Session
+/// Details, newest first.
+pub async fn list_delegated_conversations_core(
+    conn: &sea_orm::DatabaseConnection,
+    parent_conversation_id: i32,
+) -> Result<Vec<DbConversationSummary>, AppCommandError> {
+    conversation_service::list_delegated_children(conn, parent_conversation_id)
+        .await
+        .map_err(AppCommandError::from)
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn list_delegated_conversations(
+    db: tauri::State<'_, AppDatabase>,
+    parent_conversation_id: i32,
+) -> Result<Vec<DbConversationSummary>, AppCommandError> {
+    list_delegated_conversations_core(&db.conn, parent_conversation_id).await
+}
+
+/// Turn a delegated conversation into an ordinary one, drop any in-memory
+/// broker tracking for it without canceling or disconnecting its session, and
+/// notify every client so sidebars move the row to the root list and Session
+/// Details removes it from the delegated list.
+pub async fn detach_delegated_conversation_core(
+    emitter: &EventEmitter,
+    conn: &sea_orm::DatabaseConnection,
+    broker: Option<&crate::acp::delegation::broker::DelegationBroker>,
+    conversation_id: i32,
+) -> Result<(), AppCommandError> {
+    let detached = conversation_service::detach_delegate(conn, conversation_id)
+        .await
+        .map_err(AppCommandError::from)?;
+    if let Some(detached) = detached {
+        if let Some(b) = broker {
+            b.detach_child(conversation_id).await;
+        }
+        emit_conversation_upsert(emitter, conn, conversation_id).await;
+        if let Some(parent_id) = detached.former_parent_id {
+            emit_conversation_upsert(emitter, conn, parent_id).await;
+            emit_ancestor_sidebar_upserts(emitter, conn, parent_id).await;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn detach_delegated_conversation(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, AppDatabase>,
+    broker: tauri::State<'_, std::sync::Arc<crate::acp::delegation::broker::DelegationBroker>>,
+    conversation_id: i32,
+) -> Result<(), AppCommandError> {
+    detach_delegated_conversation_core(
+        &EventEmitter::from_app(&app),
+        &db.conn,
+        Some(broker.as_ref()),
+        conversation_id,
+    )
+    .await
+}
+
 /// Turn an ask (or check) conversation into an ordinary one, and tell every
 /// client: the upsert carries no `parent_id` any more, so sidebars move the
 /// row from under the main conversation to the root list and the main
@@ -4971,6 +5034,61 @@ mod tests {
         detach_ask_conversation_core(&emitter, &db.conn, created.conversation_id)
             .await
             .expect("detach again");
+        assert!(rx.try_recv().is_err(), "nothing changed, nothing broadcast");
+    }
+
+    #[tokio::test]
+    async fn delegated_conversation_lists_and_detaches_to_root() {
+        let db = fresh_in_memory_db().await;
+        let folder_id = seed_folder(&db, "/tmp/codeg-delegated-detach").await;
+        let main = create_conversation_core(&db.conn, folder_id, AgentType::ClaudeCode, None)
+            .await
+            .expect("main");
+        let child = conversation_service::create_with_delegation(
+            &db.conn,
+            folder_id,
+            AgentType::Codex,
+            Some("review PR".into()),
+            None,
+            Some(crate::acp::delegation::link::DelegationLink {
+                parent_conversation_id: main,
+                parent_tool_use_id: "tu-del-1".into(),
+                delegation_call_id: "call-del-1".into(),
+                assistant: None,
+            }),
+        )
+        .await
+        .expect("delegate")
+        .id;
+        let broadcaster = std::sync::Arc::new(WebEventBroadcaster::new());
+        let mut rx = broadcaster.subscribe();
+        let emitter = EventEmitter::WebOnly(broadcaster);
+
+        let delegates = list_delegated_conversations_core(&db.conn, main)
+            .await
+            .expect("list delegates");
+        assert_eq!(delegates.iter().map(|s| s.id).collect::<Vec<_>>(), vec![child]);
+
+        detach_delegated_conversation_core(&emitter, &db.conn, None, child)
+            .await
+            .expect("detach delegate");
+        let changes = drain_conversation_changes(&mut rx);
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        assert_eq!(changes[0]["kind"], "upsert");
+        assert_eq!(changes[0]["summary"]["id"], child);
+        assert_eq!(changes[0]["summary"]["kind"], "regular");
+        assert!(changes[0]["summary"].get("parent_id").is_none());
+        assert_eq!(changes[1]["summary"]["id"], main);
+        assert_eq!(changes[1]["summary"]["child_count"], 0);
+        assert!(list_delegated_conversations_core(&db.conn, main)
+            .await
+            .expect("list delegates after detach")
+            .is_empty());
+
+        // A second detach is a quiet no-op.
+        detach_delegated_conversation_core(&emitter, &db.conn, None, child)
+            .await
+            .expect("detach delegate again");
         assert!(rx.try_recv().is_err(), "nothing changed, nothing broadcast");
     }
 

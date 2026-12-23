@@ -35,6 +35,7 @@ import {
   type ParsedToolOutput,
 } from "@/lib/delegation-card"
 import { taskEnding, type StatusReport } from "@/lib/delegation-status"
+import { useChildConversationLiveStatus } from "@/stores/delegated-conversation-status-store"
 
 /** The raw inputs a `delegate_to_agent` tool call carries — what the
  *  delegation row reads off its call, and the shape `SubAgentOverlay`
@@ -262,6 +263,7 @@ export function useDelegationCardModel(
     () => ({ agentType, assistantId, assistantName, botUid }),
     [agentType, assistantId, assistantName, botUid]
   )
+  const childLiveEntry = useChildConversationLiveStatus(childConversationId)
   const ended = useMemo(() => taskEnding(laterReport), [laterReport])
   const status = resolveDelegationStatus({
     binding,
@@ -271,16 +273,20 @@ export function useDelegationCardModel(
     errorText,
     childAwaitingUser,
     ended,
+    childLiveStatus: childLiveEntry?.status ?? null,
+    childLiveStatusSeq: childLiveEntry?.seq ?? null,
   })
   // The report is the only source for a call refused before any delegation
   // started (`assistant_not_found`, the companion's local refusals): no
   // binding, no meta.
   const errorCode =
-    binding?.errorCode ??
-    parsedMeta?.errorCode ??
-    toolOutput?.errorCode ??
-    ended?.errorCode ??
-    undefined
+    status === "err"
+      ? (binding?.errorCode ??
+        parsedMeta?.errorCode ??
+        toolOutput?.errorCode ??
+        ended?.errorCode ??
+        undefined)
+      : undefined
 
   const optionSummary = useMemo(() => {
     const applied = toolOutput?.appliedOptions

@@ -2694,6 +2694,10 @@
       "untitled": "核查",
       "drawerDescription": "個人助手核查此會話中訊息的過程"
     },
+    "delegatedConversations": {
+      "title": "委派會話",
+      "untitled": "委派會話"
+    },
     "conversationCard": {
       "untitledConversation": "未命名會話",
       "newConversation": "新增會話",

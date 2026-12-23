@@ -2694,6 +2694,10 @@
       "untitled": "확인",
       "drawerDescription": "이 대화의 메시지를 개인 에이전트가 확인한 과정"
     },
+    "delegatedConversations": {
+      "title": "위임 세션",
+      "untitled": "위임 세션"
+    },
     "conversationCard": {
       "untitledConversation": "제목 없는 대화",
       "newConversation": "새 대화",

@@ -1175,3 +1175,119 @@ describe("per-call session option overrides on delegation cards", () => {
     })
   })
 })
+
+describe("resolveDelegationStatus live child DB reconciliation", () => {
+  const canceledBinding = {
+    parentConnectionId: "p1",
+    parentToolUseId: "pt-1",
+    childConnectionId: "c1",
+    childConversationId: 370,
+    agentType: "codex" as const,
+    status: "err" as const,
+    errorCode: "canceled",
+    settledAtSeq: 10,
+    task: "Analyze upstream",
+    taskId: "t-1",
+    assistantId: null,
+    assistantName: null,
+    botUid: null,
+  }
+
+  it("overrides a stale canceled binding when live child status advances", () => {
+    expect(
+      resolveDelegationStatus({
+        binding: canceledBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 11,
+      })
+    ).toBe("running")
+    expect(
+      resolveDelegationStatus({
+        binding: canceledBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: true,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 11,
+      })
+    ).toBe("waiting")
+    expect(
+      resolveDelegationStatus({
+        binding: canceledBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "pending_review",
+        childLiveStatusSeq: 5,
+      })
+    ).toBe("ok")
+    expect(
+      resolveDelegationStatus({
+        binding: canceledBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "completed",
+        childLiveStatusSeq: 5,
+      })
+    ).toBe("ok")
+  })
+
+  it("keeps a fresh cancel when an older in_progress snapshot is still cached", () => {
+    expect(
+      resolveDelegationStatus({
+        binding: canceledBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 9,
+      })
+    ).toBe("err")
+  })
+
+  it("reconciles running/canceled from live child DB status without a binding", () => {
+    const canceledMeta = parseDelegationMeta({
+      "codeg.delegation": { status: "failed", child_conversation_id: 371 },
+    })
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: canceledMeta,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 1,
+      })
+    ).toBe("running")
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: parseDelegationMeta({
+          "codeg.delegation": { status: "running", child_conversation_id: 371 },
+        }),
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "cancelled",
+        childLiveStatusSeq: 2,
+      })
+    ).toBe("err")
+  })
+})

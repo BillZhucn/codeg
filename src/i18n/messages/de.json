@@ -2694,6 +2694,10 @@
       "untitled": "Prüfung",
       "drawerDescription": "Die Prüfungen des persönlichen Agenten zu Nachrichten dieser Unterhaltung"
     },
+    "delegatedConversations": {
+      "title": "Delegierte Sitzungen",
+      "untitled": "Delegierte Sitzung"
+    },
     "conversationCard": {
       "untitledConversation": "Unbenannte Konversation",
       "newConversation": "Neue Konversation",

@@ -1760,6 +1760,8 @@ export function resolveDelegationStatus({
   errorText,
   childAwaitingUser,
   ended = null,
+  childLiveStatus = null,
+  childLiveStatusSeq = null,
 }: {
   binding: DelegationBinding | undefined
   parsedMeta: ParsedMeta | null
@@ -1771,7 +1773,38 @@ export function resolveDelegationStatus({
   /** How the task ended, as a `get_delegation_status` check made after the
    *  call reported it (`taskEnding`). */
   ended?: { status: "ok" | "err" } | null
+  /** Live child conversation DB status observed via `conversation://changed`
+   *  or `listDelegatedConversations`. */
+  childLiveStatus?: string | null
+  /** Monotonic sequence stamp of `childLiveStatus`, compared against
+   *  `binding.settledAtSeq` so a pre-existing `in_progress` entry cannot
+   *  briefly mask a fresh cancel event. */
+  childLiveStatusSeq?: number | null
 }): DelegationCardStatus {
+  if (childLiveStatus != null) {
+    const isNewerThanSettle =
+      !binding ||
+      binding.settledAtSeq == null ||
+      (childLiveStatusSeq ?? 0) > binding.settledAtSeq
+    const finishedOverStaleErr =
+      (childLiveStatus === "pending_review" ||
+        childLiveStatus === "completed") &&
+      binding?.status === "err"
+    if (isNewerThanSettle || finishedOverStaleErr) {
+      if (childLiveStatus === "in_progress") {
+        return childAwaitingUser ? "waiting" : "running"
+      }
+      if (
+        childLiveStatus === "pending_review" ||
+        childLiveStatus === "completed"
+      ) {
+        return "ok"
+      }
+      if (childLiveStatus === "cancelled") {
+        return "err"
+      }
+    }
+  }
   // A child awaiting a decision is blocked until the user acts; surface it
   // over the plain running state so the card cues opening "查看会话".
   if (childAwaitingUser) return "waiting"

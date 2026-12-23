@@ -397,8 +397,16 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::conversations::list_check_conversations),
         )
         .route(
+            "/list_delegated_conversations",
+            post(handlers::conversations::list_delegated_conversations),
+        )
+        .route(
             "/detach_ask_conversation",
             post(handlers::conversations::detach_ask_conversation),
+        )
+        .route(
+            "/detach_delegated_conversation",
+            post(handlers::conversations::detach_delegated_conversation),
         )
         .route(
             "/attach_ask_conversation",

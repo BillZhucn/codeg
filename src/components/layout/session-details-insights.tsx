@@ -16,6 +16,7 @@ import {
   BotIcon,
   Check,
   ChevronDown,
+  GitFork,
   ListChecks,
   Loader2,
   MessageCircleQuestionMark,
@@ -31,9 +32,11 @@ import {
 
 import { AgentIcon } from "@/components/agent-icon"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
-import { useDetachAskConversation } from "@/components/conversations/use-detach-ask-conversation"
+import {
+  useDetachAskConversation,
+  useDetachDelegatedConversation,
+} from "@/components/conversations/use-detach-ask-conversation"
 import { RailIcon } from "@/components/message/activity/rail-icon"
-import { StatusFigure } from "@/components/message/activity/step-visuals"
 import {
   MessageNavList,
   SubAgentItemRow,
@@ -66,18 +69,15 @@ import {
 } from "@/hooks/use-ask-conversations"
 import { useAntigravitySwarmBoard } from "@/hooks/use-antigravity-swarm-board"
 import { useAntigravityTeamworkBoard } from "@/hooks/use-antigravity-teamwork-board"
-import { useChildSubAgentConversations } from "@/hooks/use-child-subagent-conversations"
+import { useOpenConversationTab } from "@/hooks/use-open-conversation-tab"
 import type { StepStatus } from "@/lib/activity/types"
-import { shortAgentId } from "@/lib/collab-tool"
 import { formatConversationTitle } from "@/lib/conversation-title"
 import {
   useSessionDetailsMessageNavOrder,
   useSessionDetailsSectionOpen,
 } from "@/lib/session-details-prefs"
 import {
-  dedupeDbChildSubAgents,
   EMPTY_SUB_AGENT_ITEMS,
-  isDelegationSubAgent,
   mergeConversationSubAgents,
   subAgentItemKey,
   type AgentSessionSubAgentItem,
@@ -202,7 +202,6 @@ export function SessionDetailsInsights({
     const seen = new Set<string>()
     for (const item of publishedSubAgents) {
       if (
-        !isDelegationSubAgent(item) &&
         item.kind === "agentSession" &&
         item.agentType === "antigravity" &&
         item.subagentType?.toLowerCase() === "teamwork" &&
@@ -264,8 +263,11 @@ export function SessionDetailsInsights({
       />
       <SubAgentsSection
         conversationId={conversationId}
-        dbConversationId={dbConversationId}
         excludeSessionIds={excludedSubAgentSessionIds}
+      />
+      <LinkedConversationsSection
+        kind="delegate"
+        parentConversationId={dbConversationId}
       />
       <LinkedConversationsSection
         kind="ask"
@@ -486,111 +488,6 @@ function PlanSection({ conversationId }: { conversationId: number | null }) {
         <PlanSteps entries={steps} streaming={plan.streaming} />
       )}
     </InsightsSection>
-  )
-}
-
-function dbChildStepStatus(status: string): StepStatus {
-  switch (status) {
-    case "in_progress":
-    case "running":
-      return "running"
-    case "error":
-    case "failed":
-      return "failed"
-    case "cancelled":
-    case "canceled":
-      return "cancelled"
-    default:
-      return "succeeded"
-  }
-}
-
-function DbChildSubAgentRow({
-  conversation,
-}: {
-  conversation: DbConversationSummary
-}) {
-  const t = useTranslations("Folder.chat.delegation")
-  const tActivity = useTranslations("Folder.chat.activity")
-  const viewerHost = useSessionViewerHost()
-  const title =
-    formatConversationTitle(conversation.title) ||
-    (conversation.external_id
-      ? `#${shortAgentId(conversation.external_id)}`
-      : t("unknownAgent"))
-  const stepStatus = dbChildStepStatus(conversation.status)
-  const openable = viewerHost != null
-
-  const statusWord =
-    stepStatus === "running" ? (
-      t("status.running")
-    ) : stepStatus === "failed" ? (
-      <StatusFigure status="failed" />
-    ) : stepStatus === "cancelled" ? (
-      <StatusFigure status="cancelled" />
-    ) : (
-      tActivity("metric.done")
-    )
-
-  const body = (
-    <>
-      <span
-        aria-hidden="true"
-        className="flex h-5 w-5 shrink-0 items-center justify-center"
-      >
-        <RailIcon
-          glyph={<LinkedRowIcon conversation={conversation} />}
-          status={stepStatus}
-          label={tActivity("kind.agent")}
-        />
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="flex h-5 min-w-0 items-center gap-1.5 text-xs">
-          <span
-            dir="auto"
-            className="min-w-0 truncate font-semibold text-foreground transition-colors group-hover/agent:text-primary"
-          >
-            {title}
-          </span>
-          <span className="ms-auto shrink-0 text-2xs text-muted-foreground">
-            {statusWord}
-          </span>
-          <span className="flex w-3.5 shrink-0 justify-center">
-            {openable ? (
-              <ArrowUpRightIcon
-                aria-hidden="true"
-                className="size-3.5 text-muted-foreground transition-colors group-hover/agent:text-primary rtl:-scale-x-100"
-              />
-            ) : null}
-          </span>
-        </span>
-      </span>
-    </>
-  )
-
-  const line = "flex w-full min-w-0 items-start gap-2 rounded-lg py-1"
-  if (openable) {
-    return (
-      <button
-        type="button"
-        data-testid="session-sub-agent-child"
-        title={t("openDetail")}
-        onClick={() =>
-          viewerHost.open({ kind: "childConversation", conversation })
-        }
-        className={cn(
-          line,
-          "group/agent text-start outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-        )}
-      >
-        {body}
-      </button>
-    )
-  }
-  return (
-    <div data-testid="session-sub-agent-child" className={line}>
-      {body}
-    </div>
   )
 }
 
@@ -1106,19 +1003,16 @@ function TeamworkSection({
 }
 
 /**
- * Unified conversation-level list of every sub-agent spawned or linked under
- * this session — combining transcript sub-agent calls (Codex, Claude Code,
- * Antigravity `invoke_subagent` / `run_workflow`, Grok, `codeg-mcp`
- * delegations) with persisted DB child conversations (`parent_id` linked,
- * including legacy or re-parented sub-agent sessions).
+ * Unified conversation-level list of native ACP sub-agents spawned by this
+ * session (Codex, Claude Code, Antigravity `invoke_subagent` / `run_workflow`,
+ * Grok, Cursor, OpenCode…). Delegated Codeg sessions (`delegate_to_agent` /
+ * DB `kind === "delegate"`) live in their own "Delegated sessions" section.
  */
 function SubAgentsSection({
   conversationId,
-  dbConversationId,
   excludeSessionIds,
 }: {
   conversationId: number | null
-  dbConversationId: number | null
   excludeSessionIds?: ReadonlySet<string>
 }) {
   const t = useTranslations("Folder.chat.subAgentOverlay")
@@ -1129,7 +1023,6 @@ function SubAgentsSection({
   )
   const nav = useTranscriptInsightsPart(conversationId, (i) => i.nav)
   const actions = useTranscriptInsightsPart(conversationId, (i) => i.actions)
-  const dbChildren = useChildSubAgentConversations(dbConversationId)
   const [open, setOpen] = useSessionDetailsSectionOpen("subAgents")
 
   const rawTranscriptItems = useMemo(() => {
@@ -1149,19 +1042,9 @@ function SubAgentsSection({
     }
     return rawTranscriptItems.filter(
       (item) =>
-        isDelegationSubAgent(item) ||
-        item.kind !== "agentSession" ||
-        !excludeSessionIds.has(item.sessionId)
+        item.kind !== "agentSession" || !excludeSessionIds.has(item.sessionId)
     )
   }, [rawTranscriptItems, excludeSessionIds])
-
-  const extraDbChildren = useMemo(() => {
-    const deduped = dedupeDbChildSubAgents(rawTranscriptItems, dbChildren)
-    if (!excludeSessionIds || excludeSessionIds.size === 0) return deduped
-    return deduped.filter(
-      (child) => !child.external_id || !excludeSessionIds.has(child.external_id)
-    )
-  }, [rawTranscriptItems, dbChildren, excludeSessionIds])
 
   const handleRevealTurn = useCallback(
     (turnId: string | null | undefined, turnIndex?: number | null) => {
@@ -1178,7 +1061,7 @@ function SubAgentsSection({
     [nav, actions]
   )
 
-  const totalCount = transcriptItems.length + extraDbChildren.length
+  const totalCount = transcriptItems.length
   if (totalCount === 0) return null
 
   return (
@@ -1198,9 +1081,6 @@ function SubAgentsSection({
               onRevealTurn={handleRevealTurn}
             />
           ))}
-          {extraDbChildren.map((child) => (
-            <DbChildSubAgentRow key={`db-${child.id}`} conversation={child} />
-          ))}
         </div>
       )}
     </InsightsSection>
@@ -1209,6 +1089,11 @@ function SubAgentsSection({
 
 /** What each list of `LinkedConversationsSection` is called and drawn by. */
 const LINKED_SECTION = {
+  delegate: {
+    namespace: "Folder.delegatedConversations",
+    icon: <GitFork />,
+    pref: "delegatedConversations",
+  },
   ask: {
     namespace: "Folder.askConversations",
     icon: <MessageCircleQuestionMark />,
@@ -1223,16 +1108,12 @@ const LINKED_SECTION = {
 
 /**
  * The conversations linked to this one, newest first — the same rows the
- * sidebar nests under it: the asks opened from its transcript ("ask about this
- * selection"), or the personal agent's checks of its messages ("is this
- * right?"), a section each. A row opens its conversation in the ask drawer to go
- * on with it (or watch it), and its button turns it into an ordinary
- * conversation, which moves it to the root of the sidebar.
- *
- * The asks' section is always there for a conversation that exists, empty or
- * not: it is also where a question about the whole conversation is asked
- * (`AskThisConversation`), no selection needed. The checks' renders nothing
- * while there are none.
+ * sidebar nests under it: delegated sessions (`delegate_to_agent`), asks
+ * ("ask about this selection"), or checks ("is this right?"), a section each.
+ * Delegated sessions open as full interactive tabs when inside the workbench
+ * (falling back to the viewer drawer elsewhere); asks and checks open in the
+ * ask drawer or beside files. Every row can be detached into an ordinary
+ * conversation at the root of the sidebar.
  */
 function LinkedConversationsSection({
   kind,
@@ -1244,7 +1125,7 @@ function LinkedConversationsSection({
   askTarget?: SessionDetailsAskTarget | null
 }) {
   const section = LINKED_SECTION[kind]
-  // The words of converting, and its dialog's, are the asks' for both.
+  // The words of converting, and its dialog's, are the asks' for all three.
   const t = useTranslations("Folder.askConversations")
   const tSection = useTranslations(section.namespace)
   const asks = useLinkedConversations(parentConversationId, kind)
@@ -1254,7 +1135,10 @@ function LinkedConversationsSection({
     (s) => s.target?.conversationId ?? null
   )
   const openAskTab = useOptionalWorkspaceActions()?.openAskTab ?? null
+  const { canOpenTab, openConversationSummary } = useOpenConversationTab()
+  const viewerHost = useSessionViewerHost()
   const detach = useDetachAskConversation()
+  const detachDelegate = useDetachDelegatedConversation()
   const revealDrawer = useRevealAskDrawer()
   // The row to confirm converting, kept after the dialog closes so its text
   // doesn't empty out while it animates away.
@@ -1281,6 +1165,14 @@ function LinkedConversationsSection({
   }
   const rows = asks ?? []
   const handleOpen = (ask: DbConversationSummary) => {
+    if (kind === "delegate") {
+      if (canOpenTab) {
+        void openConversationSummary(ask)
+        return
+      }
+      viewerHost?.open({ kind: "childConversation", conversation: ask })
+      return
+    }
     const workingDir =
       useAppWorkspaceStore
         .getState()
@@ -1381,7 +1273,7 @@ function LinkedConversationsSection({
                     {title}
                   </span>
                 </button>
-                {openAskTab && kind !== "ask" && (
+                {openAskTab && kind === "check" && (
                   <button
                     type="button"
                     aria-label={t("openBesideFiles")}
@@ -1442,7 +1334,9 @@ function LinkedConversationsSection({
             <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={() => {
-                if (confirming) detach(confirming.id)
+                if (!confirming) return
+                if (kind === "delegate") detachDelegate(confirming.id)
+                else detach(confirming.id)
               }}
             >
               {t("convertConfirm")}

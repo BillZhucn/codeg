@@ -2694,6 +2694,10 @@
       "untitled": "Check",
       "drawerDescription": "The personal agent's checks of messages in this conversation"
     },
+    "delegatedConversations": {
+      "title": "Delegated sessions",
+      "untitled": "Delegated session"
+    },
     "conversationCard": {
       "untitledConversation": "Untitled conversation",
       "newConversation": "New Conversation",

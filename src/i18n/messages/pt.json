@@ -2694,6 +2694,10 @@
       "untitled": "Verificação",
       "drawerDescription": "As verificações do agente pessoal sobre mensagens desta conversa"
     },
+    "delegatedConversations": {
+      "title": "Sessões delegadas",
+      "untitled": "Sessão delegada"
+    },
     "conversationCard": {
       "untitledConversation": "Conversa sem título",
       "newConversation": "Nova conversa",

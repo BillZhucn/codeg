@@ -40,7 +40,17 @@ import {
   useState,
 } from "react"
 
-import type { AgentType, EventEnvelope } from "@/lib/types"
+import {
+  CONVERSATION_CHANGED_EVENT,
+  type AgentType,
+  type ConversationChange,
+  type EventEnvelope,
+} from "@/lib/types"
+import { subscribe } from "@/lib/platform"
+import {
+  nextDelegationStatusSeq,
+  useDelegatedConversationStatusStore,
+} from "@/stores/delegated-conversation-status-store"
 import {
   type AcpEventDelivery,
   useAcpActions,
@@ -57,6 +67,9 @@ export interface DelegationBinding {
   agentType: AgentType
   status: DelegationStatus
   errorCode?: string
+  /** Sequence stamp captured when this binding transitioned to a terminal
+   *  status, used to order against live child DB status updates. */
+  settledAtSeq?: number
   /** Bounded task text from `delegation_started`. The card's fallback when
    *  the tool call's `raw_input` never carried the arguments (Cursor's
    *  identity-less announcements). */
@@ -178,6 +191,7 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
           childConversationId: envelope.child_conversation_id,
           agentType: envelope.agent_type,
           status: "running",
+          settledAtSeq: undefined,
           task: envelope.task_preview ?? null,
           taskId: envelope.task_id ?? null,
           assistantId: envelope.assistant_id ?? null,
@@ -210,6 +224,7 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
         return
       }
       if (envelope.type === "delegation_completed") {
+        const settledAtSeq = nextDelegationStatusSeq()
         setByToolUseId((prev) => {
           const existing = prev.get(envelope.parent_tool_use_id)
           // If we missed the start event (e.g. context mounted mid-flight,
@@ -237,11 +252,14 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
               ? {
                   ...base,
                   status: "ok",
+                  errorCode: undefined,
+                  settledAtSeq,
                 }
               : {
                   ...base,
                   status: "err",
                   errorCode: envelope.result.error_code,
+                  settledAtSeq,
                 }
           const m = new Map(prev)
           m.set(envelope.parent_tool_use_id, updated)
@@ -270,6 +288,94 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
   // attach streams, so the parent-stream delegation events reach us in both
   // desktop and web/server runtimes; non-delegation types are ignored above.
   useAcpEvent(handleEnvelope)
+
+  // Keep live delegation bindings aligned with real child conversation status
+  // transitions (for example when a user manually continues a canceled child
+  // session in its own tab).
+  useEffect(() => {
+    const reconcile = (childId: number, dbStatus: string) => {
+      const eventSeq =
+        dbStatus === "pending_review" ||
+        dbStatus === "completed" ||
+        dbStatus === "cancelled"
+          ? nextDelegationStatusSeq()
+          : 0
+      setByToolUseId((prev) => {
+        let next: Map<string, DelegationBinding> | null = null
+        for (const [toolUseId, binding] of prev) {
+          if (binding.childConversationId !== childId) continue
+          let updated: DelegationBinding | null = null
+          if (dbStatus === "in_progress" && binding.status !== "running") {
+            updated = {
+              ...binding,
+              status: "running",
+              errorCode: undefined,
+              settledAtSeq: undefined,
+            }
+          } else if (
+            (dbStatus === "pending_review" || dbStatus === "completed") &&
+            binding.status !== "ok"
+          ) {
+            updated = {
+              ...binding,
+              status: "ok",
+              errorCode: undefined,
+              settledAtSeq: eventSeq,
+            }
+          } else if (
+            dbStatus === "cancelled" &&
+            binding.status === "running"
+          ) {
+            updated = {
+              ...binding,
+              status: "err",
+              errorCode: binding.errorCode ?? "canceled",
+              settledAtSeq: eventSeq,
+            }
+          }
+          if (updated) {
+            next = next ?? new Map(prev)
+            next.set(toolUseId, updated)
+          }
+        }
+        return next ?? prev
+      })
+    }
+
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    void (async () => {
+      const dispose = await subscribe<ConversationChange>(
+        CONVERSATION_CHANGED_EVENT,
+        (change) => {
+          const store = useDelegatedConversationStatusStore.getState()
+          if (change.kind === "upsert") {
+            const { summary } = change
+            if (
+              summary.kind === "delegate" ||
+              summary.parent_id != null ||
+              store.byId.has(summary.id)
+            ) {
+              store.observeSummary(summary)
+            }
+            reconcile(summary.id, summary.status)
+          } else if (change.kind === "status") {
+            store.observeStatus(change.id, change.status)
+            reconcile(change.id, change.status)
+          } else {
+            store.observeDeleted(change.id)
+          }
+        }
+      )
+      if (disposed) dispose()
+      else unlisten = dispose
+    })()
+
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [])
 
   // Clear any pending detach timers on unmount. The synthetic children are
   // also cleaned up by the connections context's own teardown.
