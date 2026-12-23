@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import test from "node:test"
+import { fileURLToPath } from "node:url"
 
 import {
   evaluateAcpAutoPromote,
@@ -585,4 +587,14 @@ test("runAutoPromote --scan inspects only Draft ACP bump PRs", () => {
     calls.filter((c) => c.args[0] === "pr" && c.args[1] === "ready").length,
     0
   )
+})
+
+test("CLI --help executes isMainModule cleanly", () => {
+  const scriptPath = fileURLToPath(
+    new URL("./acp-pr-autopromote.mjs", import.meta.url)
+  )
+  const output = execFileSync(process.execPath, [scriptPath, "--help"], {
+    encoding: "utf8",
+  })
+  assert.match(output, /Usage: node scripts\/acp-pr-autopromote\.mjs/)
 })

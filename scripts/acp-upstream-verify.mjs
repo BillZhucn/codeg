@@ -1091,7 +1091,7 @@ function signalProcessTree(child, pid, detached, signal) {
       }
     }
   }
-  if (process.platform === "win32" && signal === "SIGKILL" && pid) {
+  if (process.platform === "win32" && pid) {
     try {
       spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
         stdio: "ignore",
