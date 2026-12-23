@@ -4198,8 +4198,8 @@ impl TaskEngine {
         let preserve =
             !is_merging && self.manager.is_preserved_after_user_cancel(conn_id).await;
         if preserve {
-            if let Some(state_arc) = self.manager.get_state(conn_id).await {
-                state_arc.write().await.ask_delegate = None;
+            self.manager.set_ask_delegate(conn_id, None).await;
+            if self.manager.get_state(conn_id).await.is_some() {
                 self.preserved_conns
                     .lock()
                     .await
@@ -21307,21 +21307,17 @@ mod tests {
     async fn finish_generation_preserves_only_user_cancelled_non_merging_connection() {
         use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
 
-        // 1. User-cancelled non-merging task: keeps connection alive and clears
-        //    ask_delegate so future manual turns notify the window normally.
+        // 1. User-cancelled non-merging task: keeps connection alive, clears
+        //    ask_delegate, and broadcasts AskDelegate { delegate: None } so
+        //    connected windows resume notifying on future manual turns.
         let (engine, _task_id, _rx) = running_task_mid_turn().await;
-        engine
-            .manager
-            .get_state(PARENT_CONN)
-            .await
-            .expect("state")
-            .write()
-            .await
-            .ask_delegate = Some(crate::acp::types::AskDelegate {
+        let state = engine.manager.get_state(PARENT_CONN).await.expect("state");
+        state.write().await.ask_delegate = Some(crate::acp::types::AskDelegate {
             bot_id: 1,
             questions: true,
             plans: false,
         });
+        let mut stream_rx = state.read().await.event_stream().subscribe();
         engine
             .manager
             .cancel_by_user(&engine.db.conn, PARENT_CONN)
@@ -21334,6 +21330,20 @@ mod tests {
             .await
             .expect("user-cancelled task connection stays alive");
         assert!(state.read().await.ask_delegate.is_none());
+        let mut saw_ask_delegate_cleared = false;
+        while let Ok(env) = stream_rx.try_recv() {
+            if matches!(
+                env.payload,
+                AcpEvent::AskDelegate { delegate: None }
+            ) {
+                saw_ask_delegate_cleared = true;
+                break;
+            }
+        }
+        assert!(
+            saw_ask_delegate_cleared,
+            "AskDelegate {{ delegate: None }} must be broadcast to connected windows"
+        );
 
         // 2. Un-preserved non-merging task: still disconnects on settlement.
         let (engine, _task_id, _rx) = running_task_mid_turn().await;

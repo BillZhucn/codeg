@@ -5032,7 +5032,8 @@ impl ConnectionManager {
         let Some(state_arc) = self.get_state(conn_id).await else {
             return false;
         };
-        state_arc.read().await.preserve_after_user_cancel
+        let state = state_arc.read().await;
+        state.preserve_after_user_cancel
     }
 
     /// Connection ids of live sessions bound to `folder_id` or launched inside
