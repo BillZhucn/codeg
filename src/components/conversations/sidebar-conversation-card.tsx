@@ -796,6 +796,39 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                     </button>
                   )}
 
+                  {hasChildren &&
+                    !expanded &&
+                    onToggleExpand &&
+                    conversation.child_count > 0 && (
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        data-subsession-count-badge=""
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          onToggleExpand(conversation.id)
+                        }}
+                        title={t("subsessionCountBadge", {
+                          count: conversation.child_count,
+                        })}
+                        aria-label={t("subsessionCountBadge", {
+                          count: conversation.child_count,
+                        })}
+                        className={cn(
+                          "mr-[0.25rem] inline-flex h-[1.125rem] shrink-0 cursor-pointer items-center gap-0.5 rounded-full px-1.5",
+                          "bg-sidebar-accent/70 text-[0.6875rem] font-medium leading-none tabular-nums text-muted-foreground",
+                          "transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.97]",
+                          "hover:bg-sidebar-accent hover:text-sidebar-foreground outline-none"
+                        )}
+                      >
+                        <ChevronRight
+                          className="h-2.5 w-2.5 shrink-0"
+                          aria-hidden
+                        />
+                        <span>{conversation.child_count}</span>
+                      </button>
+                    )}
+
                   {/* Right slot: sizes to its content — the time / status badge
                   normally, the two quick-action buttons (pin, done) on hover —
                   so it never reserves more width than what is actually shown

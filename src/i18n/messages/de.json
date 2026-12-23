@@ -2710,6 +2710,7 @@
       "reopen": "Erneut öffnen",
       "expandSubsessions": "Unterkonversationen einblenden",
       "collapseSubsessions": "Unterkonversationen ausblenden",
+      "subsessionCountBadge": "{count, plural, one {# Unterkonversation einblenden} other {# Unterkonversationen einblenden}}",
       "switchToTabsMode": "Tableiste anzeigen",
       "switchToFocusMode": "Fokus-Einzelansicht",
       "markChecked": "Als geprüft markieren"

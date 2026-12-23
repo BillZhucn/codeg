@@ -2710,6 +2710,7 @@
       "reopen": "重新打开",
       "expandSubsessions": "展开子会话",
       "collapseSubsessions": "折叠子会话",
+      "subsessionCountBadge": "展开 {count} 个子会话",
       "switchToTabsMode": "切换到多标签页",
       "switchToFocusMode": "切换到专注单页",
       "markChecked": "标为已查看"
