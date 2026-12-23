@@ -25,6 +25,7 @@ import {
   assistantShortcutFromEvent,
   isShortcutRecorderArmed,
 } from "@/lib/keyboard-shortcuts"
+import { isSettingsModalOpen } from "@/lib/settings-modal"
 import type { RosterEntry } from "@/lib/types"
 import {
   usePersonalAgentRoster,
@@ -102,7 +103,13 @@ export function useAssistantShortcuts(): void {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || isShortcutRecorderArmed()) return
+      if (
+        e.defaultPrevented ||
+        isShortcutRecorderArmed() ||
+        isSettingsModalOpen()
+      ) {
+        return
+      }
       const action = assistantShortcutFromEvent(e, shortcutsRef.current)
       if (!action) return
       // A Ctrl chord belongs to a focused terminal, as for the tab keys.

@@ -17,6 +17,7 @@ import { notifyWebUnauthorized } from "./transport/web-connection-store"
 import { isRelayEmbedded } from "./relay/embedded"
 import { shellUpload, type ShellUploadRequest } from "./relay/shell-upload"
 import { openAppPath, opensAppPagesInPlace } from "./relay/open-app-path"
+import { hasSettingsModalHost, openSettingsModal } from "./settings-modal"
 import { randomUUID } from "./utils"
 import { getCurrentEffectiveAppLocale } from "./i18n"
 import {
@@ -4928,6 +4929,13 @@ export async function openSettingsWindow(
       locale,
       remoteConnectionId: getActiveRemoteConnectionId(),
     })
+  }
+  if (hasSettingsModalHost()) {
+    openSettingsModal({
+      section: section ?? null,
+      agentType: options?.agentType ?? null,
+    })
+    return
   }
   // Web mode: open in new window
   return openAppWindow(`settings-${section ?? "general"}`, () =>
