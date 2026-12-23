@@ -1,15 +1,20 @@
 "use client"
 
 /**
- * The NEW-CONVERSATION DEFAULT (mode & config option selections) per
- * agentType, in localStorage (codeg#1179). Written only by an explicit pick
- * in a draft (the surfaces decide at pick time); read by new drafts, and once
- * by a legacy conversation that never recorded a selection of its own. Every
- * existing conversation keeps its own selection on its row
+ * The NEW-CONVERSATION DEFAULT (non-mode config option selections such as
+ * model / effort) per agentType, in localStorage (codeg#1179). Written only by
+ * an explicit pick in a draft (the surfaces decide at pick time); read by new
+ * drafts, and once by a legacy conversation that never recorded a selection of
+ * its own. Every existing conversation keeps its own selection on its row
  * (`conversation.selector_state`, written by the backend), which the backend
  * replays on connect instead of this default — so picking in one
  * conversation never changes another, and changing the default never changes
  * an existing conversation.
+ *
+ * Session mode is intentionally NOT persisted here: every brand-new session
+ * starts from the backend's default auto mode unless explicitly overridden
+ * (for example via a one-off connect selection, assistant preset, delegation
+ * agent default, or per-call argument).
  *
  * Structure hash is stored alongside values — when the saved value no
  * longer exists in the current option set (item renamed / removed) the
@@ -27,6 +32,7 @@
 import type { SessionModeStateInfo } from "@/lib/types"
 
 const STORAGE_KEY = "codeg:selector-prefs"
+const MODE_CONFIG_OPTION_ID = "mode"
 
 interface SelectorPrefs {
   modeId?: string
@@ -71,19 +77,27 @@ function prefsOf(all: AllPrefs, agentType: string): SelectorPrefs | undefined {
   return retired ? all[retired] : undefined
 }
 
+function stripPersistedModeConfig(
+  values: Record<string, string> | undefined
+): Record<string, string> | undefined {
+  if (!values) return undefined
+  const entries = Object.entries(values).filter(
+    ([id]) => id !== MODE_CONFIG_OPTION_ID
+  )
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined
+}
+
 function updatePrefs(
   agentType: string,
   fn: (prefs: SelectorPrefs) => SelectorPrefs
 ) {
   const all = readAll()
   const existing = prefsOf(all, agentType)
-  // Re-project onto the current schema so legacy fields (`modesHash` /
-  // `configHash` from before the backend took ownership of preference
-  // application) don't survive across writes. Without this an upgrade
-  // user's first save would re-persist the stale hash bytes forever.
+  // Re-project onto the current schema so legacy fields (`modesHash`,
+  // `configHash`, sticky `modeId`, or persisted `configValues.mode`) don't
+  // survive across writes.
   const normalized: SelectorPrefs = {
-    modeId: existing?.modeId,
-    configValues: existing?.configValues,
+    configValues: stripPersistedModeConfig(existing?.configValues),
   }
   all[agentType] = fn(normalized)
   writeAll(all)
@@ -149,20 +163,22 @@ function healLegacyValues(
 
 // ── Read ──
 
-/** Read saved mode id for an agent (no validation, just the raw value). */
-export function getSavedModeId(agentType: string): string | null {
-  return prefsOf(readAll(), agentType)?.modeId ?? null
+/**
+ * Always returns `null`: new sessions do not inherit a sticky mode preference
+ * from localStorage (they start from the backend's default auto mode).
+ */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+export function getSavedModeId(_agentType: string): string | null {
+  return null
 }
 
 /**
- * Read all saved preferences for an agent. Returned shape mirrors what
- * the backend `acp_connect` command accepts (`preferred_mode_id` +
- * `preferred_config_values`). Null/empty fields are normalized so the
- * call site can pass the result through unchanged.
- *
- * The backend applies these on the freshly-attached session before any
- * `session_modes` / `session_config_options` event is emitted, so the
- * frontend never needs to "intercept event and overwrite, then sync back".
+ * Read all saved non-mode preferences for an agent. Returned shape mirrors
+ * what the backend `acp_connect` command accepts (`preferred_mode_id` +
+ * `preferred_config_values`). Persisted `modeId` and `configValues.mode` are
+ * intentionally ignored so new sessions always start from the backend's
+ * default auto mode, while a one-off {@link setConnectSelection} still keeps
+ * its explicit `mode` override for that single surface.
  */
 export function getSavedPrefsForConnect(
   agentType: string,
@@ -174,9 +190,10 @@ export function getSavedPrefsForConnect(
   configValues: Record<string, string> | null
 } {
   const prefs = prefsOf(readAll(), agentType)
+  const rawSaved = stripPersistedModeConfig(prefs?.configValues)
   const saved =
-    prefs?.configValues && Object.keys(prefs.configValues).length > 0
-      ? healLegacyValues(prefs.configValues)
+    rawSaved && Object.keys(rawSaved).length > 0
+      ? healLegacyValues(rawSaved)
       : null
   const own = contextKey != null ? connectSelections.get(contextKey) : null
   const configValues =
@@ -184,7 +201,7 @@ export function getSavedPrefsForConnect(
       ? { ...saved, ...own.configValues }
       : saved
   return {
-    modeId: prefs?.modeId ?? null,
+    modeId: null,
     configValues,
   }
 }
@@ -228,14 +245,14 @@ export function clearConnectSelection(contextKey: string) {
 
 // ── Save (user actions only) ──
 
+/** No-op: session mode picks apply only to the current session/draft. */
 export function saveModePreference(
-  agentType: string,
-  modes: SessionModeStateInfo
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  _agentType: string,
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  _modes: SessionModeStateInfo
 ) {
-  updatePrefs(agentType, (prefs) => ({
-    ...prefs,
-    modeId: modes.current_mode_id,
-  }))
+  /* intentionally not persisted */
 }
 
 export function saveConfigPreference(
@@ -243,6 +260,7 @@ export function saveConfigPreference(
   configId: string,
   valueId: string
 ) {
+  if (configId === MODE_CONFIG_OPTION_ID) return
   updatePrefs(agentType, (prefs) => ({
     ...prefs,
     configValues: { ...prefs.configValues, [configId]: valueId },

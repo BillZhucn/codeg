@@ -144,6 +144,19 @@ export interface AppWorkspaceStoreState {
    */
   upsertFolder: (detail: FolderDetail) => void
   /**
+   * Insert/replace a folder in `allFolders` ONLY, leaving the open sidebar
+   * `folders` list untouched. Used for closed folders created headlessly (e.g.
+   * delegation child or `codeg-cli` run in an unopened directory) so session
+   * tabs can resolve cwd, breadcrumbs, branch info, and ACP auto-connect.
+   */
+  upsertKnownFolder: (detail: FolderDetail) => void
+  /**
+   * Ensure a folder id exists in `allFolders` by fetching `getFolder(folderId)`
+   * once if absent. Deduplicates concurrent requests and caches misses until
+   * the next `fetchFolders` snapshot.
+   */
+  ensureFolderLoaded: (folderId: number) => Promise<FolderDetail | null>
+  /**
    * Drop a folder that no longer exists (a removed task worktree) from local
    * state — both lists plus its branch/HEAD entries. Idempotent: an unknown id
    * writes nothing, so a duplicate broadcast costs no re-render. The removal is
@@ -509,6 +522,58 @@ function rememberRemovedFolder(folderId: number): void {
 // `group_id` as ungrouped), so filtering the group list is the whole fix.
 const deletedGroupSeq = new Map<number, number>()
 
+// Sequence stamp for folders inserted/updated via `upsertFolder` /
+// `upsertKnownFolder`, so a `fetchFolders` snapshot that started earlier cannot
+// drop a newly ensured closed folder from `allFolders`.
+const knownFolderUpsertSeq = new Map<number, number>()
+
+function rememberKnownFolderUpsert(folderId: number): void {
+  folderMutationSeq += 1
+  knownFolderUpsertSeq.set(folderId, folderMutationSeq)
+  if (knownFolderUpsertSeq.size > DELETED_TOMBSTONE_CAP) {
+    const oldest = knownFolderUpsertSeq.keys().next().value
+    if (oldest !== undefined) knownFolderUpsertSeq.delete(oldest)
+  }
+}
+
+function knownUpsertedSince(folderId: number, seq: number): boolean {
+  const at = knownFolderUpsertSeq.get(folderId)
+  return at !== undefined && at > seq
+}
+
+// In-flight and failed on-demand `getFolder(folderId)` lookups for
+// `ensureFolderLoaded`.
+const folderLoadInFlight = new Map<
+  number,
+  { token: symbol; promise: Promise<FolderDetail | null> }
+>()
+const missingFolderIds = new Set<number>()
+
+function rememberMissingFolder(folderId: number): void {
+  missingFolderIds.add(folderId)
+  if (missingFolderIds.size > DELETED_TOMBSTONE_CAP) {
+    const oldest = missingFolderIds.values().next().value
+    if (oldest !== undefined) missingFolderIds.delete(oldest)
+  }
+}
+
+function sameFolderDetail(a: FolderDetail, b: FolderDetail): boolean {
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.path === b.path &&
+    a.git_branch === b.git_branch &&
+    a.default_agent_type === b.default_agent_type &&
+    a.last_opened_at === b.last_opened_at &&
+    a.sort_order === b.sort_order &&
+    a.color === b.color &&
+    a.parent_id === b.parent_id &&
+    a.kind === b.kind &&
+    a.alias === b.alias &&
+    a.group_id === b.group_id
+  )
+}
+
 /** True when `groupId` was deleted after a snapshot requested at `seq`. */
 function groupDeletedSince(groupId: number, seq: number): boolean {
   const at = deletedGroupSeq.get(groupId)
@@ -621,12 +686,26 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
         // newer one.
         if (fetchId < lastAppliedFolderFetch) return
         lastAppliedFolderFetch = fetchId
+        missingFolderIds.clear()
         const live = (list: FolderDetail[]) =>
           removedFolderSeq.size === 0
             ? list
             : list.filter((f) => !removedSince(f.id, seqAtRequest))
         const openList = live(openRaw)
-        const allList = live(allRaw)
+        const baseAllList = live(allRaw)
+        const preservedKnown =
+          knownFolderUpsertSeq.size === 0
+            ? []
+            : get().allFolders.filter(
+                (f) =>
+                  knownUpsertedSince(f.id, seqAtRequest) &&
+                  !removedSince(f.id, seqAtRequest) &&
+                  !baseAllList.some((x) => x.id === f.id)
+              )
+        const allList =
+          preservedKnown.length > 0
+            ? [...baseAllList, ...preservedKnown]
+            : baseAllList
         // Same subtraction for groups deleted after this snapshot was requested.
         const groupList =
           deletedGroupSeq.size === 0
@@ -1113,6 +1192,8 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       // The folder exists again (a retried task re-creating its worktree revives
       // the very same row/id) — drop any tombstone so refetches keep it.
       forgetRemovedFolder(detail.id)
+      missingFolderIds.delete(detail.id)
+      rememberKnownFolderUpsert(detail.id)
       const upsert = (prev: FolderDetail[]) => {
         const idx = prev.findIndex((f) => f.id === detail.id)
         if (idx >= 0) {
@@ -1136,12 +1217,83 @@ export const useAppWorkspaceStore = create<AppWorkspaceStoreState>()(
       })
     },
 
+    upsertKnownFolder: (detail) => {
+      forgetRemovedFolder(detail.id)
+      missingFolderIds.delete(detail.id)
+      rememberKnownFolderUpsert(detail.id)
+      const { allFolders, branches } = get()
+      const idx = allFolders.findIndex((f) => f.id === detail.id)
+      const shouldSeedBranch =
+        detail.git_branch != null && !branches.has(detail.id)
+      if (idx >= 0 && sameFolderDetail(allFolders[idx], detail)) {
+        if (shouldSeedBranch) {
+          const nextBranches = new Map(branches)
+          nextBranches.set(detail.id, detail.git_branch)
+          set({ branches: nextBranches })
+        }
+        return
+      }
+      const nextAll =
+        idx >= 0
+          ? allFolders.map((f, i) => (i === idx ? detail : f))
+          : [...allFolders, detail]
+      const patch: Partial<AppWorkspaceStoreState> = { allFolders: nextAll }
+      if (shouldSeedBranch) {
+        const nextBranches = new Map(branches)
+        nextBranches.set(detail.id, detail.git_branch)
+        patch.branches = nextBranches
+      }
+      set(patch)
+    },
+
+    ensureFolderLoaded: (folderId) => {
+      if (folderId <= 0) return Promise.resolve(null)
+      const existing = get().allFolders.find((f) => f.id === folderId)
+      if (existing) return Promise.resolve(existing)
+      if (missingFolderIds.has(folderId)) return Promise.resolve(null)
+      const inflight = folderLoadInFlight.get(folderId)
+      if (inflight) return inflight.promise
+      const seqAtRequest = folderMutationSeq
+      const token = Symbol(folderId)
+      const promise = apiGetFolder(folderId)
+        .then((detail) => {
+          if (
+            folderLoadInFlight.get(folderId)?.token !== token ||
+            removedSince(folderId, seqAtRequest)
+          ) {
+            return null
+          }
+          get().upsertKnownFolder(detail)
+          return detail
+        })
+        .catch((err) => {
+          console.error("[AppWorkspace] ensureFolderLoaded failed:", err)
+          if (
+            folderLoadInFlight.get(folderId)?.token === token &&
+            !removedSince(folderId, seqAtRequest)
+          ) {
+            rememberMissingFolder(folderId)
+          }
+          return null
+        })
+        .finally(() => {
+          if (folderLoadInFlight.get(folderId)?.token === token) {
+            folderLoadInFlight.delete(folderId)
+          }
+        })
+      folderLoadInFlight.set(folderId, { token, promise })
+      return promise
+    },
+
     applyFolderRemove: (folderId) => {
       // Same reasoning as `applyConversationRemove`: tabs closed while the
       // folder still existed are already on the reopen stack, and their cwd is
       // about to stop existing.
       forgetClosedTabsInFolder(folderId)
       rememberRemovedFolder(folderId)
+      knownFolderUpsertSeq.delete(folderId)
+      folderLoadInFlight.delete(folderId)
+      missingFolderIds.delete(folderId)
       // Disown any on-demand HEAD read still running for this folder. Dropping
       // the slot does two things at once: the id is free to be asked about again
       // the moment it comes back (`upsertFolder` revives the very same row id
@@ -1471,6 +1623,9 @@ export function resetAppWorkspaceStore() {
   parentLinkSeq.clear()
   removedFolderSeq.clear()
   deletedGroupSeq.clear()
+  knownFolderUpsertSeq.clear()
+  folderLoadInFlight.clear()
+  missingFolderIds.clear()
   gitHeadInFlight.clear()
   parentMutationSeq = 0
   folderMutationSeq = 0

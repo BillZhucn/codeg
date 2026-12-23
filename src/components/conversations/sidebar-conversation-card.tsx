@@ -76,8 +76,6 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ConversationStatusDot } from "./conversation-status-dot"
-import { SessionMatrixRow } from "./session-matrix-row"
-import type { MatrixMotion } from "./session-matrix-icon"
 import {
   SidebarRelativeTime,
   type SidebarRelativeClock,
@@ -319,14 +317,6 @@ interface SidebarConversationCardProps {
   activityMode?: boolean
   /** Optional inline project/chat label shown in flat Activity mode. */
   projectLabel?: string | null
-  /** Defined only for the opt-out matrix layout, shared across mounted rows. */
-  matrixMotion?: MatrixMotion
-  connectionKey?: string
-  previousDepth?: number
-  nextDepth?: number
-  runningChildren?: number
-  waitingChildren?: number
-  unreadChildren?: number
 }
 
 export const SidebarConversationCard = memo(function SidebarConversationCard({
@@ -354,13 +344,6 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
   onMarkChecked,
   activityMode = false,
   projectLabel = null,
-  matrixMotion,
-  connectionKey,
-  previousDepth = 0,
-  nextDepth = 0,
-  runningChildren = 0,
-  waitingChildren = 0,
-  unreadChildren = 0,
 }: SidebarConversationCardProps) {
   const t = useTranslations("Folder.conversationCard")
   const ime = useImeGuard()
@@ -536,92 +519,6 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
   const isCancelled = status === "cancelled" && !isAwaiting
   const isPinned = conversation.pinned_at != null
   const isCompleted = status === "completed"
-  const sourceBadge =
-    conversation.source === "cli" ? (
-      <span
-        className="inline-flex shrink-0 items-center"
-        title={tSidebar("cliBadge")}
-      >
-        <SquareTerminal
-          className="h-3 w-3 text-muted-foreground/60"
-          aria-hidden
-        />
-        <span className="sr-only">{tSidebar("cliBadge")}</span>
-      </span>
-    ) : isAsk ? (
-      <span className="inline-flex shrink-0 items-center" title={tAsk("title")}>
-        <MessageCircleQuestionMark
-          className="h-3 w-3 text-muted-foreground/60"
-          aria-hidden
-        />
-        <span className="sr-only">{tAsk("title")}</span>
-      </span>
-    ) : isCheck ? (
-      <span
-        className="inline-flex shrink-0 items-center"
-        title={tCheck("title")}
-      >
-        <ShieldCheck className="h-3 w-3 text-muted-foreground/60" aria-hidden />
-        <span className="sr-only">{tCheck("title")}</span>
-      </span>
-    ) : null
-  const quickActions = !isSubsession && (
-    <div className="hidden items-center gap-px group-hover:flex">
-      {onTogglePin && (
-        <button
-          type="button"
-          tabIndex={-1}
-          onClick={(e) => {
-            e.stopPropagation()
-            onTogglePin(conversation.id, !isPinned)
-          }}
-          title={isPinned ? t("unpin") : t("pin")}
-          aria-label={isPinned ? t("unpin") : t("pin")}
-          className={cn(
-            "flex h-6 w-6 shrink-0 items-center justify-end rounded-[0.375rem]",
-            "cursor-pointer outline-none transition-colors duration-150",
-            "text-muted-foreground/90 hover:text-sidebar-foreground"
-          )}
-        >
-          {isPinned ? (
-            <PinOff className="h-[0.875rem] w-[0.875rem]" />
-          ) : (
-            <Pin className="h-[0.875rem] w-[0.875rem]" />
-          )}
-        </button>
-      )}
-      <button
-        type="button"
-        tabIndex={-1}
-        onClick={(e) => {
-          e.stopPropagation()
-          onStatusChange(
-            conversation.id,
-            isCompleted ? "in_progress" : "completed"
-          )
-        }}
-        title={isCompleted ? t("reopen") : t("markCompleted")}
-        aria-label={isCompleted ? t("reopen") : t("markCompleted")}
-        className={cn(
-          "flex h-6 w-6 shrink-0 items-center justify-end rounded-[0.375rem]",
-          "cursor-pointer outline-none transition-colors duration-150",
-          "text-muted-foreground/90 hover:text-sidebar-foreground"
-        )}
-      >
-        <CheckCircle2 className="h-[0.875rem] w-[0.875rem]" />
-      </button>
-    </div>
-  )
-  const time =
-    relativeTimeClock && relativeTimeAt !== undefined ? (
-      <SidebarRelativeTime
-        timestamp={relativeTimeAt}
-        clock={relativeTimeClock}
-        className={timeLabelClassName}
-      />
-    ) : timeLabel ? (
-      <span className={timeLabelClassName}>{timeLabel}</span>
-    ) : null
 
   return (
     <>
@@ -641,10 +538,7 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
           <ContextMenuTrigger asChild>
             <HoverCardTrigger asChild onFocus={handleHoverTriggerFocus}>
               <div
-                className={cn(
-                  "relative bg-sidebar ws-transparent-bg",
-                  !matrixMotion && "h-[2rem]"
-                )}
+                className="relative h-[2rem] bg-sidebar ws-transparent-bg"
                 data-conv-key={`${conversation.agent_type}:${conversation.id}`}
                 // Per-level indent: shift the shared rail axis right by one step per
                 // depth. Root rows (depth 0) leave the var untouched so they inherit
@@ -659,253 +553,250 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                     : undefined
                 }
               >
-                {matrixMotion ? (
-                  <SessionMatrixRow
-                    conversation={conversation}
-                    isSelected={isSelected}
-                    isOpenInTab={isOpenInTab}
-                    awaiting={awaiting}
-                    unchecked={isUnchecked}
-                    expanded={expanded}
-                    onToggleExpand={hasChildren ? onToggleExpand : undefined}
+                <div
+                  data-unchecked={
+                    isUnchecked ? (isCancelled ? "failed" : "ready") : undefined
+                  }
+                  className={cn(
+                    "group relative flex h-[1.9375rem] w-full items-center",
+                    "rounded-full text-sidebar-foreground",
+                    "transition-colors duration-[120ms]",
+                    isSelected
+                      ? "bg-sidebar-primary/8"
+                      : isUnchecked
+                        ? isCancelled
+                          ? "bg-destructive/[0.045] hover:bg-[color-mix(in_oklab,var(--sidebar-accent),var(--sidebar-foreground)_2%)]"
+                          : "bg-emerald-500/[0.045] dark:bg-emerald-400/[0.06] hover:bg-[color-mix(in_oklab,var(--sidebar-accent),var(--sidebar-foreground)_2%)]"
+                        : "hover:bg-[color-mix(in_oklab,var(--sidebar-accent),var(--sidebar-foreground)_2%)]"
+                  )}
+                >
+                  <button
+                    data-conversation-id={conversation.id}
                     onClick={handleClick}
                     onDoubleClick={handleDblClick}
-                    projectLabel={projectLabel}
-                    time={time}
-                    tags={
-                      <ConversationTagChips
-                        tags={tags}
-                        branch={branch}
-                        max={CARD_TAG_LIMIT}
-                        size="xs"
-                        className="max-w-[38%] shrink overflow-hidden"
-                      />
-                    }
-                    source={sourceBadge}
-                    actions={quickActions}
-                    depth={depth}
-                    previousDepth={previousDepth}
-                    nextDepth={nextDepth}
-                    motion={matrixMotion}
-                    connectionKey={connectionKey}
-                    runningChildren={runningChildren}
-                    waitingChildren={waitingChildren}
-                    unreadChildren={unreadChildren}
-                  />
-                ) : (
-                  <div
-                    data-unchecked={
-                      isUnchecked
-                        ? isCancelled
-                          ? "failed"
-                          : "ready"
-                        : undefined
-                    }
                     className={cn(
-                      "group relative flex h-[1.9375rem] w-full items-center",
-                      "rounded-full text-sidebar-foreground",
-                      "transition-colors duration-[120ms]",
-                      isSelected
-                        ? "bg-sidebar-primary/8"
-                        : isUnchecked
-                          ? isCancelled
-                            ? "bg-destructive/[0.045] hover:bg-[color-mix(in_oklab,var(--sidebar-accent),var(--sidebar-foreground)_2%)]"
-                            : "bg-emerald-500/[0.045] dark:bg-emerald-400/[0.06] hover:bg-[color-mix(in_oklab,var(--sidebar-accent),var(--sidebar-foreground)_2%)]"
-                          : "hover:bg-[color-mix(in_oklab,var(--sidebar-accent),var(--sidebar-foreground)_2%)]"
+                      "relative flex h-full min-w-0 flex-1 items-center gap-[0.625rem] text-left outline-none",
+                      "rounded-full",
+                      "pr-[0.25rem]"
                     )}
+                    // Rail-axis-relative left padding (was a fixed `pl-7`): at depth 0
+                    // this resolves to 0.875rem + 0.875rem = 1.75rem (= pl-7), so root
+                    // rows are pixel-identical; deeper rows inherit the shifted var.
+                    style={{
+                      paddingLeft:
+                        "calc(var(--conv-rail-axis, 0.875rem) + 0.875rem)",
+                    }}
                   >
-                    <button
-                      data-conversation-id={conversation.id}
-                      onClick={handleClick}
-                      onDoubleClick={handleDblClick}
-                      className={cn(
-                        "relative flex h-full min-w-0 flex-1 items-center gap-[0.625rem] text-left outline-none",
-                        "rounded-full",
-                        "pr-[0.25rem]"
-                      )}
-                      // Rail-axis-relative left padding (was a fixed `pl-7`): at depth 0
-                      // this resolves to 0.875rem + 0.875rem = 1.75rem (= pl-7), so root
-                      // rows are pixel-identical; deeper rows inherit the shifted var.
-                      style={{
-                        paddingLeft:
-                          "calc(var(--conv-rail-axis, 0.875rem) + 0.875rem)",
-                      }}
-                    >
-                      {/* Ancestor guide rails (depth ≥ 1): keep each parent's vertical
+                    {/* Ancestor guide rails (depth ≥ 1): keep each parent's vertical
                     line continuous down through this nested row, so the child's
                     left rail aligns under the parent's. */}
-                      <SubsessionAncestorRails depth={depth} />
-                      {/* This row's OWN rail, through its agent icon, at the (depth-
+                    <SubsessionAncestorRails depth={depth} />
+                    {/* This row's OWN rail, through its agent icon, at the (depth-
                     shifted) rail axis. Omitted for root rows in flat Activity mode
                     since there is no enclosing folder spine to connect. */}
-                      {!(activityMode && depth === 0) && (
-                        <span
-                          aria-hidden
-                          className={CONV_RAIL_CLASS}
-                          style={{
-                            ...railSpan(false),
-                            left: "calc(var(--conv-rail-axis, 0.875rem) - 0.5px)",
-                          }}
+                    {!(activityMode && depth === 0) && (
+                      <span
+                        aria-hidden
+                        className={CONV_RAIL_CLASS}
+                        style={{
+                          ...railSpan(false),
+                          left: "calc(var(--conv-rail-axis, 0.875rem) - 0.5px)",
+                        }}
+                      />
+                    )}
+                    <div
+                      className={cn(
+                        "pointer-events-none absolute top-1/2 z-10 flex items-center justify-center",
+                        // With children, the row hover (or focus) swaps this agent
+                        // icon out for the expand chevron at the same spot — fade it
+                        // so the two cross-fade in place. On touch (no hover) the
+                        // chevron is always shown, so the icon is always hidden.
+                        hasChildren &&
+                          onToggleExpand &&
+                          "transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0 [@media(hover:none)]:opacity-0"
+                      )}
+                      style={{
+                        left: "var(--conv-rail-axis, 0.875rem)",
+                        width: "0.875rem",
+                        height: "0.875rem",
+                        transform: "translate(-50%, -50%)",
+                      }}
+                      aria-hidden
+                    >
+                      {conversation.assistant_id != null ||
+                      conversation.bot_uid != null ? (
+                        <SubsessionAssistantAvatar
+                          id={conversation.assistant_id ?? null}
+                          botUid={conversation.bot_uid ?? null}
+                          name={conversation.assistant_name ?? ""}
+                        />
+                      ) : (
+                        <AgentIcon
+                          agentType={conversation.agent_type}
+                          className="h-[0.75rem] w-[0.75rem]"
                         />
                       )}
-                      <div
-                        className={cn(
-                          "pointer-events-none absolute top-1/2 z-10 flex items-center justify-center",
-                          // With children, the row hover (or focus) swaps this agent
-                          // icon out for the expand chevron at the same spot — fade it
-                          // so the two cross-fade in place. On touch (no hover) the
-                          // chevron is always shown, so the icon is always hidden.
-                          hasChildren &&
-                            onToggleExpand &&
-                            "transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0 [@media(hover:none)]:opacity-0"
-                        )}
-                        style={{
-                          left: "var(--conv-rail-axis, 0.875rem)",
-                          width: "0.875rem",
-                          height: "0.875rem",
-                          transform: "translate(-50%, -50%)",
-                        }}
-                        aria-hidden
-                      >
-                        {conversation.assistant_id != null ||
-                        conversation.bot_uid != null ? (
-                          <SubsessionAssistantAvatar
-                            id={conversation.assistant_id ?? null}
-                            botUid={conversation.bot_uid ?? null}
-                            name={conversation.assistant_name ?? ""}
-                          />
-                        ) : (
-                          <AgentIcon
-                            agentType={conversation.agent_type}
-                            className="h-[0.75rem] w-[0.75rem]"
-                          />
-                        )}
-                        <ConversationStatusDot
-                          status={status}
-                          attention={awaiting}
-                          unchecked={isUnchecked}
-                          size="sm"
-                          className="absolute -right-0.5 -bottom-0.5 ring-2 ring-sidebar"
-                          title={
-                            awaiting
-                              ? tSidebar(`statusAwaiting.${awaiting}`)
-                              : isUnchecked
-                                ? tSidebar(
-                                    isCancelled
-                                      ? "statusUncheckedFailedBadge"
-                                      : "statusUncheckedBadge"
-                                  )
-                                : undefined
-                          }
-                        />
-                      </div>
+                      <ConversationStatusDot
+                        status={status}
+                        attention={awaiting}
+                        unchecked={isUnchecked}
+                        size="sm"
+                        className="absolute -right-0.5 -bottom-0.5 ring-2 ring-sidebar"
+                        title={
+                          awaiting
+                            ? tSidebar(`statusAwaiting.${awaiting}`)
+                            : isUnchecked
+                              ? tSidebar(
+                                  isCancelled
+                                    ? "statusUncheckedFailedBadge"
+                                    : "statusUncheckedBadge"
+                                )
+                              : undefined
+                        }
+                      />
+                    </div>
 
-                      {/* Grows into the free width only as far as its own text
+                    {/* Grows into the free width only as far as its own text
                     (`max-w-max`), so the chips sit right after the title
                     rather than at the far end. A long title still yields
                     first: its basis is zero, so the chips take their width
                     before it takes the rest. */}
-                      <span
-                        className={cn(
-                          "relative min-w-0 max-w-max flex-1 truncate text-[0.875rem]",
-                          isUnchecked
-                            ? "font-medium text-sidebar-foreground"
-                            : cn("font-normal", isOpenInTab && "text-primary")
-                        )}
-                      >
-                        {formatConversationTitle(conversation.title) ||
-                          t("untitledConversation")}
-                      </span>
-                      {/* Inline, inside the row's fixed 2rem height: the list's
+                    <span
+                      className={cn(
+                        "relative min-w-0 max-w-max flex-1 truncate text-[0.875rem]",
+                        isUnchecked
+                          ? "font-medium text-sidebar-foreground"
+                          : cn("font-normal", isOpenInTab && "text-primary")
+                      )}
+                    >
+                      {formatConversationTitle(conversation.title) ||
+                        t("untitledConversation")}
+                    </span>
+                    {/* Inline, inside the row's fixed 2rem height: the list's
                     virtualizer and rail geometry assume one line per row. The
                     full set of tags is in the hover bubble. Capped so the
                     title keeps 3.5rem (the cap counts the 0.375rem between
                     them): on a narrow sidebar the chips — not the title — give
                     way. A floor on the title would do the same, but would also
                     hold a short title's box open and push the chips off it. */}
-                      <ConversationTagChips
-                        tags={tags}
-                        branch={branch}
-                        max={CARD_TAG_LIMIT}
-                        size="xs"
-                        className="relative -ml-[0.25rem] max-w-[calc(100%-3.875rem)] shrink overflow-hidden"
-                      />
-                      {/* Right-aligned trailing metadata cluster: CLI/ask/check glyph +
+                    <ConversationTagChips
+                      tags={tags}
+                      branch={branch}
+                      max={CARD_TAG_LIMIT}
+                      size="xs"
+                      className="relative -ml-[0.25rem] max-w-[calc(100%-3.875rem)] shrink overflow-hidden"
+                    />
+                    {/* Right-aligned trailing metadata cluster: CLI/ask/check glyph +
                     flat Activity project chip, so every row's project chip right
                     edge aligns cleanly beside the fixed-width time column. */}
-                      {(projectLabel && !isSubsession) ||
-                      conversation.source === "cli" ||
-                      isAsk ||
-                      isCheck ? (
-                        <span className="ml-auto inline-flex shrink-0 items-center gap-1">
-                          {sourceBadge}
-                          {projectLabel && !isSubsession ? (
-                            <span
-                              data-project-chip=""
-                              title={projectLabel}
-                              className="inline-flex max-w-[5.25rem] shrink-0 items-center overflow-hidden rounded-full bg-sidebar-accent/70 px-1.5 py-0.5 text-[0.6875rem] leading-none text-muted-foreground"
-                            >
-                              <span className="truncate">{projectLabel}</span>
+                    {(projectLabel && !isSubsession) ||
+                    conversation.source === "cli" ||
+                    isAsk ||
+                    isCheck ? (
+                      <span className="ml-auto inline-flex shrink-0 items-center gap-1">
+                        {conversation.source === "cli" ? (
+                          <span
+                            className="inline-flex shrink-0 items-center"
+                            title={tSidebar("cliBadge")}
+                          >
+                            <SquareTerminal
+                              className="h-3 w-3 text-muted-foreground/60"
+                              aria-hidden
+                            />
+                            <span className="sr-only">
+                              {tSidebar("cliBadge")}
                             </span>
-                          ) : null}
-                        </span>
-                      ) : null}
-                      {/* No mark for a conversation re-parented out of a removed
+                          </span>
+                        ) : isAsk ? (
+                          <span
+                            className="inline-flex shrink-0 items-center"
+                            title={tAsk("title")}
+                          >
+                            <MessageCircleQuestionMark
+                              className="h-3 w-3 text-muted-foreground/60"
+                              aria-hidden
+                            />
+                            <span className="sr-only">{tAsk("title")}</span>
+                          </span>
+                        ) : isCheck ? (
+                          <span
+                            className="inline-flex shrink-0 items-center"
+                            title={tCheck("title")}
+                          >
+                            <ShieldCheck
+                              className="h-3 w-3 text-muted-foreground/60"
+                              aria-hidden
+                            />
+                            <span className="sr-only">{tCheck("title")}</span>
+                          </span>
+                        ) : null}
+                        {projectLabel && !isSubsession ? (
+                          <span
+                            data-project-chip=""
+                            title={projectLabel}
+                            className="inline-flex max-w-[5.25rem] shrink-0 items-center overflow-hidden rounded-full bg-sidebar-accent/70 px-1.5 py-0.5 text-[0.6875rem] leading-none text-muted-foreground"
+                          >
+                            <span className="truncate">{projectLabel}</span>
+                          </span>
+                        ) : null}
+                      </span>
+                    ) : null}
+                    {/* No mark for a conversation re-parented out of a removed
                     worktree (`origin_cwd`): the row stays quiet about it, and
                     the hover bubble names the original path instead. */}
-                    </button>
+                  </button>
 
-                    {/* Expand/collapse affordance for delegation children. It overlays
+                  {/* Expand/collapse affordance for delegation children. It overlays
                   the agent icon at the rail axis: idle shows the icon, and
                   hovering (or focusing) the row swaps in this chevron at the very
                   same spot while the icon fades. A sibling of the row button (HTML
                   forbids nested buttons) with `stopPropagation` so a toggle never
                   selects the row; pointer events stay off until revealed so a
                   click on the icon area still selects the row when not hovering. */}
-                    {hasChildren && onToggleExpand && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          onToggleExpand(conversation.id)
-                        }}
-                        aria-label={
-                          expanded
-                            ? t("collapseSubsessions")
-                            : t("expandSubsessions")
-                        }
-                        aria-expanded={expanded}
-                        title={
-                          expanded
-                            ? t("collapseSubsessions")
-                            : t("expandSubsessions")
-                        }
+                  {hasChildren && onToggleExpand && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onToggleExpand(conversation.id)
+                      }}
+                      aria-label={
+                        expanded
+                          ? t("collapseSubsessions")
+                          : t("expandSubsessions")
+                      }
+                      aria-expanded={expanded}
+                      title={
+                        expanded
+                          ? t("collapseSubsessions")
+                          : t("expandSubsessions")
+                      }
+                      className={cn(
+                        "absolute top-0 bottom-0 z-20 flex items-center justify-center",
+                        "cursor-pointer outline-none",
+                        "opacity-0 pointer-events-none transition-opacity duration-150",
+                        "group-hover:opacity-100 group-hover:pointer-events-auto",
+                        "group-focus-within:opacity-100 group-focus-within:pointer-events-auto",
+                        "[@media(hover:none)]:opacity-100 [@media(hover:none)]:pointer-events-auto"
+                      )}
+                      style={{
+                        left: "var(--conv-rail-axis, 0.875rem)",
+                        width: "0.875rem",
+                        transform: "translateX(-50%)",
+                      }}
+                    >
+                      <ChevronRight
+                        aria-hidden
                         className={cn(
-                          "absolute top-0 bottom-0 z-20 flex items-center justify-center",
-                          "cursor-pointer outline-none",
-                          "opacity-0 pointer-events-none transition-opacity duration-150",
-                          "group-hover:opacity-100 group-hover:pointer-events-auto",
-                          "group-focus-within:opacity-100 group-focus-within:pointer-events-auto",
-                          "[@media(hover:none)]:opacity-100 [@media(hover:none)]:pointer-events-auto"
+                          "h-3 w-3 shrink-0 text-muted-foreground/70",
+                          "transition-transform duration-200 ease-out",
+                          expanded && "rotate-90"
                         )}
-                        style={{
-                          left: "var(--conv-rail-axis, 0.875rem)",
-                          width: "0.875rem",
-                          transform: "translateX(-50%)",
-                        }}
-                      >
-                        <ChevronRight
-                          aria-hidden
-                          className={cn(
-                            "h-3 w-3 shrink-0 text-muted-foreground/70",
-                            "transition-transform duration-200 ease-out",
-                            expanded && "rotate-90"
-                          )}
-                        />
-                      </button>
-                    )}
+                      />
+                    </button>
+                  )}
 
-                    {/* Right slot: sizes to its content — the time / status badge
+                  {/* Right slot: sizes to its content — the time / status badge
                   normally, the two quick-action buttons (pin, done) on hover —
                   so it never reserves more width than what is actually shown
                   (the title reflows slightly on hover). Meta and buttons swap via
@@ -915,103 +806,106 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                   clicks don't select the conversation; `tabIndex={-1}` keeps them
                   mouse-only (the context menu Pin/Unpin + Status is the keyboard/
                   AT-accessible path). */}
-                    {/* pr-[0.375rem] + the list's px-1.5 (0.375rem) puts the time
+                  {/* pr-[0.375rem] + the list's px-1.5 (0.375rem) puts the time
                   badge / hover action buttons at a uniform 0.75rem inset from the
                   sidebar border — the same right edge as the section-header
                   actions, folder-header actions, and New chat / Search shortcut
                   badges. */}
-                    <div className="flex h-full shrink-0 items-center pr-[0.375rem]">
-                      <span
-                        className={cn(
-                          "flex items-center",
-                          activityMode && "min-w-[2.25rem] justify-end",
-                          // Roots swap the badge out for the hover actions; sub-sessions
-                          // have no actions, so keep the badge (incl. the running
-                          // spinner) visible on hover.
-                          !isSubsession && "group-hover:hidden"
-                        )}
-                      >
-                        {awaiting != null ? (
-                          // 最值得打断用户的一个状态，所以占用运行中转圈和时间
-                          // 争的那一格。只画一个静态紫色的 Hand 图标：等待原因
-                          // 留在 title 和 sr-only 里，行上不再有可见文案。容器与
-                          // 下面取消状态的 XCircle 完全一致，两个图标于是落在同一
-                          // 个 x 上；悬停也一视同仁地让位给快捷操作。
-                          <span
-                            className="relative inline-flex shrink-0 items-center justify-center"
-                            title={tSidebar(`statusAwaiting.${awaiting}`)}
-                          >
-                            <Hand
-                              className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300"
-                              aria-hidden
-                            />
-                            <span className="sr-only">
-                              {tSidebar(`statusAwaiting.${awaiting}`)}
-                            </span>
+                  <div className="flex h-full shrink-0 items-center pr-[0.375rem]">
+                    <span
+                      className={cn(
+                        "flex items-center",
+                        activityMode && "min-w-[2.25rem] justify-end",
+                        // Roots swap the badge out for the hover actions; sub-sessions
+                        // have no actions, so keep the badge (incl. the running
+                        // spinner) visible on hover.
+                        !isSubsession && "group-hover:hidden"
+                      )}
+                    >
+                      {awaiting != null ? (
+                        // 最值得打断用户的一个状态，所以占用运行中转圈和时间
+                        // 争的那一格。只画一个静态紫色的 Hand 图标：等待原因
+                        // 留在 title 和 sr-only 里，行上不再有可见文案。容器与
+                        // 下面取消状态的 XCircle 完全一致，两个图标于是落在同一
+                        // 个 x 上；悬停也一视同仁地让位给快捷操作。
+                        <span
+                          className="relative inline-flex shrink-0 items-center justify-center"
+                          title={tSidebar(`statusAwaiting.${awaiting}`)}
+                        >
+                          <Hand
+                            className="h-3.5 w-3.5 text-violet-700 dark:text-violet-300"
+                            aria-hidden
+                          />
+                          <span className="sr-only">
+                            {tSidebar(`statusAwaiting.${awaiting}`)}
                           </span>
-                        ) : isRunning ? (
-                          <span
-                            className="relative inline-flex shrink-0 items-center justify-center"
-                            title={tSidebar("statusRunningBadge")}
-                          >
-                            {/* The turn is on a span, not the icon: an SVG
+                        </span>
+                      ) : isRunning ? (
+                        <span
+                          className="relative inline-flex shrink-0 items-center justify-center"
+                          title={tSidebar("statusRunningBadge")}
+                        >
+                          {/* The turn is on a span, not the icon: an SVG
                               element's transform animates on the main thread,
                               laying the page out every frame for as long as
                               the conversation runs. */}
-                            <span
-                              className="inline-flex animate-spin"
-                              aria-hidden
-                            >
-                              <Loader2 className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                            </span>
-                            <span className="sr-only">
-                              {tSidebar("statusRunningBadge")}
-                            </span>
-                          </span>
-                        ) : isUnchecked ? (
-                          isCancelled ? (
-                            <span
-                              data-unchecked-badge="failed"
-                              className="inline-flex h-[1.125rem] shrink-0 items-center gap-0.5 rounded-full bg-destructive/12 px-1.5 text-[0.6875rem] font-medium leading-none text-destructive"
-                              title={tSidebar("statusUncheckedFailedTooltip")}
-                            >
-                              <XCircle
-                                className="h-3 w-3 shrink-0"
-                                aria-hidden
-                              />
-                              <span>{tSidebar("statusUncheckedShort")}</span>
-                            </span>
-                          ) : (
-                            <span
-                              data-unchecked-badge="ready"
-                              className="inline-flex h-[1.125rem] shrink-0 items-center gap-0.5 rounded-full bg-emerald-500/12 px-1.5 text-[0.6875rem] font-medium leading-none text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"
-                              title={tSidebar("statusUncheckedTooltip")}
-                            >
-                              <CheckCircle2
-                                className="h-3 w-3 shrink-0"
-                                aria-hidden
-                              />
-                              <span>{tSidebar("statusUncheckedShort")}</span>
-                            </span>
-                          )
-                        ) : isCancelled ? (
                           <span
-                            className="relative inline-flex shrink-0 items-center justify-center"
-                            title={tSidebar("statusCancelledBadge")}
+                            className="inline-flex animate-spin"
+                            aria-hidden
                           >
-                            <XCircle
-                              className="h-3.5 w-3.5 text-destructive"
-                              aria-hidden
-                            />
-                            <span className="sr-only">
-                              {tSidebar("statusCancelledBadge")}
-                            </span>
+                            <Loader2 className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                          </span>
+                          <span className="sr-only">
+                            {tSidebar("statusRunningBadge")}
+                          </span>
+                        </span>
+                      ) : isUnchecked ? (
+                        isCancelled ? (
+                          <span
+                            data-unchecked-badge="failed"
+                            className="inline-flex h-[1.125rem] shrink-0 items-center gap-0.5 rounded-full bg-destructive/12 px-1.5 text-[0.6875rem] font-medium leading-none text-destructive"
+                            title={tSidebar("statusUncheckedFailedTooltip")}
+                          >
+                            <XCircle className="h-3 w-3 shrink-0" aria-hidden />
+                            <span>{tSidebar("statusUncheckedShort")}</span>
                           </span>
                         ) : (
-                          time
-                        )}
-                      </span>
-                      {/* Hover quick actions — roots only (sub-sessions opt out above).
+                          <span
+                            data-unchecked-badge="ready"
+                            className="inline-flex h-[1.125rem] shrink-0 items-center gap-0.5 rounded-full bg-emerald-500/12 px-1.5 text-[0.6875rem] font-medium leading-none text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"
+                            title={tSidebar("statusUncheckedTooltip")}
+                          >
+                            <CheckCircle2
+                              className="h-3 w-3 shrink-0"
+                              aria-hidden
+                            />
+                            <span>{tSidebar("statusUncheckedShort")}</span>
+                          </span>
+                        )
+                      ) : isCancelled ? (
+                        <span
+                          className="relative inline-flex shrink-0 items-center justify-center"
+                          title={tSidebar("statusCancelledBadge")}
+                        >
+                          <XCircle
+                            className="h-3.5 w-3.5 text-destructive"
+                            aria-hidden
+                          />
+                          <span className="sr-only">
+                            {tSidebar("statusCancelledBadge")}
+                          </span>
+                        </span>
+                      ) : relativeTimeClock && relativeTimeAt !== undefined ? (
+                        <SidebarRelativeTime
+                          timestamp={relativeTimeAt}
+                          clock={relativeTimeClock}
+                          className={timeLabelClassName}
+                        />
+                      ) : timeLabel ? (
+                        <span className={timeLabelClassName}>{timeLabel}</span>
+                      ) : null}
+                    </span>
+                    {/* Hover quick actions — roots only (sub-sessions opt out above).
                     Default /90 is the lightest muted shade that still clears the
                     3:1 non-text-contrast bar over the row's hover background; hover
                     deepens to full foreground. The folder ⋯ button shares this
@@ -1020,10 +914,57 @@ export const SidebarConversationCard = memo(function SidebarConversationCard({
                     slot's right edge (0.75rem) — the same edge the default
                     time/status badge fills — instead of sitting ~5px in as a
                     centred icon in a transparent box would. */}
-                      {quickActions}
-                    </div>
+                    {!isSubsession && (
+                      <div className="hidden items-center gap-px group-hover:flex">
+                        {onTogglePin && (
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onTogglePin(conversation.id, !isPinned)
+                            }}
+                            title={isPinned ? t("unpin") : t("pin")}
+                            aria-label={isPinned ? t("unpin") : t("pin")}
+                            className={cn(
+                              "flex h-6 w-6 shrink-0 items-center justify-end rounded-[0.375rem]",
+                              "cursor-pointer outline-none transition-colors duration-150",
+                              "text-muted-foreground/90 hover:text-sidebar-foreground"
+                            )}
+                          >
+                            {isPinned ? (
+                              <PinOff className="h-[0.875rem] w-[0.875rem]" />
+                            ) : (
+                              <Pin className="h-[0.875rem] w-[0.875rem]" />
+                            )}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          tabIndex={-1}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onStatusChange(
+                              conversation.id,
+                              isCompleted ? "in_progress" : "completed"
+                            )
+                          }}
+                          title={isCompleted ? t("reopen") : t("markCompleted")}
+                          aria-label={
+                            isCompleted ? t("reopen") : t("markCompleted")
+                          }
+                          className={cn(
+                            "flex h-6 w-6 shrink-0 items-center justify-end rounded-[0.375rem]",
+                            "cursor-pointer outline-none transition-colors duration-150",
+                            "text-muted-foreground/90 hover:text-sidebar-foreground"
+                          )}
+                        >
+                          <CheckCircle2 className="h-[0.875rem] w-[0.875rem]" />
+                        </button>
+                      </div>
+                    )}
                   </div>
-                )}
+                </div>
               </div>
             </HoverCardTrigger>
           </ContextMenuTrigger>

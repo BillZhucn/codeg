@@ -18,17 +18,47 @@ function seed(prefs: Record<string, unknown>) {
 describe("selector-prefs-storage", () => {
   beforeEach(() => localStorage.clear())
 
-  it("round-trips a mode and config picks", () => {
+  it("persists non-mode config picks and never persists mode", () => {
     saveModePreference("codex", {
       current_mode_id: "plan",
       available_modes: [],
     })
+    saveConfigPreference("codex", "mode", "plan")
     saveConfigPreference("codex", "model", "gpt-5.3-codex")
-    expect(getSavedModeId("codex")).toBe("plan")
+    expect(getSavedModeId("codex")).toBeNull()
     expect(getSavedPrefsForConnect("codex")).toEqual({
-      modeId: "plan",
+      modeId: null,
       configValues: { model: "gpt-5.3-codex" },
     })
+  })
+
+  it("ignores legacy persisted modeId and configValues.mode on read", () => {
+    seed({
+      codex: {
+        modeId: "plan",
+        configValues: { mode: "plan", model: "gpt-5.3-codex" },
+      },
+      claude_code: {
+        modeId: "default",
+        configValues: { mode: "default" },
+      },
+    })
+    expect(getSavedModeId("codex")).toBeNull()
+    expect(getSavedPrefsForConnect("codex")).toEqual({
+      modeId: null,
+      configValues: { model: "gpt-5.3-codex" },
+    })
+    expect(getSavedPrefsForConnect("claude_code")).toEqual({
+      modeId: null,
+      configValues: null,
+    })
+
+    saveConfigPreference("codex", "effort", "high")
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}").codex).toEqual(
+      {
+        configValues: { model: "gpt-5.3-codex", effort: "high" },
+      }
+    )
   })
 
   it("reports nothing for an agent with no saved prefs", () => {
@@ -152,32 +182,41 @@ describe("selector-prefs-storage", () => {
     })
   })
 
-  it("starts the built-in Kiro from the retired custom agent's picks", () => {
+  it("starts the built-in Kiro from the retired custom agent's non-mode picks", () => {
     // The migration that turned `custom:kiro-cli` into `kiro` never sees this
-    // device-local store, so a user's chosen Kiro agent would silently reset.
-    seed({ "custom:kiro-cli": { modeId: "reviewer" } })
-    expect(getSavedModeId("kiro")).toBe("reviewer")
+    // device-local store, so a user's chosen non-mode options carry over while
+    // legacy mode picks are ignored.
+    seed({
+      "custom:kiro-cli": {
+        modeId: "reviewer",
+        configValues: { mode: "reviewer", effort: "high" },
+      },
+    })
+    expect(getSavedModeId("kiro")).toBeNull()
     expect(getSavedPrefsForConnect("kiro")).toEqual({
-      modeId: "reviewer",
-      configValues: null,
+      modeId: null,
+      configValues: { effort: "high" },
     })
 
-    // The built-in's first pick keeps the inherited one beside it…
+    // The built-in's first pick keeps the inherited non-mode value beside it…
     saveConfigPreference("kiro", "model", "claude-sonnet-5")
     expect(getSavedPrefsForConnect("kiro")).toEqual({
-      modeId: "reviewer",
-      configValues: { model: "claude-sonnet-5" },
+      modeId: null,
+      configValues: { effort: "high", model: "claude-sonnet-5" },
     })
-    // …and from then on its own entry is the one that counts.
+    // …and mode picks are never persisted.
     saveModePreference("kiro", {
       current_mode_id: "kiro_planner",
       available_modes: [],
     })
-    expect(getSavedModeId("kiro")).toBe("kiro_planner")
+    expect(getSavedModeId("kiro")).toBeNull()
     // The custom agent's entry is never rewritten.
     expect(
       JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}")["custom:kiro-cli"]
-    ).toEqual({ modeId: "reviewer" })
+    ).toEqual({
+      modeId: "reviewer",
+      configValues: { mode: "reviewer", effort: "high" },
+    })
   })
 
   it("prefers the built-in Kiro's own picks over the retired agent's", () => {
@@ -194,20 +233,21 @@ describe("selector-prefs-storage", () => {
   describe("one-off connect selections", () => {
     beforeEach(() => clearConnectSelection("ask-1"))
 
-    it("lays a surface's own selection over the saved default", () => {
-      saveModePreference("codex", {
-        current_mode_id: "plan",
-        available_modes: [],
+    it("lays a surface's own selection (including one-off mode) over the saved default", () => {
+      seed({
+        codex: {
+          modeId: "default",
+          configValues: { mode: "default", model: "gpt-5.3-codex" },
+        },
       })
-      saveConfigPreference("codex", "model", "gpt-5.3-codex")
       saveConfigPreference("codex", "effort", "high")
-      setConnectSelection("ask-1", "codex", { model: "gpt-6.2" })
+      setConnectSelection("ask-1", "codex", { mode: "plan", model: "gpt-6.2" })
 
       expect(getSavedPrefsForConnect("codex", "ask-1")).toEqual({
-        modeId: "plan",
-        configValues: { model: "gpt-6.2", effort: "high" },
+        modeId: null,
+        configValues: { mode: "plan", model: "gpt-6.2", effort: "high" },
       })
-      // Other surfaces still start from the default, which is untouched.
+      // Other surfaces still start from the default, which has no mode.
       expect(getSavedPrefsForConnect("codex", "tab-2").configValues).toEqual({
         model: "gpt-5.3-codex",
         effort: "high",

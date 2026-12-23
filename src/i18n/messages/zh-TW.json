@@ -184,11 +184,6 @@
       "sectionDescription": "新會話頁面輸入框上方顯示的「程式開發 / 日常辦公」快捷卡片區域。",
       "showQuickActions": "在新會話頁面顯示"
     },
-    "sessionMatrix": {
-      "sectionTitle": "會話列表",
-      "sectionDescription": "7×7 點陣以不同顏色顯示執行階段，細直線標示子會話。關閉後立即還原本機的原版列表。",
-      "enable": "點陣會話列表"
-    },
     "chatAnimations": {
       "sectionTitle": "聊天區域動畫",
       "sectionDescription": "對話區域內的摺疊/展開、工具呼叫、工作狀態等動畫，以及平滑捲動。關閉後介面會立即更新、不再有過渡動畫；載入轉圈圖示仍會旋轉。",
@@ -2442,11 +2437,6 @@
       "runningCountBadge": "{count} 個會話進行中",
       "statusCancelledBadge": "已取消",
       "awaitingCountBadge": "{count, plural, other {# 個會話在等你}}",
-      "statusUnread": "未讀",
-      "phaseThinking": "思考中",
-      "phaseTool": "執行工具",
-      "phaseDelegating": "平行委派",
-      "phaseWriting": "輸出中",
       "statusAwaiting": {
         "permission": "待你授權",
         "question": "待你回答",

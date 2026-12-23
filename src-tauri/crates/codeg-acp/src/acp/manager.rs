@@ -795,6 +795,39 @@ pub fn launch_dir_matches(launch: Option<&std::path::Path>, current: &str) -> bo
     }
 }
 
+fn launch_dir_within(launch: Option<&std::path::Path>, root: &str) -> bool {
+    let Some(launch) = launch else {
+        return false;
+    };
+    if launch_dir_matches(Some(launch), root) {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(launch), std::fs::canonicalize(root)) {
+        return a.starts_with(&b);
+    }
+    #[cfg(windows)]
+    {
+        let norm = |s: &str| s.replace('/', "\\").to_ascii_lowercase();
+        let a = std::path::PathBuf::from(norm(&launch.to_string_lossy()));
+        let b = std::path::PathBuf::from(norm(root));
+        a.starts_with(&b)
+    }
+    #[cfg(not(windows))]
+    {
+        launch.starts_with(std::path::Path::new(root))
+    }
+}
+
+fn is_connection_in_worktree(
+    state: &crate::acp::session_state::SessionState,
+    folder_id: i32,
+    worktree_path: Option<&str>,
+) -> bool {
+    state.folder_id == Some(folder_id)
+        || state.opened_folder_id == Some(folder_id)
+        || worktree_path.is_some_and(|wt| launch_dir_within(state.working_dir.as_deref(), wt))
+}
+
 /// A conversation "move to project" is about to relocate: what identifies the
 /// connections working on it.
 #[derive(Debug, Clone)]
@@ -942,7 +975,7 @@ impl ConnectionManager {
         if let Some(injection) = self.delegation_injection.get() {
             injection.broker.cancel_children_of_parent(conn_id).await;
         }
-        self.send_cancel(db, conn_id, ConnectionCommand::StopWork)
+        self.send_cancel(db, conn_id, ConnectionCommand::StopWork, false)
             .await
     }
 
@@ -1963,6 +1996,15 @@ impl ConnectionManager {
             .await
             .map_err(|_| AcpError::ProcessExited)?;
         let mut s = state_arc.write().await;
+        if s.closing_for_teardown {
+            tracing::debug!(target: "codeg_lib::acp::manager",
+                connection_id = %conn_id,
+                "[ACP] prompt rejected at the send gate: connection is closing for teardown"
+            );
+            return Err(SendGateError::Failed(AcpError::ConnectionNotFound(
+                conn_id.to_string(),
+            )));
+        }
         // Stopped since the admission began: void, in the same critical
         // section as the enqueue below (a later stop ends the turn instead).
         // Not for an edited message: its stop boundary was before the
@@ -4986,8 +5028,36 @@ impl ConnectionManager {
 
     #[codeg_macros::boxed_async]
     pub async fn cancel(&self, db: &DatabaseConnection, conn_id: &str) -> Result<(), AcpError> {
-        self.send_cancel(db, conn_id, ConnectionCommand::Cancel)
+        self.send_cancel(db, conn_id, ConnectionCommand::Cancel, false)
             .await
+    }
+
+    /// Stop the running turn on behalf of the user in the conversation UI
+    /// (`acp_cancel`, or skipping a bridged Antigravity question). Identical to
+    /// [`Self::cancel`], except it also latches
+    /// `SessionState::preserve_after_user_cancel` before enqueueing `Cancel` so
+    /// background one-shot engines leave the live connection up for follow-up
+    /// messages once the cancelled turn settles.
+    #[codeg_macros::boxed_async]
+    pub async fn cancel_by_user(
+        &self,
+        db: &DatabaseConnection,
+        conn_id: &str,
+    ) -> Result<(), AcpError> {
+        self.send_cancel(db, conn_id, ConnectionCommand::Cancel, true)
+            .await
+    }
+
+    /// Whether the user explicitly cancelled a turn on `conn_id` from the
+    /// conversation UI, signalling one-shot engines to leave the connection
+    /// alive after turn settlement.
+    #[codeg_macros::boxed_async]
+    pub async fn is_preserved_after_user_cancel(&self, conn_id: &str) -> bool {
+        let Some(state_arc) = self.get_state(conn_id).await else {
+            return false;
+        };
+        let state = state_arc.read().await;
+        state.preserve_after_user_cancel
     }
 
     /// Stop the running turn so another prompt can follow it straight away
@@ -5045,6 +5115,7 @@ impl ConnectionManager {
         db: &DatabaseConnection,
         conn_id: &str,
         command: ConnectionCommand,
+        mark_user_cancel: bool,
     ) -> Result<(), AcpError> {
         let (cmd_tx, state_arc, emitter) = {
             let connections = self.connections.lock().await;
@@ -5063,6 +5134,9 @@ impl ConnectionManager {
             let mut s = state_arc.write().await;
             s.admission_cancels = s.admission_cancels.wrapping_add(1);
             s.admission_stopped.notify_waiters();
+            if mark_user_cancel {
+                s.preserve_after_user_cancel = true;
+            }
         }
         cmd_tx
             .send(command)
@@ -5302,6 +5376,9 @@ impl ConnectionManager {
         // back to `Cancelled`.
         let prompt_lock = self.clone_prompt_lock(conn_id).await?;
         let prompt_guard = prompt_lock.lock_owned().await;
+        if state_arc.read().await.closing_for_teardown {
+            return Err(AcpError::ConnectionNotFound(conn_id.into()));
+        }
 
         // Link the conversation row on demand, under the prompt lock so it
         // can't race a concurrent first prompt. A conversation opened from
@@ -5825,6 +5902,158 @@ impl ConnectionManager {
         self.remove_connection(conn_id, Some(deadline)).await
     }
 
+    fn finalize_removed_connection(
+        &self,
+        conn_id: &str,
+        conn: AgentConnection,
+    ) -> Arc<std::sync::atomic::AtomicU32> {
+        tracing::info!(target: "codeg_lib::acp::manager", "[ACP] disconnect connection={}", conn_id);
+        // A dying process may never report its turn's end.
+        crate::agent_turn_files::end_turn(conn_id, false, std::time::SystemTime::now());
+        // What prompt admission kept for this connection alone (plan
+        // §7.3): its pulled notes' payloads, its unbound handles.
+        crate::acp::prompt_admission::forget_connection(conn_id);
+        self.antigravity_permissions.clear_session_rules(conn_id);
+        let pid_cell = Arc::clone(&conn.child_pid);
+        // First: cancel both `handshake` and `shutdown` so connections still
+        // establishing a session OR blocked inside `run_conversation_loop`
+        // wake immediately even when `cmd_tx` is full (32 deep).
+        conn.handshake.cancel();
+        conn.shutdown.cancel();
+        let _ = conn.cmd_tx.try_send(ConnectionCommand::Disconnect);
+        pid_cell
+    }
+
+    /// Atomically disconnect every idle connection bound to `folder_id` or
+    /// launched inside `worktree_path`, waiting for their child OS processes to
+    /// exit before returning `true`.
+    ///
+    /// Returns `false` without disconnecting anything if any matching connection
+    /// is busy (`Prompting`, `turn_in_flight`, or has a `teardown_blocker`).
+    /// Connections outside `folder_id` / `worktree_path` (for example, a
+    /// delegation child launched in another project) are ignored and never
+    /// disconnected or treated as cleanup blockers.
+    pub async fn release_idle_worktree_connections(
+        &self,
+        folder_id: i32,
+        worktree_path: Option<&str>,
+    ) -> bool {
+        let now = chrono::Utc::now();
+
+        // Phase 1: Snapshot candidates outside the connections map lock so we
+        // never wait on state locks across unrelated connections here.
+        let snapshot: Vec<_> = {
+            let connections = self.connections.lock().await;
+            connections
+                .iter()
+                .map(|(id, conn)| (id.clone(), conn.state.clone(), conn.prompt_lock.clone()))
+                .collect()
+        };
+        let mut candidates = Vec::new();
+        for (id, state_arc, prompt_lock) in snapshot {
+            let matches = {
+                let s = state_arc.read().await;
+                is_connection_in_worktree(&s, folder_id, worktree_path)
+            };
+            if matches {
+                candidates.push((id, prompt_lock));
+            }
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Phase 2: Acquire each candidate's prompt_lock non-blockingly so any
+        // in-flight linked send / fork / switch_branch / resume-option flow
+        // aborts cleanup immediately without waiting or mutating state.
+        let mut prompt_guards: HashMap<String, tokio::sync::OwnedMutexGuard<()>> =
+            HashMap::with_capacity(candidates.len());
+        for (id, prompt_lock) in candidates {
+            let Ok(guard) = prompt_lock.try_lock_owned() else {
+                return false;
+            };
+            prompt_guards.insert(id, guard);
+        }
+
+        // Phase 3: Re-lock the connections map, write-lock every matching
+        // connection in canonical id order, verify idleness, and fence
+        // `closing_for_teardown` before removing any entry.
+        let removed: Vec<(String, AgentConnection)> = {
+            let mut connections = self.connections.lock().await;
+            let mut ordered: Vec<_> = connections
+                .iter()
+                .map(|(id, conn)| (id.clone(), conn.state.clone(), conn.prompt_lock.clone()))
+                .collect();
+            ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let mut locked_victims: Vec<(
+                String,
+                tokio::sync::OwnedRwLockWriteGuard<crate::acp::session_state::SessionState>,
+            )> = Vec::new();
+            for (id, state_arc, prompt_lock) in ordered {
+                let matches_initial = {
+                    let s = state_arc.read().await;
+                    is_connection_in_worktree(&s, folder_id, worktree_path)
+                };
+                if !matches_initial {
+                    continue;
+                }
+                let state = state_arc.write_owned().await;
+                if !is_connection_in_worktree(&state, folder_id, worktree_path) {
+                    continue;
+                }
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    prompt_guards.entry(id.clone())
+                {
+                    let Ok(guard) = prompt_lock.try_lock_owned() else {
+                        return false;
+                    };
+                    slot.insert(guard);
+                }
+                if state.status == ConnectionStatus::Prompting
+                    || state.turn_in_flight
+                    || teardown_blocker(&state, now, |child| connections.contains_key(child))
+                        .is_some()
+                {
+                    return false;
+                }
+                locked_victims.push((id, state));
+            }
+
+            let mut victim_ids = Vec::with_capacity(locked_victims.len());
+            for (id, mut state) in locked_victims {
+                state.closing_for_teardown = true;
+                victim_ids.push(id);
+            }
+            let mut out = Vec::with_capacity(victim_ids.len());
+            for id in victim_ids {
+                if let Some(conn) = connections.remove(&id) {
+                    self.park_draining(&conn).await;
+                    out.push((id, conn));
+                }
+            }
+            out
+        };
+        drop(prompt_guards);
+
+        let mut pid_cells = Vec::new();
+        for (id, conn) in removed {
+            let pid_cell = self.finalize_removed_connection(&id, conn);
+            if pid_cell.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                pid_cells.push(pid_cell);
+            }
+        }
+        if !pid_cells.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for pid_cell in pid_cells {
+                    if !wait_for_reap(&pid_cell, DISCONNECT_ALL_GRACE) {
+                        kill_tree_and_wait(&pid_cell);
+                    }
+                }
+            })
+            .await;
+        }
+        true
+    }
+
     async fn remove_connection(
         &self,
         conn_id: &str,
@@ -5860,19 +6089,7 @@ impl ConnectionManager {
             removed
         };
         if let Some(conn) = removed {
-            tracing::info!(target: "codeg_lib::acp::manager", "[ACP] disconnect connection={}", conn_id);
-            // A dying process may never report its turn's end.
-            crate::agent_turn_files::end_turn(conn_id, false, std::time::SystemTime::now());
-            // What prompt admission kept for this connection alone (plan
-            // §7.3): its pulled notes' payloads, its unbound handles.
-            crate::acp::prompt_admission::forget_connection(conn_id);
-            self.antigravity_permissions.clear_session_rules(conn_id);
-            // First: cancel both `handshake` and `shutdown` so connections still
-            // establishing a session OR blocked inside `run_conversation_loop`
-            // wake immediately even when `cmd_tx` is full (32 deep).
-            conn.handshake.cancel();
-            conn.shutdown.cancel();
-            let _ = conn.cmd_tx.try_send(ConnectionCommand::Disconnect);
+            let _ = self.finalize_removed_connection(conn_id, conn);
             Ok(true)
         } else {
             Err(AcpError::ConnectionNotFound(conn_id.into()))
@@ -9616,13 +9833,13 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
         // folder_id must be None too — the manager's create-new-row branch
         // requires folder_id, which we resolve from the child's working_dir
         // via folder_service. Do that lookup here so the trait stays small.
-        let working_dir_pathbuf = {
+        let (working_dir_pathbuf, emitter) = {
             let conns = self.manager.connections.lock().await;
             let conn = conns
                 .get(conn_id)
                 .ok_or_else(|| SpawnerError::Send(format!("child {conn_id} not found")))?;
             let s = conn.state.read().await;
-            s.working_dir.clone()
+            (s.working_dir.clone(), conn.emitter.clone())
         };
         let folder_path = working_dir_pathbuf
             .ok_or_else(|| {
@@ -9686,10 +9903,16 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
             }
         }
 
-        let folder =
-            crate::db::service::folder_service::ensure_folder_for_path(&self.db.conn, &folder_path)
-                .await
-                .map_err(|e| SpawnerError::Send(format!("ensure_folder_for_path: {e}")))?;
+        let ensured = crate::db::service::folder_service::ensure_folder_detail_for_path(
+            &self.db.conn,
+            &folder_path,
+        )
+        .await
+        .map_err(|e| SpawnerError::Send(format!("ensure_folder_detail_for_path: {e}")))?;
+        let folder_id = ensured.detail.id;
+        if ensured.created_or_revived || !ensured.is_open {
+            crate::commands::folders::emit_folder_known(&emitter, ensured.detail);
+        }
 
         let blocks = match prepared.as_ref() {
             Some(prepared) => prepared.admission.visible.clone(),
@@ -9701,7 +9924,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 &self.db,
                 conn_id,
                 blocks,
-                Some(folder.id),
+                Some(folder_id),
                 None,
                 Some(link),
                 None,
@@ -9962,6 +10185,10 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
             .map_err(|e| crate::acp::delegation::spawner::SpawnerError::Cancel(e.to_string()))
     }
 
+    async fn should_preserve_connection(&self, conn_id: &str) -> bool {
+        self.manager.is_preserved_after_user_cancel(conn_id).await
+    }
+
     async fn disconnect(
         &self,
         conn_id: &str,
@@ -10104,7 +10331,7 @@ impl SessionQuestionAccess for ConnectionManagerQuestionLookup {
             );
             return;
         };
-        if let Err(e) = self.manager.cancel(&db, connection_id).await {
+        if let Err(e) = self.manager.cancel_by_user(&db, connection_id).await {
             tracing::warn!(target: "codeg_lib::acp::manager", "[ACP] stopping the turn failed conn={connection_id}: {e}");
         }
     }
@@ -13909,6 +14136,235 @@ mod tests {
             mgr.connections.lock().await.get("stale").is_none(),
             "Idle connection must be removed after sweep"
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_by_user_sets_preserve_flag_and_sweep_idle_still_reaps() {
+        use crate::db::test_helpers;
+        let db = test_helpers::fresh_in_memory_db().await;
+        let mgr = ConnectionManager::new();
+        let _rx_plain = mgr
+            .insert_test_connection_live("c-plain", AgentType::ClaudeCode, None, EventEmitter::Noop)
+            .await;
+        let _rx_user = mgr
+            .insert_test_connection_live("c-user", AgentType::ClaudeCode, None, EventEmitter::Noop)
+            .await;
+
+        mgr.cancel(&db.conn, "c-plain").await.unwrap();
+        assert!(!mgr.is_preserved_after_user_cancel("c-plain").await);
+
+        mgr.cancel_by_user(&db.conn, "c-user").await.unwrap();
+        assert!(mgr.is_preserved_after_user_cancel("c-user").await);
+
+        backdate_last_activity(&mgr, "c-user", 600).await;
+        let n = mgr.sweep_idle(Duration::from_secs(300)).await;
+        assert_eq!(n, 1);
+        assert!(mgr.connections.lock().await.get("c-user").is_none());
+        assert!(mgr.connections.lock().await.contains_key("c-plain"));
+    }
+
+    #[tokio::test]
+    async fn release_idle_worktree_connections_scopes_to_worktree_and_guards_busy() {
+        let mgr = ConnectionManager::new();
+        insert_fake_connection(&mgr, "c-folder", AgentType::ClaudeCode, None, EventEmitter::Noop)
+            .await;
+        {
+            let s = mgr.get_state("c-folder").await.unwrap();
+            s.write().await.folder_id = Some(42);
+        }
+
+        insert_fake_connection(
+            &mgr,
+            "c-subdir",
+            AgentType::Codex,
+            Some(PathBuf::from("/tmp/wt-42/packages/app")),
+            EventEmitter::Noop,
+        )
+        .await;
+        {
+            let s = mgr.get_state("c-subdir").await.unwrap();
+            let mut st = s.write().await;
+            st.status = ConnectionStatus::Prompting;
+            st.turn_in_flight = true;
+        }
+
+        insert_fake_connection(
+            &mgr,
+            "c-other-busy",
+            AgentType::Codex,
+            Some(PathBuf::from("/tmp/wt-420")),
+            EventEmitter::Noop,
+        )
+        .await;
+        {
+            let s = mgr.get_state("c-other-busy").await.unwrap();
+            let mut st = s.write().await;
+            st.folder_id = Some(99);
+            st.status = ConnectionStatus::Prompting;
+            st.turn_in_flight = true;
+        }
+
+        insert_fake_connection(
+            &mgr,
+            "c-other-idle",
+            AgentType::Codex,
+            Some(PathBuf::from("/tmp/other-proj")),
+            EventEmitter::Noop,
+        )
+        .await;
+        {
+            let s = mgr.get_state("c-other-idle").await.unwrap();
+            let mut st = s.write().await;
+            st.folder_id = Some(99);
+            st.preserve_after_user_cancel = true;
+        }
+
+        // Busy connection in the worktree blocks cleanup atomically without
+        // disconnecting idle siblings in the same worktree or elsewhere.
+        assert!(
+            !mgr.release_idle_worktree_connections(42, Some("/tmp/wt-42"))
+                .await
+        );
+        assert!(mgr.get_state("c-folder").await.is_some());
+        assert!(mgr.get_state("c-subdir").await.is_some());
+        assert!(mgr.get_state("c-other-busy").await.is_some());
+        assert!(mgr.get_state("c-other-idle").await.is_some());
+
+        // Once the worktree connection is idle, only the worktree's connections
+        // are released; other projects (busy or idle) remain untouched.
+        {
+            let s = mgr.get_state("c-subdir").await.unwrap();
+            let mut st = s.write().await;
+            st.status = ConnectionStatus::Connected;
+            st.turn_in_flight = false;
+        }
+        assert!(
+            mgr.release_idle_worktree_connections(42, Some("/tmp/wt-42"))
+                .await
+        );
+        assert!(mgr.get_state("c-folder").await.is_none());
+        assert!(mgr.get_state("c-subdir").await.is_none());
+        assert!(mgr.get_state("c-other-busy").await.is_some());
+        assert!(mgr.get_state("c-other-idle").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn release_idle_worktree_connections_serializes_with_prompt_admission() {
+        // Sub-case A: held prompt_lock blocks teardown without mutating
+        // `closing_for_teardown` or removing sibling connections.
+        let mgr = ConnectionManager::new();
+        let mut c1_rx = mgr
+            .insert_test_connection_live("c1", AgentType::Codex, None, EventEmitter::Noop)
+            .await;
+        let _c2_rx = mgr
+            .insert_test_connection_live("c2", AgentType::Codex, None, EventEmitter::Noop)
+            .await;
+        let (c1_cmd_tx, c1_state, c1_prompt_lock) = {
+            let conns = mgr.connections.lock().await;
+            let c1 = conns.get("c1").unwrap();
+            (c1.cmd_tx.clone(), c1.state.clone(), c1.prompt_lock.clone())
+        };
+        let c2_state = mgr.get_state("c2").await.unwrap();
+        c1_state.write().await.folder_id = Some(42);
+        c2_state.write().await.folder_id = Some(42);
+
+        let guard = c1_prompt_lock.lock_owned().await;
+        assert!(!mgr.release_idle_worktree_connections(42, None).await);
+        assert!(mgr.get_state("c1").await.is_some());
+        assert!(mgr.get_state("c2").await.is_some());
+        assert!(!c1_state.read().await.closing_for_teardown);
+        assert!(!c2_state.read().await.closing_for_teardown);
+        drop(guard);
+
+        // Sub-case B: once teardown completes, pre-cloned handles are rejected
+        // by `send_prompt_gated_on` without setting `turn_in_flight` or
+        // enqueueing a `Prompt`.
+        assert!(mgr.release_idle_worktree_connections(42, None).await);
+        assert!(c1_state.read().await.closing_for_teardown);
+        let res = ConnectionManager::send_prompt_gated_on(
+            c1_cmd_tx,
+            c1_state.clone(),
+            "c1",
+            vec![PromptInputBlock::Text {
+                text: "after".into(),
+            }],
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Default::default(),
+            None,
+        )
+        .await;
+        assert!(matches!(
+            res,
+            Err(SendGateError::Failed(AcpError::ConnectionNotFound(_)))
+        ));
+        assert!(!c1_state.read().await.turn_in_flight);
+        while let Ok(cmd) = c1_rx.try_recv() {
+            assert!(!matches!(cmd, ConnectionCommand::Prompt { .. }));
+        }
+
+        // Sub-case C: concurrent teardown and `send_prompt_gated_on` must
+        // linearize into either clean teardown or admitted prompt.
+        for _ in 0..32 {
+            let race_mgr = ConnectionManager::new();
+            let _rx_a = race_mgr
+                .insert_test_connection_live("c-a", AgentType::Codex, None, EventEmitter::Noop)
+                .await;
+            let mut rx_b = race_mgr
+                .insert_test_connection_live("c-b", AgentType::Codex, None, EventEmitter::Noop)
+                .await;
+            let state_a = race_mgr.get_state("c-a").await.unwrap();
+            let (tx_b, state_b) = {
+                let conns = race_mgr.connections.lock().await;
+                let cb = conns.get("c-b").unwrap();
+                (cb.cmd_tx.clone(), cb.state.clone())
+            };
+            state_a.write().await.folder_id = Some(44);
+            state_b.write().await.folder_id = Some(44);
+
+            let (released, sent) = tokio::join!(
+                race_mgr.release_idle_worktree_connections(44, None),
+                ConnectionManager::send_prompt_gated_on(
+                    tx_b,
+                    state_b.clone(),
+                    "c-b",
+                    vec![PromptInputBlock::Text {
+                        text: "race".into(),
+                    }],
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                    None,
+                )
+            );
+            if released {
+                assert!(matches!(
+                    sent,
+                    Err(SendGateError::Failed(AcpError::ConnectionNotFound(_)))
+                ));
+                assert!(!state_b.read().await.turn_in_flight);
+                assert!(state_b.read().await.closing_for_teardown);
+                assert!(state_a.read().await.closing_for_teardown);
+                assert!(race_mgr.get_state("c-a").await.is_none());
+                assert!(race_mgr.get_state("c-b").await.is_none());
+                while let Ok(cmd) = rx_b.try_recv() {
+                    assert!(!matches!(cmd, ConnectionCommand::Prompt { .. }));
+                }
+            } else {
+                assert!(sent.is_ok());
+                assert!(state_b.read().await.turn_in_flight);
+                assert!(!state_b.read().await.closing_for_teardown);
+                assert!(!state_a.read().await.closing_for_teardown);
+                assert!(race_mgr.get_state("c-a").await.is_some());
+                assert!(race_mgr.get_state("c-b").await.is_some());
+            }
+        }
     }
 
     #[tokio::test]

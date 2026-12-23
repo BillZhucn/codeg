@@ -184,11 +184,6 @@
       "sectionDescription": "新しい会話ページで入力欄の上に表示される「コード開発 / 日常業務」のショートカットカードです。",
       "showQuickActions": "新しい会話ページに表示する"
     },
-    "sessionMatrix": {
-      "sectionTitle": "会話リスト",
-      "sectionDescription": "実行中の処理を 7×7 のドットと色で示し、サブ会話を細い縦線でまとめます。オフにすると、この端末ですぐに従来のリストに戻ります。",
-      "enable": "ドットマトリクスで会話を表示"
-    },
     "chatAnimations": {
       "sectionTitle": "チャットのアニメーション",
       "sectionDescription": "会話エリア内の折りたたみ/展開、ツール呼び出し、作業状態などのアニメーションとスムーズスクロールを制御します。オフにすると即時に更新されます。スピナーは回転し続けます。",
@@ -2442,11 +2437,6 @@
       "runningCountBadge": "{count} 件の会話が実行中",
       "statusCancelledBadge": "キャンセル済み",
       "awaitingCountBadge": "{count, plural, other {# 件があなたの対応待ち}}",
-      "statusUnread": "未読",
-      "phaseThinking": "思考中",
-      "phaseTool": "ツール実行",
-      "phaseDelegating": "並列委任",
-      "phaseWriting": "出力中",
       "statusAwaiting": {
         "permission": "許可待ち",
         "question": "回答待ち",

@@ -6457,6 +6457,99 @@ describe("AcpConnectionsProvider boolean config option (cline auto-approve)", ()
     expect(saveConfigPreference).not.toHaveBeenCalled()
   })
 
+  it("never persists session mode config options as defaults, while keeping reasoning_effort and model", async () => {
+    const handlers = await connectClineOwner()
+    emitAcpEvent(handlers, {
+      seq: 1,
+      connection_id: "spawned-conn",
+      type: "session_config_options",
+      config_options: [
+        {
+          id: "mode",
+          name: "Mode",
+          category: "mode",
+          kind: {
+            type: "select",
+            current_value: "auto",
+            options: [
+              { value: "auto", name: "Auto" },
+              { value: "plan", name: "Plan" },
+            ],
+            groups: [],
+          },
+        },
+        {
+          id: "permission_mode",
+          name: "Permission Mode",
+          category: "mode",
+          kind: {
+            type: "select",
+            current_value: "auto",
+            options: [
+              { value: "auto", name: "Auto" },
+              { value: "plan", name: "Plan" },
+            ],
+            groups: [],
+          },
+        },
+        {
+          id: "reasoning_effort",
+          name: "Reasoning Effort",
+          category: "mode",
+          kind: {
+            type: "select",
+            current_value: "medium",
+            options: [
+              { value: "medium", name: "Medium" },
+              { value: "high", name: "High" },
+            ],
+            groups: [],
+          },
+        },
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          kind: {
+            type: "select",
+            current_value: "m1",
+            options: [
+              { value: "m1", name: "M1" },
+              { value: "m2", name: "M2" },
+            ],
+            groups: [],
+          },
+        },
+      ],
+    })
+    vi.mocked(saveConfigPreference).mockClear()
+
+    await act(async () => {
+      await h.actions!.setConfigOption(TAB, "mode", "plan", {
+        saveAsDefault: true,
+      })
+      await h.actions!.setConfigOption(TAB, "permission_mode", "plan", {
+        saveAsDefault: true,
+      })
+    })
+    expect(saveConfigPreference).not.toHaveBeenCalled()
+
+    await act(async () => {
+      await h.actions!.setConfigOption(TAB, "reasoning_effort", "high", {
+        saveAsDefault: true,
+      })
+      await h.actions!.setConfigOption(TAB, "model", "m2", {
+        saveAsDefault: true,
+      })
+    })
+    expect(saveConfigPreference).toHaveBeenCalledWith(
+      "cline",
+      "reasoning_effort",
+      "high"
+    )
+    expect(saveConfigPreference).toHaveBeenCalledWith("cline", "model", "m2")
+  })
+
   it("applies the agent's own flip of a boolean option", async () => {
     // The authoritative leg, independent of the optimistic one: cline answers
     // every `set_config_option` with a fresh list and pushes a

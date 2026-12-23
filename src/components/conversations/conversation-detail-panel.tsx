@@ -233,10 +233,7 @@ import {
 import { userPromptHistory } from "@/lib/composer-history"
 import { contentBlocksFromUserMessage } from "@/lib/user-message-blocks"
 import { getAgentLabel } from "@/lib/custom-agents"
-import {
-  getSavedModeId,
-  saveModePreference,
-} from "@/lib/selector-prefs-storage"
+import { getSavedModeId } from "@/lib/selector-prefs-storage"
 import {
   adoptLegacyNewConversationDraft,
   buildConversationDraftStorageKey,
@@ -579,6 +576,13 @@ const ConversationTabView = memo(function ConversationTabView({
       ? (s.allFolders.find((f) => f.id === ownFolderId) ?? null)
       : null
   )
+  const foldersHydrated = useAppWorkspaceStore((s) => s.foldersHydrated)
+  useEffect(() => {
+    if (!foldersHydrated) return
+    if (ownFolderId == null || ownFolderId <= 0) return
+    if (folder != null) return
+    void useAppWorkspaceStore.getState().ensureFolderLoaded(ownFolderId)
+  }, [foldersHydrated, ownFolderId, folder])
   const folderId = ownFolderId ?? 0
   const {
     bindConversationTab,
@@ -2967,18 +2971,10 @@ const ConversationTabView = memo(function ConversationTabView({
         return
       }
       setModeId(newModeId)
-      // A draft's pick IS the new-conversation default. Use effectiveModes
-      // (reconciled to selectedAgent) rather than the raw connection modes, so a
-      // mode change made during a cross-agent switch window can't save the
-      // previous agent's mode shape under the selected agent.
-      if (effectiveModes) {
-        saveModePreference(selectedAgent, {
-          ...effectiveModes,
-          current_mode_id: newModeId,
-        })
-      }
+      // A draft's mode pick applies only to this conversation; new sessions
+      // always start from the backend's default auto mode.
     },
-    [effectiveModes, isDraftForDefaults, selectedAgent]
+    [isDraftForDefaults]
   )
 
   const handleAnswerQuestion = useCallback(
