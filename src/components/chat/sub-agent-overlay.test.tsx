@@ -91,7 +91,10 @@ describe("SubAgentOverlay", () => {
     const sessionItem = agentSession()
     const inlineItem = inlineAgent()
     renderOverlay(
-      <SubAgentOverlay subAgents={[sessionItem, inlineItem]} overlayKey="k-2" />,
+      <SubAgentOverlay
+        subAgents={[sessionItem, inlineItem]}
+        overlayKey="k-2"
+      />,
       (req) => opened.push(req)
     )
 

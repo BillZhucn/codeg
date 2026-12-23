@@ -5060,9 +5060,8 @@ mod tests {
         .await
         .expect("delegate")
         .id;
-        let broadcaster = std::sync::Arc::new(WebEventBroadcaster::new());
+        let (broadcaster, emitter) = sync_test_emitter();
         let mut rx = broadcaster.subscribe();
-        let emitter = EventEmitter::WebOnly(broadcaster);
 
         let delegates = list_delegated_conversations_core(&db.conn, main)
             .await

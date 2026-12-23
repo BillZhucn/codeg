@@ -1789,8 +1789,7 @@ export function resolveDelegationStatus({
       : parsedMeta?.status === "err" && isCanceledErrCode(parsedMeta.errorCode)
     const isGenuineFailure = binding
       ? binding.status === "err" && !isCanceledErrCode(binding.errorCode)
-      : parsedMeta?.status === "err" &&
-        !isCanceledErrCode(parsedMeta.errorCode)
+      : parsedMeta?.status === "err" && !isCanceledErrCode(parsedMeta.errorCode)
     const isFinishedDbStatus =
       childLiveStatus === "pending_review" || childLiveStatus === "completed"
     const isNewerThanSettle =

@@ -325,10 +325,7 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
               errorCode: undefined,
               settledAtSeq: eventSeq,
             }
-          } else if (
-            dbStatus === "cancelled" &&
-            binding.status === "running"
-          ) {
+          } else if (dbStatus === "cancelled" && binding.status === "running") {
             updated = {
               ...binding,
               status: "err",

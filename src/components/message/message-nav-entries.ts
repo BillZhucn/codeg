@@ -298,7 +298,9 @@ function joinRoundSubAgents(
   const belowKeys = new Set(below.map(subAgentItemKey))
   const belowSessions = new Set(
     below.flatMap((item) =>
-      item.kind === "agentSession" ? [`${item.agentType}:${item.sessionId}`] : []
+      item.kind === "agentSession"
+        ? [`${item.agentType}:${item.sessionId}`]
+        : []
     )
   )
   return [
