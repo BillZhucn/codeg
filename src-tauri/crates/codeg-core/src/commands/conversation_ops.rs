@@ -250,36 +250,9 @@ fn resume_result_is_refusal(output: &str) -> bool {
         || output.contains("Unknown task")
 }
 
-/// Walk every `delegate_to_agent` / `resume_delegation` ToolUse block in
-/// `turns` and, when it can be matched to a child conversation in `children`,
-/// set `meta["codeg.delegation"]` to the DB-derived snapshot. Skips blocks
-/// whose meta is already populated so the live-broker write (when present)
-/// always wins. Tool-name match is by substring to cover the MCP-prefixed
-/// (`mcp__codeg-mcp__delegate_to_agent`) and bare forms the host may have
-/// emitted.
-///
-/// For `delegate_to_agent`, matching is by `parent_tool_use_id` first, then by
-/// the broker's task id. The fallback is what covers codex: its rollout names
-/// the call `call_<id>`, while the broker — which sees the call over the ACP
-/// wire, where code mode renames every inner call — recorded `exec-<uuid>`. The
-/// two never meet, so every codex delegation card lost its
-/// `child_conversation_id` and with it the "查看会话" affordance. The task id
-/// round-trips: the broker mirrors it into `delegation_call_id`, and the ack the
-/// model received carries it verbatim.
-///
-/// For `resume_delegation` the ONLY key is the task id, taken from the call's
-/// own arguments: a resume never owns a `parent_tool_use_id` (it re-binds to the
-/// ORIGINAL delegate call's id, which belongs to a different block, usually in
-/// an earlier turn). Without this the resumed card would be frozen at the
-/// `running` its ack reported, forever — the child's real outcome landed on the
-/// DB row, not on the resume result.
-///
-/// Any OTHER tool block whose title+args pass `crate::acp::delegation_shape::is_delegation_invocation`
-/// binds by `tool_use_id` exactly like `delegate_to_agent`. This is what covers
-/// opencode 2.x code mode: the host wraps the MCP call in its `execute` tool, so
-/// the persisted block's title is `execute` and the real invocation lives inside
-/// a JS `code` string. The live path registers those calls through the same
-/// predicate, so replay recognition cannot drift from it.
+/// Test-only shorthand for [`inject_delegation_meta_with_detached`] with no
+/// detached records.
+#[cfg(test)]
 fn inject_delegation_meta(turns: &mut [MessageTurn], children: &[DbConversationSummary]) {
     inject_delegation_meta_with_detached(turns, children, &[]);
 }
@@ -303,6 +276,36 @@ impl<'a> HistoricalDelegation<'a> {
     }
 }
 
+/// Walk every `delegate_to_agent` / `resume_delegation` ToolUse block in
+/// `turns` and, when it can be matched to a child conversation in `children`
+/// (or a frozen record in `detached`), set `meta["codeg.delegation"]` to the
+/// DB-derived snapshot. Skips blocks whose meta is already populated so the
+/// live-broker write (when present) always wins. Tool-name match is by
+/// substring to cover the MCP-prefixed (`mcp__codeg-mcp__delegate_to_agent`)
+/// and bare forms the host may have emitted.
+///
+/// For `delegate_to_agent`, matching is by `parent_tool_use_id` first, then by
+/// the broker's task id. The fallback is what covers codex: its rollout names
+/// the call `call_<id>`, while the broker — which sees the call over the ACP
+/// wire, where code mode renames every inner call — recorded `exec-<uuid>`. The
+/// two never meet, so every codex delegation card lost its
+/// `child_conversation_id` and with it the "查看会话" affordance. The task id
+/// round-trips: the broker mirrors it into `delegation_call_id`, and the ack the
+/// model received carries it verbatim.
+///
+/// For `resume_delegation` the ONLY key is the task id, taken from the call's
+/// own arguments: a resume never owns a `parent_tool_use_id` (it re-binds to the
+/// ORIGINAL delegate call's id, which belongs to a different block, usually in
+/// an earlier turn). Without this the resumed card would be frozen at the
+/// `running` its ack reported, forever — the child's real outcome landed on the
+/// DB row, not on the resume result.
+///
+/// Any OTHER tool block whose title+args pass `crate::acp::delegation_shape::is_delegation_invocation`
+/// binds by `tool_use_id` exactly like `delegate_to_agent`. This is what covers
+/// opencode 2.x code mode: the host wraps the MCP call in its `execute` tool, so
+/// the persisted block's title is `execute` and the real invocation lives inside
+/// a JS `code` string. The live path registers those calls through the same
+/// predicate, so replay recognition cannot drift from it.
 fn inject_delegation_meta_with_detached(
     turns: &mut [MessageTurn],
     children: &[DbConversationSummary],
@@ -434,7 +437,7 @@ fn inject_delegation_meta_with_detached(
 }
 
 /// Where a tool call's approval record rides on its `ToolUse` block, beside
-/// whatever metadata the agent or [`inject_delegation_meta`] put there.
+/// whatever metadata the agent or [`inject_delegation_meta_with_detached`] put there.
 const APPROVAL_META_KEY: &str = "codeg.approval";
 
 /// Stamp each kept approval onto the tool call it was about, as
