@@ -3590,6 +3590,70 @@ describe("SidebarConversationList — active sub-session trees", () => {
     })
     expect(inFlight).toBe(0)
   })
+
+  it("pauses queued automatic child loads when WebSocket disconnects mid-wave and resumes on recovery", async () => {
+    const roots = Array.from({ length: 6 }, (_, i) =>
+      conv(1050 + i, 1, {
+        title: `Queued Parent ${i}`,
+        status: "pending_review",
+        child_count: 1,
+        running_child_count: 1,
+      })
+    )
+    const resolvers = new Map<number, () => void>()
+    listChildrenSpy.mockImplementation(
+      (parentId: number) =>
+        new Promise<DbConversationSummary[]>((resolve) => {
+          resolvers.set(parentId, () => resolve([]))
+        })
+    )
+    useAppWorkspaceStore.setState({ conversations: roots })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent={false} />
+      </NextIntlClientProvider>
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(4)
+
+    // Disconnect while the first wave of 4 is in flight.
+    act(() => {
+      webConnectionCtl.setState("reconnecting")
+    })
+
+    // Resolve the first wave: the 2 queued parents must remain paused.
+    await act(async () => {
+      for (const resolve of Array.from(resolvers.values())) {
+        resolve()
+      }
+      resolvers.clear()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(4)
+    expect(document.querySelectorAll("[data-subsession-retry]")).toHaveLength(0)
+
+    // Recovery resumes automatic loading for the remaining 2 parents.
+    await act(async () => {
+      webConnectionCtl.setState("connected")
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(6)
+
+    await act(async () => {
+      for (const resolve of Array.from(resolvers.values())) {
+        resolve()
+      }
+      resolvers.clear()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+  })
 })
 
 describe("SidebarConversationList — Activity mode pinned group", () => {

@@ -2758,7 +2758,9 @@ export function SidebarConversationList({
       return next ?? prev
     })
 
-    const nextWave = childLoadSchedulerRef.current.dequeueNextBatch()
+    const nextWave = childLoadSchedulerRef.current.dequeueNextBatch({
+      canAutoLoad: getWebConnectionSnapshot() === "connected",
+    })
     if (nextWave.length > 0) {
       startChildLoadBatchRef.current(nextWave)
     }

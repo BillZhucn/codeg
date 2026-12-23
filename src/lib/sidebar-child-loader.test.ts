@@ -141,4 +141,18 @@ describe("SidebarChildLoadScheduler", () => {
     scheduler.markSucceeded(2)
     expect(scheduler.dequeueNextBatch()).toEqual([1])
   })
+
+  it("pauses automatic queue draining while offline while still allowing manual requests", () => {
+    const scheduler = createSidebarChildLoadScheduler({ maxConcurrent: 2 })
+    expect(scheduler.syncEligible([1, 2, 3, 4])).toEqual([1, 2])
+
+    scheduler.markSucceeded(1)
+    expect(scheduler.dequeueNextBatch({ canAutoLoad: false })).toEqual([])
+
+    expect(scheduler.requestManual(5)).toEqual([5])
+
+    scheduler.markSucceeded(2)
+    scheduler.markSucceeded(5)
+    expect(scheduler.dequeueNextBatch({ canAutoLoad: true })).toEqual([3, 4])
+  })
 })

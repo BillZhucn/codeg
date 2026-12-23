@@ -22,6 +22,7 @@ export class SidebarChildLoadScheduler {
   private readonly inFlight = new Set<number>()
   private readonly queue: number[] = []
   private readonly queuedSet = new Set<number>()
+  private readonly manualQueued = new Set<number>()
   private readonly failures = new Map<number, ChildLoadFailureRecord>()
 
   constructor(options: SidebarChildLoadSchedulerOptions = {}) {
@@ -83,6 +84,7 @@ export class SidebarChildLoadScheduler {
       if (!eligibleSet.has(id)) {
         this.queue.splice(i, 1)
         this.queuedSet.delete(id)
+        this.manualQueued.delete(id)
       }
     }
     if (opts?.canAutoLoad === false) {
@@ -113,7 +115,8 @@ export class SidebarChildLoadScheduler {
       this.queue.unshift(id)
       this.queuedSet.add(id)
     }
-    return this.dequeueNextBatch()
+    this.manualQueued.add(id)
+    return this.dequeueNextBatch({ canAutoLoad: false })
   }
 
   markSucceeded(id: number): void {
@@ -138,11 +141,24 @@ export class SidebarChildLoadScheduler {
     return record
   }
 
-  dequeueNextBatch(): number[] {
+  dequeueNextBatch(opts?: { canAutoLoad?: boolean }): number[] {
+    const allowAuto = opts?.canAutoLoad !== false
+    if (!allowAuto && this.manualQueued.size === 0) {
+      return []
+    }
     const started: number[] = []
-    while (this.inFlight.size < this.maxConcurrent && this.queue.length > 0) {
-      const id = this.queue.shift()!
+    for (
+      let i = 0;
+      i < this.queue.length && this.inFlight.size < this.maxConcurrent;
+    ) {
+      const id = this.queue[i]
+      if (!allowAuto && !this.manualQueued.has(id)) {
+        i += 1
+        continue
+      }
+      this.queue.splice(i, 1)
       this.queuedSet.delete(id)
+      this.manualQueued.delete(id)
       if (this.inFlight.has(id)) continue
       this.inFlight.add(id)
       started.push(id)
@@ -154,11 +170,13 @@ export class SidebarChildLoadScheduler {
     this.failures.clear()
     this.queue.length = 0
     this.queuedSet.clear()
+    this.manualQueued.clear()
   }
 
   clear(): void {
     this.queue.length = 0
     this.queuedSet.clear()
+    this.manualQueued.clear()
     this.failures.clear()
     this.inFlight.clear()
   }
