@@ -3377,6 +3377,87 @@ describe("SidebarConversationList — active sub-session trees", () => {
     expect(listChildrenSpy).toHaveBeenCalledTimes(4)
   })
 
+  it("exposes a retry button when a single-child active parent exhausts auto-retries without a toggle", async () => {
+    vi.useFakeTimers({ now: FIXED })
+    const parent = conv(951, 1, {
+      title: "Single Child Parent",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const runningChild = conv(952, 1, {
+      title: "Running Child",
+      parent_id: 951,
+      status: "in_progress",
+      child_count: 0,
+    })
+    listChildrenSpy.mockRejectedValue(new Error("temporary 500"))
+    useAppWorkspaceStore.setState({ conversations: [parent] })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent />
+      </NextIntlClientProvider>
+    )
+
+    // No expand/collapse toggle is rendered for an unloaded 1/1 active parent.
+    expect(
+      screen.queryByLabelText(
+        enMessages.Folder.conversationCard.expandSubsessions
+      )
+    ).toBeNull()
+    expect(
+      screen.queryByLabelText(
+        enMessages.Folder.conversationCard.collapseSubsessions
+      )
+    ).toBeNull()
+
+    // Exhaust initial attempt + 1500ms + 3000ms auto-retries.
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(3)
+
+    // Spinner is replaced by an actionable retry button.
+    expect(
+      screen.queryByText(enMessages.Folder.sidebar.loadingSubsessions)
+    ).toBeNull()
+    const retryBtn = document.querySelector(
+      '[data-subsession-retry="951"]'
+    ) as HTMLButtonElement | null
+    expect(retryBtn).not.toBeNull()
+    expect(retryBtn?.textContent).toContain(
+      enMessages.Folder.workspaceStatus.retry
+    )
+
+    listChildrenSpy.mockResolvedValueOnce([runningChild])
+    fireEvent.click(retryBtn!)
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(4)
+    expect(document.querySelector('[data-subsession-retry="951"]')).toBeNull()
+    expect(
+      document.querySelector('[data-conversation-id="952"]')
+    ).not.toBeNull()
+  })
+
   it("caps concurrent automatic child loads at 4 and drains queued parents", async () => {
     const roots = Array.from({ length: 7 }, (_, i) =>
       conv(1000 + i, 1, {

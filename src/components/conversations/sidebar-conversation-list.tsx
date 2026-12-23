@@ -44,6 +44,7 @@ import {
   MoreHorizontal,
   Palette,
   Rocket,
+  RotateCw,
   Settings,
   SquarePen,
   Tag,
@@ -1179,6 +1180,7 @@ export function SidebarConversationList({
   const t = useTranslations("Folder.sidebar")
   const locale = useLocale()
   const tCommon = useTranslations("Folder.common")
+  const tWorkspaceStatus = useTranslations("Folder.workspaceStatus")
   const tTags = useTranslations("ConversationTags")
   const tFolderDropdown = useTranslations("Folder.folderNameDropdown")
   const tFileTree = useTranslations("Folder.fileTreeTab")
@@ -1464,6 +1466,9 @@ export function SidebarConversationList({
   const [childrenLoading, setChildrenLoading] = useState<Set<number>>(
     () => new Set()
   )
+  const [childrenLoadFailed, setChildrenLoadFailed] = useState<
+    ReadonlySet<number>
+  >(() => new Set())
   const childrenLoadingRef = useRef(childrenLoading)
   // Tombstones for soft-deleted child ids (FIFO-bounded in the sync hook) so a
   // stale fetch snapshot or out-of-order upsert can't resurrect a deleted child —
@@ -1480,6 +1485,7 @@ export function SidebarConversationList({
       childRetryTimerRef.current = null
     }
     childLoadSchedulerRef.current.resetOnReconnect()
+    setChildrenLoadFailed((prev) => (prev.size === 0 ? prev : new Set()))
     setChildRetryTick((n) => n + 1)
   }, [])
 
@@ -2731,6 +2737,24 @@ export function SidebarConversationList({
       return next ?? prev
     })
 
+    setChildrenLoadFailed((prev) => {
+      let next: Set<number> | null = null
+      for (const item of batch) {
+        const exhausted =
+          Boolean(item.failed) &&
+          childLoadSchedulerRef.current.isAutoRetryExhausted(item.id)
+        const has = (next ?? prev).has(item.id)
+        if (exhausted && !has) {
+          next = next ?? new Set(prev)
+          next.add(item.id)
+        } else if (!exhausted && has) {
+          next = next ?? new Set(prev)
+          next.delete(item.id)
+        }
+      }
+      return next ?? prev
+    })
+
     const nextWave = childLoadSchedulerRef.current.dequeueNextBatch()
     if (nextWave.length > 0) {
       startChildLoadBatchRef.current(nextWave)
@@ -2758,6 +2782,16 @@ export function SidebarConversationList({
           if ((next ?? prev).has(id)) continue
           next = next ?? new Set(prev)
           next.add(id)
+        }
+        return next ?? prev
+      })
+      setChildrenLoadFailed((prev) => {
+        if (prev.size === 0) return prev
+        let next: Set<number> | null = null
+        for (const id of ids) {
+          if (!(next ?? prev).has(id)) continue
+          next = next ?? new Set(prev)
+          next.delete(id)
         }
         return next ?? prev
       })
@@ -2806,6 +2840,20 @@ export function SidebarConversationList({
   useIsomorphicLayoutEffect(() => {
     startChildLoadBatchRef.current = startChildLoadBatch
   })
+
+  const handleRetryChildLoad = useCallback(
+    (parentId: number) => {
+      if (childrenByParentRef.current.has(parentId)) return
+      setChildrenLoadFailed((prev) => {
+        if (!prev.has(parentId)) return prev
+        const next = new Set(prev)
+        next.delete(parentId)
+        return next
+      })
+      startChildLoadBatch(childLoadSchedulerRef.current.requestManual(parentId))
+    },
+    [startChildLoadBatch]
+  )
 
   // Toggle a conversation's sub-session subtree. Expanding shows all children
   // and kicks off a lazy fetch; collapsing hides non-locked children and clears
@@ -2879,12 +2927,10 @@ export function SidebarConversationList({
           saveConversationExpanded([...next])
           return next
         })
-        if (!childrenByParentRef.current.has(id)) {
-          startChildLoadBatch(childLoadSchedulerRef.current.requestManual(id))
-        }
+        handleRetryChildLoad(id)
       }
     },
-    [startChildLoadBatch]
+    [handleRetryChildLoad]
   )
 
   // Clear session retention for children whose unchecked mark was just cleared
@@ -4496,11 +4542,13 @@ export function SidebarConversationList({
       )
     }
     if (row.kind === "subsession-loading") {
-      // Transient spinner at the child indent while children are fetched. The
-      // left inset matches a depth-`row.depth` card's text start: rail axis
+      // Transient spinner at the child indent while children are fetched, or a
+      // manual retry button once bounded auto-retries exhaust. The left inset
+      // matches a depth-`row.depth` card's text start: rail axis
       // (0.875rem + depth·CONV_RAIL_DEPTH_STEP) plus the button's extra 0.875rem.
       // Ancestor guide rails keep each parent's vertical line continuous through
       // this placeholder; the content is lifted (relative) above the z-0 rails.
+      const isLoadFailed = childrenLoadFailed.has(row.parentId)
       return (
         <div
           className="relative py-[0.375rem] text-[0.75rem] text-muted-foreground/70"
@@ -4509,12 +4557,24 @@ export function SidebarConversationList({
           }}
         >
           <SubsessionAncestorRails depth={row.depth} fullHeight />
-          <span className="relative flex items-center gap-1.5">
-            <span className="inline-flex shrink-0 animate-spin" aria-hidden>
-              <Loader2 className="h-3 w-3" />
+          {isLoadFailed ? (
+            <button
+              type="button"
+              data-subsession-retry={row.parentId}
+              onClick={() => handleRetryChildLoad(row.parentId)}
+              className="relative inline-flex cursor-pointer items-center gap-1.5 rounded text-muted-foreground outline-none transition-colors hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <RotateCw className="h-3 w-3 shrink-0" aria-hidden />
+              <span>{tWorkspaceStatus("retry")}</span>
+            </button>
+          ) : (
+            <span className="relative flex items-center gap-1.5">
+              <span className="inline-flex shrink-0 animate-spin" aria-hidden>
+                <Loader2 className="h-3 w-3" />
+              </span>
+              {t("loadingSubsessions")}
             </span>
-            {t("loadingSubsessions")}
-          </span>
+          )}
         </div>
       )
     }

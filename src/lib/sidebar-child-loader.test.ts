@@ -59,6 +59,7 @@ describe("SidebarChildLoadScheduler", () => {
     const first = scheduler.markFailed(42)
     expect(first.attempts).toBe(1)
     expect(first.nextRetryAt).toBe(10_000 + CHILD_LOAD_RETRY_BASE_MS)
+    expect(scheduler.isAutoRetryExhausted(42)).toBe(false)
     expect(scheduler.syncEligible([42])).toEqual([])
     expect(scheduler.getNextRetryDelayMs(new Set([42]))).toBe(
       CHILD_LOAD_RETRY_BASE_MS
@@ -69,6 +70,7 @@ describe("SidebarChildLoadScheduler", () => {
     const second = scheduler.markFailed(42)
     expect(second.attempts).toBe(2)
     expect(second.nextRetryAt).toBe(now + CHILD_LOAD_RETRY_BASE_MS * 2)
+    expect(scheduler.isAutoRetryExhausted(42)).toBe(false)
     expect(scheduler.syncEligible([42])).toEqual([])
 
     now += CHILD_LOAD_RETRY_BASE_MS * 2
@@ -76,6 +78,7 @@ describe("SidebarChildLoadScheduler", () => {
     const third = scheduler.markFailed(42)
     expect(third.attempts).toBe(3)
     expect(third.nextRetryAt).toBe(Number.POSITIVE_INFINITY)
+    expect(scheduler.isAutoRetryExhausted(42)).toBe(true)
     expect(scheduler.getNextRetryDelayMs(new Set([42]))).toBeNull()
 
     // Even far in the future, auto-load stays halted until manual or reconnect.
@@ -85,14 +88,17 @@ describe("SidebarChildLoadScheduler", () => {
 
   it("suppresses auto-loads while offline and resumes after reconnect reset", () => {
     const scheduler = createSidebarChildLoadScheduler({ maxConcurrent: 2 })
+    expect(scheduler.isAutoRetryExhausted(1)).toBe(false)
     expect(scheduler.syncEligible([1, 2], { canAutoLoad: false })).toEqual([])
 
     expect(scheduler.syncEligible([1])).toEqual([1])
     const failure = scheduler.markFailed(1, { offline: true })
     expect(failure.nextRetryAt).toBe(Number.POSITIVE_INFINITY)
+    expect(scheduler.isAutoRetryExhausted(1)).toBe(true)
     expect(scheduler.syncEligible([1])).toEqual([])
 
     scheduler.resetOnReconnect()
+    expect(scheduler.isAutoRetryExhausted(1)).toBe(false)
     expect(scheduler.syncEligible([1])).toEqual([1])
   })
 
@@ -102,10 +108,16 @@ describe("SidebarChildLoadScheduler", () => {
 
     // Mark 4 as exhausted, then manually request it.
     scheduler.markFailed(4, { offline: true })
+    expect(scheduler.isAutoRetryExhausted(4)).toBe(true)
     expect(scheduler.requestManual(4)).toEqual([])
+    expect(scheduler.isAutoRetryExhausted(4)).toBe(false)
 
     // Completing 1 starts 4 before queued 2 and 3.
     scheduler.markSucceeded(1)
     expect(scheduler.dequeueNextBatch()).toEqual([4])
+    scheduler.markFailed(4, { offline: true })
+    expect(scheduler.isAutoRetryExhausted(4)).toBe(true)
+    scheduler.markSucceeded(4)
+    expect(scheduler.isAutoRetryExhausted(4)).toBe(false)
   })
 })

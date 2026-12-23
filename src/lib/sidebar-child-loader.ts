@@ -44,6 +44,11 @@ export class SidebarChildLoadScheduler {
     return this.inFlight.has(id)
   }
 
+  isAutoRetryExhausted(id: number): boolean {
+    const record = this.failures.get(id)
+    return record !== undefined && !Number.isFinite(record.nextRetryAt)
+  }
+
   isBlockedByFailure(id: number, currentTime = this.now()): boolean {
     const record = this.failures.get(id)
     if (!record) return false
