@@ -818,6 +818,16 @@ fn launch_dir_within(launch: Option<&std::path::Path>, root: &str) -> bool {
     }
 }
 
+fn is_connection_in_worktree(
+    state: &crate::acp::session_state::SessionState,
+    folder_id: i32,
+    worktree_path: Option<&str>,
+) -> bool {
+    state.folder_id == Some(folder_id)
+        || state.opened_folder_id == Some(folder_id)
+        || worktree_path.is_some_and(|wt| launch_dir_within(state.working_dir.as_deref(), wt))
+}
+
 /// A conversation "move to project" is about to relocate: what identifies the
 /// connections working on it.
 #[derive(Debug, Clone)]
@@ -1986,6 +1996,15 @@ impl ConnectionManager {
             .await
             .map_err(|_| AcpError::ProcessExited)?;
         let mut s = state_arc.write().await;
+        if s.closing_for_teardown {
+            tracing::debug!(target: "codeg_lib::acp::manager",
+                connection_id = %conn_id,
+                "[ACP] prompt rejected at the send gate: connection is closing for teardown"
+            );
+            return Err(SendGateError::Failed(AcpError::ConnectionNotFound(
+                conn_id.to_string(),
+            )));
+        }
         // Stopped since the admission began: void, in the same critical
         // section as the enqueue below (a later stop ends the turn instead).
         // Not for an edited message: its stop boundary was before the
@@ -5352,6 +5371,9 @@ impl ConnectionManager {
         // back to `Cancelled`.
         let prompt_lock = self.clone_prompt_lock(conn_id).await?;
         let prompt_guard = prompt_lock.lock_owned().await;
+        if state_arc.read().await.closing_for_teardown {
+            return Err(AcpError::ConnectionNotFound(conn_id.into()));
+        }
 
         // Link the conversation row on demand, under the prompt lock so it
         // can't race a concurrent first prompt. A conversation opened from
@@ -5912,17 +5934,74 @@ impl ConnectionManager {
         worktree_path: Option<&str>,
     ) -> bool {
         let now = chrono::Utc::now();
+
+        // Phase 1: Snapshot candidates outside the connections map lock so we
+        // never wait on state locks across unrelated connections here.
+        let snapshot: Vec<_> = {
+            let connections = self.connections.lock().await;
+            connections
+                .iter()
+                .map(|(id, conn)| (id.clone(), conn.state.clone(), conn.prompt_lock.clone()))
+                .collect()
+        };
+        let mut candidates = Vec::new();
+        for (id, state_arc, prompt_lock) in snapshot {
+            let matches = {
+                let s = state_arc.read().await;
+                is_connection_in_worktree(&s, folder_id, worktree_path)
+            };
+            if matches {
+                candidates.push((id, prompt_lock));
+            }
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Phase 2: Acquire each candidate's prompt_lock non-blockingly so any
+        // in-flight linked send / fork / switch_branch / resume-option flow
+        // aborts cleanup immediately without waiting or mutating state.
+        let mut prompt_guards: HashMap<String, tokio::sync::OwnedMutexGuard<()>> =
+            HashMap::with_capacity(candidates.len());
+        for (id, prompt_lock) in candidates {
+            let Ok(guard) = prompt_lock.try_lock_owned() else {
+                return false;
+            };
+            prompt_guards.insert(id, guard);
+        }
+
+        // Phase 3: Re-lock the connections map, write-lock every matching
+        // connection in canonical id order, verify idleness, and fence
+        // `closing_for_teardown` before removing any entry.
         let removed: Vec<(String, AgentConnection)> = {
             let mut connections = self.connections.lock().await;
-            let mut victims = Vec::new();
-            for (id, conn) in connections.iter() {
-                let state = conn.state.read().await;
-                let in_worktree = state.folder_id == Some(folder_id)
-                    || state.opened_folder_id == Some(folder_id)
-                    || worktree_path
-                        .is_some_and(|wt| launch_dir_within(state.working_dir.as_deref(), wt));
-                if !in_worktree {
+            let mut ordered: Vec<_> = connections
+                .iter()
+                .map(|(id, conn)| (id.clone(), conn.state.clone(), conn.prompt_lock.clone()))
+                .collect();
+            ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let mut locked_victims: Vec<(
+                String,
+                tokio::sync::OwnedRwLockWriteGuard<crate::acp::session_state::SessionState>,
+            )> = Vec::new();
+            for (id, state_arc, prompt_lock) in ordered {
+                let matches_initial = {
+                    let s = state_arc.read().await;
+                    is_connection_in_worktree(&s, folder_id, worktree_path)
+                };
+                if !matches_initial {
                     continue;
+                }
+                let state = state_arc.write_owned().await;
+                if !is_connection_in_worktree(&state, folder_id, worktree_path) {
+                    continue;
+                }
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    prompt_guards.entry(id.clone())
+                {
+                    let Ok(guard) = prompt_lock.try_lock_owned() else {
+                        return false;
+                    };
+                    slot.insert(guard);
                 }
                 if state.status == ConnectionStatus::Prompting
                     || state.turn_in_flight
@@ -5931,10 +6010,16 @@ impl ConnectionManager {
                 {
                     return false;
                 }
-                victims.push(id.clone());
+                locked_victims.push((id, state));
             }
-            let mut out = Vec::with_capacity(victims.len());
-            for id in victims {
+
+            let mut victim_ids = Vec::with_capacity(locked_victims.len());
+            for (id, mut state) in locked_victims {
+                state.closing_for_teardown = true;
+                victim_ids.push(id);
+            }
+            let mut out = Vec::with_capacity(victim_ids.len());
+            for id in victim_ids {
                 if let Some(conn) = connections.remove(&id) {
                     self.park_draining(&conn).await;
                     out.push((id, conn));
@@ -5942,6 +6027,7 @@ impl ConnectionManager {
             }
             out
         };
+        drop(prompt_guards);
 
         let mut pid_cells = Vec::new();
         for (id, conn) in removed {
@@ -14149,6 +14235,125 @@ mod tests {
         assert!(mgr.get_state("c-subdir").await.is_none());
         assert!(mgr.get_state("c-other-busy").await.is_some());
         assert!(mgr.get_state("c-other-idle").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn release_idle_worktree_connections_serializes_with_prompt_admission() {
+        // Sub-case A: held prompt_lock blocks teardown without mutating
+        // `closing_for_teardown` or removing sibling connections.
+        let mgr = ConnectionManager::new();
+        let mut c1_rx = mgr
+            .insert_test_connection_live("c1", AgentType::Codex, None, EventEmitter::Noop)
+            .await;
+        let _c2_rx = mgr
+            .insert_test_connection_live("c2", AgentType::Codex, None, EventEmitter::Noop)
+            .await;
+        let (c1_cmd_tx, c1_state, c1_prompt_lock) = {
+            let conns = mgr.connections.lock().await;
+            let c1 = conns.get("c1").unwrap();
+            (c1.cmd_tx.clone(), c1.state.clone(), c1.prompt_lock.clone())
+        };
+        let c2_state = mgr.get_state("c2").await.unwrap();
+        c1_state.write().await.folder_id = Some(42);
+        c2_state.write().await.folder_id = Some(42);
+
+        let guard = c1_prompt_lock.lock_owned().await;
+        assert!(!mgr.release_idle_worktree_connections(42, None).await);
+        assert!(mgr.get_state("c1").await.is_some());
+        assert!(mgr.get_state("c2").await.is_some());
+        assert!(!c1_state.read().await.closing_for_teardown);
+        assert!(!c2_state.read().await.closing_for_teardown);
+        drop(guard);
+
+        // Sub-case B: once teardown completes, pre-cloned handles are rejected
+        // by `send_prompt_gated_on` without setting `turn_in_flight` or
+        // enqueueing a `Prompt`.
+        assert!(mgr.release_idle_worktree_connections(42, None).await);
+        assert!(c1_state.read().await.closing_for_teardown);
+        let res = ConnectionManager::send_prompt_gated_on(
+            c1_cmd_tx,
+            c1_state.clone(),
+            "c1",
+            vec![PromptInputBlock::Text {
+                text: "after".into(),
+            }],
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Default::default(),
+            None,
+        )
+        .await;
+        assert!(matches!(
+            res,
+            Err(SendGateError::Failed(AcpError::ConnectionNotFound(_)))
+        ));
+        assert!(!c1_state.read().await.turn_in_flight);
+        while let Ok(cmd) = c1_rx.try_recv() {
+            assert!(!matches!(cmd, ConnectionCommand::Prompt { .. }));
+        }
+
+        // Sub-case C: concurrent teardown and `send_prompt_gated_on` must
+        // linearize into either clean teardown or admitted prompt.
+        for _ in 0..32 {
+            let race_mgr = ConnectionManager::new();
+            let _rx_a = race_mgr
+                .insert_test_connection_live("c-a", AgentType::Codex, None, EventEmitter::Noop)
+                .await;
+            let mut rx_b = race_mgr
+                .insert_test_connection_live("c-b", AgentType::Codex, None, EventEmitter::Noop)
+                .await;
+            let state_a = race_mgr.get_state("c-a").await.unwrap();
+            let (tx_b, state_b) = {
+                let conns = race_mgr.connections.lock().await;
+                let cb = conns.get("c-b").unwrap();
+                (cb.cmd_tx.clone(), cb.state.clone())
+            };
+            state_a.write().await.folder_id = Some(44);
+            state_b.write().await.folder_id = Some(44);
+
+            let (released, sent) = tokio::join!(
+                race_mgr.release_idle_worktree_connections(44, None),
+                ConnectionManager::send_prompt_gated_on(
+                    tx_b,
+                    state_b.clone(),
+                    "c-b",
+                    vec![PromptInputBlock::Text {
+                        text: "race".into(),
+                    }],
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                    None,
+                )
+            );
+            if released {
+                assert!(matches!(
+                    sent,
+                    Err(SendGateError::Failed(AcpError::ConnectionNotFound(_)))
+                ));
+                assert!(!state_b.read().await.turn_in_flight);
+                assert!(state_b.read().await.closing_for_teardown);
+                assert!(state_a.read().await.closing_for_teardown);
+                assert!(race_mgr.get_state("c-a").await.is_none());
+                assert!(race_mgr.get_state("c-b").await.is_none());
+                while let Ok(cmd) = rx_b.try_recv() {
+                    assert!(!matches!(cmd, ConnectionCommand::Prompt { .. }));
+                }
+            } else {
+                assert!(sent.is_ok());
+                assert!(state_b.read().await.turn_in_flight);
+                assert!(!state_b.read().await.closing_for_teardown);
+                assert!(!state_a.read().await.closing_for_teardown);
+                assert!(race_mgr.get_state("c-a").await.is_some());
+                assert!(race_mgr.get_state("c-b").await.is_some());
+            }
+        }
     }
 
     #[tokio::test]

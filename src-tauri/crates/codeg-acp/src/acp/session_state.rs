@@ -638,6 +638,13 @@ pub struct SessionState {
     /// disconnects and `sweep_idle` still govern the connection's lifetime.
     /// Backend-internal; not serialized.
     pub preserve_after_user_cancel: bool,
+    /// Set by `ConnectionManager::release_idle_worktree_connections` under
+    /// `state.write()` right before removing an idle worktree connection from
+    /// the map. Checked under `state.write()` in `send_prompt_gated_on` (and
+    /// under `prompt_lock` in `fork`) so a caller that already cloned
+    /// `(cmd_tx, state)` before teardown cannot admit a new turn after the
+    /// cleanup idleness check. Backend-internal; not serialized.
+    pub closing_for_teardown: bool,
     /// A mode the user picked in a tab's composer that the tab applies at its
     /// next send (legacy-modes picks are deferred to send time), recorded so a
     /// close-and-reopen without sending keeps the pick. Never sent to the
@@ -1188,6 +1195,7 @@ impl SessionState {
             admission_cancels: 0,
             admission_stopped: Arc::new(tokio::sync::Notify::new()),
             preserve_after_user_cancel: false,
+            closing_for_teardown: false,
             composer_mode_id: None,
             composer_mode_touched: false,
             selection_finalized: false,
