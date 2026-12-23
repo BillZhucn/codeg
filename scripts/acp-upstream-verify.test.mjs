@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url"
 
 import {
   ANTIGRAVITY_PLATFORMS,
+  AcpStdioClient,
   applyBumpToRepo,
   assertInsideSandbox,
   buildBumpBranchName,
@@ -964,4 +965,86 @@ test("renderReport and renderPrBody produce structured template-aligned markdown
   assert.match(prBody, /## 验证与测试/)
   assert.match(prBody, /## AI 协作信息/)
   assert.match(prBody, /windows-x86_64/)
+})
+
+function isPidAlive(pid) {
+  if (!pid || typeof pid !== "number") return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === "EPERM"
+  }
+}
+
+test("AcpStdioClient.close reaps grandchild processes", async () => {
+  const grandchildScript = "setInterval(() => {}, 10000)"
+  const parentScript =
+    process.platform === "win32"
+      ? [
+          "const { spawn } = require('node:child_process')",
+          `const child = spawn(process.execPath, ['-e', ${JSON.stringify(grandchildScript)}], { stdio: 'ignore', windowsHide: true })`,
+          "console.log(JSON.stringify({ method: 'grandchild', params: { pid: child.pid } }))",
+          "process.stdin.resume()",
+          "process.stdin.on('end', () => {})",
+          "setInterval(() => {}, 10000)",
+        ].join("\n")
+      : [
+          "const { spawn } = require('node:child_process')",
+          `const child = spawn(process.execPath, ['-e', ${JSON.stringify(grandchildScript)}], { stdio: 'ignore' })`,
+          "console.log(JSON.stringify({ method: 'grandchild', params: { pid: child.pid } }))",
+          "process.on('SIGTERM', () => {})",
+          "process.exit(0)",
+        ].join("\n")
+
+  const client = new AcpStdioClient(process.execPath, ["-e", parentScript], {
+    cwd: os.tmpdir(),
+    env: process.env,
+    sandboxRoot: os.tmpdir(),
+    gracefulExitMs: 150,
+    sigtermTimeoutMs: 250,
+    sigkillTimeoutMs: 1000,
+  })
+  let grandchildPid = null
+  try {
+    const deadline = Date.now() + 5000
+    while (Date.now() < deadline) {
+      const note = client.notifications.find((n) => n.method === "grandchild")
+      if (note?.params?.pid) {
+        grandchildPid = note.params.pid
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    assert.ok(grandchildPid, "expected grandchild pid notification")
+    assert.equal(isPidAlive(grandchildPid), true)
+
+    await client.close()
+
+    const exitDeadline = Date.now() + 2000
+    while (Date.now() < exitDeadline && isPidAlive(grandchildPid)) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    assert.equal(
+      isPidAlive(grandchildPid),
+      false,
+      `grandchild pid ${grandchildPid} should be terminated after close()`
+    )
+    if (client.pid) {
+      assert.equal(
+        isPidAlive(client.pid),
+        false,
+        `parent pid ${client.pid} should be terminated after close()`
+      )
+    }
+  } finally {
+    if (grandchildPid && isPidAlive(grandchildPid)) {
+      try {
+        process.kill(grandchildPid, "SIGKILL")
+      } catch {
+        // Ignore already dead.
+      }
+    }
+    await client.close().catch(() => {})
+  }
 })
