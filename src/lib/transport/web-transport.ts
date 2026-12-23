@@ -74,9 +74,36 @@ const WS_SILENCE_LIMIT_MS = 55_000
 // immediately and require an inbound frame within 8s or tear down & reconnect.
 const WS_WAKEUP_QUIET_MS = 10_000
 const WS_WAKEUP_ACK_TIMEOUT_MS = 8_000
+// Coalesce bursts of `__lagged__` frames into at most one leading + one
+// trailing recovery pass per window so a saturated socket does not spiral
+// into overlapping snapshot refetches.
+const WS_LAGGED_COALESCE_MS = 2_000
 // `WebSocket.OPEN`, without reaching for the global: the socket may be one the
 // relay Shell carries, and the value is fixed by the standard.
 const WS_OPEN = 1
+
+function readWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal
+): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException("Aborted", "AbortError"))
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort)
+        reject(err)
+      }
+    )
+  })
+}
 
 /**
  * The part of a WebSocket this transport uses. A browser `WebSocket` is one;
@@ -180,6 +207,8 @@ export class WebTransport implements Transport {
   private wsPingTimer: ReturnType<typeof setInterval> | null = null
   private wsSilenceTimer: ReturnType<typeof setTimeout> | null = null
   private wakeupAckTimer: ReturnType<typeof setTimeout> | null = null
+  private lastRecoveryFiredAt = 0
+  private laggedRecoveryTimer: ReturnType<typeof setTimeout> | null = null
   private lifecycleListenersBound = false
   // Inside the relay Shell: whether this transport listens for the Shell's
   // "tunnel ready" (asked once, again after a failed handshake), and how to
@@ -304,7 +333,7 @@ export class WebTransport implements Transport {
       [CALL_TIMEOUT_HEADER]: String(effectiveTimeoutMs),
     }
     const body = JSON.stringify(args ?? {})
-    let res: Response
+    let text: string
     try {
       // Inside the relay Shell a call that may outlast what a browser lets
       // its service worker hold goes over the Shell's port, if the Shell
@@ -312,7 +341,7 @@ export class WebTransport implements Transport {
       const shell = wantsShellHttp(effectiveTimeoutMs)
         ? await shellHttpLink()
         : null
-      res = shell
+      const res = shell
         ? await shellHttp(shell, {
             method: "POST",
             path: `/api/${command}`,
@@ -326,6 +355,43 @@ export class WebTransport implements Transport {
             body,
             signal: controller.signal,
           })
+      if (res.status === 401 && override !== undefined) {
+        // The typed token was refused, not this browser's sign-in: say so to
+        // the caller and leave the session alone.
+        const error: AppCommandError = {
+          code: "authentication_failed",
+          message: "The access token was not accepted",
+          detail: AUTH_TOKEN_REJECTED_DETAIL,
+        }
+        throw error
+      }
+      if (res.status === 401) {
+        // Definitive auth failure. Surface the unified unauthorized dialog
+        // rather than an abrupt redirect — a hard `location.href` here would
+        // fight a reconnect dialog that may already be on screen. The user
+        // re-authenticates from the dialog's "Go to login" action, or reloads
+        // when the 401 came from a proxy in front of Codeg.
+        this.markUnauthorized(
+          unauthorizedSource(res.headers.get("www-authenticate"))
+        )
+        throw new Error("Unauthorized")
+      }
+      if (!res.ok) {
+        const error = await readWithAbort(res.json(), controller.signal).catch(
+          () => ({
+            code: "network_error",
+            message: `HTTP ${res.status}`,
+          })
+        )
+        throw error
+      }
+      // Read the body as text and parse it here rather than calling
+      // `res.json()`. Identical on the happy path, but a truncated or malformed
+      // body otherwise throws a bare engine message — `Unterminated string in
+      // JSON at position 80865` — that names neither the endpoint nor anything
+      // else a user could report. Exactly that error was reported against the
+      // Agents settings page (#736) and could not be traced to a source.
+      text = await readWithAbort(res.text(), controller.signal)
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         if (cancel?.aborted) {
@@ -338,41 +404,6 @@ export class WebTransport implements Transport {
       window.clearTimeout(timeout)
       cancel?.removeEventListener("abort", onCancel)
     }
-    if (res.status === 401 && override !== undefined) {
-      // The typed token was refused, not this browser's sign-in: say so to
-      // the caller and leave the session alone.
-      const error: AppCommandError = {
-        code: "authentication_failed",
-        message: "The access token was not accepted",
-        detail: AUTH_TOKEN_REJECTED_DETAIL,
-      }
-      throw error
-    }
-    if (res.status === 401) {
-      // Definitive auth failure. Surface the unified unauthorized dialog
-      // rather than an abrupt redirect — a hard `location.href` here would
-      // fight a reconnect dialog that may already be on screen. The user
-      // re-authenticates from the dialog's "Go to login" action, or reloads
-      // when the 401 came from a proxy in front of Codeg.
-      this.markUnauthorized(
-        unauthorizedSource(res.headers.get("www-authenticate"))
-      )
-      throw new Error("Unauthorized")
-    }
-    if (!res.ok) {
-      const error = await res.json().catch(() => ({
-        code: "network_error",
-        message: `HTTP ${res.status}`,
-      }))
-      throw error
-    }
-    // Read the body as text and parse it here rather than calling
-    // `res.json()`. Identical on the happy path, but a truncated or malformed
-    // body otherwise throws a bare engine message — `Unterminated string in
-    // JSON at position 80865` — that names neither the endpoint nor anything
-    // else a user could report. Exactly that error was reported against the
-    // Agents settings page (#736) and could not be traced to a source.
-    const text = await res.text()
     return parseJsonOrThrow<T>(text, `API ${command}`)
   }
 
@@ -689,6 +720,30 @@ export class WebTransport implements Transport {
     }
   }
 
+  private scheduleLaggedRecovery() {
+    if (this.destroyed || !this.wsOpen) return
+    const now = Date.now()
+    const elapsed = now - this.lastRecoveryFiredAt
+    if (this.lastRecoveryFiredAt === 0 || elapsed >= WS_LAGGED_COALESCE_MS) {
+      if (this.laggedRecoveryTimer !== null) {
+        clearTimeout(this.laggedRecoveryTimer)
+        this.laggedRecoveryTimer = null
+      }
+      this.lastRecoveryFiredAt = now
+      this.fireReconnectCallbacks()
+      return
+    }
+    if (this.laggedRecoveryTimer === null) {
+      const remaining = Math.max(0, WS_LAGGED_COALESCE_MS - elapsed)
+      this.laggedRecoveryTimer = setTimeout(() => {
+        this.laggedRecoveryTimer = null
+        if (this.destroyed || !this.wsOpen) return
+        this.lastRecoveryFiredAt = Date.now()
+        this.fireReconnectCallbacks()
+      }, remaining)
+    }
+  }
+
   // Inside the relay Shell, the Shell says when its tunnel is back. The socket
   // it carried was closed when the tunnel dropped and is waiting out its
   // backoff (up to WS_BACKOFF_MAX_MS); there is no reason to wait any more.
@@ -808,6 +863,11 @@ export class WebTransport implements Transport {
             // Reconnect path: server-side receiver_count was 0 during the
             // disconnect window, so any event fired in that gap was dropped.
             // Notify consumers to recover state (e.g. refetch snapshots).
+            if (this.laggedRecoveryTimer !== null) {
+              clearTimeout(this.laggedRecoveryTimer)
+              this.laggedRecoveryTimer = null
+            }
+            this.lastRecoveryFiredAt = Date.now()
             this.fireReconnectCallbacks()
           } else {
             this.hasReadiedOnce = true
@@ -815,7 +875,7 @@ export class WebTransport implements Transport {
           return
         }
         if (event.channel === WS_LAGGED_CHANNEL) {
-          this.fireReconnectCallbacks()
+          this.scheduleLaggedRecovery()
           return
         }
         const handlers = this.handlers.get(event.channel)
@@ -863,7 +923,16 @@ export class WebTransport implements Transport {
     this.wsFailCount++
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     const shift = Math.min(this.wsFailCount - 1, 8)
-    const delay = Math.min(WS_BACKOFF_INITIAL_MS << shift, WS_BACKOFF_MAX_MS)
+    const baseDelay = Math.min(
+      WS_BACKOFF_INITIAL_MS << shift,
+      WS_BACKOFF_MAX_MS
+    )
+    // Downward jitter ([80%, 100%]) desynchronizes multi-client reconnects
+    // without exceeding the nominal exponential backoff bound.
+    const delay = Math.max(
+      200,
+      Math.round(baseDelay * (0.8 + Math.random() * 0.2))
+    )
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       void this.probeHealth()
@@ -953,6 +1022,10 @@ export class WebTransport implements Transport {
   // destroy. Idempotent — a no-op when there's no live socket.
   private teardownWs() {
     this.clearWsWatchdogTimers()
+    if (this.laggedRecoveryTimer !== null) {
+      clearTimeout(this.laggedRecoveryTimer)
+      this.laggedRecoveryTimer = null
+    }
     if (this.ws) {
       this.ws.onopen = null
       this.ws.onmessage = null

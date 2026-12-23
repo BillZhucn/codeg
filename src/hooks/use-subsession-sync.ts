@@ -76,8 +76,12 @@ export function useSubsessionSync(params: {
    *  late upsert still showing one nested — an ask conversation converted into
    *  an ordinary one while it was in flight — must not nest it back. */
   rootIdsRef: RefObject<Set<number>>
+  /** Optional hook invoked right after clearing the child cache on transport
+   *  reconnect so the sidebar can reset its loader queue and failure backoff. */
+  onReconnect?: () => void
 }): void {
-  const { setChildrenByParent, deletedChildIdsRef, rootIdsRef } = params
+  const { setChildrenByParent, deletedChildIdsRef, rootIdsRef, onReconnect } =
+    params
 
   useEffect(() => {
     // Insert-or-replace a child in its parent's loaded array (reuse-stable). A
@@ -235,6 +239,7 @@ export function useSubsessionSync(params: {
     // Returns null on desktop IPC (no disconnect window) → no-op there.
     const offReconnect = onTransportReconnect(() => {
       setChildrenByParent((prev) => (prev.size === 0 ? prev : new Map()))
+      onReconnect?.()
     })
     const offReattach = subscribeAskReattached(
       ({ conversationId, parentId }) => {
@@ -259,5 +264,5 @@ export function useSubsessionSync(params: {
       offReconnect?.()
       offReattach()
     }
-  }, [setChildrenByParent, deletedChildIdsRef, rootIdsRef])
+  }, [setChildrenByParent, deletedChildIdsRef, rootIdsRef, onReconnect])
 }

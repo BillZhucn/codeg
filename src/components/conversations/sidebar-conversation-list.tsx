@@ -44,6 +44,7 @@ import {
   MoreHorizontal,
   Palette,
   Rocket,
+  RotateCw,
   Settings,
   SquarePen,
   Tag,
@@ -86,6 +87,11 @@ import type {
   FolderGroupDetail,
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
+import { createSidebarChildLoadScheduler } from "@/lib/sidebar-child-loader"
+import {
+  getWebConnectionSnapshot,
+  subscribeWebConnection,
+} from "@/lib/transport/web-connection-store"
 import {
   loadFolderExpanded,
   saveFolderExpanded,
@@ -1028,32 +1034,37 @@ const FolderHeader = memo(function FolderHeader({
         </ContextMenuContent>
       </ContextMenu>
 
-      <Dialog open={aliasDialogOpen} onOpenChange={setAliasDialogOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t("folderHeaderMenu.setAliasTitle")}</DialogTitle>
-          </DialogHeader>
-          <Input
-            value={aliasValue}
-            onChange={(e) => setAliasValue(e.target.value)}
-            {...ime.props}
-            onKeyDown={(e) => {
-              if (ime.isComposing(e)) return
-              if (e.key === "Enter") confirmAlias()
-            }}
-            placeholder={t("folderHeaderMenu.setAliasPlaceholder")}
-            autoFocus
-          />
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setAliasDialogOpen(false)}>
-              {t("folderHeaderMenu.setAliasCancel")}
-            </Button>
-            <Button onClick={confirmAlias}>
-              {t("folderHeaderMenu.setAliasSave")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {aliasDialogOpen && (
+        <Dialog open onOpenChange={setAliasDialogOpen}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>{t("folderHeaderMenu.setAliasTitle")}</DialogTitle>
+            </DialogHeader>
+            <Input
+              value={aliasValue}
+              onChange={(e) => setAliasValue(e.target.value)}
+              {...ime.props}
+              onKeyDown={(e) => {
+                if (ime.isComposing(e)) return
+                if (e.key === "Enter") confirmAlias()
+              }}
+              placeholder={t("folderHeaderMenu.setAliasPlaceholder")}
+              autoFocus
+            />
+            <DialogFooter>
+              <Button
+                variant="outline"
+                onClick={() => setAliasDialogOpen(false)}
+              >
+                {t("folderHeaderMenu.setAliasCancel")}
+              </Button>
+              <Button onClick={confirmAlias}>
+                {t("folderHeaderMenu.setAliasSave")}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
     </>
   )
 })
@@ -1172,6 +1183,7 @@ export function SidebarConversationList({
   const t = useTranslations("Folder.sidebar")
   const locale = useLocale()
   const tCommon = useTranslations("Folder.common")
+  const tWorkspaceStatus = useTranslations("Folder.workspaceStatus")
   const tTags = useTranslations("ConversationTags")
   const tFolderDropdown = useTranslations("Folder.folderNameDropdown")
   const tFileTree = useTranslations("Folder.fileTreeTab")
@@ -1422,7 +1434,34 @@ export function SidebarConversationList({
   }
   // Synced in the layout effect next to the other snapshot refs below.
   const childrenByParentRef = useRef(childrenByParent)
-  const childrenInFlightRef = useRef<Set<number>>(new Set())
+  const childLoadSchedulerRef = useRef(createSidebarChildLoadScheduler())
+  const childRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [childRetryTick, setChildRetryTick] = useState(0)
+  const pendingChildCompletionsRef = useRef<
+    Array<{
+      id: number
+      seqAtRequest: number
+      uncheckedSeqAtRequest: number
+      fetched?: DbConversationSummary[]
+      failed?: boolean
+    }>
+  >([])
+  const childFlushScheduledRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    const scheduler = childLoadSchedulerRef.current
+    return () => {
+      mountedRef.current = false
+      if (childRetryTimerRef.current !== null) {
+        clearTimeout(childRetryTimerRef.current)
+        childRetryTimerRef.current = null
+      }
+      pendingChildCompletionsRef.current = []
+      childFlushScheduledRef.current = false
+      scheduler.clear()
+    }
+  }, [])
   // In-flight parent fetches → drives the loading spinner. A placeholder empty
   // array is written into `childrenByParent` before the fetch so concurrent child
   // upserts buffer into it (closing the lost-update race); `childrenLoading` then
@@ -1430,6 +1469,9 @@ export function SidebarConversationList({
   const [childrenLoading, setChildrenLoading] = useState<Set<number>>(
     () => new Set()
   )
+  const [childrenLoadFailed, setChildrenLoadFailed] = useState<
+    ReadonlySet<number>
+  >(() => new Set())
   const childrenLoadingRef = useRef(childrenLoading)
   // Tombstones for soft-deleted child ids (FIFO-bounded in the sync hook) so a
   // stale fetch snapshot or out-of-order upsert can't resurrect a deleted child —
@@ -1440,10 +1482,25 @@ export function SidebarConversationList({
   // conversation converted while the fetch was in flight).
   const rootIdsRef = useRef<Set<number>>(new Set())
 
+  const handleSubsessionReconnect = useCallback(() => {
+    if (childRetryTimerRef.current !== null) {
+      clearTimeout(childRetryTimerRef.current)
+      childRetryTimerRef.current = null
+    }
+    childLoadSchedulerRef.current.resetOnReconnect()
+    setChildrenLoadFailed((prev) => (prev.size === 0 ? prev : new Set()))
+    setChildRetryTick((n) => n + 1)
+  }, [])
+
   // Keep the lazily-loaded sub-session cache live in real time: route child
   // upsert/status/deleted events into `childrenByParent` (roots stay with the
   // AppWorkspace context). child_count converges via backend parent re-emits.
-  useSubsessionSync({ setChildrenByParent, deletedChildIdsRef, rootIdsRef })
+  useSubsessionSync({
+    setChildrenByParent,
+    deletedChildIdsRef,
+    rootIdsRef,
+    onReconnect: handleSubsessionReconnect,
+  })
   const [removeConfirm, setRemoveConfirm] = useState<{
     folderId: number
     folderName: string
@@ -2593,105 +2650,215 @@ export function SidebarConversationList({
     })
   }, [])
 
-  // Lazily fetch a conversation's direct delegation children into the cache.
-  // Deduped against both the cache and in-flight requests so a re-toggle or the
-  // restore-time guard below can call it freely (idempotent, StrictMode-safe).
-  const ensureChildrenLoaded = useCallback(async (id: number) => {
-    if (childrenByParentRef.current.has(id)) return
-    if (childrenInFlightRef.current.has(id)) return
-    childrenInFlightRef.current.add(id)
-    // Placeholder BEFORE the fetch: `childrenByParent` is the only routing
-    // surface for live child upserts, so a concurrent upsert buffers into this
-    // entry instead of being dropped, and the fetch merges them — closing the
-    // lost-update race. `childrenLoading` keeps the spinner up while empty.
+  // Lazily fetch conversations' direct delegation children in bounded,
+  // batched waves. Placeholders and completions coalesce into single Map/Set
+  // updates per microtask to avoid O(K*M) copies and cascading row rebuilds,
+  // while the scheduler caps cross-parent concurrency and backs off failures.
+  const startChildLoadBatchRef = useRef<(ids: number[]) => void>(() => {})
+
+  const flushCompletedChildLoads = useCallback(() => {
+    childFlushScheduledRef.current = false
+    const batch = pendingChildCompletionsRef.current
+    pendingChildCompletionsRef.current = []
+    if (!mountedRef.current || batch.length === 0) return
+
+    const tomb = deletedChildIdsRef.current
+    const seenRoots = rootIdsRef.current
+    const storeState = useAppWorkspaceStore.getState()
+    const listedRoots = new Set(storeState.conversations.map((c) => c.id))
+    const knownParents = storeState.parentByConversationId
+    const filterLiveFetched = (
+      parentId: number,
+      seqAtRequest: number,
+      items: readonly DbConversationSummary[]
+    ) => {
+      if (items.length === 0) return []
+      return items.filter((c) => {
+        if (tomb.has(c.id) || seenRoots.has(c.id) || listedRoots.has(c.id)) {
+          return false
+        }
+        if (storeState.wasParentMutatedSince(c.id, seqAtRequest)) {
+          return knownParents.get(c.id) === parentId
+        }
+        return true
+      })
+    }
+
+    const uncheckedStore = useConversationUncheckedStore.getState()
+    for (const item of batch) {
+      if (item.failed || !item.fetched) continue
+      const initialLiveFetched = filterLiveFetched(
+        item.id,
+        item.seqAtRequest,
+        item.fetched
+      )
+      uncheckedStore.observeSnapshot(initialLiveFetched, {
+        snapshotSeq: item.uncheckedSeqAtRequest,
+      })
+      storeState.recordConversationParents(initialLiveFetched, {
+        parentId: item.id,
+        seqAtRequest: item.seqAtRequest,
+      })
+    }
+
     setChildrenByParent((prev) => {
-      if (prev.has(id)) return prev
-      const next = new Map(prev)
-      next.set(id, [])
-      return next
-    })
-    setChildrenLoading((prev) => {
-      if (prev.has(id)) return prev
-      const next = new Set(prev)
-      next.add(id)
-      return next
-    })
-    try {
-      const seqAtRequest = useAppWorkspaceStore
-        .getState()
-        .getParentMutationSeq()
-      const uncheckedSeqAtRequest = getUncheckedStatusMutationSeq()
-      const fetched = await listChildConversations(id)
-      const filterLiveFetched = (items: readonly DbConversationSummary[]) => {
-        if (items.length === 0) return []
-        const tomb = deletedChildIdsRef.current
-        const seenRoots = rootIdsRef.current
-        const storeState = useAppWorkspaceStore.getState()
-        const listedRoots = new Set(storeState.conversations.map((c) => c.id))
-        const knownParents = storeState.parentByConversationId
-        return items.filter((c) => {
-          if (tomb.has(c.id) || seenRoots.has(c.id) || listedRoots.has(c.id)) {
-            return false
+      let next: Map<number, DbConversationSummary[]> | null = null
+      for (const item of batch) {
+        if (item.failed || !item.fetched) {
+          const cur = (next ?? prev).get(item.id)
+          if (cur && cur.length > 0) continue
+          if ((next ?? prev).has(item.id)) {
+            next = next ?? new Map(prev)
+            next.delete(item.id)
           }
-          if (storeState.wasParentMutatedSince(c.id, seqAtRequest)) {
-            return knownParents.get(c.id) === id
-          }
-          return true
-        })
-      }
-      const initialLiveFetched = filterLiveFetched(fetched)
-      useConversationUncheckedStore
-        .getState()
-        .observeSnapshot(initialLiveFetched, {
-          snapshotSeq: uncheckedSeqAtRequest,
-        })
-      useAppWorkspaceStore
-        .getState()
-        .recordConversationParents(initialLiveFetched, {
-          parentId: id,
-          seqAtRequest,
-        })
-      setChildrenByParent((prev) => {
-        // Drop any child tombstoned while the fetch was in flight — a stale
-        // snapshot can still contain a since-deleted child (list_children
-        // queried before the soft-delete committed) — then merge the snapshot
-        // with live events buffered mid-flight (events win by id) so a child
-        // created after the query isn't lost.
-        // Likewise a child that became a root while the fetch was in flight
-        // (an ask conversation converted into an ordinary one): the stale
-        // snapshot must not nest it back. Known as a root either from its
-        // `parent_id`-less upsert or from the root list — a refresh after a
-        // reconnect carries it when the upsert itself was missed.
-        const liveFetched = filterLiveFetched(fetched)
-        const buffered = prev.get(id)
+          continue
+        }
+        const liveFetched = filterLiveFetched(
+          item.id,
+          item.seqAtRequest,
+          item.fetched
+        )
+        const buffered = (next ?? prev).get(item.id)
         const merged =
           buffered && buffered.length > 0
             ? mergeChildrenById(liveFetched, buffered)
             : liveFetched
-        const next = new Map(prev)
-        next.set(id, merged)
-        return next
-      })
-    } catch {
-      // Roll back the placeholder so a later toggle retries — unless live events
-      // already populated it, in which case keep them.
-      setChildrenByParent((prev) => {
-        const cur = prev.get(id)
-        if (cur && cur.length > 0) return prev
-        const next = new Map(prev)
-        next.delete(id)
-        return next
-      })
-    } finally {
-      childrenInFlightRef.current.delete(id)
-      setChildrenLoading((prev) => {
-        if (!prev.has(id)) return prev
-        const next = new Set(prev)
-        next.delete(id)
-        return next
-      })
+        next = next ?? new Map(prev)
+        next.set(item.id, merged)
+      }
+      return next ?? prev
+    })
+
+    setChildrenLoading((prev) => {
+      let next: Set<number> | null = null
+      for (const item of batch) {
+        if ((next ?? prev).has(item.id)) {
+          next = next ?? new Set(prev)
+          next.delete(item.id)
+        }
+      }
+      return next ?? prev
+    })
+
+    setChildrenLoadFailed((prev) => {
+      let next: Set<number> | null = null
+      for (const item of batch) {
+        const exhausted =
+          Boolean(item.failed) &&
+          childLoadSchedulerRef.current.isAutoRetryExhausted(item.id)
+        const has = (next ?? prev).has(item.id)
+        if (exhausted && !has) {
+          next = next ?? new Set(prev)
+          next.add(item.id)
+        } else if (!exhausted && has) {
+          next = next ?? new Set(prev)
+          next.delete(item.id)
+        }
+      }
+      return next ?? prev
+    })
+
+    const nextWave = childLoadSchedulerRef.current.dequeueNextBatch({
+      canAutoLoad: getWebConnectionSnapshot() === "connected",
+    })
+    if (nextWave.length > 0) {
+      startChildLoadBatchRef.current(nextWave)
     }
   }, [])
+
+  const startChildLoadBatch = useCallback(
+    (ids: number[]) => {
+      if (ids.length === 0 || !mountedRef.current) return
+      // Placeholder BEFORE the fetch: `childrenByParent` is the only routing
+      // surface for live child upserts, so a concurrent upsert buffers into
+      // this entry instead of being dropped, and the fetch merges them.
+      setChildrenByParent((prev) => {
+        let next: Map<number, DbConversationSummary[]> | null = null
+        for (const id of ids) {
+          if ((next ?? prev).has(id)) continue
+          next = next ?? new Map(prev)
+          next.set(id, [])
+        }
+        return next ?? prev
+      })
+      setChildrenLoading((prev) => {
+        let next: Set<number> | null = null
+        for (const id of ids) {
+          if ((next ?? prev).has(id)) continue
+          next = next ?? new Set(prev)
+          next.add(id)
+        }
+        return next ?? prev
+      })
+      setChildrenLoadFailed((prev) => {
+        if (prev.size === 0) return prev
+        let next: Set<number> | null = null
+        for (const id of ids) {
+          if (!(next ?? prev).has(id)) continue
+          next = next ?? new Set(prev)
+          next.delete(id)
+        }
+        return next ?? prev
+      })
+
+      const scheduleFlush = () => {
+        if (!childFlushScheduledRef.current) {
+          childFlushScheduledRef.current = true
+          queueMicrotask(flushCompletedChildLoads)
+        }
+      }
+
+      for (const id of ids) {
+        const seqAtRequest = useAppWorkspaceStore
+          .getState()
+          .getParentMutationSeq()
+        const uncheckedSeqAtRequest = getUncheckedStatusMutationSeq()
+        listChildConversations(id).then(
+          (fetched) => {
+            childLoadSchedulerRef.current.markSucceeded(id)
+            pendingChildCompletionsRef.current.push({
+              id,
+              seqAtRequest,
+              uncheckedSeqAtRequest,
+              fetched,
+            })
+            scheduleFlush()
+          },
+          () => {
+            childLoadSchedulerRef.current.markFailed(id, {
+              offline: getWebConnectionSnapshot() !== "connected",
+            })
+            pendingChildCompletionsRef.current.push({
+              id,
+              seqAtRequest,
+              uncheckedSeqAtRequest,
+              failed: true,
+            })
+            scheduleFlush()
+          }
+        )
+      }
+    },
+    [flushCompletedChildLoads]
+  )
+
+  useIsomorphicLayoutEffect(() => {
+    startChildLoadBatchRef.current = startChildLoadBatch
+  })
+
+  const handleRetryChildLoad = useCallback(
+    (parentId: number) => {
+      if (childrenByParentRef.current.has(parentId)) return
+      setChildrenLoadFailed((prev) => {
+        if (!prev.has(parentId)) return prev
+        const next = new Set(prev)
+        next.delete(parentId)
+        return next
+      })
+      startChildLoadBatch(childLoadSchedulerRef.current.requestManual(parentId))
+    },
+    [startChildLoadBatch]
+  )
 
   // Toggle a conversation's sub-session subtree. Expanding shows all children
   // and kicks off a lazy fetch; collapsing hides non-locked children and clears
@@ -2765,10 +2932,10 @@ export function SidebarConversationList({
           saveConversationExpanded([...next])
           return next
         })
-        void ensureChildrenLoaded(id)
+        handleRetryChildLoad(id)
       }
     },
-    [ensureChildrenLoaded]
+    [handleRetryChildLoad]
   )
 
   // Clear session retention for children whose unchecked mark was just cleared
@@ -2799,12 +2966,37 @@ export function SidebarConversationList({
     })
   }, [])
 
-  // Restore-time & active-subtree lazy load, driven by the RENDERED rows: fetch
-  // children for every expanded or active parent actually visible in `rows`
-  // that is not yet cached. Iterating `rows` materializes multi-level trees
-  // one level per pass instead of flooding startup with requests for stale ids.
+  // Watch transport connection health directly so child loads resume even when
+  // the initial WebSocket failed before its first `__ready__` frame (where
+  // `WebTransport` flips to `"connected"` without firing `onReconnect`), and
+  // cancel pending backoff timers immediately if the link drops again.
+  useEffect(() => {
+    let prevState = getWebConnectionSnapshot()
+    return subscribeWebConnection(() => {
+      const nextState = getWebConnectionSnapshot()
+      if (nextState === prevState) return
+      const recovered = prevState !== "connected" && nextState === "connected"
+      prevState = nextState
+      if (recovered) {
+        handleSubsessionReconnect()
+      } else if (
+        nextState !== "connected" &&
+        childRetryTimerRef.current !== null
+      ) {
+        clearTimeout(childRetryTimerRef.current)
+        childRetryTimerRef.current = null
+      }
+    })
+  }, [handleSubsessionReconnect])
+
+  // Restore-time & active-subtree lazy load, driven by the RENDERED rows:
+  // enqueue eligible uncached parents into the bounded scheduler so expanding
+  // a large project or switching to Activity cannot fan out unbounded requests
+  // or retry-loop on failure.
   useEffect(() => {
     if (loading) return
+    const eligibleIds: number[] = []
+    const eligibleSet = new Set<number>()
     for (const row of rows) {
       if (row.kind !== "conversation") continue
       const c = row.conversation
@@ -2812,9 +3004,29 @@ export function SidebarConversationList({
         c.child_count > 0 &&
         (conversationExpanded.has(c.id) || activeSubtreeParentIds.has(c.id)) &&
         !childrenByParentRef.current.has(c.id) &&
-        !childrenInFlightRef.current.has(c.id)
+        !eligibleSet.has(c.id)
       ) {
-        void ensureChildrenLoaded(c.id)
+        eligibleSet.add(c.id)
+        eligibleIds.push(c.id)
+      }
+    }
+    const canAutoLoad = getWebConnectionSnapshot() === "connected"
+    const scheduler = childLoadSchedulerRef.current
+    const batch = scheduler.syncEligible(eligibleIds, { canAutoLoad })
+    if (batch.length > 0) {
+      startChildLoadBatch(batch)
+    }
+    if (childRetryTimerRef.current !== null) {
+      clearTimeout(childRetryTimerRef.current)
+      childRetryTimerRef.current = null
+    }
+    if (canAutoLoad && eligibleSet.size > 0) {
+      const delay = scheduler.getNextRetryDelayMs(eligibleSet)
+      if (delay !== null) {
+        childRetryTimerRef.current = setTimeout(() => {
+          childRetryTimerRef.current = null
+          setChildRetryTick((n) => n + 1)
+        }, delay)
       }
     }
   }, [
@@ -2822,7 +3034,8 @@ export function SidebarConversationList({
     conversationExpanded,
     activeSubtreeParentIds,
     loading,
-    ensureChildrenLoaded,
+    childRetryTick,
+    startChildLoadBatch,
   ])
 
   // ── Sticky folder header overlay ──────────────────────────────────────────
@@ -4357,11 +4570,13 @@ export function SidebarConversationList({
       )
     }
     if (row.kind === "subsession-loading") {
-      // Transient spinner at the child indent while children are fetched. The
-      // left inset matches a depth-`row.depth` card's text start: rail axis
+      // Transient spinner at the child indent while children are fetched, or a
+      // manual retry button once bounded auto-retries exhaust. The left inset
+      // matches a depth-`row.depth` card's text start: rail axis
       // (0.875rem + depth·CONV_RAIL_DEPTH_STEP) plus the button's extra 0.875rem.
       // Ancestor guide rails keep each parent's vertical line continuous through
       // this placeholder; the content is lifted (relative) above the z-0 rails.
+      const isLoadFailed = childrenLoadFailed.has(row.parentId)
       return (
         <div
           className="relative py-[0.375rem] text-[0.75rem] text-muted-foreground/70"
@@ -4370,12 +4585,24 @@ export function SidebarConversationList({
           }}
         >
           <SubsessionAncestorRails depth={row.depth} fullHeight />
-          <span className="relative flex items-center gap-1.5">
-            <span className="inline-flex shrink-0 animate-spin" aria-hidden>
-              <Loader2 className="h-3 w-3" />
+          {isLoadFailed ? (
+            <button
+              type="button"
+              data-subsession-retry={row.parentId}
+              onClick={() => handleRetryChildLoad(row.parentId)}
+              className="relative inline-flex cursor-pointer items-center gap-1.5 rounded text-muted-foreground outline-none transition-colors hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <RotateCw className="h-3 w-3 shrink-0" aria-hidden />
+              <span>{tWorkspaceStatus("retry")}</span>
+            </button>
+          ) : (
+            <span className="relative flex items-center gap-1.5">
+              <span className="inline-flex shrink-0 animate-spin" aria-hidden>
+                <Loader2 className="h-3 w-3" />
+              </span>
+              {t("loadingSubsessions")}
             </span>
-            {t("loadingSubsessions")}
-          </span>
+          )}
         </div>
       )
     }

@@ -3297,4 +3297,115 @@ describe("active sub-session peeking", () => {
       collectSettledRetainedDescendantIds(1, ctx).sort((a, b) => a - b)
     ).toEqual([13, 121])
   })
+
+  it("does not mutate cached descendant match sets across roots and matches large trees accurately", () => {
+    const rootA = conv(1, 10, { child_count: 1 })
+    const childA = conv(2, 10, { parent_id: 1 })
+    const rootB = conv(3, 10, { child_count: 1 })
+    const childB = conv(4, 10, { parent_id: 3 })
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [1, [childA]],
+      [3, [childB]],
+    ])
+    const parentByConversationId = new Map<number, number>([
+      [2, 1],
+      [4, 3],
+    ])
+    const uncheckedIds = new Set<number>([1, 2, 3])
+    const attention = new Map<number, "permission" | "question">([
+      [1, "permission"],
+      [4, "question"],
+    ])
+
+    // Call repeatedly: root 1 being in target sets must not corrupt cached sets.
+    expect(
+      countConversationTreeUnchecked(
+        rootA,
+        uncheckedIds,
+        childrenByParent,
+        parentByConversationId
+      )
+    ).toBe(2)
+    expect(
+      countConversationTreeUnchecked(
+        rootA,
+        uncheckedIds,
+        childrenByParent,
+        parentByConversationId
+      )
+    ).toBe(2)
+    expect(
+      countConversationTreeUnchecked(
+        rootB,
+        uncheckedIds,
+        childrenByParent,
+        parentByConversationId
+      )
+    ).toBe(1)
+    expect(
+      countConversationTreeAwaiting(
+        rootA,
+        attention,
+        childrenByParent,
+        parentByConversationId
+      )
+    ).toBe(1)
+    expect(
+      countConversationTreeAwaiting(
+        rootA,
+        attention,
+        childrenByParent,
+        parentByConversationId
+      )
+    ).toBe(1)
+    expect(
+      countConversationTreeAwaiting(
+        rootB,
+        attention,
+        childrenByParent,
+        parentByConversationId
+      )
+    ).toBe(1)
+
+    // Large scale sanity check: 1,000 conversations × 400 unchecked ids.
+    const bigRoots: DbConversationSummary[] = []
+    const bigParents = new Map<number, number>()
+    const bigUnchecked = new Set<number>()
+    for (let i = 1; i <= 1000; i += 1) {
+      bigRoots.push(conv(i, 10, { child_count: i <= 400 ? 1 : 0 }))
+      if (i <= 400) {
+        const childId = 10_000 + i
+        bigParents.set(childId, i)
+        bigUnchecked.add(childId)
+      }
+    }
+    const selected = selectActivityConversationsWithReuse(
+      bigRoots,
+      false,
+      new Set([10]),
+      null,
+      [],
+      new Map(),
+      new Set(),
+      bigParents,
+      bigUnchecked
+    )
+    expect(selected).toHaveLength(1000)
+    expect(
+      countConversationTreeUnchecked(
+        bigRoots[0],
+        bigUnchecked,
+        new Map(),
+        bigParents
+      )
+    ).toBe(1)
+    expect(
+      countConversationTreeUnchecked(
+        bigRoots[500],
+        bigUnchecked,
+        new Map(),
+        bigParents
+      )
+    ).toBe(0)
+  })
 })
