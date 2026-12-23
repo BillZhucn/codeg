@@ -380,6 +380,14 @@ pub enum FolderChange {
     Upsert {
         folder: Box<crate::models::FolderDetail>,
     },
+    /// Insert-or-replace in the client's by-id folder catalog (`allFolders`)
+    /// WITHOUT adding the folder to the open sidebar list (`folders`).
+    /// Used when a headless producer ensures a closed folder row (delegated
+    /// child `working_dir`, `codeg-cli` in an unopened workspace) so opened
+    /// session tabs can resolve cwd, breadcrumbs, branch info, and ACP connect.
+    UpsertKnown {
+        folder: Box<crate::models::FolderDetail>,
+    },
     /// Drop by id: the folder row is soft-deleted and will never come back
     /// (today: a work task's worktree folder, once the worktree is off disk).
     /// The mirror image of `Upsert` — without it a vanished worktree keeps
@@ -717,6 +725,47 @@ mod tests {
         let p = &*evt.payload;
         assert_eq!(evt.channel, FOLDER_CHANGED_EVENT);
         assert_eq!(p["kind"], "upsert");
+        assert_eq!(p["folder"]["id"], 42);
+        assert_eq!(p["folder"]["parent_id"], 7);
+        assert_eq!(p["folder"]["kind"], "regular");
+    }
+
+    #[test]
+    fn emit_event_broadcasts_folder_change_upsert_known() {
+        use crate::db::entities::folder::FolderKind;
+        use crate::models::FolderDetail;
+
+        let broadcaster = Arc::new(WebEventBroadcaster::new());
+        let mut rx = broadcaster.subscribe();
+        let emitter = EventEmitter::test_web_only(broadcaster.clone());
+
+        emit_event(
+            &emitter,
+            FOLDER_CHANGED_EVENT,
+            FolderChange::UpsertKnown {
+                folder: Box::new(FolderDetail {
+                    id: 42,
+                    name: "repo".to_string(),
+                    path: "/home/me/repo".to_string(),
+                    git_branch: Some("main".to_string()),
+                    default_agent_type: None,
+                    last_opened_at: chrono::Utc::now(),
+                    sort_order: 0,
+                    color: "inherit".to_string(),
+                    parent_id: Some(7),
+                    kind: FolderKind::Regular,
+                    alias: None,
+                    group_id: None,
+                }),
+            },
+        );
+
+        let evt = rx
+            .try_recv()
+            .expect("folder upsert_known should broadcast");
+        let p = &*evt.payload;
+        assert_eq!(evt.channel, FOLDER_CHANGED_EVENT);
+        assert_eq!(p["kind"], "upsert_known");
         assert_eq!(p["folder"]["id"], 42);
         assert_eq!(p["folder"]["parent_id"], 7);
         assert_eq!(p["folder"]["kind"], "regular");

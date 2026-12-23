@@ -411,6 +411,39 @@ describe("AppWorkspaceProvider folder://changed sync", () => {
     expect(screen.getByTestId("all-folder-ids")).toHaveTextContent("12")
   })
 
+  it("adds a closed regular folder to allFolders only on upsert_known", async () => {
+    await mountProvider()
+    emitFolder({
+      kind: "upsert_known",
+      folder: makeFolder({ id: 15, path: "/tmp/wt-closed" }),
+    })
+    expect(screen.getByTestId("folder-ids").textContent).toBe("")
+    expect(screen.getByTestId("all-folder-ids")).toHaveTextContent("15")
+  })
+
+  it("updates allFolders without removing an already-open folder on upsert_known", async () => {
+    await mountProvider()
+    emitFolder({ kind: "upsert", folder: makeFolder({ id: 16, name: "old" }) })
+    emitFolder({
+      kind: "upsert_known",
+      folder: makeFolder({ id: 16, name: "updated" }),
+    })
+    expect(screen.getByTestId("folder-ids")).toHaveTextContent("16")
+    expect(screen.getByTestId("all-folder-ids")).toHaveTextContent("16")
+    expect(useAppWorkspaceStore.getState().allFolders[0]?.name).toBe("updated")
+  })
+
+  it("seeds branches when upsert_known carries git_branch", async () => {
+    await mountProvider()
+    emitFolder({
+      kind: "upsert_known",
+      folder: makeFolder({ id: 17, git_branch: "fork/fix-test" }),
+    })
+    expect(useAppWorkspaceStore.getState().branches.get(17)).toBe(
+      "fork/fix-test"
+    )
+  })
+
   it("replaces an existing folder in place on a repeat upsert", async () => {
     await mountProvider()
     emitFolder({ kind: "upsert", folder: makeFolder({ id: 12 }) })

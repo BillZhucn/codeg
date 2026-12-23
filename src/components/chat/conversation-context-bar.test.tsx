@@ -602,4 +602,48 @@ describe("ConversationFolderBranchPicker", () => {
     })
     expect(pickerRenders.mock.calls.length).toBeGreaterThan(baseline)
   })
+
+  it("reveals header and below-composer pickers once a closed folder is seeded into allFolders", () => {
+    const closedFolder = mkFolder({
+      id: 77,
+      name: "sync-upstream-v0.58",
+      path: "/wt/sync-upstream-v0.58",
+    })
+    useAppWorkspaceStore.setState({
+      folders: [],
+      allFolders: [],
+      conversations: [mkConv({ id: 375, folder_id: 77 })],
+    })
+    tabStoreRef.setState?.({
+      tabs: [{ id: "tab-375", folderId: 77, conversationId: 375 }],
+      activeTabId: "tab-375",
+    })
+
+    function VisibilityProbe() {
+      const visible = useConversationFolderBranchPickerVisible("tab-375")
+      return <div data-testid="picker-visible">{String(visible)}</div>
+    }
+
+    render(
+      <>
+        <VisibilityProbe />
+        <ConversationHeaderFolderPicker tabId="tab-375" />
+        <ConversationFolderBranchPicker tabId="tab-375" />
+      </>
+    )
+
+    expect(screen.getByTestId("picker-visible")).toHaveTextContent("false")
+    expect(screen.queryByTestId("branch-dropdown")).toBeNull()
+
+    act(() => {
+      useAppWorkspaceStore.getState().upsertKnownFolder(closedFolder)
+    })
+
+    expect(useAppWorkspaceStore.getState().folders).toEqual([])
+    expect(screen.getByTestId("picker-visible")).toHaveTextContent("true")
+    expect(
+      screen.getAllByText("sync-upstream-v0.58").length
+    ).toBeGreaterThanOrEqual(2)
+    expect(screen.getByTestId("branch-dropdown")).toBeTruthy()
+  })
 })
