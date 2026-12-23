@@ -275,6 +275,7 @@ export function useDelegationCardModel(
     ended,
     childLiveStatus: childLiveEntry?.status ?? null,
     childLiveStatusSeq: childLiveEntry?.seq ?? null,
+    childSawRunning: childLiveEntry?.sawRunning === true,
   })
   // The report is the only source for a call refused before any delegation
   // started (`assistant_not_found`, the companion's local refusals): no

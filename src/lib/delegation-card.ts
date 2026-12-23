@@ -1762,6 +1762,7 @@ export function resolveDelegationStatus({
   ended = null,
   childLiveStatus = null,
   childLiveStatusSeq = null,
+  childSawRunning = false,
 }: {
   binding: DelegationBinding | undefined
   parsedMeta: ParsedMeta | null
@@ -1780,6 +1781,11 @@ export function resolveDelegationStatus({
    *  `binding.settledAtSeq` so a pre-existing `in_progress` entry cannot
    *  briefly mask a fresh cancel event. */
   childLiveStatusSeq?: number | null
+  /** Whether the live status store has observed this child run
+   *  (`in_progress`) during the current session, allowing metadata-only cards
+   *  (persisted `status: "failed"` without an `error_code` after restart) to
+   *  settle as `ok` once a manual continuation finishes. */
+  childSawRunning?: boolean
 }): DelegationCardStatus {
   if (childLiveStatus != null) {
     const isCanceledErrCode = (code: string | null | undefined) =>
@@ -1797,10 +1803,11 @@ export function resolveDelegationStatus({
       binding.settledAtSeq == null ||
       (childLiveStatusSeq ?? 0) > binding.settledAtSeq
     const finishedOverStaleCancel = isFinishedDbStatus && isCanceledErr
+    const continuedPastFailure = !binding && childSawRunning
     // A child turn that ends with `end_turn` + `last_turn_error` still writes
     // DB status `pending_review`; preserve the real failure outcome unless the
     // child subsequently ran again (`in_progress`).
-    if (isFinishedDbStatus && isGenuineFailure) {
+    if (isFinishedDbStatus && isGenuineFailure && !continuedPastFailure) {
       // Fall through to the binding / persisted meta error outcome.
     } else if (isNewerThanSettle || finishedOverStaleCancel) {
       if (childLiveStatus === "in_progress") {

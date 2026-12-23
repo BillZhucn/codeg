@@ -1333,6 +1333,41 @@ describe("resolveDelegationStatus live child DB reconciliation", () => {
     ).toBe("running")
   })
 
+  it("allows metadata-only failed cards without error_code to settle ok after observed continuation", () => {
+    const metaWithoutCode = parseDelegationMeta({
+      "codeg.delegation": {
+        status: "failed",
+        child_conversation_id: 372,
+      },
+    })
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: metaWithoutCode,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "pending_review",
+        childLiveStatusSeq: 5,
+        childSawRunning: false,
+      })
+    ).toBe("err")
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: metaWithoutCode,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "pending_review",
+        childLiveStatusSeq: 6,
+        childSawRunning: true,
+      })
+    ).toBe("ok")
+  })
+
   it("reconciles running/canceled from live child DB status without a binding", () => {
     const canceledMeta = parseDelegationMeta({
       "codeg.delegation": { status: "failed", child_conversation_id: 371 },

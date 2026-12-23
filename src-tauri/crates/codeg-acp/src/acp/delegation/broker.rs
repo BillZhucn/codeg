@@ -470,6 +470,11 @@ struct PendingInner {
     /// would silently stomp the first's `RunningTask`. Unlike `setups` this is
     /// a plain claim with no early-terminal gating semantics.
     resuming: HashSet<String>,
+    /// Child conversation ids detached while at least one setup (`inflight`)
+    /// is still running. Cleared once `inflight` drains to empty so a detach
+    /// that races ahead of `running.insert` prevents the setup from
+    /// registering the detached child under its former parent.
+    detached_setups: HashSet<i32>,
 }
 
 /// One in-flight `handle_request` setup tracked for parent-cancel coverage.
@@ -591,6 +596,9 @@ impl PendingInner {
     /// Drop an in-flight setup record (idempotent).
     fn deregister_inflight(&mut self, id: u64) {
         self.inflight.remove(&id);
+        if self.inflight.is_empty() {
+            self.detached_setups.clear();
+        }
     }
 
     /// Whether a parent cancel flagged this in-flight setup. False once the
@@ -3120,6 +3128,7 @@ impl DelegationBroker {
         enum Disposition {
             ChildTerminal(DelegationOutcome),
             ParentCanceled,
+            Detached,
             Running,
         }
         // Near-zero elapsed for these setup-window races, but measured for
@@ -3127,97 +3136,103 @@ impl DelegationBroker {
         let setup_duration_ms = started_at.elapsed().as_millis() as u64;
         let disposition = {
             let mut inner = self.pending.inner.lock().await;
-            // Each buffered child terminal carries (arrival_stamp, outcome).
-            let child_terminal: Option<(u64, DelegationOutcome)> =
-                if let Some((stamp, outcome)) = inner.take_early_complete(&call_id) {
-                    Some((stamp, outcome))
-                } else {
-                    inner
-                        .take_early_cancel(&child_connection_id)
-                        .map(|(stamp, reason)| {
-                            (
-                                stamp,
-                                DelegationOutcome::from_err(
-                                    DelegationError::Canceled { reason },
-                                    Some(child_conversation_id),
-                                ),
-                            )
-                        })
+            if inner.detached_setups.contains(&child_conversation_id) {
+                inner.unreserve(&call_id, &child_connection_id);
+                inner.deregister_inflight(inflight_id);
+                Disposition::Detached
+            } else {
+                // Each buffered child terminal carries (arrival_stamp, outcome).
+                let child_terminal: Option<(u64, DelegationOutcome)> =
+                    if let Some((stamp, outcome)) = inner.take_early_complete(&call_id) {
+                        Some((stamp, outcome))
+                    } else {
+                        inner
+                            .take_early_cancel(&child_connection_id)
+                            .map(|(stamp, reason)| {
+                                (
+                                    stamp,
+                                    DelegationOutcome::from_err(
+                                        DelegationError::Canceled { reason },
+                                        Some(child_conversation_id),
+                                    ),
+                                )
+                            })
+                    };
+                let parent_canceled_at = inner.inflight_canceled_at(inflight_id);
+                inner.unreserve(&call_id, &child_connection_id);
+                // For both terminal dispositions we record the completed result
+                // INSIDE this lock (atomically with unreserve/deregister) so a
+                // concurrent `get_delegation_status` can never observe the task as
+                // neither running nor completed. The `Running` arm inserts the live
+                // task instead of parking a `oneshot` — the caller returns the ack.
+                let record = |inner: &mut PendingInner, outcome: &DelegationOutcome| {
+                    inner.insert_completed(
+                        &call_id,
+                        build_completed(
+                            &req.parent_connection_id,
+                            child_conversation_id,
+                            req.agent_type,
+                            identity.as_ref(),
+                            setup_duration_ms,
+                            outcome,
+                        ),
+                    );
                 };
-            let parent_canceled_at = inner.inflight_canceled_at(inflight_id);
-            inner.unreserve(&call_id, &child_connection_id);
-            // For both terminal dispositions we record the completed result
-            // INSIDE this lock (atomically with unreserve/deregister) so a
-            // concurrent `get_delegation_status` can never observe the task as
-            // neither running nor completed. The `Running` arm inserts the live
-            // task instead of parking a `oneshot` — the caller returns the ack.
-            let record = |inner: &mut PendingInner, outcome: &DelegationOutcome| {
-                inner.insert_completed(
-                    &call_id,
-                    build_completed(
-                        &req.parent_connection_id,
-                        child_conversation_id,
-                        req.agent_type,
-                        identity.as_ref(),
-                        setup_duration_ms,
-                        outcome,
-                    ),
-                );
-            };
-            match (child_terminal, parent_canceled_at) {
-                // Both raced in the setup window: the earlier arrival stamp wins.
-                (Some((child_stamp, outcome)), Some(cancel_stamp)) => {
-                    inner.deregister_inflight(inflight_id);
-                    if child_stamp < cancel_stamp {
+                match (child_terminal, parent_canceled_at) {
+                    // Both raced in the setup window: the earlier arrival stamp wins.
+                    (Some((child_stamp, outcome)), Some(cancel_stamp)) => {
+                        inner.deregister_inflight(inflight_id);
+                        if child_stamp < cancel_stamp {
+                            record(&mut inner, &outcome);
+                            Disposition::ChildTerminal(outcome)
+                        } else {
+                            record(
+                                &mut inner,
+                                &canceled_outcome(child_conversation_id, "parent canceled"),
+                            );
+                            Disposition::ParentCanceled
+                        }
+                    }
+                    // Only a child terminal fired.
+                    (Some((_, outcome)), None) => {
+                        inner.deregister_inflight(inflight_id);
                         record(&mut inner, &outcome);
                         Disposition::ChildTerminal(outcome)
-                    } else {
+                    }
+                    // Only a parent cancel fired.
+                    (None, Some(_)) => {
+                        inner.deregister_inflight(inflight_id);
                         record(
                             &mut inner,
                             &canceled_outcome(child_conversation_id, "parent canceled"),
                         );
                         Disposition::ParentCanceled
                     }
-                }
-                // Only a child terminal fired.
-                (Some((_, outcome)), None) => {
-                    inner.deregister_inflight(inflight_id);
-                    record(&mut inner, &outcome);
-                    Disposition::ChildTerminal(outcome)
-                }
-                // Only a parent cancel fired.
-                (None, Some(_)) => {
-                    inner.deregister_inflight(inflight_id);
-                    record(
-                        &mut inner,
-                        &canceled_outcome(child_conversation_id, "parent canceled"),
-                    );
-                    Disposition::ParentCanceled
-                }
-                // Nothing beat us — register the running task for a future
-                // resolver, deregistering the in-flight record adjacent to the
-                // insert with no `.await` between (so a parent cancel serialized
-                // AFTER us finds it in `running` and drains it).
-                (None, None) => {
-                    inner.running.insert(
-                        call_id.clone(),
-                        RunningTask {
-                            child_connection_id: child_connection_id.clone(),
-                            child_conversation_id,
-                            parent_connection_id: req.parent_connection_id.clone(),
-                            parent_tool_use_id: req.parent_tool_use_id.clone(),
-                            agent_type: req.agent_type,
-                            assistant: identity.clone(),
-                            task_preview: task_preview.clone(),
-                            task_id: call_id.clone(),
-                            external_handle: req.external_handle.clone(),
-                            reused: false,
-                            started_at,
-                            last_surfaced_block: None,
-                        },
-                    );
-                    inner.deregister_inflight(inflight_id);
-                    Disposition::Running
+                    // Nothing beat us — register the running task for a future
+                    // resolver, deregistering the in-flight record adjacent to the
+                    // insert with no `.await` between (so a parent cancel serialized
+                    // AFTER us finds it in `running` and drains it).
+                    (None, None) => {
+                        inner.running.insert(
+                            call_id.clone(),
+                            RunningTask {
+                                child_connection_id: child_connection_id.clone(),
+                                child_conversation_id,
+                                parent_connection_id: req.parent_connection_id.clone(),
+                                parent_tool_use_id: req.parent_tool_use_id.clone(),
+                                agent_type: req.agent_type,
+                                assistant: identity.clone(),
+                                task_preview: task_preview.clone(),
+                                task_id: call_id.clone(),
+                                external_handle: req.external_handle.clone(),
+                                reused: false,
+                                started_at,
+                                last_surfaced_block: None,
+                            },
+                        );
+                        inner.deregister_inflight(inflight_id);
+                        Disposition::Running
+                    }
                 }
             }
         };
@@ -3291,6 +3306,29 @@ impl DelegationBroker {
                     Some(call_id),
                     Some(req.agent_type),
                     &canceled_outcome(child_conversation_id, "parent canceled"),
+                    Some(setup_duration_ms),
+                );
+            }
+            // Detached while mid-setup: clear parent-side lifecycle tracking
+            // without canceling or disconnecting the now-independent child.
+            Disposition::Detached => {
+                self.emit_detached_cleanup(
+                    &req.parent_connection_id,
+                    &req.parent_tool_use_id,
+                    &child_connection_id,
+                    child_conversation_id,
+                    req.agent_type,
+                    identity.as_ref(),
+                )
+                .await;
+                self.result_notify.notify_waiters();
+                return report_from_outcome(
+                    Some(call_id),
+                    Some(req.agent_type),
+                    &canceled_outcome(
+                        child_conversation_id,
+                        "detached into standalone conversation",
+                    ),
                     Some(setup_duration_ms),
                 );
             }
@@ -4018,38 +4056,57 @@ impl DelegationBroker {
                     removed = true;
                 }
             }
+            if !inner.inflight.is_empty() {
+                inner.detached_setups.insert(child_conversation_id);
+            }
             (removed, detached_running)
         };
         if removed_any {
             self.result_notify.notify_waiters();
         }
-        // Publish parent-side lifecycle cleanup so `delegated_children` and
-        // `active_delegations` drop the detached child without canceling or
-        // disconnecting its connection, and without recording an assistant
-        // completion/failure outcome.
         for task in detached_running {
+            self.emit_detached_cleanup(
+                &task.parent_connection_id,
+                &task.parent_tool_use_id,
+                &task.child_connection_id,
+                task.child_conversation_id,
+                task.agent_type,
+                task.assistant.as_ref(),
+            )
+            .await;
+        }
+    }
+
+    /// Publish parent-side lifecycle cleanup so `delegated_children` and
+    /// `active_delegations` drop a detached child without canceling or
+    /// disconnecting its connection, and without recording an assistant
+    /// completion/failure outcome.
+    async fn emit_detached_cleanup(
+        &self,
+        parent_connection_id: &str,
+        parent_tool_use_id: &str,
+        child_connection_id: &str,
+        child_conversation_id: i32,
+        agent_type: AgentType,
+        assistant: Option<&AssistantRef>,
+    ) {
+        self.event_emitter
+            .emit_child_running(parent_connection_id, child_connection_id, false)
+            .await;
+        if !is_synthetic_parent_tool_use_id(parent_tool_use_id) {
             self.event_emitter
-                .emit_child_running(
-                    &task.parent_connection_id,
-                    &task.child_connection_id,
-                    false,
+                .emit_completed(
+                    parent_connection_id,
+                    parent_tool_use_id,
+                    child_connection_id,
+                    child_conversation_id,
+                    agent_type,
+                    assistant,
+                    DelegationResultSummary::Err {
+                        error_code: "detached".to_string(),
+                    },
                 )
                 .await;
-            if !is_synthetic_parent_tool_use_id(&task.parent_tool_use_id) {
-                self.event_emitter
-                    .emit_completed(
-                        &task.parent_connection_id,
-                        &task.parent_tool_use_id,
-                        &task.child_connection_id,
-                        task.child_conversation_id,
-                        task.agent_type,
-                        task.assistant.as_ref(),
-                        DelegationResultSummary::Err {
-                            error_code: "detached".to_string(),
-                        },
-                    )
-                    .await;
-            }
         }
     }
 
@@ -5189,90 +5246,97 @@ impl DelegationBroker {
         enum Disposition {
             ChildTerminal(DelegationOutcome),
             ParentCanceled,
+            Detached,
             Running,
         }
         let setup_duration_ms = started_at.elapsed().as_millis() as u64;
         let disposition = {
             let mut inner = self.pending.inner.lock().await;
             inner.remove_completed(&call_id);
-            let child_terminal: Option<(u64, DelegationOutcome)> =
-                if let Some((stamp, outcome)) = inner.take_early_complete(&call_id) {
-                    Some((stamp, outcome))
-                } else {
-                    inner
-                        .take_early_cancel(&child_connection_id)
-                        .map(|(stamp, reason)| {
-                            (
-                                stamp,
-                                DelegationOutcome::from_err(
-                                    DelegationError::Canceled { reason },
-                                    Some(ctx.child_conversation_id),
-                                ),
-                            )
-                        })
+            if inner.detached_setups.contains(&ctx.child_conversation_id) {
+                inner.unreserve(&call_id, &child_connection_id);
+                inner.deregister_inflight(inflight_id);
+                Disposition::Detached
+            } else {
+                let child_terminal: Option<(u64, DelegationOutcome)> =
+                    if let Some((stamp, outcome)) = inner.take_early_complete(&call_id) {
+                        Some((stamp, outcome))
+                    } else {
+                        inner
+                            .take_early_cancel(&child_connection_id)
+                            .map(|(stamp, reason)| {
+                                (
+                                    stamp,
+                                    DelegationOutcome::from_err(
+                                        DelegationError::Canceled { reason },
+                                        Some(ctx.child_conversation_id),
+                                    ),
+                                )
+                            })
+                    };
+                let parent_canceled_at = inner.inflight_canceled_at(inflight_id);
+                inner.unreserve(&call_id, &child_connection_id);
+                let record = |inner: &mut PendingInner, outcome: &DelegationOutcome| {
+                    inner.insert_completed(
+                        &call_id,
+                        build_completed(
+                            &req.parent_connection_id,
+                            ctx.child_conversation_id,
+                            ctx.agent_type,
+                            identity.as_ref(),
+                            setup_duration_ms,
+                            outcome,
+                        ),
+                    );
                 };
-            let parent_canceled_at = inner.inflight_canceled_at(inflight_id);
-            inner.unreserve(&call_id, &child_connection_id);
-            let record = |inner: &mut PendingInner, outcome: &DelegationOutcome| {
-                inner.insert_completed(
-                    &call_id,
-                    build_completed(
-                        &req.parent_connection_id,
-                        ctx.child_conversation_id,
-                        ctx.agent_type,
-                        identity.as_ref(),
-                        setup_duration_ms,
-                        outcome,
-                    ),
-                );
-            };
-            match (child_terminal, parent_canceled_at) {
-                (Some((child_stamp, outcome)), Some(cancel_stamp)) => {
-                    inner.deregister_inflight(inflight_id);
-                    if child_stamp < cancel_stamp {
+                match (child_terminal, parent_canceled_at) {
+                    (Some((child_stamp, outcome)), Some(cancel_stamp)) => {
+                        inner.deregister_inflight(inflight_id);
+                        if child_stamp < cancel_stamp {
+                            record(&mut inner, &outcome);
+                            Disposition::ChildTerminal(outcome)
+                        } else {
+                            record(
+                                &mut inner,
+                                &canceled_outcome(ctx.child_conversation_id, "parent canceled"),
+                            );
+                            Disposition::ParentCanceled
+                        }
+                    }
+                    (Some((_, outcome)), None) => {
+                        inner.deregister_inflight(inflight_id);
                         record(&mut inner, &outcome);
                         Disposition::ChildTerminal(outcome)
-                    } else {
+                    }
+                    (None, Some(_)) => {
+                        inner.deregister_inflight(inflight_id);
                         record(
                             &mut inner,
                             &canceled_outcome(ctx.child_conversation_id, "parent canceled"),
                         );
                         Disposition::ParentCanceled
                     }
-                }
-                (Some((_, outcome)), None) => {
-                    inner.deregister_inflight(inflight_id);
-                    record(&mut inner, &outcome);
-                    Disposition::ChildTerminal(outcome)
-                }
-                (None, Some(_)) => {
-                    inner.deregister_inflight(inflight_id);
-                    record(
-                        &mut inner,
-                        &canceled_outcome(ctx.child_conversation_id, "parent canceled"),
-                    );
-                    Disposition::ParentCanceled
-                }
-                (None, None) => {
-                    inner.running.insert(
-                        call_id.clone(),
-                        RunningTask {
-                            child_connection_id: child_connection_id.clone(),
-                            child_conversation_id: ctx.child_conversation_id,
-                            parent_connection_id: req.parent_connection_id.clone(),
-                            parent_tool_use_id: parent_tool_use_id.clone(),
-                            agent_type: ctx.agent_type,
-                            assistant: identity.clone(),
-                            task_preview: task_preview.clone(),
-                            task_id: call_id.clone(),
-                            external_handle: req.external_handle.clone(),
-                            reused: spawned.reused,
-                            started_at,
-                            last_surfaced_block: None,
-                        },
-                    );
-                    inner.deregister_inflight(inflight_id);
-                    Disposition::Running
+                    (None, None) => {
+                        inner.running.insert(
+                            call_id.clone(),
+                            RunningTask {
+                                child_connection_id: child_connection_id.clone(),
+                                child_conversation_id: ctx.child_conversation_id,
+                                parent_connection_id: req.parent_connection_id.clone(),
+                                parent_tool_use_id: parent_tool_use_id.clone(),
+                                agent_type: ctx.agent_type,
+                                assistant: identity.clone(),
+                                task_preview: task_preview.clone(),
+                                task_id: call_id.clone(),
+                                external_handle: req.external_handle.clone(),
+                                reused: spawned.reused,
+                                started_at,
+                                last_surfaced_block: None,
+                            },
+                        );
+                        inner.deregister_inflight(inflight_id);
+                        Disposition::Running
+                    }
                 }
             }
         };
@@ -5338,6 +5402,27 @@ impl DelegationBroker {
                     Some(call_id),
                     Some(ctx.agent_type),
                     &canceled_outcome(ctx.child_conversation_id, "parent canceled"),
+                    Some(setup_duration_ms),
+                );
+            }
+            Disposition::Detached => {
+                self.emit_detached_cleanup(
+                    &req.parent_connection_id,
+                    &parent_tool_use_id,
+                    &child_connection_id,
+                    ctx.child_conversation_id,
+                    ctx.agent_type,
+                    identity.as_ref(),
+                )
+                .await;
+                self.result_notify.notify_waiters();
+                return report_from_outcome(
+                    Some(call_id),
+                    Some(ctx.agent_type),
+                    &canceled_outcome(
+                        ctx.child_conversation_id,
+                        "detached into standalone conversation",
+                    ),
                     Some(setup_duration_ms),
                 );
             }
@@ -11960,6 +12045,57 @@ mod tests {
         broker.cancel_by_parent("parent-conn").await;
         assert!(mock.cancels.lock().await.is_empty());
         assert!(mock.disconnects.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn detach_child_during_inflight_setup_prevents_registration_and_cleans_parent() {
+        let mock = Arc::new(MockSpawner::new());
+        mock.queue_spawn(Ok("child-race".into())).await;
+        mock.queue_send(Ok(77)).await;
+        let writer = Arc::new(MockMetaWriter::new());
+        let emitter = Arc::new(MockEventEmitter::new());
+        let broker = broker_with_emitter(mock.clone(), writer, emitter.clone()).await;
+
+        // Simulate a concurrent setup in flight when the user detaches child 77.
+        let held_inflight = broker
+            .pending
+            .inner
+            .lock()
+            .await
+            .register_inflight("parent-conn");
+        broker.detach_child(77).await;
+        assert!(broker.pending.inner.lock().await.detached_setups.contains(&77));
+
+        let report = broker.start_delegation(request(1, "pt-race")).await;
+        assert_eq!(report.status, TaskStatus::Canceled);
+        assert!(broker.pending.inner.lock().await.running.is_empty());
+        assert!(broker.pending.inner.lock().await.completed.is_empty());
+        assert!(mock.cancels.lock().await.is_empty());
+        assert!(mock.disconnects.lock().await.is_empty());
+        assert_eq!(
+            emitter.child_running_calls.lock().await.as_slice(),
+            &[
+                ("parent-conn".to_string(), "child-race".to_string(), true),
+                ("parent-conn".to_string(), "child-race".to_string(), false),
+            ]
+        );
+        let emitted = emitter.snapshot().await;
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(
+            emitted[0].result,
+            DelegationResultSummary::Err {
+                error_code: "detached".to_string(),
+            }
+        );
+
+        // Once the last inflight setup finishes, the detached set clears.
+        broker
+            .pending
+            .inner
+            .lock()
+            .await
+            .deregister_inflight(held_inflight);
+        assert!(broker.pending.inner.lock().await.detached_setups.is_empty());
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@ import type { DbConversationSummary } from "@/lib/types"
 export interface LiveChildConversationEntry {
   status: string
   seq: number
+  sawRunning?: boolean
   summary?: DbConversationSummary
 }
 
@@ -60,8 +61,15 @@ export const useDelegatedConversationStatusStore =
           prev && prev.status === summary.status
             ? prev.seq
             : nextDelegationStatusSeq()
+        const sawRunning =
+          prev?.sawRunning === true || summary.status === "in_progress"
         const next = new Map(state.byId)
-        next.set(summary.id, { status: summary.status, seq, summary })
+        next.set(summary.id, {
+          status: summary.status,
+          seq,
+          sawRunning,
+          summary,
+        })
         return { byId: next }
       })
     },
@@ -79,8 +87,15 @@ export const useDelegatedConversationStatusStore =
             prev && prev.status === summary.status
               ? prev.seq
               : nextDelegationStatusSeq()
+          const sawRunning =
+            prev?.sawRunning === true || summary.status === "in_progress"
           next = next ?? new Map(state.byId)
-          next.set(summary.id, { status: summary.status, seq, summary })
+          next.set(summary.id, {
+            status: summary.status,
+            seq,
+            sawRunning,
+            summary,
+          })
         }
         return next ? { byId: next } : state
       })
@@ -91,10 +106,12 @@ export const useDelegatedConversationStatusStore =
         const prev = state.byId.get(id)
         if (prev && prev.status === status) return state
         const seq = nextDelegationStatusSeq()
+        const sawRunning = prev?.sawRunning === true || status === "in_progress"
         const next = new Map(state.byId)
         next.set(id, {
           status,
           seq,
+          sawRunning,
           summary: prev?.summary ? { ...prev.summary, status } : undefined,
         })
         return { byId: next }

@@ -112,4 +112,41 @@ describe("useDelegationCardModel live child status reconciliation", () => {
     expect(result.current.status).toBe("err")
     expect(result.current.errorCode).toBe("agent_error")
   })
+
+  it("settles a metadata-only failed card to ok after observing in_progress then pending_review", () => {
+    mockBinding = undefined
+    const { result } = renderHook(() =>
+      useDelegationCardModel({
+        parentToolUseId: "pt-meta-only",
+        input: JSON.stringify({
+          agent_type: "codex",
+          task: "Analyze upstream",
+        }),
+        meta: {
+          "codeg.delegation": {
+            status: "failed",
+            child_conversation_id: 372,
+          },
+        },
+        state: "output-available",
+      })
+    )
+
+    expect(result.current.status).toBe("err")
+
+    act(() => {
+      useDelegatedConversationStatusStore
+        .getState()
+        .observeStatus(372, "in_progress")
+    })
+    expect(result.current.status).toBe("running")
+
+    act(() => {
+      useDelegatedConversationStatusStore
+        .getState()
+        .observeStatus(372, "pending_review")
+    })
+    expect(result.current.status).toBe("ok")
+    expect(result.current.errorCode).toBeUndefined()
+  })
 })
