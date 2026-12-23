@@ -1318,7 +1318,8 @@ impl TaskEngine {
             let _ = self.manager.cancel(&self.db.conn, &conn_id).await;
             self.forget_connection(&conn_id).await;
             self.forget_preserved_connection(task_id, &conn_id).await;
-            self.forget_delegation_children_of(&conn_id).await;
+            let detached = self.forget_delegation_children_of(&conn_id).await;
+            self.track_preserved_connections(task_id, &detached).await;
             let _ = self.manager.disconnect(&conn_id).await;
         }
         // The outstanding requests are kept by task, not by run: cleared only
@@ -3259,6 +3260,22 @@ impl TaskEngine {
         }
     }
 
+    /// Record any detached connection ids that are still alive with
+    /// `preserve_after_user_cancel` set so `remove_worktree_inner` still sees
+    /// them after `delegation_parents` drops the parent→child link.
+    async fn track_preserved_connections(&self, task_id: i32, conn_ids: &[String]) {
+        let mut preserved = Vec::new();
+        for conn_id in conn_ids {
+            if self.manager.is_preserved_after_user_cancel(conn_id).await {
+                preserved.push(conn_id.clone());
+            }
+        }
+        if !preserved.is_empty() {
+            let mut map = self.preserved_conns.lock().await;
+            map.entry(task_id).or_default().extend(preserved);
+        }
+    }
+
     /// Abort a pre-prompt compaction this task's launch is waiting on. Called
     /// by `cancel` BEFORE it takes the task lock, for the same reason
     /// [`Self::kill_setup_child`] is: the launch holds that lock across the
@@ -3704,12 +3721,9 @@ impl TaskEngine {
         // their ids, and a child that is already detached can no longer publish
         // a fresh key (`track_request` resolves a child through
         // `delegation_parents`, and an unmapped one resolves to nothing).
-        let orphaned: Vec<String> = self
-            .forget_delegation_children_of(conn_id)
-            .await
-            .iter()
-            .map(|child| format!("{child}#"))
-            .collect();
+        let detached = self.forget_delegation_children_of(conn_id).await;
+        self.track_preserved_connections(task_id, &detached).await;
+        let orphaned: Vec<String> = detached.iter().map(|child| format!("{child}#")).collect();
 
         // The outstanding-request set is keyed by TASK, not by connection, so
         // clearing it while another generation still owns the row would drop
@@ -3812,6 +3826,7 @@ impl TaskEngine {
         let Some(((task_id, run_seq), _)) = entry else {
             return;
         };
+        self.track_preserved_connections(task_id, &detached).await;
         let prefixes: Vec<String> = detached.iter().map(|c| format!("{c}#")).collect();
         let emptied = {
             let mut awaiting = self.awaiting.lock().await;
@@ -8019,14 +8034,20 @@ impl TaskEngine {
                 self.retire_connection(&conn_id, task_id).await;
             }
         }
-        let preserved: Vec<String> = {
+        let wt_path = get_folder_core(&self.db, wt_id).await.ok().map(|f| f.path);
+        let mut preserved: HashSet<String> = {
             self.preserved_conns
                 .lock()
                 .await
                 .get(&task_id)
-                .map(|set| set.iter().cloned().collect())
+                .cloned()
                 .unwrap_or_default()
         };
+        preserved.extend(
+            self.manager
+                .preserved_connections_in_worktree(wt_id, wt_path.as_deref())
+                .await,
+        );
         if !has_conn {
             for conn_id in preserved {
                 match self
@@ -21399,6 +21420,101 @@ mod tests {
         }
         assert!(engine.remove_worktree_inner(task_id, None).await);
         assert!(engine.manager.get_state(PARENT_CONN).await.is_none());
+        assert!(engine.preserved_conns.lock().await.is_empty());
+        let events = work_task_service::list_events(&engine.db.conn, task_id, 50)
+            .await
+            .expect("events");
+        let last_cleanup_err = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "cleanup_failed")
+            .and_then(|e| e.payload.as_ref()?.get("error")?.as_str())
+            .map(str::to_string);
+        assert_ne!(
+            last_cleanup_err.as_deref(),
+            Some("task still has a live agent connection")
+        );
+    }
+
+    #[tokio::test]
+    async fn delegation_completed_registers_preserved_child_for_worktree_cleanup() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+
+        let (engine, task_id, _rx) = running_task_mid_turn().await;
+        let folder_id = work_task_service::get_model(&engine.db.conn, task_id)
+            .await
+            .expect("row")
+            .folder_id;
+        let mut row = work_task_service::get_model(&engine.db.conn, task_id)
+            .await
+            .expect("row")
+            .into_active_model();
+        row.worktree_folder_id = Set(Some(folder_id));
+        row.update(&engine.db.conn).await.expect("worktree");
+
+        let _child_rx = engine
+            .manager
+            .insert_test_connection_live("child-conn", AgentType::Codex, None, EventEmitter::Noop)
+            .await;
+        engine
+            .on_event(&delegation_started(PARENT_CONN, "child-conn"))
+            .await;
+        engine
+            .manager
+            .cancel_by_user(&engine.db.conn, "child-conn")
+            .await
+            .expect("cancel_by_user");
+        engine
+            .on_event(&delegation_completed(PARENT_CONN, "child-conn"))
+            .await;
+
+        assert!(!engine
+            .delegation_parents
+            .lock()
+            .await
+            .contains_key("child-conn"));
+        assert!(engine
+            .preserved_conns
+            .lock()
+            .await
+            .get(&task_id)
+            .is_some_and(|set| set.contains("child-conn")));
+        assert!(engine.manager.get_state("child-conn").await.is_some());
+
+        // Settle the parent so it leaves `index` and disconnects; the preserved
+        // child must still guard worktree cleanup.
+        end_live_turn(&engine, 1, "end_turn").await;
+
+        {
+            let state = engine.manager.get_state("child-conn").await.expect("state");
+            let mut s = state.write().await;
+            s.status = ConnectionStatus::Prompting;
+            s.turn_in_flight = true;
+        }
+        assert!(engine.remove_worktree_inner(task_id, None).await);
+        assert!(engine.manager.get_state("child-conn").await.is_some());
+        let events = work_task_service::list_events(&engine.db.conn, task_id, 50)
+            .await
+            .expect("events");
+        let last_cleanup_err = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "cleanup_failed")
+            .and_then(|e| e.payload.as_ref()?.get("error")?.as_str())
+            .map(str::to_string);
+        assert_eq!(
+            last_cleanup_err.as_deref(),
+            Some("task still has a live agent connection")
+        );
+
+        {
+            let state = engine.manager.get_state("child-conn").await.expect("state");
+            let mut s = state.write().await;
+            s.status = ConnectionStatus::Connected;
+            s.turn_in_flight = false;
+        }
+        assert!(engine.remove_worktree_inner(task_id, None).await);
+        assert!(engine.manager.get_state("child-conn").await.is_none());
         assert!(engine.preserved_conns.lock().await.is_empty());
         let events = work_task_service::list_events(&engine.db.conn, task_id, 50)
             .await

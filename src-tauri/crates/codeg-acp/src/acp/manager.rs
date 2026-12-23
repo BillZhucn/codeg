@@ -795,6 +795,29 @@ pub fn launch_dir_matches(launch: Option<&std::path::Path>, current: &str) -> bo
     }
 }
 
+fn launch_dir_within(launch: Option<&std::path::Path>, root: &str) -> bool {
+    let Some(launch) = launch else {
+        return false;
+    };
+    if launch_dir_matches(Some(launch), root) {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(launch), std::fs::canonicalize(root)) {
+        return a.starts_with(&b);
+    }
+    #[cfg(windows)]
+    {
+        let norm = |s: &str| s.replace('/', "\\").to_ascii_lowercase();
+        let a = std::path::PathBuf::from(norm(&launch.to_string_lossy()));
+        let b = std::path::PathBuf::from(norm(root));
+        a.starts_with(&b)
+    }
+    #[cfg(not(windows))]
+    {
+        launch.starts_with(std::path::Path::new(root))
+    }
+}
+
 /// A conversation "move to project" is about to relocate: what identifies the
 /// connections working on it.
 #[derive(Debug, Clone)]
@@ -5010,6 +5033,43 @@ impl ConnectionManager {
             return false;
         };
         state_arc.read().await.preserve_after_user_cancel
+    }
+
+    /// Connection ids of live sessions marked `preserve_after_user_cancel` that
+    /// are bound to `folder_id` or launched inside `worktree_path`. Used by
+    /// `TaskEngine::remove_worktree_inner` as a backstop alongside explicit
+    /// task-connection tracking so preserved delegation children (including
+    /// nested or synthetic-id children, or children stopped after the parent
+    /// retired) cannot escape worktree cleanup.
+    pub async fn preserved_connections_in_worktree(
+        &self,
+        folder_id: i32,
+        worktree_path: Option<&str>,
+    ) -> Vec<String> {
+        let entries: Vec<(
+            String,
+            Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
+        )> = {
+            let connections = self.connections.lock().await;
+            connections
+                .iter()
+                .map(|(id, conn)| (id.clone(), Arc::clone(&conn.state)))
+                .collect()
+        };
+        let mut matched = Vec::new();
+        for (id, state_arc) in entries {
+            let s = state_arc.read().await;
+            if !s.preserve_after_user_cancel {
+                continue;
+            }
+            let in_folder = s.folder_id == Some(folder_id)
+                || s.opened_folder_id == Some(folder_id)
+                || worktree_path.is_some_and(|wt| launch_dir_within(s.working_dir.as_deref(), wt));
+            if in_folder {
+                matched.push(id);
+            }
+        }
+        matched
     }
 
     /// Stop the running turn so another prompt can follow it straight away
@@ -13990,6 +14050,66 @@ mod tests {
         assert_eq!(n, 1);
         assert!(mgr.connections.lock().await.get("c-user").is_none());
         assert!(mgr.connections.lock().await.contains_key("c-plain"));
+    }
+
+    #[tokio::test]
+    async fn preserved_connections_in_worktree_matches_folder_and_subdir() {
+        let mgr = ConnectionManager::new();
+        insert_fake_connection(&mgr, "c-folder", AgentType::ClaudeCode, None, EventEmitter::Noop)
+            .await;
+        {
+            let s = mgr.get_state("c-folder").await.unwrap();
+            let mut st = s.write().await;
+            st.preserve_after_user_cancel = true;
+            st.folder_id = Some(42);
+        }
+
+        insert_fake_connection(
+            &mgr,
+            "c-subdir",
+            AgentType::Codex,
+            Some(PathBuf::from("/tmp/wt-42/packages/app")),
+            EventEmitter::Noop,
+        )
+        .await;
+        {
+            let s = mgr.get_state("c-subdir").await.unwrap();
+            s.write().await.preserve_after_user_cancel = true;
+        }
+
+        insert_fake_connection(
+            &mgr,
+            "c-unpreserved",
+            AgentType::Codex,
+            Some(PathBuf::from("/tmp/wt-42")),
+            EventEmitter::Noop,
+        )
+        .await;
+        {
+            let s = mgr.get_state("c-unpreserved").await.unwrap();
+            s.write().await.folder_id = Some(42);
+        }
+
+        insert_fake_connection(
+            &mgr,
+            "c-sibling",
+            AgentType::Codex,
+            Some(PathBuf::from("/tmp/wt-420")),
+            EventEmitter::Noop,
+        )
+        .await;
+        {
+            let s = mgr.get_state("c-sibling").await.unwrap();
+            let mut st = s.write().await;
+            st.preserve_after_user_cancel = true;
+            st.folder_id = Some(99);
+        }
+
+        let mut ids = mgr
+            .preserved_connections_in_worktree(42, Some("/tmp/wt-42"))
+            .await;
+        ids.sort();
+        assert_eq!(ids, vec!["c-folder".to_string(), "c-subdir".to_string()]);
     }
 
     #[tokio::test]
