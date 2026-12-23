@@ -527,6 +527,12 @@ struct ChildGuard {
     /// `kill_tree(spawned_pid)` can still walk and terminate surviving
     /// descendants without PID-reuse ambiguity.
     process_hold: Option<crate::process_tree::Held>,
+    /// Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) owning a
+    /// built-in / custom agent's entire process tree so grandchildren
+    /// (`node.exe`, `codex app-server`, stdio MCP servers) cannot outlive
+    /// disconnect or exit as orphans. Extension agents use `extension_hold`.
+    #[cfg(windows)]
+    owned_group: Option<crate::process_tree::OwnedGroup>,
     /// Tracks whether `kill_tree` already ran for this launch.
     tree_killed: bool,
     /// Fired exactly once, at the moment the child is *reaped* — see
@@ -547,10 +553,27 @@ impl ChildGuard {
     ) -> Self {
         let spawned_pid = child.id();
         let process_hold = Some(crate::process_tree::hold(spawned_pid));
+        #[cfg(windows)]
+        let owned_group = if extension_hold.is_none() {
+            match crate::process_tree::adopt_windows_job(&child) {
+                Ok(group) => Some(group),
+                Err(err) => {
+                    tracing::debug!(
+                        target: "codeg_lib::acp::agent_process",
+                        "[ACP] failed to assign child process {spawned_pid:?} to Windows Job Object: {err}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Self {
             child: Some(child),
             spawned_pid,
             process_hold,
+            #[cfg(windows)]
+            owned_group,
             tree_killed: false,
             exit_callback,
             extension_hold,
@@ -565,6 +588,10 @@ impl ChildGuard {
     /// handles and session writer locks held unless swept while `process_hold`
     /// still pins `spawned_pid`.
     fn kill_descendants_after_root_exit(&mut self) {
+        #[cfg(windows)]
+        if let Some(ref group) = self.owned_group {
+            let _ = group.kill();
+        }
         #[cfg(windows)]
         if !self.tree_killed && self.process_hold.is_some() {
             if let Some(pid) = self.spawned_pid {
@@ -593,6 +620,10 @@ impl ChildGuard {
             // publishing `on_exit`, so inherited stdout/stderr pipes and
             // session locks release immediately.
             self.kill_descendants_after_root_exit();
+            #[cfg(windows)]
+            {
+                self.owned_group = None;
+            }
             self.process_hold = None;
             // `wait` succeeded, so the child has been reaped and its pid is
             // free for the OS to reassign.
@@ -618,6 +649,10 @@ impl Drop for ChildGuard {
             // Already reaped, so sweep any remaining held descendants on
             // Windows, release the kernel handle, and report the exit.
             self.kill_descendants_after_root_exit();
+            #[cfg(windows)]
+            {
+                self.owned_group = None;
+            }
             self.process_hold = None;
             let _ = child.start_kill();
             self.notify_exit();
@@ -627,6 +662,10 @@ impl Drop for ChildGuard {
         if !self.tree_killed {
             let _ = crate::process_tree::blocking::kill_tree(pid);
             self.tree_killed = true;
+        }
+        #[cfg(windows)]
+        if let Some(ref group) = self.owned_group {
+            let _ = group.kill();
         }
 
         // `kill_tree` only signals (SIGTERM on Unix) and does not wait, so the
@@ -640,6 +679,8 @@ impl Drop for ChildGuard {
         // zombie on Unix, an open process handle on Windows — until we ourselves
         // observe the exit and say so.
         let process_hold = self.process_hold.take();
+        #[cfg(windows)]
+        let mut owned_group = self.owned_group.take();
         let exit_callback = self.exit_callback.take();
         // An extension agent's registration goes with the child to the reaper.
         let extension_hold = self.extension_hold.take();
@@ -675,6 +716,11 @@ impl Drop for ChildGuard {
                     // whose process may still be running.
                     if reaped.is_ok() {
                         #[cfg(windows)]
+                        if let Some(group) = owned_group.take() {
+                            let _ = group.kill();
+                            drop(group);
+                        }
+                        #[cfg(windows)]
                         if process_hold.is_some() {
                             let _ = crate::process_tree::blocking::kill_tree_with_config(
                                 pid,
@@ -689,6 +735,8 @@ impl Drop for ChildGuard {
                             callback();
                         }
                     } else {
+                        #[cfg(windows)]
+                        drop(owned_group.take());
                         let _ = process_hold.take();
                     }
                     drop(extension_hold);
@@ -699,6 +747,8 @@ impl Drop for ChildGuard {
                 // Fall back to the previous behaviour and deliberately stay
                 // silent about an exit we cannot observe.
                 let mut process_hold = process_hold;
+                #[cfg(windows)]
+                drop(owned_group.take());
                 drop(child);
                 let _ = process_hold.take();
                 drop(extension_hold);
@@ -1662,6 +1712,24 @@ mod tests {
             let mut guard = ChildGuard::new(child, None, hold);
             assert!(guard.wait().await.expect("reaped").success());
             assert_eq!(gate.in_flight(&activation), 0);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn child_guard_adopts_builtin_child_into_windows_job() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let mut cmd = tokio::process::Command::new("cmd");
+            cmd.args(["/C", "exit", "0"]);
+            let child = cmd.spawn().expect("spawn cmd");
+            let mut guard = ChildGuard::new(child, None, None);
+            assert!(guard.owned_group.is_some());
+            assert!(guard.wait().await.expect("reaped").success());
+            assert!(guard.owned_group.is_none());
         });
     }
 

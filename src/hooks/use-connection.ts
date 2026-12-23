@@ -338,8 +338,14 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       getConnectErrorSnapshot,
       getConnectErrorSnapshot
     ) ?? null
-  const promptCapabilities =
-    connection?.promptCapabilities ?? DEFAULT_PROMPT_CAPABILITIES
+  const cachedAgentType =
+    connection?.agentType ?? connectPending?.agentType ?? null
+  const cached = cachedAgentType ? getCachedSelectors(cachedAgentType) : null
+  const promptCapabilities = connection?.promptCapabilitiesKnown
+    ? connection.promptCapabilities
+    : (cached?.promptCapabilities ??
+      connection?.promptCapabilities ??
+      DEFAULT_PROMPT_CAPABILITIES)
   const supportsFork = connection?.supportsFork ?? false
   const supportsRewind = connection?.supportsRewind ?? false
   const supportsBranchEdit = connection?.supportsBranchEdit ?? false
@@ -347,9 +353,6 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   const composerModeId = connection?.composerModeId ?? null
   const selectorsLocked = connection?.selectorsLocked ?? false
   const sessionId = connection?.sessionId ?? null
-  const cached = connection?.agentType
-    ? getCachedSelectors(connection.agentType)
-    : null
   const hasCachedSelectors = cached !== null
   const connectedWorkingDir = connection?.workingDir ?? null
   const modes = connection?.modes ?? cached?.modes ?? null

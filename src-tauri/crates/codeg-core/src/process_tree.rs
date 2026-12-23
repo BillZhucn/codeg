@@ -639,6 +639,13 @@ pub struct OwnedGroup {
     job: std::sync::Arc<job::Job>,
 }
 
+/// Adopt an already-spawned Windows child into a `KILL_ON_JOB_CLOSE` job
+/// without requiring the caller to route creation through [`spawn_owned`].
+#[cfg(windows)]
+pub fn adopt_windows_job(child: &::tokio::process::Child) -> std::io::Result<OwnedGroup> {
+    OwnedGroup::adopt(child)
+}
+
 impl OwnedGroup {
     /// The group of a child that was just spawned: on Unix the group it leads
     /// (`process_group(0)`), on Windows a new job it is assigned to.

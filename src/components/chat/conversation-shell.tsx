@@ -29,7 +29,10 @@ import { ChatInput } from "@/components/chat/chat-input"
 import { ChatWidthHandles } from "@/components/chat/chat-width-handles"
 import { chatGutterStyle } from "@/lib/chat-content-width"
 import { cn } from "@/lib/utils"
-import type { ComposerInjectContent } from "@/components/chat/message-input"
+import type {
+  ComposerInjectContent,
+  FirstSendGate,
+} from "@/components/chat/message-input"
 import { PermissionDialog } from "@/components/chat/permission-dialog"
 import { QuestionDialog } from "@/components/chat/question-dialog"
 import { AskQuestionCard } from "@/components/chat/ask-question-card"
@@ -162,6 +165,8 @@ interface ConversationShellProps {
    *  (e.g. the "restart to apply" config-stale banner). Renders nothing when
    *  omitted. */
   topBanner?: ReactNode
+  /** Optional deferred submit gate while connecting / initializing. */
+  firstSendState?: FirstSendGate
   /** Content pushed into the docked composer from outside it — currently a
    *  quoted transcript selection. Cleared by the host via `onInjectConsumed`
    *  once the composer has taken it. */
@@ -245,6 +250,7 @@ export const ConversationShell = memo(function ConversationShell({
   onSteer,
   steerChannel,
   topBanner,
+  firstSendState,
   injectContent,
   onInjectConsumed,
   conversationId,
@@ -350,6 +356,7 @@ export const ConversationShell = memo(function ConversationShell({
           <div className="mx-auto w-full chat-content-w">
             <ChatInput
               status={status}
+              firstSendState={firstSendState}
               promptCapabilities={promptCapabilities}
               defaultPath={defaultPath}
               agentName={agentName}

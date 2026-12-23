@@ -220,6 +220,9 @@ interface MessageInputProps {
   placeholder?: string
   defaultPath?: string
   disabled?: boolean
+  /** Keeps typing, pasting, attachments, and add/context menus active while
+   *  send remains gated by `disabled` (e.g., while connecting). */
+  allowCompose?: boolean
   autoFocus?: boolean
   onFocus?: (source?: "user" | "programmatic") => void
   onUserInteraction?: () => void
@@ -390,6 +393,7 @@ export function MessageInput({
   placeholder,
   defaultPath,
   disabled = false,
+  allowCompose = false,
   autoFocus = false,
   onFocus,
   onUserInteraction,
@@ -439,6 +443,7 @@ export function MessageInput({
   // upload / attachment toasts — read as a single coherent group when
   // scanning the file. Same namespace, no extra runtime cost.
   const tAttach = useTranslations("Folder.chat.messageInput")
+  const editingDisabled = disabled && !allowCompose
   // Skills read from disk feed the menu only for an agent that does not
   // advertise them itself: Codex under `$` (its native command set is very
   // small), Antigravity and OpenCode under `/` beside their commands (their
@@ -546,7 +551,7 @@ export function MessageInput({
   const attach = useComposerAttachments({
     editorRef,
     containerRef,
-    disabled,
+    disabled: editingDisabled,
     promptCapabilities,
     attachmentTabId,
     defaultPath,
@@ -1042,6 +1047,7 @@ export function MessageInput({
     agentType: typeof agentType
     path: typeof defaultPath
     draftKey: typeof effectiveDraftStorageKey
+    conversationId: typeof conversationId
   } | null>(null)
   if (
     firstSend &&
@@ -1049,6 +1055,7 @@ export function MessageInput({
       firstSend.agentType !== agentType ||
       firstSend.path !== defaultPath ||
       firstSend.draftKey !== effectiveDraftStorageKey ||
+      firstSend.conversationId !== conversationId ||
       firstSend.attachments !== attachments ||
       injectContent ||
       isPrompting ||
@@ -1606,7 +1613,7 @@ export function MessageInput({
   }, [selectionPlainText, t])
 
   const handleContextCut = useCallback(async () => {
-    if (disabled) return
+    if (editingDisabled) return
     const editor = editorRef.current?.getEditor()
     if (!editor) return
     // Capture the range up front so the post-write delete targets exactly what
@@ -1625,14 +1632,14 @@ export function MessageInput({
       },
       onWriteFailed: () => toast.error(t("clipboardWriteFailed")),
     })
-  }, [disabled, selectionPlainText, t])
+  }, [editingDisabled, selectionPlainText, t])
 
   const handleContextSelectAll = useCallback(() => {
-    if (disabled) return
+    if (editingDisabled) return
     const editor = editorRef.current?.getEditor()
     if (!editor) return
     editor.chain().focus().selectAll().run()
-  }, [disabled])
+  }, [editingDisabled])
 
   // A right click over the text picks up the token under the pointer first — an
   // address, a link, a path, a word — and selects it, so Cut/Copy and the
@@ -1690,7 +1697,7 @@ export function MessageInput({
   // inside the menu-click / keydown user gesture, so the async Clipboard API has
   // the activation it needs.
   const pasteFromClipboard = useCallback(async () => {
-    if (disabled) return
+    if (editingDisabled) return
     const editor = editorRef.current?.getEditor()
     if (!editor) return
     // The async clipboard read can be blocked at call time even though the API
@@ -1736,18 +1743,18 @@ export function MessageInput({
     if (readBlocked) {
       toast.error(t("pasteUnavailable"))
     }
-  }, [disabled, attach, t])
+  }, [editingDisabled, attach, t])
   // Content is on its way from the first clipboard read on: counted as an
   // intake, so draft tidying never takes this composer for blank meanwhile.
   const handleContextPaste = useCallback(async () => {
-    if (disabled) return
+    if (editingDisabled) return
     const settle = attach.beginIntake()
     try {
       await pasteFromClipboard()
     } finally {
       settle()
     }
-  }, [attach, disabled, pasteFromClipboard])
+  }, [attach, editingDisabled, pasteFromClipboard])
 
   // Bridges the composer's Ctrl/⌘+Shift+V key to the plain-text paste above.
   // Returns whether the shortcut was consumed: when disabled or when the async
@@ -1757,11 +1764,11 @@ export function MessageInput({
   // still works. The read runs inside this keydown gesture, so its activation
   // is preserved.
   const handlePlainPasteShortcut = useCallback((): boolean => {
-    if (disabled) return true
+    if (editingDisabled) return true
     if (!clipboardReadSupported) return false
     void handleContextPaste()
     return true
-  }, [disabled, clipboardReadSupported, handleContextPaste])
+  }, [editingDisabled, clipboardReadSupported, handleContextPaste])
 
   useEffect(() => {
     if (!attachmentTabId || lazyMountComposer) return
@@ -2033,6 +2040,7 @@ export function MessageInput({
         agentType,
         path: defaultPath,
         draftKey: effectiveDraftStorageKey,
+        conversationId,
       })
       return
     }
@@ -2100,6 +2108,7 @@ export function MessageInput({
     firstSendState,
     agentType,
     defaultPath,
+    conversationId,
     attachments,
     hasSendableContent,
     injectContent,
@@ -2294,7 +2303,7 @@ export function MessageInput({
       if (isImeCompositionKey(e)) return
       if (
         !MODIFIER_ONLY_KEYS.has(e.key) &&
-        !(disabled && matchShortcutEvent(e.nativeEvent, "mod+shift+v"))
+        !(editingDisabled && matchShortcutEvent(e.nativeEvent, "mod+shift+v"))
       ) {
         triggerUserInteraction()
       }
@@ -2309,7 +2318,7 @@ export function MessageInput({
       }
     },
     [
-      disabled,
+      editingDisabled,
       triggerUserInteraction,
       isEditingQueueItem,
       slashMenuVisible,
@@ -2324,7 +2333,7 @@ export function MessageInput({
   const chromeFocus = useComposerChromeFocus(editorRef)
 
   const hasImageAttachments = imageAttachments.length > 0
-  const showDragActive = attach.isDragActive && !disabled
+  const showDragActive = attach.isDragActive && !editingDisabled
 
   // The box's floor and the editable area's are two halves of one number — see
   // composer-sizing.ts for the arithmetic and for why stating both is what
@@ -2520,7 +2529,7 @@ export function MessageInput({
       // lets that hit-test route the drop to this session's input (see the tree
       // tab's desktop commit). Absent when there's no tab to attach to.
       data-tree-drop-composer={
-        !disabled ? (attachmentTabId ?? undefined) : undefined
+        !editingDisabled ? (attachmentTabId ?? undefined) : undefined
       }
       onPointerDownCapture={triggerUserInteraction}
       onCompositionStartCapture={
@@ -2743,7 +2752,7 @@ export function MessageInput({
                   onPasteFiles={attach.handlePasteFiles}
                   onDropFiles={attach.handleEditorDrop}
                   onPlainPaste={handlePlainPasteShortcut}
-                  plainPasteDisabled={disabled}
+                  plainPasteDisabled={editingDisabled}
                   onUserNativePaste={triggerUserInteraction}
                   submitShortcut={shortcuts.send_message}
                   newlineShortcut={shortcuts.newline_in_message}
@@ -2762,7 +2771,7 @@ export function MessageInput({
               <div className="flex shrink-0 items-end justify-between gap-1 px-2 pb-2">
                 <div className="flex min-w-0 items-end gap-1">
                   <ComposerAddMenu
-                    disabled={disabled}
+                    disabled={editingDisabled}
                     attachments={attach}
                     shortcuts={menuShortcuts}
                     slashCommands={slashCommands}
@@ -2796,7 +2805,7 @@ export function MessageInput({
                   <ExtensionComposerActions
                     conversationId={conversationId ?? null}
                     folderPath={defaultPath ?? null}
-                    disabled={disabled}
+                    disabled={editingDisabled}
                     onInsertText={handleExtensionInsertText}
                   />
                 </div>
@@ -2817,7 +2826,7 @@ export function MessageInput({
               </>
             )}
             <ContextMenuItem
-              disabled={disabled || !contextSelectionActive}
+              disabled={editingDisabled || !contextSelectionActive}
               onSelect={() => void handleContextCut()}
             >
               <Scissors className="size-4" />
@@ -2831,7 +2840,7 @@ export function MessageInput({
               {t("copy")}
             </ContextMenuItem>
             <ContextMenuItem
-              disabled={disabled}
+              disabled={editingDisabled}
               onSelect={() => {
                 void handleContextPaste()
               }}
@@ -2840,7 +2849,7 @@ export function MessageInput({
               {t("pasteAsPlainText")}
             </ContextMenuItem>
             <ContextMenuItem
-              disabled={disabled}
+              disabled={editingDisabled}
               onSelect={() => handleContextSelectAll()}
             >
               <TextSelect className="size-4" />
@@ -2848,7 +2857,7 @@ export function MessageInput({
             </ContextMenuItem>
             <ContextMenuSeparator />
             <ContextMenuSub>
-              <ContextMenuSubTrigger disabled={disabled}>
+              <ContextMenuSubTrigger disabled={editingDisabled}>
                 <MessageSquareText className="size-4" />
                 {t("quickMessages")}
               </ContextMenuSubTrigger>

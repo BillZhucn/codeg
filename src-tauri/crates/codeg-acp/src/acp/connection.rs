@@ -1622,6 +1622,13 @@ const AGENT_STARTUP_RETRY_BUDGET: std::time::Duration = std::time::Duration::fro
 /// [`AGENT_STARTUP_RETRY_MAX_DELAY`].
 const AGENT_STARTUP_RETRY_FIRST_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 const AGENT_STARTUP_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(4_000);
+/// Short retry budget for `codex_session_has_active_writer` when Codeg has
+/// no local draining Codex process for the session. Allows one brief retry
+/// for transient lock-release jitter instead of stalling 20s before
+/// surfacing `session_busy`.
+pub(crate) const CODEX_EXTERNAL_BUSY_RETRY_BUDGET: std::time::Duration =
+    std::time::Duration::from_millis(1_000);
+
 /// The budget `run_connection` grants a handshake: [`AGENT_STARTUP_RETRY_BUDGET`],
 /// shortened under test so a handshake test that spends it runs in real time
 /// (the handshake harness drives codeg on a thread of its own, out of reach of
@@ -1662,6 +1669,7 @@ fn agent_still_starting(e: &agent_client_protocol::Error) -> bool {
 /// asked again shortly: the agent is still starting ([`agent_still_starting`]),
 /// or the session is still held by the codex process that had it a moment ago
 /// ([`codex_session_has_active_writer`]).
+#[cfg(test)]
 fn session_establishment_is_retryable(e: &agent_client_protocol::Error) -> bool {
     agent_still_starting(e) || codex_session_has_active_writer(e)
 }
@@ -1690,6 +1698,21 @@ fn codex_session_has_active_writer(e: &agent_client_protocol::Error) -> bool {
         == Some("thread_active_writer")
 }
 
+/// Select the retry deadline governing `e`, or `None` if `e` is terminal.
+fn retry_deadline_for_error(
+    e: &agent_client_protocol::Error,
+    startup_deadline: tokio::time::Instant,
+    active_writer_deadline: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    if agent_still_starting(e) {
+        Some(startup_deadline)
+    } else if codex_session_has_active_writer(e) {
+        Some(active_writer_deadline)
+    } else {
+        None
+    }
+}
+
 /// Run a session-establishing RPC, retrying while the agent says it is still
 /// starting. Session establishment is safe to repeat: a request the agent
 /// rejected as unavailable did not create or mutate a session.
@@ -1704,6 +1727,22 @@ fn codex_session_has_active_writer(e: &agent_client_protocol::Error) -> bool {
 async fn retry_session_establishment<F, Fut, T>(
     handshake: &CancellationToken,
     deadline: tokio::time::Instant,
+    call: F,
+) -> Result<Result<T, agent_client_protocol::Error>, agent_client_protocol::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, agent_client_protocol::Error>>,
+{
+    retry_session_establishment_with_deadlines(handshake, deadline, deadline, call).await
+}
+
+/// Variant of [`retry_session_establishment`] with a dedicated deadline for
+/// `codex_session_has_active_writer` so externally held Codex sessions surface
+/// `session_busy` quickly without shortening startup retries for other errors.
+async fn retry_session_establishment_with_deadlines<F, Fut, T>(
+    handshake: &CancellationToken,
+    startup_deadline: tokio::time::Instant,
+    active_writer_deadline: tokio::time::Instant,
     mut call: F,
 ) -> Result<Result<T, agent_client_protocol::Error>, agent_client_protocol::Error>
 where
@@ -1716,8 +1755,8 @@ where
         match unless_cancelled(handshake, call()).await? {
             Ok(value) => return Ok(Ok(value)),
             Err(e)
-                if session_establishment_is_retryable(&e)
-                    && tokio::time::Instant::now() + delay <= deadline =>
+                if retry_deadline_for_error(&e, startup_deadline, active_writer_deadline)
+                    .is_some_and(|deadline| tokio::time::Instant::now() + delay <= deadline) =>
             {
                 tracing::info!(target: "codeg_lib::acp::connection", 
                     "[ACP] agent cannot serve the session yet; retrying session request \
@@ -3806,6 +3845,8 @@ pub struct SpawnSeed {
     /// Optional target returned by `verify_agent_installed_with_target`,
     /// validated against this spawn's fresh [`LaunchSnapshot`].
     pub verified_target: Option<VerifiedLaunchTarget>,
+    /// Optional retry budget cap for `codex_session_has_active_writer`.
+    pub codex_active_writer_retry_budget: Option<std::time::Duration>,
 }
 
 /// Spawn an ACP agent process and run the connection loop in a background task.
@@ -3923,6 +3964,9 @@ pub async fn spawn_agent_connection(
     // the row (resuming a saved conversation).
     initial_state.opened_conversation_id = seed.conversation_id;
     initial_state.opened_folder_id = seed.folder_id;
+    initial_state.requested_session_id = session_id.clone();
+    initial_state.codex_active_writer_retry_budget = seed.codex_active_writer_retry_budget;
+    let child_exited = Arc::clone(&initial_state.child_exited);
     if family == AgentType::Pi {
         // Which of the agent dir's models the picker offers (the Pi panel's
         // enabled-model knob). Read from the launch env's agent dir, so a custom
@@ -4106,11 +4150,13 @@ pub async fn spawn_agent_connection(
         // the last line of defence.
         .on_exit({
             let child_pid = Arc::clone(&child_pid);
+            let child_exited = Arc::clone(&child_exited);
             // `on_exit` is `Fn`, so the one-shot move needs interior mutability.
             let scratch = std::sync::Mutex::new(scratch);
             let claude_session_guard = std::sync::Mutex::new(claude_session_guard);
             move || {
                 child_pid.store(0, std::sync::atomic::Ordering::SeqCst);
+                child_exited.notify_waiters();
                 if let Ok(mut held) = scratch.lock() {
                     if let Some(scratch) = held.take() {
                         scratch.release();
@@ -13033,9 +13079,18 @@ async fn run_connection(
             let claude = state.read().await.claude_session_options();
 
             // One startup-retry budget for the whole resume → load → new
-            // chain below (see `retry_session_establishment`).
-            let startup_deadline =
-                tokio::time::Instant::now() + HANDSHAKE_STARTUP_RETRY_BUDGET;
+            // chain below (see `retry_session_establishment`), plus a separate
+            // active-writer budget so externally held Codex sessions surface
+            // `session_busy` quickly without stalling 20s.
+            let retry_start = tokio::time::Instant::now();
+            let startup_deadline = retry_start + HANDSHAKE_STARTUP_RETRY_BUDGET;
+            let active_writer_deadline = retry_start
+                + state
+                    .read()
+                    .await
+                    .codex_active_writer_retry_budget
+                    .unwrap_or(HANDSHAKE_STARTUP_RETRY_BUDGET)
+                    .min(HANDSHAKE_STARTUP_RETRY_BUDGET);
 
             if let Some(sid) = session_id {
                 // Prefer session/resume when the agent advertises the
@@ -13056,11 +13111,13 @@ async fn run_connection(
                         ),
                         ext_system_prompt.as_ref(),
                     );
-                    let resume_result =
-                        retry_session_establishment(&handshake, startup_deadline, || {
-                            send_resume_session(&cx, resume_req.clone())
-                        })
-                        .await?;
+                    let resume_result = retry_session_establishment_with_deadlines(
+                        &handshake,
+                        startup_deadline,
+                        active_writer_deadline,
+                        || send_resume_session(&cx, resume_req.clone()),
+                    )
+                    .await?;
                     match resume_result {
                         Ok((resume_resp, models_raw)) => {
                             let initial_config_options = resume_resp.config_options.clone();
@@ -13236,22 +13293,30 @@ async fn run_connection(
                         ext_system_prompt.as_ref(),
                     );
                     if matches!(agent_type, AgentType::Kiro | AgentType::Hermes | AgentType::Trae) {
-                        retry_session_establishment(&handshake, startup_deadline, || {
-                            send_capturing_models::<LoadSessionResponse>(
-                                &cx,
-                                AGENT_METHOD_NAMES.session_load,
-                                load_req.clone(),
-                            )
-                        })
+                        retry_session_establishment_with_deadlines(
+                            &handshake,
+                            startup_deadline,
+                            active_writer_deadline,
+                            || {
+                                send_capturing_models::<LoadSessionResponse>(
+                                    &cx,
+                                    AGENT_METHOD_NAMES.session_load,
+                                    load_req.clone(),
+                                )
+                            },
+                        )
                         .await?
                         .map(|(resp, models)| {
                             load_models_raw = models;
                             resp
                         })
                     } else {
-                        retry_session_establishment(&handshake, startup_deadline, || {
-                            send_load_session_timed(&cx, load_req.clone())
-                        })
+                        retry_session_establishment_with_deadlines(
+                            &handshake,
+                            startup_deadline,
+                            active_writer_deadline,
+                            || send_load_session_timed(&cx, load_req.clone()),
+                        )
                         .await?
                     }
                 } else {
@@ -35273,6 +35338,90 @@ mod tests {
 
         assert_eq!(result.expect("fourth attempt succeeds"), 4);
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_writer_stops_at_short_deadline_without_cutting_startup_budget() {
+        let handshake = CancellationToken::new();
+        let start = tokio::time::Instant::now();
+        let startup_deadline = start + AGENT_STARTUP_RETRY_BUDGET;
+        let active_writer_deadline = start + CODEX_EXTERNAL_BUSY_RETRY_BUDGET;
+
+        let busy_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let busy_res = retry_session_establishment_with_deadlines(
+            &handshake,
+            startup_deadline,
+            active_writer_deadline,
+            || {
+                let busy_calls = Arc::clone(&busy_calls);
+                async move {
+                    busy_calls.fetch_add(1, Ordering::SeqCst);
+                    Err::<(), _>(codex_active_writer_error())
+                }
+            },
+        )
+        .await
+        .expect("no cancellation");
+        assert!(busy_res.is_err());
+        assert_eq!(busy_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            tokio::time::Instant::now() <= active_writer_deadline,
+            "external active writer must stop within its short budget"
+        );
+
+        let start2 = tokio::time::Instant::now();
+        let startup_deadline2 = start2 + AGENT_STARTUP_RETRY_BUDGET;
+        let active_writer_deadline2 = start2 + CODEX_EXTERNAL_BUSY_RETRY_BUDGET;
+        let starting_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let starting_res = retry_session_establishment_with_deadlines(
+            &handshake,
+            startup_deadline2,
+            active_writer_deadline2,
+            || {
+                let starting_calls = Arc::clone(&starting_calls);
+                async move {
+                    let n = starting_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n < 4 {
+                        Err(opencode_starting_error())
+                    } else {
+                        Ok(n)
+                    }
+                }
+            },
+        )
+        .await
+        .expect("no cancellation");
+        assert_eq!(starting_res.expect("startup retry succeeds"), 4);
+        assert_eq!(starting_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_writer_succeeds_if_lock_clears_within_short_budget() {
+        let handshake = CancellationToken::new();
+        let start = tokio::time::Instant::now();
+        let startup_deadline = start + AGENT_STARTUP_RETRY_BUDGET;
+        let active_writer_deadline = start + CODEX_EXTERNAL_BUSY_RETRY_BUDGET;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let res = retry_session_establishment_with_deadlines(
+            &handshake,
+            startup_deadline,
+            active_writer_deadline,
+            || {
+                let calls = Arc::clone(&calls);
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        Err(codex_active_writer_error())
+                    } else {
+                        Ok(n)
+                    }
+                }
+            },
+        )
+        .await
+        .expect("no cancellation");
+        assert_eq!(res.expect("second attempt succeeds"), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]

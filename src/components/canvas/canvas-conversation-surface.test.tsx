@@ -72,6 +72,7 @@ const cachedSelectors = vi.hoisted(
 vi.mock("@/contexts/acp-connections-context", () => {
   return {
     useAcpActions: () => acpActions,
+    useConnectionStore: () => ({ getConnection: () => null }),
     getCachedSelectors: (agentType: string) =>
       cachedSelectors.get(agentType) ?? null,
   }

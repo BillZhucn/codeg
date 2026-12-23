@@ -102,7 +102,7 @@ interface ChatInputProps {
    * disabled and the chat could never be started.
    */
   allowOfflineCompose?: boolean
-  /** Welcome drafts only. The editor holds the first submit until ready. */
+  /** Drafts and reopened persisted sessions may wait, then recheck target. */
   firstSendState?: FirstSendGate
   injectContent?: ComposerInjectContent | null
   onInjectConsumed?: () => void
@@ -192,6 +192,11 @@ export const ChatInput = memo(function ChatInput({
   // minute). The composer is disabled meanwhile, so it must not invite a send
   // with "Send a message" and then ignore Enter: it reads as still connecting.
   const sessionInitializing = isConnected && selectorsLoading
+  const allowCompose =
+    allowOfflineCompose ||
+    firstSendState === "waiting" ||
+    isConnecting ||
+    selectorsLoading
 
   // Active/historical conversations dock the composer at the very bottom of the
   // message list. The attached folder/branch selector row now sits at the
@@ -242,6 +247,7 @@ export const ChatInput = memo(function ChatInput({
             ? false
             : (!isConnected && !isPrompting) || selectorsLoading
         }
+        allowCompose={allowCompose}
         isPrompting={isPrompting}
         isAdmitting={admitting}
         onCancel={onCancel}
