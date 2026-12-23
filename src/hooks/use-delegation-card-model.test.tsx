@@ -245,4 +245,32 @@ describe("useDelegationCardModel live child status reconciliation", () => {
     expect(detachedCard.result.current.status).toBe("err")
     expect(detachedCard.result.current.errorCode).toBe("detached")
   })
+
+  it("ignores subsequent status events for standalone ids not yet present in byId", () => {
+    mockBinding = undefined
+    act(() => {
+      useDelegatedConversationStatusStore.getState().observeStandalone(376)
+      useDelegatedConversationStatusStore
+        .getState()
+        .observeStatus(376, "in_progress")
+    })
+
+    const { result } = renderHook(() =>
+      useDelegationCardModel({
+        parentToolUseId: "pt-standalone-unknown",
+        input: JSON.stringify({
+          agent_type: "codex",
+          task: "Analyze upstream",
+        }),
+        meta: {
+          "codeg.delegation": {
+            status: "completed",
+            child_conversation_id: 376,
+          },
+        },
+        state: "output-available",
+      })
+    )
+    expect(result.current.status).toBe("ok")
+  })
 })

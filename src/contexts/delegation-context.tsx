@@ -385,12 +385,7 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
             if (change.kind === "upsert") {
               const { summary } = change
               if (isStandaloneSummary(summary)) {
-                if (
-                  summary.delegation_call_id != null ||
-                  store.byId.has(summary.id)
-                ) {
-                  store.observeSummary(summary)
-                }
+                store.observeStandalone(summary.id, summary)
                 markDetached(summary.id)
                 return
               }
@@ -398,8 +393,10 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
               reconcile(summary.id, summary.status)
             } else if (change.kind === "status") {
               const cachedSummary = store.byId.get(change.id)?.summary
-              if (cachedSummary && isStandaloneSummary(cachedSummary)) {
-                store.observeStatus(change.id, change.status)
+              if (
+                store.standaloneIds.has(change.id) ||
+                (cachedSummary && isStandaloneSummary(cachedSummary))
+              ) {
                 markDetached(change.id)
                 return
               }

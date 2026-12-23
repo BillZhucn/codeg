@@ -35,6 +35,7 @@ use crate::web::event_bridge::{
 /// host whose announcements never carry arguments (Cursor).
 ///
 /// Status mapping:
+///  - `in_progress` → `running` (still streaming or about to)
 ///  - `pending_review` → `completed` (set by `TurnComplete { stop_reason:
 ///    "end_turn" }` — the success path; the live broker writes `completed`
 ///    for this same outcome, see `acp/delegation/broker.rs` Ok arm).
@@ -47,25 +48,16 @@ use crate::web::event_bridge::{
 ///    persists only the bucket and not the specific code, we cannot
 ///    truthfully label the failure here — emit `failed` without a code
 ///    rather than mislabel non-cancel failures as `"canceled"`.
-///  - detached (`kind != delegate` or `parent_id.is_none()`) with any other
-///    status (including `in_progress`) → `failed` with `error_code: "detached"`
-///    so a converted conversation never replays as stuck `"running"` on its
-///    former parent after restart.
-///  - active `in_progress` / other (defensive) → `running`
+///  - other (defensive) → `running`
 fn build_historical_delegation_meta(child: &DbConversationSummary) -> serde_json::Value {
-    let is_detached =
-        child.kind != conversation::ConversationKind::Delegate || child.parent_id.is_none();
-    let (status, error_code): (&str, Option<&str>) = match child.status.as_str() {
-        "pending_review" | "completed" => ("completed", None),
-        "cancelled" => ("failed", None),
-        _ if is_detached => ("failed", Some("detached")),
-        _ => ("running", None),
+    let status: &str = match child.status.as_str() {
+        "in_progress" => "running",
+        "pending_review" | "completed" => "completed",
+        "cancelled" => "failed",
+        _ => "running",
     };
     let mut obj = serde_json::Map::new();
     obj.insert("status".into(), serde_json::Value::String(status.into()));
-    if let Some(code) = error_code {
-        obj.insert("error_code".into(), serde_json::Value::String(code.into()));
-    }
     obj.insert(
         "child_conversation_id".into(),
         serde_json::Value::Number(child.id.into()),
@@ -204,127 +196,57 @@ fn parse_resume_task_id(input: &str) -> Option<String> {
     parse_delegate_task_id(input)
 }
 
-fn resume_result_affirms_resume(output: &str) -> bool {
-    output.contains("Delegation resumed")
-        && !output.contains("Not resumed")
-        && !output.contains("not_resumable")
-        && !output.contains("Unknown task")
+/// Build `meta["codeg.delegation"]` from a frozen detached-delegation record
+/// persisted in `app_metadata` at detachment time.
+fn build_detached_delegation_meta(
+    rec: &conversation_service::DetachedDelegationRecord,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("status".into(), serde_json::Value::String(rec.status.clone()));
+    if let Some(code) = rec.error_code.as_deref() {
+        obj.insert("error_code".into(), serde_json::Value::String(code.into()));
+    }
+    obj.insert(
+        "child_conversation_id".into(),
+        serde_json::Value::Number(rec.child_conversation_id.into()),
+    );
+    obj.insert(
+        "agent_type".into(),
+        serde_json::Value::String(rec.agent_type.as_wire().into_owned()),
+    );
+    if let Some(task_id) = rec.delegation_call_id.as_deref() {
+        obj.insert("task_id".into(), serde_json::Value::String(task_id.into()));
+    }
+    if let Some(title) = rec.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        obj.insert(
+            "task_preview".into(),
+            serde_json::Value::String(title.into()),
+        );
+    }
+    if let Some(assistant_id) = rec.assistant_id {
+        obj.insert(
+            "assistant_id".into(),
+            serde_json::Value::Number(assistant_id.into()),
+        );
+    }
+    if let Some(uid) = rec.bot_uid.as_deref() {
+        obj.insert("bot_uid".into(), serde_json::Value::String(uid.into()));
+    }
+    if rec.assistant_id.is_some() || rec.bot_uid.is_some() {
+        if let Some(name) = rec.assistant_name.as_deref() {
+            obj.insert(
+                "assistant_name".into(),
+                serde_json::Value::String(name.into()),
+            );
+        }
+    }
+    serde_json::Value::Object(obj)
 }
 
 fn resume_result_is_refusal(output: &str) -> bool {
     output.contains("Not resumed")
         || output.contains("not_resumable")
         || output.contains("Unknown task")
-}
-
-fn collect_detached_delegation_task_ids(
-    turns: &[MessageTurn],
-    attached_children: &[DbConversationSummary],
-) -> Vec<String> {
-    let known_parent_tool_use_ids: HashSet<&str> = attached_children
-        .iter()
-        .filter_map(|c| c.parent_tool_use_id.as_deref())
-        .collect();
-    let known_task_ids: HashSet<&str> = attached_children
-        .iter()
-        .filter_map(|c| c.delegation_call_id.as_deref())
-        .collect();
-
-    let mut result_by_call: HashMap<&str, &str> = HashMap::new();
-    for turn in turns {
-        for block in &turn.blocks {
-            if let ContentBlock::ToolResult {
-                tool_use_id: Some(tu),
-                output_preview: Some(output),
-                ..
-            } = block
-            {
-                result_by_call.insert(tu.as_str(), output.as_str());
-            }
-        }
-    }
-
-    let mut spawned_task_ids: HashSet<String> = HashSet::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut collected: Vec<String> = Vec::new();
-
-    for turn in turns {
-        for block in &turn.blocks {
-            let ContentBlock::ToolUse {
-                tool_use_id,
-                tool_name,
-                input_preview,
-                meta,
-                ..
-            } = block
-            else {
-                continue;
-            };
-            if meta.is_some() {
-                continue;
-            }
-            let is_spawn = tool_name.contains("delegate_to_agent")
-                || crate::acp::delegation_shape::is_delegation_invocation(
-                    tool_name,
-                    input_preview.as_deref(),
-                );
-            if !is_spawn {
-                continue;
-            }
-            let Some(tu) = tool_use_id.as_deref() else {
-                continue;
-            };
-            if known_parent_tool_use_ids.contains(tu) {
-                continue;
-            }
-            let Some(task_id) = result_by_call
-                .get(tu)
-                .and_then(|output| parse_delegate_task_id(output))
-            else {
-                continue;
-            };
-            if known_task_ids.contains(task_id.as_str()) {
-                continue;
-            }
-            spawned_task_ids.insert(task_id.clone());
-            if seen.insert(task_id.clone()) {
-                collected.push(task_id);
-            }
-        }
-    }
-
-    for turn in turns {
-        for block in &turn.blocks {
-            let ContentBlock::ToolUse {
-                tool_use_id,
-                tool_name,
-                input_preview,
-                meta,
-                ..
-            } = block
-            else {
-                continue;
-            };
-            if meta.is_some() || !tool_name.contains("resume_delegation") {
-                continue;
-            }
-            let Some(task_id) = input_preview.as_deref().and_then(parse_resume_task_id) else {
-                continue;
-            };
-            if known_task_ids.contains(task_id.as_str()) {
-                continue;
-            }
-            let affirmed = tool_use_id
-                .as_deref()
-                .and_then(|tu| result_by_call.get(tu))
-                .is_some_and(|out| resume_result_affirms_resume(out));
-            if (spawned_task_ids.contains(&task_id) || affirmed) && seen.insert(task_id.clone()) {
-                collected.push(task_id);
-            }
-        }
-    }
-
-    collected
 }
 
 /// Walk every `delegate_to_agent` / `resume_delegation` ToolUse block in
@@ -358,17 +280,64 @@ fn collect_detached_delegation_task_ids(
 /// a JS `code` string. The live path registers those calls through the same
 /// predicate, so replay recognition cannot drift from it.
 fn inject_delegation_meta(turns: &mut [MessageTurn], children: &[DbConversationSummary]) {
-    if children.is_empty() {
+    inject_delegation_meta_with_detached(turns, children, &[]);
+}
+
+#[derive(Clone, Copy)]
+enum HistoricalDelegation<'a> {
+    Live(&'a DbConversationSummary),
+    Detached(&'a conversation_service::DetachedDelegationRecord),
+}
+
+impl<'a> HistoricalDelegation<'a> {
+    fn is_detached(self) -> bool {
+        matches!(self, Self::Detached(_))
+    }
+
+    fn to_meta(self) -> serde_json::Value {
+        match self {
+            Self::Live(child) => build_historical_delegation_meta(child),
+            Self::Detached(rec) => build_detached_delegation_meta(rec),
+        }
+    }
+}
+
+fn inject_delegation_meta_with_detached(
+    turns: &mut [MessageTurn],
+    children: &[DbConversationSummary],
+    detached: &[conversation_service::DetachedDelegationRecord],
+) {
+    if children.is_empty() && detached.is_empty() {
         return;
     }
-    let by_parent_tool_use_id: HashMap<&str, &DbConversationSummary> = children
+    let mut by_parent_tool_use_id: HashMap<&str, HistoricalDelegation<'_>> = children
         .iter()
-        .filter_map(|c| c.parent_tool_use_id.as_deref().map(|tu| (tu, c)))
+        .filter_map(|c| {
+            c.parent_tool_use_id
+                .as_deref()
+                .map(|tu| (tu, HistoricalDelegation::Live(c)))
+        })
         .collect();
-    let by_task_id: HashMap<&str, &DbConversationSummary> = children
+    let mut by_task_id: HashMap<&str, HistoricalDelegation<'_>> = children
         .iter()
-        .filter_map(|c| c.delegation_call_id.as_deref().map(|id| (id, c)))
+        .filter_map(|c| {
+            c.delegation_call_id
+                .as_deref()
+                .map(|id| (id, HistoricalDelegation::Live(c)))
+        })
         .collect();
+    for rec in detached {
+        if let Some(tu) = rec.parent_tool_use_id.as_deref() {
+            by_parent_tool_use_id
+                .entry(tu)
+                .or_insert(HistoricalDelegation::Detached(rec));
+        }
+        if let Some(id) = rec.delegation_call_id.as_deref() {
+            by_task_id
+                .entry(id)
+                .or_insert(HistoricalDelegation::Detached(rec));
+        }
+    }
 
     // The task id lives on the call's RESULT, which the parsers emit as a
     // separate block (usually a later turn), so collect it up front.
@@ -409,7 +378,7 @@ fn inject_delegation_meta(turns: &mut [MessageTurn], children: &[DbConversationS
             if meta.is_some() {
                 continue;
             }
-            let child: Option<&DbConversationSummary> =
+            let entry: Option<HistoricalDelegation<'_>> =
                 if tool_name.contains("delegate_to_agent") {
                     tool_use_id.as_deref().and_then(|tu| {
                         by_parent_tool_use_id
@@ -427,9 +396,8 @@ fn inject_delegation_meta(turns: &mut [MessageTurn], children: &[DbConversationS
                         .and_then(parse_resume_task_id)
                         .and_then(|task_id| by_task_id.get(task_id.as_str()).copied());
                     match matched {
-                        Some(c)
-                            if (c.kind != conversation::ConversationKind::Delegate
-                                || c.parent_id.is_none())
+                        Some(entry)
+                            if entry.is_detached()
                                 && tool_use_id
                                     .as_deref()
                                     .is_some_and(|tu| refused_resume_calls.contains(tu)) =>
@@ -455,9 +423,9 @@ fn inject_delegation_meta(turns: &mut [MessageTurn], children: &[DbConversationS
                 } else {
                     continue;
                 };
-            if let Some(child) = child {
+            if let Some(entry) = entry {
                 *meta = Some(serde_json::json!({
-                    "codeg.delegation": build_historical_delegation_meta(child),
+                    "codeg.delegation": entry.to_meta(),
                 }));
             }
         }
@@ -714,19 +682,13 @@ pub async fn get_folder_conversation_with_text(
     // `parent_id = summary.id` to repopulate it from the DB. Failure to
     // fetch children silently degrades to "no button on the card" (the
     // pre-fix behavior), never to a failed detail load.
-    let mut children = conversation_service::list_children(conn, conversation_id)
+    let children = conversation_service::list_children(conn, conversation_id)
         .await
         .unwrap_or_default();
-    let detached_task_ids = collect_detached_delegation_task_ids(&turns, &children);
-    if !detached_task_ids.is_empty() {
-        if let Ok(detached) =
-            conversation_service::list_detached_by_delegation_call_ids(conn, &detached_task_ids)
-                .await
-        {
-            children.extend(detached);
-        }
-    }
-    inject_delegation_meta(&mut turns, &children);
+    let detached = conversation_service::list_detached_delegation_records(conn, conversation_id)
+        .await
+        .unwrap_or_default();
+    inject_delegation_meta_with_detached(&mut turns, &children, &detached);
     // Same best-effort contract: a failed read costs the approval chips, never
     // the detail load.
     let approvals = tool_approval_service::list_by_conversation(conn, conversation_id)
@@ -1789,23 +1751,42 @@ mod tests {
 
     #[test]
     fn inject_delegation_meta_handles_detached_completed_in_progress_and_cancelled_rows() {
-        let mut completed = summary_child(1, "tu-1", "pending_review");
-        completed.kind = conversation::ConversationKind::Regular;
-        completed.parent_id = None;
-        completed.parent_tool_use_id = None;
-        completed.delegation_call_id = Some("call-completed".into());
-
-        let mut running = summary_child(2, "tu-2", "in_progress");
-        running.kind = conversation::ConversationKind::Regular;
-        running.parent_id = None;
-        running.parent_tool_use_id = None;
-        running.delegation_call_id = Some("call-running".into());
-
-        let mut cancelled = summary_child(3, "tu-3", "cancelled");
-        cancelled.kind = conversation::ConversationKind::Chat;
-        cancelled.parent_id = None;
-        cancelled.parent_tool_use_id = None;
-        cancelled.delegation_call_id = Some("call-cancelled".into());
+        let completed = conversation_service::DetachedDelegationRecord {
+            child_conversation_id: 1,
+            agent_type: AgentType::Codex,
+            status: "completed".into(),
+            error_code: None,
+            parent_tool_use_id: Some("tu-a".into()),
+            delegation_call_id: Some("call-completed".into()),
+            title: Some("done".into()),
+            assistant_id: None,
+            bot_uid: None,
+            assistant_name: None,
+        };
+        let running = conversation_service::DetachedDelegationRecord {
+            child_conversation_id: 2,
+            agent_type: AgentType::Codex,
+            status: "failed".into(),
+            error_code: Some("detached".into()),
+            parent_tool_use_id: None,
+            delegation_call_id: Some("call-running".into()),
+            title: None,
+            assistant_id: None,
+            bot_uid: None,
+            assistant_name: None,
+        };
+        let cancelled = conversation_service::DetachedDelegationRecord {
+            child_conversation_id: 3,
+            agent_type: AgentType::Codex,
+            status: "failed".into(),
+            error_code: None,
+            parent_tool_use_id: None,
+            delegation_call_id: Some("call-cancelled".into()),
+            title: None,
+            assistant_id: None,
+            bot_uid: None,
+            assistant_name: None,
+        };
 
         let mut turns = vec![
             tool_use_turn(Some("tu-a"), "delegate_to_agent"),
@@ -1816,12 +1797,13 @@ mod tests {
             tool_result_turn("tu-c", r#"{"status":"running","task_id":"call-cancelled"}"#),
         ];
 
-        inject_delegation_meta(&mut turns, &[completed, running, cancelled]);
+        inject_delegation_meta_with_detached(&mut turns, &[], &[completed, running, cancelled]);
 
         let m_completed = first_block_meta(&turns[0]).unwrap()["codeg.delegation"].clone();
         assert_eq!(m_completed["status"], "completed");
         assert!(m_completed.get("error_code").is_none());
         assert_eq!(m_completed["child_conversation_id"], 1);
+        assert_eq!(m_completed["task_preview"], "done");
 
         let m_running = first_block_meta(&turns[2]).unwrap()["codeg.delegation"].clone();
         assert_eq!(m_running["status"], "failed");
@@ -1835,7 +1817,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collect_detached_delegation_task_ids_and_db_replay_after_detach() {
+    async fn detached_delegation_outcome_stays_frozen_across_subsequent_standalone_turns() {
         let db = fresh_in_memory_db().await;
         let folder_id = seed_folder(&db, "/tmp/codeg-detach-replay").await;
         let parent_id = create_conversation_core(
@@ -1846,92 +1828,128 @@ mod tests {
         )
         .await
         .expect("parent");
-        let link = crate::acp::delegation::link::DelegationLink {
-            parent_conversation_id: parent_id,
-            parent_tool_use_id: "tu-orig".into(),
-            delegation_call_id: "uuid-detached-1".into(),
-            assistant: None,
-        };
-        let child = conversation_service::create_with_delegation(
+        let child_ok = conversation_service::create_with_delegation(
             &db.conn,
             folder_id,
             AgentType::Codex,
-            Some("detached child".into()),
+            Some("completed child".into()),
             None,
-            Some(link),
+            Some(crate::acp::delegation::link::DelegationLink {
+                parent_conversation_id: parent_id,
+                parent_tool_use_id: "tu-ok".into(),
+                delegation_call_id: "uuid-detached-ok".into(),
+                assistant: None,
+            }),
         )
         .await
-        .expect("child");
+        .expect("child ok");
+        conversation_service::update_status(
+            &db.conn,
+            child_ok.id,
+            conversation::ConversationStatus::PendingReview,
+        )
+        .await
+        .expect("mark child_ok pending_review");
 
-        conversation_service::detach_delegate(&db.conn, child.id)
+        let child_running = conversation_service::create_with_delegation(
+            &db.conn,
+            folder_id,
+            AgentType::Codex,
+            Some("running child".into()),
+            None,
+            Some(crate::acp::delegation::link::DelegationLink {
+                parent_conversation_id: parent_id,
+                parent_tool_use_id: "tu-running".into(),
+                delegation_call_id: "uuid-detached-running".into(),
+                assistant: None,
+            }),
+        )
+        .await
+        .expect("child running");
+
+        conversation_service::detach_delegate(&db.conn, child_ok.id)
             .await
-            .expect("detach");
+            .expect("detach ok");
+        conversation_service::detach_delegate(&db.conn, child_running.id)
+            .await
+            .expect("detach running");
+
+        // Simulate subsequent unrelated standalone turns after detachment.
+        conversation_service::update_status(
+            &db.conn,
+            child_ok.id,
+            conversation::ConversationStatus::Cancelled,
+        )
+        .await
+        .expect("cancel standalone ok child");
+        conversation_service::update_status(
+            &db.conn,
+            child_running.id,
+            conversation::ConversationStatus::Completed,
+        )
+        .await
+        .expect("complete standalone running child");
 
         let attached = conversation_service::list_children(&db.conn, parent_id)
             .await
             .expect("list children");
         assert!(attached.is_empty());
+        let detached = conversation_service::list_detached_delegation_records(&db.conn, parent_id)
+            .await
+            .expect("list detached records");
+        assert_eq!(detached.len(), 2);
 
         let mut turns = vec![
-            tool_use_turn(Some("tu-spawn"), "mcp__codeg-mcp__delegate_to_agent"),
+            tool_use_turn(Some("tu-ok"), "mcp__codeg-mcp__delegate_to_agent"),
             tool_result_turn(
-                "tu-spawn",
-                "Delegation successful. task_id=uuid-detached-1. Call get_delegation_status.",
+                "tu-ok",
+                "Delegation successful. task_id=uuid-detached-ok. Call get_delegation_status.",
+            ),
+            tool_use_turn(Some("tu-running"), "mcp__codeg-mcp__delegate_to_agent"),
+            tool_result_turn(
+                "tu-running",
+                "Delegation successful. task_id=uuid-detached-running. Call get_delegation_status.",
             ),
             tool_use_turn_with_input(
                 Some("tu-resume-ok"),
                 "mcp__codeg-mcp__resume_delegation",
-                Some(r#"{"task_id":"uuid-detached-1","reason":"app restart"}"#),
+                Some(r#"{"task_id":"uuid-detached-running","reason":"app restart"}"#),
             ),
             tool_result_turn(
                 "tu-resume-ok",
-                "Delegation resumed. task_id=uuid-detached-1 (unchanged).",
+                "Delegation resumed. task_id=uuid-detached-running (unchanged).",
             ),
             tool_use_turn_with_input(
                 Some("tu-resume-refused"),
                 "mcp__codeg-mcp__resume_delegation",
-                Some(r#"{"task_id":"uuid-detached-1","reason":"after detach"}"#),
+                Some(r#"{"task_id":"uuid-detached-running","reason":"after detach"}"#),
             ),
-            tool_result_turn("tu-resume-refused", "Unknown task id uuid-detached-1."),
-            tool_use_turn_with_input(
-                Some("tu-resume-foreign"),
-                "mcp__codeg-mcp__resume_delegation",
-                Some(r#"{"task_id":"uuid-foreign-2","reason":"probe"}"#),
+            tool_result_turn(
+                "tu-resume-refused",
+                "Unknown task id uuid-detached-running.",
             ),
-            tool_result_turn("tu-resume-foreign", "Unknown task id uuid-foreign-2."),
         ];
 
-        let task_ids = collect_detached_delegation_task_ids(&turns, &attached);
-        assert_eq!(task_ids, vec!["uuid-detached-1".to_string()]);
+        inject_delegation_meta_with_detached(&mut turns, &attached, &detached);
 
-        let detached_rows =
-            conversation_service::list_detached_by_delegation_call_ids(&db.conn, &task_ids)
-                .await
-                .expect("detached lookup");
-        assert_eq!(detached_rows.len(), 1);
-        assert_eq!(detached_rows[0].id, child.id);
+        let ok_meta = first_block_meta(&turns[0]).unwrap()["codeg.delegation"].clone();
+        assert_eq!(ok_meta["child_conversation_id"], child_ok.id);
+        assert_eq!(ok_meta["status"], "completed");
+        assert!(ok_meta.get("error_code").is_none());
 
-        let mut combined = attached;
-        combined.extend(detached_rows);
-        inject_delegation_meta(&mut turns, &combined);
+        let running_meta = first_block_meta(&turns[2]).unwrap()["codeg.delegation"].clone();
+        assert_eq!(running_meta["child_conversation_id"], child_running.id);
+        assert_eq!(running_meta["status"], "failed");
+        assert_eq!(running_meta["error_code"], "detached");
 
-        let spawn_meta = first_block_meta(&turns[0]).unwrap()["codeg.delegation"].clone();
-        assert_eq!(spawn_meta["child_conversation_id"], child.id);
-        assert_eq!(spawn_meta["status"], "failed");
-        assert_eq!(spawn_meta["error_code"], "detached");
-
-        let resumed_meta = first_block_meta(&turns[2]).unwrap()["codeg.delegation"].clone();
-        assert_eq!(resumed_meta["child_conversation_id"], child.id);
+        let resumed_meta = first_block_meta(&turns[4]).unwrap()["codeg.delegation"].clone();
+        assert_eq!(resumed_meta["child_conversation_id"], child_running.id);
         assert_eq!(resumed_meta["status"], "failed");
         assert_eq!(resumed_meta["error_code"], "detached");
 
         assert!(
-            first_block_meta(&turns[4]).is_none(),
-            "refused resume after detach must not be overwritten with detached metadata"
-        );
-        assert!(
             first_block_meta(&turns[6]).is_none(),
-            "foreign refused resume must stay uninjected"
+            "refused resume after detach must not be overwritten with detached metadata"
         );
     }
 
