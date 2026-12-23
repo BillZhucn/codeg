@@ -1279,6 +1279,20 @@ export function evictableBufferedEventIndex(
 // Per-agentType cache for selectors (modes / configOptions).
 // Populated when real data arrives from the backend.
 // Used as UI-layer fallback when the connection hasn't received real data yet.
+function normalizeWorkingDirForDedup(dir?: string | null): string | null {
+  if (dir == null) return null
+  let normalized = dir.trim().replaceAll("\\", "/")
+  if (normalized.startsWith("//?/")) {
+    normalized = normalized.slice(4)
+  }
+  normalized = normalized.toLowerCase()
+  while (normalized.endsWith("/")) {
+    if (normalized === "/" || /^[a-z]:\/$/.test(normalized)) break
+    normalized = normalized.slice(0, -1)
+  }
+  return normalized
+}
+
 const selectorsCache = new Map<
   string,
   {
@@ -8869,7 +8883,8 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           sessionId != null &&
           inFlight != null &&
           inFlight.agentType === agentType &&
-          (inFlight.workingDir ?? null) === (workingDir ?? null) &&
+          normalizeWorkingDirForDedup(inFlight.workingDir) ===
+            normalizeWorkingDirForDedup(workingDir) &&
           inFlight.sessionId === sessionId
         if (!mayShareConnection) {
           release()

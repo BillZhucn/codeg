@@ -2497,6 +2497,60 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
     }
   })
 
+  it("defers stale connect teardown when resumed workingDir differs only in formatting", async () => {
+    await mountProvider()
+
+    let answerFirst: (connectionId: string) => void = () => {}
+    let answerSecond: (connectionId: string) => void = () => {}
+    h.acpConnect
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            answerFirst = resolve
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            answerSecond = resolve
+          })
+      )
+
+    await act(async () => {
+      void h
+        .actions!.connect(
+          TAB,
+          "codex",
+          "D:\\PhD\\Git\\Dataset_HPC\\",
+          "sid-fmt",
+          1
+        )
+        .catch(() => {})
+      await Promise.resolve()
+    })
+    // Different casing/separators/trailing slash still normalize to the same
+    // backend dedup key in find_connection_for_reuse.
+    await act(async () => {
+      void h
+        .actions!.connect(TAB, "codex", "d:/phd/git/dataset_hpc", "sid-fmt", 1)
+        .catch(() => {})
+      await Promise.resolve()
+    })
+
+    await act(async () => {
+      answerFirst("shared-fmt-conn")
+      await Promise.resolve()
+    })
+    expect(h.acpDisconnect).not.toHaveBeenCalledWith("shared-fmt-conn")
+
+    await act(async () => {
+      answerSecond("shared-fmt-conn")
+      await Promise.resolve()
+    })
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("shared-fmt-conn")
+    expect(h.acpDisconnect).not.toHaveBeenCalledWith("shared-fmt-conn")
+  })
+
   it("resumes a session known only from a snapshot hydrate (cold attach)", async () => {
     // The event that carries the sessionId fired BEFORE this client attached,
     // so it is never replayed — the snapshot is the only place identity
