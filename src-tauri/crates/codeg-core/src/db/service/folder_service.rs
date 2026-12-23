@@ -199,6 +199,14 @@ async fn add_folder_inner(
     Ok(to_entry(model))
 }
 
+/// Result of ensuring a closed-by-default folder row exists for a path.
+#[derive(Debug, Clone)]
+pub struct EnsuredFolder {
+    pub detail: FolderDetail,
+    pub is_open: bool,
+    pub created_or_revived: bool,
+}
+
 /// Get (or create) the folder row for a directory a BACKGROUND producer needs to
 /// name, without opening it into the workspace.
 ///
@@ -227,14 +235,6 @@ async fn add_folder_inner(
 ///   back in their sidebar.
 /// - A new row starts `is_open = false`. It still takes a `sort_order` so that
 ///   opening it later (deliberately, by the user) lands it in a sane position.
-/// Result of ensuring a closed-by-default folder row exists for a path.
-#[derive(Debug, Clone)]
-pub struct EnsuredFolder {
-    pub detail: FolderDetail,
-    pub is_open: bool,
-    pub created_or_revived: bool,
-}
-
 #[codeg_macros::boxed_async]
 pub async fn ensure_folder_for_path(
     conn: &DatabaseConnection,
