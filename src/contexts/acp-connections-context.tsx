@@ -1281,7 +1281,7 @@ export function evictableBufferedEventIndex(
 // Used as UI-layer fallback when the connection hasn't received real data yet.
 function normalizeWorkingDirForDedup(dir?: string | null): string | null {
   if (dir == null) return null
-  let normalized = dir.trim().replaceAll("\\", "/")
+  let normalized = dir.trim().replace(/\\/g, "/")
   if (normalized.startsWith("//?/")) {
     normalized = normalized.slice(4)
   }
