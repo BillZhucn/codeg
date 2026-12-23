@@ -769,10 +769,16 @@ impl CliRunService {
             ));
         }
         let workspace = validate_workspace(&req.workspace)?;
-        let folder =
-            crate::db::service::folder_service::ensure_folder_for_path(&self.db.conn, &workspace)
-                .await
-                .map_err(|e| CliError::execution("workspace_unavailable", e.to_string()))?;
+        let ensured = crate::db::service::folder_service::ensure_folder_detail_for_path(
+            &self.db.conn,
+            &workspace,
+        )
+        .await
+        .map_err(|e| CliError::execution("workspace_unavailable", e.to_string()))?;
+        if ensured.created_or_revived || !ensured.is_open {
+            crate::commands::folders::emit_folder_known(&self.emitter, ensured.detail.clone());
+        }
+        let folder = ensured.detail;
 
         let assistant = match req.assistant.as_deref() {
             Some(key) => Some(self.resolve_assistant(key).await?),
@@ -1206,17 +1212,26 @@ impl CliRunService {
             emit_worktree_created(worktree, id, root_id);
             return Ok((id, root_id));
         }
-        let entry = folder_service::ensure_worktree_folder_closed(
+        let ensured = folder_service::ensure_worktree_folder_closed_detail(
             &self.db.conn,
             &worktree.workspace,
             root_id,
         )
         .await
         .map_err(|e| unavailable(e.to_string()))?;
-        crate::commands::folders::seed_worktree_alias(&self.db, entry.id, &worktree.workspace)
+        let folder_id = ensured.detail.id;
+        crate::commands::folders::seed_worktree_alias(&self.db, folder_id, &worktree.workspace)
             .await;
-        emit_worktree_created(worktree, entry.id, root_id);
-        Ok((entry.id, root_id))
+        if ensured.created_or_revived || !ensured.is_open {
+            let detail = folder_service::get_folder_by_id(&self.db.conn, folder_id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(ensured.detail);
+            crate::commands::folders::emit_folder_known(&self.emitter, detail);
+        }
+        emit_worktree_created(worktree, folder_id, root_id);
+        Ok((folder_id, root_id))
     }
 
     // ── resolution ───────────────────────────────────────────────────────────

@@ -9611,13 +9611,13 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
         // folder_id must be None too — the manager's create-new-row branch
         // requires folder_id, which we resolve from the child's working_dir
         // via folder_service. Do that lookup here so the trait stays small.
-        let working_dir_pathbuf = {
+        let (working_dir_pathbuf, emitter) = {
             let conns = self.manager.connections.lock().await;
             let conn = conns
                 .get(conn_id)
                 .ok_or_else(|| SpawnerError::Send(format!("child {conn_id} not found")))?;
             let s = conn.state.read().await;
-            s.working_dir.clone()
+            (s.working_dir.clone(), conn.emitter.clone())
         };
         let folder_path = working_dir_pathbuf
             .ok_or_else(|| {
@@ -9681,10 +9681,16 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
             }
         }
 
-        let folder =
-            crate::db::service::folder_service::ensure_folder_for_path(&self.db.conn, &folder_path)
-                .await
-                .map_err(|e| SpawnerError::Send(format!("ensure_folder_for_path: {e}")))?;
+        let ensured = crate::db::service::folder_service::ensure_folder_detail_for_path(
+            &self.db.conn,
+            &folder_path,
+        )
+        .await
+        .map_err(|e| SpawnerError::Send(format!("ensure_folder_detail_for_path: {e}")))?;
+        let folder_id = ensured.detail.id;
+        if ensured.created_or_revived || !ensured.is_open {
+            crate::commands::folders::emit_folder_known(&emitter, ensured.detail);
+        }
 
         let blocks = match prepared.as_ref() {
             Some(prepared) => prepared.admission.visible.clone(),
@@ -9696,7 +9702,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 &self.db,
                 conn_id,
                 blocks,
-                Some(folder.id),
+                Some(folder_id),
                 None,
                 Some(link),
                 None,

@@ -452,6 +452,13 @@ export function CanvasConversationSurface({
       ? (s.allFolders.find((f) => f.id === id)?.path ?? null)
       : null
   })
+  const foldersHydrated = useAppWorkspaceStore((s) => s.foldersHydrated)
+  useEffect(() => {
+    if (!foldersHydrated) return
+    if (boundFolderId == null || boundFolderId <= 0) return
+    if (folderPath != null) return
+    void useAppWorkspaceStore.getState().ensureFolderLoaded(boundFolderId)
+  }, [foldersHydrated, boundFolderId, folderPath])
 
   const workingDir =
     folderPath ??
