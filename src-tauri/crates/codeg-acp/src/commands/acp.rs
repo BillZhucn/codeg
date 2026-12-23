@@ -14554,7 +14554,7 @@ pub async fn acp_cancel(
     if stopped {
         return Ok(());
     }
-    manager.cancel(&db.conn, &connection_id).await
+    manager.cancel_by_user(&db.conn, &connection_id).await
 }
 
 #[cfg(feature = "tauri-runtime")]

@@ -989,10 +989,12 @@ impl AutomationEngine {
         )
         .await;
 
-        // One prompt, one turn, then disconnect (last_assistant_text is cleared
-        // at the next turn start, so an automation connection is never reused).
+        // One prompt, one turn, then disconnect unless the user explicitly
+        // stopped the turn from the conversation UI and kept the session open.
         self.index.lock().await.remove(conn_id);
-        let _ = self.manager.disconnect(conn_id).await;
+        if !self.manager.is_preserved_after_user_cancel(conn_id).await {
+            let _ = self.manager.disconnect(conn_id).await;
+        }
 
         if let Ok(true) = settled {
             self.emit(AutomationChange::RunSettled {

@@ -303,6 +303,11 @@ struct RunningTask {
     /// `cancel_by_external_handle` can find the entry. `None` for delegations
     /// that didn't come through MCP (tests, future internal callers).
     external_handle: Option<String>,
+    /// Whether `child_connection_id` was dedup-reused from an already-live
+    /// connection during `resume_delegation`. Reused connections belong to
+    /// whoever was already driving them and must not be disconnected when the
+    /// delegation completes or is canceled.
+    reused: bool,
     /// When the child started running (after `send_prompt` succeeded). Used to
     /// compute a real `duration_ms` at terminal time.
     started_at: Instant,
@@ -3195,6 +3200,7 @@ impl DelegationBroker {
                             task_preview: task_preview.clone(),
                             task_id: call_id.clone(),
                             external_handle: req.external_handle.clone(),
+                            reused: false,
                             started_at,
                             last_surfaced_block: None,
                         },
@@ -3222,6 +3228,7 @@ impl DelegationBroker {
                     &outcome,
                     &task_preview,
                     &call_id,
+                    false,
                 )
                 .await;
                 self.result_notify.notify_waiters();
@@ -3266,7 +3273,8 @@ impl DelegationBroker {
                 )
                 .await;
                 let _ = self.spawner.cancel(&child_connection_id).await;
-                let _ = self.spawner.disconnect(&child_connection_id).await;
+                self.disconnect_child_if_owned(&child_connection_id, false)
+                    .await;
                 self.result_notify.notify_waiters();
                 return report_from_outcome(
                     Some(call_id),
@@ -3343,7 +3351,8 @@ impl DelegationBroker {
                     )
                     .await;
                     let _ = self.spawner.cancel(&child_connection_id).await;
-                    let _ = self.spawner.disconnect(&child_connection_id).await;
+                    self.disconnect_child_if_owned(&child_connection_id, false)
+                        .await;
                     self.result_notify.notify_waiters();
                     return report_from_outcome(
                         Some(call_id),
@@ -3442,10 +3451,32 @@ impl DelegationBroker {
                 &outcome,
                 &task.task_preview,
                 &task.task_id,
+                task.reused,
             )
             .await;
             self.result_notify.notify_waiters();
         }
+    }
+
+    /// Disconnect a child connection after a delegation settles, unless it was
+    /// dedup-reused from an existing live session or explicitly stopped by the
+    /// user in the conversation UI.
+    async fn disconnect_child_if_owned(&self, child_connection_id: &str, reused: bool) {
+        if reused
+            || self
+                .spawner
+                .should_preserve_connection(child_connection_id)
+                .await
+        {
+            tracing::info!(
+                target: "codeg_lib::acp::delegation::broker",
+                child_connection_id = %child_connection_id,
+                reused,
+                "[delegation] preserving live child connection after settlement"
+            );
+            return;
+        }
+        let _ = self.spawner.disconnect(child_connection_id).await;
     }
 
     /// Write the terminal meta, emit `DelegationCompleted`, and tear down the
@@ -3472,6 +3503,7 @@ impl DelegationBroker {
         outcome: &DelegationOutcome,
         task_preview: &str,
         task_id: &str,
+        reused: bool,
     ) {
         let meta = match outcome {
             DelegationOutcome::Ok(ok) => build_delegation_meta(
@@ -3509,8 +3541,8 @@ impl DelegationBroker {
             outcome_to_summary(outcome, duration_ms),
         )
         .await;
-        // v1 one-shot: always tear down the child.
-        let _ = self.spawner.disconnect(child_connection_id).await;
+        self.disconnect_child_if_owned(child_connection_id, reused)
+            .await;
     }
 
     /// Internal helper — apply the meta write iff the parent's
@@ -3911,7 +3943,8 @@ impl DelegationBroker {
         if cancel_turn {
             let _ = self.spawner.cancel(&task.child_connection_id).await;
         }
-        let _ = self.spawner.disconnect(&task.child_connection_id).await;
+        self.disconnect_child_if_owned(&task.child_connection_id, task.reused)
+            .await;
     }
 
     /// Backs the `get_delegation_status` tool for a single task id — a thin
@@ -5100,6 +5133,7 @@ impl DelegationBroker {
                             task_preview: task_preview.clone(),
                             task_id: call_id.clone(),
                             external_handle: req.external_handle.clone(),
+                            reused: spawned.reused,
                             started_at,
                             last_surfaced_block: None,
                         },
@@ -5123,6 +5157,7 @@ impl DelegationBroker {
                     &outcome,
                     &task_preview,
                     &call_id,
+                    spawned.reused,
                 )
                 .await;
                 self.result_notify.notify_waiters();
@@ -5163,7 +5198,8 @@ impl DelegationBroker {
                 )
                 .await;
                 let _ = self.spawner.cancel(&child_connection_id).await;
-                let _ = self.spawner.disconnect(&child_connection_id).await;
+                self.disconnect_child_if_owned(&child_connection_id, spawned.reused)
+                    .await;
                 self.result_notify.notify_waiters();
                 return report_from_outcome(
                     Some(call_id),
@@ -5234,7 +5270,8 @@ impl DelegationBroker {
                     )
                     .await;
                     let _ = self.spawner.cancel(&child_connection_id).await;
-                    let _ = self.spawner.disconnect(&child_connection_id).await;
+                    self.disconnect_child_if_owned(&child_connection_id, spawned.reused)
+                        .await;
                     self.result_notify.notify_waiters();
                     return report_from_outcome(
                         Some(call_id),
@@ -11657,5 +11694,141 @@ mod tests {
         assert!(mock.override_args.lock().await[0].rollback_on_error);
         assert!(mock.resume_send_args.lock().await.is_empty());
         assert!(mock.disconnects.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn user_cancelled_child_keeps_connection_alive_while_settling_delegation() {
+        let mock = Arc::new(MockSpawner::new());
+        mock.queue_spawn(Ok("child-conn-1".into())).await;
+        mock.queue_send(Ok(42)).await;
+        let broker =
+            DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
+        enable_delegation(&broker).await;
+
+        let ack = broker.start_delegation(request(1, "pt-ui-cancel")).await;
+        assert_eq!(ack.status, TaskStatus::Running);
+        let task_id = ack.task_id.unwrap();
+
+        mock.mark_connection_preserved("child-conn-1").await;
+        broker
+            .complete_call(
+                &task_id,
+                DelegationOutcome::from_err(
+                    DelegationError::Canceled {
+                        reason: "child session was cancelled".into(),
+                    },
+                    Some(42),
+                ),
+            )
+            .await;
+
+        let status = broker
+            .get_task_status("parent-conn", Some(1), &task_id, StatusWait::Immediate)
+            .await;
+        assert_eq!(status.status, TaskStatus::Canceled);
+        assert!(
+            mock.disconnects.lock().await.is_empty(),
+            "user-cancelled child connection must stay alive"
+        );
+
+        // A subsequent user-driven turn ending on the same connection is a
+        // no-op for the settled task and still must not disconnect it.
+        broker
+            .complete_call(
+                &task_id,
+                DelegationOutcome::Ok(DelegationSuccess {
+                    text: "follow-up".into(),
+                    child_conversation_id: 42,
+                    child_agent_type: AgentType::Codex,
+                    turn_count: 1,
+                    duration_ms: 10,
+                    token_usage: None,
+                }),
+            )
+            .await;
+        assert!(mock.disconnects.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unpreserved_child_still_disconnects_on_cancel() {
+        let mock = Arc::new(MockSpawner::new());
+        mock.queue_spawn(Ok("child-conn-bg".into())).await;
+        mock.queue_send(Ok(43)).await;
+        let broker =
+            DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
+        enable_delegation(&broker).await;
+
+        let ack = broker.start_delegation(request(1, "pt-bg-cancel")).await;
+        assert_eq!(ack.status, TaskStatus::Running);
+        let task_id = ack.task_id.unwrap();
+
+        broker
+            .complete_call(
+                &task_id,
+                DelegationOutcome::from_err(
+                    DelegationError::Canceled {
+                        reason: "child session was cancelled".into(),
+                    },
+                    Some(43),
+                ),
+            )
+            .await;
+
+        assert_eq!(
+            mock.disconnects.lock().await.as_slice(),
+            &["child-conn-bg"]
+        );
+    }
+
+    #[tokio::test]
+    async fn resumed_reused_connection_is_preserved_on_complete_and_cancel() {
+        let (mock, _lookup, broker) = resume_harness(Some(resume_ctx(TaskStatus::Canceled))).await;
+        mock.queue_resume_spawn(Ok(ResumedSpawn::reused("user-conn-1")))
+            .await;
+        mock.queue_resume_send(Ok(())).await;
+        let ack = broker.resume_delegation(resume_request("task-1")).await;
+        assert_eq!(ack.status, TaskStatus::Running);
+
+        broker
+            .complete_call(
+                "task-1",
+                DelegationOutcome::Ok(DelegationSuccess {
+                    text: "done".into(),
+                    child_conversation_id: 42,
+                    child_agent_type: AgentType::Codex,
+                    turn_count: 1,
+                    duration_ms: 10,
+                    token_usage: None,
+                }),
+            )
+            .await;
+        let status = broker
+            .get_task_status("parent-conn", Some(1), "task-1", StatusWait::Immediate)
+            .await;
+        assert_eq!(status.status, TaskStatus::Completed);
+        assert!(
+            mock.disconnects.lock().await.is_empty(),
+            "reused connection must not be disconnected on completion"
+        );
+
+        let (mock, _lookup, broker) = resume_harness(Some(resume_ctx(TaskStatus::Canceled))).await;
+        mock.queue_resume_spawn(Ok(ResumedSpawn::reused("user-conn-2")))
+            .await;
+        mock.queue_resume_send(Ok(())).await;
+        let ack = broker.resume_delegation(resume_request("task-1")).await;
+        assert_eq!(ack.status, TaskStatus::Running);
+
+        let report = broker
+            .cancel_task_by_id("parent-conn", Some(1), "task-1")
+            .await;
+        assert_eq!(report.status, TaskStatus::Canceled);
+        assert_eq!(
+            mock.cancels.lock().await.as_slice(),
+            &["user-conn-2".to_string()]
+        );
+        assert!(
+            mock.disconnects.lock().await.is_empty(),
+            "reused connection must not be disconnected on cancel"
+        );
     }
 }
