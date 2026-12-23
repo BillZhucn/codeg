@@ -184,11 +184,6 @@
       "sectionDescription": "Las tarjetas de acceso rápido «Desarrollo de código / Ofimática» que se muestran sobre el editor en la página de nueva conversación.",
       "showQuickActions": "Mostrar en la página de nueva conversación"
     },
-    "sessionMatrix": {
-      "sectionTitle": "Lista de conversaciones",
-      "sectionDescription": "Los patrones de 7×7 puntos de color indican la fase actual. Las líneas finas agrupan las subconversaciones. Desactiva esta opción para recuperar al instante la lista clásica en este dispositivo.",
-      "enable": "Lista de conversaciones con matriz de puntos"
-    },
     "chatAnimations": {
       "sectionTitle": "Animaciones del chat",
       "sectionDescription": "Animaciones de plegado/desplegado, llamadas a herramientas y estado de trabajo en el área de conversación, además del desplazamiento suave. Desactívalas para actualizaciones inmediatas. Los indicadores de carga siguen girando.",
@@ -2442,11 +2437,6 @@
       "runningCountBadge": "{count, plural, one {# sesión en ejecución} other {# sesiones en ejecución}}",
       "statusCancelledBadge": "Cancelado",
       "awaitingCountBadge": "{count, plural, one {# sesión te espera} other {# sesiones te esperan}}",
-      "statusUnread": "Sin leer",
-      "phaseThinking": "Pensando",
-      "phaseTool": "Herramienta",
-      "phaseDelegating": "Delegando",
-      "phaseWriting": "Escribiendo",
       "statusAwaiting": {
         "permission": "Espera tu permiso",
         "question": "Espera tu respuesta",
