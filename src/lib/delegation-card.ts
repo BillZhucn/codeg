@@ -1781,10 +1781,10 @@ export function resolveDelegationStatus({
    *  `binding.settledAtSeq` so a pre-existing `in_progress` entry cannot
    *  briefly mask a fresh cancel event. */
   childLiveStatusSeq?: number | null
-  /** Whether the live status store has observed this child run
-   *  (`in_progress`) during the current session, allowing metadata-only cards
-   *  (persisted `status: "failed"` without an `error_code` after restart) to
-   *  settle as `ok` once a manual continuation finishes. */
+  /** Whether this card itself observed the child enter `in_progress` while
+   *  showing a metadata-only `failed` snapshot (no live binding), allowing a
+   *  subsequent `pending_review`/`completed` status to settle as `ok` without
+   *  letting an earlier turn's running history mask a fresh failure. */
   childSawRunning?: boolean
 }): DelegationCardStatus {
   if (childLiveStatus != null) {

@@ -149,4 +149,37 @@ describe("useDelegationCardModel live child status reconciliation", () => {
     expect(result.current.status).toBe("ok")
     expect(result.current.errorCode).toBeUndefined()
   })
+
+  it("does not let an earlier in_progress history mask a newly mounted agent_error meta card", () => {
+    mockBinding = undefined
+    // Simulate original turn running and settling as pending_review BEFORE the
+    // parent session (with persisted agent_error meta) is opened.
+    useDelegatedConversationStatusStore
+      .getState()
+      .observeStatus(373, "in_progress")
+    useDelegatedConversationStatusStore
+      .getState()
+      .observeStatus(373, "pending_review")
+
+    const { result } = renderHook(() =>
+      useDelegationCardModel({
+        parentToolUseId: "pt-prior-fail",
+        input: JSON.stringify({
+          agent_type: "codex",
+          task: "Analyze upstream",
+        }),
+        meta: {
+          "codeg.delegation": {
+            status: "failed",
+            child_conversation_id: 373,
+            error_code: "agent_error",
+          },
+        },
+        state: "output-available",
+      })
+    )
+
+    expect(result.current.status).toBe("err")
+    expect(result.current.errorCode).toBe("agent_error")
+  })
 })

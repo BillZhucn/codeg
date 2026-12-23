@@ -14,7 +14,7 @@
  * decision (so the card can badge "waiting").
  */
 
-import { useCallback, useMemo, useSyncExternalStore } from "react"
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react"
 
 import { type AgentType } from "@/lib/types"
 import type { ToolCallState } from "@/lib/adapters/ai-elements-adapter"
@@ -264,6 +264,30 @@ export function useDelegationCardModel(
     [agentType, assistantId, assistantName, botUid]
   )
   const childLiveEntry = useChildConversationLiveStatus(childConversationId)
+  // Remember continuation only when THIS metadata-only failed card actually
+  // observes the child in `in_progress` (and clear it on `cancelled`), so a
+  // prior turn's historical `in_progress` observed before mounting cannot mask
+  // a genuine persisted failure when the child DB row is `pending_review`.
+  const failedMetaKey =
+    !binding && parsedMeta?.status === "err"
+      ? `${childConversationId ?? ""}:${parsedMeta.taskId ?? ""}:${parsedMeta.errorCode ?? ""}`
+      : null
+  const [continuedMetaKey, setContinuedMetaKey] = useState<string | null>(null)
+  if (failedMetaKey != null) {
+    if (
+      childLiveEntry?.status === "in_progress" &&
+      continuedMetaKey !== failedMetaKey
+    ) {
+      setContinuedMetaKey(failedMetaKey)
+    } else if (
+      childLiveEntry?.status === "cancelled" &&
+      continuedMetaKey === failedMetaKey
+    ) {
+      setContinuedMetaKey(null)
+    }
+  }
+  const childContinuedAfterFailure =
+    failedMetaKey != null && continuedMetaKey === failedMetaKey
   const ended = useMemo(() => taskEnding(laterReport), [laterReport])
   const status = resolveDelegationStatus({
     binding,
@@ -275,7 +299,7 @@ export function useDelegationCardModel(
     ended,
     childLiveStatus: childLiveEntry?.status ?? null,
     childLiveStatusSeq: childLiveEntry?.seq ?? null,
-    childSawRunning: childLiveEntry?.sawRunning === true,
+    childSawRunning: childContinuedAfterFailure,
   })
   // The report is the only source for a call refused before any delegation
   // started (`assistant_not_found`, the companion's local refusals): no
