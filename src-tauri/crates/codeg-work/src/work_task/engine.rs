@@ -4141,8 +4141,10 @@ impl TaskEngine {
         }
     }
 
-    /// End a generation at its turn's end: let the connection go, then settle
-    /// the row from the stop reason (see [`Self::settle_generation`]).
+    /// End a generation at its turn's end: let the connection go (unless the
+    /// user explicitly stopped a non-merging turn from the conversation UI),
+    /// then settle the row from the stop reason (see
+    /// [`Self::settle_generation`]).
     async fn finish_generation(
         self: &Arc<Self>,
         conn_id: &str,
@@ -4153,7 +4155,17 @@ impl TaskEngine {
         signal: Option<TurnSignal>,
     ) {
         self.retire_connection(conn_id, task_id).await;
-        let _ = self.manager.disconnect(conn_id).await;
+        let is_merging = work_task_service::get_model(&self.db.conn, task_id)
+            .await
+            .ok()
+            .is_some_and(|t| t.status == WorkTaskStatus::Merging && t.run_seq == run_seq);
+        let preserve =
+            !is_merging && self.manager.is_preserved_after_user_cancel(conn_id).await;
+        if preserve {
+            self.manager.set_ask_delegate(conn_id, None).await;
+        } else {
+            let _ = self.manager.disconnect(conn_id).await;
+        }
         self.settle_generation(task_id, run_seq, stop_reason, summary, signal, true)
             .await;
     }
@@ -7977,6 +7989,16 @@ impl TaskEngine {
                 has_conn = true;
             } else {
                 self.retire_connection(&conn_id, task_id).await;
+            }
+        }
+        if !has_conn {
+            let wt_path = get_folder_core(&self.db, wt_id).await.ok().map(|f| f.path);
+            if !self
+                .manager
+                .release_idle_worktree_connections(wt_id, wt_path.as_deref())
+                .await
+            {
+                has_conn = true;
             }
         }
         if has_conn {
@@ -21210,5 +21232,206 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("not running"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn finish_generation_preserves_only_user_cancelled_non_merging_connection() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+
+        // 1. User-cancelled non-merging task: keeps connection alive, clears
+        //    ask_delegate, and broadcasts AskDelegate { delegate: None } so
+        //    connected windows resume notifying on future manual turns.
+        let (engine, _task_id, _rx) = running_task_mid_turn().await;
+        let state = engine.manager.get_state(PARENT_CONN).await.expect("state");
+        state.write().await.ask_delegate = Some(crate::acp::types::AskDelegate {
+            bot_id: 1,
+            questions: true,
+            plans: false,
+        });
+        let mut stream_rx = state.read().await.event_stream().subscribe();
+        engine
+            .manager
+            .cancel_by_user(&engine.db.conn, PARENT_CONN)
+            .await
+            .expect("cancel_by_user");
+        end_live_turn(&engine, 1, "cancelled").await;
+        let state = engine
+            .manager
+            .get_state(PARENT_CONN)
+            .await
+            .expect("user-cancelled task connection stays alive");
+        assert!(state.read().await.ask_delegate.is_none());
+        let mut saw_ask_delegate_cleared = false;
+        while let Ok(env) = stream_rx.try_recv() {
+            if matches!(
+                env.payload,
+                AcpEvent::AskDelegate { delegate: None }
+            ) {
+                saw_ask_delegate_cleared = true;
+                break;
+            }
+        }
+        assert!(
+            saw_ask_delegate_cleared,
+            "AskDelegate {{ delegate: None }} must be broadcast to connected windows"
+        );
+
+        // 2. Un-preserved non-merging task: still disconnects on settlement.
+        let (engine, _task_id, _rx) = running_task_mid_turn().await;
+        end_live_turn(&engine, 1, "cancelled").await;
+        assert!(engine.manager.get_state(PARENT_CONN).await.is_none());
+
+        // 3. Merging task: always disconnects even after cancel_by_user so
+        //    worktree cleanup does not hit a locked directory.
+        let (engine, task_id, _rx) = running_task_mid_turn().await;
+        let mut row = work_task_service::get_model(&engine.db.conn, task_id)
+            .await
+            .expect("row")
+            .into_active_model();
+        row.status = Set(WorkTaskStatus::Merging);
+        row.update(&engine.db.conn).await.expect("merging");
+        engine
+            .manager
+            .cancel_by_user(&engine.db.conn, PARENT_CONN)
+            .await
+            .expect("cancel_by_user");
+        end_live_turn(&engine, 1, "cancelled").await;
+        assert!(engine.manager.get_state(PARENT_CONN).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn remove_worktree_inner_guards_worktree_connections_and_ignores_other_projects() {
+        use crate::db::test_helpers::seed_folder;
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+
+        let (engine, task_id, _rx) = running_task_mid_turn().await;
+        let wt_id = seed_folder(&engine.db, "/tmp/task-wt-clean").await;
+        let other_id = seed_folder(&engine.db, "/tmp/other-project").await;
+        let mut row = work_task_service::get_model(&engine.db.conn, task_id)
+            .await
+            .expect("row")
+            .into_active_model();
+        row.worktree_folder_id = Set(Some(wt_id));
+        row.update(&engine.db.conn).await.expect("worktree");
+
+        {
+            let state = engine.manager.get_state(PARENT_CONN).await.expect("state");
+            let mut s = state.write().await;
+            s.folder_id = Some(wt_id);
+            s.working_dir = Some(std::path::PathBuf::from("/tmp/task-wt-clean"));
+        }
+        engine
+            .manager
+            .cancel_by_user(&engine.db.conn, PARENT_CONN)
+            .await
+            .expect("cancel_by_user");
+        end_live_turn(&engine, 1, "cancelled").await;
+        assert!(engine.manager.get_state(PARENT_CONN).await.is_some());
+
+        let _reused_rx = engine
+            .manager
+            .insert_test_connection_live(
+                "reused-child",
+                AgentType::Codex,
+                Some(std::path::PathBuf::from("/tmp/task-wt-clean")),
+                EventEmitter::Noop,
+            )
+            .await;
+        {
+            let state = engine
+                .manager
+                .get_state("reused-child")
+                .await
+                .expect("state");
+            let mut s = state.write().await;
+            s.folder_id = Some(wt_id);
+            s.status = ConnectionStatus::Prompting;
+            s.turn_in_flight = true;
+        }
+
+        let _other_busy_rx = engine
+            .manager
+            .insert_test_connection_live(
+                "other-busy",
+                AgentType::Codex,
+                Some(std::path::PathBuf::from("/tmp/other-project")),
+                EventEmitter::Noop,
+            )
+            .await;
+        {
+            let state = engine.manager.get_state("other-busy").await.expect("state");
+            let mut s = state.write().await;
+            s.folder_id = Some(other_id);
+            s.status = ConnectionStatus::Prompting;
+            s.turn_in_flight = true;
+        }
+
+        let _other_idle_rx = engine
+            .manager
+            .insert_test_connection_live(
+                "other-idle",
+                AgentType::Codex,
+                Some(std::path::PathBuf::from("/tmp/other-project")),
+                EventEmitter::Noop,
+            )
+            .await;
+        {
+            let state = engine.manager.get_state("other-idle").await.expect("state");
+            let mut s = state.write().await;
+            s.folder_id = Some(other_id);
+            s.preserve_after_user_cancel = true;
+        }
+
+        // Busy reused child in the worktree blocks cleanup atomically; idle
+        // parent and external-project sessions stay alive.
+        assert!(engine.remove_worktree_inner(task_id, None).await);
+        assert!(engine.manager.get_state(PARENT_CONN).await.is_some());
+        assert!(engine.manager.get_state("reused-child").await.is_some());
+        assert!(engine.manager.get_state("other-busy").await.is_some());
+        assert!(engine.manager.get_state("other-idle").await.is_some());
+        let events = work_task_service::list_events(&engine.db.conn, task_id, 50)
+            .await
+            .expect("events");
+        let last_cleanup_err = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "cleanup_failed")
+            .and_then(|e| e.payload.as_ref()?.get("error")?.as_str())
+            .map(str::to_string);
+        assert_eq!(
+            last_cleanup_err.as_deref(),
+            Some("task still has a live agent connection")
+        );
+
+        // Once the worktree's connections are idle, cleanup releases only them
+        // and leaves the other project's busy and idle sessions untouched.
+        {
+            let state = engine
+                .manager
+                .get_state("reused-child")
+                .await
+                .expect("state");
+            let mut s = state.write().await;
+            s.status = ConnectionStatus::Connected;
+            s.turn_in_flight = false;
+        }
+        assert!(engine.remove_worktree_inner(task_id, None).await);
+        assert!(engine.manager.get_state(PARENT_CONN).await.is_none());
+        assert!(engine.manager.get_state("reused-child").await.is_none());
+        assert!(engine.manager.get_state("other-busy").await.is_some());
+        assert!(engine.manager.get_state("other-idle").await.is_some());
+        let events = work_task_service::list_events(&engine.db.conn, task_id, 50)
+            .await
+            .expect("events");
+        let last_cleanup_err = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "cleanup_failed")
+            .and_then(|e| e.payload.as_ref()?.get("error")?.as_str())
+            .map(str::to_string);
+        assert_ne!(
+            last_cleanup_err.as_deref(),
+            Some("task still has a live agent connection")
+        );
     }
 }

@@ -227,6 +227,13 @@ pub trait ConnectionSpawner: Send + Sync {
     /// calling on a connection with nothing in flight is a no-op success.
     async fn cancel(&self, conn_id: &str) -> Result<(), SpawnerError>;
 
+    /// Whether the child connection should be left alive when a delegation
+    /// settles (for example, because the user explicitly stopped the turn from
+    /// the conversation UI). Defaults to `false` (v1 one-shot teardown).
+    async fn should_preserve_connection(&self, _conn_id: &str) -> bool {
+        false
+    }
+
     /// Tear down the child connection. Always called after the broker has
     /// resolved (or failed) the pending call, to enforce v1's one-shot
     /// semantics.
@@ -252,6 +259,9 @@ pub mod mock {
         pub send_results: Mutex<VecDeque<Result<i32, SpawnerError>>>,
         pub cancels: Mutex<Vec<String>>,
         pub disconnects: Mutex<Vec<String>>,
+        /// Connection ids `should_preserve_connection` answers `true` for
+        /// (simulating a user UI Stop on the child connection).
+        pub preserved_connections: Mutex<Vec<String>>,
         pub spawn_args: Mutex<Vec<SpawnCallArgs>>,
         /// Every `send_prompt_linked_for_delegation`, in call order.
         pub send_args: Mutex<Vec<SendCallArgs>>,
@@ -374,6 +384,15 @@ pub mod mock {
         /// `has_live_connection_for_conversation` answers `true` for it.
         pub async fn mark_conversation_live(&self, conversation_id: i32) {
             self.live_conversations.lock().await.push(conversation_id);
+        }
+
+        /// Mark `conn_id` as preserved (simulating a user UI Stop on the child
+        /// connection), so `should_preserve_connection` answers `true` for it.
+        pub async fn mark_connection_preserved(&self, conn_id: impl Into<String>) {
+            self.preserved_connections
+                .lock()
+                .await
+                .push(conn_id.into());
         }
 
         /// Install a one-shot gate that holds the next `spawn` (after it records
@@ -523,6 +542,14 @@ pub mod mock {
         async fn cancel(&self, conn_id: &str) -> Result<(), SpawnerError> {
             self.cancels.lock().await.push(conn_id.to_string());
             Ok(())
+        }
+
+        async fn should_preserve_connection(&self, conn_id: &str) -> bool {
+            self.preserved_connections
+                .lock()
+                .await
+                .iter()
+                .any(|id| id == conn_id)
         }
 
         async fn disconnect(&self, conn_id: &str) -> Result<(), SpawnerError> {
