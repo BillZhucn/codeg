@@ -332,13 +332,6 @@ pub struct TaskEngine {
     /// (`"<child_conn>#p:<id>"`) so [`TaskEngine::forget_delegation_child`] can
     /// drop the whole group when that child goes away.
     awaiting: Arc<Mutex<HashMap<i32, HashSet<String>>>>,
-    /// Task connections kept alive after a user UI cancel in `finish_generation`
-    /// or surviving delegation detachment (e.g. user-cancelled or dedup-reused
-    /// delegation children) (`task_id -> conn_ids`). Retired from `index` so
-    /// manual follow-up turns do not re-settle the task, yet still visible to
-    /// `remove_worktree_inner` so worktree cleanup releases idle connections
-    /// (waiting for process exit) or refuses while active work is running.
-    preserved_conns: Arc<Mutex<HashMap<i32, HashSet<String>>>>,
     /// `child_connection_id -> parent_connection_id` for delegation children of
     /// a task run. A sub-agent's blocking prompts arrive on the CHILD's
     /// connection, which is not in `index` — without this mapping they are
@@ -472,7 +465,6 @@ pub fn build_task_engine(
         data_dir,
         index: Arc::new(Mutex::new(HashMap::new())),
         awaiting: Arc::new(Mutex::new(HashMap::new())),
-        preserved_conns: Arc::new(Mutex::new(HashMap::new())),
         delegation_parents: Arc::new(Mutex::new(HashMap::new())),
         launching: Arc::new(Mutex::new(HashMap::new())),
         launch_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -539,7 +531,6 @@ fn test_engine_full(
         data_dir: std::env::temp_dir(),
         index: Arc::new(Mutex::new(HashMap::new())),
         awaiting: Arc::new(Mutex::new(HashMap::new())),
-        preserved_conns: Arc::new(Mutex::new(HashMap::new())),
         delegation_parents: Arc::new(Mutex::new(HashMap::new())),
         launching: Arc::new(Mutex::new(HashMap::new())),
         launch_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1318,9 +1309,7 @@ impl TaskEngine {
             }
             let _ = self.manager.cancel(&self.db.conn, &conn_id).await;
             self.forget_connection(&conn_id).await;
-            self.forget_preserved_connection(task_id, &conn_id).await;
-            let detached = self.forget_delegation_children_of(&conn_id).await;
-            self.track_preserved_connections(task_id, &detached).await;
+            self.forget_delegation_children_of(&conn_id).await;
             let _ = self.manager.disconnect(&conn_id).await;
         }
         // The outstanding requests are kept by task, not by run: cleared only
@@ -3251,33 +3240,6 @@ impl TaskEngine {
         self.guides.lock().await.remove(conn_id);
     }
 
-    async fn forget_preserved_connection(&self, task_id: i32, conn_id: &str) {
-        let mut map = self.preserved_conns.lock().await;
-        if let Some(set) = map.get_mut(&task_id) {
-            set.remove(conn_id);
-            if set.is_empty() {
-                map.remove(&task_id);
-            }
-        }
-    }
-
-    /// Record any detached connection ids that are still alive (whether
-    /// user-cancelled or dedup-reused from `resume_delegation`) so
-    /// `remove_worktree_inner` still sees them after `delegation_parents`
-    /// drops the parent→child link.
-    async fn track_preserved_connections(&self, task_id: i32, conn_ids: &[String]) {
-        let mut preserved = Vec::new();
-        for conn_id in conn_ids {
-            if self.manager.get_state(conn_id).await.is_some() {
-                preserved.push(conn_id.clone());
-            }
-        }
-        if !preserved.is_empty() {
-            let mut map = self.preserved_conns.lock().await;
-            map.entry(task_id).or_default().extend(preserved);
-        }
-    }
-
     /// Abort a pre-prompt compaction this task's launch is waiting on. Called
     /// by `cancel` BEFORE it takes the task lock, for the same reason
     /// [`Self::kill_setup_child`] is: the launch holds that lock across the
@@ -3723,9 +3685,12 @@ impl TaskEngine {
         // their ids, and a child that is already detached can no longer publish
         // a fresh key (`track_request` resolves a child through
         // `delegation_parents`, and an unmapped one resolves to nothing).
-        let detached = self.forget_delegation_children_of(conn_id).await;
-        self.track_preserved_connections(task_id, &detached).await;
-        let orphaned: Vec<String> = detached.iter().map(|child| format!("{child}#")).collect();
+        let orphaned: Vec<String> = self
+            .forget_delegation_children_of(conn_id)
+            .await
+            .iter()
+            .map(|child| format!("{child}#"))
+            .collect();
 
         // The outstanding-request set is keyed by TASK, not by connection, so
         // clearing it while another generation still owns the row would drop
@@ -3828,7 +3793,6 @@ impl TaskEngine {
         let Some(((task_id, run_seq), _)) = entry else {
             return;
         };
-        self.track_preserved_connections(task_id, &detached).await;
         let prefixes: Vec<String> = detached.iter().map(|c| format!("{c}#")).collect();
         let emptied = {
             let mut awaiting = self.awaiting.lock().await;
@@ -4199,16 +4163,7 @@ impl TaskEngine {
             !is_merging && self.manager.is_preserved_after_user_cancel(conn_id).await;
         if preserve {
             self.manager.set_ask_delegate(conn_id, None).await;
-            if self.manager.get_state(conn_id).await.is_some() {
-                self.preserved_conns
-                    .lock()
-                    .await
-                    .entry(task_id)
-                    .or_default()
-                    .insert(conn_id.to_string());
-            }
         } else {
-            self.forget_preserved_connection(task_id, conn_id).await;
             let _ = self.manager.disconnect(conn_id).await;
         }
         self.settle_generation(task_id, run_seq, stop_reason, summary, signal, true)
@@ -8036,37 +7991,14 @@ impl TaskEngine {
                 self.retire_connection(&conn_id, task_id).await;
             }
         }
-        let wt_path = get_folder_core(&self.db, wt_id).await.ok().map(|f| f.path);
-        let mut preserved: HashSet<String> = {
-            self.preserved_conns
-                .lock()
-                .await
-                .get(&task_id)
-                .cloned()
-                .unwrap_or_default()
-        };
-        preserved.extend(
-            self.manager
-                .live_connections_in_worktree(wt_id, wt_path.as_deref())
-                .await,
-        );
         if !has_conn {
-            for conn_id in preserved {
-                match self
-                    .manager
-                    .release_idle_and_wait(
-                        &conn_id,
-                        chrono::Utc::now() + chrono::Duration::days(1),
-                    )
-                    .await
-                {
-                    Ok(true) | Err(crate::acp::error::AcpError::ConnectionNotFound(_)) => {
-                        self.forget_preserved_connection(task_id, &conn_id).await;
-                    }
-                    Ok(false) | Err(_) => {
-                        has_conn = true;
-                    }
-                }
+            let wt_path = get_folder_core(&self.db, wt_id).await.ok().map(|f| f.path);
+            if !self
+                .manager
+                .release_idle_worktree_connections(wt_id, wt_path.as_deref())
+                .await
+            {
+                has_conn = true;
             }
         }
         if has_conn {
@@ -8130,7 +8062,6 @@ impl TaskEngine {
             &wt.path,
         )
         .await;
-        self.preserved_conns.lock().await.remove(&task_id);
         true
     }
 
@@ -21369,46 +21300,95 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_worktree_inner_guards_busy_preserved_connection_and_releases_idle_one() {
+    async fn remove_worktree_inner_guards_worktree_connections_and_ignores_other_projects() {
+        use crate::db::test_helpers::seed_folder;
         use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
 
         let (engine, task_id, _rx) = running_task_mid_turn().await;
-        let folder_id = work_task_service::get_model(&engine.db.conn, task_id)
-            .await
-            .expect("row")
-            .folder_id;
+        let wt_id = seed_folder(&engine.db, "/tmp/task-wt-clean").await;
+        let other_id = seed_folder(&engine.db, "/tmp/other-project").await;
         let mut row = work_task_service::get_model(&engine.db.conn, task_id)
             .await
             .expect("row")
             .into_active_model();
-        row.worktree_folder_id = Set(Some(folder_id));
+        row.worktree_folder_id = Set(Some(wt_id));
         row.update(&engine.db.conn).await.expect("worktree");
 
+        {
+            let state = engine.manager.get_state(PARENT_CONN).await.expect("state");
+            let mut s = state.write().await;
+            s.folder_id = Some(wt_id);
+            s.working_dir = Some(std::path::PathBuf::from("/tmp/task-wt-clean"));
+        }
         engine
             .manager
             .cancel_by_user(&engine.db.conn, PARENT_CONN)
             .await
             .expect("cancel_by_user");
         end_live_turn(&engine, 1, "cancelled").await;
-
         assert!(engine.manager.get_state(PARENT_CONN).await.is_some());
-        assert!(engine
-            .preserved_conns
-            .lock()
-            .await
-            .get(&task_id)
-            .is_some_and(|set| set.contains(PARENT_CONN)));
 
-        // Busy manual turn on the preserved connection: cleanup refuses and
-        // leaves the connection alive.
+        let _reused_rx = engine
+            .manager
+            .insert_test_connection_live(
+                "reused-child",
+                AgentType::Codex,
+                Some(std::path::PathBuf::from("/tmp/task-wt-clean")),
+                EventEmitter::Noop,
+            )
+            .await;
         {
-            let state = engine.manager.get_state(PARENT_CONN).await.expect("state");
+            let state = engine
+                .manager
+                .get_state("reused-child")
+                .await
+                .expect("state");
             let mut s = state.write().await;
+            s.folder_id = Some(wt_id);
             s.status = ConnectionStatus::Prompting;
             s.turn_in_flight = true;
         }
+
+        let _other_busy_rx = engine
+            .manager
+            .insert_test_connection_live(
+                "other-busy",
+                AgentType::Codex,
+                Some(std::path::PathBuf::from("/tmp/other-project")),
+                EventEmitter::Noop,
+            )
+            .await;
+        {
+            let state = engine.manager.get_state("other-busy").await.expect("state");
+            let mut s = state.write().await;
+            s.folder_id = Some(other_id);
+            s.status = ConnectionStatus::Prompting;
+            s.turn_in_flight = true;
+        }
+
+        let _other_idle_rx = engine
+            .manager
+            .insert_test_connection_live(
+                "other-idle",
+                AgentType::Codex,
+                Some(std::path::PathBuf::from("/tmp/other-project")),
+                EventEmitter::Noop,
+            )
+            .await;
+        {
+            let state = engine.manager.get_state("other-idle").await.expect("state");
+            let mut s = state.write().await;
+            s.folder_id = Some(other_id);
+            s.preserve_after_user_cancel = true;
+        }
+
+        // Busy reused child in the worktree blocks cleanup atomically; idle
+        // parent and external-project sessions stay alive.
         assert!(engine.remove_worktree_inner(task_id, None).await);
         assert!(engine.manager.get_state(PARENT_CONN).await.is_some());
+        assert!(engine.manager.get_state("reused-child").await.is_some());
+        assert!(engine.manager.get_state("other-busy").await.is_some());
+        assert!(engine.manager.get_state("other-idle").await.is_some());
         let events = work_task_service::list_events(&engine.db.conn, task_id, 50)
             .await
             .expect("events");
@@ -21423,212 +21403,23 @@ mod tests {
             Some("task still has a live agent connection")
         );
 
-        // Once idle, cleanup releases the preserved connection and proceeds
-        // past the live-agent guard.
+        // Once the worktree's connections are idle, cleanup releases only them
+        // and leaves the other project's busy and idle sessions untouched.
         {
-            let state = engine.manager.get_state(PARENT_CONN).await.expect("state");
+            let state = engine
+                .manager
+                .get_state("reused-child")
+                .await
+                .expect("state");
             let mut s = state.write().await;
             s.status = ConnectionStatus::Connected;
             s.turn_in_flight = false;
         }
         assert!(engine.remove_worktree_inner(task_id, None).await);
         assert!(engine.manager.get_state(PARENT_CONN).await.is_none());
-        assert!(engine.preserved_conns.lock().await.is_empty());
-        let events = work_task_service::list_events(&engine.db.conn, task_id, 50)
-            .await
-            .expect("events");
-        let last_cleanup_err = events
-            .iter()
-            .rev()
-            .find(|e| e.kind == "cleanup_failed")
-            .and_then(|e| e.payload.as_ref()?.get("error")?.as_str())
-            .map(str::to_string);
-        assert_ne!(
-            last_cleanup_err.as_deref(),
-            Some("task still has a live agent connection")
-        );
-    }
-
-    #[tokio::test]
-    async fn delegation_completed_registers_preserved_child_for_worktree_cleanup() {
-        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
-
-        let (engine, task_id, _rx) = running_task_mid_turn().await;
-        let folder_id = work_task_service::get_model(&engine.db.conn, task_id)
-            .await
-            .expect("row")
-            .folder_id;
-        let mut row = work_task_service::get_model(&engine.db.conn, task_id)
-            .await
-            .expect("row")
-            .into_active_model();
-        row.worktree_folder_id = Set(Some(folder_id));
-        row.update(&engine.db.conn).await.expect("worktree");
-
-        let _child_rx = engine
-            .manager
-            .insert_test_connection_live("child-conn", AgentType::Codex, None, EventEmitter::Noop)
-            .await;
-        engine
-            .on_event(&delegation_started(PARENT_CONN, "child-conn"))
-            .await;
-        engine
-            .manager
-            .cancel_by_user(&engine.db.conn, "child-conn")
-            .await
-            .expect("cancel_by_user");
-        engine
-            .on_event(&delegation_completed(PARENT_CONN, "child-conn"))
-            .await;
-
-        assert!(!engine
-            .delegation_parents
-            .lock()
-            .await
-            .contains_key("child-conn"));
-        assert!(engine
-            .preserved_conns
-            .lock()
-            .await
-            .get(&task_id)
-            .is_some_and(|set| set.contains("child-conn")));
-        assert!(engine.manager.get_state("child-conn").await.is_some());
-
-        // Settle the parent so it leaves `index` and disconnects; the preserved
-        // child must still guard worktree cleanup.
-        end_live_turn(&engine, 1, "end_turn").await;
-
-        {
-            let state = engine.manager.get_state("child-conn").await.expect("state");
-            let mut s = state.write().await;
-            s.status = ConnectionStatus::Prompting;
-            s.turn_in_flight = true;
-        }
-        assert!(engine.remove_worktree_inner(task_id, None).await);
-        assert!(engine.manager.get_state("child-conn").await.is_some());
-        let events = work_task_service::list_events(&engine.db.conn, task_id, 50)
-            .await
-            .expect("events");
-        let last_cleanup_err = events
-            .iter()
-            .rev()
-            .find(|e| e.kind == "cleanup_failed")
-            .and_then(|e| e.payload.as_ref()?.get("error")?.as_str())
-            .map(str::to_string);
-        assert_eq!(
-            last_cleanup_err.as_deref(),
-            Some("task still has a live agent connection")
-        );
-
-        {
-            let state = engine.manager.get_state("child-conn").await.expect("state");
-            let mut s = state.write().await;
-            s.status = ConnectionStatus::Connected;
-            s.turn_in_flight = false;
-        }
-        assert!(engine.remove_worktree_inner(task_id, None).await);
-        assert!(engine.manager.get_state("child-conn").await.is_none());
-        assert!(engine.preserved_conns.lock().await.is_empty());
-        let events = work_task_service::list_events(&engine.db.conn, task_id, 50)
-            .await
-            .expect("events");
-        let last_cleanup_err = events
-            .iter()
-            .rev()
-            .find(|e| e.kind == "cleanup_failed")
-            .and_then(|e| e.payload.as_ref()?.get("error")?.as_str())
-            .map(str::to_string);
-        assert_ne!(
-            last_cleanup_err.as_deref(),
-            Some("task still has a live agent connection")
-        );
-    }
-
-    #[tokio::test]
-    async fn delegation_completed_registers_reused_child_without_user_cancel_for_worktree_cleanup() {
-        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
-
-        let (engine, task_id, _rx) = running_task_mid_turn().await;
-        let folder_id = work_task_service::get_model(&engine.db.conn, task_id)
-            .await
-            .expect("row")
-            .folder_id;
-        let mut row = work_task_service::get_model(&engine.db.conn, task_id)
-            .await
-            .expect("row")
-            .into_active_model();
-        row.worktree_folder_id = Set(Some(folder_id));
-        row.update(&engine.db.conn).await.expect("worktree");
-
-        let _child_rx = engine
-            .manager
-            .insert_test_connection_live(
-                "reused-child",
-                AgentType::Codex,
-                None,
-                EventEmitter::Noop,
-            )
-            .await;
-        engine
-            .on_event(&delegation_started(PARENT_CONN, "reused-child"))
-            .await;
-        engine
-            .on_event(&delegation_completed(PARENT_CONN, "reused-child"))
-            .await;
-
-        assert!(!engine
-            .manager
-            .is_preserved_after_user_cancel("reused-child")
-            .await);
-        assert!(engine
-            .preserved_conns
-            .lock()
-            .await
-            .get(&task_id)
-            .is_some_and(|set| set.contains("reused-child")));
-        assert!(engine.manager.get_state("reused-child").await.is_some());
-
-        end_live_turn(&engine, 1, "end_turn").await;
-
-        {
-            let state = engine
-                .manager
-                .get_state("reused-child")
-                .await
-                .expect("state");
-            let mut s = state.write().await;
-            s.status = ConnectionStatus::Prompting;
-            s.turn_in_flight = true;
-        }
-        assert!(engine.remove_worktree_inner(task_id, None).await);
-        assert!(engine.manager.get_state("reused-child").await.is_some());
-        let events = work_task_service::list_events(&engine.db.conn, task_id, 50)
-            .await
-            .expect("events");
-        let last_cleanup_err = events
-            .iter()
-            .rev()
-            .find(|e| e.kind == "cleanup_failed")
-            .and_then(|e| e.payload.as_ref()?.get("error")?.as_str())
-            .map(str::to_string);
-        assert_eq!(
-            last_cleanup_err.as_deref(),
-            Some("task still has a live agent connection")
-        );
-
-        {
-            let state = engine
-                .manager
-                .get_state("reused-child")
-                .await
-                .expect("state");
-            let mut s = state.write().await;
-            s.status = ConnectionStatus::Connected;
-            s.turn_in_flight = false;
-        }
-        assert!(engine.remove_worktree_inner(task_id, None).await);
         assert!(engine.manager.get_state("reused-child").await.is_none());
-        assert!(engine.preserved_conns.lock().await.is_empty());
+        assert!(engine.manager.get_state("other-busy").await.is_some());
+        assert!(engine.manager.get_state("other-idle").await.is_some());
         let events = work_task_service::list_events(&engine.db.conn, task_id, 50)
             .await
             .expect("events");

@@ -5036,40 +5036,6 @@ impl ConnectionManager {
         state.preserve_after_user_cancel
     }
 
-    /// Connection ids of live sessions bound to `folder_id` or launched inside
-    /// `worktree_path`. Used by `TaskEngine::remove_worktree_inner` alongside
-    /// explicit task-connection tracking so surviving connections (user-cancelled
-    /// sessions, reused delegation children, nested or synthetic-id children, or
-    /// tabs opened inside the worktree) are guarded when busy and released before
-    /// deleting the worktree directory.
-    pub async fn live_connections_in_worktree(
-        &self,
-        folder_id: i32,
-        worktree_path: Option<&str>,
-    ) -> Vec<String> {
-        let entries: Vec<(
-            String,
-            Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
-        )> = {
-            let connections = self.connections.lock().await;
-            connections
-                .iter()
-                .map(|(id, conn)| (id.clone(), Arc::clone(&conn.state)))
-                .collect()
-        };
-        let mut matched = Vec::new();
-        for (id, state_arc) in entries {
-            let s = state_arc.read().await;
-            let in_folder = s.folder_id == Some(folder_id)
-                || s.opened_folder_id == Some(folder_id)
-                || worktree_path.is_some_and(|wt| launch_dir_within(s.working_dir.as_deref(), wt));
-            if in_folder {
-                matched.push(id);
-            }
-        }
-        matched
-    }
-
     /// Stop the running turn so another prompt can follow it straight away
     /// (a work task's guidance, see `work_task::engine::guide`). The same
     /// `Cancel` as [`Self::cancel`], minus its eager `Cancelled` write on the
@@ -5906,39 +5872,102 @@ impl ConnectionManager {
         conn_id: &str,
         deadline: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, AcpError> {
-        self.remove_connection(conn_id, Some(deadline))
-            .await
-            .map(|pid| pid.is_some())
+        self.remove_connection(conn_id, Some(deadline)).await
     }
 
-    /// Like [`Self::release_idle`], and when an idle connection is disconnected,
-    /// waits for its child OS process to exit (escalating to `kill_tree_and_wait`
-    /// after [`DISCONNECT_ALL_GRACE`]). Used before deleting a worktree directory
-    /// so an exiting agent process on Windows does not keep the directory locked.
-    pub async fn release_idle_and_wait(
+    fn finalize_removed_connection(
         &self,
         conn_id: &str,
-        deadline: chrono::DateTime<chrono::Utc>,
-    ) -> Result<bool, AcpError> {
-        let Some(pid_cell) = self.remove_connection(conn_id, Some(deadline)).await? else {
-            return Ok(false);
+        conn: AgentConnection,
+    ) -> Arc<std::sync::atomic::AtomicU32> {
+        tracing::info!(target: "codeg_lib::acp::manager", "[ACP] disconnect connection={}", conn_id);
+        // A dying process may never report its turn's end.
+        crate::agent_turn_files::end_turn(conn_id, false, std::time::SystemTime::now());
+        // What prompt admission kept for this connection alone (plan
+        // §7.3): its pulled notes' payloads, its unbound handles.
+        crate::acp::prompt_admission::forget_connection(conn_id);
+        self.antigravity_permissions.clear_session_rules(conn_id);
+        let pid_cell = Arc::clone(&conn.child_pid);
+        // First: cancel both `handshake` and `shutdown` so connections still
+        // establishing a session OR blocked inside `run_conversation_loop`
+        // wake immediately even when `cmd_tx` is full (32 deep).
+        conn.handshake.cancel();
+        conn.shutdown.cancel();
+        let _ = conn.cmd_tx.try_send(ConnectionCommand::Disconnect);
+        pid_cell
+    }
+
+    /// Atomically disconnect every idle connection bound to `folder_id` or
+    /// launched inside `worktree_path`, waiting for their child OS processes to
+    /// exit before returning `true`.
+    ///
+    /// Returns `false` without disconnecting anything if any matching connection
+    /// is busy (`Prompting`, `turn_in_flight`, or has a `teardown_blocker`).
+    /// Connections outside `folder_id` / `worktree_path` (for example, a
+    /// delegation child launched in another project) are ignored and never
+    /// disconnected or treated as cleanup blockers.
+    pub async fn release_idle_worktree_connections(
+        &self,
+        folder_id: i32,
+        worktree_path: Option<&str>,
+    ) -> bool {
+        let now = chrono::Utc::now();
+        let removed: Vec<(String, AgentConnection)> = {
+            let mut connections = self.connections.lock().await;
+            let mut victims = Vec::new();
+            for (id, conn) in connections.iter() {
+                let state = conn.state.read().await;
+                let in_worktree = state.folder_id == Some(folder_id)
+                    || state.opened_folder_id == Some(folder_id)
+                    || worktree_path
+                        .is_some_and(|wt| launch_dir_within(state.working_dir.as_deref(), wt));
+                if !in_worktree {
+                    continue;
+                }
+                if state.status == ConnectionStatus::Prompting
+                    || state.turn_in_flight
+                    || teardown_blocker(&state, now, |child| connections.contains_key(child))
+                        .is_some()
+                {
+                    return false;
+                }
+                victims.push(id.clone());
+            }
+            let mut out = Vec::with_capacity(victims.len());
+            for id in victims {
+                if let Some(conn) = connections.remove(&id) {
+                    self.park_draining(&conn).await;
+                    out.push((id, conn));
+                }
+            }
+            out
         };
-        if pid_cell.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+
+        let mut pid_cells = Vec::new();
+        for (id, conn) in removed {
+            let pid_cell = self.finalize_removed_connection(&id, conn);
+            if pid_cell.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                pid_cells.push(pid_cell);
+            }
+        }
+        if !pid_cells.is_empty() {
             let _ = tokio::task::spawn_blocking(move || {
-                if !wait_for_reap(&pid_cell, DISCONNECT_ALL_GRACE) {
-                    kill_tree_and_wait(&pid_cell);
+                for pid_cell in pid_cells {
+                    if !wait_for_reap(&pid_cell, DISCONNECT_ALL_GRACE) {
+                        kill_tree_and_wait(&pid_cell);
+                    }
                 }
             })
             .await;
         }
-        Ok(true)
+        true
     }
 
     async fn remove_connection(
         &self,
         conn_id: &str,
         idle_before: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<Option<Arc<std::sync::atomic::AtomicU32>>, AcpError> {
+    ) -> Result<bool, AcpError> {
         let removed = {
             // The map lock is held ACROSS the handoff into `draining`, and
             // readers take it in the same order, so an observer can never see
@@ -5946,7 +5975,7 @@ impl ConnectionManager {
             let mut connections = self.connections.lock().await;
             if let (Some(deadline), Some(conn)) = (idle_before, connections.get(conn_id)) {
                 let Ok(state) = conn.state.try_read() else {
-                    return Ok(None);
+                    return Ok(false);
                 };
                 // Closing an unclaimed tab may still cancel an unused handshake.
                 // A sweep selects connected sessions first and also rechecks
@@ -5959,7 +5988,7 @@ impl ConnectionManager {
                     })
                     .is_some()
                 {
-                    return Ok(None);
+                    return Ok(false);
                 }
             }
             let removed = connections.remove(conn_id);
@@ -5969,21 +5998,8 @@ impl ConnectionManager {
             removed
         };
         if let Some(conn) = removed {
-            tracing::info!(target: "codeg_lib::acp::manager", "[ACP] disconnect connection={}", conn_id);
-            // A dying process may never report its turn's end.
-            crate::agent_turn_files::end_turn(conn_id, false, std::time::SystemTime::now());
-            // What prompt admission kept for this connection alone (plan
-            // §7.3): its pulled notes' payloads, its unbound handles.
-            crate::acp::prompt_admission::forget_connection(conn_id);
-            self.antigravity_permissions.clear_session_rules(conn_id);
-            let pid_cell = Arc::clone(&conn.child_pid);
-            // First: cancel both `handshake` and `shutdown` so connections still
-            // establishing a session OR blocked inside `run_conversation_loop`
-            // wake immediately even when `cmd_tx` is full (32 deep).
-            conn.handshake.cancel();
-            conn.shutdown.cancel();
-            let _ = conn.cmd_tx.try_send(ConnectionCommand::Disconnect);
-            Ok(Some(pid_cell))
+            let _ = self.finalize_removed_connection(conn_id, conn);
+            Ok(true)
         } else {
             Err(AcpError::ConnectionNotFound(conn_id.into()))
         }
@@ -14051,7 +14067,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_connections_in_worktree_matches_folder_and_subdir() {
+    async fn release_idle_worktree_connections_scopes_to_worktree_and_guards_busy() {
         let mgr = ConnectionManager::new();
         insert_fake_connection(&mgr, "c-folder", AgentType::ClaudeCode, None, EventEmitter::Noop)
             .await;
@@ -14070,45 +14086,69 @@ mod tests {
         .await;
         {
             let s = mgr.get_state("c-subdir").await.unwrap();
-            s.write().await.preserve_after_user_cancel = true;
+            let mut st = s.write().await;
+            st.status = ConnectionStatus::Prompting;
+            st.turn_in_flight = true;
         }
 
         insert_fake_connection(
             &mgr,
-            "c-exact",
-            AgentType::Codex,
-            Some(PathBuf::from("/tmp/wt-42")),
-            EventEmitter::Noop,
-        )
-        .await;
-
-        insert_fake_connection(
-            &mgr,
-            "c-sibling",
+            "c-other-busy",
             AgentType::Codex,
             Some(PathBuf::from("/tmp/wt-420")),
             EventEmitter::Noop,
         )
         .await;
         {
-            let s = mgr.get_state("c-sibling").await.unwrap();
+            let s = mgr.get_state("c-other-busy").await.unwrap();
             let mut st = s.write().await;
-            st.preserve_after_user_cancel = true;
             st.folder_id = Some(99);
+            st.status = ConnectionStatus::Prompting;
+            st.turn_in_flight = true;
         }
 
-        let mut ids = mgr
-            .live_connections_in_worktree(42, Some("/tmp/wt-42"))
-            .await;
-        ids.sort();
-        assert_eq!(
-            ids,
-            vec![
-                "c-exact".to_string(),
-                "c-folder".to_string(),
-                "c-subdir".to_string(),
-            ]
+        insert_fake_connection(
+            &mgr,
+            "c-other-idle",
+            AgentType::Codex,
+            Some(PathBuf::from("/tmp/other-proj")),
+            EventEmitter::Noop,
+        )
+        .await;
+        {
+            let s = mgr.get_state("c-other-idle").await.unwrap();
+            let mut st = s.write().await;
+            st.folder_id = Some(99);
+            st.preserve_after_user_cancel = true;
+        }
+
+        // Busy connection in the worktree blocks cleanup atomically without
+        // disconnecting idle siblings in the same worktree or elsewhere.
+        assert!(
+            !mgr.release_idle_worktree_connections(42, Some("/tmp/wt-42"))
+                .await
         );
+        assert!(mgr.get_state("c-folder").await.is_some());
+        assert!(mgr.get_state("c-subdir").await.is_some());
+        assert!(mgr.get_state("c-other-busy").await.is_some());
+        assert!(mgr.get_state("c-other-idle").await.is_some());
+
+        // Once the worktree connection is idle, only the worktree's connections
+        // are released; other projects (busy or idle) remain untouched.
+        {
+            let s = mgr.get_state("c-subdir").await.unwrap();
+            let mut st = s.write().await;
+            st.status = ConnectionStatus::Connected;
+            st.turn_in_flight = false;
+        }
+        assert!(
+            mgr.release_idle_worktree_connections(42, Some("/tmp/wt-42"))
+                .await
+        );
+        assert!(mgr.get_state("c-folder").await.is_none());
+        assert!(mgr.get_state("c-subdir").await.is_none());
+        assert!(mgr.get_state("c-other-busy").await.is_some());
+        assert!(mgr.get_state("c-other-idle").await.is_some());
     }
 
     #[tokio::test]
