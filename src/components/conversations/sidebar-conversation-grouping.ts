@@ -1755,6 +1755,9 @@ export function countConversationTreeRunning(
   childrenLoading: ReadonlySet<number> = EMPTY_EXPANDED
 ): number {
   const own = conv.status === "in_progress" ? 1 : 0
+  if (childrenByParent.size === 0 || !childrenByParent.has(conv.id)) {
+    return own + (conv.running_child_count ?? 0)
+  }
   return (
     own +
     countRunningDescendantsInner(
@@ -1766,30 +1769,72 @@ export function countConversationTreeRunning(
   )
 }
 
-function collectMatchingDescendantIds(
-  rootId: number,
-  targetIds: ReadonlySet<number> | ReadonlyMap<number, unknown>,
+type TargetIdCollection = ReadonlySet<number> | ReadonlyMap<number, unknown>
+
+type MatchingDescendantsCacheEntry = {
+  targetSize: number
+  childrenSize: number
+  parentSize: number
+  index: Map<number, Set<number>>
+}
+
+const EMPTY_MATCH_INDEX: ReadonlyMap<number, ReadonlySet<number>> = new Map()
+const matchingDescendantsCache = new WeakMap<
+  object,
+  WeakMap<object, WeakMap<object, MatchingDescendantsCacheEntry>>
+>()
+
+function buildMatchingDescendantsIndex(
+  targetIds: TargetIdCollection,
   childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>,
   parentByConversationId: ReadonlyMap<number, number>
-): Set<number> {
-  const matched = new Set<number>()
-  const visited = new Set<number>([rootId])
-
-  const walkLoaded = (parentId: number): void => {
-    const kids = childrenByParent.get(parentId)
-    if (!kids) return
-    for (const kid of kids) {
-      if (visited.has(kid.id)) continue
-      visited.add(kid.id)
-      if (targetIds.has(kid.id)) matched.add(kid.id)
-      walkLoaded(kid.id)
+): Map<number, Set<number>> {
+  const loadedParentsByChild =
+    childrenByParent.size > 0 ? new Map<number, number[]>() : null
+  if (loadedParentsByChild) {
+    for (const [parentId, kids] of childrenByParent) {
+      for (const kid of kids) {
+        const list = loadedParentsByChild.get(kid.id)
+        if (list) list.push(parentId)
+        else loadedParentsByChild.set(kid.id, [parentId])
+      }
     }
   }
-  walkLoaded(rootId)
 
-  if (parentByConversationId.size > 0) {
-    for (const candidateId of targetIds.keys()) {
-      if (candidateId === rootId || matched.has(candidateId)) continue
+  const matchedByAncestor = new Map<number, Set<number>>()
+  const addMatch = (ancestorId: number, candidateId: number): void => {
+    if (ancestorId === candidateId) return
+    let set = matchedByAncestor.get(ancestorId)
+    if (!set) {
+      set = new Set<number>()
+      matchedByAncestor.set(ancestorId, set)
+    }
+    set.add(candidateId)
+  }
+
+  const hasParentLinks = parentByConversationId.size > 0
+  for (const candidateId of targetIds.keys()) {
+    if (loadedParentsByChild) {
+      const parents = loadedParentsByChild.get(candidateId)
+      if (parents) {
+        const visited = new Set<number>([candidateId])
+        const stack = parents.slice()
+        while (stack.length > 0) {
+          const ancestorId = stack.pop()!
+          if (visited.has(ancestorId)) continue
+          visited.add(ancestorId)
+          addMatch(ancestorId, candidateId)
+          const grandparents = loadedParentsByChild.get(ancestorId)
+          if (grandparents) {
+            for (const gp of grandparents) {
+              if (!visited.has(gp)) stack.push(gp)
+            }
+          }
+        }
+      }
+    }
+
+    if (hasParentLinks) {
       const chainVisited = new Set<number>([candidateId])
       let cur = parentByConversationId.get(candidateId)
       for (
@@ -1797,10 +1842,7 @@ function collectMatchingDescendantIds(
         depth < MAX_RENDER_DEPTH && cur !== undefined;
         depth++
       ) {
-        if (cur === rootId) {
-          matched.add(candidateId)
-          break
-        }
+        addMatch(cur, candidateId)
         if (chainVisited.has(cur)) break
         chainVisited.add(cur)
         cur = parentByConversationId.get(cur)
@@ -1808,7 +1850,62 @@ function collectMatchingDescendantIds(
     }
   }
 
-  return matched
+  return matchedByAncestor
+}
+
+function getMatchingDescendantsIndex(
+  targetIds: TargetIdCollection,
+  childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>,
+  parentByConversationId: ReadonlyMap<number, number>
+): ReadonlyMap<number, ReadonlySet<number>> {
+  if (targetIds.size === 0) return EMPTY_MATCH_INDEX
+  let byChildren = matchingDescendantsCache.get(targetIds)
+  if (!byChildren) {
+    byChildren = new WeakMap()
+    matchingDescendantsCache.set(targetIds, byChildren)
+  }
+  let byParent = byChildren.get(childrenByParent)
+  if (!byParent) {
+    byParent = new WeakMap()
+    byChildren.set(childrenByParent, byParent)
+  }
+  const cached = byParent.get(parentByConversationId)
+  if (
+    cached &&
+    cached.targetSize === targetIds.size &&
+    cached.childrenSize === childrenByParent.size &&
+    cached.parentSize === parentByConversationId.size
+  ) {
+    return cached.index
+  }
+  const index = buildMatchingDescendantsIndex(
+    targetIds,
+    childrenByParent,
+    parentByConversationId
+  )
+  byParent.set(parentByConversationId, {
+    targetSize: targetIds.size,
+    childrenSize: childrenByParent.size,
+    parentSize: parentByConversationId.size,
+    index,
+  })
+  return index
+}
+
+function collectMatchingDescendantIds(
+  rootId: number,
+  targetIds: TargetIdCollection,
+  childrenByParent: ReadonlyMap<number, readonly DbConversationSummary[]>,
+  parentByConversationId: ReadonlyMap<number, number>
+): ReadonlySet<number> {
+  if (targetIds.size === 0) return EMPTY_EXPANDED
+  return (
+    getMatchingDescendantsIndex(
+      targetIds,
+      childrenByParent,
+      parentByConversationId
+    ).get(rootId) ?? EMPTY_EXPANDED
+  )
 }
 
 function hasMatchingSelectedDescendant(
@@ -1848,8 +1945,9 @@ export function countConversationTreeUnchecked(
     childrenByParent,
     parentByConversationId
   )
-  if (uncheckedIds.has(conv.id)) matched.add(conv.id)
-  return matched.size
+  return (
+    matched.size + (uncheckedIds.has(conv.id) && !matched.has(conv.id) ? 1 : 0)
+  )
 }
 
 export function isConversationTreeUnchecked(
@@ -2003,6 +2101,9 @@ export function hasConversationActiveDescendant(
   parentByConversationId: ReadonlyMap<number, number> = EMPTY_PARENT_BY_ID,
   uncheckedIds: ReadonlySet<number> = EMPTY_EXPANDED
 ): boolean {
+  if (conv.child_count <= 0 && !childrenByParent.has(conv.id)) {
+    return false
+  }
   if (
     attention &&
     attention.size > 0 &&
@@ -2025,6 +2126,9 @@ export function hasConversationActiveDescendant(
     ).size > 0
   ) {
     return true
+  }
+  if (childrenByParent.size === 0 || !childrenByParent.has(conv.id)) {
+    return (conv.running_child_count ?? 0) > 0
   }
   return (
     countRunningDescendantsInner(
@@ -2052,8 +2156,9 @@ export function countConversationTreeAwaiting(
     childrenByParent,
     parentByConversationId
   )
-  if (attention.has(conv.id)) matched.add(conv.id)
-  return matched.size
+  return (
+    matched.size + (attention.has(conv.id) && !matched.has(conv.id) ? 1 : 0)
+  )
 }
 
 export function isConversationTreeAwaiting(

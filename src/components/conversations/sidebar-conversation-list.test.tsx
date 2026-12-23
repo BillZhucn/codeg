@@ -321,6 +321,9 @@ const subsessionSyncCtl = vi.hoisted(() => ({
       ) => void)
     | null,
 }))
+vi.mock("@/lib/transport/web-connection-store", () => ({
+  getWebConnectionSnapshot: () => "connected",
+}))
 vi.mock("@/hooks/use-subsession-sync", () => ({
   useSubsessionSync: (params: {
     setChildrenByParent: (
@@ -3308,6 +3311,129 @@ describe("SidebarConversationList — active sub-session trees", () => {
     expect(
       folderBtn?.querySelector('[title="3 sessions running"]')
     ).not.toBeNull()
+  })
+
+  it("stops infinite automatic retries after failed child loads and allows manual retry", async () => {
+    vi.useFakeTimers({ now: FIXED })
+    const failingRoot = conv(950, 1, {
+      title: "Failing Root",
+      status: "pending_review",
+      child_count: 2,
+      running_child_count: 1,
+    })
+    listChildrenSpy.mockRejectedValue(new Error("temporary 500"))
+    useAppWorkspaceStore.setState({ conversations: [failingRoot] })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent />
+      </NextIntlClientProvider>
+    )
+
+    // Initial attempt fails — must NOT loop synchronously.
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(1)
+
+    // Retry 1 after 1500ms backoff.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_499)
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(2)
+
+    // Retry 2 after 3000ms backoff.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(3)
+
+    // Exhausted: no more automatic retries even far later.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(3)
+
+    // Explicit manual expand clears the failure block and retries once.
+    const expandButtons = screen.getAllByLabelText(
+      enMessages.Folder.conversationCard.expandSubsessions
+    )
+    listChildrenSpy.mockResolvedValueOnce([])
+    fireEvent.click(expandButtons[0])
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(4)
+  })
+
+  it("caps concurrent automatic child loads at 4 and drains queued parents", async () => {
+    const roots = Array.from({ length: 7 }, (_, i) =>
+      conv(1000 + i, 1, {
+        title: `Parent ${i}`,
+        status: "pending_review",
+        child_count: 1,
+        running_child_count: 1,
+      })
+    )
+    let inFlight = 0
+    let peakInFlight = 0
+    const resolvers = new Map<number, () => void>()
+    listChildrenSpy.mockImplementation((parentId: number) => {
+      inFlight += 1
+      peakInFlight = Math.max(peakInFlight, inFlight)
+      return new Promise<DbConversationSummary[]>((resolve) => {
+        resolvers.set(parentId, () => {
+          inFlight -= 1
+          resolve([])
+        })
+      })
+    })
+    useAppWorkspaceStore.setState({ conversations: roots })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent={false} />
+      </NextIntlClientProvider>
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(4)
+    expect(peakInFlight).toBe(4)
+
+    // Finish first wave of 4 -> remaining 3 drain automatically.
+    await act(async () => {
+      for (const resolve of Array.from(resolvers.values())) {
+        resolve()
+      }
+      resolvers.clear()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(7)
+    expect(peakInFlight).toBe(4)
+
+    await act(async () => {
+      for (const resolve of Array.from(resolvers.values())) {
+        resolve()
+      }
+      resolvers.clear()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(inFlight).toBe(0)
   })
 })
 

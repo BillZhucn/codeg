@@ -857,3 +857,60 @@ describe("WebTransport while the device token is exchanged", () => {
     t.destroy()
   })
 })
+
+describe("WebTransport recovery coalescing, body timeout, and jitter", () => {
+  it("coalesces bursts of __lagged__ frames into one leading and one trailing recovery", async () => {
+    const { t, ws } = connectReady()
+    const onReconnect = vi.fn()
+    t.onReconnect(onReconnect)
+
+    ws.onmessage?.({
+      data: JSON.stringify({ channel: "__lagged__", payload: null }),
+    })
+    ws.onmessage?.({
+      data: JSON.stringify({ channel: "__lagged__", payload: null }),
+    })
+    ws.onmessage?.({
+      data: JSON.stringify({ channel: "__lagged__", payload: null }),
+    })
+
+    expect(onReconnect).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(1_999)
+    expect(onReconnect).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(onReconnect).toHaveBeenCalledTimes(2)
+    t.destroy()
+  })
+
+  it("times out if response body reading hangs after headers arrive", async () => {
+    const t = new WebTransport("http://localhost")
+    fetchMock.mockResolvedValue({
+      status: 200,
+      ok: true,
+      headers: new Headers(),
+      text: () => new Promise<string>(() => {}),
+    })
+
+    const pending = t.call("list_all_conversations", {}, { timeoutMs: 500 })
+    const assertion = expect(pending).rejects.toThrow("Request timed out")
+    await vi.advanceTimersByTimeAsync(500)
+    await assertion
+    t.destroy()
+  })
+
+  it("applies bounded downward jitter to reconnect backoff", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0)
+    const { t, ws } = connectReady()
+    fetchMock.mockResolvedValue(ok200())
+
+    ws.drop()
+    await vi.advanceTimersByTimeAsync(799)
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    t.destroy()
+  })
+})
