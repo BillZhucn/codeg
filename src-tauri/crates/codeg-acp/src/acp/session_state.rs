@@ -629,6 +629,15 @@ pub struct SessionState {
     /// admission still waiting for slow extension hooks ends at the stop
     /// instead of after the hooks. Backend-internal; not serialized.
     pub admission_stopped: Arc<tokio::sync::Notify>,
+    /// Set when the user explicitly stops a live turn from the conversation UI
+    /// (`acp_cancel`, or skipping a bridged Antigravity question that cancels
+    /// the turn). Background one-shot engines (`DelegationBroker`,
+    /// `WorkTaskEngine`, `AutomationEngine`) check this before tearing down the
+    /// connection on turn settlement so interrupting a session in an open tab
+    /// keeps the ACP connection alive for follow-up messages. Explicit
+    /// disconnects and `sweep_idle` still govern the connection's lifetime.
+    /// Backend-internal; not serialized.
+    pub preserve_after_user_cancel: bool,
     /// A mode the user picked in a tab's composer that the tab applies at its
     /// next send (legacy-modes picks are deferred to send time), recorded so a
     /// close-and-reopen without sending keeps the pick. Never sent to the
@@ -1178,6 +1187,7 @@ impl SessionState {
             opened_folder_id: None,
             admission_cancels: 0,
             admission_stopped: Arc::new(tokio::sync::Notify::new()),
+            preserve_after_user_cancel: false,
             composer_mode_id: None,
             composer_mode_touched: false,
             selection_finalized: false,

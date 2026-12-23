@@ -942,7 +942,7 @@ impl ConnectionManager {
         if let Some(injection) = self.delegation_injection.get() {
             injection.broker.cancel_children_of_parent(conn_id).await;
         }
-        self.send_cancel(db, conn_id, ConnectionCommand::StopWork)
+        self.send_cancel(db, conn_id, ConnectionCommand::StopWork, false)
             .await
     }
 
@@ -4981,8 +4981,35 @@ impl ConnectionManager {
 
     #[codeg_macros::boxed_async]
     pub async fn cancel(&self, db: &DatabaseConnection, conn_id: &str) -> Result<(), AcpError> {
-        self.send_cancel(db, conn_id, ConnectionCommand::Cancel)
+        self.send_cancel(db, conn_id, ConnectionCommand::Cancel, false)
             .await
+    }
+
+    /// Stop the running turn on behalf of the user in the conversation UI
+    /// (`acp_cancel`, or skipping a bridged Antigravity question). Identical to
+    /// [`Self::cancel`], except it also latches
+    /// `SessionState::preserve_after_user_cancel` before enqueueing `Cancel` so
+    /// background one-shot engines leave the live connection up for follow-up
+    /// messages once the cancelled turn settles.
+    #[codeg_macros::boxed_async]
+    pub async fn cancel_by_user(
+        &self,
+        db: &DatabaseConnection,
+        conn_id: &str,
+    ) -> Result<(), AcpError> {
+        self.send_cancel(db, conn_id, ConnectionCommand::Cancel, true)
+            .await
+    }
+
+    /// Whether the user explicitly cancelled a turn on `conn_id` from the
+    /// conversation UI, signalling one-shot engines to leave the connection
+    /// alive after turn settlement.
+    #[codeg_macros::boxed_async]
+    pub async fn is_preserved_after_user_cancel(&self, conn_id: &str) -> bool {
+        let Some(state_arc) = self.get_state(conn_id).await else {
+            return false;
+        };
+        state_arc.read().await.preserve_after_user_cancel
     }
 
     /// Stop the running turn so another prompt can follow it straight away
@@ -5040,6 +5067,7 @@ impl ConnectionManager {
         db: &DatabaseConnection,
         conn_id: &str,
         command: ConnectionCommand,
+        mark_user_cancel: bool,
     ) -> Result<(), AcpError> {
         let (cmd_tx, state_arc, emitter) = {
             let connections = self.connections.lock().await;
@@ -5058,6 +5086,9 @@ impl ConnectionManager {
             let mut s = state_arc.write().await;
             s.admission_cancels = s.admission_cancels.wrapping_add(1);
             s.admission_stopped.notify_waiters();
+            if mark_user_cancel {
+                s.preserve_after_user_cancel = true;
+            }
         }
         cmd_tx
             .send(command)
@@ -9957,6 +9988,10 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
             .map_err(|e| crate::acp::delegation::spawner::SpawnerError::Cancel(e.to_string()))
     }
 
+    async fn should_preserve_connection(&self, conn_id: &str) -> bool {
+        self.manager.is_preserved_after_user_cancel(conn_id).await
+    }
+
     async fn disconnect(
         &self,
         conn_id: &str,
@@ -10099,7 +10134,7 @@ impl SessionQuestionAccess for ConnectionManagerQuestionLookup {
             );
             return;
         };
-        if let Err(e) = self.manager.cancel(&db, connection_id).await {
+        if let Err(e) = self.manager.cancel_by_user(&db, connection_id).await {
             tracing::warn!(target: "codeg_lib::acp::manager", "[ACP] stopping the turn failed conn={connection_id}: {e}");
         }
     }
@@ -13904,6 +13939,31 @@ mod tests {
             mgr.connections.lock().await.get("stale").is_none(),
             "Idle connection must be removed after sweep"
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_by_user_sets_preserve_flag_and_sweep_idle_still_reaps() {
+        use crate::db::test_helpers;
+        let db = test_helpers::fresh_in_memory_db().await;
+        let mgr = ConnectionManager::new();
+        let _rx_plain = mgr
+            .insert_test_connection_live("c-plain", AgentType::ClaudeCode, None, EventEmitter::Noop)
+            .await;
+        let _rx_user = mgr
+            .insert_test_connection_live("c-user", AgentType::ClaudeCode, None, EventEmitter::Noop)
+            .await;
+
+        mgr.cancel(&db.conn, "c-plain").await.unwrap();
+        assert!(!mgr.is_preserved_after_user_cancel("c-plain").await);
+
+        mgr.cancel_by_user(&db.conn, "c-user").await.unwrap();
+        assert!(mgr.is_preserved_after_user_cancel("c-user").await);
+
+        backdate_last_activity(&mgr, "c-user", 600).await;
+        let n = mgr.sweep_idle(Duration::from_secs(300)).await;
+        assert_eq!(n, 1);
+        assert!(mgr.connections.lock().await.get("c-user").is_none());
+        assert!(mgr.connections.lock().await.contains_key("c-plain"));
     }
 
     #[tokio::test]

@@ -4141,8 +4141,10 @@ impl TaskEngine {
         }
     }
 
-    /// End a generation at its turn's end: let the connection go, then settle
-    /// the row from the stop reason (see [`Self::settle_generation`]).
+    /// End a generation at its turn's end: let the connection go (unless the
+    /// user explicitly stopped a non-merging turn from the conversation UI),
+    /// then settle the row from the stop reason (see
+    /// [`Self::settle_generation`]).
     async fn finish_generation(
         self: &Arc<Self>,
         conn_id: &str,
@@ -4153,7 +4155,19 @@ impl TaskEngine {
         signal: Option<TurnSignal>,
     ) {
         self.retire_connection(conn_id, task_id).await;
-        let _ = self.manager.disconnect(conn_id).await;
+        let is_merging = work_task_service::get_model(&self.db.conn, task_id)
+            .await
+            .ok()
+            .is_some_and(|t| t.status == WorkTaskStatus::Merging && t.run_seq == run_seq);
+        let preserve =
+            !is_merging && self.manager.is_preserved_after_user_cancel(conn_id).await;
+        if preserve {
+            if let Some(state_arc) = self.manager.get_state(conn_id).await {
+                state_arc.write().await.ask_delegate = None;
+            }
+        } else {
+            let _ = self.manager.disconnect(conn_id).await;
+        }
         self.settle_generation(task_id, run_seq, stop_reason, summary, signal, true)
             .await;
     }
@@ -21210,5 +21224,60 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("not running"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn finish_generation_preserves_only_user_cancelled_non_merging_connection() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+
+        // 1. User-cancelled non-merging task: keeps connection alive and clears
+        //    ask_delegate so future manual turns notify the window normally.
+        let (engine, _task_id, _rx) = running_task_mid_turn().await;
+        engine
+            .manager
+            .get_state(PARENT_CONN)
+            .await
+            .expect("state")
+            .write()
+            .await
+            .ask_delegate = Some(crate::acp::types::AskDelegate {
+            bot_id: 1,
+            questions: true,
+            plans: false,
+        });
+        engine
+            .manager
+            .cancel_by_user(&engine.db.conn, PARENT_CONN)
+            .await
+            .expect("cancel_by_user");
+        end_live_turn(&engine, 1, "cancelled").await;
+        let state = engine
+            .manager
+            .get_state(PARENT_CONN)
+            .await
+            .expect("user-cancelled task connection stays alive");
+        assert!(state.read().await.ask_delegate.is_none());
+
+        // 2. Un-preserved non-merging task: still disconnects on settlement.
+        let (engine, _task_id, _rx) = running_task_mid_turn().await;
+        end_live_turn(&engine, 1, "cancelled").await;
+        assert!(engine.manager.get_state(PARENT_CONN).await.is_none());
+
+        // 3. Merging task: always disconnects even after cancel_by_user so
+        //    worktree cleanup does not hit a locked directory.
+        let (engine, task_id, _rx) = running_task_mid_turn().await;
+        let mut row = work_task_service::get_model(&engine.db.conn, task_id)
+            .await
+            .expect("row")
+            .into_active_model();
+        row.status = Set(WorkTaskStatus::Merging);
+        row.update(&engine.db.conn).await.expect("merging");
+        engine
+            .manager
+            .cancel_by_user(&engine.db.conn, PARENT_CONN)
+            .await
+            .expect("cancel_by_user");
+        end_live_turn(&engine, 1, "cancelled").await;
+        assert!(engine.manager.get_state(PARENT_CONN).await.is_none());
     }
 }
