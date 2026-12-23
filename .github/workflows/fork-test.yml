@@ -85,6 +85,7 @@ jobs:
           node --test scripts/with-fork-gh.test.mjs
           node --test scripts/fork-pr-workflow.test.mjs
           node --test scripts/acp-upstream-verify.test.mjs
+          node --test scripts/acp-pr-autopromote.test.mjs
 
       - name: Install frontend dependencies
         if: steps.scope.outputs.run_frontend == 'true'

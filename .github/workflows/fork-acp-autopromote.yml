@@ -1,0 +1,82 @@
+name: Fork ACP Auto-Promote
+
+on:
+  issue_comment:
+    types: [created, edited]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Optional PR number (empty scans open Draft ACP bump PRs)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Inspect eligibility without marking Draft PRs ready"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  checks: read
+  actions: read
+
+concurrency:
+  group: fork-acp-autopromote-${{ github.event.issue.number || inputs.pr_number || 'scan' }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: >-
+      github.repository != 'spacering-net/codeg' &&
+      (
+        github.event_name == 'workflow_dispatch' ||
+        (
+          github.event.issue.pull_request != null &&
+          github.event.issue.state == 'open' &&
+          github.event.comment.user.login == 'chatgpt-codex-connector[bot]'
+        )
+      )
+    name: Promote verified ACP bump PR to Ready
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fork/personal
+          fetch-depth: 1
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Inspect and promote eligible Draft ACP bump PRs
+        shell: bash
+        env:
+          READ_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PROMOTE_TOKEN: ${{ secrets.FORK_ACP_BOT_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          ARGS=()
+          if [[ "${EVENT_NAME}" == "issue_comment" ]]; then
+            ARGS+=(--pr "${ISSUE_NUMBER}")
+          elif [[ -n "${INPUT_PR_NUMBER}" ]]; then
+            ARGS+=(--pr "${INPUT_PR_NUMBER}")
+          else
+            ARGS+=(--scan)
+          fi
+          if [[ "${INPUT_DRY_RUN}" == "true" ]]; then
+            ARGS+=(--dry-run)
+          fi
+          ARGS+=(--summary-out acp-autopromote-summary.md)
+          node scripts/acp-pr-autopromote.mjs "${ARGS[@]}"
+          if [[ -f acp-autopromote-summary.md ]]; then
+            cat acp-autopromote-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi

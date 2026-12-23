@@ -203,12 +203,17 @@ jobs:
 
           git fetch --no-tags origin fork/personal
           if [[ "${USING_PAT}" == "true" ]]; then
-            IDENT_LINE=$(gh api user --jq '"\(.login)\t\(.id)+\(.login)@users.noreply.github.com"')
+            if ! IDENT_LINE=$(gh api user --jq '"\(.login)\t\(.id)+\(.login)@users.noreply.github.com"' 2>/dev/null); then
+              OWNER="${GITHUB_REPOSITORY%%/*}"
+              IDENT_LINE=$(gh api "users/${OWNER}" --jq '"\(.login)\t\(.id)+\(.login)@users.noreply.github.com"')
+            fi
             GIT_NAME="${IDENT_LINE%%$'\t'*}"
             GIT_EMAIL="${IDENT_LINE#*$'\t'}"
           else
             GIT_NAME="github-actions[bot]"
             GIT_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+            echo "::warning::FORK_ACP_BOT_TOKEN is not configured; PRs and @codex review comments authored by github-actions[bot] will not auto-trigger Codex review or fork-acp-autopromote.yml."
+            echo "- ⚠️ 未配置 \`FORK_ACP_BOT_TOKEN\`：本次将退回 \`GITHUB_TOKEN\` 建 PR，\`@codex review\` 与 \`fork-acp-autopromote.yml\` 无法自动触发（请配置单仓最小权限 Fine-grained PAT）。" >> "$GITHUB_STEP_SUMMARY"
           fi
           git config user.name "${GIT_NAME}"
           git config user.email "${GIT_EMAIL}"

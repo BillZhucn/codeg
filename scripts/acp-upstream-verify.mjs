@@ -1070,14 +1070,86 @@ export function buildCodegInitializeParams(agent) {
   throw new Error(`Unsupported agent: ${agent}`)
 }
 
+function isProcessGroupAlive(pid) {
+  if (!pid || typeof pid !== "number") return false
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === "EPERM"
+  }
+}
+
+function signalProcessTree(child, pid, detached, signal) {
+  if (detached && pid) {
+    try {
+      process.kill(-pid, signal)
+      return
+    } catch (err) {
+      if (err?.code === "ESRCH") {
+        return
+      }
+    }
+  }
+  if (process.platform === "win32" && pid) {
+    try {
+      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      })
+    } catch {
+      // Fall through to direct child.kill below.
+    }
+  }
+  try {
+    child.kill(signal)
+  } catch {
+    // Ignore already-exited child.
+  }
+}
+
+async function waitUntilGone(isGone, exitPromise, timeoutMs) {
+  if (isGone()) return true
+  if (timeoutMs <= 0) return isGone()
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (gone) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearInterval(poller)
+      resolve(gone)
+    }
+    const timer = setTimeout(() => finish(isGone()), timeoutMs)
+    const poller = setInterval(() => {
+      if (isGone()) finish(true)
+    }, 50)
+    exitPromise.then(() => {
+      if (isGone()) finish(true)
+    })
+  })
+}
+
 export class AcpStdioClient {
   constructor(
     command,
     args,
-    { cwd, env, sandboxRoot, requestTimeoutMs = 60_000 }
+    {
+      cwd,
+      env,
+      sandboxRoot,
+      requestTimeoutMs = 60_000,
+      gracefulExitMs = 1500,
+      sigtermTimeoutMs = 2000,
+      sigkillTimeoutMs = 2000,
+    }
   ) {
     this.sandboxRoot = sandboxRoot
     this.requestTimeoutMs = requestTimeoutMs
+    this.gracefulExitMs = gracefulExitMs
+    this.sigtermTimeoutMs = sigtermTimeoutMs
+    this.sigkillTimeoutMs = sigkillTimeoutMs
+    this.detached = process.platform !== "win32"
     this.nextId = 1
     this.pending = new Map()
     this.notifications = []
@@ -1091,6 +1163,12 @@ export class AcpStdioClient {
       env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      detached: this.detached,
+    })
+    this.pid = this.child.pid ?? null
+    let resolveExit = null
+    this.exitPromise = new Promise((resolve) => {
+      resolveExit = resolve
     })
     this.child.stdin.on("error", () => {})
 
@@ -1117,9 +1195,11 @@ export class AcpStdioClient {
         entry.reject(reason)
       }
       this.pending.clear()
+      resolveExit()
     })
     this.child.on("close", () => {
       this.closed = true
+      resolveExit()
     })
     this.child.on("error", (err) => {
       this.closed = true
@@ -1129,6 +1209,7 @@ export class AcpStdioClient {
         entry.reject(err)
       }
       this.pending.clear()
+      resolveExit()
     })
   }
 
@@ -1249,39 +1330,28 @@ export class AcpStdioClient {
 
   async close() {
     this.rl.close()
-    if (this.child.stdin.writable) {
+    if (
+      this.child.stdin &&
+      this.child.stdin.writable &&
+      !this.child.stdin.destroyed
+    ) {
       this.child.stdin.end()
     }
-    if (this.closed || !this.child.pid) return
-    await new Promise((resolve) => {
-      let settled = false
-      const finish = () => {
-        if (settled) return
-        settled = true
-        clearTimeout(killTimer)
-        clearTimeout(giveUpTimer)
-        this.closed = true
-        resolve()
-      }
-      const killTimer = setTimeout(() => {
-        if (!this.closed) {
-          try {
-            this.child.kill("SIGKILL")
-          } catch {
-            finish()
-          }
-        }
-      }, 2000)
-      const giveUpTimer = setTimeout(finish, 4000)
-      this.child.once("exit", finish)
-      this.child.once("close", finish)
-      this.child.once("error", finish)
-      try {
-        this.child.kill("SIGTERM")
-      } catch {
-        finish()
-      }
-    })
+    const isGone = () =>
+      this.closed &&
+      (!this.detached || !this.pid || !isProcessGroupAlive(this.pid))
+    if (isGone()) return
+
+    if (await waitUntilGone(isGone, this.exitPromise, this.gracefulExitMs)) {
+      return
+    }
+    signalProcessTree(this.child, this.pid, this.detached, "SIGTERM")
+    if (await waitUntilGone(isGone, this.exitPromise, this.sigtermTimeoutMs)) {
+      return
+    }
+    signalProcessTree(this.child, this.pid, this.detached, "SIGKILL")
+    await waitUntilGone(isGone, this.exitPromise, this.sigkillTimeoutMs)
+    this.closed = true
   }
 }
 
