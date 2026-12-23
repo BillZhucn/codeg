@@ -23,10 +23,6 @@ import {
   SessionViewerHostContext,
   type SessionViewerRequest,
 } from "@/components/message/session-viewer-host-context"
-import type {
-  DelegationCardModel,
-  DelegationCardSource,
-} from "@/hooks/use-delegation-card-model"
 import {
   MessageNavList,
   SubAgentItemRow,
@@ -34,9 +30,8 @@ import {
 } from "./conversation-message-nav"
 import type { SessionSubAgentItem } from "@/lib/session-subagents"
 
-const { openFileTarget, models } = vi.hoisted(() => ({
+const { openFileTarget } = vi.hoisted(() => ({
   openFileTarget: vi.fn(async () => {}),
-  models: new Map<string, Partial<DelegationCardModel>>(),
 }))
 
 vi.mock("@/hooks/use-open-file-target", () => ({
@@ -44,22 +39,6 @@ vi.mock("@/hooks/use-open-file-target", () => ({
 }))
 vi.mock("@/contexts/active-folder-context", () => ({
   useActiveFolder: () => ({ activeFolder: { path: "/repo" } }),
-}))
-// What a sub-agent card shows comes from the model the transcript's delegation
-// card resolves too; here it is just set per call id.
-vi.mock("@/hooks/use-delegation-card-model", () => ({
-  useDelegationCardModel: (source: DelegationCardSource) => ({
-    agentType: "codex",
-    identity: { agentType: "codex", assistantId: null, assistantName: null },
-    task: null,
-    taskId: null,
-    status: "ok",
-    errorCode: undefined,
-    childConversationId: null,
-    childConnectionId: null,
-    hasModel: true,
-    ...models.get(source.parentToolUseId),
-  }),
 }))
 // jsdom lays nothing out: the virtualizer renders every row, each 33px tall
 // as far as the list can tell.
@@ -101,8 +80,23 @@ const EDIT_DIFF =
   "--- a/src/b.ts\n+++ b/src/b.ts\n@@ -3,2 +3,2 @@\n context\n-old line\n+new line"
 const DELETION_DIFF = "*** Delete File: old.ts\n-a\n-b\n-c\n-d"
 
-function source(id: string, over: Partial<DelegationCardSource> = {}) {
-  return { parentToolUseId: id, input: null, ...over }
+function source(
+  id: string,
+  over: Partial<Extract<SessionSubAgentItem, { kind: "agentSession" }>> = {}
+): SessionSubAgentItem {
+  return {
+    kind: "agentSession",
+    key: `${id}:session:019f07aa-f57b-72a1-9980-4e3a2c11bb44`,
+    parentToolUseId: id,
+    agentType: "codex",
+    sessionId: "019f07aa-f57b-72a1-9980-4e3a2c11bb44",
+    subagentType: null,
+    description: null,
+    prompt: null,
+    status: "completed",
+    live: false,
+    ...over,
+  }
 }
 
 const entries: MessageNavEntry[] = [
@@ -239,7 +233,6 @@ function fileBox(name: string): HTMLElement {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  models.clear()
   opened.length = 0
   localStorage.clear()
 })
@@ -907,31 +900,40 @@ describe("MessageNavList", () => {
       )
     }
 
-    it("opens a sub-agent's conversation from its card", () => {
-      models.set("tu-1", {
-        task: "Investigate the flaky test",
-        childConversationId: 9,
+    it("opens a native sub-agent's session from its card", () => {
+      const item = source("tu-1", {
+        description: "Investigate the flaky test",
+        prompt: "Check CI logs",
         status: "running",
+        live: true,
       })
-      renderSubAgents([entries[1].subAgents[0]])
+      renderSubAgents([item])
       const agent = screen.getByTestId("nav-sub-agent")
-      expect(agent).toHaveTextContent("Codex")
       expect(agent).toHaveTextContent("Investigate the flaky test")
+      expect(agent).toHaveTextContent("Check CI logs")
       expect(agent).toHaveTextContent("running")
       expect(agent).toHaveAttribute("title", "Open conversation")
       fireEvent.click(agent)
       expect(opened).toEqual([
-        { kind: "delegation", source: entries[1].subAgents[0] },
+        {
+          kind: "agentSession",
+          sessionId: "019f07aa-f57b-72a1-9980-4e3a2c11bb44",
+          agentType: "codex",
+          subagentType: null,
+          description: "Investigate the flaky test",
+          live: true,
+        },
       ])
     })
 
-    it("draws a sub-agent as the transcript's activity draws a delegation", () => {
-      models.set("tu-1", {
-        task: "Investigate the flaky test",
-        childConversationId: 9,
-        status: "running",
-      })
-      renderSubAgents([entries[1].subAgents[0]])
+    it("draws a native sub-agent with a status ring and arrow", () => {
+      renderSubAgents([
+        source("tu-1", {
+          description: "Investigate the flaky test",
+          status: "running",
+          live: true,
+        }),
+      ])
       const agent = screen.getByTestId("nav-sub-agent")
       expect(agent).not.toHaveClass("border")
       const ring = agent.querySelector("[role=img]")!
@@ -940,34 +942,40 @@ describe("MessageNavList", () => {
       expect(agent.querySelector(".lucide-arrow-up-right")).not.toBeNull()
     })
 
-    it("only reports a sub-agent with no conversation to open", () => {
-      models.set("tu-1", { childConversationId: null })
-      renderSubAgents([entries[1].subAgents[0]])
+    it("only reports an outlined inline sub-agent with no part or reveal handler", () => {
+      renderSubAgents([
+        {
+          kind: "inlineAgent",
+          key: "inline-1",
+          parentToolUseId: "inline-1",
+          agentType: "claude_code",
+          subagentType: "Explore",
+          description: "Old turn",
+          prompt: null,
+          status: "completed",
+          part: null,
+        },
+      ])
       const agent = screen.getByTestId("nav-sub-agent")
       expect(agent.tagName).not.toBe("BUTTON")
       expect(agent.querySelector(".lucide-arrow-up-right")).toBeNull()
     })
 
     it("only reports a sub-agent when there is no viewer to open it in", () => {
-      models.set("tu-1", { childConversationId: 9 })
-      renderSubAgents([entries[1].subAgents[0]], false)
+      renderSubAgents([source("tu-1", { description: "Run" })], false)
       expect(screen.getByTestId("nav-sub-agent").tagName).not.toBe("BUTTON")
     })
 
-    it("words a failed sub-agent, and marks one brought back", () => {
-      models.set("tu-1", { status: "err", errorCode: "timeout" })
-      models.set("tu-r", { status: "running" })
-      renderSubAgents([source("tu-1"), source("tu-r", { taskIdHint: "t-1" })])
-      const [failed, resumed] = screen.getAllByTestId("nav-sub-agent")
-      expect(failed).toHaveTextContent("timeout")
-      expect(within(failed).getByText("timeout")).toHaveClass(
-        "text-tone-danger"
-      )
+    it("words a failed and cancelled native sub-agent", () => {
+      renderSubAgents([
+        source("tu-1", { status: "failed" }),
+        source("tu-r", { status: "cancelled" }),
+      ])
+      const [failed, cancelled] = screen.getAllByTestId("nav-sub-agent")
       expect(
         failed.querySelector("[role=img] > .border-tone-danger")
       ).not.toBeNull()
-      expect(within(failed).queryByTitle("Resumed")).not.toBeInTheDocument()
-      expect(within(resumed).getByTitle("Resumed")).toBeInTheDocument()
+      expect(cancelled).toHaveTextContent("interrupted")
     })
 
     it("falls back when native agent description is blank or whitespace", () => {
@@ -1082,7 +1090,6 @@ describe("MessageNavList", () => {
     })
 
     it("fills nothing with an opaque colour a background image would not show through", async () => {
-      models.set("tu-1", { childConversationId: 9 })
       const area = scrollArea(60)
       renderList({ currentTurnId: "u1" }, { scrollElement: area })
       await screen.findByRole("button", {

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import type { MessageNavEntry } from "@/components/message/conversation-message-nav"
-import type { DelegationCardSource } from "@/hooks/use-delegation-card-model"
+import type { SessionSubAgentItem } from "@/lib/session-subagents"
 import {
   demandTranscriptNav,
   mergeTranscriptInsights,
@@ -38,15 +38,18 @@ function navEntry(
 
 function source(
   parentToolUseId: string,
-  over: Partial<DelegationCardSource> = {}
-): DelegationCardSource {
+  over: Partial<Extract<SessionSubAgentItem, { kind: "inlineAgent" }>> = {}
+): SessionSubAgentItem {
   return {
+    kind: "inlineAgent",
+    key: `${parentToolUseId}:inline`,
     parentToolUseId,
-    input: '{"agent_type":"codex","task":"t"}',
-    output: null,
-    errorText: null,
-    state: "input-available",
-    meta: null,
+    agentType: "claude_code",
+    subagentType: "Explore",
+    description: "t",
+    prompt: null,
+    status: "running",
+    part: null,
     ...over,
   }
 }
@@ -233,21 +236,16 @@ describe("mergeTranscriptInsights", () => {
   })
 
   it("treats a sub-agent with equal fields in a new object as unchanged", () => {
-    const meta = () => ({ "codeg.delegation": { a: 1 } })
     const prev = insights({
       nav: {
-        entries: [
-          navEntry("u1", { subAgents: [source("tu-1", { meta: meta() })] }),
-        ],
+        entries: [navEntry("u1", { subAgents: [source("tu-1")] })],
       },
     })
     const next = mergeTranscriptInsights(
       prev,
       insights({
         nav: {
-          entries: [
-            navEntry("u1", { subAgents: [source("tu-1", { meta: meta() })] }),
-          ],
+          entries: [navEntry("u1", { subAgents: [source("tu-1")] })],
         },
       })
     )
@@ -262,25 +260,22 @@ describe("mergeTranscriptInsights", () => {
       deletions: 0,
       diff: "+a",
     }
-    const entry = (state: DelegationCardSource["state"]) =>
+    const entry = (status: "running" | "completed") =>
       navEntry("u1", {
         files: [{ ...file }],
-        subAgents: [source("tu-1"), source("tu-2", { state })],
+        subAgents: [source("tu-1"), source("tu-2", { status })],
         hasChanges: true,
       })
-    const prev = insights({ nav: { entries: [entry("input-available")] } })
+    const prev = insights({ nav: { entries: [entry("running")] } })
     const next = mergeTranscriptInsights(
       prev,
-      insights({ nav: { entries: [entry("output-available")] } })
+      insights({ nav: { entries: [entry("completed")] } })
     )
     const [before] = prev.nav.entries
     const [after] = next.nav.entries
     expect(after).not.toBe(before)
     const secondSubAgent = after.subAgents[1]
-    if (!secondSubAgent || "kind" in secondSubAgent) {
-      throw new Error("Expected delegation subagent card source")
-    }
-    expect(secondSubAgent.state).toBe("output-available")
+    expect(secondSubAgent?.status).toBe("completed")
     // The rows that didn't change keep their objects, and their render.
     expect(after.subAgents[0]).toBe(before.subAgents[0])
     expect(after.files).toBe(before.files)

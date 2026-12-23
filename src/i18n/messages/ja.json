@@ -2684,6 +2684,10 @@
       "untitled": "確認",
       "drawerDescription": "この会話のメッセージをパーソナルエージェントが確認した過程"
     },
+    "delegatedConversations": {
+      "title": "委任セッション",
+      "untitled": "委任セッション"
+    },
     "conversationCard": {
       "untitledConversation": "無題の会話",
       "newConversation": "新しい会話",

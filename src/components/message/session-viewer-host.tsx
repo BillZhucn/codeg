@@ -51,7 +51,6 @@ import {
   type DelegationCardSource,
 } from "@/hooks/use-delegation-card-model"
 import type { AdaptedToolCallPart } from "@/lib/adapters/ai-elements-adapter"
-import { isDelegationSubAgent } from "@/lib/session-subagents"
 import { useConversationRuntimeStore } from "@/stores/conversation-runtime-store"
 import { useTranscriptInsightsStore } from "@/stores/transcript-insights-store"
 
@@ -257,7 +256,6 @@ function InlineAgentViewer({
       if (insights.subAgents) {
         for (const item of insights.subAgents) {
           if (
-            !isDelegationSubAgent(item) &&
             item.kind === "inlineAgent" &&
             item.parentToolUseId === toolCallId &&
             item.part != null
@@ -269,7 +267,6 @@ function InlineAgentViewer({
       for (const entry of insights.nav.entries) {
         for (const item of entry.subAgents) {
           if (
-            !isDelegationSubAgent(item) &&
             item.kind === "inlineAgent" &&
             item.parentToolUseId === toolCallId &&
             item.part != null
@@ -425,7 +422,6 @@ function AgentSessionViewer({
       if (insights.subAgents) {
         for (const item of insights.subAgents) {
           if (
-            !isDelegationSubAgent(item) &&
             item.kind === "agentSession" &&
             item.sessionId === request.sessionId
           ) {
@@ -436,7 +432,6 @@ function AgentSessionViewer({
       for (const entry of insights.nav.entries) {
         for (const item of entry.subAgents) {
           if (
-            !isDelegationSubAgent(item) &&
             item.kind === "agentSession" &&
             item.sessionId === request.sessionId
           ) {

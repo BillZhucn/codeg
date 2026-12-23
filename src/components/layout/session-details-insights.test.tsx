@@ -68,16 +68,18 @@ vi.mock("@/components/agent-icon", () => ({
 }))
 const {
   mockAsks,
-  mockChildSubAgents,
   mockDetach,
+  mockDetachDelegate,
+  mockOpenConversationSummary,
   mockUseSwarmBoard,
   mockUseTeamworkBoard,
 } = vi.hoisted(() => ({
   mockAsks: vi.fn<(parentId: number | null, kind: string) => unknown>(
     () => null
   ),
-  mockChildSubAgents: vi.fn<(parentId: number | null) => unknown>(() => null),
   mockDetach: vi.fn(),
+  mockDetachDelegate: vi.fn(),
+  mockOpenConversationSummary: vi.fn(async () => {}),
   mockUseSwarmBoard: vi.fn<
     (opts: unknown) => {
       board: AntigravitySwarmBoard | null
@@ -119,12 +121,16 @@ vi.mock("@/hooks/use-ask-conversations", () => ({
   useLinkedConversations: (parentId: number | null, kind: string) =>
     mockAsks(parentId, kind),
 }))
-vi.mock("@/hooks/use-child-subagent-conversations", () => ({
-  useChildSubAgentConversations: (parentId: number | null) =>
-    mockChildSubAgents(parentId),
+vi.mock("@/hooks/use-open-conversation-tab", () => ({
+  useOpenConversationTab: () => ({
+    canOpenTab: true,
+    openConversationSummary: mockOpenConversationSummary,
+    openConversationById: vi.fn(async () => true),
+  }),
 }))
 vi.mock("@/components/conversations/use-detach-ask-conversation", () => ({
   useDetachAskConversation: () => mockDetach,
+  useDetachDelegatedConversation: () => mockDetachDelegate,
 }))
 // The real composer probes its agent and mounts the whole message input; the
 // stub shows what it is handed and sends a fixed draft.
@@ -239,9 +245,9 @@ beforeEach(() => {
   localStorage.clear()
   mockAsks.mockReset()
   mockAsks.mockReturnValue(null)
-  mockChildSubAgents.mockReset()
-  mockChildSubAgents.mockReturnValue(null)
   mockDetach.mockReset()
+  mockDetachDelegate.mockReset()
+  mockOpenConversationSummary.mockReset()
   mockUseSwarmBoard.mockReset()
   mockUseSwarmBoard.mockReturnValue({
     board: null,
@@ -983,50 +989,28 @@ describe("SessionDetailsInsights", () => {
   describe("sub-agents", () => {
     const PARENT = 159
     const WF_UUID_1 = "fe58ede7-3446-417b-af22-8a80919b2797"
-    const WF_UUID_2 = "d39954c4-76ef-46a6-9a3f-7151db8b9158"
 
-    it("combines transcript sub-agents and deduplicated DB child conversations", () => {
-      mockChildSubAgents.mockImplementation((id) =>
-        id === PARENT
-          ? ([
-              {
-                id: 160,
-                folder_id: 1,
-                title: "Translate day0_intro",
-                title_locked: true,
-                agent_type: "antigravity",
-                status: "completed",
-                kind: "regular",
-                model: null,
-                git_branch: null,
-                external_id: WF_UUID_1,
-                message_count: 2,
-                child_count: 0,
-                created_at: "2026-12-12T00:00:00.000Z",
-                updated_at: "2026-12-12T00:00:00.000Z",
-                pinned_at: null,
-                parent_id: PARENT,
-              },
-              {
-                id: 161,
-                folder_id: 1,
-                title: "Legacy re-parented worker",
-                title_locked: true,
-                agent_type: "antigravity",
-                status: "completed",
-                kind: "regular",
-                model: null,
-                git_branch: null,
-                external_id: WF_UUID_2,
-                message_count: 2,
-                child_count: 0,
-                created_at: "2026-12-12T00:01:00.000Z",
-                updated_at: "2026-12-12T00:01:00.000Z",
-                pinned_at: null,
-                parent_id: PARENT,
-              },
-            ] as unknown as DbConversationSummary[])
-          : null
+    it("renders strictly native ACP transcript sub-agents and excludes delegated DB sessions", () => {
+      const delegatedRow: DbConversationSummary = {
+        id: 370,
+        folder_id: 1,
+        title: "Codex upstream analysis",
+        title_locked: true,
+        agent_type: "codex",
+        status: "pending_review",
+        kind: "delegate",
+        model: null,
+        git_branch: null,
+        external_id: null,
+        message_count: 10,
+        child_count: 0,
+        created_at: "2026-12-12T00:00:00.000Z",
+        updated_at: "2026-12-12T00:00:00.000Z",
+        pinned_at: null,
+        parent_id: PARENT,
+      }
+      mockAsks.mockImplementation((id, kind) =>
+        id === PARENT && kind === "delegate" ? [delegatedRow] : null
       )
 
       act(() =>
@@ -1070,11 +1054,27 @@ describe("SessionDetailsInsights", () => {
         </NextIntlClientProvider>
       )
 
-      const header = screen.getByRole("button", { name: /Sub-agents/ })
-      expect(header).toHaveTextContent("3 sub-agents")
+      const subHeader = screen.getByRole("button", { name: /Sub-agents/ })
+      expect(subHeader).toHaveTextContent("2 sub-agents")
       expect(screen.getByText("self: Translate day0_intro")).toBeInTheDocument()
       expect(screen.getByText("Explore: Scan codebase")).toBeInTheDocument()
-      expect(screen.getByText("Legacy re-parented worker")).toBeInTheDocument()
+      expect(screen.queryByTestId("session-sub-agent-child")).toBeNull()
+
+      const delegatedHeader = screen.getByRole("button", {
+        name: /Delegated sessions/,
+      })
+      expect(delegatedHeader).toHaveTextContent("1 conversation")
+      fireEvent.click(screen.getByText("Codex upstream analysis"))
+      expect(mockOpenConversationSummary).toHaveBeenCalledWith(delegatedRow)
+
+      const row = screen.getByText("Codex upstream analysis").closest("li")!
+      fireEvent.click(
+        within(row).getByRole("button", {
+          name: "Convert to normal conversation",
+        })
+      )
+      fireEvent.click(screen.getByRole("button", { name: "Convert" }))
+      expect(mockDetachDelegate).toHaveBeenCalledWith(370)
     })
 
     it("reveals the owning user turn of an outlined inline sub-agent even when message navigation is collapsed", () => {
@@ -1106,12 +1106,11 @@ describe("SessionDetailsInsights", () => {
     })
   })
 
-  describe("Antigravity swarm section & DB child fallbacks", () => {
+  describe("Antigravity swarm section", () => {
     const SESSION = "f0ce739e-0ea2-4490-954c-d9787729a57e"
     const WORKER_UUID = "22222222-2222-2222-2222-222222222222"
-    const OTHER_UUID = "44444444-4444-4444-4444-444444444444"
 
-    it("renders swarm members, deduplicates worker DB children, and opens board & member viewers", () => {
+    it("renders swarm members and opens board & member viewers", () => {
       const openViewer = vi.fn()
       const board: AntigravitySwarmBoard = {
         swarm_id: "sw-1",
@@ -1166,44 +1165,6 @@ describe("SessionDetailsInsights", () => {
         error: null,
         refresh: vi.fn(async () => {}),
       })
-      mockChildSubAgents.mockReturnValue([
-        {
-          id: 901,
-          folder_id: 1,
-          title: "Duplicate swarm worker",
-          title_locked: false,
-          agent_type: "antigravity",
-          status: "completed",
-          kind: "regular",
-          model: null,
-          git_branch: null,
-          external_id: WORKER_UUID,
-          message_count: 1,
-          child_count: 0,
-          created_at: "2026-12-13T00:00:00Z",
-          updated_at: "2026-12-13T00:00:00Z",
-          pinned_at: null,
-          parent_id: 200,
-        },
-        {
-          id: 902,
-          folder_id: 1,
-          title: "",
-          title_locked: false,
-          agent_type: "antigravity",
-          status: "completed",
-          kind: "regular",
-          model: null,
-          git_branch: null,
-          external_id: OTHER_UUID,
-          message_count: 1,
-          child_count: 0,
-          created_at: "2026-12-13T00:01:00Z",
-          updated_at: "2026-12-13T00:01:00Z",
-          pinned_at: null,
-          parent_id: 200,
-        },
-      ] as unknown as DbConversationSummary[])
 
       render(
         <NextIntlClientProvider locale="en" messages={enMessages}>
@@ -1221,10 +1182,6 @@ describe("SessionDetailsInsights", () => {
 
       expect(screen.getByText("Code Audit Swarm")).toBeInTheDocument()
       expect(screen.getByText("2/2 active")).toBeInTheDocument()
-      expect(
-        screen.queryByText("Duplicate swarm worker")
-      ).not.toBeInTheDocument()
-      expect(screen.getByText("#44444444")).toBeInTheDocument()
 
       fireEvent.click(screen.getByTestId("swarm-open-board"))
       expect(openViewer).toHaveBeenCalledWith({

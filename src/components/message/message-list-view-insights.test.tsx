@@ -123,18 +123,21 @@ function turn(
   return { id, role, blocks, timestamp: at(n) }
 }
 
-function delegateCall(id: string, taskId: string): ContentBlock[] {
+function nativeAgentCall(id: string): ContentBlock[] {
   return [
     {
       type: "tool_use",
       tool_use_id: id,
-      tool_name: "mcp__codeg-mcp__delegate_to_agent",
-      input_preview: JSON.stringify({ agent_type: "codex", task: "dig" }),
+      tool_name: "Agent",
+      input_preview: JSON.stringify({
+        subagent_type: "Explore",
+        description: "dig",
+      }),
     },
     {
       type: "tool_result",
       tool_use_id: id,
-      output_preview: JSON.stringify({ task_id: taskId, status: "running" }),
+      output_preview: "Done",
       is_error: false,
     },
   ]
@@ -142,7 +145,7 @@ function delegateCall(id: string, taskId: string): ContentBlock[] {
 
 const TURNS: MessageTurn[] = [
   turn("u1", "user", [{ type: "text", text: "first message" }], 1),
-  turn("a1", "assistant", delegateCall("tu-1", "task-1"), 2),
+  turn("a1", "assistant", nativeAgentCall("tu-1"), 2),
   turn("u2", "user", [{ type: "text", text: "second message" }], 3),
   turn(
     "a2",
@@ -159,7 +162,7 @@ const TURNS: MessageTurn[] = [
           ],
         }),
       },
-      ...delegateCall("tu-2", "task-2"),
+      ...nativeAgentCall("tu-2"),
     ],
     4
   ),

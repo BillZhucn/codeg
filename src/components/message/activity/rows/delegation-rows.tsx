@@ -20,6 +20,7 @@ import {
   type DelegationCardModel,
   type DelegationCardSource,
 } from "@/hooks/use-delegation-card-model"
+import { useOpenConversationTab } from "@/hooks/use-open-conversation-tab"
 import { useTruncation } from "@/hooks/use-truncation"
 import { previewLine } from "@/lib/activity/format"
 import type { ActivityStep, StepStatus } from "@/lib/activity/types"
@@ -193,6 +194,7 @@ function DelegationStepRow({
   const statusText = useStatusText()
   const { pinnedOnly } = useActivityRender()
   const viewerHost = useSessionViewerHost()
+  const { canOpenTab, openConversationById } = useOpenConversationTab()
   const [dialogOpen, setDialogOpen] = useState(false)
   const status = delegationStepStatus(model.status)
   const working = status === "running" || status === "awaiting"
@@ -222,10 +224,14 @@ function DelegationStepRow({
   const summary = result ?? current ?? null
   const openSession =
     model.childConversationId != null
-      ? () =>
-          viewerHost
-            ? viewerHost.open({ kind: "delegation", source })
-            : setDialogOpen(true)
+      ? () => {
+          if (canOpenTab) {
+            void openConversationById(model.childConversationId!)
+            return
+          }
+          if (viewerHost) viewerHost.open({ kind: "delegation", source })
+          else setDialogOpen(true)
+        }
       : null
   const resumedWord = tDelegation("resumed")
 

@@ -27,7 +27,6 @@ import {
   FileTextIcon,
   Loader2,
   Maximize2,
-  RotateCcw,
   RotateCw,
 } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
@@ -38,21 +37,9 @@ import { CompactDiff } from "@/components/diff/compact-diff"
 import { ViewModeToggle } from "@/components/diff/unified-diff-preview"
 import { RailIcon } from "@/components/message/activity/rail-icon"
 import { StatusFigure } from "@/components/message/activity/step-visuals"
-import {
-  DelegationIdentityGlyph,
-  DelegationIdentityName,
-} from "@/components/message/delegation-identity"
-import {
-  DelegationStatusWord,
-  delegationStepStatus,
-} from "@/components/message/delegation-status-badge"
 import { MessageNavScrollContext } from "@/components/message/message-nav-scroll-context"
 import { useSessionViewerHost } from "@/components/message/session-viewer-host-context"
 import { useActiveFolder } from "@/contexts/active-folder-context"
-import {
-  useDelegationCardModel,
-  type DelegationCardSource,
-} from "@/hooks/use-delegation-card-model"
 import { useMinuteNow } from "@/hooks/use-minute-now"
 import { useOpenFileTarget } from "@/hooks/use-open-file-target"
 import type { StepStatus } from "@/lib/activity/types"
@@ -73,12 +60,11 @@ import {
   type MessageNavOrder,
 } from "@/lib/session-details-prefs"
 import type { FileChangeStat } from "@/lib/session-files"
-import {
-  isDelegationSubAgent,
-  type AgentSessionSubAgentItem,
-  type InlineSubAgentItem,
-  type SessionSubAgentItem,
-  type SubAgentDisplayStatus,
+import type {
+  AgentSessionSubAgentItem,
+  InlineSubAgentItem,
+  SessionSubAgentItem,
+  SubAgentDisplayStatus,
 } from "@/lib/session-subagents"
 import { cn } from "@/lib/utils"
 
@@ -1071,109 +1057,7 @@ export const SubAgentItemRow = memo(function SubAgentItemRow({
     turnIndex?: number | null
   ) => void
 }) {
-  if (isDelegationSubAgent(item)) {
-    return <NavDelegationSubAgent source={item} />
-  }
   return <NavNativeSubAgent item={item} onRevealTurn={onRevealTurn} />
-})
-
-/**
- * A `delegate_to_agent` sub-agent row, shared between the message navigator and
- * the conversation-level Sub-agents section: its logo in a status ring, its
- * name and status word, and its task under them.
- */
-const NavDelegationSubAgent = memo(function NavDelegationSubAgent({
-  source,
-}: {
-  source: DelegationCardSource
-}) {
-  const t = useTranslations("Folder.chat.delegation")
-  const tActivity = useTranslations("Folder.chat.activity")
-  const viewerHost = useSessionViewerHost()
-  const { identity, task, status, errorCode, childConversationId } =
-    useDelegationCardModel(source)
-  // A `resume_delegation` brought this sub-agent back.
-  const resumed = source.taskIdHint != null
-  // The panel brings its own viewer host; without one there is nowhere to
-  // show the conversation, and the line only reports.
-  const openable = childConversationId != null && viewerHost != null
-
-  const body = (
-    <>
-      {/* What the ring says, the words beside it say too. */}
-      <span
-        aria-hidden="true"
-        className="flex h-5 w-5 shrink-0 items-center justify-center"
-      >
-        <RailIcon
-          glyph={<DelegationIdentityGlyph identity={identity} />}
-          status={delegationStepStatus(status)}
-          label={tActivity("kind.delegation")}
-        />
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="flex h-5 min-w-0 items-center gap-1.5 text-xs">
-          <DelegationIdentityName
-            identity={identity}
-            className="min-w-0 truncate font-semibold text-foreground transition-colors group-hover/agent:text-primary"
-          />
-          {resumed ? (
-            <span
-              title={t("resumed")}
-              className="flex shrink-0 text-muted-foreground"
-            >
-              <RotateCcw aria-hidden="true" className="size-3" />
-            </span>
-          ) : null}
-          <span className="ms-auto shrink-0 text-2xs text-muted-foreground">
-            <DelegationStatusWord status={status} errorCode={errorCode} />
-          </span>
-          {/* The arrow's place is kept on a line that can't open, so the
-              status words of every line end in one column. */}
-          <span className="flex w-3.5 shrink-0 justify-center">
-            {openable ? (
-              <ArrowUpRightIcon
-                aria-hidden="true"
-                className="size-3.5 text-muted-foreground transition-colors group-hover/agent:text-primary rtl:-scale-x-100"
-              />
-            ) : null}
-          </span>
-        </span>
-        {task ? (
-          <span
-            dir="auto"
-            title={task}
-            className="block truncate text-2xs leading-4 text-muted-foreground"
-          >
-            {task}
-          </span>
-        ) : null}
-      </span>
-    </>
-  )
-
-  const line = "flex w-full min-w-0 items-start gap-2 rounded-lg py-1"
-  if (openable) {
-    return (
-      <button
-        type="button"
-        data-testid="nav-sub-agent"
-        title={t("openDetail")}
-        onClick={() => viewerHost.open({ kind: "delegation", source })}
-        className={cn(
-          line,
-          "group/agent text-start outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-        )}
-      >
-        {body}
-      </button>
-    )
-  }
-  return (
-    <div data-testid="nav-sub-agent" className={line}>
-      {body}
-    </div>
-  )
 })
 
 function nativeSubAgentStepStatus(status: SubAgentDisplayStatus): StepStatus {

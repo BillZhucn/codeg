@@ -3,7 +3,7 @@
 import { useCallback } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import { detachAskConversation } from "@/lib/api"
+import { detachAskConversation, detachDelegatedConversation } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { notify } from "@/lib/notify"
 
@@ -25,6 +25,33 @@ export function useDetachAskConversation(): (conversationId: number) => void {
           notify({
             level: "error",
             key: `ask-detach:${conversationId}`,
+            title: t("convertFailed"),
+            description: toErrorMessage(error),
+          })
+        })
+    },
+    [t]
+  )
+}
+
+/**
+ * "Convert to a normal conversation": unlink a delegated conversation from its
+ * parent without canceling or disconnecting its session.
+ */
+export function useDetachDelegatedConversation(): (
+  conversationId: number
+) => void {
+  const t = useTranslations("Folder.askConversations")
+  return useCallback(
+    (conversationId: number) => {
+      detachDelegatedConversation(conversationId)
+        .then(() => {
+          toast.success(t("converted"))
+        })
+        .catch((error: unknown) => {
+          notify({
+            level: "error",
+            key: `delegate-detach:${conversationId}`,
             title: t("convertFailed"),
             description: toErrorMessage(error),
           })

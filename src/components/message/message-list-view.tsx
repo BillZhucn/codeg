@@ -77,15 +77,6 @@ import {
   ExtensionTimelineItems,
 } from "@/components/extensions/mounts/timeline-items"
 import { useExtensionUiEnabled } from "@/components/extensions/use-extension-ui"
-import { normalizeToolName } from "@/lib/tool-call-normalization"
-import { parseResumeTaskId } from "@/lib/codeg-mcp-tool"
-import {
-  isCodeModeDelegationCall,
-  isDelegateToAgentToolName,
-  isRefusedResume,
-  parseDelegateTaskId,
-} from "@/lib/delegation-card"
-import type { DelegationCardSource } from "@/hooks/use-delegation-card-model"
 import {
   collectDelegationStatusTasks,
   createDelegationStatusIndexer,
@@ -156,7 +147,6 @@ import {
   extractOutlineSwarmEntries,
   extractPartsSubAgents,
   extractTranscriptSwarmEntries,
-  isDelegationSubAgent,
   mergeConversationSubAgents,
   mergeTranscriptSwarmSummaries,
   subAgentItemKey,
@@ -571,10 +561,6 @@ export function advanceReplyFold(
 // VirtualizedMessageThread bail out when `items` is unchanged.
 const getThreadItemKey = (item: ThreadRenderItem) => item.key
 
-// Stable empty reference so the SubAgentOverlay memo can bail out when there
-// are no delegations in the last reply.
-const EMPTY_DELEGATIONS: DelegationCardSource[] = []
-
 // Stable empty reference so the navigator memo / equality checks don't churn
 // when a conversation has no user messages.
 const EMPTY_NAV_ENTRIES: MessageNavEntry[] = []
@@ -605,124 +591,8 @@ export function singletonSourceTurns(turn: MessageTurn): MessageTurn[] {
   return cached
 }
 
-// Collect the sub-agent delegations within a turn's adapted parts, recursing
-// into goal runs (a delegation made while a goal runs sits in the run's items).
-//
-// Two kinds qualify:
-//   - `delegate_to_agent`, which STARTED a sub-agent, keyed by its own
-//     tool_use_id;
-//   - `resume_delegation`, which brought an interrupted one BACK. Its own
-//     tool_call_id is not a binding key (the broker re-binds the child to the
-//     original delegate call, usually in an earlier turn), so it is keyed by
-//     the task id in its arguments — `taskIdHint`, exactly as the timeline's
-//     `DelegationResumeRow` does. Without this arm a resumed sub-agent would
-//     be missing from the overlay while it runs, because the reply that
-//     resumed it contains no `delegate_to_agent` call at all.
-//
-// `seenTaskIds` de-dupes repeated resumes of one task inside a single reply
-// (the second is refused, but the overlay renders a row per source regardless).
-function collectDelegationSources(
-  parts: AdaptedContentPart[],
-  out: DelegationCardSource[],
-  seenTaskIds: Set<string>
-): void {
-  for (const part of parts) {
-    if (part.type === "tool-call") {
-      if (!part.toolCallId) continue
-      const name = normalizeToolName(part.toolName)
-      // Code-mode payloads (opencode's `execute`, which normalizes to `bash`)
-      // reach this arm by their INPUT — the delegation call lives inside the
-      // `code` string, so the tool name alone can't classify them.
-      if (
-        isDelegateToAgentToolName(name) ||
-        isCodeModeDelegationCall(name, part.input ?? null)
-      ) {
-        out.push({
-          parentToolUseId: part.toolCallId,
-          input: part.input ?? null,
-          output: part.output ?? null,
-          errorText: part.errorText ?? null,
-          state: part.state,
-          meta: part.meta ?? null,
-        })
-      } else if (name === "resume_delegation") {
-        // A refusal names the task's agent and child but revived nothing —
-        // listing it would put a sub-agent in the overlay that is not running
-        // on this turn's behalf. Same judgement as `DelegationResumeRow`,
-        // which falls back to the plain tool card here.
-        if (isRefusedResume(part.output ?? null, part.errorText ?? null)) {
-          continue
-        }
-        const taskId = parseResumeTaskId(part.input ?? null)
-        // No task id ⇒ nothing to resolve the sub-agent by; a duplicate ⇒
-        // already listed.
-        if (!taskId || seenTaskIds.has(taskId)) continue
-        seenTaskIds.add(taskId)
-        out.push({
-          parentToolUseId: part.toolCallId,
-          taskIdHint: taskId,
-          // Deliberately not the resume's `{task_id, reason}` arguments —
-          // `parseInput` looks for `task`/`agent_type`/`working_dir` and would
-          // only warn about an unrecognized shape. See `DelegationResumeRow`.
-          input: null,
-          output: part.output ?? null,
-          errorText: part.errorText ?? null,
-          state: part.state,
-          meta: part.meta ?? null,
-        })
-      }
-    } else if (part.type === "goal-run") {
-      collectDelegationSources(part.items, out, seenTaskIds)
-    }
-  }
-}
-
-export function extractDelegationSources(
-  parts: AdaptedContentPart[]
-): DelegationCardSource[] {
-  const out: DelegationCardSource[] = []
-  collectDelegationSources(parts, out, new Set())
-  return out
-}
-
-// Per-group memo for the two scans below. A historical group keeps its object
-// identity across streaming batches (the adapter and merged-run caches see to
-// that), so only the streaming reply is re-scanned per batch — and its sources
-// keep the same objects whenever the group does.
-const delegationSourcesByGroup = new WeakMap<
-  ResolvedMessageGroup,
-  DelegationCardSource[]
->()
-
-// The broker task id a `delegate_to_agent` call reported, memoized per source:
-// a finished call's output carries the sub-agent's whole result, and the
-// conversation scan below would otherwise re-parse every one of them on every
-// streaming batch.
-const startedTaskIdBySource = new WeakMap<DelegationCardSource, string | null>()
-
-function startedTaskIdOf(source: DelegationCardSource): string | null {
-  let taskId = startedTaskIdBySource.get(source)
-  if (taskId === undefined) {
-    taskId = parseDelegateTaskId(source.output, source.errorText)
-    startedTaskIdBySource.set(source, taskId)
-  }
-  return taskId
-}
-
-export function groupDelegationSources(
-  group: ResolvedMessageGroup
-): DelegationCardSource[] {
-  let sources = delegationSourcesByGroup.get(group)
-  if (!sources) {
-    const extracted = extractDelegationSources(group.parts)
-    sources = extracted.length > 0 ? extracted : EMPTY_DELEGATIONS
-    delegationSourcesByGroup.set(group, sources)
-  }
-  return sources
-}
-
-// Per group as well, for the status index below: the rows a historical
-// group's status cards draw are read once.
+// Per group, for the status index below: the rows a historical group's status
+// cards draw are read once.
 const delegationStatusTasksByGroup = new WeakMap<
   ResolvedMessageGroup,
   readonly DelegationStatusTaskRef[]
@@ -748,93 +618,6 @@ export function threadDelegationStatusTasks(
     if (tasks.length > 0) out.push(tasks)
   }
   return out
-}
-
-/** The sub-agents one message's round lists, in order — see
- *  `extractMessageDelegationSources`. */
-class MessageDelegationList {
-  readonly sources: DelegationCardSource[] = []
-  private readonly indexByCallId = new Map<string, number>()
-  private readonly listedTaskIds = new Set<string>()
-
-  add(source: DelegationCardSource): void {
-    const resumedTaskId = source.taskIdHint ?? null
-    if (resumedTaskId == null) {
-      const startedTaskId = startedTaskIdOf(source)
-      if (startedTaskId) this.listedTaskIds.add(startedTaskId)
-    }
-    // Another copy of a call already listed refreshes that row — before the
-    // task check below, which would otherwise take a resume's second copy for
-    // a second resume of its task and keep the stale first copy.
-    const existing = this.indexByCallId.get(source.parentToolUseId)
-    if (existing != null) {
-      this.sources[existing] = source
-      return
-    }
-    if (resumedTaskId != null) {
-      if (this.listedTaskIds.has(resumedTaskId)) return
-      this.listedTaskIds.add(resumedTaskId)
-    }
-    this.indexByCallId.set(source.parentToolUseId, this.sources.length)
-    this.sources.push(source)
-  }
-}
-
-/**
- * The sub-agents each loaded user message's round started or brought back, in
- * order, one source each — what the message navigator of the Session Details
- * panel lists under a message. The sources are the ones the round's delegation
- * cards draw (`groupDelegationSources`).
- *
- * Within a round, a `resume_delegation` is listed only for a task the round
- * didn't already list: the resume re-binds the child to its ORIGINAL
- * `delegate_to_agent` call, so the original's row already tracks the resumed
- * run. A resume of a task an earlier message started is listed under the
- * message that resumed it too — that round put the sub-agent back to work.
- * The same call seen twice (a reply rendered from two copies while it
- * settles) keeps its first position and its latest fields.
- *
- * Replies loaded ahead of the first loaded user message — a round whose prompt
- * sits above the loaded window — are `leading`.
- */
-export function extractMessageDelegationSources(
-  items: readonly ThreadRenderItem[]
-): LoadedMessageSubAgents {
-  // A list only for a round that has a sub-agent: this runs on every
-  // streaming batch, over every loaded message.
-  const lists = new Map<string, MessageDelegationList>()
-  let leading: MessageDelegationList | null = null
-  // The message whose round is being read; null ahead of the first.
-  let currentTurnId: string | null = null
-  let current: MessageDelegationList | null = null
-  for (const item of items) {
-    if (item.kind !== "turn") continue
-    if (item.group.role === "user") {
-      currentTurnId = item.group.id
-      current = lists.get(currentTurnId) ?? null
-      continue
-    }
-    if (item.group.role !== "assistant") continue
-    const sources = groupDelegationSources(item.group)
-    if (sources.length === 0) continue
-    if (!current) {
-      current = new MessageDelegationList()
-      if (currentTurnId == null) leading = current
-      else lists.set(currentTurnId, current)
-    }
-    for (const source of sources) current.add(source)
-  }
-  const byUserTurnId = new Map<string, readonly DelegationCardSource[]>()
-  for (const [turnId, list] of lists) {
-    if (list.sources.length > 0) byUserTurnId.set(turnId, list.sources)
-  }
-  return {
-    byUserTurnId,
-    leading:
-      leading && leading.sources.length > 0
-        ? leading.sources
-        : EMPTY_DELEGATIONS,
-  }
 }
 
 const subAgentsByGroup = new WeakMap<
@@ -874,39 +657,14 @@ class MessageSubAgentList {
   readonly items: SessionSubAgentItem[] = []
   private readonly indexByKey = new Map<string, number>()
   private readonly indexBySession = new Map<string, number>()
-  private readonly listedTaskIds = new Set<string>()
 
   add(item: SessionSubAgentItem): void {
-    if (isDelegationSubAgent(item)) {
-      const resumedTaskId = item.taskIdHint ?? null
-      if (resumedTaskId == null) {
-        const startedTaskId = startedTaskIdOf(item)
-        if (startedTaskId) this.listedTaskIds.add(startedTaskId)
-      }
-      const existing = this.indexByKey.get(item.parentToolUseId)
-      if (existing != null) {
-        this.items[existing] = item
-        return
-      }
-      if (resumedTaskId != null) {
-        if (this.listedTaskIds.has(resumedTaskId)) return
-        this.listedTaskIds.add(resumedTaskId)
-      }
-      this.indexByKey.set(item.parentToolUseId, this.items.length)
-      this.items.push(item)
-      return
-    }
-
     if (item.kind === "agentSession") {
       const sessionKey = `${item.agentType}:${item.sessionId}`
       const existing = this.indexBySession.get(sessionKey)
       if (existing != null) {
         const prev = this.items[existing]
-        if (
-          prev &&
-          !isDelegationSubAgent(prev) &&
-          prev.kind === "agentSession"
-        ) {
+        if (prev && prev.kind === "agentSession") {
           const preferDesc =
             prev.description?.startsWith("#") &&
             item.description &&
@@ -2733,11 +2491,19 @@ export const MessageListView = memo(function MessageListView({
       ? `plan-${liveMessage.id}`
       : `plan-history-${conversationId}`
 
-  // Sub-agents delegated in the LAST agent reply. Scan the merged timeline
-  // backward for the most recent assistant turn (the live streaming turn is
-  // merged in too, so this covers both live and historical), and pull its
-  // `delegate_to_agent` tool calls. The list holds only while the last reply
-  // carries delegation cards — a newer non-delegating reply clears it.
+  // Native ACP sub-agents started in the LAST agent reply. Scan the merged
+  // timeline backward for the most recent assistant turn (the live streaming
+  // turn is merged in too) and pull its native sub-agent items.
+  const backgroundTasks = liveRuns?.backgroundTasks ?? EMPTY_BACKGROUND_TASKS
+  const runningBackgroundAgents = useMemo<ReadonlySet<string>>(
+    () =>
+      new Set(
+        backgroundTasks.flatMap((task) =>
+          task.kind === "agent" && task.tool_use_id ? [task.tool_use_id] : []
+        )
+      ),
+    [backgroundTasks]
+  )
   const lastAssistantGroup = useMemo(() => {
     let group: ResolvedMessageGroup | null = null
     for (let i = threadItems.length - 1; i >= 0; i -= 1) {
@@ -2749,12 +2515,12 @@ export const MessageListView = memo(function MessageListView({
     }
     return group
   }, [threadItems])
-  const lastAssistantDelegations = useMemo(
+  const lastAssistantSubAgents = useMemo(
     () =>
       lastAssistantGroup
-        ? groupDelegationSources(lastAssistantGroup)
-        : EMPTY_DELEGATIONS,
-    [lastAssistantGroup]
+        ? groupSubAgents(lastAssistantGroup, agentType, runningBackgroundAgents)
+        : EMPTY_SUB_AGENT_ITEMS,
+    [lastAssistantGroup, agentType, runningBackgroundAgents]
   )
   const subAgentOverlayKey = lastAssistantGroup
     ? `subagents-${lastAssistantGroup.id}`
@@ -2870,16 +2636,6 @@ export const MessageListView = memo(function MessageListView({
     ? (windowedDetail?.user_turns_before_offset ?? 0)
     : 0
   const userMessageCount = earlierUserCount + loadedUserMessages.count
-  const backgroundTasks = liveRuns?.backgroundTasks ?? EMPTY_BACKGROUND_TASKS
-  const runningBackgroundAgents = useMemo<ReadonlySet<string>>(
-    () =>
-      new Set(
-        backgroundTasks.flatMap((task) =>
-          task.kind === "agent" && task.tool_use_id ? [task.tool_use_id] : []
-        )
-      ),
-    [backgroundTasks]
-  )
 
   const earlierOutline = useConversationOutline({
     fetchId: session?.dbConversationId ?? conversationId,
@@ -3374,7 +3130,7 @@ export const MessageListView = memo(function MessageListView({
             />
             <SubAgentOverlay
               key={subAgentOverlayKey}
-              delegations={lastAssistantDelegations}
+              subAgents={lastAssistantSubAgents}
               overlayKey={subAgentOverlayKey}
             />
           </div>

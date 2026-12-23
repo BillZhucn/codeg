@@ -24,8 +24,20 @@ import { mockTruncateLayout } from "@/test-layout"
  * thread draws it.
  */
 
+const { mockOpenConversationById, mockTabState } = vi.hoisted(() => ({
+  mockOpenConversationById: vi.fn(async () => true),
+  mockTabState: { canOpenTab: false },
+}))
+
 vi.mock("@/hooks/use-delegated-sub-session", () => ({
   useDelegatedSubSession: vi.fn(),
+}))
+vi.mock("@/hooks/use-open-conversation-tab", () => ({
+  useOpenConversationTab: () => ({
+    canOpenTab: mockTabState.canOpenTab,
+    openConversationSummary: vi.fn(async () => {}),
+    openConversationById: mockOpenConversationById,
+  }),
 }))
 
 // The row reads the live binding from the delegation hook (mocked above) and
@@ -968,5 +980,21 @@ describe("delegation row: the task it was handed", () => {
     expect(screen.getByTestId("delegation-option-summary")).toHaveTextContent(
       "gpt-5.5 · high · plan"
     )
+  })
+
+  it("opens the real conversation tab inside the workbench instead of the read-only drawer", () => {
+    mockTabState.canOpenTab = true
+    mockOpenConversationById.mockReset()
+    try {
+      bind(bindingOf({ childConversationId: 370, status: "running" }))
+      renderRow(delegation())
+      fireEvent.click(openConversation())
+      expect(mockOpenConversationById).toHaveBeenCalledWith(370)
+      expect(
+        screen.queryByTestId("sub-agent-session-dialog")
+      ).not.toBeInTheDocument()
+    } finally {
+      mockTabState.canOpenTab = false
+    }
   })
 })

@@ -24,7 +24,7 @@ import {
   type LiveRunsList,
 } from "@/components/message/live-runs-chip"
 import { LiveTurnStats } from "@/components/message/live-turn-stats"
-import { extractDelegationSources } from "@/components/message/message-list-view"
+import { extractPartsSubAgents } from "@/lib/session-subagents"
 import { buildMessageNavEntries } from "@/components/message/message-nav-entries"
 import { MessageNavScrollContext } from "@/components/message/message-nav-scroll-context"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -1336,9 +1336,16 @@ function navInsights() {
       byUserTurnId: new Map([
         [
           "nav-4",
-          extractDelegationSources(
-            adaptMessageTurn(DELEGATION_TURN, MOCKUP_ADAPTER_TEXT).content
-          ),
+          [
+            ...extractPartsSubAgents(
+              adaptMessageTurn(AGENT_TURN, MOCKUP_ADAPTER_TEXT).content,
+              "claude_code"
+            ),
+            ...extractPartsSubAgents(
+              adaptMessageTurn(AGENT_LIVE_TURN, MOCKUP_ADAPTER_TEXT).content,
+              "claude_code"
+            ),
+          ],
         ],
       ]),
       leading: [],

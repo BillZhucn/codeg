@@ -5,11 +5,12 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, DatabaseConnection, EntityTrait,
     QueryFilter, QueryOrder, QuerySelect, Set,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::db::entities::conversation::ConversationKind;
 use crate::db::entities::{conversation, folder};
 use crate::db::error::DbError;
-use crate::db::service::conversation_tag_service;
+use crate::db::service::{app_metadata_service, conversation_tag_service};
 use crate::models::{AgentType, AssistantRunSnapshot, ConversationSelection, DbConversationSummary};
 
 #[codeg_macros::boxed_async]
@@ -2232,10 +2233,11 @@ pub async fn find_live_by_session_ref(
     }
 }
 
-/// Look up a child conversation by its `delegation_call_id` (the broker's
-/// `task_id`). Returns `Ok(None)` when no row matches — used by the broker's
-/// `ChildStatusLookup` DB fallback to recover a delegation task's terminal
-/// status after its in-memory result was evicted from the completed-cache.
+/// Look up an active delegated child conversation by its `delegation_call_id`
+/// (the broker's `task_id`). Returns `Ok(None)` when no row matches, or when
+/// the row has been detached (`kind != delegate` or `parent_id IS NULL`) —
+/// used by the broker's `ChildStatusLookup` DB fallback to recover a
+/// delegation task's terminal status after its in-memory result was evicted.
 /// Unlike [`get_by_id`] this never errors hard on "not found": a missing row
 /// is a legitimate "unknown task" answer.
 pub async fn get_by_delegation_call_id(
@@ -2244,6 +2246,8 @@ pub async fn get_by_delegation_call_id(
 ) -> Result<Option<DbConversationSummary>, DbError> {
     let conv = conversation::Entity::find()
         .filter(conversation::Column::DelegationCallId.eq(delegation_call_id))
+        .filter(conversation::Column::Kind.eq(ConversationKind::Delegate))
+        .filter(conversation::Column::ParentId.is_not_null())
         .filter(conversation::Column::DeletedAt.is_null())
         .one(conn)
         .await?;
@@ -2537,6 +2541,16 @@ pub async fn list_check_children(
     list_children_of_kind(conn, parent_conversation_id, ConversationKind::Check).await
 }
 
+/// The delegated conversations of `parent_conversation_id` — its children of
+/// kind `delegate` — in the order [`list_ask_children`] lists asks.
+#[codeg_macros::boxed_async]
+pub async fn list_delegated_children(
+    conn: &DatabaseConnection,
+    parent_conversation_id: i32,
+) -> Result<Vec<DbConversationSummary>, DbError> {
+    list_children_of_kind(conn, parent_conversation_id, ConversationKind::Delegate).await
+}
+
 async fn list_children_of_kind(
     conn: &DatabaseConnection,
     parent_conversation_id: i32,
@@ -2603,6 +2617,165 @@ pub async fn detach_ask(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DetachedAsk {
     /// The conversation the ask was linked to — its `child_count` just
+    /// dropped.
+    pub former_parent_id: Option<i32>,
+}
+
+const DETACHED_DELEGATIONS_KEY_PREFIX: &str = "detached_delegations:";
+
+fn detached_delegations_metadata_key(parent_conversation_id: i32) -> String {
+    format!("{DETACHED_DELEGATIONS_KEY_PREFIX}{parent_conversation_id}")
+}
+
+/// Frozen snapshot of a delegated child's metadata at the moment the user
+/// detached it into an ordinary conversation. Persisted in `app_metadata`
+/// keyed by the former parent's id so cold-reloading the parent replays
+/// the exact outcome at detachment rather than mutating with subsequent
+/// standalone turns (or reverting to the initial running ack).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetachedDelegationRecord {
+    pub child_conversation_id: i32,
+    pub agent_type: AgentType,
+    /// Frozen historical meta status: `"completed"` or `"failed"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tool_use_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_name: Option<String>,
+}
+
+/// Return the frozen detached-delegation snapshots previously recorded for
+/// `parent_conversation_id`.
+pub async fn list_detached_delegation_records(
+    conn: &DatabaseConnection,
+    parent_conversation_id: i32,
+) -> Result<Vec<DetachedDelegationRecord>, DbError> {
+    let key = detached_delegations_metadata_key(parent_conversation_id);
+    let Some(raw) = app_metadata_service::get_value(conn, &key).await? else {
+        return Ok(Vec::new());
+    };
+    Ok(serde_json::from_str(&raw).unwrap_or_default())
+}
+
+/// Turn a live delegated conversation into an ordinary one: clear its
+/// `parent_id`, `parent_tool_use_id`, and `delegation_call_id` and give it the
+/// kind of the folder it runs in (`chat` in a hidden chat folder, `regular`
+/// anywhere else), so it becomes a root row of the sidebar while preserving
+/// the `conversation.rs` column invariant. Atomically freezes the delegation's
+/// outcome at detachment time into `app_metadata` under the former parent's id
+/// so cold-reloading the parent never mutates with subsequent standalone turns
+/// or reverts to its persisted running ack. Never bumps `updated_at` —
+/// unlinking is not activity. `None` for a row that is missing, deleted, or
+/// not a `delegate`.
+#[codeg_macros::boxed_async]
+pub async fn detach_delegate(
+    conn: &DatabaseConnection,
+    conversation_id: i32,
+) -> Result<Option<DetachedDelegate>, DbError> {
+    use sea_orm::sea_query::Expr;
+    use sea_orm::TransactionTrait;
+
+    let txn = conn.begin().await?;
+    let Some(row) = conversation::Entity::find_by_id(conversation_id)
+        .filter(conversation::Column::Kind.eq(ConversationKind::Delegate))
+        .filter(conversation::Column::DeletedAt.is_null())
+        .one(&txn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let in_chat_folder = folder::Entity::find_by_id(row.folder_id)
+        .one(&txn)
+        .await?
+        .is_some_and(|f| f.kind == crate::db::entities::folder::FolderKind::Chat);
+    let kind = if in_chat_folder {
+        ConversationKind::Chat
+    } else {
+        ConversationKind::Regular
+    };
+    let res = conversation::Entity::update_many()
+        .col_expr(conversation::Column::ParentId, Expr::value(None::<i32>))
+        .col_expr(conversation::Column::Kind, Expr::value(kind))
+        .col_expr(
+            conversation::Column::ParentToolUseId,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            conversation::Column::DelegationCallId,
+            Expr::value(None::<String>),
+        )
+        .filter(conversation::Column::Id.eq(conversation_id))
+        .filter(conversation::Column::Kind.eq(ConversationKind::Delegate))
+        .filter(conversation::Column::FolderId.eq(row.folder_id))
+        .filter(conversation::Column::DeletedAt.is_null())
+        .exec(&txn)
+        .await?;
+    if res.rows_affected == 0 {
+        return Ok(None);
+    }
+    if let Some(parent_id) = row.parent_id {
+        let post_row = conversation::Entity::find_by_id(conversation_id)
+            .one(&txn)
+            .await?;
+        let (post_status, post_title) = match post_row {
+            Some(p) => (p.status, p.title),
+            None => (row.status, row.title),
+        };
+        let (frozen_status, frozen_error_code) = match post_status {
+            conversation::ConversationStatus::PendingReview
+            | conversation::ConversationStatus::Completed => ("completed".to_string(), None),
+            conversation::ConversationStatus::Cancelled => ("failed".to_string(), None),
+            conversation::ConversationStatus::InProgress => {
+                ("failed".to_string(), Some("detached".to_string()))
+            }
+        };
+        let record = DetachedDelegationRecord {
+            child_conversation_id: row.id,
+            agent_type: parse_agent_type(&row.agent_type),
+            status: frozen_status,
+            error_code: frozen_error_code,
+            parent_tool_use_id: row.parent_tool_use_id,
+            delegation_call_id: row.delegation_call_id,
+            title: post_title,
+            assistant_id: row.assistant_id,
+            bot_uid: row.bot_uid,
+            assistant_name: row
+                .assistant_snapshot
+                .as_deref()
+                .and_then(AssistantRunSnapshot::name_from_json),
+        };
+        let key = detached_delegations_metadata_key(parent_id);
+        let mut records: Vec<DetachedDelegationRecord> =
+            app_metadata_service::get_value_conn(&txn, &key)
+                .await?
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+        records.retain(|r| r.child_conversation_id != row.id);
+        records.push(record);
+        let serialized = serde_json::to_string(&records)
+            .map_err(|e| DbError::Migration(format!("detached delegations: {e}")))?;
+        app_metadata_service::upsert_value(&txn, &key, &serialized).await?;
+    }
+    txn.commit().await?;
+    Ok(Some(DetachedDelegate {
+        former_parent_id: row.parent_id,
+    }))
+}
+
+/// What [`detach_delegate`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetachedDelegate {
+    /// The conversation the delegate was linked to — its `child_count` just
     /// dropped.
     pub former_parent_id: Option<i32>,
 }
@@ -2874,6 +3047,168 @@ mod tests {
         let child_row = get_by_id(&db.conn, child).await.expect("child");
         assert_eq!(child_row.kind, ConversationKind::Delegate);
         assert_eq!(child_row.parent_id, Some(parent));
+    }
+
+    #[tokio::test]
+    async fn detach_delegate_converts_regular_and_chat_and_clears_links() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-detach-delegate").await;
+        let (parent, child) = seed_parent_with_child(&db.conn, folder).await;
+        let ask = create_ask(&db.conn, parent, folder, AgentType::ClaudeCode, None, None)
+            .await
+            .expect("ask");
+
+        let delegates = list_delegated_children(&db.conn, parent)
+            .await
+            .expect("list delegates");
+        assert_eq!(delegates.iter().map(|s| s.id).collect::<Vec<_>>(), vec![child]);
+
+        assert_eq!(detach_delegate(&db.conn, ask.id).await.expect("ask"), None);
+        assert_eq!(detach_delegate(&db.conn, parent).await.expect("root"), None);
+
+        let orig_call_id = get_by_id(&db.conn, child)
+            .await
+            .expect("child before detach")
+            .delegation_call_id
+            .expect("child delegation_call_id");
+        let detached = detach_delegate(&db.conn, child)
+            .await
+            .expect("detach delegate");
+        assert_eq!(
+            detached,
+            Some(DetachedDelegate {
+                former_parent_id: Some(parent)
+            })
+        );
+        assert_eq!(
+            detach_delegate(&db.conn, child)
+                .await
+                .expect("detach twice"),
+            None
+        );
+        let row = get_by_id(&db.conn, child).await.expect("row");
+        assert_eq!(row.kind, ConversationKind::Regular);
+        assert_eq!(row.parent_id, None);
+        assert_eq!(row.parent_tool_use_id, None);
+        assert_eq!(row.delegation_call_id, None);
+        assert!(
+            get_by_delegation_call_id(&db.conn, &orig_call_id)
+                .await
+                .expect("active lookup")
+                .is_none(),
+            "detached conversation must not be returned as an active delegate"
+        );
+        let records = list_detached_delegation_records(&db.conn, parent)
+            .await
+            .expect("detached records");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].child_conversation_id, child);
+        assert_eq!(records[0].status, "failed");
+        assert_eq!(records[0].error_code.as_deref(), Some("detached"));
+        assert_eq!(
+            records[0].delegation_call_id.as_deref(),
+            Some(orig_call_id.as_str())
+        );
+        assert_eq!(records[0].parent_tool_use_id.as_deref(), Some("tu-1"));
+        // Subsequent standalone status mutations must not alter the frozen record.
+        update_status(&db.conn, child, conversation::ConversationStatus::PendingReview)
+            .await
+            .expect("mutate standalone child");
+        let after_mutation = list_detached_delegation_records(&db.conn, parent)
+            .await
+            .expect("detached records after mutation");
+        assert_eq!(after_mutation, records);
+        assert!(list_delegated_children(&db.conn, parent)
+            .await
+            .expect("empty delegates")
+            .is_empty());
+
+        let chat_folder = seed_folder(&db, "/tmp/codeg-chat-del").await;
+        folder::Entity::update_many()
+            .col_expr(
+                folder::Column::Kind,
+                sea_orm::sea_query::Expr::value(crate::db::entities::folder::FolderKind::Chat),
+            )
+            .filter(folder::Column::Id.eq(chat_folder))
+            .exec(&db.conn)
+            .await
+            .expect("make chat folder");
+        let chat_parent = create(
+            &db.conn,
+            chat_folder,
+            AgentType::ClaudeCode,
+            Some("CP".into()),
+            None,
+        )
+        .await
+        .expect("chat parent")
+        .id;
+        let orig_chat_call_id = "call-chat-1".to_string();
+        let chat_child = create_with_delegation(
+            &db.conn,
+            chat_folder,
+            AgentType::Codex,
+            Some("CC".into()),
+            None,
+            Some(DelegationLink {
+                parent_conversation_id: chat_parent,
+                parent_tool_use_id: "tu-chat-1".into(),
+                delegation_call_id: orig_chat_call_id.clone(),
+                assistant: None,
+            }),
+        )
+        .await
+        .expect("chat child")
+        .id;
+        update_status(
+            &db.conn,
+            chat_child,
+            conversation::ConversationStatus::PendingReview,
+        )
+        .await
+        .expect("finish chat child before detach");
+        let chat_detached = detach_delegate(&db.conn, chat_child)
+            .await
+            .expect("detach chat delegate");
+        assert_eq!(
+            chat_detached,
+            Some(DetachedDelegate {
+                former_parent_id: Some(chat_parent)
+            })
+        );
+        let chat_row = get_by_id(&db.conn, chat_child).await.expect("chat row");
+        assert_eq!(chat_row.kind, ConversationKind::Chat);
+        assert_eq!(chat_row.parent_id, None);
+        assert_eq!(chat_row.parent_tool_use_id, None);
+        assert_eq!(chat_row.delegation_call_id, None);
+        assert!(
+            get_by_delegation_call_id(&db.conn, &orig_chat_call_id)
+                .await
+                .expect("active chat lookup")
+                .is_none()
+        );
+        let chat_records = list_detached_delegation_records(&db.conn, chat_parent)
+            .await
+            .expect("detached chat records");
+        assert_eq!(chat_records.len(), 1);
+        assert_eq!(chat_records[0].child_conversation_id, chat_child);
+        assert_eq!(chat_records[0].status, "completed");
+        assert_eq!(chat_records[0].error_code, None);
+        assert_eq!(
+            chat_records[0].delegation_call_id.as_deref(),
+            Some(orig_chat_call_id.as_str())
+        );
+        update_status(
+            &db.conn,
+            chat_child,
+            conversation::ConversationStatus::Cancelled,
+        )
+        .await
+        .expect("cancel standalone chat child");
+        let chat_after_mutation = list_detached_delegation_records(&db.conn, chat_parent)
+            .await
+            .expect("detached chat records after mutation");
+        assert_eq!(chat_after_mutation, chat_records);
     }
 
     #[tokio::test]
