@@ -3041,12 +3041,33 @@ mod tests {
             .exec(&db.conn)
             .await
             .expect("make chat folder");
-        let (chat_parent, chat_child) = seed_parent_with_child(&db.conn, chat_folder).await;
-        let orig_chat_call_id = get_by_id(&db.conn, chat_child)
-            .await
-            .expect("chat child before detach")
-            .delegation_call_id
-            .expect("chat child delegation_call_id");
+        let chat_parent = create(
+            &db.conn,
+            chat_folder,
+            AgentType::ClaudeCode,
+            Some("CP".into()),
+            None,
+        )
+        .await
+        .expect("chat parent")
+        .id;
+        let orig_chat_call_id = "call-chat-1".to_string();
+        let chat_child = create_with_delegation(
+            &db.conn,
+            chat_folder,
+            AgentType::Codex,
+            Some("CC".into()),
+            None,
+            Some(DelegationLink {
+                parent_conversation_id: chat_parent,
+                parent_tool_use_id: "tu-chat-1".into(),
+                delegation_call_id: orig_chat_call_id.clone(),
+                assistant: None,
+            }),
+        )
+        .await
+        .expect("chat child")
+        .id;
         let chat_detached = detach_delegate(&db.conn, chat_child)
             .await
             .expect("detach chat delegate");
