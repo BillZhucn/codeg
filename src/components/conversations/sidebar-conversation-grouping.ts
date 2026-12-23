@@ -3214,6 +3214,7 @@ export function buildRows(args: {
       const groupById = new Map<number, RecentTimeGroupId>()
       let shown: readonly DbConversationSummary[]
       let priorityCount = 0
+      let rescuedCount = 0
       if (recentLimit == null) {
         shown = recentConversations
         for (const conv of shown) {
@@ -3249,10 +3250,22 @@ export function buildRows(args: {
         )
         const extraDatedQuota = Math.max(0, cap - RECENT_PAGE_SIZE)
         const datedQuota = firstPageDatedQuota + extraDatedQuota
+        const datedHead = datedItems.slice(0, datedQuota)
+        const rescuedDated = datedItems
+          .slice(datedQuota)
+          .filter((conv) =>
+            isConversationSelectedOrHasSelectedDescendant(
+              conv,
+              activeConversation,
+              childrenByParent,
+              parentByConversationId
+            )
+          )
+        rescuedCount = rescuedDated.length
         shown =
-          priorityCount === 0
+          priorityCount === 0 && rescuedCount === 0
             ? recentConversations.slice(0, cap)
-            : [...priorityItems, ...datedItems.slice(0, datedQuota)]
+            : [...priorityItems, ...datedHead, ...rescuedDated]
       }
 
       const buckets = new Map<RecentTimeGroupId, DbConversationSummary[]>()
@@ -3294,7 +3307,8 @@ export function buildRows(args: {
       }
 
       const remaining = recentConversations.length - shown.length
-      const firstPageCap = Math.max(RECENT_PAGE_SIZE, priorityCount)
+      const firstPageCap =
+        Math.max(RECENT_PAGE_SIZE, priorityCount) + rescuedCount
       const canReset = recentLimit != null && shown.length > firstPageCap
       if (remaining > 0 || canReset) {
         const row: RecentMoreRow = { kind: "recent-more", remaining }

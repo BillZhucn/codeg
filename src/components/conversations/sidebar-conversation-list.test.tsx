@@ -4131,4 +4131,106 @@ describe("SidebarConversationList — Activity mode pinned group", () => {
       listSpy.mockRestore()
     }
   })
+
+  it("keeps an old unchecked sub-session clicked in paginated time-grouped Recent, then folds it back on deselect", async () => {
+    const origOpenTab = stableTabFns.openTab
+    const fillers = Array.from({ length: 12 }, (_, idx) =>
+      conv(500 + idx, 1, {
+        title: `Recent Filler ${idx}`,
+        status: "pending_review",
+        updated_at: new Date(FIXED - (idx + 1) * 60_000).toISOString(),
+      })
+    )
+    const oldRoot = conv(600, 1, {
+      title: "Old Root",
+      status: "pending_review",
+      child_count: 1,
+      updated_at: new Date(FIXED - 15 * 86_400_000).toISOString(),
+    })
+    const oldAsk = conv(601, 1, {
+      title: "Old Unchecked Ask",
+      kind: "ask",
+      parent_id: 600,
+      status: "pending_review",
+      updated_at: new Date(FIXED - 15 * 86_400_000).toISOString(),
+    })
+    const listSpy = vi
+      .spyOn(api, "listChildConversations")
+      .mockResolvedValue([oldAsk])
+
+    try {
+      harness.listMode = "default"
+      localStorage.setItem(
+        "workspace:sidebar-section-collapsed",
+        JSON.stringify({ folders: true, chats: true })
+      )
+      useAppWorkspaceStore.setState({
+        conversations: [...fillers, oldRoot],
+        parentByConversationId: new Map([[601, 600]]),
+      })
+      useConversationUncheckedStore.setState({
+        uncheckedIds: new Set([601]),
+      })
+
+      let rerenderFn: (ui: ReactNode) => void = () => {}
+      const renderRecent = () => (
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <SidebarConversationList showCompleted showRecent />
+        </NextIntlClientProvider>
+      )
+      stableTabFns.openTab = (
+        folderId: number,
+        conversationId: number,
+        agentType: string
+      ) => {
+        useConversationUncheckedStore.getState().markChecked(conversationId)
+        store.activeTabId = `tab-${conversationId}`
+        store.tabSpec = [
+          {
+            id: `tab-${conversationId}`,
+            conversationId,
+            agentType,
+            folderId,
+            title: `conv-${conversationId}`,
+            isPinned: false,
+          },
+        ]
+        rerenderFn(renderRecent())
+      }
+      const { rerender } = render(renderRecent())
+      rerenderFn = rerender
+
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      expect(
+        document.querySelector('[data-conversation-id="601"]')
+      ).not.toBeNull()
+
+      fireEvent.click(
+        document.querySelector('[data-conversation-id="601"]') as HTMLElement
+      )
+
+      // Remains visible in time-grouped Recent despite falling past the 10-item quota.
+      expect(
+        document.querySelector('[data-conversation-id="600"]')
+      ).not.toBeNull()
+      expect(
+        document.querySelector('[data-conversation-id="601"]')
+      ).not.toBeNull()
+
+      // Selecting another conversation lets it fold back behind Show more.
+      fireEvent.click(
+        document.querySelector('[data-conversation-id="500"]') as HTMLElement
+      )
+      expect(document.querySelector('[data-conversation-id="600"]')).toBeNull()
+      expect(document.querySelector('[data-conversation-id="601"]')).toBeNull()
+    } finally {
+      localStorage.removeItem("workspace:sidebar-section-collapsed")
+      stableTabFns.openTab = origOpenTab
+      listSpy.mockRestore()
+    }
+  })
 })

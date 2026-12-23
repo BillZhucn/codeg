@@ -3652,4 +3652,92 @@ describe("active sub-session peeking", () => {
       })
     ).toEqual(new Set())
   })
+
+  it("rescues a selected root or sub-session tree past the time-grouped Recent page quota without flipping canReset", () => {
+    const now = new Date(2026, 11, 19, 15, 0, 0).getTime()
+    const recentRoots = Array.from({ length: RECENT_PAGE_SIZE }, (_, idx) =>
+      conv(10 + idx, 10, {
+        status: "pending_review",
+        updated_at: new Date(now - (idx + 1) * MINUTE).toISOString(),
+      })
+    )
+    const oldRoot = conv(50, 10, {
+      status: "pending_review",
+      child_count: 1,
+      updated_at: new Date(now - 10 * 86_400_000).toISOString(),
+    })
+    const oldAsk = conv(51, 10, {
+      kind: "ask",
+      parent_id: 50,
+      status: "pending_review",
+      updated_at: new Date(now - 10 * 86_400_000).toISOString(),
+    })
+    const extraOld = conv(52, 10, {
+      status: "pending_review",
+      updated_at: new Date(now - 12 * 86_400_000).toISOString(),
+    })
+    const allRecent = [...recentRoots, oldRoot, extraOld]
+    const childrenByParent = new Map<number, readonly DbConversationSummary[]>([
+      [50, [oldAsk]],
+    ])
+
+    const rowsForRoot = buildRows({
+      pinned: [],
+      pinnedExpanded: true,
+      orderedFolderIds: [],
+      byFolder: new Map(),
+      folderExpanded: {},
+      folderTotalCounts: new Map(),
+      foldersExpanded: false,
+      chatConversations: [],
+      chatsExpanded: false,
+      recentConversations: allRecent,
+      showRecent: true,
+      recentLimit: RECENT_PAGE_SIZE,
+      recentGroupingMode: "time",
+      activeConversation: { id: 50, agentType: "claude_code" },
+      currentTime: now,
+    })
+    expect(
+      rowsForRoot.some(
+        (r) => r.kind === "conversation" && r.recent && r.conversation.id === 50
+      )
+    ).toBe(true)
+    expect(rowsForRoot.find((r) => r.kind === "recent-more")).toEqual({
+      kind: "recent-more",
+      remaining: 1,
+    })
+
+    const rowsForSubsession = buildRows({
+      pinned: [],
+      pinnedExpanded: true,
+      orderedFolderIds: [],
+      byFolder: new Map(),
+      folderExpanded: {},
+      folderTotalCounts: new Map(),
+      foldersExpanded: false,
+      chatConversations: [],
+      chatsExpanded: false,
+      recentConversations: allRecent,
+      showRecent: true,
+      recentLimit: RECENT_PAGE_SIZE,
+      recentGroupingMode: "time",
+      childrenByParent,
+      activeConversation: { id: 51, agentType: "claude_code" },
+      currentTime: now,
+    })
+    expect(
+      rowsForSubsession
+        .filter(
+          (r): r is ConversationRow =>
+            r.kind === "conversation" && Boolean(r.recent)
+        )
+        .filter((r) => r.conversation.id === 50 || r.conversation.id === 51)
+        .map((r) => r.conversation.id)
+    ).toEqual([50, 51])
+    expect(rowsForSubsession.find((r) => r.kind === "recent-more")).toEqual({
+      kind: "recent-more",
+      remaining: 1,
+    })
+  })
 })
