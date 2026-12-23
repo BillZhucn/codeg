@@ -5848,14 +5848,39 @@ impl ConnectionManager {
         conn_id: &str,
         deadline: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, AcpError> {
-        self.remove_connection(conn_id, Some(deadline)).await
+        self.remove_connection(conn_id, Some(deadline))
+            .await
+            .map(|pid| pid.is_some())
+    }
+
+    /// Like [`Self::release_idle`], and when an idle connection is disconnected,
+    /// waits for its child OS process to exit (escalating to `kill_tree_and_wait`
+    /// after [`DISCONNECT_ALL_GRACE`]). Used before deleting a worktree directory
+    /// so an exiting agent process on Windows does not keep the directory locked.
+    pub async fn release_idle_and_wait(
+        &self,
+        conn_id: &str,
+        deadline: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, AcpError> {
+        let Some(pid_cell) = self.remove_connection(conn_id, Some(deadline)).await? else {
+            return Ok(false);
+        };
+        if pid_cell.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            let _ = tokio::task::spawn_blocking(move || {
+                if !wait_for_reap(&pid_cell, DISCONNECT_ALL_GRACE) {
+                    kill_tree_and_wait(&pid_cell);
+                }
+            })
+            .await;
+        }
+        Ok(true)
     }
 
     async fn remove_connection(
         &self,
         conn_id: &str,
         idle_before: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<bool, AcpError> {
+    ) -> Result<Option<Arc<std::sync::atomic::AtomicU32>>, AcpError> {
         let removed = {
             // The map lock is held ACROSS the handoff into `draining`, and
             // readers take it in the same order, so an observer can never see
@@ -5863,7 +5888,7 @@ impl ConnectionManager {
             let mut connections = self.connections.lock().await;
             if let (Some(deadline), Some(conn)) = (idle_before, connections.get(conn_id)) {
                 let Ok(state) = conn.state.try_read() else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 // Closing an unclaimed tab may still cancel an unused handshake.
                 // A sweep selects connected sessions first and also rechecks
@@ -5876,7 +5901,7 @@ impl ConnectionManager {
                     })
                     .is_some()
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             let removed = connections.remove(conn_id);
@@ -5893,13 +5918,14 @@ impl ConnectionManager {
             // §7.3): its pulled notes' payloads, its unbound handles.
             crate::acp::prompt_admission::forget_connection(conn_id);
             self.antigravity_permissions.clear_session_rules(conn_id);
+            let pid_cell = Arc::clone(&conn.child_pid);
             // First: cancel both `handshake` and `shutdown` so connections still
             // establishing a session OR blocked inside `run_conversation_loop`
             // wake immediately even when `cmd_tx` is full (32 deep).
             conn.handshake.cancel();
             conn.shutdown.cancel();
             let _ = conn.cmd_tx.try_send(ConnectionCommand::Disconnect);
-            Ok(true)
+            Ok(Some(pid_cell))
         } else {
             Err(AcpError::ConnectionNotFound(conn_id.into()))
         }

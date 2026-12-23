@@ -332,6 +332,12 @@ pub struct TaskEngine {
     /// (`"<child_conn>#p:<id>"`) so [`TaskEngine::forget_delegation_child`] can
     /// drop the whole group when that child goes away.
     awaiting: Arc<Mutex<HashMap<i32, HashSet<String>>>>,
+    /// Task connections kept alive after a user UI cancel in `finish_generation`
+    /// (`task_id -> conn_ids`). Retired from `index` so manual follow-up turns
+    /// do not re-settle the task, yet still visible to `remove_worktree_inner`
+    /// so worktree cleanup releases an idle preserved connection (waiting for
+    /// process exit) or refuses while the user has active work in it.
+    preserved_conns: Arc<Mutex<HashMap<i32, HashSet<String>>>>,
     /// `child_connection_id -> parent_connection_id` for delegation children of
     /// a task run. A sub-agent's blocking prompts arrive on the CHILD's
     /// connection, which is not in `index` — without this mapping they are
@@ -465,6 +471,7 @@ pub fn build_task_engine(
         data_dir,
         index: Arc::new(Mutex::new(HashMap::new())),
         awaiting: Arc::new(Mutex::new(HashMap::new())),
+        preserved_conns: Arc::new(Mutex::new(HashMap::new())),
         delegation_parents: Arc::new(Mutex::new(HashMap::new())),
         launching: Arc::new(Mutex::new(HashMap::new())),
         launch_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -531,6 +538,7 @@ fn test_engine_full(
         data_dir: std::env::temp_dir(),
         index: Arc::new(Mutex::new(HashMap::new())),
         awaiting: Arc::new(Mutex::new(HashMap::new())),
+        preserved_conns: Arc::new(Mutex::new(HashMap::new())),
         delegation_parents: Arc::new(Mutex::new(HashMap::new())),
         launching: Arc::new(Mutex::new(HashMap::new())),
         launch_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1309,6 +1317,7 @@ impl TaskEngine {
             }
             let _ = self.manager.cancel(&self.db.conn, &conn_id).await;
             self.forget_connection(&conn_id).await;
+            self.forget_preserved_connection(task_id, &conn_id).await;
             self.forget_delegation_children_of(&conn_id).await;
             let _ = self.manager.disconnect(&conn_id).await;
         }
@@ -3240,6 +3249,16 @@ impl TaskEngine {
         self.guides.lock().await.remove(conn_id);
     }
 
+    async fn forget_preserved_connection(&self, task_id: i32, conn_id: &str) {
+        let mut map = self.preserved_conns.lock().await;
+        if let Some(set) = map.get_mut(&task_id) {
+            set.remove(conn_id);
+            if set.is_empty() {
+                map.remove(&task_id);
+            }
+        }
+    }
+
     /// Abort a pre-prompt compaction this task's launch is waiting on. Called
     /// by `cancel` BEFORE it takes the task lock, for the same reason
     /// [`Self::kill_setup_child`] is: the launch holds that lock across the
@@ -4164,8 +4183,15 @@ impl TaskEngine {
         if preserve {
             if let Some(state_arc) = self.manager.get_state(conn_id).await {
                 state_arc.write().await.ask_delegate = None;
+                self.preserved_conns
+                    .lock()
+                    .await
+                    .entry(task_id)
+                    .or_default()
+                    .insert(conn_id.to_string());
             }
         } else {
+            self.forget_preserved_connection(task_id, conn_id).await;
             let _ = self.manager.disconnect(conn_id).await;
         }
         self.settle_generation(task_id, run_seq, stop_reason, summary, signal, true)
@@ -7991,6 +8017,33 @@ impl TaskEngine {
                 has_conn = true;
             } else {
                 self.retire_connection(&conn_id, task_id).await;
+            }
+        }
+        let preserved: Vec<String> = {
+            self.preserved_conns
+                .lock()
+                .await
+                .get(&task_id)
+                .map(|set| set.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        if !has_conn {
+            for conn_id in preserved {
+                match self
+                    .manager
+                    .release_idle_and_wait(
+                        &conn_id,
+                        chrono::Utc::now() + chrono::Duration::days(1),
+                    )
+                    .await
+                {
+                    Ok(true) | Err(crate::acp::error::AcpError::ConnectionNotFound(_)) => {
+                        self.forget_preserved_connection(task_id, &conn_id).await;
+                    }
+                    Ok(false) | Err(_) => {
+                        has_conn = true;
+                    }
+                }
             }
         }
         if has_conn {
@@ -21279,5 +21332,86 @@ mod tests {
             .expect("cancel_by_user");
         end_live_turn(&engine, 1, "cancelled").await;
         assert!(engine.manager.get_state(PARENT_CONN).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn remove_worktree_inner_guards_busy_preserved_connection_and_releases_idle_one() {
+        use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+
+        let (engine, task_id, _rx) = running_task_mid_turn().await;
+        let folder_id = work_task_service::get_model(&engine.db.conn, task_id)
+            .await
+            .expect("row")
+            .folder_id;
+        let mut row = work_task_service::get_model(&engine.db.conn, task_id)
+            .await
+            .expect("row")
+            .into_active_model();
+        row.worktree_folder_id = Set(Some(folder_id));
+        row.update(&engine.db.conn).await.expect("worktree");
+
+        engine
+            .manager
+            .cancel_by_user(&engine.db.conn, PARENT_CONN)
+            .await
+            .expect("cancel_by_user");
+        end_live_turn(&engine, 1, "cancelled").await;
+
+        assert!(engine.manager.get_state(PARENT_CONN).await.is_some());
+        assert!(engine
+            .preserved_conns
+            .lock()
+            .await
+            .get(&task_id)
+            .is_some_and(|set| set.contains(PARENT_CONN)));
+
+        // Busy manual turn on the preserved connection: cleanup refuses and
+        // leaves the connection alive.
+        {
+            let state = engine.manager.get_state(PARENT_CONN).await.expect("state");
+            let mut s = state.write().await;
+            s.status = ConnectionStatus::Prompting;
+            s.turn_in_flight = true;
+        }
+        assert!(engine.remove_worktree_inner(task_id, None).await);
+        assert!(engine.manager.get_state(PARENT_CONN).await.is_some());
+        let events = work_task_service::list_events(&engine.db.conn, task_id, 50)
+            .await
+            .expect("events");
+        let last_cleanup_err = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "cleanup_failed")
+            .and_then(|e| e.payload.as_ref()?.get("error")?.as_str())
+            .map(str::to_string);
+        assert_eq!(
+            last_cleanup_err.as_deref(),
+            Some("task still has a live agent connection")
+        );
+
+        // Once idle, cleanup releases the preserved connection and proceeds
+        // past the live-agent guard.
+        {
+            let state = engine.manager.get_state(PARENT_CONN).await.expect("state");
+            let mut s = state.write().await;
+            s.status = ConnectionStatus::Connected;
+            s.turn_in_flight = false;
+        }
+        assert!(engine.remove_worktree_inner(task_id, None).await);
+        assert!(engine.manager.get_state(PARENT_CONN).await.is_none());
+        assert!(engine.preserved_conns.lock().await.is_empty());
+        let events = work_task_service::list_events(&engine.db.conn, task_id, 50)
+            .await
+            .expect("events");
+        let last_cleanup_err = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "cleanup_failed")
+            .and_then(|e| e.payload.as_ref()?.get("error")?.as_str())
+            .map(str::to_string);
+        assert_ne!(
+            last_cleanup_err.as_deref(),
+            Some("task still has a live agent connection")
+        );
     }
 }
