@@ -131,6 +131,10 @@ export type ParsedMeta = {
   /** The owner's assistant it ran as (its uid); with it, `assistantId` is
    *  that assistant's row, not a collaboration settings' assistant. */
   botUid: string | null
+  /** True when the historical snapshot came from a detached delegation
+   *  record, so subsequent standalone conversation events never mutate
+   *  the former parent's card. */
+  detached?: boolean
 }
 
 /**
@@ -186,6 +190,7 @@ export function parseDelegationMeta(
     assistantId: coerceAssistantId(obj["assistant_id"]),
     assistantName: coerceAssistantName(obj["assistant_name"]),
     botUid: coerceBotUid(obj["bot_uid"]),
+    ...(obj["detached"] === true ? { detached: true } : {}),
   }
 }
 
@@ -1791,6 +1796,7 @@ export function resolveDelegationStatus({
     code === "canceled" || code === "cancelled"
   const isDetached =
     Boolean(binding?.detached) ||
+    Boolean(parsedMeta?.detached) ||
     (binding
       ? binding.status === "err" && binding.errorCode === "detached"
       : parsedMeta?.status === "err" && parsedMeta.errorCode === "detached")

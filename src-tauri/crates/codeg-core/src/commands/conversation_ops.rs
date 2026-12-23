@@ -203,6 +203,7 @@ fn build_detached_delegation_meta(
 ) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     obj.insert("status".into(), serde_json::Value::String(rec.status.clone()));
+    obj.insert("detached".into(), serde_json::Value::Bool(true));
     if let Some(code) = rec.error_code.as_deref() {
         obj.insert("error_code".into(), serde_json::Value::String(code.into()));
     }
@@ -1801,17 +1802,20 @@ mod tests {
 
         let m_completed = first_block_meta(&turns[0]).unwrap()["codeg.delegation"].clone();
         assert_eq!(m_completed["status"], "completed");
+        assert_eq!(m_completed["detached"], true);
         assert!(m_completed.get("error_code").is_none());
         assert_eq!(m_completed["child_conversation_id"], 1);
         assert_eq!(m_completed["task_preview"], "done");
 
         let m_running = first_block_meta(&turns[2]).unwrap()["codeg.delegation"].clone();
         assert_eq!(m_running["status"], "failed");
+        assert_eq!(m_running["detached"], true);
         assert_eq!(m_running["error_code"], "detached");
         assert_eq!(m_running["child_conversation_id"], 2);
 
         let m_cancelled = first_block_meta(&turns[4]).unwrap()["codeg.delegation"].clone();
         assert_eq!(m_cancelled["status"], "failed");
+        assert_eq!(m_cancelled["detached"], true);
         assert!(m_cancelled.get("error_code").is_none());
         assert_eq!(m_cancelled["child_conversation_id"], 3);
     }
@@ -1935,16 +1939,19 @@ mod tests {
         let ok_meta = first_block_meta(&turns[0]).unwrap()["codeg.delegation"].clone();
         assert_eq!(ok_meta["child_conversation_id"], child_ok.id);
         assert_eq!(ok_meta["status"], "completed");
+        assert_eq!(ok_meta["detached"], true);
         assert!(ok_meta.get("error_code").is_none());
 
         let running_meta = first_block_meta(&turns[2]).unwrap()["codeg.delegation"].clone();
         assert_eq!(running_meta["child_conversation_id"], child_running.id);
         assert_eq!(running_meta["status"], "failed");
+        assert_eq!(running_meta["detached"], true);
         assert_eq!(running_meta["error_code"], "detached");
 
         let resumed_meta = first_block_meta(&turns[4]).unwrap()["codeg.delegation"].clone();
         assert_eq!(resumed_meta["child_conversation_id"], child_running.id);
         assert_eq!(resumed_meta["status"], "failed");
+        assert_eq!(resumed_meta["detached"], true);
         assert_eq!(resumed_meta["error_code"], "detached");
 
         assert!(
@@ -1964,6 +1971,7 @@ mod tests {
             .unwrap();
         assert_eq!(inner["status"], "running");
         assert_eq!(inner["child_conversation_id"], 7);
+        assert!(inner.get("detached").is_none());
     }
 
     #[test]

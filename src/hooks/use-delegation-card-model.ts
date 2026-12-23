@@ -224,7 +224,11 @@ export function useDelegationCardModel(
   const childLive = useDelegationChildLive(childConnectionId)
   // Parked on ANY decision — a permission, a question, a plan approval — as
   // the backend's `blocked_on` and the `get_delegation_status` row count it.
-  const childAwaitingUser = blockingPrompts(childLive) != null
+  // Never badge a detached historical card from subsequent standalone prompts.
+  const isDetachedCard = Boolean(binding?.detached || parsedMeta?.detached)
+  const childAwaitingUser = isDetachedCard
+    ? false
+    : blockingPrompts(childLive) != null
 
   // The assistant the task runs as: the live binding → the call's own
   // `assistant_id` → the broker report → the historical meta. Its name comes
@@ -268,9 +272,10 @@ export function useDelegationCardModel(
   // into a standalone non-delegate root row, so later turns never flip the
   // former parent's historical card back to running.
   const effectiveChildLiveEntry =
-    childLiveEntry?.summary &&
-    childLiveEntry.summary.kind !== "delegate" &&
-    childLiveEntry.summary.parent_id == null
+    isDetachedCard ||
+    (childLiveEntry?.summary &&
+      childLiveEntry.summary.kind !== "delegate" &&
+      childLiveEntry.summary.parent_id == null)
       ? null
       : childLiveEntry
   // Remember continuation only when THIS metadata-only failed card actually

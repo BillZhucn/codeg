@@ -273,4 +273,64 @@ describe("useDelegationCardModel live child status reconciliation", () => {
     )
     expect(result.current.status).toBe("ok")
   })
+
+  it("ignores status-only updates after restart when replayed meta carries detached: true", () => {
+    mockBinding = undefined
+    const okCard = renderHook(() =>
+      useDelegationCardModel({
+        parentToolUseId: "pt-replayed-detached-ok",
+        input: JSON.stringify({
+          agent_type: "codex",
+          task: "Analyze upstream",
+        }),
+        meta: {
+          "codeg.delegation": {
+            status: "completed",
+            detached: true,
+            child_conversation_id: 377,
+          },
+        },
+        state: "output-available",
+      })
+    )
+    const errCard = renderHook(() =>
+      useDelegationCardModel({
+        parentToolUseId: "pt-replayed-detached-err",
+        input: JSON.stringify({
+          agent_type: "codex",
+          task: "Analyze upstream",
+        }),
+        meta: {
+          "codeg.delegation": {
+            status: "failed",
+            detached: true,
+            child_conversation_id: 378,
+          },
+        },
+        state: "output-available",
+      })
+    )
+
+    act(() => {
+      useDelegatedConversationStatusStore
+        .getState()
+        .observeStatus(377, "in_progress")
+      useDelegatedConversationStatusStore
+        .getState()
+        .observeStatus(378, "in_progress")
+    })
+    expect(okCard.result.current.status).toBe("ok")
+    expect(errCard.result.current.status).toBe("err")
+
+    act(() => {
+      useDelegatedConversationStatusStore
+        .getState()
+        .observeStatus(377, "cancelled")
+      useDelegatedConversationStatusStore
+        .getState()
+        .observeStatus(378, "pending_review")
+    })
+    expect(okCard.result.current.status).toBe("ok")
+    expect(errCard.result.current.status).toBe("err")
+  })
 })

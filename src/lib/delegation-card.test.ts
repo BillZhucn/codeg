@@ -1487,4 +1487,65 @@ describe("resolveDelegationStatus live child DB reconciliation", () => {
       })
     ).toBe("err")
   })
+
+  it("parses detached flag on historical meta and ignores live status updates without a binding", () => {
+    const liveMeta = parseDelegationMeta({
+      "codeg.delegation": { status: "completed", child_conversation_id: 377 },
+    })
+    expect(liveMeta?.detached).toBeUndefined()
+
+    const detachedOk = parseDelegationMeta({
+      "codeg.delegation": {
+        status: "completed",
+        detached: true,
+        child_conversation_id: 377,
+      },
+    })
+    expect(detachedOk?.detached).toBe(true)
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: detachedOk,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 10,
+      })
+    ).toBe("ok")
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: detachedOk,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "cancelled",
+        childLiveStatusSeq: 11,
+      })
+    ).toBe("ok")
+
+    const detachedErr = parseDelegationMeta({
+      "codeg.delegation": {
+        status: "failed",
+        detached: true,
+        child_conversation_id: 378,
+      },
+    })
+    expect(detachedErr?.detached).toBe(true)
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: detachedErr,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 12,
+      })
+    ).toBe("err")
+  })
 })
