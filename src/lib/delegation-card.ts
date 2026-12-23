@@ -1789,10 +1789,12 @@ export function resolveDelegationStatus({
 }): DelegationCardStatus {
   const isCanceledErrCode = (code: string | null | undefined) =>
     code === "canceled" || code === "cancelled"
-  const isDetachedErr = binding
-    ? binding.status === "err" && binding.errorCode === "detached"
-    : parsedMeta?.status === "err" && parsedMeta.errorCode === "detached"
-  if (childLiveStatus != null && !isDetachedErr) {
+  const isDetached =
+    Boolean(binding?.detached) ||
+    (binding
+      ? binding.status === "err" && binding.errorCode === "detached"
+      : parsedMeta?.status === "err" && parsedMeta.errorCode === "detached")
+  if (childLiveStatus != null && !isDetached) {
     const isCanceledErr = binding
       ? binding.status === "err" && isCanceledErrCode(binding.errorCode)
       : parsedMeta?.status === "err" && isCanceledErrCode(parsedMeta.errorCode)

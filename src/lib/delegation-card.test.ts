@@ -1442,4 +1442,49 @@ describe("resolveDelegationStatus live child DB reconciliation", () => {
       })
     ).toBe("err")
   })
+
+  it("preserves settled ok and err bindings marked detached even on newer live in_progress status", () => {
+    expect(
+      resolveDelegationStatus({
+        binding: {
+          parentToolUseId: "pt-detached-ok",
+          childConnectionId: "c-detached-ok",
+          childConversationId: 380,
+          agentType: "codex",
+          status: "ok",
+          detached: true,
+          settledAtSeq: 1,
+        },
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 99,
+      })
+    ).toBe("ok")
+
+    expect(
+      resolveDelegationStatus({
+        binding: {
+          parentToolUseId: "pt-detached-canceled",
+          childConnectionId: "c-detached-canceled",
+          childConversationId: 381,
+          agentType: "codex",
+          status: "err",
+          errorCode: "canceled",
+          detached: true,
+          settledAtSeq: 1,
+        },
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 99,
+      })
+    ).toBe("err")
+  })
 })

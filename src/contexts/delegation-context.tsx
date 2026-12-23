@@ -67,6 +67,9 @@ export interface DelegationBinding {
   agentType: AgentType
   status: DelegationStatus
   errorCode?: string
+  /** True once the child conversation was converted into a standalone
+   *  non-delegate root session or completed with `error_code: "detached"`. */
+  detached?: boolean
   /** Sequence stamp captured when this binding transitioned to a terminal
    *  status, used to order against live child DB status updates. */
   settledAtSeq?: number
@@ -253,12 +256,16 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
                   ...base,
                   status: "ok",
                   errorCode: undefined,
+                  detached: existing?.detached,
                   settledAtSeq,
                 }
               : {
                   ...base,
                   status: "err",
                   errorCode: envelope.result.error_code,
+                  detached:
+                    envelope.result.error_code === "detached" ||
+                    existing?.detached,
                   settledAtSeq,
                 }
           const m = new Map(prev)
@@ -293,6 +300,25 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
   // transitions (for example when a user manually continues a canceled child
   // session in its own tab).
   useEffect(() => {
+    const isStandaloneSummary = (summary: {
+      kind?: string | null
+      parent_id?: number | null
+    }) => summary.kind !== "delegate" && summary.parent_id == null
+
+    const markDetached = (childId: number) => {
+      setByToolUseId((prev) => {
+        let next: Map<string, DelegationBinding> | null = null
+        for (const [toolUseId, binding] of prev) {
+          if (binding.childConversationId !== childId || binding.detached) {
+            continue
+          }
+          next = next ?? new Map(prev)
+          next.set(toolUseId, { ...binding, detached: true })
+        }
+        return next ?? prev
+      })
+    }
+
     const reconcile = (childId: number, dbStatus: string) => {
       const eventSeq =
         dbStatus === "pending_review" ||
@@ -304,7 +330,10 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
         let next: Map<string, DelegationBinding> | null = null
         for (const [toolUseId, binding] of prev) {
           if (binding.childConversationId !== childId) continue
-          if (binding.status === "err" && binding.errorCode === "detached") {
+          if (
+            binding.detached ||
+            (binding.status === "err" && binding.errorCode === "detached")
+          ) {
             continue
           }
           let updated: DelegationBinding | null = null
@@ -355,15 +384,25 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
             const store = useDelegatedConversationStatusStore.getState()
             if (change.kind === "upsert") {
               const { summary } = change
-              if (
-                summary.kind === "delegate" ||
-                summary.parent_id != null ||
-                store.byId.has(summary.id)
-              ) {
-                store.observeSummary(summary)
+              if (isStandaloneSummary(summary)) {
+                if (
+                  summary.delegation_call_id != null ||
+                  store.byId.has(summary.id)
+                ) {
+                  store.observeSummary(summary)
+                }
+                markDetached(summary.id)
+                return
               }
+              store.observeSummary(summary)
               reconcile(summary.id, summary.status)
             } else if (change.kind === "status") {
+              const cachedSummary = store.byId.get(change.id)?.summary
+              if (cachedSummary && isStandaloneSummary(cachedSummary)) {
+                store.observeStatus(change.id, change.status)
+                markDetached(change.id)
+                return
+              }
               store.observeStatus(change.id, change.status)
               reconcile(change.id, change.status)
             } else {
