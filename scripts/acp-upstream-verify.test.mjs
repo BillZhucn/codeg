@@ -971,10 +971,22 @@ function isPidAlive(pid) {
   if (!pid || typeof pid !== "number") return false
   try {
     process.kill(pid, 0)
-    return true
   } catch (err) {
     return err?.code === "EPERM"
   }
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8")
+      const closeParen = stat.lastIndexOf(")")
+      if (closeParen !== -1) {
+        const state = stat.slice(closeParen + 2, closeParen + 3)
+        if (state === "Z") return false
+      }
+    } catch {
+      return false
+    }
+  }
+  return true
 }
 
 test("AcpStdioClient.close reaps grandchild processes", async () => {
