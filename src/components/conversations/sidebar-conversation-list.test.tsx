@@ -321,8 +321,40 @@ const subsessionSyncCtl = vi.hoisted(() => ({
       ) => void)
     | null,
 }))
+const webConnectionCtl = vi.hoisted(() => {
+  let state:
+    | "connected"
+    | "reconnecting"
+    | "unauthorized"
+    | "proxyUnauthorized" = "connected"
+  const listeners = new Set<() => void>()
+  return {
+    getState: () => state,
+    setState: (
+      next: "connected" | "reconnecting" | "unauthorized" | "proxyUnauthorized"
+    ) => {
+      if (state === next) return
+      state = next
+      for (const listener of listeners) {
+        listener()
+      }
+    },
+    subscribe: (listener: () => void) => {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    reset: () => {
+      state = "connected"
+      listeners.clear()
+    },
+  }
+})
 vi.mock("@/lib/transport/web-connection-store", () => ({
-  getWebConnectionSnapshot: () => "connected",
+  getWebConnectionSnapshot: () => webConnectionCtl.getState(),
+  subscribeWebConnection: (listener: () => void) =>
+    webConnectionCtl.subscribe(listener),
 }))
 vi.mock("@/hooks/use-subsession-sync", () => ({
   useSubsessionSync: (params: {
@@ -436,6 +468,7 @@ beforeEach(() => {
   virtuaCtl.scrollOffset = 0
   virtuaCtl.onScroll = null
   virtuaCtl.scrollToIndex.mockClear()
+  webConnectionCtl.reset()
 })
 
 describe("SidebarConversationList — single status event re-render scope", () => {
@@ -3455,6 +3488,47 @@ describe("SidebarConversationList — active sub-session trees", () => {
     expect(document.querySelector('[data-subsession-retry="951"]')).toBeNull()
     expect(
       document.querySelector('[data-conversation-id="952"]')
+    ).not.toBeNull()
+  })
+
+  it("resumes automatic child loads when initial WebSocket connection recovers without firing onReconnect", async () => {
+    webConnectionCtl.setState("reconnecting")
+    const parent = conv(960, 1, {
+      title: "Delayed WS Parent",
+      status: "pending_review",
+      child_count: 1,
+      running_child_count: 1,
+    })
+    const recoveredChild = conv(961, 1, {
+      title: "Recovered Child",
+      parent_id: 960,
+      status: "in_progress",
+      child_count: 0,
+    })
+    listChildrenSpy.mockResolvedValueOnce([recoveredChild])
+    useAppWorkspaceStore.setState({ conversations: [parent] })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent />
+      </NextIntlClientProvider>
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(0)
+
+    await act(async () => {
+      webConnectionCtl.setState("connected")
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listChildrenSpy).toHaveBeenCalledTimes(1)
+    expect(listChildrenSpy).toHaveBeenCalledWith(960)
+    expect(
+      document.querySelector('[data-conversation-id="961"]')
     ).not.toBeNull()
   })
 

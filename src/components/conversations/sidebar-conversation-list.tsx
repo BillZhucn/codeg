@@ -88,7 +88,10 @@ import type {
 } from "@/lib/types"
 import { getAgentLabel } from "@/lib/custom-agents"
 import { createSidebarChildLoadScheduler } from "@/lib/sidebar-child-loader"
-import { getWebConnectionSnapshot } from "@/lib/transport/web-connection-store"
+import {
+  getWebConnectionSnapshot,
+  subscribeWebConnection,
+} from "@/lib/transport/web-connection-store"
 import {
   loadFolderExpanded,
   saveFolderExpanded,
@@ -2960,6 +2963,29 @@ export function SidebarConversationList({
       })
     })
   }, [])
+
+  // Watch transport connection health directly so child loads resume even when
+  // the initial WebSocket failed before its first `__ready__` frame (where
+  // `WebTransport` flips to `"connected"` without firing `onReconnect`), and
+  // cancel pending backoff timers immediately if the link drops again.
+  useEffect(() => {
+    let prevState = getWebConnectionSnapshot()
+    return subscribeWebConnection(() => {
+      const nextState = getWebConnectionSnapshot()
+      if (nextState === prevState) return
+      const recovered = prevState !== "connected" && nextState === "connected"
+      prevState = nextState
+      if (recovered) {
+        handleSubsessionReconnect()
+      } else if (
+        nextState !== "connected" &&
+        childRetryTimerRef.current !== null
+      ) {
+        clearTimeout(childRetryTimerRef.current)
+        childRetryTimerRef.current = null
+      }
+    })
+  }, [handleSubsessionReconnect])
 
   // Restore-time & active-subtree lazy load, driven by the RENDERED rows:
   // enqueue eligible uncached parents into the bounded scheduler so expanding
