@@ -1787,9 +1787,12 @@ export function resolveDelegationStatus({
    *  letting an earlier turn's running history mask a fresh failure. */
   childSawRunning?: boolean
 }): DelegationCardStatus {
-  if (childLiveStatus != null) {
-    const isCanceledErrCode = (code: string | null | undefined) =>
-      code === "canceled" || code === "cancelled"
+  const isCanceledErrCode = (code: string | null | undefined) =>
+    code === "canceled" || code === "cancelled"
+  const isDetachedErr = binding
+    ? binding.status === "err" && binding.errorCode === "detached"
+    : parsedMeta?.status === "err" && parsedMeta.errorCode === "detached"
+  if (childLiveStatus != null && !isDetachedErr) {
     const isCanceledErr = binding
       ? binding.status === "err" && isCanceledErrCode(binding.errorCode)
       : parsedMeta?.status === "err" && isCanceledErrCode(parsedMeta.errorCode)

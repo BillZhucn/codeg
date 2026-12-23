@@ -2232,10 +2232,11 @@ pub async fn find_live_by_session_ref(
     }
 }
 
-/// Look up a child conversation by its `delegation_call_id` (the broker's
-/// `task_id`). Returns `Ok(None)` when no row matches — used by the broker's
-/// `ChildStatusLookup` DB fallback to recover a delegation task's terminal
-/// status after its in-memory result was evicted from the completed-cache.
+/// Look up an active delegated child conversation by its `delegation_call_id`
+/// (the broker's `task_id`). Returns `Ok(None)` when no row matches, or when
+/// the row has been detached (`kind != delegate` or `parent_id IS NULL`) —
+/// used by the broker's `ChildStatusLookup` DB fallback to recover a
+/// delegation task's terminal status after its in-memory result was evicted.
 /// Unlike [`get_by_id`] this never errors hard on "not found": a missing row
 /// is a legitimate "unknown task" answer.
 pub async fn get_by_delegation_call_id(
@@ -2244,10 +2245,34 @@ pub async fn get_by_delegation_call_id(
 ) -> Result<Option<DbConversationSummary>, DbError> {
     let conv = conversation::Entity::find()
         .filter(conversation::Column::DelegationCallId.eq(delegation_call_id))
+        .filter(conversation::Column::Kind.eq(ConversationKind::Delegate))
+        .filter(conversation::Column::ParentId.is_not_null())
         .filter(conversation::Column::DeletedAt.is_null())
         .one(conn)
         .await?;
     Ok(conv.map(conv_to_summary))
+}
+
+/// Look up detached conversations (`parent_id IS NULL`, `kind != delegate`)
+/// that still carry one of the given broker `delegation_call_id` UUIDs as
+/// immutable historical provenance. Used by `conversation_ops` on cold reload
+/// so a former parent's delegation cards keep their terminal/detached outcome
+/// instead of reverting to their persisted running ack.
+pub async fn list_detached_by_delegation_call_ids(
+    conn: &DatabaseConnection,
+    call_ids: &[String],
+) -> Result<Vec<DbConversationSummary>, DbError> {
+    if call_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = conversation::Entity::find()
+        .filter(conversation::Column::DelegationCallId.is_in(call_ids.iter().cloned()))
+        .filter(conversation::Column::ParentId.is_null())
+        .filter(conversation::Column::Kind.ne(ConversationKind::Delegate))
+        .filter(conversation::Column::DeletedAt.is_null())
+        .all(conn)
+        .await?;
+    Ok(rows.into_iter().map(conv_to_summary).collect())
 }
 
 /// The snapshot an assistant delegation child's row was written with — one
@@ -2618,11 +2643,14 @@ pub struct DetachedAsk {
 }
 
 /// Turn a live delegated conversation into an ordinary one: drop its
-/// `parent_id`, `parent_tool_use_id`, and `delegation_call_id` and give it the
-/// kind of the folder it runs in (`chat` in a hidden chat folder, `regular`
-/// anywhere else), so it becomes a root row of the sidebar. Never bumps
-/// `updated_at` — unlinking is not activity. `None` for a row that is missing,
-/// deleted, or not a `delegate`.
+/// `parent_id` and `parent_tool_use_id` and give it the kind of the folder it
+/// runs in (`chat` in a hidden chat folder, `regular` anywhere else), so it
+/// becomes a root row of the sidebar. Preserves the globally unique broker UUID
+/// `delegation_call_id` as immutable historical provenance so cold-reloading
+/// the former parent can still resolve the card's terminal/detached outcome
+/// without keeping any live linkage. Never bumps `updated_at` — unlinking is
+/// not activity. `None` for a row that is missing, deleted, or not a
+/// `delegate`.
 #[codeg_macros::boxed_async]
 pub async fn detach_delegate(
     conn: &DatabaseConnection,
@@ -2651,10 +2679,6 @@ pub async fn detach_delegate(
         .col_expr(conversation::Column::Kind, Expr::value(kind))
         .col_expr(
             conversation::Column::ParentToolUseId,
-            Expr::value(None::<String>),
-        )
-        .col_expr(
-            conversation::Column::DelegationCallId,
             Expr::value(None::<String>),
         )
         .filter(conversation::Column::Id.eq(conversation_id))
@@ -2962,6 +2986,11 @@ mod tests {
         assert_eq!(detach_delegate(&db.conn, ask.id).await.expect("ask"), None);
         assert_eq!(detach_delegate(&db.conn, parent).await.expect("root"), None);
 
+        let orig_call_id = get_by_id(&db.conn, child)
+            .await
+            .expect("child before detach")
+            .delegation_call_id
+            .expect("child delegation_call_id");
         let detached = detach_delegate(&db.conn, child)
             .await
             .expect("detach delegate");
@@ -2981,7 +3010,22 @@ mod tests {
         assert_eq!(row.kind, ConversationKind::Regular);
         assert_eq!(row.parent_id, None);
         assert_eq!(row.parent_tool_use_id, None);
-        assert_eq!(row.delegation_call_id, None);
+        assert_eq!(row.delegation_call_id.as_deref(), Some(orig_call_id.as_str()));
+        assert!(
+            get_by_delegation_call_id(&db.conn, &orig_call_id)
+                .await
+                .expect("active lookup")
+                .is_none(),
+            "detached conversation must not be returned as an active delegate"
+        );
+        let detached_rows =
+            list_detached_by_delegation_call_ids(&db.conn, &[orig_call_id.clone()])
+                .await
+                .expect("detached lookup");
+        assert_eq!(
+            detached_rows.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![child]
+        );
         assert!(list_delegated_children(&db.conn, parent)
             .await
             .expect("empty delegates")
@@ -2998,6 +3042,11 @@ mod tests {
             .await
             .expect("make chat folder");
         let (chat_parent, chat_child) = seed_parent_with_child(&db.conn, chat_folder).await;
+        let orig_chat_call_id = get_by_id(&db.conn, chat_child)
+            .await
+            .expect("chat child before detach")
+            .delegation_call_id
+            .expect("chat child delegation_call_id");
         let chat_detached = detach_delegate(&db.conn, chat_child)
             .await
             .expect("detach chat delegate");
@@ -3011,7 +3060,24 @@ mod tests {
         assert_eq!(chat_row.kind, ConversationKind::Chat);
         assert_eq!(chat_row.parent_id, None);
         assert_eq!(chat_row.parent_tool_use_id, None);
-        assert_eq!(chat_row.delegation_call_id, None);
+        assert_eq!(
+            chat_row.delegation_call_id.as_deref(),
+            Some(orig_chat_call_id.as_str())
+        );
+        assert!(
+            get_by_delegation_call_id(&db.conn, &orig_chat_call_id)
+                .await
+                .expect("active chat lookup")
+                .is_none()
+        );
+        let detached_chat_rows =
+            list_detached_by_delegation_call_ids(&db.conn, &[orig_chat_call_id])
+                .await
+                .expect("detached chat lookup");
+        assert_eq!(
+            detached_chat_rows.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![chat_child]
+        );
     }
 
     #[tokio::test]

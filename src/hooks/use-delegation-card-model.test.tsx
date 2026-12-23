@@ -182,4 +182,67 @@ describe("useDelegationCardModel live child status reconciliation", () => {
     expect(result.current.status).toBe("err")
     expect(result.current.errorCode).toBe("agent_error")
   })
+
+  it("ignores live in_progress status once a summary is detached to a non-delegate root row", () => {
+    mockBinding = undefined
+    const detachedSummary = {
+      id: 374,
+      folder_id: 1,
+      title: "Converted standalone",
+      title_locked: false,
+      agent_type: "codex" as const,
+      status: "in_progress",
+      kind: "regular" as const,
+      model: null,
+      git_branch: null,
+      external_id: null,
+      message_count: 1,
+      child_count: 0,
+      created_at: "2026-12-23T00:00:00Z",
+      updated_at: "2026-12-23T00:00:00Z",
+      pinned_at: null,
+      parent_id: null,
+    }
+    useDelegatedConversationStatusStore
+      .getState()
+      .observeSummary(detachedSummary)
+
+    const completedCard = renderHook(() =>
+      useDelegationCardModel({
+        parentToolUseId: "pt-detached-completed",
+        input: JSON.stringify({
+          agent_type: "codex",
+          task: "Analyze upstream",
+        }),
+        meta: {
+          "codeg.delegation": {
+            status: "completed",
+            child_conversation_id: 374,
+          },
+        },
+        state: "output-available",
+      })
+    )
+    expect(completedCard.result.current.status).toBe("ok")
+
+    const detachedCard = renderHook(() =>
+      useDelegationCardModel({
+        parentToolUseId: "pt-detached-err",
+        input: JSON.stringify({
+          agent_type: "codex",
+          task: "Analyze upstream",
+        }),
+        meta: {
+          "codeg.delegation": {
+            status: "failed",
+            error_code: "detached",
+            child_conversation_id: 374,
+          },
+        },
+        state: "output-available",
+      })
+    )
+    expect(detachedCard.result.current.status).toBe("err")
+    expect(detachedCard.result.current.errorCode).toBe("detached")
+  })
 })

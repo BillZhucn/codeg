@@ -620,6 +620,11 @@ async fn forward_turn_complete_to_broker(
             return;
         }
     };
+    if row.kind != crate::db::entities::conversation::ConversationKind::Delegate
+        || row.parent_id.is_none()
+    {
+        return; // not an active delegation child; nothing to route.
+    }
     let call_id = match row.delegation_call_id.clone() {
         Some(id) => id,
         None => return, // not a delegation child; nothing to do.

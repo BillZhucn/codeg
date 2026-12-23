@@ -264,6 +264,15 @@ export function useDelegationCardModel(
     [agentType, assistantId, assistantName, botUid]
   )
   const childLiveEntry = useChildConversationLiveStatus(childConversationId)
+  // Ignore live DB status once the store knows this conversation was detached
+  // into a standalone non-delegate root row, so later turns never flip the
+  // former parent's historical card back to running.
+  const effectiveChildLiveEntry =
+    childLiveEntry?.summary &&
+    childLiveEntry.summary.kind !== "delegate" &&
+    childLiveEntry.summary.parent_id == null
+      ? null
+      : childLiveEntry
   // Remember continuation only when THIS metadata-only failed card actually
   // observes the child in `in_progress` (and clear it on `cancelled`), so a
   // prior turn's historical `in_progress` observed before mounting cannot mask
@@ -275,12 +284,12 @@ export function useDelegationCardModel(
   const [continuedMetaKey, setContinuedMetaKey] = useState<string | null>(null)
   if (failedMetaKey != null) {
     if (
-      childLiveEntry?.status === "in_progress" &&
+      effectiveChildLiveEntry?.status === "in_progress" &&
       continuedMetaKey !== failedMetaKey
     ) {
       setContinuedMetaKey(failedMetaKey)
     } else if (
-      childLiveEntry?.status === "cancelled" &&
+      effectiveChildLiveEntry?.status === "cancelled" &&
       continuedMetaKey === failedMetaKey
     ) {
       setContinuedMetaKey(null)
@@ -297,8 +306,8 @@ export function useDelegationCardModel(
     errorText,
     childAwaitingUser,
     ended,
-    childLiveStatus: childLiveEntry?.status ?? null,
-    childLiveStatusSeq: childLiveEntry?.seq ?? null,
+    childLiveStatus: effectiveChildLiveEntry?.status ?? null,
+    childLiveStatusSeq: effectiveChildLiveEntry?.seq ?? null,
     childSawRunning: childContinuedAfterFailure,
   })
   // The report is the only source for a call refused before any delegation

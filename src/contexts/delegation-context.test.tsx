@@ -507,4 +507,48 @@ describe("DelegationProvider", () => {
     expect(screen.getByTestId("status")).toHaveTextContent("err")
     expect(screen.getByTestId("error-code")).toHaveTextContent("agent_error")
   })
+
+  it("keeps detached bindings pinned when conversation://changed reports in_progress", async () => {
+    renderProvider()
+    await awaitHandlerCaptured()
+    await waitFor(() => expect(capturedChangeHandler).not.toBeNull())
+
+    dispatch({
+      type: "delegation_completed",
+      parent_connection_id: "p1",
+      parent_tool_use_id: "pt-1",
+      child_connection_id: "c1",
+      child_conversation_id: 375,
+      agent_type: "codex",
+      result: { kind: "err", error_code: "detached" },
+    } as unknown as EventEnvelope)
+    expect(screen.getByTestId("status")).toHaveTextContent("err")
+    expect(screen.getByTestId("error-code")).toHaveTextContent("detached")
+
+    act(() => {
+      capturedChangeHandler!({
+        kind: "upsert",
+        summary: {
+          id: 375,
+          folder_id: 1,
+          title: "Standalone now",
+          title_locked: false,
+          agent_type: "codex",
+          status: "in_progress",
+          kind: "regular",
+          model: null,
+          git_branch: null,
+          external_id: null,
+          message_count: 1,
+          child_count: 0,
+          created_at: "2026-12-23T00:00:00Z",
+          updated_at: "2026-12-23T00:00:00Z",
+          pinned_at: null,
+          parent_id: null,
+        },
+      })
+    })
+    expect(screen.getByTestId("status")).toHaveTextContent("err")
+    expect(screen.getByTestId("error-code")).toHaveTextContent("detached")
+  })
 })

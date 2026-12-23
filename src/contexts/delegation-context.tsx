@@ -304,6 +304,9 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
         let next: Map<string, DelegationBinding> | null = null
         for (const [toolUseId, binding] of prev) {
           if (binding.childConversationId !== childId) continue
+          if (binding.status === "err" && binding.errorCode === "detached") {
+            continue
+          }
           let updated: DelegationBinding | null = null
           if (dbStatus === "in_progress" && binding.status !== "running") {
             updated = {

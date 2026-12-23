@@ -1399,4 +1399,47 @@ describe("resolveDelegationStatus live child DB reconciliation", () => {
       })
     ).toBe("err")
   })
+
+  it("keeps detached cards pinned to err even when live DB status is in_progress", () => {
+    const detachedMeta = parseDelegationMeta({
+      "codeg.delegation": {
+        status: "failed",
+        error_code: "detached",
+        child_conversation_id: 375,
+      },
+    })
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: detachedMeta,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 99,
+      })
+    ).toBe("err")
+
+    expect(
+      resolveDelegationStatus({
+        binding: {
+          parentToolUseId: "pt-detached",
+          childConnectionId: "c-detached",
+          childConversationId: 375,
+          agentType: "codex",
+          status: "err",
+          errorCode: "detached",
+          settledAtSeq: 1,
+        },
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 99,
+      })
+    ).toBe("err")
+  })
 })
