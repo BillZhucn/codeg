@@ -1259,6 +1259,80 @@ describe("resolveDelegationStatus live child DB reconciliation", () => {
     ).toBe("err")
   })
 
+  it("preserves genuine failure outcomes over child pending_review/completed status", () => {
+    const failedBinding = {
+      ...canceledBinding,
+      errorCode: "agent_error",
+    }
+    expect(
+      resolveDelegationStatus({
+        binding: failedBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "pending_review",
+        childLiveStatusSeq: 20,
+      })
+    ).toBe("err")
+    expect(
+      resolveDelegationStatus({
+        binding: failedBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "completed",
+        childLiveStatusSeq: 20,
+      })
+    ).toBe("err")
+    expect(
+      resolveDelegationStatus({
+        binding: { ...canceledBinding, errorCode: undefined },
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "pending_review",
+        childLiveStatusSeq: 20,
+      })
+    ).toBe("err")
+    expect(
+      resolveDelegationStatus({
+        binding: undefined,
+        parsedMeta: parseDelegationMeta({
+          "codeg.delegation": {
+            status: "failed",
+            child_conversation_id: 370,
+            error_code: "agent_error",
+          },
+        }),
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "pending_review",
+        childLiveStatusSeq: 20,
+      })
+    ).toBe("err")
+    // Continuing the child explicitly (`in_progress`) after a failure still moves it to running.
+    expect(
+      resolveDelegationStatus({
+        binding: failedBinding,
+        parsedMeta: null,
+        toolOutput: null,
+        state: "output-available",
+        errorText: null,
+        childAwaitingUser: false,
+        childLiveStatus: "in_progress",
+        childLiveStatusSeq: 21,
+      })
+    ).toBe("running")
+  })
+
   it("reconciles running/canceled from live child DB status without a binding", () => {
     const canceledMeta = parseDelegationMeta({
       "codeg.delegation": { status: "failed", child_conversation_id: 371 },

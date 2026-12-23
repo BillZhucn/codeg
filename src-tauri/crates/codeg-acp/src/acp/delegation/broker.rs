@@ -3956,6 +3956,7 @@ impl DelegationBroker {
     /// Deliberately does NOT cancel or disconnect the child connection: the
     /// detached conversation keeps running independently and must not be
     /// cascade-canceled when its former parent closes.
+    #[codeg_macros::boxed_async]
     pub async fn detach_child(&self, child_conversation_id: i32) {
         let removed_any = {
             let mut inner = self.pending.inner.lock().await;

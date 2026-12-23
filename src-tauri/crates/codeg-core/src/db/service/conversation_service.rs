@@ -2539,6 +2539,7 @@ pub async fn list_check_children(
 
 /// The delegated conversations of `parent_conversation_id` — its children of
 /// kind `delegate` — in the order [`list_ask_children`] lists asks.
+#[codeg_macros::boxed_async]
 pub async fn list_delegated_children(
     conn: &DatabaseConnection,
     parent_conversation_id: i32,

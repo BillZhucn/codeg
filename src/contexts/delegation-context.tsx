@@ -314,7 +314,10 @@ export function DelegationProvider({ children }: { children: ReactNode }) {
             }
           } else if (
             (dbStatus === "pending_review" || dbStatus === "completed") &&
-            binding.status !== "ok"
+            (binding.status === "running" ||
+              (binding.status === "err" &&
+                (binding.errorCode === "canceled" ||
+                  binding.errorCode === "cancelled")))
           ) {
             updated = {
               ...binding,

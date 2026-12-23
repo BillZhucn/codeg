@@ -1782,22 +1782,32 @@ export function resolveDelegationStatus({
   childLiveStatusSeq?: number | null
 }): DelegationCardStatus {
   if (childLiveStatus != null) {
+    const isCanceledErrCode = (code: string | null | undefined) =>
+      code === "canceled" || code === "cancelled"
+    const isCanceledErr = binding
+      ? binding.status === "err" && isCanceledErrCode(binding.errorCode)
+      : parsedMeta?.status === "err" && isCanceledErrCode(parsedMeta.errorCode)
+    const isGenuineFailure = binding
+      ? binding.status === "err" && !isCanceledErrCode(binding.errorCode)
+      : parsedMeta?.status === "err" &&
+        !isCanceledErrCode(parsedMeta.errorCode)
+    const isFinishedDbStatus =
+      childLiveStatus === "pending_review" || childLiveStatus === "completed"
     const isNewerThanSettle =
       !binding ||
       binding.settledAtSeq == null ||
       (childLiveStatusSeq ?? 0) > binding.settledAtSeq
-    const finishedOverStaleErr =
-      (childLiveStatus === "pending_review" ||
-        childLiveStatus === "completed") &&
-      binding?.status === "err"
-    if (isNewerThanSettle || finishedOverStaleErr) {
+    const finishedOverStaleCancel = isFinishedDbStatus && isCanceledErr
+    // A child turn that ends with `end_turn` + `last_turn_error` still writes
+    // DB status `pending_review`; preserve the real failure outcome unless the
+    // child subsequently ran again (`in_progress`).
+    if (isFinishedDbStatus && isGenuineFailure) {
+      // Fall through to the binding / persisted meta error outcome.
+    } else if (isNewerThanSettle || finishedOverStaleCancel) {
       if (childLiveStatus === "in_progress") {
         return childAwaitingUser ? "waiting" : "running"
       }
-      if (
-        childLiveStatus === "pending_review" ||
-        childLiveStatus === "completed"
-      ) {
+      if (isFinishedDbStatus) {
         return "ok"
       }
       if (childLiveStatus === "cancelled") {

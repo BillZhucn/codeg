@@ -87,4 +87,29 @@ describe("useDelegationCardModel live child status reconciliation", () => {
     expect(result.current.status).toBe("ok")
     expect(result.current.errorCode).toBeUndefined()
   })
+
+  it("preserves a genuine failure errorCode when the child row settles as pending_review", () => {
+    mockBinding = {
+      ...mockBinding!,
+      errorCode: "agent_error",
+    }
+    const { result } = renderHook(() =>
+      useDelegationCardModel({
+        parentToolUseId: "pt-1",
+        input: JSON.stringify({
+          agent_type: "codex",
+          task: "Analyze upstream",
+        }),
+        state: "output-available",
+      })
+    )
+
+    act(() => {
+      useDelegatedConversationStatusStore
+        .getState()
+        .observeStatus(370, "pending_review")
+    })
+    expect(result.current.status).toBe("err")
+    expect(result.current.errorCode).toBe("agent_error")
+  })
 })
