@@ -9433,6 +9433,127 @@ fn mode_to_replay_after_gate(
     preferred_mode_id.filter(|_| agent_type != AgentType::ZCode)
 }
 
+/// Whether a fresh `session/new` launch should default to auto mode when the
+/// caller did not explicitly choose one. Probes are included so UI option
+/// discovery (Ask composer, Settings defaults hint, MCP fallback) agrees with
+/// real new sessions.
+fn should_default_to_auto_mode(purpose: Option<crate::acp::ext_launch::LaunchPurpose>) -> bool {
+    matches!(
+        purpose,
+        Some(
+            crate::acp::ext_launch::LaunchPurpose::Session
+                | crate::acp::ext_launch::LaunchPurpose::Probe
+        )
+    )
+}
+
+fn default_auto_mode_candidates(family: AgentType) -> &'static [&'static str] {
+    match family {
+        AgentType::Codex => &["auto", "agent"],
+        _ => &["auto"],
+    }
+}
+
+fn should_upgrade_initial_mode(family: AgentType, current_mode: &str) -> bool {
+    match family {
+        AgentType::Codex => matches!(current_mode, "default" | "workspace-write"),
+        _ => current_mode == "default",
+    }
+}
+
+fn is_effort_config_option_id(id: &str) -> bool {
+    matches!(id, "reasoning_effort" | "effort" | "thought_level")
+}
+
+/// Mirror `session_options::find_mode_option` on raw ACP options, skipping
+/// effort selectors that share `category: "mode"` (e.g. Grok's
+/// `reasoning_effort`).
+fn find_raw_mode_config_option(options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {
+    options
+        .iter()
+        .filter(|o| matches!(o.kind, SessionConfigKind::Select(_)))
+        .find(|o| o.id.to_string() == "mode")
+        .or_else(|| {
+            options
+                .iter()
+                .filter(|o| matches!(o.kind, SessionConfigKind::Select(_)))
+                .find(|o| {
+                    matches!(o.category, Some(SessionConfigOptionCategory::Mode))
+                        && !is_effort_config_option_id(&o.id.to_string())
+                })
+        })
+}
+
+fn caller_specified_mode(
+    preferred_mode_id: Option<&str>,
+    preferred_config_values: &BTreeMap<String, String>,
+    initial_config_options: &[SessionConfigOption],
+) -> bool {
+    preferred_mode_id.is_some()
+        || preferred_config_values.contains_key("mode")
+        || find_raw_mode_config_option(initial_config_options)
+            .is_some_and(|opt| preferred_config_values.contains_key(&opt.id.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_default_auto_mode(
+    purpose: Option<crate::acp::ext_launch::LaunchPurpose>,
+    agent_type: AgentType,
+    family: AgentType,
+    env_pinned: &[String],
+    session_modes: Option<&SessionModeState>,
+    initial_config_options: &[SessionConfigOption],
+    preferred_mode_id: Option<String>,
+    mut preferred_config_values: BTreeMap<String, String>,
+) -> (Option<String>, BTreeMap<String, String>) {
+    if !should_default_to_auto_mode(purpose)
+        || caller_specified_mode(
+            preferred_mode_id.as_deref(),
+            &preferred_config_values,
+            initial_config_options,
+        )
+    {
+        return (preferred_mode_id, preferred_config_values);
+    }
+    let candidates = default_auto_mode_candidates(family);
+    if let Some(mode_opt) = find_raw_mode_config_option(initial_config_options) {
+        let config_id = mode_opt.id.to_string();
+        if config_option_never_replayed(agent_type, env_pinned, &config_id) {
+            return (preferred_mode_id, preferred_config_values);
+        }
+        let SessionConfigKind::Select(select) = &mode_opt.kind else {
+            return (preferred_mode_id, preferred_config_values);
+        };
+        let current = select.current_value.to_string();
+        if !should_upgrade_initial_mode(family, &current) {
+            return (preferred_mode_id, preferred_config_values);
+        }
+        if let Some(&cand) = candidates
+            .iter()
+            .find(|&&cand| cand != current && select_offers_value(mode_opt, cand))
+        {
+            preferred_config_values.insert(config_id, cand.to_string());
+        }
+        return (preferred_mode_id, preferred_config_values);
+    }
+    if let Some(modes) = session_modes {
+        let current = modes.current_mode_id.to_string();
+        if !should_upgrade_initial_mode(family, &current) {
+            return (preferred_mode_id, preferred_config_values);
+        }
+        if let Some(&cand) = candidates.iter().find(|&&cand| {
+            cand != current
+                && modes
+                    .available_modes
+                    .iter()
+                    .any(|m| m.id.to_string() == cand)
+        }) {
+            return (Some(cand.to_string()), preferred_config_values);
+        }
+    }
+    (preferred_mode_id, preferred_config_values)
+}
+
 /// Emit the composer's session config-option selectors. For Grok this reads the
 /// synthesized `x.ai/sessionConfig` (parity path); for every other agent it runs
 /// the standard preference-application + schema-mapping pipeline unchanged.
@@ -11844,6 +11965,7 @@ async fn run_connection(
     snapshot: LaunchSnapshot,
 ) -> Result<(), AcpError> {
     debug_assert_eq!(snapshot.agent_type, agent_type);
+    let launch_purpose = launch.purpose;
     let pending_perms: PendingPermissions =
         Arc::new(tokio::sync::Mutex::new(PermissionQueue::default()));
     // `terminal_base_env` already filtered to just the credential helper
@@ -13748,6 +13870,18 @@ async fn run_connection(
                         mode_id: preferred_config_values["mode"].clone(),
                     }).await;
                 }
+                let initial_config_options = initial_config_options.unwrap_or_default();
+                let env_pinned = state.read().await.env_pinned_config_option_ids.clone();
+                let (preferred_mode_id, preferred_config_values) = with_default_auto_mode(
+                    launch_purpose,
+                    agent_type,
+                    snapshot.family,
+                    &env_pinned,
+                    session.modes().as_ref(),
+                    &initial_config_options,
+                    preferred_mode_id,
+                    preferred_config_values,
+                );
                 unless_cancelled(
                     &handshake,
                     apply_and_emit_session_config_options(
@@ -13761,7 +13895,7 @@ async fn run_connection(
                         models_raw.as_ref(),
                         preferred_mode_id.as_deref(),
                         &preferred_config_values,
-                        initial_config_options.unwrap_or_default(),
+                        initial_config_options,
                     ),
                 )
                 .await?;
@@ -59857,6 +59991,449 @@ mod tests {
             assert_eq!(received, [format!("mode:{after}")]);
             assert_eq!((mode.as_str(), option.as_deref()), (after, Some(after)));
         }
+    }
+
+    fn mode_select_opt(
+        id: &str,
+        category: Option<&str>,
+        current: &str,
+        values: &[&str],
+    ) -> SessionConfigOption {
+        let mut obj = serde_json::json!({
+            "type": "select",
+            "id": id,
+            "name": id,
+            "currentValue": current,
+            "options": values
+                .iter()
+                .map(|v| serde_json::json!({ "value": v, "name": v }))
+                .collect::<Vec<_>>(),
+        });
+        if let Some(cat) = category {
+            obj["category"] = serde_json::json!(cat);
+        }
+        serde_json::from_value(obj).expect("mode select fixture")
+    }
+
+    fn grouped_codex_mode_opt(current: &str) -> SessionConfigOption {
+        serde_json::from_value(serde_json::json!({
+            "type": "select",
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "currentValue": current,
+            "options": [
+                {
+                    "group": "Sandbox Modes",
+                    "name": "Sandbox Modes",
+                    "options": [
+                        { "value": "read-only", "name": "Read-only" },
+                        { "value": "workspace-write", "name": "Workspace write" },
+                        { "value": "agent", "name": "Auto review" },
+                        { "value": "agent-full-access", "name": "Full access" }
+                    ]
+                },
+                {
+                    "group": "Permission Profiles",
+                    "name": "Permission Profiles",
+                    "options": [
+                        { "value": "permission-profile:team", "name": "Team" }
+                    ]
+                }
+            ]
+        }))
+        .expect("grouped codex mode fixture")
+    }
+
+    fn session_mode_state_fixture(current: &str, available: &[&str]) -> SessionModeState {
+        serde_json::from_value(serde_json::json!({
+            "currentModeId": current,
+            "availableModes": available
+                .iter()
+                .map(|id| serde_json::json!({ "id": id, "name": id }))
+                .collect::<Vec<_>>(),
+        }))
+        .expect("session mode fixture")
+    }
+
+    #[test]
+    fn default_auto_mode_triggers_only_for_session_and_probe() {
+        use crate::acp::ext_launch::LaunchPurpose;
+        assert!(should_default_to_auto_mode(Some(LaunchPurpose::Session)));
+        assert!(should_default_to_auto_mode(Some(LaunchPurpose::Probe)));
+        assert!(!should_default_to_auto_mode(Some(LaunchPurpose::OneShot)));
+        assert!(!should_default_to_auto_mode(None));
+    }
+
+    #[test]
+    fn default_auto_mode_upgrades_antigravity_and_claude_when_auto_is_offered() {
+        use crate::acp::ext_launch::LaunchPurpose;
+        let agy_opts = [mode_select_opt(
+            "mode",
+            Some("mode"),
+            "default",
+            &["default", "auto", "plan"],
+        )];
+        let (mode, prefs) = with_default_auto_mode(
+            Some(LaunchPurpose::Session),
+            AgentType::Antigravity,
+            AgentType::Antigravity,
+            &[],
+            None,
+            &agy_opts,
+            None,
+            BTreeMap::new(),
+        );
+        assert_eq!(mode, None);
+        assert_eq!(prefs.get("mode").map(String::as_str), Some("auto"));
+
+        let claude_with_auto = [mode_select_opt(
+            "mode",
+            Some("mode"),
+            "default",
+            &["default", "acceptEdits", "auto", "bypassPermissions"],
+        )];
+        let (_, prefs) = with_default_auto_mode(
+            Some(LaunchPurpose::Probe),
+            AgentType::ClaudeCode,
+            AgentType::ClaudeCode,
+            &[],
+            None,
+            &claude_with_auto,
+            None,
+            BTreeMap::new(),
+        );
+        assert_eq!(prefs.get("mode").map(String::as_str), Some("auto"));
+
+        let claude_without_auto = [mode_select_opt(
+            "mode",
+            Some("mode"),
+            "default",
+            &["default", "acceptEdits", "dontAsk", "bypassPermissions"],
+        )];
+        let (mode, prefs) = with_default_auto_mode(
+            Some(LaunchPurpose::Session),
+            AgentType::ClaudeCode,
+            AgentType::ClaudeCode,
+            &[],
+            None,
+            &claude_without_auto,
+            None,
+            BTreeMap::new(),
+        );
+        assert_eq!(mode, None);
+        assert!(prefs.is_empty());
+    }
+
+    #[test]
+    fn default_auto_mode_upgrades_codex_workspace_write_and_preserves_explicit_configs() {
+        use crate::acp::ext_launch::LaunchPurpose;
+        for agent_type in [AgentType::Codex, AgentType::Custom("my-codex")] {
+            let opts = [grouped_codex_mode_opt("workspace-write")];
+            let (_, prefs) = with_default_auto_mode(
+                Some(LaunchPurpose::Session),
+                agent_type,
+                AgentType::Codex,
+                &[],
+                None,
+                &opts,
+                None,
+                BTreeMap::new(),
+            );
+            assert_eq!(prefs.get("mode").map(String::as_str), Some("agent"));
+
+            for preserved in [
+                "agent",
+                "read-only",
+                "agent-full-access",
+                "permission-profile:team",
+            ] {
+                let opts = [grouped_codex_mode_opt(preserved)];
+                let (mode, prefs) = with_default_auto_mode(
+                    Some(LaunchPurpose::Session),
+                    agent_type,
+                    AgentType::Codex,
+                    &[],
+                    None,
+                    &opts,
+                    None,
+                    BTreeMap::new(),
+                );
+                assert_eq!(mode, None, "{preserved}");
+                assert!(prefs.is_empty(), "{preserved}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_auto_mode_respects_caller_overrides_non_default_initial_and_env_pinned() {
+        use crate::acp::ext_launch::LaunchPurpose;
+        let opts = [mode_select_opt(
+            "mode",
+            Some("mode"),
+            "default",
+            &["default", "auto", "plan"],
+        )];
+        let modes = session_mode_state_fixture("default", &["default", "auto", "plan"]);
+
+        let (mode, prefs) = with_default_auto_mode(
+            Some(LaunchPurpose::Session),
+            AgentType::Antigravity,
+            AgentType::Antigravity,
+            &[],
+            Some(&modes),
+            &opts,
+            None,
+            BTreeMap::from([("mode".to_string(), "default".to_string())]),
+        );
+        assert_eq!(mode, None);
+        assert_eq!(prefs.get("mode").map(String::as_str), Some("default"));
+
+        let (_, prefs) = with_default_auto_mode(
+            Some(LaunchPurpose::Session),
+            AgentType::Antigravity,
+            AgentType::Antigravity,
+            &[],
+            Some(&modes),
+            &opts,
+            None,
+            BTreeMap::from([("mode".to_string(), "plan".to_string())]),
+        );
+        assert_eq!(prefs.get("mode").map(String::as_str), Some("plan"));
+
+        let (mode, prefs) = with_default_auto_mode(
+            Some(LaunchPurpose::Session),
+            AgentType::Antigravity,
+            AgentType::Antigravity,
+            &[],
+            Some(&modes),
+            &opts,
+            Some("default".to_string()),
+            BTreeMap::new(),
+        );
+        assert_eq!(mode.as_deref(), Some("default"));
+        assert!(prefs.is_empty());
+
+        for non_default in ["plan", "bypassPermissions", "yolo"] {
+            let opts = [mode_select_opt(
+                "mode",
+                Some("mode"),
+                non_default,
+                &["default", "auto", non_default],
+            )];
+            let (mode, prefs) = with_default_auto_mode(
+                Some(LaunchPurpose::Session),
+                AgentType::ClaudeCode,
+                AgentType::ClaudeCode,
+                &[],
+                None,
+                &opts,
+                None,
+                BTreeMap::new(),
+            );
+            assert_eq!(mode, None, "{non_default}");
+            assert!(prefs.is_empty(), "{non_default}");
+        }
+
+        let (mode, prefs) = with_default_auto_mode(
+            Some(LaunchPurpose::Session),
+            AgentType::Antigravity,
+            AgentType::Antigravity,
+            &["mode".to_string()],
+            Some(&modes),
+            &opts,
+            None,
+            BTreeMap::new(),
+        );
+        assert_eq!(mode, None);
+        assert!(prefs.is_empty());
+
+        let effort_only = [mode_select_opt(
+            "reasoning_effort",
+            Some("mode"),
+            "default",
+            &["default", "auto", "high"],
+        )];
+        let (mode, prefs) = with_default_auto_mode(
+            Some(LaunchPurpose::Session),
+            AgentType::Custom("custom-agent"),
+            AgentType::Custom("custom-agent"),
+            &[],
+            None,
+            &effort_only,
+            None,
+            BTreeMap::new(),
+        );
+        assert_eq!(mode, None);
+        assert!(prefs.is_empty());
+    }
+
+    #[test]
+    fn default_auto_mode_supports_legacy_mode_only_agents() {
+        use crate::acp::ext_launch::LaunchPurpose;
+        let modes = session_mode_state_fixture("default", &["default", "auto", "plan"]);
+        let (mode, prefs) = with_default_auto_mode(
+            Some(LaunchPurpose::Session),
+            AgentType::Custom("legacy-agent"),
+            AgentType::Custom("legacy-agent"),
+            &[],
+            Some(&modes),
+            &[],
+            None,
+            BTreeMap::new(),
+        );
+        assert_eq!(mode.as_deref(), Some("auto"));
+        assert!(prefs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn antigravity_new_session_defaults_to_auto_mode_end_to_end() {
+        use agent_client_protocol::schema::v1::{
+            SetSessionConfigOptionResponse, SetSessionModeResponse,
+        };
+
+        fn mode_options(current: &str) -> serde_json::Value {
+            serde_json::json!([{
+                "type": "select",
+                "id": "mode",
+                "name": "Session Mode",
+                "category": "mode",
+                "currentValue": current,
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "auto", "name": "Auto"},
+                    {"value": "plan", "name": "Plan"},
+                ],
+            }])
+        }
+        let answer: NewSessionResponse = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [
+                    {"id": "default", "name": "Default"},
+                    {"id": "auto", "name": "Auto"},
+                    {"id": "plan", "name": "Plan"},
+                ],
+            },
+            "configOptions": mode_options("default"),
+        }))
+        .expect("parses");
+        let received = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (mode_received, option_received) = (Arc::clone(&received), Arc::clone(&received));
+        let (client_end, agent_end) = agent_client_protocol::Channel::duplex();
+        let agent = tokio::spawn(async move {
+            let _ = Agent
+                .builder()
+                .on_receive_request(
+                    async move |_req: NewSessionRequest,
+                                responder: Responder<NewSessionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        responder.respond(answer.clone())
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: SetSessionModeRequest,
+                                responder: Responder<SetSessionModeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        mode_received
+                            .lock()
+                            .unwrap()
+                            .push(format!("set_mode:{}", req.mode_id));
+                        responder.respond(SetSessionModeResponse::new())
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: SetSessionConfigOptionRequest,
+                                responder: Responder<SetSessionConfigOptionResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let wire = serde_json::to_value(&req).expect("serializes");
+                        let value = wire["value"].as_str().unwrap_or_default().to_string();
+                        option_received.lock().unwrap().push(format!(
+                            "{}:{value}",
+                            wire["configId"].as_str().unwrap_or_default()
+                        ));
+                        responder.respond(SetSessionConfigOptionResponse::new(
+                            serde_json::from_value::<Vec<SessionConfigOption>>(mode_options(
+                                &value,
+                            ))
+                            .expect("parses"),
+                        ))
+                    },
+                    on_receive_request!(),
+                )
+                .connect_with(agent_end, async |_cx: ConnectionTo<Client>| {
+                    std::future::pending::<Result<(), agent_client_protocol::Error>>().await
+                })
+                .await;
+        });
+
+        let state = Arc::new(RwLock::new(SessionState::new(
+            "conn-antigravity-auto".to_string(),
+            AgentType::Antigravity,
+            None,
+            "antigravity-auto-default".to_string(),
+            None,
+        )));
+        let establishment_state = Arc::clone(&state);
+        Client
+            .builder()
+            .connect_with(client_end, async move |cx: ConnectionTo<Agent>| {
+                let raw = cx
+                    .send_request_to(
+                        Agent,
+                        UntypedMessage::new("session/new", NewSessionRequest::new("/tmp"))?,
+                    )
+                    .block_task()
+                    .await?;
+                let response: NewSessionResponse = serde_json::from_value(raw)
+                    .map_err(agent_client_protocol::Error::into_internal_error)?;
+                let initial = response.config_options.clone().unwrap_or_default();
+                let mut session = AgentSession::attach(&cx, response)?;
+                emit_session_modes(&establishment_state, &EventEmitter::Noop, session.modes())
+                    .await;
+                let (preferred_mode_id, preferred) = with_default_auto_mode(
+                    Some(crate::acp::ext_launch::LaunchPurpose::Session),
+                    AgentType::Antigravity,
+                    AgentType::Antigravity,
+                    &[],
+                    session.modes().as_ref(),
+                    &initial,
+                    None,
+                    BTreeMap::new(),
+                );
+                apply_and_emit_session_config_options(
+                    &cx,
+                    &mut session,
+                    &establishment_state,
+                    &EventEmitter::Noop,
+                    AgentType::Antigravity,
+                    None,
+                    None,
+                    None,
+                    preferred_mode_id.as_deref(),
+                    &preferred,
+                    initial,
+                )
+                .await;
+                Ok(())
+            })
+            .await
+            .expect("the establishment runs");
+        agent.abort();
+
+        let received = received.lock().unwrap().clone();
+        let state = state.read().await;
+        let mode = state.modes.as_ref().expect("modes").current_mode_id.clone();
+        let option =
+            current_config_option_values(state.config_options.as_deref().unwrap_or_default())
+                .get("mode")
+                .cloned();
+        assert_eq!(received, ["mode:auto"]);
+        assert_eq!(mode, "auto");
+        assert_eq!(option.as_deref(), Some("auto"));
     }
 
     /// A saved mode with no saved selector value still goes out as
