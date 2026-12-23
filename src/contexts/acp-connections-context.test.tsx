@@ -13,6 +13,7 @@ import {
 import {
   AcpConnectionsProvider,
   extractRemoteAttentionEntries,
+  getCachedSelectors,
   modeOptionsPointedAt,
   modesFollowingModeOption,
   STREAM_FLUSH_FRAME_MS,
@@ -2343,6 +2344,211 @@ describe("AcpConnectionsProvider reconnect (status-icon button)", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it("caches promptCapabilities per agent from live events and snapshots", async () => {
+    const agent = "custom:prompt-caps-cache-test" as never
+    h.acpFindConnectionForConversation.mockResolvedValue(null)
+    await mountProvider()
+    await act(async () => {
+      await h.actions!.connect(TAB, agent, "/tmp/caps", "sess-caps", 901)
+    })
+
+    const caps = { image: true, audio: false, embedded_context: true }
+    act(() => {
+      emitAcpEvent(latestAttachHandlers(), {
+        seq: 1,
+        connection_id: "spawned-conn",
+        type: "prompt_capabilities",
+        prompt_capabilities: caps,
+      })
+    })
+    expect(getCachedSelectors(agent)?.promptCapabilities).toEqual(caps)
+    expect(h.store!.getConnection(TAB)?.promptCapabilitiesKnown).toBe(true)
+
+    const snapAgent = "custom:prompt-caps-snap-test" as never
+    const snapCaps = { image: false, audio: true, embedded_context: true }
+    h.denormalizeSnapshot.mockReturnValue({
+      connectionId: "snap-conn",
+      status: "connected",
+      sessionId: "snap-sess",
+      modes: null,
+      configOptions: null,
+      availableCommands: null,
+      usage: null,
+      liveMessage: null,
+      pendingPermission: null,
+      pendingAskQuestion: null,
+      pendingUserMessage: null,
+      promptCapabilities: snapCaps,
+      selectorsReady: false,
+      supportsFork: false,
+      configStale: false,
+      configStaleKind: null,
+      lastError: null,
+      eventSeq: 2,
+      activeDelegations: [],
+      delegatedChildren: [],
+    })
+    h.acpConnect.mockResolvedValue("snap-conn")
+    await act(async () => {
+      await h.actions!.connect("tab-snap", snapAgent, "/tmp/caps", "s2", 902)
+    })
+    hydrateSnapshot(latestAttachHandlers(), {
+      event_seq: 2,
+    } as unknown as LiveSessionSnapshot)
+    expect(getCachedSelectors(snapAgent)?.promptCapabilities).toEqual(snapCaps)
+  })
+
+  it("disconnects a stale connect immediately when the active connect cannot dedup onto it", async () => {
+    vi.useFakeTimers()
+    try {
+      h.acpFindConnectionForConversation.mockResolvedValue(null)
+      await mountProvider()
+
+      let answerFirst: (connectionId: string) => void = () => {}
+      let answerSecond: (connectionId: string) => void = () => {}
+      h.acpConnect
+        .mockImplementationOnce(
+          () =>
+            new Promise<string>((resolve) => {
+              answerFirst = resolve
+            })
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise<string>((resolve) => {
+              answerSecond = resolve
+            })
+        )
+
+      // Fresh session (sessionId: undefined) can never dedup on the backend.
+      await act(async () => {
+        void h.actions!.connect(TAB, "codex", "/tmp/a", undefined, 1)
+        await Promise.resolve()
+      })
+      // Switch agent so the second connect preempts the first and stays in flight.
+      await act(async () => {
+        void h.actions!.connect(TAB, "claude_code", "/tmp/a", undefined, 1)
+        await Promise.resolve()
+      })
+
+      await act(async () => {
+        answerFirst("stale-fresh-conn")
+        await Promise.resolve()
+      })
+      expect(h.acpDisconnect).toHaveBeenCalledWith("stale-fresh-conn")
+
+      await act(async () => {
+        answerSecond("live-claude-conn")
+        await Promise.resolve()
+      })
+      expect(h.store!.getConnection(TAB)?.connectionId).toBe("live-claude-conn")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("defers stale connect teardown when an identical resumed session is still in flight", async () => {
+    vi.useFakeTimers()
+    try {
+      h.acpFindConnectionForConversation.mockResolvedValue(null)
+      await mountProvider()
+
+      let answerFirst: (connectionId: string) => void = () => {}
+      let answerSecond: (connectionId: string) => void = () => {}
+      h.acpConnect
+        .mockImplementationOnce(
+          () =>
+            new Promise<string>((resolve) => {
+              answerFirst = resolve
+            })
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise<string>((resolve) => {
+              answerSecond = resolve
+            })
+        )
+
+      await act(async () => {
+        void h
+          .actions!.connect(TAB, "codex", "/tmp/a", "sess-shared", 1)
+          .catch(() => {})
+        await Promise.resolve()
+      })
+      const pendingReconnect = h.actions!.reconnect(TAB)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_000)
+      })
+      await act(async () => {
+        answerFirst("stale-resumed-conn")
+        await Promise.resolve()
+      })
+      expect(h.acpDisconnect).not.toHaveBeenCalledWith("stale-resumed-conn")
+
+      await act(async () => {
+        answerSecond("new-resumed-conn")
+        await pendingReconnect
+      })
+      expect(h.acpDisconnect).toHaveBeenCalledWith("stale-resumed-conn")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("defers stale connect teardown when resumed workingDir differs only in formatting", async () => {
+    await mountProvider()
+
+    let answerFirst: (connectionId: string) => void = () => {}
+    let answerSecond: (connectionId: string) => void = () => {}
+    h.acpConnect
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            answerFirst = resolve
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            answerSecond = resolve
+          })
+      )
+
+    await act(async () => {
+      void h
+        .actions!.connect(
+          TAB,
+          "codex",
+          "D:\\PhD\\Git\\Dataset_HPC\\",
+          "sid-fmt",
+          1
+        )
+        .catch(() => {})
+      await Promise.resolve()
+    })
+    // Different casing/separators/trailing slash still normalize to the same
+    // backend dedup key in find_connection_for_reuse.
+    await act(async () => {
+      void h
+        .actions!.connect(TAB, "codex", "d:/phd/git/dataset_hpc", "sid-fmt", 1)
+        .catch(() => {})
+      await Promise.resolve()
+    })
+
+    await act(async () => {
+      answerFirst("shared-fmt-conn")
+      await Promise.resolve()
+    })
+    expect(h.acpDisconnect).not.toHaveBeenCalledWith("shared-fmt-conn")
+
+    await act(async () => {
+      answerSecond("shared-fmt-conn")
+      await Promise.resolve()
+    })
+    expect(h.store!.getConnection(TAB)?.connectionId).toBe("shared-fmt-conn")
+    expect(h.acpDisconnect).not.toHaveBeenCalledWith("shared-fmt-conn")
   })
 
   it("resumes a session known only from a snapshot hydrate (cold attach)", async () => {
@@ -10307,15 +10513,15 @@ describe("a switch that lands while another agent is still connecting", () => {
     ])
     expect(h.store!.getConnectPending(TAB)?.agentType).toBe("gemini")
 
-    // An abandoned spawn answering while the newest is still connecting is
-    // held until that one settles (it could have been handed the same
-    // connection), and never registered.
+    // An abandoned spawn for a different agent (or fresh session) cannot be
+    // deduped onto the active request, so it is disconnected immediately and
+    // never registered.
     await act(async () => {
       spawns.get("claude_code")!()
       await first
     })
     expect(h.store!.getConnection(TAB)).toBeUndefined()
-    expect(h.acpDisconnect).not.toHaveBeenCalledWith("claude_code-conn")
+    expect(h.acpDisconnect).toHaveBeenCalledWith("claude_code-conn")
 
     await act(async () => {
       spawns.get("gemini")!()

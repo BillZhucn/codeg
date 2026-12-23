@@ -1075,6 +1075,19 @@ pub struct SessionState {
     /// loop's cancel paths cancel the calls still waiting. Unused while
     /// extensions are off. Never on the snapshot.
     pub ext_host_tools: crate::acp::ext_host_tool::HostToolQueue,
+
+    /// The session id this connection was asked to resume/load, recorded
+    /// before `SessionStarted` arrives so draining/reconnect checks know which
+    /// session a mid-handshake connection targets. Never on the snapshot.
+    pub requested_session_id: Option<String>,
+
+    /// Signalled from the process `on_exit` hook after `child_pid` is zeroed.
+    /// Never on the snapshot.
+    pub child_exited: Arc<tokio::sync::Notify>,
+
+    /// Optional cap on `codex_session_has_active_writer` retries during
+    /// handshake (`None` uses the full startup budget). Never on the snapshot.
+    pub codex_active_writer_retry_budget: Option<std::time::Duration>,
 }
 
 /// The two writers of a `TurnComplete`'s conversation status.
@@ -1251,6 +1264,9 @@ impl SessionState {
             pending_extension_instructions: Vec::new(),
             ext_system_prompt_supported: false,
             ext_host_tools: Default::default(),
+            requested_session_id: None,
+            child_exited: Arc::new(tokio::sync::Notify::new()),
+            codex_active_writer_retry_budget: None,
         }
     }
 
