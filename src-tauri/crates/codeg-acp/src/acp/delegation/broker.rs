@@ -3958,7 +3958,7 @@ impl DelegationBroker {
     /// cascade-canceled when its former parent closes.
     #[codeg_macros::boxed_async]
     pub async fn detach_child(&self, child_conversation_id: i32) {
-        let removed_any = {
+        let (removed_any, detached_running) = {
             let mut inner = self.pending.inner.lock().await;
             let completed_keys: Vec<String> = inner
                 .completed
@@ -3972,17 +3972,51 @@ impl DelegationBroker {
                     removed = true;
                 }
             }
-            let before_running = inner.running.len();
-            inner
+            let running_keys: Vec<String> = inner
                 .running
-                .retain(|_, task| task.child_conversation_id != child_conversation_id);
-            if inner.running.len() != before_running {
-                removed = true;
+                .iter()
+                .filter(|(_, task)| task.child_conversation_id == child_conversation_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut detached_running = Vec::with_capacity(running_keys.len());
+            for key in running_keys {
+                if let Some(task) = inner.running.remove(&key) {
+                    detached_running.push(task);
+                    removed = true;
+                }
             }
-            removed
+            (removed, detached_running)
         };
         if removed_any {
             self.result_notify.notify_waiters();
+        }
+        // Publish parent-side lifecycle cleanup so `delegated_children` and
+        // `active_delegations` drop the detached child without canceling or
+        // disconnecting its connection, and without recording an assistant
+        // completion/failure outcome.
+        for task in detached_running {
+            self.event_emitter
+                .emit_child_running(
+                    &task.parent_connection_id,
+                    &task.child_connection_id,
+                    false,
+                )
+                .await;
+            if !is_synthetic_parent_tool_use_id(&task.parent_tool_use_id) {
+                self.event_emitter
+                    .emit_completed(
+                        &task.parent_connection_id,
+                        &task.parent_tool_use_id,
+                        &task.child_connection_id,
+                        task.child_conversation_id,
+                        task.agent_type,
+                        task.assistant.as_ref(),
+                        DelegationResultSummary::Err {
+                            error_code: "detached".to_string(),
+                        },
+                    )
+                    .await;
+            }
         }
     }
 
@@ -11845,9 +11879,9 @@ mod tests {
         mock.queue_send(Ok(50)).await;
         mock.queue_spawn(Ok("child-done".into())).await;
         mock.queue_send(Ok(51)).await;
-        let broker =
-            DelegationBroker::new(mock.clone() as Arc<dyn ConnectionSpawner>, shallow_lookup());
-        enable_delegation(&broker).await;
+        let writer = Arc::new(MockMetaWriter::new());
+        let emitter = Arc::new(MockEventEmitter::new());
+        let broker = broker_with_emitter(mock.clone(), writer, emitter.clone()).await;
 
         let ack_run = broker.start_delegation(request(1, "pt-run")).await;
         let run_id = ack_run.task_id.unwrap();
@@ -11858,6 +11892,8 @@ mod tests {
             .await;
         mock.cancels.lock().await.clear();
         mock.disconnects.lock().await.clear();
+        emitter.child_running_calls.lock().await.clear();
+        emitter.calls.lock().await.clear();
 
         // Detach running child 50 and completed child 51.
         broker.detach_child(50).await;
@@ -11866,6 +11902,22 @@ mod tests {
         assert!(mock.disconnects.lock().await.is_empty());
         assert!(!broker.pending.inner.lock().await.running.contains_key(&run_id));
         assert!(!broker.pending.inner.lock().await.completed.contains_key(&done_id));
+        assert_eq!(
+            *emitter.child_running_calls.lock().await,
+            vec![("parent-conn".to_string(), "child-run".to_string(), false)]
+        );
+        let emitted = emitter.snapshot().await;
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].parent_connection_id, "parent-conn");
+        assert_eq!(emitted[0].parent_tool_use_id, "pt-run");
+        assert_eq!(emitted[0].child_connection_id, "child-run");
+        assert_eq!(emitted[0].child_conversation_id, 50);
+        assert_eq!(
+            emitted[0].result,
+            DelegationResultSummary::Err {
+                error_code: "detached".to_string(),
+            }
+        );
 
         // Closing the former parent must not cancel/disconnect detached child 50.
         broker.cancel_by_parent("parent-conn").await;
