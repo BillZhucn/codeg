@@ -53,6 +53,7 @@ function pickThenLeave() {
 }
 
 beforeEach(() => {
+  localStorage.clear()
   resetTabStore()
   resetAppWorkspaceStore()
   store().setAgentAvailability(AGENTS, true)
@@ -133,10 +134,9 @@ describe("an agent picked by hand in a draft", () => {
     ).toBe("codex")
     await settle()
     expect(tab(draft)?.agentType).toBe("codex")
-    // Replaced: the old pick no longer protects the agent that took its place.
-    expect(store().openNewConversationTab(1, "/repo1").agentType).toBe(
-      "claude_code"
-    )
+    // The reused draft stays on the last explicitly picked agent once opened
+    // without inherit/force.
+    expect(store().openNewConversationTab(1, "/repo1").agentType).toBe(PICK)
     await settle()
 
     store().confirmDraftAgent(draft, PICK)
@@ -224,13 +224,46 @@ describe("an agent picked by hand in a draft", () => {
     expect(tab(draft)?.agentType).toBe("open_code")
   })
 
-  it("ends with the send: the next draft starts from the defaults again", () => {
+  it("remembers the last picked agent for the next draft after send and restart", () => {
     const draft = store().openNewConversationTab(1, "/repo1").tabId
     store().confirmDraftAgent(draft, PICK)
     store().bindConversationTab(draft, 21, PICK, "sent")
     expect(tab(draft)?.agentPicked).toBeFalsy()
     const next = store().openNewConversationTab(1, "/repo1")
     expect(next.tabId).not.toBe(draft)
-    expect(next.agentType).toBe("claude_code")
+    expect(next.agentType).toBe(PICK)
+
+    // Survives store reset (simulating an app restart with localStorage intact).
+    resetTabStore()
+    store().setAgentAvailability(AGENTS, true)
+    const reopened = store().openNewConversationTab(1, "/repo1")
+    expect(reopened.agentType).toBe(PICK)
+  })
+
+  it("does not overwrite the remembered agent on automatic fallback", () => {
+    const draft = store().openNewConversationTab(1, "/repo1").tabId
+    store().confirmDraftAgent(draft, PICK)
+    store().setDraftAgentFromFallback(draft, "codex")
+    store().bindConversationTab(draft, 22, "codex", "sent")
+    expect(store().openNewConversationTab(1, "/repo1").agentType).toBe(PICK)
+  })
+
+  it("keeps folder default above the remembered agent and falls back when unavailable", () => {
+    const draft = store().openNewConversationTab(1, "/repo1").tabId
+    store().confirmDraftAgent(draft, PICK)
+    store().bindConversationTab(draft, 23, PICK, "sent")
+
+    setFolders({ 1: null, 2: "open_code" })
+    resetTabStore()
+    store().setAgentAvailability(AGENTS, true)
+    expect(store().openNewConversationTab(2, "/repo2").agentType).toBe(
+      "open_code"
+    )
+
+    resetTabStore()
+    store().setAgentAvailability(["claude_code", "codex"], true)
+    expect(store().openNewConversationTab(1, "/repo1").agentType).toBe(
+      "claude_code"
+    )
   })
 })

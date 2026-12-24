@@ -68,6 +68,8 @@ import {
   type CanvasSurfaceKey,
 } from "@/lib/canvas-view-storage"
 import { resolveDefaultAgent } from "@/lib/resolve-default-agent"
+import { getSavedLastAgent } from "@/lib/selector-prefs-storage"
+import { useSortedAvailableAgents } from "@/hooks/use-sorted-available-agents"
 import {
   AGENT_DISPLAY_ORDER,
   type AgentType,
@@ -258,6 +260,8 @@ function CanvasFlow({
   // this route, which is exactly what makes the canvas agree with the tab
   // strip's own new-conversation button.
   const activeFolderId = useAppWorkspaceStore((s) => s.activeFolderId)
+  const { sortedTypes: sortedAvailableAgents, fresh: agentsFresh } =
+    useSortedAvailableAgents()
 
   // ── View state (client-local, restored from the last visit) ──
 
@@ -1944,8 +1948,9 @@ function CanvasFlow({
       const { agentType } = resolveDefaultAgent({
         folderDefault,
         inherit: null,
-        sortedTypes: [],
-        fresh: false,
+        lastSelected: getSavedLastAgent(),
+        sortedTypes: sortedAvailableAgents,
+        fresh: agentsFresh,
       })
       const id = randomUUID()
       activateSurface(draftSurfaceKey(id))
@@ -1962,7 +1967,14 @@ function CanvasFlow({
         },
       ])
     },
-    [activeFolderId, allFolders, activateSurface, setDraftsPersisted]
+    [
+      activeFolderId,
+      allFolders,
+      sortedAvailableAgents,
+      agentsFresh,
+      activateSurface,
+      setDraftsPersisted,
+    ]
   )
 
   // ── Element shortcuts ──

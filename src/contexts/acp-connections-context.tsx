@@ -4023,6 +4023,12 @@ export interface ConnectErrorInfo {
   opensAgentSettings: boolean
 }
 
+export interface PendingConfigPicks {
+  agentType: AgentType
+  values: Record<string, string>
+  generation: number
+}
+
 interface InternalStore {
   connections: ConnectionsMap
   /** contextKey → the in-flight `connect()` for it, or the newest request
@@ -4030,6 +4036,8 @@ interface InternalStore {
   connectPending: Map<string, ConnectPendingInfo>
   /** contextKey → why its last `connect()` failed (see ConnectErrorInfo). */
   connectErrors: Map<string, ConnectErrorInfo>
+  /** contextKey → config picks made while connecting or switching agents. */
+  pendingConfigPicks: Map<string, PendingConfigPicks>
   activeKey: string | null
   keyListeners: Map<string, Set<() => void>>
   activeKeyListeners: Set<() => void>
@@ -4054,6 +4062,8 @@ export interface ConnectionStoreApi {
   /** Why the last `connect()` for this key failed, or undefined. Reference-
    *  stable until the next change, like `getConnectPending`. */
   getConnectError(key: string): ConnectErrorInfo | undefined
+  /** Config picks staged for this key while connecting or switching agents. */
+  getPendingConfigPicks?(key: string): PendingConfigPicks | undefined
   getActiveKey(): string | null
   subscribeKey(key: string, cb: () => void): () => void
   subscribeActiveKey(cb: () => void): () => void
@@ -4178,9 +4188,8 @@ export interface AcpActionsValue {
   setMode(contextKey: string, modeId: string): Promise<void>
   /**
    * Apply a config option pick. `saveAsDefault` also records it as the
-   * new-conversation default — only an explicit pick in a DRAFT does that
-   * (codeg#1179); a pick in an existing conversation is persisted on its row
-   * by the backend and never touches the default.
+   * new-conversation default for future drafts; an existing conversation's
+   * own selection stays isolated on its row (`conversation.selector_state`).
    */
   setConfigOption(
     contextKey: string,
@@ -4188,6 +4197,17 @@ export interface AcpActionsValue {
     valueId: string,
     opts?: { saveAsDefault?: boolean }
   ): Promise<void>
+  /**
+   * Stage a config option pick while `contextKey` is still connecting or
+   * switching agents so it is applied once the target agent connects.
+   */
+  stageConfigOption?(
+    contextKey: string,
+    agentType: AgentType,
+    configId: string,
+    valueId: string,
+    opts?: { saveAsDefault?: boolean }
+  ): void
   /**
    * Record the composer's pending mode pick for a persisted conversation
    * (optimistic; rolled back when the backend refuses or vetoes it).
@@ -4584,6 +4604,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     connections: new Map(),
     connectPending: new Map(),
     connectErrors: new Map(),
+    pendingConfigPicks: new Map(),
     activeKey: null,
     keyListeners: new Map(),
     activeKeyListeners: new Set(),
@@ -4753,6 +4774,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // `reconnect` for callbacks created before it is (a connect failure's
   // "Retry").
   const reconnectRef = useRef<AcpActionsValue["reconnect"] | null>(null)
+  const setConfigOptionRef = useRef<AcpActionsValue["setConfigOption"] | null>(
+    null
+  )
 
   /**
    * Rebuild the `conversation → blocking prompt` index from every connection
@@ -5053,6 +5077,99 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       notifyKeyListeners(key)
     },
     [notifyKeyListeners]
+  )
+
+  const setPendingConfigPicks = useCallback(
+    (key: string, info: PendingConfigPicks | null) => {
+      const { pendingConfigPicks } = storeRef.current
+      if (info === null) {
+        if (!pendingConfigPicks.delete(key)) return
+      } else {
+        pendingConfigPicks.set(key, info)
+      }
+      notifyKeyListeners(key)
+    },
+    [notifyKeyListeners]
+  )
+
+  const stageConfigOption = useCallback(
+    (
+      contextKey: string,
+      agentType: AgentType,
+      configId: string,
+      valueId: string,
+      opts?: { saveAsDefault?: boolean }
+    ) => {
+      if (
+        opts?.saveAsDefault &&
+        !isSessionModeConfigTarget(
+          configId,
+          selectorsCache.get(agentType)?.configOptions
+        )
+      ) {
+        saveConfigPreference(agentType, configId, valueId)
+      }
+      const existing = storeRef.current.pendingConfigPicks.get(contextKey)
+      if (existing && existing.agentType === agentType) {
+        setPendingConfigPicks(contextKey, {
+          agentType,
+          values: { ...existing.values, [configId]: valueId },
+          generation: existing.generation + 1,
+        })
+      } else {
+        setPendingConfigPicks(contextKey, {
+          agentType,
+          values: { [configId]: valueId },
+          generation: 1,
+        })
+      }
+    },
+    [setPendingConfigPicks]
+  )
+
+  const replayPendingConfigPicks = useCallback(
+    (
+      contextKey: string,
+      agentType: AgentType,
+      connectionId: string,
+      skipValues?: Record<string, string> | null
+    ) => {
+      const staged = storeRef.current.pendingConfigPicks.get(contextKey)
+      if (!staged || staged.agentType !== agentType) return
+      setPendingConfigPicks(contextKey, null)
+      const entries = Object.entries(staged.values).filter(
+        ([configId, valueId]) => !skipValues || skipValues[configId] !== valueId
+      )
+      if (entries.length === 0) return
+      const cachedOptions = selectorsCache.get(agentType)?.configOptions
+      const isModelKey = (id: string) =>
+        id === "model" ||
+        cachedOptions?.some((o) => o.id === id && o.category === "model") ===
+          true
+      entries.sort(([a], [b]) => Number(isModelKey(b)) - Number(isModelKey(a)))
+      void (async () => {
+        for (const [configId, valueId] of entries) {
+          if (
+            storeRef.current.connections.get(contextKey)?.connectionId !==
+            connectionId
+          ) {
+            return
+          }
+          try {
+            await setConfigOptionRef.current?.(contextKey, configId, valueId, {
+              saveAsDefault: false,
+            })
+          } catch (e) {
+            console.error(
+              "[acp-context] replay pending config option failed:",
+              configId,
+              e
+            )
+          }
+        }
+      })()
+    },
+    [setPendingConfigPicks]
   )
 
   /** Publish (or retire) why the last `connect()` for a key failed — see
@@ -5480,6 +5597,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       },
       getConnectError(key: string) {
         return storeRef.current.connectErrors.get(key)
+      },
+      getPendingConfigPicks(key: string) {
+        return storeRef.current.pendingConfigPicks.get(key)
       },
       getActiveKey() {
         return storeRef.current.activeKey
@@ -8934,6 +9054,11 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       // too. Background `attachOnly` probes leave any existing error intact.
       if (!attachOnly) {
         setConnectError(contextKey, null)
+        const existingStaged =
+          storeRef.current.pendingConfigPicks.get(contextKey)
+        if (existingStaged && existingStaged.agentType !== agentType) {
+          setPendingConfigPicks(contextKey, null)
+        }
       }
       // Publish THIS attempt's failure — unless the surface let go of the
       // attempt meanwhile (`disconnect()` marks it abandoned) or parked a
@@ -9120,6 +9245,11 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             existing.status !== "disconnected" &&
             existing.status !== "error"
           ) {
+            replayPendingConfigPicks(
+              contextKey,
+              agentType,
+              existing.connectionId
+            )
             return
           }
           if (
@@ -9227,6 +9357,11 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               orphanConn.connectionId,
               orphanCursor
             )
+            replayPendingConfigPicks(
+              contextKey,
+              agentType,
+              orphanConn.connectionId
+            )
             return
           }
         }
@@ -9294,6 +9429,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               nextWorkingDir,
               isStale
             )
+            if (attached) {
+              replayPendingConfigPicks(
+                contextKey,
+                agentType,
+                discovered.connection_id
+              )
+            }
             // Attached (or superseded) — done. Otherwise the connection died
             // between discovery and the attach, so fall through and spawn one
             // rather than leaving a viewer bound to a dead id.
@@ -9329,13 +9471,23 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         // With any one-off selection this surface was opened with (the ask
         // composer's pick, `setConnectSelection`) laid over the default.
         const savedPrefs = getSavedPrefsForConnect(agentType, contextKey)
+        const stagedBefore = storeRef.current.pendingConfigPicks.get(contextKey)
+        const stagedSnapshot =
+          stagedBefore?.agentType === agentType
+            ? { ...stagedBefore.values }
+            : null
+        const isPersisted = conversationId != null && conversationId > 0
+        const mergedConfigValues =
+          !isPersisted && stagedSnapshot
+            ? { ...savedPrefs.configValues, ...stagedSnapshot }
+            : savedPrefs.configValues
         const connectionId = await acpConnect(
           agentType,
           workingDir,
           sessionId,
           savedPrefs.modeId,
-          savedPrefs.configValues,
-          conversationId != null && conversationId > 0 ? conversationId : null
+          mergedConfigValues,
+          isPersisted ? conversationId : null
         )
 
         // If disconnect was requested while connect was in flight, tear down
@@ -9451,6 +9603,17 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             }
           }
         }
+        if (
+          storeRef.current.connections.get(contextKey)?.connectionId ===
+          connectionId
+        ) {
+          replayPendingConfigPicks(
+            contextKey,
+            agentType,
+            connectionId,
+            isPersisted ? null : stagedSnapshot
+          )
+        }
       } catch (err) {
         const pendingRequest = pendingConnectRequestsRef.current.get(contextKey)
         const superseded =
@@ -9560,11 +9723,13 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       preemptInFlightConnect,
       refreshAttention,
       releaseConnectionRoute,
+      replayPendingConfigPicks,
       resolveConnectBlockState,
       seedDelegationsFromSnapshot,
       setActiveKey,
       setConnectError,
       setConnectPending,
+      setPendingConfigPicks,
       setupAttachSubscription,
       t,
       teardownAttachSubscription,
@@ -9575,6 +9740,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   const disconnect = useCallback(
     async (contextKey: string, onlyIfIdle = false): Promise<boolean> => {
       pendingConnectRequestsRef.current.delete(contextKey)
+      setPendingConfigPicks(contextKey, null)
       // Whatever the surface does next — close, switch agent, reconnect — the
       // last attempt's failure no longer describes it.
       setConnectError(contextKey, null)
@@ -9666,6 +9832,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       releaseConnectionRoute,
       retireTurnFailures,
       setConnectError,
+      setPendingConfigPicks,
       teardownAttachSubscription,
     ]
   )
@@ -9680,6 +9847,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
   // longer in `openTabKeys`, so nothing else keeps it alive.
   const disconnectIfIdle = useCallback(
     async (contextKey: string) => {
+      setPendingConfigPicks(contextKey, null)
       const conn = storeRef.current.connections.get(contextKey)
       // Owners only: a viewer's disconnect just detaches (it never
       // acpDisconnects), and leaving one attached would leak its subscription
@@ -9687,7 +9855,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       if (conn && !conn.isViewer && isConnectionBusy(conn)) return
       await disconnect(contextKey, true)
     },
-    [disconnect]
+    [disconnect, setPendingConfigPicks]
   )
 
   const reapplyConfig = useCallback(
@@ -9921,6 +10089,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     for (const key of Array.from(storeRef.current.connectErrors.keys())) {
       setConnectError(key, null)
     }
+    for (const key of Array.from(storeRef.current.pendingConfigPicks.keys())) {
+      setPendingConfigPicks(key, null)
+    }
     // Same reuse hazard: remembered connect params must not let a reconnect
     // resurrect the previous backend's session under a recycled key.
     lastConnectParamsRef.current.clear()
@@ -9936,6 +10107,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     dispatch,
     retireTurnFailures,
     setConnectError,
+    setPendingConfigPicks,
     teardownAttachSubscription,
   ])
 
@@ -10049,20 +10221,35 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       opts?: { saveAsDefault?: boolean }
     ) => {
       const conn = storeRef.current.connections.get(contextKey)
-      if (!conn) return
+      if (!conn) {
+        const pending = storeRef.current.connectPending.get(contextKey)
+        if (pending) {
+          stageConfigOption(
+            contextKey,
+            pending.agentType,
+            configId,
+            valueId,
+            opts
+          )
+        }
+        return
+      }
       dispatch({
         type: "CONFIG_OPTION_CHANGED",
         contextKey,
         configId,
         valueId,
       })
-      // Only an explicit non-mode pick in a draft becomes the new-conversation
-      // default; session mode always starts from the backend default auto mode,
-      // and an existing conversation's pick is stored on its own row by the
-      // backend.
+      // Non-mode picks update the per-agent new-conversation default while
+      // existing conversations keep their own selection on their row; session
+      // mode always starts from the backend default auto mode.
       if (
         opts?.saveAsDefault &&
-        !isSessionModeConfigTarget(configId, conn.configOptions)
+        !isSessionModeConfigTarget(
+          configId,
+          conn.configOptions ??
+            selectorsCache.get(conn.agentType)?.configOptions
+        )
       ) {
         saveConfigPreference(conn.agentType, configId, valueId)
       }
@@ -10073,8 +10260,12 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
         acpSetConfigOption(conn.connectionId, configId, valueId)
       )
     },
-    [dispatch, trackSetter]
+    [dispatch, stageConfigOption, trackSetter]
   )
+
+  useLayoutEffect(() => {
+    setConfigOptionRef.current = setConfigOption
+  })
 
   const setComposerMode = useCallback(
     async (
@@ -10455,6 +10646,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       sendPrompt,
       setMode,
       setConfigOption,
+      stageConfigOption,
       setComposerMode,
       beginFirstSend,
       releaseFirstSend,
@@ -10490,6 +10682,7 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       sendPrompt,
       setMode,
       setConfigOption,
+      stageConfigOption,
       cancel,
       goalControl,
       respondPermission,

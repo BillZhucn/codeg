@@ -44,6 +44,10 @@ import {
   clearLastActiveContext,
 } from "@/lib/last-active-context-storage"
 import {
+  getSavedLastAgent,
+  saveLastSelectedAgent,
+} from "@/lib/selector-prefs-storage"
+import {
   buildNewConversationDraftStorageKey,
   clearMessageInputDraftV2,
   hasLiveComposerContent,
@@ -1677,6 +1681,7 @@ function resolveAgentForFolder(
   return resolveDefaultAgent({
     folderDefault,
     inherit,
+    lastSelected: getSavedLastAgent(),
     sortedTypes: runtime.sortedAvailableAgents,
     fresh: runtime.agentsFresh,
   })
@@ -2782,9 +2787,11 @@ export const useTabStore = create<TabStoreState>()((set, get) => ({
 
   confirmDraftAgent: (tabId, agentType) => {
     const prev = get().rawTabs
+    const draft = prev.find((t) => t.id === tabId && t.conversationId == null)
+    if (!draft) return
+    saveLastSelectedAgent(agentType)
     const next = prev.map((t) => {
       if (t.id !== tabId) return t
-      if (t.conversationId != null) return t // not a draft
       if (
         t.agentType === agentType &&
         !t.agentTypeProvisional &&

@@ -35,7 +35,7 @@ import { subscribe } from "@/lib/platform"
 import { saveConfigPreference } from "@/lib/selector-prefs-storage"
 import { inferLiveToolName } from "@/lib/tool-call-normalization"
 import type { AttachHandlers } from "@/lib/transport/types"
-import { acpRespondPermission } from "@/lib/api"
+import { acpRespondPermission, acpSetConfigOption } from "@/lib/api"
 import { PermissionAnswerRefusedError } from "@/lib/extensions/acp-compat"
 import {
   resetAppWorkspaceStore,
@@ -194,6 +194,7 @@ vi.mock("@/lib/selector-prefs-storage", () => ({
   getSavedPrefsForConnect: () => ({ modeId: undefined, configValues: {} }),
   saveModePreference: vi.fn(),
   saveConfigPreference: vi.fn(),
+  applyConfigValuesToOptions: (opts: unknown) => opts,
 }))
 
 vi.mock("@/lib/snapshot-denormalize", () => ({
@@ -13179,5 +13180,186 @@ describe("AcpConnectionsProvider live pendingUserMessage and attachOnly", () => 
     })
     expect(h.acpConnect).not.toHaveBeenCalled()
     expect(h.store!.getConnection(TAB)?.isViewer).toBe(true)
+  })
+})
+
+describe("staged config options while connecting", () => {
+  const TAB = "tab-staged"
+
+  beforeEach(() => {
+    vi.mocked(saveConfigPreference).mockClear()
+    vi.mocked(acpSetConfigOption).mockReset()
+    vi.mocked(acpSetConfigOption).mockResolvedValue(undefined)
+    h.acpGetAgentStatus.mockReset()
+    h.acpConnect.mockReset()
+    h.acpDisconnect.mockReset()
+    h.acpGetAgentStatus.mockResolvedValue({
+      agent_type: "codex",
+      enabled: true,
+      available: true,
+      installed_version: "1.0.0",
+      host_tools_agent_mode: false,
+      is_acp_adapter: false,
+    })
+    h.acpDisconnect.mockResolvedValue(undefined)
+    h.acpFindConnectionForConversation.mockReset()
+    h.acpFindConnectionForConversation.mockResolvedValue(null)
+  })
+
+  it("saves non-mode staged picks, skips mode, and exposes pendingConfigPicks", async () => {
+    await mountProvider()
+
+    act(() => {
+      h.actions!.stageConfigOption!(TAB, "codex", "mode", "plan", {
+        saveAsDefault: true,
+      })
+      h.actions!.stageConfigOption!(TAB, "codex", "model", "gpt-5.4", {
+        saveAsDefault: true,
+      })
+      h.actions!.stageConfigOption!(TAB, "codex", "effort", "high", {
+        saveAsDefault: true,
+      })
+    })
+
+    expect(saveConfigPreference).not.toHaveBeenCalledWith(
+      "codex",
+      "mode",
+      "plan"
+    )
+    expect(saveConfigPreference).toHaveBeenCalledWith(
+      "codex",
+      "model",
+      "gpt-5.4"
+    )
+    expect(saveConfigPreference).toHaveBeenCalledWith("codex", "effort", "high")
+    expect(h.store!.getPendingConfigPicks!(TAB)).toEqual({
+      agentType: "codex",
+      values: { mode: "plan", model: "gpt-5.4", effort: "high" },
+      generation: 3,
+    })
+  })
+
+  it("merges staged picks into acpConnect for drafts without redundant replay", async () => {
+    await mountProvider()
+    h.acpConnect.mockResolvedValue("draft-conn")
+
+    act(() => {
+      h.actions!.stageConfigOption!(TAB, "codex", "model", "gpt-5.4", {
+        saveAsDefault: true,
+      })
+    })
+
+    await act(async () => {
+      await h.actions!.connect(TAB, "codex", "/tmp/x")
+    })
+
+    expect(h.acpConnect).toHaveBeenCalledWith(
+      "codex",
+      "/tmp/x",
+      undefined,
+      undefined,
+      { model: "gpt-5.4" },
+      null
+    )
+    expect(h.store!.getPendingConfigPicks!(TAB)).toBeUndefined()
+    expect(acpSetConfigOption).not.toHaveBeenCalled()
+  })
+
+  it("replays picks staged while acpConnect is in flight with model before effort", async () => {
+    await mountProvider()
+    let resolveConnect!: (id: string) => void
+    h.acpConnect.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveConnect = resolve
+        })
+    )
+
+    let connectPromise!: Promise<void>
+    await act(async () => {
+      connectPromise = h.actions!.connect(TAB, "codex", "/tmp/x")
+    })
+
+    // Pick effort first, then model while connect is still pending.
+    act(() => {
+      h.actions!.stageConfigOption!(TAB, "codex", "effort", "high", {
+        saveAsDefault: true,
+      })
+      h.actions!.stageConfigOption!(TAB, "codex", "model", "gpt-5.4", {
+        saveAsDefault: true,
+      })
+    })
+
+    await act(async () => {
+      resolveConnect("draft-conn-2")
+      await connectPromise
+    })
+
+    expect(vi.mocked(acpSetConfigOption).mock.calls).toEqual([
+      ["draft-conn-2", "model", "gpt-5.4"],
+      ["draft-conn-2", "effort", "high"],
+    ])
+    expect(h.store!.getPendingConfigPicks!(TAB)).toBeUndefined()
+  })
+
+  it("replays staged picks for persisted conversations after connect", async () => {
+    await mountProvider()
+    h.acpConnect.mockResolvedValue("conv-conn")
+
+    act(() => {
+      h.actions!.stageConfigOption!(TAB, "codex", "model", "gpt-5.4", {
+        saveAsDefault: true,
+      })
+    })
+
+    await act(async () => {
+      await h.actions!.connect(TAB, "codex", "/tmp/x", "sess-42", 42)
+    })
+
+    // Persisted conversation connect does not merge staged picks into acpConnect.
+    expect(h.acpConnect).toHaveBeenCalledWith(
+      "codex",
+      "/tmp/x",
+      "sess-42",
+      undefined,
+      {},
+      42
+    )
+    expect(acpSetConfigOption).toHaveBeenCalledWith(
+      "conv-conn",
+      "model",
+      "gpt-5.4"
+    )
+    expect(h.store!.getPendingConfigPicks!(TAB)).toBeUndefined()
+  })
+
+  it("clears staged picks on disconnect and when connecting a different agent", async () => {
+    await mountProvider()
+
+    act(() => {
+      h.actions!.stageConfigOption!(TAB, "codex", "model", "gpt-5.4")
+    })
+    await act(async () => {
+      await h.actions!.disconnect(TAB)
+    })
+    expect(h.store!.getPendingConfigPicks!(TAB)).toBeUndefined()
+
+    act(() => {
+      h.actions!.stageConfigOption!(TAB, "codex", "model", "gpt-5.4")
+    })
+    h.acpGetAgentStatus.mockResolvedValue({
+      agent_type: "claude_code",
+      enabled: true,
+      available: true,
+      installed_version: "1.0.0",
+      host_tools_agent_mode: false,
+      is_acp_adapter: false,
+    })
+    h.acpConnect.mockResolvedValue("claude-conn")
+    await act(async () => {
+      await h.actions!.connect(TAB, "claude_code", "/tmp/x")
+    })
+    expect(h.store!.getPendingConfigPicks!(TAB)).toBeUndefined()
+    expect(acpSetConfigOption).not.toHaveBeenCalled()
   })
 })

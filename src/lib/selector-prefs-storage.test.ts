@@ -1,13 +1,20 @@
 import { beforeEach, describe, expect, it } from "vitest"
 
 import {
+  applyConfigValuesToOptions,
   clearConnectSelection,
+  clearLastSelectedAgent,
+  getSavedLastAgent,
   getSavedModeId,
   getSavedPrefsForConnect,
+  getSelectorPrefsVersion,
   saveConfigPreference,
+  saveLastSelectedAgent,
   saveModePreference,
   setConnectSelection,
+  subscribeSelectorPrefs,
 } from "./selector-prefs-storage"
+import type { SessionConfigOptionInfo } from "@/lib/types"
 
 const STORAGE_KEY = "codeg:selector-prefs"
 
@@ -282,6 +289,117 @@ describe("selector-prefs-storage", () => {
       expect(
         getSavedPrefsForConnect("claude_code", "ask-1").configValues
       ).toBeNull()
+    })
+  })
+
+  describe("last selected agent", () => {
+    it("persists and clears valid built-in and custom agents", () => {
+      expect(getSavedLastAgent()).toBeNull()
+
+      saveLastSelectedAgent("claude_code")
+      expect(getSavedLastAgent()).toBe("claude_code")
+
+      saveLastSelectedAgent("custom:my-agent")
+      expect(getSavedLastAgent()).toBe("custom:my-agent")
+
+      clearLastSelectedAgent()
+      expect(getSavedLastAgent()).toBeNull()
+    })
+
+    it("migrates retired custom:kiro-cli to kiro and rejects invalid values", () => {
+      localStorage.setItem("codeg:last-selected-agent", "custom:kiro-cli")
+      expect(getSavedLastAgent()).toBe("kiro")
+
+      localStorage.setItem("codeg:last-selected-agent", "not_a_real_agent")
+      expect(getSavedLastAgent()).toBeNull()
+
+      localStorage.setItem("codeg:last-selected-agent", "custom:   ")
+      expect(getSavedLastAgent()).toBeNull()
+
+      saveLastSelectedAgent("claude_code")
+      saveLastSelectedAgent("invalid_agent" as never)
+      expect(getSavedLastAgent()).toBe("claude_code")
+    })
+  })
+
+  describe("selector prefs subscription", () => {
+    it("notifies subscribers and bumps version on config saves", () => {
+      const before = getSelectorPrefsVersion()
+      let calls = 0
+      const unsub = subscribeSelectorPrefs(() => {
+        calls += 1
+      })
+      saveConfigPreference("codex", "model", "gpt-5.4")
+      expect(getSelectorPrefsVersion()).toBe(before + 1)
+      expect(calls).toBe(1)
+
+      unsub()
+      saveConfigPreference("codex", "effort", "high")
+      expect(getSelectorPrefsVersion()).toBe(before + 2)
+      expect(calls).toBe(1)
+    })
+  })
+
+  describe("applyConfigValuesToOptions", () => {
+    const sampleOptions = (): SessionConfigOptionInfo[] => [
+      {
+        id: "model",
+        name: "Model",
+        description: null,
+        category: "model",
+        kind: {
+          type: "select",
+          current_value: "m1",
+          options: [{ value: "m1", name: "M1", description: null }],
+          groups: [
+            {
+              group: "g1",
+              name: "G1",
+              options: [{ value: "m2", name: "M2", description: null }],
+            },
+          ],
+        },
+      },
+      {
+        id: "auto_approve",
+        name: "Auto",
+        description: null,
+        category: null,
+        kind: {
+          type: "boolean",
+          current_value: false,
+        },
+      },
+    ]
+
+    it("overlays offered select (flat or grouped) and boolean values", () => {
+      const base = sampleOptions()
+      const next = applyConfigValuesToOptions(base, {
+        model: "m2",
+        auto_approve: "true",
+      })
+      expect(next).not.toBe(base)
+      expect(next[0].kind.current_value).toBe("m2")
+      expect(next[1].kind.current_value).toBe(true)
+      expect(base[0].kind.current_value).toBe("m1")
+      expect(base[1].kind.current_value).toBe(false)
+    })
+
+    it("returns the exact same reference when nothing changes or values are unoffered", () => {
+      const base = sampleOptions()
+      expect(applyConfigValuesToOptions(base, null)).toBe(base)
+      expect(
+        applyConfigValuesToOptions(base, {
+          model: "retired-model",
+          auto_approve: "maybe",
+        })
+      ).toBe(base)
+      expect(
+        applyConfigValuesToOptions(base, {
+          model: "m1",
+          auto_approve: "false",
+        })
+      ).toBe(base)
     })
   })
 })
