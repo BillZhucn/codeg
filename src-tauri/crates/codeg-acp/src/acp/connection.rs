@@ -6928,9 +6928,10 @@ fn filter_claude_companion_agent_options(
                 return Some(option);
             };
             let current = select.current_value.to_string();
+            let current = current.trim();
             let keep = |row: &SessionConfigSelectOption| {
                 let value = row.value.to_string();
-                value.eq_ignore_ascii_case(&current)
+                value.trim().eq_ignore_ascii_case(current)
                     || !is_claude_codex_rescue_agent_value(&value)
             };
             let (before, after) = match &mut select.options {

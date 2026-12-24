@@ -510,12 +510,12 @@ describe("sanitizeSessionConfigOptions — Claude codex-rescue filter", () => {
         ],
         groups: [
           {
-            key: "builtin",
+            group: "builtin",
             name: "Built-in",
             options: [{ value: "default", name: "Default", description: null }],
           },
           {
-            key: "plugin",
+            group: "plugin",
             name: "Plugin",
             options: [
               {
@@ -531,10 +531,13 @@ describe("sanitizeSessionConfigOptions — Claude codex-rescue filter", () => {
     expect(sanitizeSessionConfigOptions([groupedDrop])).toEqual([])
 
     const groupedKeep: SessionConfigOptionInfo = {
-      ...groupedDrop,
+      id: "agent",
+      name: "Agent",
+      description: null,
+      category: null,
       kind: {
-        ...groupedDrop.kind,
         type: "select",
+        current_value: "default",
         options: [
           { value: "default", name: "Default", description: null },
           { value: "reviewer", name: "Reviewer", description: null },
@@ -546,7 +549,7 @@ describe("sanitizeSessionConfigOptions — Claude codex-rescue filter", () => {
         ],
         groups: [
           {
-            key: "builtin",
+            group: "builtin",
             name: "Built-in",
             options: [
               { value: "default", name: "Default", description: null },
@@ -554,7 +557,7 @@ describe("sanitizeSessionConfigOptions — Claude codex-rescue filter", () => {
             ],
           },
           {
-            key: "plugin",
+            group: "plugin",
             name: "Plugin",
             options: [
               {
@@ -573,7 +576,7 @@ describe("sanitizeSessionConfigOptions — Claude codex-rescue filter", () => {
       type: "select",
       groups: [
         {
-          key: "builtin",
+          group: "builtin",
           name: "Built-in",
           options: [
             { value: "default", name: "Default", description: null },

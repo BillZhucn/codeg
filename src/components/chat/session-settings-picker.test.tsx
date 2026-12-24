@@ -6,7 +6,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react"
-import { cleanup, render, screen, within } from "@testing-library/react"
+import { act, cleanup, render, screen, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { createTranslator, NextIntlClientProvider } from "next-intl"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -739,7 +739,9 @@ describe("SessionSettingsPicker — the popover", () => {
         .getAllByRole("button")
         .map((button) => button.tabIndex)
     ).toEqual([-1, -1, 0])
-    high.focus()
+    act(() => {
+      high.focus()
+    })
     await user.keyboard("{ArrowLeft}")
     const medium = within(effort).getByRole("button", { name: "Medium" })
     expect(medium).toHaveFocus()
@@ -755,9 +757,11 @@ describe("SessionSettingsPicker — the popover", () => {
     const user = userEvent.setup()
     const { onChange } = renderPicker()
     const popover = await openPopover(user)
-    within(popover)
-      .getByRole("button", { name: /Sonnet 5\.5/ })
-      .focus()
+    act(() => {
+      within(popover)
+        .getByRole("button", { name: /Sonnet 5\.5/ })
+        .focus()
+    })
     await user.keyboard("{Enter}")
     expect(onChange).toHaveBeenCalledWith(
       { type: "config", configId: "model" },
@@ -838,7 +842,9 @@ describe("SessionSettingsPicker — the popover", () => {
     })
     const popover = await openPopover(user)
     const effortGroup = within(popover).getByRole("group", { name: "Effort" })
-    within(effortGroup).getByRole("button", { name: "High" }).focus()
+    act(() => {
+      within(effortGroup).getByRole("button", { name: "High" }).focus()
+    })
     await user.keyboard("{ArrowLeft}")
     const medium = within(effortGroup).getByRole("button", { name: "Medium" })
     expect(medium).toHaveFocus()
