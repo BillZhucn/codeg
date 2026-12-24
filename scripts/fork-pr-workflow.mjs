@@ -344,7 +344,7 @@ export function formatUsage() {
   return [
     "Usage: node scripts/fork-pr-workflow.mjs <subcommand> [options]",
     "",
-    "Hard-scoped PR review-first-then-CI workflow helper for BillZhucn/codeg.",
+    "Hard-scoped PR CI-first tiered review workflow helper for BillZhucn/codeg.",
     "",
     "Subcommands:",
     "  status [--dir <dir>]                                   Inspect repo/worktree & identity",
@@ -353,11 +353,11 @@ export function formatUsage() {
     "  commit (--message <msg> | --message-file <path>)",
     "         (--all-modified | --files <path...>) [--dir <dir>]",
     "  push [--dir <dir>] [branch]                            Non-force push topic branch with noreply check",
-    "  create --title <title> --body-file <path> [--head <branch>] [--dir <dir>] [--ready]",
+    "  create --title <title> --body-file <path> [--head <branch>] [--dir <dir>] [--draft]",
     "  poll <pr>                                              Fetch CI, Codex state & review threads",
-    "  review <pr> [--force]                                  Comment @codex review once per head commit",
+    "  review <pr> [--force]                                  Comment @codex review after CI passes (exempt skipped; 2-round cap; retry-after-failed)",
     "  resolve <pr> (--all | <threadId...>)                   Resolve PR review threads via GraphQL",
-    "  ready <pr> [--skip-review-check]                       Mark Draft PR ready for full CI",
+    "  ready <pr>                                             Mark Draft PR ready to start Fork CI",
     "  draft <pr>                                             Convert PR back to Draft before fixing",
     "  rerun-failed <pr>                                      Rerun failed Fork CI jobs on head commit",
     "  merge <pr> [--skip-review-check]                       Squash-merge after CI & review gates pass",
@@ -1303,20 +1303,25 @@ export function evaluatePrGates(snapshot) {
     blockers.push("PR has merge conflicts.")
   }
 
-  const readyToMarkReady = Boolean(
-    isOpen && baseOk && headSha && codexSatisfied && unresolvedThreadCount === 0
-  )
-  const readyToMergeWithoutCodex = Boolean(
+  const ciReadyForReview = Boolean(
     isOpen &&
     !isDraft &&
     baseOk &&
     headSha &&
-    unresolvedThreadCount === 0 &&
     checksSummary.allRequiredChecksPassed &&
     !checksSummary.hasPendingCheckRuns &&
     !hasPendingWorkflowRuns &&
-    checksSummary.failedCheckRuns.length === 0 &&
-    !mergeConflict
+    checksSummary.failedCheckRuns.length === 0
+  )
+  const readyToRequestReview = Boolean(
+    ciReadyForReview &&
+    reviewPolicy.codexRequired &&
+    !codexSatisfied &&
+    !codexRunningOnHead
+  )
+  const readyToMarkReady = Boolean(isOpen && baseOk && headSha)
+  const readyToMergeWithoutCodex = Boolean(
+    ciReadyForReview && unresolvedThreadCount === 0 && !mergeConflict
   )
   const readyToMerge = Boolean(readyToMergeWithoutCodex && codexSatisfied)
 
@@ -1344,6 +1349,8 @@ export function evaluatePrGates(snapshot) {
     hasPendingWorkflowRuns,
     failedCheckRuns: checksSummary.failedCheckRuns,
     mergeable,
+    ciReadyForReview,
+    readyToRequestReview,
     readyToMarkReady,
     readyToMergeWithoutCodex,
     readyToMerge,
@@ -2120,10 +2127,13 @@ function handlePush(args, deps) {
 function handleCreate(args, deps) {
   const { values, positionals } = parseFlagArgs(args, {
     strings: ["--title", "--body-file", "--head", "--dir"],
-    booleans: ["--ready"],
+    booleans: ["--draft", "--ready"],
   })
   if (positionals.length > 0) {
     throw new CliError("Unexpected positional argument(s) for create.")
+  }
+  if (values["--draft"] && values["--ready"]) {
+    throw new CliError("Specify at most one of --draft or --ready.")
   }
   const title =
     typeof values["--title"] === "string" ? values["--title"].trim() : ""
@@ -2169,7 +2179,7 @@ function handleCreate(args, deps) {
     "--body-file",
     bodyFileAbs,
   ]
-  const draft = !values["--ready"]
+  const draft = Boolean(values["--draft"])
   if (draft) {
     ghArgs.push("--draft")
   }
@@ -2264,7 +2274,55 @@ function handleReview(args, deps) {
         exempt: true,
         reason: reviewPolicy.reason,
         reviewPolicy,
-        message: `PR #${prNumber} is exempt from Codex cloud review (${reviewPolicy.reason}); run 'ready ${prNumber}' directly (or pass --force to review anyway).`,
+        message: `PR #${prNumber} is exempt from Codex cloud review (${reviewPolicy.reason}); merge once Fork CI passes (or pass --force to review anyway).`,
+      }
+    }
+    if (pr.draft === true) {
+      throw new CliError(
+        `Refusing @codex review: PR #${prNumber} is still in Draft. Run 'ready ${prNumber}' and wait for Fork CI to pass before spending Codex review credits (use --force to override).`
+      )
+    }
+    if (headSha) {
+      const checkRuns = ghPaginateEnvelope(
+        `repos/${FORK_FULL_REPO}/commits/${headSha}/check-runs`,
+        "check_runs",
+        ctx
+      )
+      const workflowRuns = ghPaginateEnvelope(
+        `repos/${FORK_FULL_REPO}/actions/runs?head_sha=${headSha}`,
+        "workflow_runs",
+        ctx
+      )
+      const checksSummary = summarizeCheckRuns(checkRuns)
+      const hasPendingWorkflowRuns = workflowRuns.some(
+        (r) => r?.status !== "completed"
+      )
+      if (
+        !checksSummary.allRequiredChecksPassed ||
+        checksSummary.hasPendingCheckRuns ||
+        hasPendingWorkflowRuns ||
+        checksSummary.failedCheckRuns.length > 0
+      ) {
+        const ciDetails = []
+        if (checksSummary.hasPendingCheckRuns || hasPendingWorkflowRuns) {
+          ciDetails.push("pending checks/workflows")
+        }
+        for (const reqCheck of checksSummary.requiredChecks) {
+          if (!reqCheck.ok) {
+            ciDetails.push(
+              `${reqCheck.name}: ${reqCheck.status}/${reqCheck.conclusion ?? "none"}`
+            )
+          }
+        }
+        const requiredNames = new Set(REQUIRED_CHECKS)
+        for (const failed of checksSummary.failedCheckRuns) {
+          if (!requiredNames.has(failed.name)) {
+            ciDetails.push(`${failed.name}: ${failed.conclusion}`)
+          }
+        }
+        throw new CliError(
+          `Refusing @codex review: Fork CI must pass cleanly on head ${headSha} before spending Codex review credits (${ciDetails.join("; ")}). Wait for CI or fix failures first (use --force to override).`
+        )
       }
     }
     const securityReview = extractLatestCodexState(comments)?.security_review
@@ -2276,7 +2334,7 @@ function handleReview(args, deps) {
       !secBlocked
     ) {
       throw new CliError(
-        `Refusing Codex review round ${codexRounds.completedRounds + 1}: PR #${prNumber} already completed ${codexRounds.completedRounds}/${reviewPolicy.maxCodexRounds} round(s) with no P0/P1 findings in the latest review. Resolve remaining threads and run 'ready ${prNumber}' (or pass --force only if explicitly instructed).`
+        `Refusing Codex review round ${codexRounds.completedRounds + 1}: PR #${prNumber} already completed ${codexRounds.completedRounds}/${reviewPolicy.maxCodexRounds} round(s) with no P0/P1 findings in the latest review. Resolve remaining threads and run 'merge ${prNumber}' once CI passes (or pass --force only if explicitly instructed).`
       )
     }
     const commits = ghPaginateArray(
@@ -2405,11 +2463,11 @@ function handleResolve(args, deps) {
 }
 
 function handleReady(args, deps) {
-  const { values, positionals } = parseFlagArgs(args, {
+  const { positionals } = parseFlagArgs(args, {
     booleans: ["--skip-review-check"],
   })
   if (positionals.length !== 1) {
-    throw new CliError("Usage: ready <pr> [--skip-review-check]")
+    throw new CliError("Usage: ready <pr>")
   }
   const prNumber = parsePrNumber(positionals[0])
   const token = deps.resolveToken(FORK_GH_USER, {
@@ -2426,35 +2484,6 @@ function handleReady(args, deps) {
   }
   if (!gate.isDraft) {
     return { pr: prNumber, alreadyReady: true, headSha: snapshot.headSha, gate }
-  }
-  if (!values["--skip-review-check"]) {
-    if (!gate.readyToMarkReady || gate.failedCheckRuns.length > 0) {
-      const reviewBlockers = []
-      if (!gate.codexSatisfied) {
-        if (gate.codexUsageLimitHit) {
-          reviewBlockers.push(
-            "Codex review failed due to usage limits. Check credits/settings, retry `review`, or pass `--skip-review-check` after local review."
-          )
-        } else {
-          reviewBlockers.push(
-            "Codex review gate is not satisfied on current head commit."
-          )
-        }
-      }
-      if (gate.unresolvedThreadCount > 0) {
-        reviewBlockers.push(
-          `${gate.unresolvedThreadCount} unresolved review thread(s) remain.`
-        )
-      }
-      for (const f of gate.failedCheckRuns) {
-        reviewBlockers.push(
-          `Draft guardrail check '${f.name}' failed (${f.conclusion}).`
-        )
-      }
-      throw new CliError(
-        `Refusing to mark PR #${prNumber} ready for heavy CI: ${reviewBlockers.join(" ")}`
-      )
-    }
   }
   runGhCapture(["pr", "ready", String(prNumber), "--repo", FORK_FULL_REPO], ctx)
   return {

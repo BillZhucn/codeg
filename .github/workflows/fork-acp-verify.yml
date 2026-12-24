@@ -328,6 +328,8 @@ jobs:
             )
             if [[ "${USING_PAT}" == "true" ]]; then
               CREATE_ARGS+=(--ready)
+            else
+              CREATE_ARGS+=(--draft)
             fi
             if PR_JSON=$(node scripts/fork-pr-workflow.mjs "${CREATE_ARGS[@]}" 2>"acp-bump-artifacts/pr-create-${AGENT}.err"); then
               PR_URL=$(node -e 'const d=JSON.parse(process.argv[1]);console.log(d.url??"")' "${PR_JSON}")

@@ -27,21 +27,21 @@
 - 通过 **Pull Request → `fork/personal`** 合入并等待 `.github/workflows/fork-test.yml` 全部通过后再 Merge/Squash（其中 `Frontend checks (Linux)` 覆盖前端检查，门禁 `Rust checks (Linux)` 汇总上游同等覆盖度的 **Linux + Windows** 6 单元 Rust 矩阵 `desktop` / `server` / `crates`，仅跳过 macOS）。
 - 创建 PR 时统一使用 `.github/pull_request_template.md`，填写面向用户的中文摘要、技术改动明细、验证测试清单以及 AI 协作信息（**Agent 工具**与**使用模型**；已在 PR 评论区体现的 Codex 审查状态无需在正文中重复罗列）。
 
-### 2.2 分级审查与先审后测闭环（Draft Review → Ready CI，CI 失败回退重审）
+### 2.2 分级审查与先测后审闭环（Ready CI → Tiered Review → Merge）
 
-- GitHub App 侧应关闭 `PR opened` 与 `Draft marked ready` 自动审查，仅保留手动 `@codex review`，避免 Draft 审完转 Ready 后对同一 commit 重复计费。
-- **免审层（`exempt`）**：以下低风险 PR 由 `classifyPrReviewPolicy` 自动识别为免云端 Codex 审查，跳过 `review <pr>` 直接执行 `ready <pr>` 跑完整 CI：
-  1. `acp_bump`：纯 ACP 升级分支（`fork/feat-acp-bump-<agent>-<X.Y.Z>` 且仅修改白名单文件，已过 Linux + Windows 隔离冒烟）。
-  2. `release_prep`：`chore(release):` / `fork/(feat-)release-*` 且仅修改版本文件（`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`FORK_CHANGELOG.md`）或纯文档。
-  3. `docs_only`：仅修改非 `src-tauri/genui/` 的 Markdown / `docs/` / `.docs/` / PR 模板。
-  4. `tests_or_i18n_only`：仅修改上述文档或 `src/` 下的测试、`src/i18n/messages/*.json`、`src/**/*.css`（不含 `scripts/*.test.mjs`）。
-  5. `small_ui_only`：除上述支持文件外，仅修改 `src/` 下非高危路径（排除 `src/stores/`、`src/contexts/`、`src/lib/transport/`、`src/lib/api.ts`、`src/lib/browser/`、`src/lib/delegation-card.ts`、`src/lib/conversation-unchecked-attendance.ts`、`src/components/conversations/conversation-detail-panel.tsx`、`src/components/files/doc-guest*`、`src/hooks/use-message-queue.ts`、`src/hooks/use-connection*`），且生产代码文件 `<= 2` 个、改动行数 `<= 100`。
-- **标准层（`standard`）**：其余 PR 按以下流程收敛：
-  1. 所有 PR 默认先通过 `node scripts/fork-pr-workflow.mjs create ...` 以 **Draft PR** 创建（`.github/workflows/fork-test.yml` 在 Draft 阶段全部跳过、不消耗 Runner 算力）。
-  2. 创建后调用 `node scripts/fork-pr-workflow.mjs review <pr>` 触发 `@codex review`；若上一轮在当前 `HEAD` 上以 `status: "failed"`（如额度不足）结束，可再次直接 `review <pr>` 重试而无需 `--force`。
-  3. 若 Codex 提出审查意见，直接在 Draft 阶段完成修复与轻量检查、单次提交推送并再次 `review <pr>`。**2 轮止损**：当最新 `HEAD` 上 `codexClean === true`，或累计已完成 `>= 2` 轮审查且最新一轮无 `P0`/`P1` 发现、无安全审查阻塞、且通过 `resolve <pr> --all` 清空全部未解决线程时，即视为 `codexSatisfied === true`（`P0`/`P1` 发现不受轮次上限豁免，须修复后重审）。
-  4. 调用 `node scripts/fork-pr-workflow.mjs ready <pr>` 转为 **Ready for review**，仅触发一次完整 CI。
-  5. 若 Ready 后 CI 失败，先执行 `draft <pr>` 退回 Draft（除非确认为纯 runner 偶发故障且无需改代码，可调用 `rerun-failed <pr>`），修复推送后重新收敛再转 Ready；若遇额度耗尽或外部服务不可用，在本地完成跨模型/人工审查后可使用 `ready <pr> --skip-review-check` 与 `merge <pr> --skip-review-check`（仍严格校验 CI 全绿、线程归零、非 Draft、无冲突）。
+- 本仓库为公开仓库，GitHub Actions CI 边际成本为零，而 Codex 云端审查受额度限制。GitHub App 侧应关闭 `PR opened` 与 `Draft marked ready` 自动审查，仅保留手动 `@codex review`，避免重复计费。
+- **先 CI 后审查（CI-first）**：
+  1. 默认通过 `node scripts/fork-pr-workflow.mjs create ...` 直接创建 **Ready PR**，立即运行免费 `Fork CI`（仅真正未完成的 WIP 半成品才传 `--draft`；从 Draft 转 Ready 使用 `ready <pr>`，不再前置阻塞于 Codex）。
+  2. CI 全部通过（`gate.ciReadyForReview === true`）后，按分层决定是否触发 Codex 审查：
+     - **免审层（`exempt`）**：以下低风险 PR 由 `classifyPrReviewPolicy` 自动识别为免云端 Codex 审查，CI 全绿且线程归零后直接 `merge <pr>`（0 credit）：
+       1. `acp_bump`：纯 ACP 升级分支（`fork/feat-acp-bump-<agent>-<X.Y.Z>` 且仅修改白名单文件，已过 Linux + Windows 隔离冒烟）。
+       2. `release_prep`：`chore(release):` / `fork/(feat-)release-*` 且仅修改版本文件（`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`FORK_CHANGELOG.md`）或纯文档。
+       3. `docs_only`：仅修改非 `src-tauri/genui/` 的 Markdown / `docs/` / `.docs/` / PR 模板。
+       4. `tests_or_i18n_only`：仅修改上述文档或 `src/` 下的测试、`src/i18n/messages/*.json`、`src/**/*.css`（不含 `scripts/*.test.mjs`）。
+       5. `small_ui_only`：除上述支持文件外，仅修改 `src/` 下非高危路径（排除 `src/stores/`、`src/contexts/`、`src/lib/transport/`、`src/lib/api.ts`、`src/lib/browser/`、`src/lib/delegation-card.ts`、`src/lib/conversation-unchecked-attendance.ts`、`src/components/conversations/conversation-detail-panel.tsx`、`src/components/files/doc-guest*`、`src/hooks/use-message-queue.ts`、`src/hooks/use-connection*`），且生产代码文件 `<= 2` 个、改动行数 `<= 100`。
+     - **标准层（`standard`）**：仅在 `gate.readyToRequestReview === true`（非 Draft 且当前 `HEAD` CI 全绿）后调用 `node scripts/fork-pr-workflow.mjs review <pr>`（否则脚本自动拦截以防浪费额度，除非 `--force`）；若上一轮在当前 `HEAD` 上以 `status: "failed"`（如额度不足）结束，可直接重试而无需 `--force`。
+  3. 若 Codex 提出审查意见，直接在当前 Ready PR 分支完成修复、推送并等待免费 CI 再次转绿（无需退回 Draft），再视情况复审。**2 轮止损**：当最新 `HEAD` 上 `codexClean === true`，或累计已完成 `>= 2` 轮审查且最新一轮无 `P0`/`P1` 发现、无安全审查阻塞、且通过 `resolve <pr> --all` 清空全部未解决线程时，即视为 `codexSatisfied === true`（`P0`/`P1` 发现不受轮次上限豁免，须修复、CI 绿后重审）。
+  4. 若遇额度耗尽或外部服务不可用，在 CI 全绿且本地完成跨模型/人工审查后，可使用 `merge <pr> --skip-review-check` 降级合入（仍严格校验 CI 全绿、线程归零、非 Draft、无冲突）。
 
 ### 2.3 单命令封装清单与防篡改授权规则
 
@@ -51,11 +51,11 @@
   - `node scripts/fork-pr-workflow.mjs worktree-add <topic> <branch>` — 创建同级 `../codeg-wt/<topic>` worktree
   - `node scripts/fork-pr-workflow.mjs commit (--message <msg> | --message-file <path>) (--all-modified | --files <path...>) [--dir <dir>]` — 校验身份后提交
   - `node scripts/fork-pr-workflow.mjs push [--dir <dir>] [branch]` — 非强推主题分支并核验 `noreply` 历史
-  - `node scripts/fork-pr-workflow.mjs create --title <title> --body-file <path> [--head <branch>] [--dir <dir>] [--ready]` — 创建 PR（默认 Draft）
-  - `node scripts/fork-pr-workflow.mjs poll <pr>` — 拉取 CI、`codex-review-state:v1` 与未解决线程
-  - `node scripts/fork-pr-workflow.mjs review <pr> [--force]` — 按分级规则与 2 轮止损（P0/P1 例外）触发 `@codex review`；免审 PR 自动跳过，同一 `HEAD` 若上次 `status: "failed"` 可直接重试
+  - `node scripts/fork-pr-workflow.mjs create --title <title> --body-file <path> [--head <branch>] [--dir <dir>] [--draft]` — 创建 PR（默认 Ready 立即跑免费 CI；WIP 传 `--draft`）
+  - `node scripts/fork-pr-workflow.mjs poll <pr>                                              ` — 拉取 CI、`codex-review-state:v1` 与未解决线程
+  - `node scripts/fork-pr-workflow.mjs review <pr> [--force]` — 要求当前 `HEAD` CI 全绿后按分级规则与 2 轮止损（P0/P1 例外）触发 `@codex review`；免审 PR 自动跳过，同一 `HEAD` 若上次 `status: "failed"` 可直接重试
   - `node scripts/fork-pr-workflow.mjs resolve <pr> (--all | <threadId...>)` — 通过 GraphQL 解决 PR 审查线程
-  - `node scripts/fork-pr-workflow.mjs ready <pr> [--skip-review-check]` — 转为 Ready 触发完整 CI
+  - `node scripts/fork-pr-workflow.mjs ready <pr>` — 将 Draft PR 转为 Ready 立即跑免费 CI（无需等待 Codex）
   - `node scripts/fork-pr-workflow.mjs draft <pr>` — 退回 Draft 以便修复重审
   - `node scripts/fork-pr-workflow.mjs rerun-failed <pr>` — 重跑当前 `HEAD` 失败的 CI 任务
   - `node scripts/fork-pr-workflow.mjs merge <pr> [--skip-review-check]` — 门禁全绿后 Squash Merge 并删远端分支（`--skip-review-check` 仅豁免 Codex 审查，仍校验 CI 与未解决线程）
@@ -65,7 +65,7 @@
 
 ### 2.4 Codex 自动代码审查、自动合入与暂停边界
 
-- **分级审查门禁**：`BillZhucn/codeg` 已接入 **`chatgpt-codex-connector[bot]`**（已关闭 `PR opened` 与 `Draft marked ready` 自动触发，仅手动 `@codex review`）。`standard` PR 须通过 `review <pr>` 触发审查（**同一 `HEAD` commit 最多触发一次**，若上次 `status: "failed"` 可直接重试）；`exempt` PR（`acp_bump` / `release_prep` / `docs_only` / `tests_or_i18n_only` / `small_ui_only`）可免审直转 Ready。
+- **分级审查门禁**：`BillZhucn/codeg` 已接入 **`chatgpt-codex-connector[bot]`**（已关闭 `PR opened` 与 `Draft marked ready` 自动触发，仅手动 `@codex review`）。`standard` PR 须先跑绿免费 `Fork CI`，再通过 `review <pr>` 触发审查（**同一 `HEAD` commit 最多触发一次**，若上次 `status: "failed"` 可直接重试）；`exempt` PR（`acp_bump` / `release_prep` / `docs_only` / `tests_or_i18n_only` / `small_ui_only`）可免审在 CI 全绿后直接合入。
 - **合入门禁判定**：合入 `fork/personal` 前，必须通过 `node scripts/fork-pr-workflow.mjs poll <pr>` 核查 `gate.readyToMerge === true`，要求：
   1. `gate.codexSatisfied === true`（`exempt` 免审，或最新 `HEAD` 上 `codexClean === true`，或 `standard` 已完成 `>= 2` 轮审查且最新一轮无 `P0`/`P1` 发现、无安全审查阻塞；额度耗尽/服务故障且已完成本地跨模型或人工审查时，可用 `merge <pr> --skip-review-check` 降级）；
   2. `Frontend checks (Linux)` 与 `Rust checks (Linux)` 严格为 `success` 而非 `skipped`；

@@ -394,17 +394,20 @@ test("summarizeCheckRuns picks latest ID per check name and distinguishes skippe
   assert.equal(afterReady.hasPendingCheckRuns, false)
 })
 
-test("evaluatePrGates enforces review-first, thread resolution, Draft vs Ready, and CI checks", () => {
+test("evaluatePrGates enforces CI-first, review gate, thread resolution, and Draft vs Ready", () => {
   const readyOk = evaluatePrGates(makeBasePrSnapshot())
   assert.equal(readyOk.codexClean, true)
+  assert.equal(readyOk.ciReadyForReview, true)
+  assert.equal(readyOk.readyToRequestReview, false)
   assert.equal(readyOk.readyToMarkReady, true)
   assert.equal(readyOk.readyToMerge, true)
   assert.deepEqual(readyOk.blockers, [])
 
-  // Draft with clean Codex review -> readyToMarkReady=true, readyToMerge=false
-  const draftReadyToFlip = evaluatePrGates(
+  // Draft PR can always be marked Ready to start free CI, but is not CI-ready or mergeable
+  const draftToRunCi = evaluatePrGates(
     makeBasePrSnapshot({
       pr: { draft: true },
+      comments: [],
       checkRuns: [
         {
           id: 1,
@@ -427,10 +430,38 @@ test("evaluatePrGates enforces review-first, thread resolution, Draft vs Ready, 
       ],
     })
   )
-  assert.equal(draftReadyToFlip.readyToMarkReady, true)
-  assert.equal(draftReadyToFlip.readyToMerge, false)
+  assert.equal(draftToRunCi.ciReadyForReview, false)
+  assert.equal(draftToRunCi.readyToRequestReview, false)
+  assert.equal(draftToRunCi.readyToMarkReady, true)
+  assert.equal(draftToRunCi.readyToMerge, false)
 
-  // Stale Codex commit SHA blocks both ready and merge
+  // Ready standard PR with green CI and no Codex review yet -> readyToRequestReview=true
+  const ciGreenNeedsReview = evaluatePrGates(
+    makeBasePrSnapshot({ comments: [] })
+  )
+  assert.equal(ciGreenNeedsReview.ciReadyForReview, true)
+  assert.equal(ciGreenNeedsReview.readyToRequestReview, true)
+  assert.equal(ciGreenNeedsReview.readyToMerge, false)
+
+  // Ready exempt PR with green CI -> readyToRequestReview=false, readyToMerge=true
+  const ciGreenExempt = evaluatePrGates(
+    makeBasePrSnapshot({
+      comments: [],
+      files: [
+        {
+          filename: "src/components/ui/image-preview-dialog.tsx",
+          status: "modified",
+          additions: 10,
+          deletions: 2,
+        },
+      ],
+    })
+  )
+  assert.equal(ciGreenExempt.ciReadyForReview, true)
+  assert.equal(ciGreenExempt.readyToRequestReview, false)
+  assert.equal(ciGreenExempt.readyToMerge, true)
+
+  // Stale Codex commit SHA keeps PR eligible for review once CI is green, blocks merge
   const staleSha = evaluatePrGates(
     makeBasePrSnapshot({
       comments: [
@@ -449,21 +480,23 @@ test("evaluatePrGates enforces review-first, thread resolution, Draft vs Ready, 
     })
   )
   assert.equal(staleSha.codexClean, false)
-  assert.equal(staleSha.readyToMarkReady, false)
+  assert.equal(staleSha.readyToRequestReview, true)
+  assert.equal(staleSha.readyToMarkReady, true)
   assert.equal(staleSha.readyToMerge, false)
 
-  // Codex unresolved findings / unresolved thread block both ready and merge
+  // Unresolved review thread blocks merge
   const unresolved = evaluatePrGates(
     makeBasePrSnapshot({
       reviewThreads: [{ id: "PRRT_12345678", isResolved: false }],
     })
   )
-  assert.equal(unresolved.readyToMarkReady, false)
+  assert.equal(unresolved.readyToMarkReady, true)
   assert.equal(unresolved.readyToMerge, false)
 
-  // Pending workflow runs block merge
+  // Pending workflow runs block CI readiness, review trigger, and merge
   const pendingWf = evaluatePrGates(
     makeBasePrSnapshot({
+      comments: [],
       workflowRuns: [
         {
           id: 99,
@@ -474,6 +507,8 @@ test("evaluatePrGates enforces review-first, thread resolution, Draft vs Ready, 
       ],
     })
   )
+  assert.equal(pendingWf.ciReadyForReview, false)
+  assert.equal(pendingWf.readyToRequestReview, false)
   assert.equal(pendingWf.readyToMerge, false)
 })
 
@@ -615,11 +650,11 @@ function setupMockGhHandlers({
   }
 }
 
-test("create defaults to --draft and ready enforces Codex gate before marking ready", () => {
+test("create defaults to Ready, supports --draft, and ready opens Draft PRs for CI-first", () => {
   const headSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   const snap = makeBasePrSnapshot({
     headSha,
-    pr: { number: 15, draft: true },
+    pr: { number: 15, draft: false },
     comments: [],
     checkRuns: [
       {
@@ -645,9 +680,9 @@ test("create defaults to --draft and ready enforces Codex gate before marking re
       data: {
         repository: {
           pullRequest: {
-            isDraft: true,
+            isDraft: false,
             mergeable: "MERGEABLE",
-            mergeStateStatus: "DRAFT",
+            mergeStateStatus: "CLEAN",
             reviewThreads: {
               pageInfo: { hasNextPage: false, endCursor: null },
               nodes: [],
@@ -679,24 +714,82 @@ test("create defaults to --draft and ready enforces Codex gate before marking re
   )
   assert.equal(status, 0)
   const createCall = ghActions.find((a) => a[0] === "pr" && a[1] === "create")
-  assert.ok(createCall.includes("--draft"))
-  assert.equal(JSON.parse(stdout.read()).draft, true)
+  assert.equal(createCall.includes("--draft"), false)
+  assert.equal(JSON.parse(stdout.read()).draft, false)
 
-  // ready fails while Codex review is missing
+  // --draft explicitly creates a Draft PR; combining --draft and --ready is rejected
+  const draftActions = []
+  const draftSnap = makeBasePrSnapshot({
+    headSha,
+    pr: { number: 15, draft: true },
+    comments: [],
+    checkRuns: snap.checkRuns,
+  })
+  const draftMock = setupMockGhHandlers({
+    pr: draftSnap.pr,
+    checkRuns: draftSnap.checkRuns,
+    workflowRuns: draftSnap.workflowRuns,
+    comments: draftSnap.comments,
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: true,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "DRAFT",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+  })
+  const draftCreateOut = makeCaptureStream()
+  runForkPrWorkflow(
+    ["create", "--title", "chore: wip", "--body-file", "pr-body.md", "--draft"],
+    {
+      repoRoot: "/repo",
+      fs: makeFakeFs(),
+      pathOpts: { caseInsensitive: false },
+      resolveToken: () => "tok-fork",
+      execFile(bin, args, opts) {
+        if (bin === "gh") draftActions.push(args)
+        return draftMock.execHandler(bin, args, opts)
+      },
+      stdout: draftCreateOut.stream,
+    }
+  )
+  assert.ok(
+    draftActions
+      .find((a) => a[0] === "pr" && a[1] === "create")
+      .includes("--draft")
+  )
+  assert.equal(JSON.parse(draftCreateOut.read()).draft, true)
+
   assert.throws(
     () =>
-      runForkPrWorkflow(["ready", "15"], {
-        repoRoot: "/repo",
-        fs: makeFakeFs(),
-        resolveToken: () => "tok-fork",
-        execFile: (bin, args, opts) => mock.execHandler(bin, args, opts),
-        stdout: makeCaptureStream().stream,
-      }),
+      runForkPrWorkflow(
+        [
+          "create",
+          "--title",
+          "chore: conflict",
+          "--body-file",
+          "pr-body.md",
+          "--draft",
+          "--ready",
+        ],
+        {
+          repoRoot: "/repo",
+          fs: makeFakeFs(),
+          resolveToken: () => "tok-fork",
+        }
+      ),
     CliError
   )
 
-  // Once Codex completes cleanly on headSha, ready succeeds
-  snap.comments.push(makeBasePrSnapshot({ headSha }).comments[0])
+  // ready marks Draft PR ready immediately even before Codex review runs (CI-first)
   const readyCalls = []
   const readyOut = makeCaptureStream()
   runForkPrWorkflow(["ready", "15"], {
@@ -708,7 +801,7 @@ test("create defaults to --draft and ready enforces Codex gate before marking re
         readyCalls.push(args)
         return ""
       }
-      return mock.execHandler(bin, args, opts)
+      return draftMock.execHandler(bin, args, opts)
     },
     stdout: readyOut.stream,
   })
@@ -1283,7 +1376,7 @@ test("findExistingCodexReviewTrigger and review prevent duplicate triggers per h
   const basePr = {
     number: 44,
     state: "open",
-    draft: true,
+    draft: false,
     head: { ref: "fork/feat-single-trigger", sha: headSha },
     base: { ref: FORK_BASE_BRANCH },
   }
@@ -1291,7 +1384,7 @@ test("findExistingCodexReviewTrigger and review prevent duplicate triggers per h
     data: {
       repository: {
         pullRequest: {
-          isDraft: true,
+          isDraft: false,
           mergeable: "MERGEABLE",
           mergeStateStatus: "CLEAN",
           reviewThreads: {
@@ -1326,8 +1419,29 @@ test("findExistingCodexReviewTrigger and review prevent duplicate triggers per h
   const queuedMock = setupMockGhHandlers({
     pr: basePr,
     gql: baseGql,
-    checkRuns: [],
-    workflowRuns: [],
+    checkRuns: [
+      {
+        id: 201,
+        name: "Frontend checks (Linux)",
+        status: "completed",
+        conclusion: "success",
+      },
+      {
+        id: 202,
+        name: "Rust checks (Linux)",
+        status: "completed",
+        conclusion: "success",
+      },
+    ],
+    workflowRuns: [
+      {
+        id: 9001,
+        name: "Fork CI",
+        event: "pull_request",
+        status: "completed",
+        conclusion: "success",
+      },
+    ],
     comments: queuedComments,
     commits: [{ sha: headSha, commit: { committer: { date: commitDate } } }],
   })
@@ -1943,7 +2057,7 @@ test("summarizeCodexReviewRounds, P0/P1 gating, exempt PRs, and merge --skip-rev
     })
   )
   assert.equal(exemptRunning.codexSatisfied, false)
-  assert.equal(exemptRunning.readyToMarkReady, false)
+  assert.equal(exemptRunning.readyToMerge, false)
 
   // Standard PR with 2 completed P2 rounds and 0 unresolved threads hits round cap
   const roundCapSnap = makeBasePrSnapshot({
@@ -2274,6 +2388,176 @@ test("summarizeCodexReviewRounds, P0/P1 gating, exempt PRs, and merge --skip-rev
       }),
     /Frontend checks/
   )
+})
+
+test("review enforces CI-first before spending Codex credits on standard PRs", () => {
+  const headSha = "9999999999999999999999999999999999999999"
+  const draftMock = setupMockGhHandlers({
+    pr: {
+      number: 91,
+      state: "open",
+      draft: true,
+      head: { ref: "fork/feat-ci-first", sha: headSha },
+      base: { ref: FORK_BASE_BRANCH },
+    },
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: true,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "DRAFT",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+    checkRuns: [],
+    workflowRuns: [],
+    comments: [],
+  })
+  assert.throws(
+    () =>
+      runForkPrWorkflow(["review", "91"], {
+        repoRoot: "/repo",
+        fs: makeFakeFs(),
+        resolveToken: () => "tok-fork",
+        execFile: (bin, args, opts) => draftMock.execHandler(bin, args, opts),
+      }),
+    /still in Draft/
+  )
+
+  const pendingCiMock = setupMockGhHandlers({
+    pr: {
+      number: 91,
+      state: "open",
+      draft: false,
+      head: { ref: "fork/feat-ci-first", sha: headSha },
+      base: { ref: FORK_BASE_BRANCH },
+    },
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: false,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+    checkRuns: [
+      {
+        id: 1,
+        name: "Frontend checks (Linux)",
+        status: "in_progress",
+        conclusion: null,
+      },
+    ],
+    workflowRuns: [
+      {
+        id: 10,
+        name: "Fork CI",
+        status: "in_progress",
+        conclusion: null,
+      },
+    ],
+    comments: [],
+  })
+  assert.throws(
+    () =>
+      runForkPrWorkflow(["review", "91"], {
+        repoRoot: "/repo",
+        fs: makeFakeFs(),
+        resolveToken: () => "tok-fork",
+        execFile: (bin, args, opts) =>
+          pendingCiMock.execHandler(bin, args, opts),
+      }),
+    /Fork CI must pass cleanly/
+  )
+
+  const failedCiMock = setupMockGhHandlers({
+    pr: {
+      number: 91,
+      state: "open",
+      draft: false,
+      head: { ref: "fork/feat-ci-first", sha: headSha },
+      base: { ref: FORK_BASE_BRANCH },
+    },
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: false,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+    checkRuns: [
+      {
+        id: 1,
+        name: "Frontend checks (Linux)",
+        status: "completed",
+        conclusion: "failure",
+      },
+      {
+        id: 2,
+        name: "Rust checks (Linux)",
+        status: "completed",
+        conclusion: "success",
+      },
+    ],
+    workflowRuns: [
+      {
+        id: 10,
+        name: "Fork CI",
+        status: "completed",
+        conclusion: "failure",
+      },
+    ],
+    comments: [],
+  })
+  assert.throws(
+    () =>
+      runForkPrWorkflow(["review", "91"], {
+        repoRoot: "/repo",
+        fs: makeFakeFs(),
+        resolveToken: () => "tok-fork",
+        execFile: (bin, args, opts) =>
+          failedCiMock.execHandler(bin, args, opts),
+      }),
+    /Fork CI must pass cleanly/
+  )
+
+  // --force overrides the CI-first guard when explicitly requested
+  let forcePosted = false
+  runForkPrWorkflow(["review", "91", "--force"], {
+    repoRoot: "/repo",
+    fs: makeFakeFs(),
+    resolveToken: () => "tok-fork",
+    execFile(bin, args, opts) {
+      if (bin === "gh" && args.includes("POST")) {
+        forcePosted = true
+        return JSON.stringify({ id: 901 })
+      }
+      return failedCiMock.execHandler(bin, args, opts)
+    },
+    stdout: makeCaptureStream().stream,
+  })
+  assert.equal(forcePosted, true)
 })
 
 test("CLI subprocess smoke tests for --help and rejected subcommands", () => {
