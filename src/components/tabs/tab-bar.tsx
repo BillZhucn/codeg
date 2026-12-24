@@ -33,6 +33,7 @@ import {
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useIsCoarsePointer } from "@/hooks/use-is-coarse-pointer"
 import { ConversationTopBarOpenFilesPopover } from "@/components/files/file-workspace-tab-bar"
+import { TabStripFrame, TabStripTools } from "@/components/tabs/tab-strip-frame"
 import { STRIP_ICON_BTN } from "./strip-icon-button"
 import { TabItem, type TabMoveTarget } from "./tab-item"
 
@@ -327,7 +328,7 @@ export function TabBar({ groupId, maximizeControl = false }: TabBarProps) {
   // doesn't leave a stray line poking out from under it (globals.css).
   const lastTabActive = activeIndex >= 0 && activeIndex === groupTabs.length - 1
 
-  return (
+  const strip = (
     <Reorder.Group
       as="div"
       ref={scrollRef}
@@ -336,9 +337,6 @@ export function TabBar({ groupId, maximizeControl = false }: TabBarProps) {
       values={groupTabs}
       onReorder={handleReorder}
       data-tauri-drag-region
-      // Cross-group drop target: group strips advertise their group id for the
-      // drag hit-test and tint while a foreign tab hovers.
-      data-conv-group-strip={groupId ?? undefined}
       // Fills the title-bar strip and shrinks browser-style to share the row (see
       // TabItem): flush (`gap-0`) so hairline separators read as dividers, no
       // scrollbar (`overflow-hidden` still scrolls programmatically), and no
@@ -421,21 +419,7 @@ export function TabBar({ groupId, maximizeControl = false }: TabBarProps) {
           shrink-0 buttons + the spacer's `min-w-10`) is its floor, so under
           many-tab overflow the tabs shrink to reserve it instead of it
           collapsing to 0 and clipping the buttons. */}
-      <div
-        data-tauri-drag-region="deep"
-        // `relative` anchors two decorative pseudo-elements: the
-        // `data-adjacent-active` inset baseline (globals.css `.ws-strip-line`
-        // `::after`) used when the last tab is active, and the `tab-strip-tail`
-        // `::before` vertical separator shown between the last NON-active tab and
-        // the new-conversation button. Inter-tab separators sit on each tab's
-        // LEFT edge (`.browser-tab-item::before`), so the last tab's RIGHT edge —
-        // where this flush-pinned button begins — otherwise has none. Only the
-        // conversation strip carries `tab-strip-tail`: the file strip pins an
-        // add-tab button in the same place but stays divider-free, so its "+"
-        // reads as belonging to the empty run of strip rather than to the tabs.
-        data-adjacent-active={lastTabActive ? "after" : undefined}
-        className="tab-strip-tail relative flex h-full flex-1 items-stretch ws-strip-line"
-      >
+      <TabStripTools lastTabActive={lastTabActive} divider>
         <button
           type="button"
           onClick={handleNewConversation}
@@ -494,7 +478,9 @@ export function TabBar({ groupId, maximizeControl = false }: TabBarProps) {
             )}
           </button>
         )}
-      </div>
+      </TabStripTools>
     </Reorder.Group>
   )
+
+  return <TabStripFrame groupId={groupId}>{strip}</TabStripFrame>
 }
