@@ -1858,7 +1858,7 @@ export const MessageListView = memo(function MessageListView({
   onSaveNoteSelection,
   onForkFromTurn,
   onEditUserTurn,
-  editMode = null,
+  editMode = "rewind",
   branchSwitchers,
   onSwitchBranch,
   branchSwitchDisabled = false,

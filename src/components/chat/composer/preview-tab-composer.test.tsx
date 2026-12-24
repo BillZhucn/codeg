@@ -138,6 +138,7 @@ vi.mock("@/lib/platform", () => ({
 }))
 vi.mock("@/lib/transport", () => ({
   getActiveRemoteConnectionId: () => null,
+  getShellTransport: () => ({}),
   isDesktop: () => false,
   isRemoteDesktopMode: () => false,
 }))

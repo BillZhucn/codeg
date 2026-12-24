@@ -1105,8 +1105,9 @@ describe("AuxPanel", () => {
 
   it("keeps the desktop AuxPanel header title and filler draggable", () => {
     renderPanel()
-    const heading = screen.getByRole("heading", { level: 2 })
-    const header = heading.parentElement as HTMLElement
+    const titleTab = shownTitle()
+    const topStrip = titleTab.closest(".island-strip") as HTMLElement
+    expect(topStrip).not.toBeNull()
     const pathOf = (el: Element): EventTarget[] => {
       const path: EventTarget[] = []
       for (let cur: Element | null = el; cur; cur = cur.parentElement) {
@@ -1114,7 +1115,7 @@ describe("AuxPanel", () => {
       }
       return path
     }
-    expect(isWindowDragPress(pathOf(header))).toBe(true)
-    expect(isWindowDragPress(pathOf(heading))).toBe(true)
+    expect(isWindowDragPress(pathOf(topStrip))).toBe(true)
+    expect(isWindowDragPress(pathOf(titleTab))).toBe(true)
   })
 })

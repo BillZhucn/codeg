@@ -2301,6 +2301,8 @@ mod tests {
                     bot_uid: Set(None),
                     source: Set(None),
                     selector_state: Set(None),
+                    turn_ended_at: Set(None),
+                    read_through_at: Set(None),
                 }
                 .insert(&conn)
                 .await
@@ -2960,6 +2962,8 @@ mod tests {
                     bot_uid: Set(None),
                     source: Set(None),
                     selector_state: Set(None),
+                    turn_ended_at: Set(None),
+                    read_through_at: Set(None),
                 }
                 .insert(&conn)
                 .await

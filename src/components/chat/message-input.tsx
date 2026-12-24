@@ -2898,6 +2898,7 @@ export function MessageInput({
                   ) : null}
                   {lazyMountComposer ? (
                     <div
+                      data-lazy-composer-placeholder=""
                       className={cn(
                         "text-sm text-muted-foreground",
                         COMPOSER_EDITOR_MAX_HEIGHT,
