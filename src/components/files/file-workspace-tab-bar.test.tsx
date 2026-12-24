@@ -330,6 +330,7 @@ describe("FileWorkspaceTabBar — the add-tab '+'", () => {
     browserAvailable = false
     renderStrip()
     expect(screen.queryByRole("button", { name: "New tab" })).toBeNull()
+    expect(document.querySelector("[data-tab-window-drag]")).toBeNull()
     // The strip itself still renders — this is the button's own gate.
     expect(screen.getByRole("tablist")).toBeInTheDocument()
   })
@@ -929,6 +930,13 @@ describe("FileWorkspaceTabBar — session groups & quick close", () => {
       }
       return path
     }
+    const tablist = screen.getByRole("tablist")
+    const band = tablist.parentElement!.querySelector(
+      "[data-tab-window-drag]"
+    ) as HTMLElement
+    expect(tablist).not.toContainElement(band)
+    expect(isWindowDragPress(pathOf(band))).toBe(true)
+    expect(trailingWrapper).toHaveClass("z-30")
     expect(isWindowDragPress(pathOf(trailingWrapper))).toBe(true)
     expect(isWindowDragPress(pathOf(closeAllBtn))).toBe(false)
     expect(isWindowDragPress(pathOf(tabEl))).toBe(false)

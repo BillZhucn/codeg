@@ -366,7 +366,7 @@ describe("Top-bar window drag regions", () => {
     expect(isWindowDragPress(composedPathOf(backBtn))).toBe(false)
   })
 
-  it("keeps TabBar top padding (pt-1.5) and trailing wrapper draggable without stealing clicks from tabs or buttons", () => {
+  it("keeps a dedicated window drag band outside the reorder list and below the tools", () => {
     renderWithIntl(<TabBar maximizeControl />)
     const tablist = screen.getByRole("tablist")
     const newBtn = screen.getByRole("button", { name: "New Conversation" })
@@ -375,12 +375,27 @@ describe("Top-bar window drag regions", () => {
     const maxBtn = screen.getByRole("button", { name: "Maximize" })
     const tabEl = screen.getByRole("tab")
 
+    const band = tablist.parentElement!.querySelector(
+      "[data-tab-window-drag]"
+    ) as HTMLElement
+    expect(band).toHaveClass("absolute", "inset-x-0", "top-0", "h-3", "z-20")
+    expect(tablist).not.toContainElement(band)
+    expect(trailingWrapper).toHaveClass("z-30")
+    expect(isWindowDragPress(composedPathOf(band))).toBe(true)
     expect(isWindowDragPress(composedPathOf(tablist))).toBe(true)
     expect(isWindowDragPress(composedPathOf(trailingWrapper))).toBe(true)
     expect(isWindowDragPress(composedPathOf(dragSpacer))).toBe(true)
     expect(isWindowDragPress(composedPathOf(newBtn))).toBe(false)
     expect(isWindowDragPress(composedPathOf(maxBtn))).toBe(false)
     expect(isWindowDragPress(composedPathOf(tabEl))).toBe(false)
+  })
+
+  it("includes the drag band in the same drop target as its split tabs", () => {
+    renderWithIntl(<TabBar groupId="g-main" />)
+    const tab = screen.getByRole("tab")
+    const target = tab.closest("[data-conv-group-strip]")
+    expect(target).toHaveAttribute("data-conv-group-strip", "g-main")
+    expect(target!.querySelector("[data-tab-window-drag]")).toBeInTheDocument()
   })
 
   it("keeps FocusSessionTopBar static breadcrumb, alias, chevron, title, branch chip, and gaps draggable while buttons stay clickable", () => {
