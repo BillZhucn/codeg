@@ -318,6 +318,156 @@
     }
   },
   {
+    "name": "watch_pull_request",
+    "description": "Register or update a background watch on a GitHub/GitLab/Gitea PR/MR for the current session using Codeg's configured forge account. After calling this, end your turn instead of running sleep/poll loops — Codeg will wake this session automatically when CI checks settle or fail, new or edited reviews/comments (including bot review updates by default) arrive, conflicts appear, or the PR is merged/closed.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Full PR/MR URL."
+        },
+        "repository": {
+          "type": "string",
+          "description": "Repository in owner/repo format."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "PR/MR number."
+        },
+        "host": {
+          "type": "string",
+          "description": "Optional forge server host (e.g. github.com)."
+        },
+        "include_bot_comments": {
+          "type": "boolean",
+          "description": "Wake on bot comments/edits too (default true)."
+        },
+        "wait_for_checks": {
+          "type": "boolean",
+          "description": "Wake when CI checks settle or fail (default true)."
+        },
+        "wait_for_reviews": {
+          "type": "boolean",
+          "description": "Wake on new or edited reviews/comments (default true)."
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional short reminder attached to wake-up messages."
+        }
+      }
+    }
+  },
+  {
+    "name": "unwatch_pull_request",
+    "description": "Stop watching a PR/MR (or all PR watches for this session).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "watch_id": {
+          "type": "string",
+          "description": "Watch ID returned by watch_pull_request."
+        },
+        "url": {
+          "type": "string",
+          "description": "Full PR/MR URL."
+        },
+        "repository": {
+          "type": "string",
+          "description": "Repository in owner/repo format."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "PR/MR number."
+        },
+        "host": {
+          "type": "string",
+          "description": "Optional forge server host."
+        },
+        "all": {
+          "type": "boolean",
+          "description": "If true, stop all PR watches for this session."
+        }
+      }
+    }
+  },
+  {
+    "name": "watch_workflow_run",
+    "description": "Register or update a background watch on a GitHub Actions workflow run for the current session. If already completed, returns the verdict immediately; otherwise end your turn and Codeg wakes this session with full job results as soon as the run finishes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Full GitHub Actions run URL."
+        },
+        "repository": {
+          "type": "string",
+          "description": "Repository in owner/repo format."
+        },
+        "run_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Workflow run ID."
+        },
+        "branch": {
+          "type": "string",
+          "description": "Optional branch to pick the latest run when run_id/url omitted."
+        },
+        "workflow": {
+          "type": "string",
+          "description": "Optional workflow name or filename substring filter."
+        },
+        "host": {
+          "type": "string",
+          "description": "Optional GitHub server host."
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional short reminder attached to wake-up messages."
+        }
+      }
+    }
+  },
+  {
+    "name": "unwatch_workflow_run",
+    "description": "Stop watching a GitHub Actions workflow run (or all workflow-run watches for this session).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "watch_id": {
+          "type": "string",
+          "description": "Watch ID returned by watch_workflow_run."
+        },
+        "url": {
+          "type": "string",
+          "description": "Full GitHub Actions run URL."
+        },
+        "repository": {
+          "type": "string",
+          "description": "Repository in owner/repo format."
+        },
+        "run_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Workflow run ID."
+        },
+        "host": {
+          "type": "string",
+          "description": "Optional GitHub server host."
+        },
+        "all": {
+          "type": "boolean",
+          "description": "If true, stop all workflow-run watches for this session."
+        }
+      }
+    }
+  },
+  {
     "name": "create_automation",
     "description": "Save a scheduled or manual codeg automation. Does not run immediately; returns id and next fire time.",
     "inputSchema": {

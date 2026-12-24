@@ -261,6 +261,71 @@ pub struct BrokerSendSessionMessageRequest {
     pub options: crate::acp::session_options::SessionOptionOverrides,
 }
 
+/// Register or update a session-scoped pull request watch for the
+/// `watch_pull_request` MCP tool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerWatchPullRequestRequest {
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_bot_comments: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_for_checks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_for_reviews: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Register or update a session-scoped GitHub Actions workflow run watch for
+/// the `watch_workflow_run` MCP tool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerWatchWorkflowRunRequest {
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Stop watching one or all PR / workflow-run watches belonging to the calling
+/// session (`unwatch_pull_request` / `unwatch_workflow_run`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerUnwatchForgeRequest {
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::acp::forge_watch::ForgeWatchKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number_or_run_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
 /// Inspect available `model`, `effort`, `mode`, and extra config options for
 /// an agent (`get_agent_options` MCP tool).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -542,6 +607,9 @@ pub enum BrokerMessage {
     SessionInfo(BrokerSessionRequest),
     ListSessions(BrokerListSessionsRequest),
     SendSessionMessage(BrokerSendSessionMessageRequest),
+    WatchPullRequest(BrokerWatchPullRequestRequest),
+    WatchWorkflowRun(BrokerWatchWorkflowRunRequest),
+    UnwatchForge(BrokerUnwatchForgeRequest),
     #[serde(rename = "agent_options")]
     AgentOptions(BrokerAgentOptionsRequest),
     TaskProgress(BrokerTaskProgressRequest),
@@ -975,6 +1043,33 @@ pub async fn client_send_session_message_round_trip(
         &BrokerMessage::SendSessionMessage(req.clone()),
     )
     .await
+}
+
+/// Dispatch a `watch_pull_request` request and read back the serialized
+/// [`crate::acp::forge_watch::WatchPullRequestOutcome`].
+pub async fn client_watch_pull_request_round_trip(
+    socket_path: &str,
+    req: &BrokerWatchPullRequestRequest,
+) -> io::Result<BrokerResponse> {
+    message_round_trip(socket_path, &BrokerMessage::WatchPullRequest(req.clone())).await
+}
+
+/// Dispatch a `watch_workflow_run` request and read back the serialized
+/// [`crate::acp::forge_watch::WatchWorkflowRunOutcome`].
+pub async fn client_watch_workflow_run_round_trip(
+    socket_path: &str,
+    req: &BrokerWatchWorkflowRunRequest,
+) -> io::Result<BrokerResponse> {
+    message_round_trip(socket_path, &BrokerMessage::WatchWorkflowRun(req.clone())).await
+}
+
+/// Dispatch an `unwatch_pull_request` / `unwatch_workflow_run` request and
+/// read back the serialized [`crate::acp::forge_watch::UnwatchForgeOutcome`].
+pub async fn client_unwatch_forge_round_trip(
+    socket_path: &str,
+    req: &BrokerUnwatchForgeRequest,
+) -> io::Result<BrokerResponse> {
+    message_round_trip(socket_path, &BrokerMessage::UnwatchForge(req.clone())).await
 }
 
 /// Dispatch a `get_agent_options` request and read back the serialized
@@ -1801,6 +1896,77 @@ mod tests {
                 assert!(req.refresh);
             }
             other => panic!("expected AgentOptions, got {other:?}"),
+        }
+
+        let watch_pr = BrokerMessage::WatchPullRequest(BrokerWatchPullRequestRequest {
+            token: "tok-pr".into(),
+            url: Some("https://github.com/owner/repo/pull/80".into()),
+            repository: None,
+            number: Some(80),
+            host: None,
+            include_bot_comments: Some(true),
+            wait_for_checks: Some(true),
+            wait_for_reviews: Some(false),
+            note: Some("check codex".into()),
+        });
+        let watch_pr_json = serde_json::to_value(&watch_pr).unwrap();
+        assert_eq!(watch_pr_json["kind"], "watch_pull_request");
+        match serde_json::from_value::<BrokerMessage>(watch_pr_json).unwrap() {
+            BrokerMessage::WatchPullRequest(req) => {
+                assert_eq!(req.token, "tok-pr");
+                assert_eq!(req.number, Some(80));
+                assert_eq!(req.include_bot_comments, Some(true));
+                assert_eq!(req.wait_for_reviews, Some(false));
+                assert_eq!(req.note.as_deref(), Some("check codex"));
+            }
+            other => panic!("expected WatchPullRequest, got {other:?}"),
+        }
+
+        let watch_run = BrokerMessage::WatchWorkflowRun(BrokerWatchWorkflowRunRequest {
+            token: "tok-run".into(),
+            url: None,
+            repository: Some("owner/repo".into()),
+            run_id: Some(12345),
+            branch: Some("fork/feat-foo".into()),
+            workflow: Some("fork-test.yml".into()),
+            host: None,
+            note: None,
+        });
+        let watch_run_json = serde_json::to_value(&watch_run).unwrap();
+        assert_eq!(watch_run_json["kind"], "watch_workflow_run");
+        match serde_json::from_value::<BrokerMessage>(watch_run_json).unwrap() {
+            BrokerMessage::WatchWorkflowRun(req) => {
+                assert_eq!(req.token, "tok-run");
+                assert_eq!(req.run_id, Some(12345));
+                assert_eq!(req.repository.as_deref(), Some("owner/repo"));
+                assert_eq!(req.workflow.as_deref(), Some("fork-test.yml"));
+            }
+            other => panic!("expected WatchWorkflowRun, got {other:?}"),
+        }
+
+        let unwatch = BrokerMessage::UnwatchForge(BrokerUnwatchForgeRequest {
+            token: "tok-unwatch".into(),
+            kind: Some(crate::acp::forge_watch::ForgeWatchKind::PullRequest),
+            watch_id: Some("fw_123".into()),
+            url: None,
+            repository: None,
+            number_or_run_id: None,
+            host: None,
+            all: false,
+        });
+        let unwatch_json = serde_json::to_value(&unwatch).unwrap();
+        assert_eq!(unwatch_json["kind"], "unwatch_forge");
+        match serde_json::from_value::<BrokerMessage>(unwatch_json).unwrap() {
+            BrokerMessage::UnwatchForge(req) => {
+                assert_eq!(req.token, "tok-unwatch");
+                assert_eq!(
+                    req.kind,
+                    Some(crate::acp::forge_watch::ForgeWatchKind::PullRequest)
+                );
+                assert_eq!(req.watch_id.as_deref(), Some("fw_123"));
+                assert!(!req.all);
+            }
+            other => panic!("expected UnwatchForge, got {other:?}"),
         }
     }
 }

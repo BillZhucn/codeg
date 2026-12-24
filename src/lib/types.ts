@@ -788,6 +788,49 @@ export const BROWSER_TOOLS_SETTINGS_CHANGED_EVENT =
 export const SESSION_MESSAGING_SETTINGS_CHANGED_EVENT =
   "session-messaging-settings://changed"
 
+export type ForgeWatchKind = "pull_request" | "workflow_run"
+export type ForgeWatchState = "watching" | "ended"
+
+/** Mirror of Rust `ForgeWatchSummary`. */
+export interface ForgeWatchSummary {
+  watch_id: string
+  conversation_id: number
+  kind: ForgeWatchKind
+  provider: string
+  server_host: string
+  owner_repo: string
+  number_or_run_id: number
+  url?: string | null
+  title?: string | null
+  state: ForgeWatchState
+  ended_reason?: string | null
+  phase?: string | null
+  head_sha?: string | null
+  checks_summary?: string | null
+  note?: string | null
+  include_bot_comments: boolean
+  last_checked_at?: string | null
+  last_error?: string | null
+  created_at: string
+  updated_at: string
+}
+
+/** Mirror of Rust `ForgeWatchSettings` (default ON). */
+export interface ForgeWatchSettings {
+  enabled: boolean
+}
+
+/** Payload for `FORGE_WATCH_CHANGED_EVENT`. */
+export interface ForgeWatchChangedPayload {
+  conversation_id: number
+  watches: ForgeWatchSummary[]
+}
+
+export const FORGE_WATCH_SETTINGS_CHANGED_EVENT =
+  "forge-watch-settings://changed"
+
+export const FORGE_WATCH_CHANGED_EVENT = "forge-watch://changed"
+
 /** Global side-channel announcing a delegation-settings write (payload is
  *  `DelegationSettings`). Same two-editor problem as
  *  [CHAT_AUTHORING_SETTINGS_CHANGED_EVENT]: the settings form writes all four

@@ -66,7 +66,9 @@ use codeg_protocol::acp::delegation::transport::{
     client_send_session_message_round_trip,
     client_session_round_trip, client_status_round_trip, client_steer_task_round_trip,
     client_submit_result_round_trip,
-    client_task_complete_round_trip, client_task_progress_round_trip, BrokerAskRequest,
+    client_task_complete_round_trip, client_task_progress_round_trip,
+    client_unwatch_forge_round_trip, client_watch_pull_request_round_trip,
+    client_watch_workflow_run_round_trip, BrokerAskRequest,
     BrokerBrowserActRequest, BrokerBrowserCaptureRequest, BrokerBrowserConsoleRequest,
     BrokerBrowserEvalRequest, BrokerBrowserSnapshotRequest, BrokerBrowserTabOpRequest,
     BrokerBrowserTabsRequest, BrokerCancelRequest, BrokerCancelTaskRequest,
@@ -77,7 +79,9 @@ use codeg_protocol::acp::delegation::transport::{
     BrokerAgentOptionsRequest, BrokerListAssistantsRequest, BrokerListSessionsRequest, BrokerRequest, BrokerResponse,
     BrokerResultSchemaRequest, BrokerResumeTaskRequest, BrokerSendSessionMessageRequest,
     BrokerSessionRequest, BrokerStatusRequest, BrokerSteerTaskRequest,
-    BrokerSubmitResultRequest, BrokerTaskCompleteRequest, BrokerTaskProgressRequest, ThreadReply,
+    BrokerSubmitResultRequest, BrokerTaskCompleteRequest, BrokerTaskProgressRequest,
+    BrokerUnwatchForgeRequest, BrokerWatchPullRequestRequest, BrokerWatchWorkflowRunRequest,
+    ThreadReply,
 };
 use codeg_protocol::acp::question::parse_questions;
 use codeg_protocol::acp::session_info::MAX_SESSION_MESSAGES;
@@ -175,6 +179,8 @@ pub struct CompanionFeatures {
     pub sessions: bool,
     /// Cross-session async messaging (`list_sessions` / `send_session_message`).
     pub session_messaging: bool,
+    /// Session-scoped PR and GitHub Actions workflow-run watching.
+    pub forge_watch: bool,
     /// Work-task reporting tools (`task_progress` / `task_complete`) — injected
     /// only into spawns launched by the task engine.
     pub tasks: bool,
@@ -250,6 +256,7 @@ impl CompanionFeatures {
                 ask: false,
                 sessions: false,
                 session_messaging: false,
+                forge_watch: false,
                 tasks: false,
                 result: false,
                 automations: false,
@@ -269,6 +276,7 @@ impl CompanionFeatures {
             ask: false,
             sessions: false,
             session_messaging: false,
+            forge_watch: false,
             tasks: false,
             result: false,
             automations: false,
@@ -288,6 +296,7 @@ impl CompanionFeatures {
                 "ask" => f.ask = true,
                 "sessions" => f.sessions = true,
                 "session_messaging" => f.session_messaging = true,
+                "forge_watch" => f.forge_watch = true,
                 "tasks" => f.tasks = true,
                 "result" => f.result = true,
                 "automations" => f.automations = true,
@@ -315,6 +324,10 @@ impl CompanionFeatures {
             "get_session_info" => self.sessions,
             "get_agent_options" => self.delegation || self.session_messaging,
             "list_sessions" | "send_session_message" => self.session_messaging,
+            "watch_pull_request"
+            | "unwatch_pull_request"
+            | "watch_workflow_run"
+            | "unwatch_workflow_run" => self.forge_watch,
             "task_progress" | "task_complete" => self.tasks,
             "submit_result" => self.result,
             "create_automation" => self.automations,
@@ -1488,6 +1501,131 @@ async fn build_tools_call_spawn(
                 render_send_session_message_result,
             )
             .await
+        }
+        "watch_pull_request" => {
+            let opt_str = |key: &str| {
+                arguments
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let number = match arguments.get("number").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => match v.as_i64().filter(|n| *n >= 1) {
+                    Some(n) => Some(n),
+                    None => {
+                        return LineAction::Respond(err(
+                            id,
+                            -32602,
+                            "watch_pull_request `number` must be a positive integer",
+                        ));
+                    }
+                },
+            };
+            let req = BrokerWatchPullRequestRequest {
+                token: ctx.token.clone(),
+                url: opt_str("url"),
+                repository: opt_str("repository"),
+                number,
+                host: opt_str("host"),
+                include_bot_comments: arguments
+                    .get("include_bot_comments")
+                    .and_then(Value::as_bool),
+                wait_for_checks: arguments.get("wait_for_checks").and_then(Value::as_bool),
+                wait_for_reviews: arguments.get("wait_for_reviews").and_then(Value::as_bool),
+                note: opt_str("note"),
+            };
+            let round_trip =
+                Box::pin(async move { client_watch_pull_request_round_trip(&socket, &req).await });
+            register_and_spawn(inflight, id, None, round_trip, render_watch_pr_result).await
+        }
+        "watch_workflow_run" => {
+            let opt_str = |key: &str| {
+                arguments
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let run_id = match arguments.get("run_id").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => match v.as_i64().filter(|n| *n >= 1) {
+                    Some(n) => Some(n),
+                    None => {
+                        return LineAction::Respond(err(
+                            id,
+                            -32602,
+                            "watch_workflow_run `run_id` must be a positive integer",
+                        ));
+                    }
+                },
+            };
+            let req = BrokerWatchWorkflowRunRequest {
+                token: ctx.token.clone(),
+                url: opt_str("url"),
+                repository: opt_str("repository"),
+                run_id,
+                branch: opt_str("branch"),
+                workflow: opt_str("workflow"),
+                host: opt_str("host"),
+                note: opt_str("note"),
+            };
+            let round_trip = Box::pin(async move {
+                client_watch_workflow_run_round_trip(&socket, &req).await
+            });
+            register_and_spawn(inflight, id, None, round_trip, render_watch_run_result).await
+        }
+        "unwatch_pull_request" | "unwatch_workflow_run" => {
+            let is_pr = name == "unwatch_pull_request";
+            let opt_str = |key: &str| {
+                arguments
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let watch_id = opt_str("watch_id");
+            let num_key = if is_pr { "number" } else { "run_id" };
+            let number_or_run_id = match arguments.get(num_key).filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => match v.as_i64().filter(|n| *n >= 1) {
+                    Some(n) => Some(n),
+                    None => {
+                        return LineAction::Respond(err(
+                            id,
+                            -32602,
+                            format!("{name} `{num_key}` must be a positive integer"),
+                        ));
+                    }
+                },
+            };
+            let kind = if watch_id.is_some() {
+                None
+            } else if is_pr {
+                Some(codeg_protocol::acp::forge_watch::ForgeWatchKind::PullRequest)
+            } else {
+                Some(codeg_protocol::acp::forge_watch::ForgeWatchKind::WorkflowRun)
+            };
+            let req = BrokerUnwatchForgeRequest {
+                token: ctx.token.clone(),
+                kind,
+                watch_id,
+                url: opt_str("url"),
+                repository: opt_str("repository"),
+                number_or_run_id,
+                host: opt_str("host"),
+                all: arguments
+                    .get("all")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            let round_trip =
+                Box::pin(async move { client_unwatch_forge_round_trip(&socket, &req).await });
+            register_and_spawn(inflight, id, None, round_trip, render_unwatch_forge_result).await
         }
         "browser_list_tabs" => {
             let req = BrokerBrowserTabsRequest {
@@ -2961,6 +3099,176 @@ pub fn render_send_session_message_result(outcome: &Value) -> Value {
             .and_then(Value::as_str)
             .unwrap_or("Message was not delivered.");
         format!("Could not deliver message to session #{session_id} ({code}): {msg}")
+    };
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": !ok,
+        "structuredContent": outcome.clone(),
+    })
+}
+
+/// Map a `WatchPullRequestOutcome` into an MCP `tools/call` result.
+pub fn render_watch_pr_result(outcome: &Value) -> Value {
+    let ok = outcome.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let watching = outcome
+        .get("watching")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = if ok {
+        let mut parts = Vec::new();
+        if let Some(w) = outcome.get("watch") {
+            let wid = w.get("watch_id").and_then(Value::as_str).unwrap_or("");
+            let repo = w.get("owner_repo").and_then(Value::as_str).unwrap_or("");
+            let num = w
+                .get("number_or_run_id")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if !repo.is_empty() && num > 0 {
+                parts.push(format!("PR {repo}#{num} (watch_id={wid})"));
+            }
+        }
+        if let Some(snap) = outcome
+            .get("snapshot_summary")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(snap.to_string());
+        }
+        if let Some(msg) = outcome
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(msg.to_string());
+        }
+        if watching {
+            parts.push("Watch is active. End your turn now instead of polling — Codeg will wake this session automatically when something changes.".to_string());
+        }
+        if parts.is_empty() {
+            "PR watch updated.".to_string()
+        } else {
+            parts.join("\n")
+        }
+    } else {
+        let code = outcome
+            .get("error_code")
+            .and_then(Value::as_str)
+            .unwrap_or("refused");
+        let msg = outcome
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Could not watch pull request.");
+        format!("Could not watch pull request ({code}): {msg}")
+    };
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": !ok,
+        "structuredContent": outcome.clone(),
+    })
+}
+
+/// Map a `WatchWorkflowRunOutcome` into an MCP `tools/call` result.
+pub fn render_watch_run_result(outcome: &Value) -> Value {
+    let ok = outcome.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let watching = outcome
+        .get("watching")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let already_completed = outcome
+        .get("already_completed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = if ok {
+        let mut parts = Vec::new();
+        if let Some(w) = outcome.get("watch") {
+            let wid = w.get("watch_id").and_then(Value::as_str).unwrap_or("");
+            let repo = w.get("owner_repo").and_then(Value::as_str).unwrap_or("");
+            let run_id = w
+                .get("number_or_run_id")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if !repo.is_empty() && run_id > 0 {
+                parts.push(format!("Workflow run {repo}#{run_id} (watch_id={wid})"));
+            }
+        }
+        if already_completed {
+            let conclusion = outcome
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            parts.push(format!("Workflow run already completed: {conclusion}."));
+        }
+        if let Some(snap) = outcome
+            .get("snapshot_summary")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(snap.to_string());
+        }
+        if let Some(msg) = outcome
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(msg.to_string());
+        }
+        if watching {
+            parts.push("Watch is active. End your turn now instead of polling — Codeg will wake this session with the final job results when the run completes.".to_string());
+        }
+        if parts.is_empty() {
+            "Workflow run watch updated.".to_string()
+        } else {
+            parts.join("\n")
+        }
+    } else {
+        let code = outcome
+            .get("error_code")
+            .and_then(Value::as_str)
+            .unwrap_or("refused");
+        let msg = outcome
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Could not watch workflow run.");
+        format!("Could not watch workflow run ({code}): {msg}")
+    };
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": !ok,
+        "structuredContent": outcome.clone(),
+    })
+}
+
+/// Map an `UnwatchForgeOutcome` into an MCP `tools/call` result.
+pub fn render_unwatch_forge_result(outcome: &Value) -> Value {
+    let ok = outcome.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let text = if ok {
+        let count = outcome
+            .get("removed_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let remaining = outcome
+            .get("remaining_watches")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if let Some(msg) = outcome
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            msg.to_string()
+        } else {
+            format!("Stopped {count} watch(es); {remaining} active watch(es) remain.")
+        }
+    } else {
+        let code = outcome
+            .get("error_code")
+            .and_then(Value::as_str)
+            .unwrap_or("refused");
+        let msg = outcome
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Could not stop watch.");
+        format!("Could not stop watch ({code}): {msg}")
     };
     json!({
         "content": [{ "type": "text", "text": text }],
@@ -5311,6 +5619,7 @@ mod tests {
             ask: false,
             sessions: false,
             session_messaging: false,
+            forge_watch: false,
             tasks: false,
             result: false,
             automations: false,
@@ -5946,6 +6255,7 @@ mod tests {
         ask: false,
         sessions: false,
         session_messaging: false,
+        forge_watch: false,
         tasks: false,
         result: false,
         automations: false,
@@ -5964,6 +6274,7 @@ mod tests {
         ask: false,
         sessions: false,
         session_messaging: false,
+        forge_watch: false,
         tasks: false,
         result: false,
         automations: false,
@@ -5982,6 +6293,7 @@ mod tests {
         ask: true,
         sessions: false,
         session_messaging: false,
+        forge_watch: false,
         tasks: false,
         result: false,
         automations: false,
@@ -6546,6 +6858,82 @@ mod tests {
         assert!(!CompanionFeatures::parse(Some("sessions")).session_messaging);
     }
 
+    const FORGE_WATCH_ONLY: CompanionFeatures = CompanionFeatures {
+        forge_watch: true,
+        sessions: false,
+        ..SESSIONS_ONLY
+    };
+
+    #[tokio::test]
+    async fn tools_list_gates_forge_watch_tools() {
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let default_names = list_tool_names(dispatch_for_test(list).await);
+        assert!(!default_names.contains(&"watch_pull_request".to_string()));
+        assert!(!default_names.contains(&"watch_workflow_run".to_string()));
+
+        let names = list_tool_names(dispatch_with_features(FORGE_WATCH_ONLY, list).await);
+        assert_eq!(
+            names,
+            vec![
+                "watch_pull_request".to_string(),
+                "unwatch_pull_request".to_string(),
+                "watch_workflow_run".to_string(),
+                "unwatch_workflow_run".to_string(),
+            ]
+        );
+        assert!(CompanionFeatures::parse(Some("forge_watch")).forge_watch);
+        assert!(!CompanionFeatures::parse(Some("session_messaging")).forge_watch);
+    }
+
+    #[tokio::test]
+    async fn forge_watch_validates_numeric_args() {
+        let bad_pr = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"watch_pull_request","arguments":{"number":0}}}"#;
+        let LineAction::Respond(resp) = dispatch_with_features(FORGE_WATCH_ONLY, bad_pr).await
+        else {
+            panic!("expected immediate error response");
+        };
+        assert_eq!(resp.error.unwrap().code, -32602);
+
+        let bad_run = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"watch_workflow_run","arguments":{"run_id":-5}}}"#;
+        let LineAction::Respond(resp) = dispatch_with_features(FORGE_WATCH_ONLY, bad_run).await
+        else {
+            panic!("expected immediate error response");
+        };
+        assert_eq!(resp.error.unwrap().code, -32602);
+
+        let pr_ok = render_watch_pr_result(&json!({
+            "ok": true,
+            "watching": true,
+            "watch": { "watch_id": "fw_1", "owner_repo": "o/r", "number_or_run_id": 8 },
+            "snapshot_summary": "waiting on checks"
+        }));
+        assert_eq!(pr_ok["isError"], false);
+        assert!(pr_ok["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("End your turn now"));
+
+        let run_done = render_watch_run_result(&json!({
+            "ok": true,
+            "watching": false,
+            "already_completed": true,
+            "conclusion": "success",
+            "watch": { "watch_id": "fw_2", "owner_repo": "o/r", "number_or_run_id": 99 }
+        }));
+        assert_eq!(run_done["isError"], false);
+        assert!(run_done["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("already completed: success"));
+
+        let unwatch = render_unwatch_forge_result(&json!({
+            "ok": true,
+            "removed_count": 1,
+            "remaining_watches": []
+        }));
+        assert_eq!(unwatch["isError"], false);
+    }
+
     #[tokio::test]
     async fn get_agent_options_patches_enums_and_validates_args() {
         let mut ctx = ctx_with(CompanionFeatures::parse(Some("delegation")));
@@ -6752,6 +7140,7 @@ mod tests {
         ask: false,
         sessions: false,
         session_messaging: false,
+        forge_watch: false,
         tasks: false,
         result: false,
         automations: true,
@@ -6770,6 +7159,7 @@ mod tests {
         ask: false,
         sessions: false,
         session_messaging: false,
+        forge_watch: false,
         tasks: false,
         result: false,
         automations: false,
@@ -6808,6 +7198,7 @@ mod tests {
         ask: false,
         sessions: false,
         session_messaging: false,
+        forge_watch: false,
         tasks: false,
         result: false,
         automations: false,
@@ -7805,6 +8196,7 @@ mod tests {
         ask: false,
         sessions: false,
         session_messaging: false,
+        forge_watch: false,
         tasks: false,
         result: false,
         automations: false,

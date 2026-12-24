@@ -11,6 +11,8 @@ vi.mock("@/lib/api", () => ({
   setSessionInfoSettings: vi.fn(),
   getSessionMessagingSettings: vi.fn(),
   setSessionMessagingSettings: vi.fn(),
+  getForgeWatchSettings: vi.fn(),
+  setForgeWatchSettings: vi.fn(),
   getBrowserToolsSettings: vi.fn(),
   setBrowserToolsSettings: vi.fn(),
   getChatAuthoringSettings: vi.fn(),
@@ -60,6 +62,8 @@ import {
   setBrowserToolsSettings,
   setChatAuthoringSettings,
   setFeedbackSettings,
+  setForgeWatchSettings,
+  getForgeWatchSettings,
   setQuestionSettings,
   setSessionInfoSettings,
   setSessionMessagingSettings,
@@ -78,6 +82,8 @@ const mockGetSessionInfo = vi.mocked(getSessionInfoSettings)
 const mockSetSessionInfo = vi.mocked(setSessionInfoSettings)
 const mockGetSessionMessaging = vi.mocked(getSessionMessagingSettings)
 const mockSetSessionMessaging = vi.mocked(setSessionMessagingSettings)
+const mockGetForgeWatch = vi.mocked(getForgeWatchSettings)
+const mockSetForgeWatch = vi.mocked(setForgeWatchSettings)
 const mockGetBrowser = vi.mocked(getBrowserToolsSettings)
 const mockSetBrowser = vi.mocked(setBrowserToolsSettings)
 const mockGetChat = vi.mocked(getChatAuthoringSettings)
@@ -91,6 +97,7 @@ const LABELS = {
   question: "Ask user question",
   sessionInfo: "Get session info",
   sessionMessaging: "Cross-session messaging",
+  forgeWatch: "Watch PRs and Actions",
   browserTools: "Read and drive the built-in browser",
   browserEval: "Run code in the built-in browser",
   computer: "See and use your desktop's windows",
@@ -127,6 +134,7 @@ function primeBackend(
     question?: boolean
     sessionInfo?: boolean
     sessionMessaging?: boolean
+    forgeWatch?: boolean
     browserTools?: boolean
     browserEval?: boolean
     computer?: boolean
@@ -139,6 +147,7 @@ function primeBackend(
     question = true,
     sessionInfo = true,
     sessionMessaging = true,
+    forgeWatch = true,
     browserTools = false,
     browserEval = false,
     computer = false,
@@ -149,6 +158,7 @@ function primeBackend(
   mockGetQuestion.mockResolvedValue({ enabled: question })
   mockGetSessionInfo.mockResolvedValue({ enabled: sessionInfo })
   mockGetSessionMessaging.mockResolvedValue({ enabled: sessionMessaging })
+  mockGetForgeWatch.mockResolvedValue({ enabled: forgeWatch })
   mockGetBrowser.mockResolvedValue({
     enabled: browserTools,
     eval: browserEval,
@@ -161,6 +171,7 @@ function primeBackend(
   mockSetQuestion.mockImplementation(async (next) => next)
   mockSetSessionInfo.mockImplementation(async (next) => next)
   mockSetSessionMessaging.mockImplementation(async (next) => next)
+  mockSetForgeWatch.mockImplementation(async (next) => next)
   mockSetBrowser.mockImplementation(async (next) => next)
   mockSetChat.mockImplementation(async (next) => next)
   // The computer record carries two more settings this panel never edits;
@@ -221,6 +232,33 @@ describe("AgentToolsSettingsSection", () => {
     expect(screen.getByLabelText(LABELS.workTasks)).toHaveAttribute(
       "data-state",
       "checked"
+    )
+    expect(screen.getByLabelText(LABELS.forgeWatch)).toHaveAttribute(
+      "data-state",
+      "checked"
+    )
+  })
+
+  it("saves forge watch setting on its own endpoint and converges on remote broadcast", async () => {
+    primeBackend({ forgeWatch: true })
+    renderWithIntl()
+    await loaded()
+
+    const sw = screen.getByLabelText(LABELS.forgeWatch)
+    expect(sw).toBeChecked()
+    fireEvent.click(sw)
+    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+
+    await waitFor(() => {
+      expect(mockSetForgeWatch).toHaveBeenCalledWith({ enabled: false })
+    })
+    expect(mockSetSessionMessaging).not.toHaveBeenCalled()
+
+    act(() => {
+      handlers.get("forge-watch-settings://changed")?.({ enabled: true })
+    })
+    await waitFor(() =>
+      expect(screen.getByLabelText(LABELS.forgeWatch)).toBeChecked()
     )
   })
 

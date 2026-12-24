@@ -40,7 +40,8 @@ use crate::acp::delegation::transport::{
     BrokerResultSchemaRequest, BrokerResumeTaskRequest, BrokerListSessionsRequest,
     BrokerAgentOptionsRequest, BrokerSendSessionMessageRequest, BrokerSessionRequest,
     BrokerStatusRequest, BrokerSteerTaskRequest, BrokerSubmitResultRequest,
-    BrokerTaskCompleteRequest, BrokerTaskProgressRequest,
+    BrokerTaskCompleteRequest, BrokerTaskProgressRequest, BrokerUnwatchForgeRequest,
+    BrokerWatchPullRequestRequest, BrokerWatchWorkflowRunRequest,
 };
 use crate::acp::delegation::assistants::assistant_not_found_message;
 use crate::acp::delegation::types::{
@@ -55,6 +56,11 @@ use crate::acp::scratch_dir::{is_inside_sweep_scope, SUN_PATH_CAP};
 use crate::acp::chat_authoring::{AuthoringContext, AuthoringOutcome, ChatAuthoringAccess};
 use crate::acp::result_tool::ResultToolAccess;
 use crate::acp::agent_options_tool::{AgentOptionsAccess, AgentOptionsOutcome, NoAgentOptions};
+use crate::acp::forge_watch::{
+    ForgeWatchAccess, NoForgeWatch, UnwatchForgeInput, UnwatchForgeOutcome,
+    WatchPullRequestInput, WatchPullRequestOutcome, WatchWorkflowRunInput,
+    WatchWorkflowRunOutcome,
+};
 use crate::acp::session_info::{SessionInfo, SessionInfoAccess};
 use crate::acp::session_messaging::{
     ListSessionsQuery, NoSessionMessaging, SendSessionMessageOutcome, SessionListOutcome,
@@ -174,6 +180,8 @@ pub struct DelegationListener {
     pub session_messaging: Arc<dyn SessionMessagingAccess>,
     /// Read-only agent option discovery (`get_agent_options`).
     pub agent_options: Arc<dyn AgentOptionsAccess>,
+    /// Session-scoped PR and GitHub Actions workflow-run watches.
+    pub forge_watch: Arc<dyn ForgeWatchAccess>,
     /// Records work-task reports (`task_progress` / `task_complete`) against the
     /// task the parent connection is executing. Same token → parent-connection
     /// scoping as the delegation arms.
@@ -224,6 +232,7 @@ impl DelegationListener {
             session_info,
             session_messaging: Arc::new(NoSessionMessaging),
             agent_options: Arc::new(NoAgentOptions),
+            forge_watch: Arc::new(NoForgeWatch),
             tasks,
             authoring,
             browser,
@@ -247,6 +256,7 @@ impl DelegationListener {
             session_info: Arc::clone(&self.session_info),
             session_messaging,
             agent_options: Arc::clone(&self.agent_options),
+            forge_watch: Arc::clone(&self.forge_watch),
             tasks: Arc::clone(&self.tasks),
             authoring: Arc::clone(&self.authoring),
             browser: Arc::clone(&self.browser),
@@ -270,6 +280,31 @@ impl DelegationListener {
             session_info: Arc::clone(&self.session_info),
             session_messaging: Arc::clone(&self.session_messaging),
             agent_options,
+            forge_watch: Arc::clone(&self.forge_watch),
+            tasks: Arc::clone(&self.tasks),
+            authoring: Arc::clone(&self.authoring),
+            browser: Arc::clone(&self.browser),
+            computer: Arc::clone(&self.computer),
+            results: Arc::clone(&self.results),
+        })
+    }
+
+    /// Attach the production [`ForgeWatchAccess`] backend without changing
+    /// [`Self::new`]'s signature across existing test call sites.
+    pub fn with_forge_watch(
+        self: Arc<Self>,
+        forge_watch: Arc<dyn ForgeWatchAccess>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            broker: Arc::clone(&self.broker),
+            tokens: Arc::clone(&self.tokens),
+            parent_lookup: Arc::clone(&self.parent_lookup),
+            feedback: Arc::clone(&self.feedback),
+            questions: Arc::clone(&self.questions),
+            session_info: Arc::clone(&self.session_info),
+            session_messaging: Arc::clone(&self.session_messaging),
+            agent_options: Arc::clone(&self.agent_options),
+            forge_watch,
             tasks: Arc::clone(&self.tasks),
             authoring: Arc::clone(&self.authoring),
             browser: Arc::clone(&self.browser),
@@ -682,6 +717,15 @@ impl DelegationListener {
             }
             BrokerMessage::SendSessionMessage(req) => {
                 send_session_message_response(self.process_send_session_message(req).await)?
+            }
+            BrokerMessage::WatchPullRequest(req) => {
+                encode_response(self.process_watch_pull_request(req).await)?
+            }
+            BrokerMessage::WatchWorkflowRun(req) => {
+                encode_response(self.process_watch_workflow_run(req).await)?
+            }
+            BrokerMessage::UnwatchForge(req) => {
+                encode_response(self.process_unwatch_forge(req).await)?
             }
             BrokerMessage::AgentOptions(req) => {
                 agent_options_response(self.process_agent_options(req).await)?
@@ -1260,6 +1304,82 @@ impl DelegationListener {
             .await
     }
 
+    async fn process_watch_pull_request(
+        &self,
+        req: BrokerWatchPullRequestRequest,
+    ) -> WatchPullRequestOutcome {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
+            return WatchPullRequestOutcome::refused(
+                "unauthorized",
+                "Invalid or expired session token.",
+            );
+        };
+        self.forge_watch
+            .watch_pull_request(
+                &entry.parent_connection_id,
+                WatchPullRequestInput {
+                    url: req.url,
+                    repository: req.repository,
+                    number: req.number,
+                    host: req.host,
+                    include_bot_comments: req.include_bot_comments,
+                    wait_for_checks: req.wait_for_checks,
+                    wait_for_reviews: req.wait_for_reviews,
+                    note: req.note,
+                },
+            )
+            .await
+    }
+
+    async fn process_watch_workflow_run(
+        &self,
+        req: BrokerWatchWorkflowRunRequest,
+    ) -> WatchWorkflowRunOutcome {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
+            return WatchWorkflowRunOutcome::refused(
+                "unauthorized",
+                "Invalid or expired session token.",
+            );
+        };
+        self.forge_watch
+            .watch_workflow_run(
+                &entry.parent_connection_id,
+                WatchWorkflowRunInput {
+                    url: req.url,
+                    repository: req.repository,
+                    run_id: req.run_id,
+                    branch: req.branch,
+                    workflow: req.workflow,
+                    host: req.host,
+                    note: req.note,
+                },
+            )
+            .await
+    }
+
+    async fn process_unwatch_forge(&self, req: BrokerUnwatchForgeRequest) -> UnwatchForgeOutcome {
+        let Some(entry) = self.tokens.lookup(&req.token).await else {
+            return UnwatchForgeOutcome::refused(
+                "unauthorized",
+                "Invalid or expired session token.",
+            );
+        };
+        self.forge_watch
+            .unwatch(
+                &entry.parent_connection_id,
+                UnwatchForgeInput {
+                    kind: req.kind,
+                    watch_id: req.watch_id,
+                    url: req.url,
+                    repository: req.repository,
+                    number_or_run_id: req.number_or_run_id,
+                    host: req.host,
+                    all: req.all,
+                },
+            )
+            .await
+    }
+
     async fn process_agent_options(&self, req: BrokerAgentOptionsRequest) -> AgentOptionsOutcome {
         if self.tokens.lookup(&req.token).await.is_none() {
             return AgentOptionsOutcome::refused(
@@ -1827,6 +1947,10 @@ fn send_session_message_response(
 }
 
 fn agent_options_response(outcome: AgentOptionsOutcome) -> std::io::Result<BrokerResponse> {
+    encode_response(outcome)
+}
+
+fn encode_response<T: serde::Serialize>(outcome: T) -> std::io::Result<BrokerResponse> {
     Ok(BrokerResponse {
         outcome: serde_json::to_value(&outcome).map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, format!("encode: {e}"))
@@ -5474,5 +5598,196 @@ mod tests {
         .await;
         assert_eq!(invalid_agent_opts["ok"], false);
         assert_eq!(invalid_agent_opts["error_code"], "invalid_agent_type");
+    }
+
+    struct StubForgeWatch {
+        calls: tokio::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl ForgeWatchAccess for StubForgeWatch {
+        async fn watch_pull_request(
+            &self,
+            caller_connection_id: &str,
+            input: WatchPullRequestInput,
+        ) -> WatchPullRequestOutcome {
+            self.calls
+                .lock()
+                .await
+                .push((caller_connection_id.to_string(), "pr".into()));
+            WatchPullRequestOutcome::ok(
+                true,
+                None,
+                input.repository.or(input.url),
+                Some("watching".into()),
+            )
+        }
+
+        async fn watch_workflow_run(
+            &self,
+            caller_connection_id: &str,
+            input: WatchWorkflowRunInput,
+        ) -> WatchWorkflowRunOutcome {
+            self.calls
+                .lock()
+                .await
+                .push((caller_connection_id.to_string(), "run".into()));
+            WatchWorkflowRunOutcome::completed(
+                None,
+                Some("success".into()),
+                input.branch,
+                Some("completed".into()),
+            )
+        }
+
+        async fn unwatch(
+            &self,
+            caller_connection_id: &str,
+            _input: UnwatchForgeInput,
+        ) -> UnwatchForgeOutcome {
+            self.calls
+                .lock()
+                .await
+                .push((caller_connection_id.to_string(), "unwatch".into()));
+            UnwatchForgeOutcome::ok(vec!["fw_1".into()], Vec::new(), None)
+        }
+    }
+
+    #[tokio::test]
+    async fn forge_watch_checks_token_and_dispatches_all_three_messages() {
+        let forge_watch = Arc::new(StubForgeWatch {
+            calls: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let tokens = Arc::new(TokenRegistry::default());
+        tokens
+            .register(
+                "tok-fw".into(),
+                TokenEntry {
+                    agent_hosts_tools: false,
+                    parent_connection_id: "fw-caller".into(),
+                    working_dir: PathBuf::from("/tmp"),
+                },
+            )
+            .await;
+        let broker = make_broker(Arc::new(MockSpawner::new())).await;
+        let listener = make_listener(broker, tokens, Some(1)).with_forge_watch(forge_watch.clone());
+
+        let serve = |msg: BrokerMessage| {
+            let l = listener.clone();
+            async move {
+                let (mut client, mut server) = duplex(8 * 1024);
+                let task = tokio::spawn(async move {
+                    l.serve_one(&mut server).await.unwrap();
+                });
+                write_frame(&mut client, &msg).await.unwrap();
+                let resp: BrokerResponse = read_frame(&mut client).await.unwrap();
+                task.await.unwrap();
+                resp.outcome
+            }
+        };
+
+        let bad_pr = serve(BrokerMessage::WatchPullRequest(
+            BrokerWatchPullRequestRequest {
+                token: "bad".into(),
+                url: None,
+                repository: None,
+                number: Some(1),
+                host: None,
+                include_bot_comments: None,
+                wait_for_checks: None,
+                wait_for_reviews: None,
+                note: None,
+            },
+        ))
+        .await;
+        assert_eq!(bad_pr["ok"], false);
+        assert_eq!(bad_pr["error_code"], "unauthorized");
+
+        let ok_pr = serve(BrokerMessage::WatchPullRequest(
+            BrokerWatchPullRequestRequest {
+                token: "tok-fw".into(),
+                url: None,
+                repository: Some("owner/repo".into()),
+                number: Some(42),
+                host: None,
+                include_bot_comments: Some(true),
+                wait_for_checks: Some(true),
+                wait_for_reviews: Some(true),
+                note: None,
+            },
+        ))
+        .await;
+        assert_eq!(ok_pr["ok"], true);
+        assert_eq!(ok_pr["watching"], true);
+
+        let bad_run = serve(BrokerMessage::WatchWorkflowRun(
+            BrokerWatchWorkflowRunRequest {
+                token: "bad".into(),
+                url: None,
+                repository: None,
+                run_id: Some(99),
+                branch: None,
+                workflow: None,
+                host: None,
+                note: None,
+            },
+        ))
+        .await;
+        assert_eq!(bad_run["ok"], false);
+        assert_eq!(bad_run["error_code"], "unauthorized");
+
+        let ok_run = serve(BrokerMessage::WatchWorkflowRun(
+            BrokerWatchWorkflowRunRequest {
+                token: "tok-fw".into(),
+                url: None,
+                repository: Some("owner/repo".into()),
+                run_id: None,
+                branch: Some("fork/test".into()),
+                workflow: None,
+                host: None,
+                note: None,
+            },
+        ))
+        .await;
+        assert_eq!(ok_run["ok"], true);
+        assert_eq!(ok_run["already_completed"], true);
+
+        let bad_unwatch = serve(BrokerMessage::UnwatchForge(BrokerUnwatchForgeRequest {
+            token: "bad".into(),
+            kind: None,
+            watch_id: None,
+            url: None,
+            repository: None,
+            number_or_run_id: None,
+            host: None,
+            all: true,
+        }))
+        .await;
+        assert_eq!(bad_unwatch["ok"], false);
+        assert_eq!(bad_unwatch["error_code"], "unauthorized");
+
+        let ok_unwatch = serve(BrokerMessage::UnwatchForge(BrokerUnwatchForgeRequest {
+            token: "tok-fw".into(),
+            kind: None,
+            watch_id: Some("fw_1".into()),
+            url: None,
+            repository: None,
+            number_or_run_id: None,
+            host: None,
+            all: false,
+        }))
+        .await;
+        assert_eq!(ok_unwatch["ok"], true);
+        assert_eq!(ok_unwatch["removed_count"], 1);
+
+        let calls = forge_watch.calls.lock().await;
+        assert_eq!(
+            calls.as_slice(),
+            &[
+                ("fw-caller".into(), "pr".into()),
+                ("fw-caller".into(), "run".into()),
+                ("fw-caller".into(), "unwatch".into()),
+            ]
+        );
     }
 }

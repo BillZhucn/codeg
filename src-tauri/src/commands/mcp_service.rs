@@ -37,6 +37,7 @@ use crate::acp::delegation::broker::DelegationBroker;
 use crate::acp::delegation::listener::TokenRegistry;
 use crate::acp::delegation::service;
 use crate::acp::feedback::FeedbackRuntimeConfig;
+use crate::acp::forge_watch::ForgeWatchRuntimeConfig;
 use crate::acp::question::QuestionRuntimeConfig;
 use crate::acp::session_info::SessionInfoRuntimeConfig;
 use crate::acp::session_messaging::SessionMessagingRuntimeConfig;
@@ -139,6 +140,7 @@ pub struct CodegMcpStatusSources<'a> {
     pub question: &'a QuestionRuntimeConfig,
     pub session_info: &'a SessionInfoRuntimeConfig,
     pub session_messaging: &'a SessionMessagingRuntimeConfig,
+    pub forge_watch: &'a ForgeWatchRuntimeConfig,
     pub authoring: &'a ChatAuthoringRuntimeConfig,
     pub browser: &'a BrowserToolsRuntimeConfig,
     pub computer: &'a ComputerToolsRuntimeConfig,
@@ -185,6 +187,7 @@ pub async fn codeg_mcp_service_status_core(
             "session_messaging",
             sources.session_messaging.is_enabled().await,
         ),
+        CodegMcpToolGroup::group("forge_watch", sources.forge_watch.is_enabled().await),
         CodegMcpToolGroup::group("automations", authoring_cfg.automations_enabled),
         CodegMcpToolGroup::group("taskboard", authoring_cfg.work_tasks_enabled),
         CodegMcpToolGroup::group("browser", browser_cfg.enabled),
@@ -244,6 +247,7 @@ pub struct CodegMcpToolGroupTargets<'a> {
     pub question: &'a QuestionRuntimeConfig,
     pub session_info: &'a SessionInfoRuntimeConfig,
     pub session_messaging: &'a SessionMessagingRuntimeConfig,
+    pub forge_watch: &'a ForgeWatchRuntimeConfig,
     pub authoring: &'a ChatAuthoringRuntimeConfig,
     pub browser: &'a BrowserToolsRuntimeConfig,
     pub computer: &'a ComputerToolsRuntimeConfig,
@@ -274,8 +278,8 @@ pub async fn set_codeg_mcp_tool_group_core(
 ) -> Result<(), AppCommandError> {
     use crate::commands::chat_authoring::ChatAuthoringFlag;
     use crate::commands::{
-        browser_tools, chat_authoring, computer_tools, delegation, feedback, question,
-        session_info, session_messaging,
+        browser_tools, chat_authoring, computer_tools, delegation, feedback, forge_watch,
+        question, session_info, session_messaging,
     };
 
     match key {
@@ -315,6 +319,15 @@ pub async fn set_codeg_mcp_tool_group_core(
                 targets.session_messaging,
                 emitter,
                 session_messaging::SessionMessagingSettings { enabled },
+            )
+            .await?;
+        }
+        "forge_watch" => {
+            forge_watch::set_forge_watch_settings_core(
+                conn,
+                targets.forge_watch,
+                emitter,
+                forge_watch::ForgeWatchSettings { enabled },
             )
             .await?;
         }
@@ -397,6 +410,7 @@ pub async fn get_codeg_mcp_service_status(
     #[cfg(feature = "tauri-runtime")] question: tauri::State<'_, QuestionRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] session_info: tauri::State<'_, SessionInfoRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] session_messaging: tauri::State<'_, SessionMessagingRuntimeConfig>,
+    #[cfg(feature = "tauri-runtime")] forge_watch: tauri::State<'_, ForgeWatchRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] authoring: tauri::State<'_, ChatAuthoringRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] browser: tauri::State<'_, BrowserToolsRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] computer: tauri::State<'_, ComputerToolsRuntimeConfig>,
@@ -410,6 +424,7 @@ pub async fn get_codeg_mcp_service_status(
             question: question.inner(),
             session_info: session_info.inner(),
             session_messaging: session_messaging.inner(),
+            forge_watch: forge_watch.inner(),
             authoring: authoring.inner(),
             browser: browser.inner(),
             computer: computer.inner(),
@@ -441,6 +456,7 @@ pub async fn set_codeg_mcp_tool_group(
     #[cfg(feature = "tauri-runtime")] question: tauri::State<'_, QuestionRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] session_info: tauri::State<'_, SessionInfoRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] session_messaging: tauri::State<'_, SessionMessagingRuntimeConfig>,
+    #[cfg(feature = "tauri-runtime")] forge_watch: tauri::State<'_, ForgeWatchRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] authoring: tauri::State<'_, ChatAuthoringRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] browser: tauri::State<'_, BrowserToolsRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] computer: tauri::State<'_, ComputerToolsRuntimeConfig>,
@@ -460,6 +476,7 @@ pub async fn set_codeg_mcp_tool_group(
                 question: question.inner(),
                 session_info: session_info.inner(),
             session_messaging: session_messaging.inner(),
+            forge_watch: forge_watch.inner(),
                 authoring: authoring.inner(),
                 browser: browser.inner(),
                 computer: computer.inner(),
@@ -505,6 +522,7 @@ mod tests {
         question: QuestionRuntimeConfig,
         session_info: SessionInfoRuntimeConfig,
         session_messaging: SessionMessagingRuntimeConfig,
+        forge_watch: ForgeWatchRuntimeConfig,
         authoring: ChatAuthoringRuntimeConfig,
         browser: BrowserToolsRuntimeConfig,
         computer: ComputerToolsRuntimeConfig,
@@ -522,6 +540,7 @@ mod tests {
                 question: QuestionRuntimeConfig::new(),
                 session_info: SessionInfoRuntimeConfig::new(),
                 session_messaging: SessionMessagingRuntimeConfig::new(),
+                forge_watch: ForgeWatchRuntimeConfig::new(),
                 authoring: ChatAuthoringRuntimeConfig::new(),
                 browser: BrowserToolsRuntimeConfig::new(),
                 computer: ComputerToolsRuntimeConfig::new(),
@@ -536,6 +555,7 @@ mod tests {
                 question: &self.question,
                 session_info: &self.session_info,
                 session_messaging: &self.session_messaging,
+                forge_watch: &self.forge_watch,
                 authoring: &self.authoring,
                 browser: &self.browser,
                 computer: &self.computer,
@@ -560,6 +580,7 @@ mod tests {
                     question: &self.question,
                     session_info: &self.session_info,
                 session_messaging: &self.session_messaging,
+                forge_watch: &self.forge_watch,
                     authoring: &self.authoring,
                     browser: &self.browser,
                     computer: &self.computer,
@@ -630,6 +651,7 @@ mod tests {
         assert!(group("automations"));
         assert!(!group("taskboard"));
         assert!(!group("session_messaging"));
+        assert!(!group("forge_watch"));
         assert_eq!(status.depth_limit, 5);
         // `tasks` is per-spawn, never a switch — it must not appear.
         assert!(status.tool_groups.iter().all(|g| g.key != "tasks"));

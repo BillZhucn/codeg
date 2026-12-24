@@ -2618,7 +2618,20 @@
         "toolError": "错误",
         "turnFailed": "本轮失败"
       },
-      "moreActions": "更多操作"
+      "moreActions": "更多操作",
+      "forgeWatch": {
+        "watchingPr": "PR #{number}",
+        "watchingAction": "Action #{id}",
+        "watchingCount": "{count} 项监听",
+        "popoverTitle": "当前会话正在监听",
+        "pullRequest": "拉取请求",
+        "workflowRun": "工作流运行",
+        "stopWatching": "停止监听 {target}",
+        "stopFailed": "停止监听失败：{detail}",
+        "notePrefix": "备注：{note}",
+        "errorPrefix": "错误：{error}",
+        "openExternal": "在浏览器中打开"
+      }
     },
     "sessionDetails": {
       "menuLabel": "会话详情",
@@ -6735,6 +6748,11 @@
       "label": "创建待办任务",
       "short": "创建和管理工作任务。",
       "hint": "从对话中往待办看板排一张任务卡。默认关闭——它会写入应用状态。"
+    },
+    "forgeWatch": {
+      "label": "监听 PR 与 Actions",
+      "short": "后台监控 PR/MR 与工作流运行并在变化时自动唤醒会话。",
+      "hint": "允许智能体使用「设置 → 版本控制」中配置的账号为 GitHub/GitLab/Gitea 的 PR/MR 以及 GitHub Actions 工作流注册后台监听。智能体无需循环轮询，只需结束当前回合；当 CI 通过或失败、出现新评论或原地编辑（默认包含 Bot 审查更新）、发生冲突或 PR/工作流结束时，Codeg 会自动唤醒原会话。关闭后会立即生效。"
     }
   },
   "DesktopNotificationSettings": {
