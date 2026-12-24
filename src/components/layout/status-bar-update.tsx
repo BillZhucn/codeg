@@ -1,6 +1,6 @@
 "use client"
 
-import { type ReactNode, useState } from "react"
+import { type ReactNode, useEffect, useState } from "react"
 import dynamic from "next/dynamic"
 import {
   ArrowUpCircle,
@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
+import { STATUS_BAR_LABEL } from "@/components/layout/status-bar-layout"
 import { useAppUpdate } from "@/components/providers/update-provider"
 import { Button } from "@/components/ui/button"
 import {
@@ -23,6 +24,7 @@ import {
   UPSTREAM_RELEASES_LATEST_URL,
 } from "@/lib/fork-metadata"
 import { openUrl } from "@/lib/platform"
+import { writeAnnouncedVersion } from "@/lib/update-check-storage"
 import {
   describeAppUpdateError,
   getExternalReleaseDownloadUrl,
@@ -164,7 +166,7 @@ function UpstreamUpdatePill({
           )}
         >
           <GitBranch className="h-3.5 w-3.5" />
-          {!muted && <span>{badge}</span>}
+          {!muted && <span className={STATUS_BAR_LABEL}>{badge}</span>}
         </button>
       </PopoverTrigger>
       <PopoverContent side="top" align="end" className="w-80 gap-3 p-3">
@@ -213,12 +215,38 @@ function UpstreamUpdatePill({
  * App-wide update indicator in the status bar. Surfaces both our personal fork
  * updates (downloadable from GitHub) and upstream (`spacering-net/codeg`)
  * release notices when a newer upstream base tag lands.
+ *
+ * Both halves of the flow live in the {@link useAppUpdate} provider — the
+ * periodic availability check and the backend-owned download/install lifecycle
+ * — so this stays in sync no matter which surface started it, and a new release
+ * surfaces here even when the settings page was never opened.
+ *
+ * With `autoOpen` (the workspace status bar), a release found by a background
+ * check also pops the popover open on its own, once per release.
  */
-export function StatusBarUpdate() {
+export function StatusBarUpdate({
+  autoOpen = false,
+}: { autoOpen?: boolean } = {}) {
   const t = useTranslations("SystemSettings")
   const locale = useLocale()
   const [open, setOpen] = useState(false)
+  // The release this popover popped open for on its own (null when opened by
+  // a click). It then leaves focus where it was, so a release landing
+  // mid-sentence doesn't swallow what the user is typing.
+  const [autoOpenedVersion, setAutoOpenedVersion] = useState<string | null>(
+    null
+  )
+  // Recorded only once it has really been shown, so no other surface — and no
+  // later poll or reload — pops it again.
+  useEffect(() => {
+    if (autoOpenedVersion) writeAnnouncedVersion(autoOpenedVersion)
+  }, [autoOpenedVersion])
   const update = useAppUpdate()
+  // The announcement already raised when this instance mounted, so a status
+  // bar that remounts (switching views) doesn't pop it open a second time.
+  const announcementSeq = update?.announcement?.seq ?? 0
+  const [seenAnnouncementSeq, setSeenAnnouncementSeq] =
+    useState(announcementSeq)
 
   if (!update) return null
 
@@ -270,6 +298,21 @@ export function StatusBarUpdate() {
   const muted = offering && available!.version === dismissedVersion
   const showAvailable = offering && !muted
   const isForkGithubDownload = offering && isExternalGitHubRelease(available)
+  // A fresh announcement pops the popover — only while it is still offering
+  // that very release, so a stale one can't open onto something else later.
+  // Adjusted while rendering, so the open state lands in the same paint.
+  if (announcementSeq !== seenAnnouncementSeq) {
+    setSeenAnnouncementSeq(announcementSeq)
+    if (
+      autoOpen &&
+      !open &&
+      showAvailable &&
+      update.announcement?.version === available!.version
+    ) {
+      setOpen(true)
+      setAutoOpenedVersion(available!.version)
+    }
+  }
 
   // ─── Trigger ─────────────────────────────────────────────────────────────
 
@@ -359,9 +402,14 @@ export function StatusBarUpdate() {
   )
   const releasePageUrl = getSeparateExternalReleasePageUrl(available)
 
+  const handleOpenChange = (next: boolean) => {
+    setOpen(next)
+    setAutoOpenedVersion(null)
+  }
+
   return (
     <>
-      <Popover open={open} onOpenChange={setOpen}>
+      <Popover open={open} onOpenChange={handleOpenChange}>
         <PopoverTrigger asChild>
           <button
             aria-label={triggerLabel ? undefined : triggerTitle}
@@ -374,10 +422,19 @@ export function StatusBarUpdate() {
             )}
           >
             {triggerIcon}
-            {triggerLabel && <span>{triggerLabel}</span>}
+            {triggerLabel && (
+              <span className={STATUS_BAR_LABEL}>{triggerLabel}</span>
+            )}
           </button>
         </PopoverTrigger>
-        <PopoverContent side="top" align="end" className="w-80 gap-3 p-3">
+        <PopoverContent
+          side="top"
+          align="end"
+          className="w-80 gap-3 p-3"
+          onOpenAutoFocus={(event) => {
+            if (autoOpenedVersion) event.preventDefault()
+          }}
+        >
           <div className="space-y-1">
             <div className="text-xs font-medium">
               {/* A relaunch can also be a rollback, which has no release on
@@ -404,14 +461,14 @@ export function StatusBarUpdate() {
               <StepRail current={activeStep} />
               {state.status === "downloading" && (
                 <>
-                  <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+                  <div className="h-1.5 rounded-4xl bg-muted overflow-hidden">
                     {downloadPercent !== null ? (
                       <div
-                        className="h-full rounded-full bg-primary transition-all duration-300"
+                        className="h-full rounded-4xl bg-primary transition-all duration-300"
                         style={{ width: `${downloadPercent}%` }}
                       />
                     ) : (
-                      <div className="h-full w-1/3 rounded-full bg-primary animate-pulse" />
+                      <div className="h-full w-1/3 rounded-4xl bg-primary animate-pulse" />
                     )}
                   </div>
                   <div className="text-2xs text-muted-foreground">
@@ -421,8 +478,8 @@ export function StatusBarUpdate() {
                 </>
               )}
               {state.status === "installing" && (
-                <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-                  <div className="h-full w-1/3 rounded-full bg-primary animate-pulse" />
+                <div className="h-1.5 rounded-4xl bg-muted overflow-hidden">
+                  <div className="h-full w-1/3 rounded-4xl bg-primary animate-pulse" />
                 </div>
               )}
               {restarting && (

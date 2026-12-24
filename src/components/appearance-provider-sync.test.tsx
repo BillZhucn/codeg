@@ -22,11 +22,19 @@ import { useAppearance } from "@/hooks/use-appearance"
 import { STORAGE_KEY_UI_FONT_STACK } from "@/lib/appearance-script"
 
 function WidthProbe() {
-  const { setChatContentWidth, setThemeColor } = useAppearance()
+  const {
+    setChatContentWidth,
+    setThemeColor,
+    setIslandGap,
+    setCustomCssEnabled,
+  } = useAppearance()
   return (
     <>
       <button onClick={() => setChatContentWidth(900)}>width</button>
+      <button onClick={() => setChatContentWidth(null)}>width reset</button>
       <button onClick={() => setThemeColor("red")}>color</button>
+      <button onClick={() => setCustomCssEnabled(true)}>css</button>
+      <button onClick={() => setIslandGap("roomy")}>gap</button>
     </>
   )
 }
@@ -45,10 +53,19 @@ async function settle() {
   })
 }
 
-function mirrored(): Record<string, string>[] {
+interface MirrorArgs {
+  values: Record<string, string>
+  changed: string[]
+}
+
+function mirrorCalls(): MirrorArgs[] {
   return call.mock.calls
     .filter(([command]) => command === "config_sync_mirror_appearance")
-    .map(([, args]) => (args as { values: Record<string, string> }).values)
+    .map(([, args]) => args as MirrorArgs)
+}
+
+function mirrored(): Record<string, string>[] {
+  return mirrorCalls().map(({ values }) => values)
 }
 
 beforeEach(() => {
@@ -61,6 +78,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   document.documentElement.removeAttribute("style")
+  document.documentElement.removeAttribute("data-island-gap")
 })
 
 describe("appearance mirroring for config sync", () => {
@@ -97,5 +115,36 @@ describe("appearance mirroring for config sync", () => {
     expect(mirrored()[1]).toEqual(
       expect.objectContaining({ "codeg-theme-color": "red" })
     )
+  })
+
+  it("mirrors the island gap", async () => {
+    renderProvider()
+    await settle()
+    fireEvent.click(screen.getByText("gap"))
+    await settle()
+    expect(mirrored()).toEqual([
+      expect.objectContaining({ "codeg-island-gap": "roomy" }),
+    ])
+  })
+  /// #1566: a phone or browser stores only its own few settings. What it
+  /// sends has to name the ones the user changed, or the backend cannot tell
+  /// "never set here" from "reset to its default".
+  it("names only the settings the user changed", async () => {
+    renderProvider()
+    await settle()
+    fireEvent.click(screen.getByText("css"))
+    await settle()
+    fireEvent.click(screen.getByText("width"))
+    fireEvent.click(screen.getByText("color"))
+    await settle()
+    fireEvent.click(screen.getByText("width reset"))
+    await settle()
+
+    expect(mirrorCalls().map(({ changed }) => changed)).toEqual([
+      ["codeg-custom-css-enabled"],
+      ["codeg-chat-content-width", "codeg-theme-color"],
+      ["codeg-chat-content-width"],
+    ])
+    expect(mirrored()[2]).not.toHaveProperty("codeg-chat-content-width")
   })
 })

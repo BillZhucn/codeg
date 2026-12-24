@@ -23,7 +23,7 @@ for (let i = 0; i < args.length; i += 1) {
 const rawTag = positional[0]
 if (!rawTag) {
   console.error(
-    "Usage: extract-fork-release-notes.mjs <vX.Y.Z> [--out <path>] [--strict]"
+    "Usage: extract-fork-release-notes.mjs <vX.Y.Z-N> [--out <path>] [--strict]"
   )
   process.exit(1)
 }

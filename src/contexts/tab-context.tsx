@@ -31,6 +31,7 @@ import {
   pruneOrphanDraftsOnce,
   runCorrectionOnce,
   runRecoveryOnce,
+  tabStoreSyncModeMatches,
   useTabStore,
   type OpenedDraftTarget,
   type TabItem,
@@ -47,6 +48,12 @@ export { useTabStore, useTabActions } from "@/stores/tab-store"
 
 interface TabProviderProps {
   children: ReactNode
+  /**
+   * "server" (the desktop workspace) keeps the open tabs in step with every
+   * client through `opened_tabs`; "local" (the phone UI) keeps them to this
+   * page — see `localMode` in the tab store.
+   */
+  sync?: "server" | "local"
 }
 
 /**
@@ -58,7 +65,29 @@ interface TabProviderProps {
  * correction gate, and post-hydration recovery. All state and logic live in the
  * store; this component renders nothing but `children`.
  */
-export function TabProvider({ children }: TabProviderProps) {
+export function TabProvider({ children, sync = "server" }: TabProviderProps) {
+  // The store's mode is fixed when the page loads. Arriving here with it in
+  // the other mode means a client-side navigation crossed between the two
+  // UIs; running on would let the phone's tabs reach the shared tab set (or
+  // the shared set land in the phone's store), so the page reloads into the
+  // right mode — and until it does, none of the tab lifecycle below runs:
+  // no hydration, save, subscription or storage write, and no children.
+  const modeMatches = tabStoreSyncModeMatches(sync)
+  useEffect(() => {
+    if (!modeMatches) window.location.reload()
+  }, [modeMatches])
+  if (!modeMatches) return null
+  return <TabLifecycle sync={sync}>{children}</TabLifecycle>
+}
+
+function TabLifecycle({
+  children,
+  sync,
+}: {
+  children: ReactNode
+  sync: "server" | "local"
+}) {
+  const local = sync === "local"
   const t = useTranslations("Folder.tabContext")
   const { activateConversationPane } = useWorkspaceActions()
   const { connect, disconnect, disconnectIfIdle } = useAcpActions()
@@ -97,16 +126,20 @@ export function TabProvider({ children }: TabProviderProps) {
     if (!tabsHydrated || !foldersHydrated || preferenceHydrated.current) return
     preferenceHydrated.current = true
     useTabStore.getState().syncActiveFolderId()
+    // "Tabs follow the folder" is a desktop tab-bar preference; the phone has
+    // no tab bar and shows exactly the conversation it pushed.
+    if (local) return
     useFolderTabsStore.getState().hydratePreference()
     dropParkedFolderGroupViews()
-  }, [tabsHydrated, foldersHydrated])
+  }, [tabsHydrated, foldersHydrated, local])
   // From then on, a switch made in another window applies here too.
   useEffect(() => {
+    if (local) return
     if (!tabsHydrated || !foldersHydrated) return
     window.addEventListener("storage", followStoredFolderTabsPreference)
     return () =>
       window.removeEventListener("storage", followStoredFolderTabsPreference)
-  }, [tabsHydrated, foldersHydrated])
+  }, [tabsHydrated, foldersHydrated, local])
 
   useEffect(() => {
     useSessionViewModeStore.getState().hydratePreference()
@@ -248,8 +281,10 @@ export function TabProvider({ children }: TabProviderProps) {
     }
   }, [])
 
-  // Subscribe to the global `tabs://changed` side-channel.
+  // Subscribe to the global `tabs://changed` side-channel. The phone's tabs
+  // are its own (local mode), so it neither listens nor refetches.
   useEffect(() => {
+    if (local) return
     let disposed = false
     let unlisten: (() => void) | undefined
     void (async () => {
@@ -275,7 +310,7 @@ export function TabProvider({ children }: TabProviderProps) {
       unlisten?.()
       offReconnect?.()
     }
-  }, [])
+  }, [local])
 
   // Correction must wait for the fresh agent list, hydrated tabs, and hydrated
   // folders (so folder defaults resolve). One-shot per session via the store.
@@ -373,7 +408,7 @@ export interface TabContextValue {
   ) => void
   setTabRuntimeConversationId: (
     tabId: string,
-    runtimeConversationId: number
+    runtimeConversationId: number | undefined
   ) => void
   reorderTabs: (reorderedTabs: TabItem[]) => void
   onPreviewTabReplaced: (callback: (tabId: string) => void) => () => void

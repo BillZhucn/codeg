@@ -92,6 +92,14 @@ function collectKeys(obj, prefix = "") {
 }
 
 // 1. Verify app/crate versions across package.json, tauri.conf.json, Cargo.*
+// Scheme A (`<X.Y.Z-N>`, e.g. `0.59.0-1`) is required for all new fork releases;
+// `0.56.2` is the final pre-Scheme-A version kept until the next release bump.
+const FORK_SCHEME_A_VERSION_RE =
+  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-[1-9]\d*$/
+const UPSTREAM_BARE_VERSION_RE =
+  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/
+const LEGACY_PRE_SCHEME_A_VERSIONS = new Set(["0.56.2"])
+
 const pkg = JSON.parse(readUtf8NoBom("package.json"))
 const tauri = JSON.parse(readUtf8NoBom("src-tauri/tauri.conf.json"))
 const cargoToml = readUtf8NoBom("src-tauri/Cargo.toml")
@@ -101,6 +109,11 @@ const appVersion = pkg.version
 assert(
   typeof appVersion === "string" && appVersion.length > 0,
   "package.json missing valid version"
+)
+assert(
+  FORK_SCHEME_A_VERSION_RE.test(appVersion) ||
+    LEGACY_PRE_SCHEME_A_VERSIONS.has(appVersion),
+  `package.json version (${appVersion}) must use Scheme A <X.Y.Z-N> (e.g. 0.59.0-1) without bare upstream SemVer`
 )
 assert(
   tauri.version === appVersion,
@@ -136,8 +149,9 @@ for (const crate of WORKSPACE_CRATES) {
 // 2. Verify upstreamVersion alignment across JS and Rust
 const upstreamVersion = pkg.upstreamVersion
 assert(
-  typeof upstreamVersion === "string" && upstreamVersion.length > 0,
-  "package.json missing upstreamVersion"
+  typeof upstreamVersion === "string" &&
+    UPSTREAM_BARE_VERSION_RE.test(upstreamVersion),
+  `package.json upstreamVersion (${upstreamVersion}) must be bare SemVer <U.V.W>`
 )
 
 const forkMetaTs = readUtf8NoBom("src/lib/fork-metadata.ts")
@@ -236,12 +250,16 @@ assert(
   "AGENTS.md must reference docs/fork-maintenance.md"
 )
 
-// 5. Optional tag parity check (`--tag vX.Y.Z`)
+// 5. Optional tag parity check (`--tag vX.Y.Z-N`)
 const tagFlagIdx = process.argv.indexOf("--tag")
 if (tagFlagIdx !== -1) {
   const tagArg = process.argv[tagFlagIdx + 1]
   assert(tagArg, "Missing value after --tag")
   const normalizedTag = tagArg.startsWith("v") ? tagArg.slice(1) : tagArg
+  assert(
+    FORK_SCHEME_A_VERSION_RE.test(normalizedTag),
+    `Git tag (${tagArg}) must use Scheme A <vX.Y.Z-N> (e.g. v0.59.0-1)`
+  )
   assert(
     normalizedTag === appVersion,
     `Git tag (${tagArg}) does not match app version (${appVersion})`

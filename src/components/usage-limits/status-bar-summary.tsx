@@ -38,6 +38,7 @@ import {
 } from "@/lib/usage-limits/pacing"
 import { useNow } from "@/lib/usage-limits/use-now"
 import { useUsageViewPrefs } from "@/lib/usage-limits/view-prefs"
+import { STATUS_BAR_LABEL } from "@/components/layout/status-bar-layout"
 import { cn } from "@/lib/utils"
 import { useUsageLimitsStore } from "@/stores/usage-limits-store"
 import {
@@ -51,6 +52,10 @@ import {
   useProblemText,
   useReportTitle,
 } from "./usage-limit-card"
+import {
+  UsageReportRefreshButton,
+  useUsageLimitsRefresh,
+} from "./usage-refresh"
 
 /** Windows an account shows in the bubble; the page has the rest. */
 const WINDOWS_PER_ACCOUNT = 4
@@ -207,16 +212,18 @@ function orderReportPopoverWindows(
  * as the SRN entry at the bar's leading end is.
  */
 export const STATUS_BAR_CAPSULE =
-  "flex h-6 items-center gap-1.5 rounded-full px-2 transition-colors outline-none hover:bg-foreground/10 hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-expanded:bg-foreground/10 aria-expanded:text-foreground"
+  "flex h-6 items-center gap-1.5 rounded-4xl px-2 transition-colors outline-none hover:bg-foreground/10 hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-expanded:bg-foreground/10 aria-expanded:text-foreground"
 
 /**
  * The status bar's limits entry (plan §9.2), beside "N conversations". With
  * figures to show it is each account's most strained window, in the agents'
- * order and as many as fit, one capsule; a click opens a bubble listing every
- * account in the same order; without (no account yet,
- * or none read) it is "Limits", and a click opens the limits page. While it
- * shows it counts as someone looking, so the figures refresh as they do on
- * the page. Nothing when the reads or the summary are switched off.
+ * order and as many as fit, one capsule; when `reports.length > 0` (even if
+ * `tight.length === 0`, e.g. a sole unfetched manual account) it shows
+ * "Limits" and a click opens the bubble listing every account in the same
+ * order; only when `reports.length === 0` (no account yet) does a click
+ * navigate directly to the limits page. While it shows it counts as someone
+ * looking, so the figures refresh as they do on the page. Nothing when the
+ * reads or the summary are switched off.
  */
 export function UsageLimitsStatusSummary() {
   const t = useTranslations("UsageLimits")
@@ -235,6 +242,7 @@ export function UsageLimitsStatusSummary() {
   const headlineBalance = useHeadlineBalance()
   const reportTitle = useReportTitle()
   const now = useNow(30_000)
+  const { refresh, isPending } = useUsageLimitsRefresh()
 
   // Watched whenever the summary is switched on, accounts or not: the
   // backend's look for logins rides on the same ask, so one signed in later
@@ -405,11 +413,14 @@ export function UsageLimitsStatusSummary() {
         type="button"
         onClick={openPage}
         aria-label={t("summaryLabel")}
+        title={t("summaryTitle")}
         data-testid="usage-limits-status-summary"
         className={STATUS_BAR_CAPSULE}
       >
         <Gauge className="h-3 w-3" aria-hidden="true" />
-        <span>{t("tabLimits")}</span>
+        <span className={cn("whitespace-nowrap", STATUS_BAR_LABEL)}>
+          {t("tabLimits")}
+        </span>
       </button>
     )
   }
@@ -429,12 +440,18 @@ export function UsageLimitsStatusSummary() {
           {tight.length === 0 ? (
             <>
               <Gauge className="h-3 w-3" aria-hidden="true" />
-              <span>{t("tabLimits")}</span>
+              <span className={cn("whitespace-nowrap", STATUS_BAR_LABEL)}>
+                {t("tabLimits")}
+              </span>
             </>
           ) : (
             // As many accounts as the bar has room for: one that does not
             // fit wraps onto a second line, which the fixed height hides.
-            <span className="flex h-4 min-w-0 flex-wrap items-center gap-x-2 overflow-hidden">
+            <span
+              // Cut short before the labels go (`STATUS_BAR_ELASTIC`).
+              data-status-bar-elastic=""
+              className="flex h-4 min-w-0 flex-wrap items-center gap-x-2 overflow-hidden"
+            >
               {tight.map(
                 (
                   {
@@ -620,13 +637,20 @@ export function UsageLimitsStatusSummary() {
               .filter(Boolean)
               .join(" · ")
             const lastAt = latestTimestamp(report.succeeded_at, report.live_at)
+            const busy = report.fetching || isPending(report.id)
             const note =
               report.state.kind === "unavailable"
                 ? figures && lastAt
                   ? `${problemText(report.state.problem, now)} ${t("staleSince", { ago: timeAgo(lastAt, now, locale) })}`
                   : problemText(report.state.problem, now)
                 : report.state.kind === "not_fetched"
-                  ? t(report.fetching ? "fetching" : "notFetched")
+                  ? t(
+                      busy
+                        ? "fetching"
+                        : report.refresh === "manual"
+                          ? "notFetchedManual"
+                          : "notFetched"
+                    )
                   : null
             return (
               <div
@@ -644,9 +668,21 @@ export function UsageLimitsStatusSummary() {
                       {badgeText}
                     </span>
                   ) : null}
-                  {balance ? (
-                    <span className="ms-auto shrink-0 font-medium tabular-nums">
-                      {balance}
+                  {balance || report.refresh === "manual" ? (
+                    <span className="ms-auto flex shrink-0 items-center gap-1">
+                      {balance ? (
+                        <span className="font-medium tabular-nums">
+                          {balance}
+                        </span>
+                      ) : null}
+                      {report.refresh === "manual" ? (
+                        <UsageReportRefreshButton
+                          report={report}
+                          onRefresh={(id) => refresh([id])}
+                          pending={isPending(report.id)}
+                          compact
+                        />
+                      ) : null}
                     </span>
                   ) : null}
                 </div>

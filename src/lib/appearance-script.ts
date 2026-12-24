@@ -7,6 +7,25 @@ import {
   TOKEN_VALUE_PATTERN_SOURCE,
 } from "./custom-style"
 import { THEME_COLOR_DARK, THEME_COLOR_LIGHT } from "./theme-color"
+import { detectEnvironment } from "./transport/detect"
+
+/**
+ * Whether this browser engine ignores `background-attachment: fixed` — iOS
+ * and iPadOS WebKit treat it as `scroll`, so an island redrawing the
+ * workspace image "in window coordinates" would scale it to its own box
+ * instead. iPadOS reports itself as a Mac, one with a touch screen. The
+ * desktop app (Tauri on macOS, no touch points) is never one of them.
+ * AppearanceProvider marks `<html data-fixed-bg="off">` from this.
+ */
+export function engineIgnoresFixedBackground(): boolean {
+  if (typeof navigator === "undefined") return false
+  if (detectEnvironment() === "tauri") return false
+  const ua = navigator.userAgent
+  return (
+    /\b(iPhone|iPad|iPod)\b/.test(ua) ||
+    (/\bMacintosh\b/.test(ua) && navigator.maxTouchPoints > 1)
+  )
+}
 
 /**
  * Storage keys for appearance preferences.
@@ -14,10 +33,6 @@ import { THEME_COLOR_DARK, THEME_COLOR_LIGHT } from "./theme-color"
  */
 export const STORAGE_KEY_THEME_COLOR = "codeg-theme-color"
 export const STORAGE_KEY_ZOOM_LEVEL = "codeg-zoom-level"
-
-// 新会话欢迎页「模式选择区域」（代码开发 / 日常办公 快捷卡片）是否显示。
-// 缺省即回退为开启（保持历史行为）；仅在欢迎态客户端渲染，无需预水合。
-export const STORAGE_KEY_WELCOME_QUICK_ACTIONS = "codeg-welcome-quick-actions"
 
 // 聊天区域动画（新消息滚动、折叠展开、工具调用、工作状态等）总开关。
 // 缺省即开启；"0" 时给 <html> 打 data-chat-animations="off"，由 globals.css 在
@@ -28,6 +43,11 @@ export const STORAGE_KEY_CHAT_ANIMATIONS = "codeg-chat-animations"
 // 会话区域左右把手或在外观设置里调整后写入；缺省/非法值即回退到内置默认
 // （48rem）。需预水合，避免会话首屏先按默认宽度排版再跳变。
 export const STORAGE_KEY_CHAT_CONTENT_WIDTH = "codeg-chat-content-width"
+
+// 工作区岛屿间距（"compact" | "medium" | "roomy"，见 island-gap.ts）。紧凑 / 宽松时给
+// <html> 打 data-island-gap，由 globals.css 切换 --island-gap；缺省/非法值即适中。
+// 需预水合，避免工作区首屏先按适中间距排版再跳变。
+export const STORAGE_KEY_ISLAND_GAP = "codeg-island-gap"
 
 // 字体偏好（界面 / 编辑器 / 终端）。
 // 只有界面字体需要 *_STACK（已解析的 CSS font-family 栈），供 inline 脚本零依赖地
@@ -48,7 +68,9 @@ export const STORAGE_KEY_TERMINAL_LIGATURES = "codeg-terminal-ligatures"
 
 // Workspace 背景图片。图片本身存磁盘（~/.codeg/backgrounds/），localStorage 只存
 // 展示配置。仅 enabled 与 panel-opacity 需要预水合（它们作用于首帧就存在的结构性
-// 表面）；mask/blur/fill 水合后才有意义（图片异步到达），不进 inline 脚本。
+// 表面）；mask/blur/fill 水合后才有意义（图片异步到达），不进 inline 脚本。同理，岛重画
+// 背景图要看的两个根属性 data-ws-blur（模糊>0）与 data-fixed-bg（引擎不认 fixed 背景）
+// 也只由 AppearanceProvider 写：它们只影响图，而图要等 Provider 挂载后从磁盘读回才有。
 export const STORAGE_KEY_WORKSPACE_BG_ENABLED = "codeg-workspace-bg-enabled"
 export const STORAGE_KEY_WORKSPACE_BG_MASK = "codeg-workspace-bg-mask"
 export const STORAGE_KEY_WORKSPACE_BG_BLUR = "codeg-workspace-bg-blur"
@@ -149,6 +171,13 @@ const SCRIPT = `
     var storedZoom = parseInt(localStorage.getItem("${STORAGE_KEY_ZOOM_LEVEL}") || "", 10);
     var zoom = VALID_ZOOMS.indexOf(storedZoom) >= 0 ? storedZoom : 100;
     document.documentElement.style.fontSize = (16 * zoom / 100) + "px";
+    document.documentElement.style.setProperty("--ui-zoom", String(zoom / 100));
+
+    // 在 Codeg 移动 App 里（App 在页面脚本之前打的标记）：启动画面接着 App 自己的那一屏
+    // （见 AppBootLoading），首帧就要知道。
+    if ("__CODEG_MOBILE__" in window) {
+      document.documentElement.setAttribute("data-native-shell", "");
+    }
 
     // 聊天区域动画开关：仅显式关闭（"0"）时打属性，缺省保持开启。
     if (localStorage.getItem("${STORAGE_KEY_CHAT_ANIMATIONS}") === "0") {
@@ -161,6 +190,12 @@ const SCRIPT = `
     var chatWidth = Number(localStorage.getItem("${STORAGE_KEY_CHAT_CONTENT_WIDTH}"));
     if (isFinite(chatWidth) && chatWidth > 0 && chatWidth <= 10000) {
       document.documentElement.style.setProperty("--chat-content-width", (chatWidth / 16) + "rem");
+    }
+
+    // 岛屿间距：只认 "compact" / "roomy"，其余（缺省/"medium"/非法值）都按适中，不写属性。
+    var islandGap = localStorage.getItem("${STORAGE_KEY_ISLAND_GAP}");
+    if (islandGap === "compact" || islandGap === "roomy") {
+      document.documentElement.setAttribute("data-island-gap", islandGap);
     }
 
     // 界面字体：预水合写入 --font-sans（普通组件与会话消息区都跟随它）。
@@ -185,7 +220,7 @@ const SCRIPT = `
         localStorage.getItem("${STORAGE_KEY_WORKSPACE_BG_PANEL_BLUR}") === "0" ? "off" : "on"
       );
       var wsbgAlpha = parseFloat(localStorage.getItem("${STORAGE_KEY_WORKSPACE_BG_PANEL_OPACITY}") || "");
-      if (!isNaN(wsbgAlpha) && wsbgAlpha >= 0.3 && wsbgAlpha <= 1) {
+      if (!isNaN(wsbgAlpha) && wsbgAlpha >= 0 && wsbgAlpha <= 1) {
         document.documentElement.style.setProperty("--ws-surface-alpha", String(wsbgAlpha));
       }
     }

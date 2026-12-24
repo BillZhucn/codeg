@@ -982,6 +982,8 @@ async fn import_one_with_pass(
         bot_uid: Set(None),
         source: Set(None),
         selector_state: Set(None),
+        turn_ended_at: Set(None),
+        read_through_at: Set(None),
     };
     conv.insert(conn).await?;
     Ok(ImportOutcome::Imported)
@@ -1726,6 +1728,8 @@ mod tests {
             bot_uid: Set(None),
             source: Set(None),
             selector_state: Set(None),
+            turn_ended_at: Set(None),
+            read_through_at: Set(None),
         }
         .insert(&db.conn)
         .await
@@ -2025,6 +2029,8 @@ mod tests {
             bot_uid: Set(None),
             source: Set(None),
             selector_state: Set(None),
+            turn_ended_at: Set(None),
+            read_through_at: Set(None),
         }
         .insert(&db.conn)
         .await

@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
 import type { TabItem as TabItemData } from "@/contexts/tab-context"
-import type { TabGroupLayout } from "@/lib/tab-group-layout"
+import type { LayoutNode as TabGroupLayout } from "@/lib/tab-group-layout"
 import {
   resetSessionViewModeStore,
   useSessionViewModeStore,
@@ -182,7 +182,7 @@ function makeTab(overrides: Partial<TabItemData> = {}): TabItemData {
     status: "in_progress",
     folderId: 1,
     workingDir: "/repo",
-    pinned: false,
+    isPinned: false,
     ...overrides,
   }
 }
@@ -283,8 +283,8 @@ describe("FocusSessionTopBar", () => {
     h.groupLayout = {
       type: "split",
       id: "split-1",
-      direction: "horizontal",
-      sizes: [50, 50],
+      orientation: "horizontal",
+      ratios: [0.5, 0.5],
       children: [
         { type: "group", id: "g-1" },
         { type: "group", id: "g-2" },
@@ -327,8 +327,8 @@ describe("FocusSessionTopBar", () => {
     h.groupLayout = {
       type: "split",
       id: "split-1",
-      direction: "horizontal",
-      sizes: [50, 50],
+      orientation: "horizontal",
+      ratios: [0.5, 0.5],
       children: [
         { type: "group", id: "g-1" },
         { type: "group", id: "g-2" },

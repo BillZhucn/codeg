@@ -88,7 +88,11 @@ const stableWorkspaceFns = vi.hoisted(() => ({
 }))
 
 const stableTabFns = vi.hoisted(() => ({
-  openTab: () => {},
+  openTab: (() => {}) as (
+    folderId: number,
+    conversationId: number,
+    agentType: string
+  ) => void,
   closeConversationTab: () => {},
   closeTabsByFolder: () => {},
   openNewConversationTab: () => {},

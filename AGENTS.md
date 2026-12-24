@@ -10,7 +10,7 @@ Codeg（Code Generation）是一个多智能体编码工作台，它将多个智
 
 仅保留硬性红线；详细命令、发版规范、检查清单与定制模块路径见 **`docs/fork-maintenance.md`**（执行 PR/发版/上游同步或改动定制模块前按需查阅）。
 
-- **仓库与分支**：`origin`（`BillZhucn/codeg`，主线 `fork/personal`）、`upstream`（`spacering-net/codeg`，`upstream/main`）。绝不向 `main` 提交/推送个人定制，绝不未经 PR 直推 `fork/personal`；并发开发在同级 `../codeg-wt/<topic>` 建临时 worktree；普通功能/修复 PR 不要递增版本号。
+- **仓库与分支**：`origin`（`BillZhucn/codeg`，主线 `fork/personal`）、`upstream`（`spacering-net/codeg`，`upstream/main`）。绝不向 `main` 提交/推送个人定制，绝不未经 PR 直推 `fork/personal`；并发开发在同级 `../codeg-wt/<topic>` 建临时 worktree；普通功能/修复/上游同步 PR 不要递增版本号（发版统一采用 `<上游版本>-<N>` 如 `0.59.0-1`，绝不发裸 `X.Y.Z`）。
 - **PR 管线与自动合入闭环**：从 `origin/fork/personal` 拉 `fork/<feat|fix|sync-upstream>-<topic>`，所有 PR 操作拆为单条无串联命令调用 `node scripts/fork-pr-workflow.mjs <subcommand>`（禁 `;`/`|`/`&`/`$(...)`，禁在 Allow 列表放行工作区内可写脚本）。默认 `create` 建 Draft PR → `review <pr>`（同一 `HEAD` 最多 1 次，排队按下述规则退避轮询，禁刷评或反复切 Draft/Ready）→ 修完推送至最新 `HEAD` 上 `codexClean === true` 且 `resolve <pr> --all` 线程归零 → `ready <pr>` 跑一次完整 CI（CI 失败需改代码则先 `draft <pr>` 再修、重审、转 Ready）。建 PR 后须持续追踪直至 `gate.readyToMerge === true` 时 `merge <pr>` 并 `sync` 收尾；审查和 CI 等待可用 `schedule`，须先拿到 `task-XXX` ID 才能声明已设定时器。Codex 也可直接用 `clock.sleep` 在当前会话内等待，醒来后继续 `poll`，无需任务 ID，禁止声称已设后台定时器。仅产品/架构歧义、意外冲突、高风险或持续异常时暂停；打发版 tag、触发发版、升级/重启 `codeg.exe` 始终需用户显式指令。
 - **身份与多账号隔离**：提交/改史/打 tag 前必查 `git var GIT_AUTHOR_IDENT` 与 `GIT_COMMITTER_IDENT`（维护者 GitHub `noreply` 邮箱，禁私人邮箱，派子智能体写入须显式透传）；**严禁 `gh auth switch`**（写操作一律走 `fork-pr-workflow.mjs` 或 `with-fork-gh.mjs` 进程级 `GH_TOKEN`）。
 - **Windows 沙盒与宿主安全**：单条原生二进制命令（`git`/`node`/`rg`/`python` 等）直接调用原二进制，日常命令也优先拆为单条无串联、前缀可匹配的调用（细则见 `docs/fork-maintenance.md`），**不要在沙盒内额外嵌套 `pwsh` 包装或拼接超长 `-Command { ... }` 块**（避免 `WindowsApps\pwsh.exe` 在沙盒被拒导致反复提权弹窗）；确需 PowerShell 脚本时用 PowerShell 7（禁 `powershell.exe`/`cmd.exe`）并保持 UTF-8 无 BOM。严禁强杀 `codeg.exe`、断开当前宿主会话、代为升级/重启或私自启动 Windows 沙盒/GUI 窗口。
@@ -59,8 +59,8 @@ cargo clippy $APP --no-default-features --features codeg/server-bin --lib --bins
 cargo test -p codeg-acp --features codeg-acp/test-utils
 
 # 其余拆出的库与程序包（crates/codeg-{base,protocol,db-schema,history,macros,extension}、apps/*，CI 的 crates 格）
-cargo test --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --features codeg-history/test-utils,codeg-extension/test-utils
-cargo clippy --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --all-targets --features codeg-history/test-utils,codeg-extension/test-utils -- -D warnings
+cargo test --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --exclude codeg-mobile --exclude tauri-plugin-codeg-native --exclude tauri-plugin-codeg-secrets --features codeg-history/test-utils,codeg-extension/test-utils
+cargo clippy --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --exclude codeg-mobile --exclude tauri-plugin-codeg-native --exclude tauri-plugin-codeg-secrets --all-targets --features codeg-history/test-utils,codeg-extension/test-utils -- -D warnings
 cargo check -p codeg-mcp                       # 单个包：codeg-mcp / codeg-cli / codeg-computer-helper / codeg-history / codeg-extension …
 cargo clippy -p codeg-mcp --all-targets -- -D warnings
 bash scripts/check-crate-boundaries.sh         # 依赖方向（见下文）与服务器构建不含 tauri
@@ -82,6 +82,7 @@ INSTA_UPDATE=auto cargo test --features test-utils                     # 根包�
 - **中间层**（`crates/`）：`codeg-core` → `codeg-acp` → `codeg-work` / `codeg-harness`（互不依赖）→ `codeg-personal-agent`。
 - **根包 `codeg`**（lib 名 `codeg_lib`）：桌面二进制 `codeg`（默认 feature）；服务器二进制 `codeg-server`（`--no-default-features --features server-bin`，不含 tauri）。
 - **`apps/`**：`codeg-mcp`（注入 agent 的 MCP 服务，提供子智能体委托）、`codeg-cli`、`codeg-computer-helper`。不依赖根包，由 `pnpm tauri:prepare-sidecars` 构建为 sidecar。
+- **移动端 App**：`apps/codeg-mobile`（Tauri 2，iOS / Android，单独版本号）只是一层壳，界面是各台电脑自己的 `/mobile` 页，经本机回环代理打开；代理、电脑列表、直连与中继配对在 `crates/codeg-mobile-core`，中继协议的设备端（隧道）在 `crates/codeg-relay-client`（都不依赖 tauri，进 CI 的 crates 格）。启动器页从 `relay-shell/src/native/` 构建到 `apps/codeg-mobile/launcher/`（入库，`pnpm relay:shell` 生成）。在 iOS / Android 上跑：`pnpm mobile:ios:dev`、`pnpm mobile:android:dev`。
 
 约定：
 
@@ -125,6 +126,16 @@ INSTA_UPDATE=auto cargo test --features test-utils                     # 根包�
 
 - 支持 10 种语言：英语、简体中文、繁体中文、日语、韩语、西班牙语、德语、法语、葡萄牙语、阿拉伯语
 - 使用 next-intl 框架，消息文件存放在 `i18n/messages/`
+
+#### 设置页的两套 UI（桌面 `/settings` 窗口与手机 `/mobile` 的「设置」tab）
+
+- **唯一清单**：设置分区只在 `components/settings/settings-catalog.ts` 列一次，桌面导航、手机分组、`?s=` 合法值、`openSettingsWindow` 改道都由它派生，不另写清单。
+- **同一组件，不分叉**：手机上的分区就是桌面那个组件（`components/mobile/settings/mobile-settings-sections.tsx` 按分区挂上），不另写 `Mobile*Settings` 版本。
+- **布局差异放共用件或适配层**：「上下排」「铺满」之类放进 `SettingRow`、`SettingsSection` 等共用组件，或 `components/mobile/settings/` 的适配层；分区组件内部不写。
+- **分区里的 `useMobileUi()` 只做两件事**：隐藏只对桌面窗口有意义的项，选用适配层给的布局件；不堆手机专用 JSX。
+- **列表 + 详情类分区走同一接缝**：一个状态持有者加可替换的 `renderLayout(parts)`，手机的列表、详情、编辑顺序都在适配层实现，大组件里没有手机分支；逐层点进用地址里的 `sub`，同一个页面实例不重挂。
+- **新增分区**：在目录里加一项并写明 `phone`（分组和组内顺序，或 `false`），类型检查和 `settings-catalog.test.ts` 会挡住漏项。
+- **测试**：每个分区至少一条在 `MobileUiProvider` 下能渲染、隐藏项确实不在的冒烟测试，与桌面默认渲染测试并存。
 
 ### 数据流
 

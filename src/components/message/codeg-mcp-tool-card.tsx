@@ -444,7 +444,7 @@ export function CodegMcpToolCard({
             "flex flex-col",
             showsSessionPreview ? "overflow-hidden p-0" : "gap-2 px-3 py-2",
             timeline
-              ? "mt-1 mb-1.5 rounded-[0.625rem] bg-activity-surface ws-msg-card ws-msg-panel"
+              ? "mt-1 mb-1.5 rounded-lg bg-activity-surface ws-msg-card ws-msg-panel"
               : "border-t border-border"
           )}
         >

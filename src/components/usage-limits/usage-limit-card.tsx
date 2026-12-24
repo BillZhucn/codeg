@@ -1,12 +1,6 @@
 "use client"
 
-import {
-  CalendarClock,
-  ExternalLink,
-  Puzzle,
-  RefreshCw,
-  Wallet,
-} from "lucide-react"
+import { CalendarClock, ExternalLink, Puzzle, Wallet } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 import { useCallback } from "react"
 
@@ -17,7 +11,6 @@ import {
   useExtensionName,
 } from "@/components/extensions/use-extension-ui"
 import { BrowserLink } from "@/components/ui/browser-link"
-import { Button } from "@/components/ui/button"
 import { getAgentLabel } from "@/lib/custom-agents"
 import { useExtensionText } from "@/lib/extensions/text"
 import type {
@@ -63,6 +56,7 @@ import {
   didCodexResetSiteUrl,
   isPendingScheduledReset,
 } from "./codex-reset-tracker"
+import { UsageReportRefreshButton } from "./usage-refresh"
 
 const SOURCE_AGENT: Partial<Record<UsageSource, AgentType>> = {
   claude: "claude_code",
@@ -365,7 +359,7 @@ export function WindowBar({
       </div>
       <div className="relative mt-1.5">
         <div
-          className="h-1.5 overflow-hidden rounded-full bg-muted"
+          className="h-1.5 overflow-hidden rounded-4xl bg-muted"
           role="progressbar"
           aria-valuemin={0}
           aria-valuemax={100}
@@ -374,7 +368,7 @@ export function WindowBar({
         >
           <div
             className={cn(
-              "h-full rounded-full transition-[width]",
+              "h-full rounded-4xl transition-[width]",
               TONE_BAR[tone]
             )}
             style={{ width: `${pct}%` }}
@@ -641,12 +635,14 @@ export function UsageLimitCard({
   report,
   readout,
   now,
+  pending = false,
   onRefresh,
   codexReset = null,
 }: {
   report: UsageReport
   readout: LimitsReadout
   now: number
+  pending?: boolean
   onRefresh: (id: string) => void
   codexReset?: CodexResetStatus | null
 }) {
@@ -703,6 +699,7 @@ export function UsageLimitCard({
     const ms = Date.parse(pendingCodexReset.effective_at)
     return Number.isNaN(ms) ? null : resetClock(ms, now, locale)
   })()
+  const busy = report.fetching || pending
 
   let note: { text: string; tone: "amber" | "gray" } | null = null
   if (report.state.kind === "unavailable") {
@@ -721,7 +718,7 @@ export function UsageLimitCard({
     }
   } else if (report.state.kind === "not_fetched") {
     note = {
-      text: report.fetching
+      text: busy
         ? t("fetching")
         : report.refresh === "manual"
           ? t("notFetchedManual")
@@ -783,27 +780,11 @@ export function UsageLimitCard({
               {timeAgo(checkedAt, now, locale)}
             </span>
           ) : null}
-          <Button
-            type="button"
-            size="icon"
-            variant="ghost"
-            className="size-7 text-muted-foreground"
-            disabled={report.fetching}
-            onClick={() => onRefresh(report.id)}
-            title={
-              report.refresh === "manual" ? t("refreshManual") : t("refresh")
-            }
-            aria-label={
-              report.refresh === "manual" ? t("refreshManual") : t("refresh")
-            }
-          >
-            <span
-              aria-hidden="true"
-              className={cn("inline-flex", report.fetching && "animate-spin")}
-            >
-              <RefreshCw className="size-3.5" />
-            </span>
-          </Button>
+          <UsageReportRefreshButton
+            report={report}
+            onRefresh={onRefresh}
+            pending={pending}
+          />
         </div>
       </header>
 
@@ -926,7 +907,7 @@ function Badge({
   return (
     <span
       className={cn(
-        "inline-flex h-4.5 items-center gap-1 rounded-full bg-muted px-1.5 text-[0.6875rem] font-medium text-muted-foreground",
+        "inline-flex h-4.5 items-center gap-1 rounded-4xl bg-muted px-1.5 text-[0.6875rem] font-medium text-muted-foreground",
         className
       )}
     >

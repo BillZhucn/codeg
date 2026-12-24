@@ -118,7 +118,7 @@ export function StatusCard({
       >
         <span
           className={cn(
-            "grid size-9 place-items-center rounded-[10px]",
+            "grid size-9 place-items-center rounded-lg",
             ICON_TONE.off
           )}
         >
@@ -239,7 +239,7 @@ export function StatusCard({
   } else if (directOn) {
     title = t("directOnlyTitle")
     line = t("directOnly")
-    if (!srnOn) {
+    if (allowSrnRelay && !srnOn) {
       actions.push(
         <Button
           key="srn"
@@ -267,7 +267,7 @@ export function StatusCard({
     >
       <span
         className={cn(
-          "grid size-9 place-items-center rounded-[10px]",
+          "grid size-9 place-items-center rounded-lg",
           ICON_TONE[tone]
         )}
       >

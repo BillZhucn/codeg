@@ -4362,7 +4362,7 @@ export interface RuntimeActions {
   refetchDetail: (
     conversationId: number,
     options?: {
-      preserveLive?: boolean
+      preserveLive?: boolean | (() => boolean)
       dropLiveTurnIds?: string[]
       retireLocalTurns?: boolean
     }
@@ -5217,6 +5217,64 @@ function matchCoveredLocalRounds(
   }
 }
 
+/** The text of the replies in `turns`, whitespace aside: a parser may trim it
+ *  or split it into blocks elsewhere than the stream did. */
+function replyText(turns: readonly MessageTurn[]): string {
+  return turns
+    .filter((t) => t.role === "assistant")
+    .flatMap((t) => t.blocks)
+    .map((b) => (b.type === "text" ? b.text : ""))
+    .join("")
+    .replace(/\s+/g, "")
+}
+
+/**
+ * The turns of a conversation whose whole transcript was just read (`detail`,
+ * not a window), for a consumer that takes it as complete, such as an export.
+ *
+ * The agent can still be writing a reply this session already shows (see
+ * `TURN_METADATA_SYNC_DELAYS_MS`), and some never write one at all. While the
+ * read is missing the newest reply, this session's own turns stand in for
+ * their part of it. That needs a proven place to put them: where the batch
+ * starts must be known and the history before it unchanged. Out-of-turn
+ * replies are not among those turns, so with any about (shown, or dropped
+ * unrendered) the read stays as it is.
+ */
+export function wholeTranscriptTurns(
+  detail: DbConversationDetail,
+  session: ConversationRuntimeSession
+): MessageTurn[] {
+  const { localTurns, batchBoundaryIndex, batchBoundaryPrefixHash } = session
+  if (
+    localTurns.length === 0 ||
+    batchBoundaryIndex === null ||
+    batchBoundaryPrefixHash === null ||
+    session.backgroundTurns.length > 0 ||
+    session.pendingOutOfTurnContent
+  ) {
+    return detail.turns
+  }
+  const newestReply = [...localTurns]
+    .reverse()
+    .find((t) => t.role === "assistant")
+  const closing = newestReply?.blocks.filter((b) => b.type === "text").slice(-1)
+  const closingText =
+    newestReply && closing
+      ? replyText([{ ...newestReply, blocks: closing }])
+      : ""
+  if (
+    holdsUnseenTurnReply(detail, batchBoundaryIndex, localTurns) &&
+    replyText(detail.turns.slice(batchBoundaryIndex)).includes(closingText)
+  ) {
+    return detail.turns
+  }
+  const history = detail.turns.slice(0, batchBoundaryIndex)
+  return extendPrefixFingerprint(FNV_SEED_HEX, history) ===
+    batchBoundaryPrefixHash
+    ? [...history, ...localTurns]
+    : detail.turns
+}
+
 function holdsExactlyTurns(
   turns: MessageTurn[],
   ids: ReadonlySet<string>
@@ -5300,6 +5358,26 @@ export function sessionHoldsActiveTurns(
     session.optimisticTurns.length > 0 ||
     session.liveMessage !== null ||
     session.localTurns.length > 0
+  )
+}
+
+/**
+ * The session holds nothing but a streaming reply: no turn sent from this view
+ * (`localTurns` / `optimisticTurns`) and no send awaiting persistence. That is
+ * the shape a session takes when it is dropped and recreated by the next live
+ * batch while a turn runs. A reload of it must keep the reply unless the turn
+ * has since finished: the prompt may not be on disk yet, in which case the
+ * detail carries no in-flight marker and a settled load would clear the reply.
+ */
+export function sessionHoldsOnlyLiveReply(
+  session: ConversationRuntimeSession | null | undefined
+): boolean {
+  return (
+    session != null &&
+    session.liveMessage !== null &&
+    session.syncState === "idle" &&
+    session.localTurns.length === 0 &&
+    session.optimisticTurns.length === 0
   )
 }
 
@@ -6251,7 +6329,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
   const refetchDetail = (
     conversationId: number,
     options?: {
-      preserveLive?: boolean
+      preserveLive?: boolean | (() => boolean)
       dropLiveTurnIds?: string[]
       retireLocalTurns?: boolean
     }
@@ -6268,6 +6346,10 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
     const session = get().byConversationId.get(conversationId)
     const fetchId = session?.dbConversationId ?? conversationId
     const generation = bumpFetchGeneration(conversationId)
+    const resolvePreserveLive = () =>
+      typeof options?.preserveLive === "function"
+        ? options.preserveLive()
+        : (options?.preserveLive ?? false)
     dispatch({ type: "FETCH_DETAIL_START", conversationId })
 
     if (!options?.retireLocalTurns) {
@@ -6278,7 +6360,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
             type: "FETCH_DETAIL_SUCCESS",
             conversationId,
             detail,
-            preserveLive: options?.preserveLive ?? false,
+            preserveLive: resolvePreserveLive(),
             dropLiveTurnIds: options?.dropLiveTurnIds,
           })
         })
@@ -6381,7 +6463,7 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
                 type: "FETCH_DETAIL_SUCCESS",
                 conversationId,
                 detail,
-                preserveLive: options.preserveLive ?? false,
+                preserveLive: resolvePreserveLive(),
                 dropLiveTurnIds,
                 reanchorRemainingLocalTurns: true,
                 retiredThroughRel: matched?.afterLastMatchedPos ?? null,

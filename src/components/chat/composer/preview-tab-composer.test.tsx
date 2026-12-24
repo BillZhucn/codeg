@@ -621,7 +621,6 @@ describe("preview tab composer 4-part suite (real RichComposer + TipTap)", () =>
           injectContent={{
             mode: "replace",
             text: "analyze repo",
-            skill: { id: "review", label: "Review" },
           }}
           onInjectConsumed={onInjectConsumed}
         >
