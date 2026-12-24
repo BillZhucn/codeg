@@ -379,10 +379,14 @@ vi.mock("@/components/chat/conversation-shell", () => ({
     children,
     lazyMountComposer,
     attachmentTabId,
+    hideInput,
+    status,
   }: {
     children: ReactNode
     lazyMountComposer?: boolean
     attachmentTabId?: string | null
+    hideInput?: boolean
+    status?: string | null
   }) => {
     if (attachmentTabId) {
       testState.tabViewMounts.add(attachmentTabId)
@@ -395,6 +399,8 @@ vi.mock("@/components/chat/conversation-shell", () => ({
       <div
         data-testid={attachmentTabId ? `shell-${attachmentTabId}` : "shell"}
         data-lazy={String(Boolean(lazyMountComposer))}
+        data-hide-input={String(Boolean(hideInput))}
+        data-status={status ?? ""}
       >
         {children}
       </div>
@@ -445,7 +451,21 @@ vi.mock("@/components/conversations/session-details-dialog", () => ({
 }))
 
 vi.mock("@/components/chat/chat-input", () => ({
-  ChatInput: () => null,
+  ChatInput: () => <div data-testid="inline-chat-input" />,
+}))
+
+vi.mock("@/components/ui/scroll-area", () => ({
+  ScrollArea: ({
+    children,
+    className,
+  }: {
+    children: ReactNode
+    className?: string
+  }) => (
+    <div data-slot="scroll-area" className={className}>
+      {children}
+    </div>
+  ),
 }))
 
 vi.mock("@/components/chat/feedback-dialog", () => ({
@@ -543,10 +563,12 @@ import {
   advanceLruOrder,
   clearActiveTabViewWork,
   ConversationDetailPanel,
+  ConversationTabView,
   MAX_RESIDENT_TABS,
   MAX_RESIDENT_TABS_MOBILE,
   selectResidentTabIds,
 } from "./conversation-detail-panel"
+import { MobileUiProvider } from "@/contexts/mobile-ui-context"
 import {
   acquireTabHibernationHold,
   clearTabHibernationHolds,
@@ -2308,5 +2330,85 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe("ConversationTabView welcome layout (desktop vs mobileUi)", () => {
+  function setupDraftTab(draftRetargetRequests: { tabId: string }[] = []) {
+    const draftTab = makeTab("tab-draft", null)
+    testState.connections.set(
+      "tab-draft",
+      createMockConnection("tab-draft", { status: "connected" })
+    )
+    useAppWorkspaceStore.setState({
+      folders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      allFolders: [{ id: 1, name: "repo", path: "/repo" } as never],
+      conversations: [],
+    })
+    useTabStore.setState({
+      rawTabs: [draftTab],
+      tabs: [draftTab],
+      activeTabId: draftTab.id,
+      groupLayout: singleGroupLayout("g-main"),
+      groupOf: {},
+      groupSelection: { "g-main": draftTab.id },
+      tileByGroup: {},
+      groupViews: {},
+      draftRetargetRequests: draftRetargetRequests as never,
+    })
+    return draftTab
+  }
+
+  function renderDraft(mobile: boolean) {
+    const view = (
+      <ConversationTabView
+        tabId="tab-draft"
+        conversationId={null}
+        agentType="claude_code"
+        workingDir="/repo"
+        isActive
+        showActiveFlow={false}
+        reloadSignal={0}
+        groupId="g-main"
+        isVisible
+      />
+    )
+    return render(mobile ? <MobileUiProvider>{view}</MobileUiProvider> : view)
+  }
+
+  it("keeps the inline welcome composer and tip on desktop", () => {
+    setupDraftTab()
+    renderDraft(false)
+
+    expect(screen.getByTestId("shell-tab-draft")).toHaveAttribute(
+      "data-hide-input",
+      "true"
+    )
+    expect(screen.getByTestId("inline-chat-input")).toBeInTheDocument()
+    expect(screen.getByText("greeting")).toBeInTheDocument()
+    expect(screen.getByText(/^tips\./)).toBeInTheDocument()
+  })
+
+  it("docks the welcome composer at the bottom and omits the tip on mobile", () => {
+    setupDraftTab()
+    renderDraft(true)
+
+    expect(screen.getByTestId("shell-tab-draft")).toHaveAttribute(
+      "data-hide-input",
+      "false"
+    )
+    expect(screen.queryByTestId("inline-chat-input")).toBeNull()
+    expect(screen.getByText("greeting")).toBeInTheDocument()
+    expect(screen.queryByText(/^tips\./)).toBeNull()
+  })
+
+  it("reports connecting status on the docked mobile composer while retargeting", () => {
+    setupDraftTab([{ tabId: "tab-draft" }])
+    renderDraft(true)
+
+    expect(screen.getByTestId("shell-tab-draft")).toHaveAttribute(
+      "data-status",
+      "connecting"
+    )
   })
 })
