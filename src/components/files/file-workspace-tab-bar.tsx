@@ -54,6 +54,7 @@ import { isHtmlPreviewable } from "@/lib/language-detect"
 import { openFileDialog } from "@/lib/platform"
 import { isDesktop, isRemoteDesktopMode } from "@/lib/transport"
 import { cn, handleMiddleClickClose } from "@/lib/utils"
+import { TabStripFrame, TabStripTools } from "@/components/tabs/tab-strip-frame"
 import { STRIP_ICON_BTN } from "@/components/tabs/strip-icon-button"
 import {
   ContextMenu,
@@ -625,7 +626,7 @@ export function FileWorkspaceTabBar() {
 
   if (fileTabs.length === 0) return null
 
-  return (
+  const strip = (
     <Reorder.Group
       as="div"
       ref={scrollRef}
@@ -709,11 +710,7 @@ export function FileWorkspaceTabBar() {
           tab is active: its transparent reverse-corner foot flares 0.5rem over
           this wrapper, and a full-width border-bottom would show through under
           that foot. */}
-      <div
-        data-tauri-drag-region="deep"
-        data-adjacent-active={lastTabActive ? "after" : undefined}
-        className="relative flex h-full flex-1 items-stretch ws-strip-line"
-      >
+      <TabStripTools lastTabActive={lastTabActive}>
         {/* "+" sits flush against the last tab (before the drag spacer), the
             way the conversation strip's new-tab button follows its tabs. */}
         <FileTabAddMenu />
@@ -764,9 +761,11 @@ export function FileWorkspaceTabBar() {
         >
           <X className="h-3.5 w-3.5" />
         </button>
-      </div>
+      </TabStripTools>
     </Reorder.Group>
   )
+
+  return <TabStripFrame>{strip}</TabStripFrame>
 }
 
 /**
