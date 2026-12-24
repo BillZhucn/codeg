@@ -107,13 +107,23 @@ function centreAndSpread(points: Point[]) {
  *
  * The frame needs `touch-action: none`, or the browser takes the gestures.
  */
-export function usePictureZoom() {
+export function usePictureZoom(resetKey?: string) {
   const [frame, frameRef] = useState<HTMLElement | null>(null)
   const pictureRef = useRef<HTMLImageElement>(null)
   const [view, setView] = useState(WHOLE)
+  const [prevResetKey, setPrevResetKey] = useState(resetKey)
+  if (resetKey !== prevResetKey) {
+    setPrevResetKey(resetKey)
+    setView(WHOLE)
+  }
   const pointers = useRef(new Map<number, Point>())
   const pressedAt = useRef<Point>({ x: 0, y: 0 })
   const dragged = useRef(false)
+
+  useEffect(() => {
+    pointers.current.clear()
+    dragged.current = false
+  }, [resetKey])
 
   const measure = useCallback(() => {
     const picture = pictureRef.current
