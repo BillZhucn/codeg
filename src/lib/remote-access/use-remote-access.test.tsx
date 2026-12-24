@@ -139,6 +139,18 @@ describe("hasRemoteAccessUi", () => {
     expect(hasRemoteAccessUi()).toBe(false)
   })
 
+  it("is off inside the mobile app over direct access", () => {
+    const win = window as unknown as Record<string, unknown>
+    win.__CODEG_MOBILE__ = {}
+    try {
+      runtime.desktop = false
+      runtime.embedded = false
+      expect(hasRemoteAccessUi()).toBe(false)
+    } finally {
+      delete win.__CODEG_MOBILE__
+    }
+  })
+
   /** A remote-desktop window's transport is only set once its connection is
    *  read; the URL says so from the first render. */
   it("is off in a remote-desktop window before its transport is set", () => {

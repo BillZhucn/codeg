@@ -22,6 +22,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
 import { isReachedThroughRelay } from "@/lib/relay/embedded"
 import { isDesktop, isRemoteDesktopMode } from "@/lib/transport"
+import { isNativeShell } from "@/lib/transport/detect"
 
 import {
   getDirectAccessClients,
@@ -74,7 +75,7 @@ export function isRemoteConnectionWindow(): boolean {
  *  connection is read, after this is first asked. */
 export function hasRemoteAccessUi(): boolean {
   if (typeof window === "undefined") return false
-  if (isReachedThroughRelay()) return false
+  if (isReachedThroughRelay() || isNativeShell()) return false
   if (isRemoteConnectionWindow()) return false
   return isDesktop() ? !isRemoteDesktopMode() : true
 }

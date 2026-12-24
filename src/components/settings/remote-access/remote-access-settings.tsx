@@ -32,6 +32,7 @@ import {
   useRelayStatus,
 } from "@/lib/remote-access/use-remote-access"
 import { isDesktop } from "@/lib/transport"
+import { isNativeShell } from "@/lib/transport/detect"
 
 import { DevicesSection } from "./devices-section"
 import { DirectAccessRow, useDirectToggle } from "./direct-access-card"
@@ -51,7 +52,7 @@ import { useSrnSwitch } from "./use-srn-switch"
 export type RemoteAccessPageMode = DirectAccessMode | "embedded" | "elsewhere"
 
 export function detectRemoteAccessPageMode(): RemoteAccessPageMode {
-  if (isReachedThroughRelay()) return "embedded"
+  if (isReachedThroughRelay() || isNativeShell()) return "embedded"
   if (!hasRemoteAccessUi()) return "elsewhere"
   return isDesktop() ? "desktop" : "served"
 }

@@ -17,6 +17,7 @@ import {
 } from "lucide-react"
 import { isReachedThroughRelay } from "@/lib/relay/embedded"
 import { hasRemoteAccessUi } from "@/lib/remote-access/use-remote-access"
+import { isNativeShell } from "@/lib/transport/detect"
 
 /**
  * The one list of Settings pages, which both UIs are derived from: the
@@ -81,7 +82,7 @@ export interface SettingsCatalogEntry {
  */
 export function showsRemoteAccessNav(): boolean {
   if (typeof window === "undefined") return false
-  return hasRemoteAccessUi() || isReachedThroughRelay()
+  return hasRemoteAccessUi() || isReachedThroughRelay() || isNativeShell()
 }
 
 /** In the desktop nav's order. */

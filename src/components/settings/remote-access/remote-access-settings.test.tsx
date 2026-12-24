@@ -931,6 +931,23 @@ describe("RemoteAccessSettings — where it runs", () => {
     expect(api.getWebServerStatus).not.toHaveBeenCalled()
   })
 
+  it("inside the mobile app over direct access: says to manage it on the computer", () => {
+    const win = window as unknown as Record<string, unknown>
+    win.__CODEG_MOBILE__ = {}
+    try {
+      env.embedded = false
+      env.ui = true
+      env.desktop = false
+      mount()
+
+      expect(screen.getByText("Manage it on the computer")).toBeInTheDocument()
+      expect(screen.queryAllByRole("switch")).toHaveLength(0)
+      expect(api.getWebServerStatus).not.toHaveBeenCalled()
+    } finally {
+      delete win.__CODEG_MOBILE__
+    }
+  })
+
   it("fork default: hides SpaceRing hosted relay and probes no SpaceRing regions while keeping direct access and self-hosted relays", async () => {
     env.relayStatus = relay({
       enabled: true,
