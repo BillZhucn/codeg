@@ -67,9 +67,9 @@ function saveTab(tab: DrawerTab): void {
  * remembered.
  *
  * While the drawer is open the panel is held open; closing it puts the panel
- * back as it was. What closes the panel from inside — a tap on the selected
- * tab, the file tree opening a file in the viewer — closes the drawer, so the
- * file shows. Back (the gesture) closes it too.
+ * back as it was. What closes the panel from inside — the file tree opening a
+ * file in the viewer — closes the drawer, so the file shows. Back (the
+ * gesture) closes it too.
  */
 export function MobileFilesDrawer({
   open,
@@ -132,9 +132,8 @@ export function MobileFilesColumn({
   onClose: () => void
 }) {
   const { setOpen } = useAuxPanelContext()
-  // A tap on the selected tab, a file opened from the tree, closes the
-  // panel; pinned, it stays (the file viewer covers the screen for the
-  // file).
+  // A file opened from the tree closes the panel; pinned, it stays (the file
+  // viewer covers the screen for the file).
   const reopen = useCallback(() => setOpen(true), [setOpen])
   return (
     <aside className="flex w-[21rem] shrink-0 flex-col border-s border-border/60">

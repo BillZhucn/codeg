@@ -97,6 +97,7 @@ import { RemoteManageDialog } from "@/components/layout/remote-manage-dialog"
 import { subscribe } from "@/lib/platform"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useActiveFolder } from "@/contexts/active-folder-context"
+import { useAuxTabRefresh } from "@/contexts/aux-panel-refresh-context"
 import { useWorkspaceActions } from "@/contexts/workspace-context"
 import { useAuxTabShown } from "@/hooks/use-aux-tab-active"
 import { useWorkspaceStateStore } from "@/hooks/use-workspace-state-store"
@@ -1764,6 +1765,20 @@ export function GitLogTab() {
   // own fetch is the fresh read — nor outside a repository.
   useAuxTabShown("git_log", () => {
     if (isGitRepo && !loading && !refreshing) handleRefresh()
+  })
+
+  useAuxTabRefresh("git_log", () => {
+    if (!folder?.path || folderStale || loading || refreshing) return
+    if (!isGitRepo || notAGitRepo) {
+      if (workspaceState.degraded) {
+        void workspaceState.restart()
+      } else {
+        void workspaceState.requestResync("git_action:manual_refresh")
+      }
+      return
+    }
+    handleRefresh()
+    void refreshBranches()
   })
 
   // Append the next page (older commits) via the backend `skip` offset. Reads

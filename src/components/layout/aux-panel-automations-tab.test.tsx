@@ -3,7 +3,7 @@
  * and its worktrees), a drill-down into one, and the hand-off to the full
  * Automations page for creating and editing.
  */
-import { render, screen } from "@testing-library/react"
+import { act, render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { NextIntlClientProvider } from "next-intl"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -95,12 +95,17 @@ vi.mock("@/components/automations/automations-page", () => ({
     automation,
     onEdit,
     onConversationOpened,
+    refreshNonce,
   }: {
     automation: Automation
     onEdit: () => void
     onConversationOpened?: () => void
+    refreshNonce?: number
   }) => (
-    <div>
+    <div
+      data-testid="automation-detail"
+      data-refresh-nonce={String(refreshNonce ?? 0)}
+    >
       <h2>{`detail ${automation.name}`}</h2>
       <button type="button" onClick={onEdit}>
         detail-edit
@@ -113,6 +118,10 @@ vi.mock("@/components/automations/automations-page", () => ({
 }))
 
 import { automationRunNow } from "@/lib/api"
+import {
+  AuxPanelRefreshProvider,
+  createAuxTabRefreshBus,
+} from "@/contexts/aux-panel-refresh-context"
 import { AutomationsAuxTab } from "./aux-panel-automations-tab"
 
 function automation(overrides: Partial<Automation>): Automation {
@@ -272,5 +281,36 @@ describe("AutomationsAuxTab", () => {
     const buttons = screen.getAllByRole("button", { name: "New automation" })
     await user.click(buttons[buttons.length - 1])
     expect(peekAutomationsFocus()).toEqual({ folderId: 1, intent: "create" })
+  })
+
+  it("refetches automations and bumps detail refreshNonce on aux-tab refresh", async () => {
+    const user = userEvent.setup()
+    const bus = createAuxTabRefreshBus()
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <AuxPanelRefreshProvider bus={bus}>
+          <AutomationsAuxTab />
+        </AuxPanelRefreshProvider>
+      </NextIntlClientProvider>
+    )
+
+    act(() => {
+      bus.emit("automations")
+    })
+    expect(scene.refetch).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole("button", { name: "Nightly sweep" }))
+    expect(screen.getByTestId("automation-detail")).toHaveAttribute(
+      "data-refresh-nonce",
+      "0"
+    )
+    act(() => {
+      bus.emit("automations")
+    })
+    expect(scene.refetch).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId("automation-detail")).toHaveAttribute(
+      "data-refresh-nonce",
+      "1"
+    )
   })
 })

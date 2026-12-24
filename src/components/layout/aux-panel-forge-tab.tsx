@@ -1,7 +1,8 @@
 "use client"
 
-import { useCallback, useState } from "react"
+import { useCallback, useRef, useState } from "react"
 import { ForgePage } from "@/components/forge/forge-page"
+import { useAuxTabRefresh } from "@/contexts/aux-panel-refresh-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useActiveProjectFolderId } from "@/hooks/use-active-project-folder"
 import { useAuxTabActive } from "@/hooks/use-aux-tab-active"
@@ -48,6 +49,14 @@ export function ForgeAuxTab({
     setRoute("forge")
   }, [folderId, forgeTab, setRoute])
 
+  const refreshRef = useRef<(() => void) | null>(null)
+  const registerRefresh = useCallback((fn: (() => void) | null) => {
+    refreshRef.current = fn
+  }, [])
+  useAuxTabRefresh(auxTab, () => {
+    refreshRef.current?.()
+  })
+
   if (folderId == null) {
     return <AuxPanelNoFolderEmpty />
   }
@@ -63,6 +72,7 @@ export function ForgeAuxTab({
         tab: forgeTab,
         active,
         onOpenFullPage: openFullPage,
+        registerRefresh,
       }}
     />
   )
