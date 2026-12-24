@@ -2152,6 +2152,52 @@ test("summarizeCodexReviewRounds, P0/P1 gating, exempt PRs, and merge --skip-rev
   })
   assert.equal(gqlP1Summary.unresolvedHighSeverityCount, 1)
 
+  // Abbreviated SHA in receipt (7 chars) deduplicates with full 40-char SHA in state/review
+  const abbrevSummary = summarizeCodexReviewRounds({
+    comments: [
+      {
+        id: 1,
+        user: { login: CODEX_BOT_LOGIN },
+        body: `<!-- codex-review-state:v1 ${JSON.stringify({
+          code_review: {
+            commit_sha: "1234567890abcdef1234567890abcdef12345678",
+            status: "completed",
+            has_any_findings: true,
+            has_unresolved_findings: true,
+          },
+        })} -->`,
+      },
+      {
+        id: 2,
+        user: { login: CODEX_BOT_LOGIN },
+        body: "<!-- codex-review-receipt:v1 -->\n**Reviewed commit:** `1234567`",
+      },
+    ],
+    reviews: [
+      {
+        id: 10,
+        user: { login: CODEX_BOT_LOGIN },
+        state: "COMMENTED",
+        commit_id: "1234567890abcdef1234567890abcdef12345678",
+        body: "review body",
+      },
+    ],
+    reviewComments: [
+      {
+        id: 20,
+        pull_request_review_id: 10,
+        user: { login: CODEX_BOT_LOGIN },
+        original_commit_id: "1234567890",
+        body: "![P1 Badge](x) matches full state SHA",
+      },
+    ],
+  })
+  assert.equal(abbrevSummary.completedRounds, 1)
+  assert.deepEqual(abbrevSummary.completedCommitKeys, [
+    "1234567890abcdef1234567890abcdef12345678",
+  ])
+  assert.equal(abbrevSummary.latestReviewHasHighSeverity, true)
+
   // handleReview skips exempt PR without POSTing unless --force is passed
   const exemptPrMock = setupMockGhHandlers({
     pr: {

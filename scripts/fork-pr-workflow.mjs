@@ -740,7 +740,33 @@ function normalizeCommitKey(sha) {
   if (typeof sha !== "string") return null
   const trimmed = sha.trim().toLowerCase()
   if (!/^[0-9a-f]{7,40}$/.test(trimmed)) return null
-  return trimmed.slice(0, 10)
+  return trimmed
+}
+
+function commitKeysMatch(a, b) {
+  if (!a || !b) return false
+  return a === b || a.startsWith(b) || b.startsWith(a)
+}
+
+function deduplicateCommitKeys(rawKeys) {
+  const hexKeys = []
+  const otherKeys = new Set()
+  for (const key of rawKeys) {
+    if (!key) continue
+    if (/^[0-9a-f]{7,40}$/.test(key)) {
+      hexKeys.push(key)
+    } else {
+      otherKeys.add(key)
+    }
+  }
+  hexKeys.sort((a, b) => b.length - a.length || a.localeCompare(b))
+  const uniqueHex = []
+  for (const sha of hexKeys) {
+    if (!uniqueHex.some((kept) => kept.startsWith(sha))) {
+      uniqueHex.push(sha)
+    }
+  }
+  return [...uniqueHex, ...otherKeys]
 }
 
 function isSecurityReviewBlocked(securityReview, headSha) {
@@ -762,7 +788,7 @@ export function summarizeCodexReviewRounds({
   reviewComments = [],
   reviewThreads = [],
 } = {}) {
-  const completedKeys = new Set()
+  const rawKeys = []
   const stateEntry = extractLatestCodexStateEntry(comments)
   const codeReview = stateEntry?.state?.code_review ?? null
   const stateCommitKey =
@@ -770,7 +796,7 @@ export function summarizeCodexReviewRounds({
       ? normalizeCommitKey(codeReview?.commit_sha)
       : null
   if (stateCommitKey) {
-    completedKeys.add(stateCommitKey)
+    rawKeys.push(stateCommitKey)
   }
 
   if (Array.isArray(comments)) {
@@ -784,7 +810,7 @@ export function summarizeCodexReviewRounds({
       const key =
         normalizeCommitKey(shaMatch?.[1]) ??
         (comment?.id != null ? `receipt:${comment.id}` : null)
-      if (key) completedKeys.add(key)
+      if (key) rawKeys.push(key)
     }
   }
 
@@ -804,7 +830,7 @@ export function summarizeCodexReviewRounds({
       const key =
         normalizeCommitKey(review?.commit_id) ??
         (review?.id != null ? `review:${review.id}` : null)
-      if (key) completedKeys.add(key)
+      if (key) rawKeys.push(key)
     }
   }
 
@@ -813,8 +839,10 @@ export function summarizeCodexReviewRounds({
     : []
   for (const rc of codexInlineComments) {
     const key = normalizeCommitKey(rc?.original_commit_id ?? rc?.commit_id)
-    if (key) completedKeys.add(key)
+    if (key) rawKeys.push(key)
   }
+
+  const completedCommitKeys = deduplicateCommitKeys(rawKeys)
 
   let unresolvedHighSeverityCount = 0
   if (Array.isArray(reviewThreads)) {
@@ -842,12 +870,14 @@ export function summarizeCodexReviewRounds({
     if (stateCommitKey) {
       for (const rc of codexInlineComments) {
         const key = normalizeCommitKey(rc?.original_commit_id ?? rc?.commit_id)
-        if (key === stateCommitKey) {
+        if (commitKeysMatch(key, stateCommitKey)) {
           inspectedBodies.push(rc?.body ?? "")
         }
       }
       for (const review of validCodexReviews) {
-        if (normalizeCommitKey(review?.commit_id) === stateCommitKey) {
+        if (
+          commitKeysMatch(normalizeCommitKey(review?.commit_id), stateCommitKey)
+        ) {
           inspectedBodies.push(review?.body ?? "")
         }
       }
@@ -864,7 +894,7 @@ export function summarizeCodexReviewRounds({
         if (
           (targetReviewId !== null &&
             rc?.pull_request_review_id === targetReviewId) ||
-          (targetCommitKey !== null && rcCommitKey === targetCommitKey)
+          commitKeysMatch(rcCommitKey, targetCommitKey)
         ) {
           inspectedBodies.push(rc?.body ?? "")
         }
@@ -872,8 +902,10 @@ export function summarizeCodexReviewRounds({
       for (const review of validCodexReviews) {
         if (
           (targetReviewId !== null && review?.id === targetReviewId) ||
-          (targetCommitKey !== null &&
-            normalizeCommitKey(review?.commit_id) === targetCommitKey)
+          commitKeysMatch(
+            normalizeCommitKey(review?.commit_id),
+            targetCommitKey
+          )
         ) {
           inspectedBodies.push(review?.body ?? "")
         }
@@ -915,8 +947,8 @@ export function summarizeCodexReviewRounds({
   }
 
   return {
-    completedRounds: completedKeys.size,
-    completedCommitKeys: Array.from(completedKeys),
+    completedRounds: completedCommitKeys.length,
+    completedCommitKeys,
     unresolvedHighSeverityCount,
     latestReviewHasHighSeverity,
   }
@@ -1140,9 +1172,9 @@ export function evaluatePrGates(snapshot) {
   const codexRunningOnHead = Boolean(
     codexReviewedHead && codexStatus === "running"
   )
-  const codexUsageLimitHit = detectCodexUsageLimitHit(
-    snapshot?.comments ?? [],
-    stateEntry
+  const codexUsageLimitHit = Boolean(
+    codexReviewedHead &&
+    detectCodexUsageLimitHit(snapshot?.comments ?? [], stateEntry)
   )
   const securityReviewBlocked = isSecurityReviewBlocked(securityReview, headSha)
 
