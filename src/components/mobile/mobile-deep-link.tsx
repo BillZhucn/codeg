@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
+import { personalAgentConversationTarget } from "@/lib/api"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 
 import { parseMobileLocation } from "./mobile-location"
@@ -51,6 +52,7 @@ export function MobileDeepLink() {
       if (!screenOpen()) replace(null)
     }
 
+    let cancelled = false
     void (async () => {
       const folderId = rawFolderId ? Number(rawFolderId) : null
       const conversationId = Number(rawConversationId)
@@ -69,10 +71,40 @@ export function MobileDeepLink() {
         } catch (err) {
           console.error("[MobileDeepLink] open folder failed:", err)
         }
+        if (cancelled) return
       }
-      const found = useAppWorkspaceStore
+      let found = useAppWorkspaceStore
         .getState()
         .conversations.some((c) => c.id === conversationId)
+      if (!found) {
+        try {
+          const target = await personalAgentConversationTarget(conversationId)
+          if (cancelled) return
+          found = true
+          const latestStore = useAppWorkspaceStore.getState()
+          const targetFolder = latestStore.allFolders.find(
+            (f) => f.id === target.folder_id
+          )
+          const isRegularFolder =
+            targetFolder == null || targetFolder.kind === "regular"
+          if (
+            isRegularFolder &&
+            target.folder_id !== folderId &&
+            !latestStore.folders.some((f) => f.id === target.folder_id)
+          ) {
+            try {
+              await latestStore.addFolderToWorkspaceById(target.folder_id)
+            } catch (err) {
+              console.error("[MobileDeepLink] open folder failed:", err)
+            }
+            if (cancelled) return
+          }
+        } catch {
+          if (cancelled) return
+          found = false
+        }
+      }
+      if (cancelled) return
       if (!found) {
         toast.error(t("linkNotFound"))
         giveUp()
@@ -82,6 +114,10 @@ export function MobileDeepLink() {
       if (screenOpen()) push(view)
       else replace(view)
     })()
+
+    return () => {
+      cancelled = true
+    }
   }, [link, foldersHydrated, conversationsLoading, push, replace, t])
 
   return null

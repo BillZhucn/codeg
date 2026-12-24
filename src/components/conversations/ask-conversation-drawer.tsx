@@ -22,8 +22,11 @@ import {
   SIDE_PANEL_CONTENT_CLASS,
 } from "@/components/ui/drawer"
 import { useAcpActions } from "@/contexts/acp-connections-context"
+import { useOptionalAuxPanelContext } from "@/contexts/aux-panel-context"
+import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { useTabStore } from "@/contexts/tab-context"
 import { useOptionalWorkspaceActions } from "@/contexts/workspace-context"
+import { useHistoryBackDismiss } from "@/hooks/use-history-back-dismiss"
 import { useLinkedConversations } from "@/hooks/use-ask-conversations"
 import { createAskConversation } from "@/lib/api"
 import { formatConversationTitle } from "@/lib/conversation-title"
@@ -68,6 +71,8 @@ const LIVE_SURFACE_SOURCE = "ask-drawer"
  */
 export function AskConversationDrawer() {
   const t = useTranslations("Folder.askConversations")
+  const mobileUi = useMobileUi()
+  const auxPanel = useOptionalAuxPanelContext()
   const target = useAskConversationDrawerStore((s) => s.target)
   const close = useAskConversationDrawerStore((s) => s.close)
   const { registerLiveSurfaceKeys, setActiveKey } = useAcpActions()
@@ -127,6 +132,17 @@ export function AskConversationDrawer() {
     [close, t]
   )
 
+  useHistoryBackDismiss(mobileUi && target != null, () =>
+    handleOpenChange(false)
+  )
+
+  const setAuxOpen = auxPanel?.setOpen
+  useEffect(() => {
+    if (mobileUi && target != null) {
+      setAuxOpen?.(false)
+    }
+  }, [mobileUi, target, setAuxOpen])
+
   return (
     <Drawer
       open={target != null}
@@ -146,6 +162,7 @@ export function AskConversationDrawer() {
           <AskDrawerBody
             key={target.contextKey}
             target={target}
+            mobileUi={mobileUi}
             expanded={expanded}
             onToggleExpand={() => setExpanded((prev) => !prev)}
           />
@@ -166,10 +183,12 @@ export function AskConversationDrawer() {
 
 function AskDrawerBody({
   target,
+  mobileUi,
   expanded,
   onToggleExpand,
 }: {
   target: AskConversationDrawerTarget
+  mobileUi: boolean
   expanded: boolean
   onToggleExpand: () => void
 }) {
@@ -336,7 +355,7 @@ function AskDrawerBody({
             ? tCheck("drawerDescription")
             : t("drawerDescription")}
         </DrawerDescription>
-        {conversationId != null && (
+        {conversationId != null && !mobileUi && (
           <button
             type="button"
             className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
@@ -384,19 +403,21 @@ function AskDrawerBody({
               <Link2 className="size-4" />
             </button>
           )}
-        <button
-          type="button"
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
-          aria-label={expanded ? t("restoreDrawer") : t("expandDrawer")}
-          title={expanded ? t("restoreDrawer") : t("expandDrawer")}
-          onClick={onToggleExpand}
-        >
-          {expanded ? (
-            <Minimize2 className="size-4" />
-          ) : (
-            <Maximize2 className="size-4" />
-          )}
-        </button>
+        {!mobileUi && (
+          <button
+            type="button"
+            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/10 hover:text-foreground"
+            aria-label={expanded ? t("restoreDrawer") : t("expandDrawer")}
+            title={expanded ? t("restoreDrawer") : t("expandDrawer")}
+            onClick={onToggleExpand}
+          >
+            {expanded ? (
+              <Minimize2 className="size-4" />
+            ) : (
+              <Maximize2 className="size-4" />
+            )}
+          </button>
+        )}
       </div>
       <CanvasConversationSurface
         contextKey={contextKey}

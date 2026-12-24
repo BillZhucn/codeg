@@ -47,6 +47,7 @@ vi.mock("./use-attach-ask-conversation", () => ({
   useAttachAskConversation: () => vi.fn(),
 }))
 
+import { MobileUiProvider } from "@/contexts/mobile-ui-context"
 import {
   StaticWorkspaceActionsProvider,
   type WorkspaceActionsValue,
@@ -196,6 +197,52 @@ describe("AskConversationDrawer", () => {
       folderId: 3,
       workingDir: "/repo",
       title: "Side question",
+    })
+    expect(useAskConversationDrawerStore.getState().target).toBeNull()
+  })
+
+  it("hides desktop-only controls and closes on back inside MobileUiProvider", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/mobile?tab=conversations&v=conv&id=1"
+    )
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <MobileUiProvider>
+          <AskConversationDrawer />
+        </MobileUiProvider>
+      </NextIntlClientProvider>
+    )
+
+    act(() => {
+      useAskConversationDrawerStore.getState().openExisting({
+        kind: "ask",
+        parentConversationId: 1,
+        conversationId: 42,
+        agentType: "claude_code",
+        folderId: 3,
+        workingDir: "/repo",
+      })
+    })
+
+    expect(
+      screen.queryByRole("button", {
+        name: enMessages.Folder.askConversations.openInSplitTab,
+      })
+    ).toBeNull()
+    expect(
+      screen.queryByRole("button", {
+        name: enMessages.Folder.askConversations.expandDrawer,
+      })
+    ).toBeNull()
+
+    await act(async () => {
+      const popped = new Promise((resolve) =>
+        window.addEventListener("popstate", resolve, { once: true })
+      )
+      window.history.back()
+      await popped
     })
     expect(useAskConversationDrawerStore.getState().target).toBeNull()
   })
