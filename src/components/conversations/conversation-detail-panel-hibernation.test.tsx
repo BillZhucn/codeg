@@ -2334,6 +2334,12 @@ describe("ConversationDetailPanel LRU hibernation & exemptions", () => {
 })
 
 describe("ConversationTabView welcome layout (desktop vs mobileUi)", () => {
+  beforeEach(resetAll)
+  afterEach(() => {
+    useTabStore.setState({ draftRetargetRequests: [] })
+    resetAll()
+  })
+
   function setupDraftTab(draftRetargetRequests: { tabId: string }[] = []) {
     const draftTab = makeTab("tab-draft", null)
     testState.connections.set(
