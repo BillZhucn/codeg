@@ -63,8 +63,10 @@
   2. `Frontend checks (Linux)` 与 `Rust checks (Linux)` 严格为 `success` 而非 `skipped`；
   3. 全部 Review Thread 已通过 `resolve <pr> --all` 归零（已由 GitHub Ruleset `Protect fork/personal` 的 `required_review_thread_resolution` 强制门禁）。
 - **默认自动追踪闭环**：除非用户明确要求仅创建 Draft 或在合入前停下来确认，智能体在创建 PR 后，**必须留在当前任务内持续主动追踪直至合入并完成收尾，不得在建完 PR 后停手询问用户是否继续跟进**。
-- **定时唤醒红线（Tool-Result-Gated `schedule`）**：**严禁**在未调用 `schedule` 工具并拿到返回的 `task-XXX` ID 前输出“已设 X 分钟定时器 / X 分钟后再看 / 稍后继续核查”等等待话术；每次等待追踪前必须**先**调用 `schedule` 工具，并在回执中明确引用本次返回的 `task-XXX` ID，随后立即结束当前回合等待系统唤醒。
-- **排队与卡顿退避**：若 Codex 审查看似排队或卡顿（无 👀 响应或 `codex-review-state:v1` 未更新），**严禁**重复评论 `@codex review` 或反复切换 Draft/Ready 堆叠 `ready_for_review` 请求（积压恢复后会连发多轮冗余审查）；应通过 `schedule` 退避轮询（例如间隔 3–5 分钟，最多 2–3 轮），仍无响应则暂停并向用户汇报，仅在用户显式指示时才允许使用 `review <pr> --force`。
+- **等待审查和 CI**。每次只选一种方式，避免重复追踪。
+  - **Codex 会话内等待**。可直接调用 `clock.sleep`（例如 `duration_ms: 180000`，即 3 分钟），保持当前回合，醒来后执行 `node scripts/fork-pr-workflow.mjs poll <pr>` 核对最新提交和状态。若用户消息提前唤醒，先处理新指示。此方式无需任务 ID，不能保证会话结束后唤醒，禁止宣称已安排后台任务。
+  - **后台定时唤醒**。必须先调用 `schedule` 并取得 `task-XXX` ID 才能声明已设定时器。回执中明确引用本次 ID，随后结束当前回合等待系统唤醒。
+- **排队与卡顿退避**：若 Codex 审查看似排队或卡顿（无 👀 响应或 `codex-review-state:v1` 未更新），**严禁**重复评论 `@codex review` 或反复切换 Draft/Ready 堆叠 `ready_for_review` 请求（积压恢复后会连发多轮冗余审查）；按上述等待方式退避轮询（例如间隔 3–5 分钟，最多 2–3 轮），仍无响应则暂停并向用户汇报，仅在用户显式指示时才允许使用 `review <pr> --force`。
 - **自动合入与清理**：当 `gate.readyToMerge === true` 时，执行 `node scripts/fork-pr-workflow.mjs merge <pr>` 完成 Squash Merge 并删除远端分支；随后执行 `node scripts/fork-pr-workflow.mjs sync [--remove-worktree <topic>] --delete-branch <branch> --pr <pr>` 在干净主仓库同步 `fork/personal` 并清理临时 worktree/本地分支，确认全程未改动本机全局 `gh` 活跃账号。
 - **暂停交由用户拍板的边界**：仅当遇到需要用户决定的产品/交互/架构歧义、合并冲突涉及他人未预期改动、超出原任务范围的高风险变更，或 CI/权限/外部审查连续异常无法自动恢复时，暂停并向用户汇报；**打发版标签（`v0.56.x`）、触发发版流程以及升级或重启宿主 `codeg.exe` 始终需要用户显式指令，不在自动合入范围内**。
 
