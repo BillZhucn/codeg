@@ -1349,6 +1349,46 @@ fn sig_from_turn_blocks(blocks: &[ContentBlock]) -> Option<Vec<UserContentSig>> 
     Some(sig)
 }
 
+fn agent_reencodes_prompt_images(agent_type: AgentType) -> bool {
+    matches!(
+        crate::acp::agent_family::builtin_family(agent_type),
+        AgentType::Antigravity
+    )
+}
+
+#[derive(PartialEq)]
+struct ReencodedImagePromptSig {
+    text: String,
+    image_count: usize,
+}
+
+fn sig_reencoded_from_user_message_blocks(
+    blocks: &[crate::acp::types::UserMessageBlock],
+) -> Option<ReencodedImagePromptSig> {
+    let mut text = String::new();
+    let mut image_count = 0usize;
+    for b in blocks {
+        match b {
+            crate::acp::types::UserMessageBlock::Text { text: t } => text.push_str(t),
+            crate::acp::types::UserMessageBlock::Image { .. } => image_count += 1,
+        }
+    }
+    (image_count > 0).then_some(ReencodedImagePromptSig { text, image_count })
+}
+
+fn sig_reencoded_from_turn_blocks(blocks: &[ContentBlock]) -> Option<ReencodedImagePromptSig> {
+    let mut text = String::new();
+    let mut image_count = 0usize;
+    for b in blocks {
+        match b {
+            ContentBlock::Text { text: t } => text.push_str(t),
+            ContentBlock::Image { .. } => image_count += 1,
+            _ => return None,
+        }
+    }
+    (image_count > 0).then_some(ReencodedImagePromptSig { text, image_count })
+}
+
 /// How many USER turns [`apply_in_flight_message_id`]'s walk will compare
 /// before giving up.
 ///
@@ -1427,6 +1467,7 @@ fn apply_in_flight_message_id(
     turns: &mut [MessageTurn],
     pending: &crate::acp::session_state::PendingUserMessage,
     started_at: Option<chrono::DateTime<chrono::Utc>>,
+    agent_type: AgentType,
 ) -> Option<String> {
     let n = turns.len();
     if n == 0 {
@@ -1434,6 +1475,9 @@ fn apply_in_flight_message_id(
     }
     let started_at = started_at?;
     let want = sig_from_user_message_blocks(&pending.blocks);
+    let want_reencoded = agent_reencodes_prompt_images(agent_type)
+        .then(|| sig_reencoded_from_user_message_blocks(&pending.blocks))
+        .flatten();
 
     // Walk back over the turns THIS turn produced and keep the EARLIEST user
     // turn whose content is the pending prompt's.
@@ -1506,8 +1550,10 @@ fn apply_in_flight_message_id(
     // median of 44 and a p90 of 317. Any N small enough to bound the hazard
     // voids the stamp part-way through most ordinary rounds, mid-turn, which is
     // the exact failure this walk exists to remove.
-    let mut target_idx: Option<usize> = None;
-    let mut matched = 0usize;
+    let mut exact_target: Option<usize> = None;
+    let mut exact_matched = 0usize;
+    let mut relaxed_target: Option<usize> = None;
+    let mut relaxed_matched = 0usize;
     let mut user_turns_seen = 0usize;
     let mut gate_fired = false;
     for i in (0..n).rev() {
@@ -1528,10 +1574,20 @@ fn apply_in_flight_message_id(
             return None;
         }
         if sig_from_turn_blocks(&turns[i].blocks).as_ref() == Some(&want) {
-            matched += 1;
-            target_idx = Some(i);
+            exact_matched += 1;
+            exact_target = Some(i);
+        } else if want_reencoded.is_some()
+            && sig_reencoded_from_turn_blocks(&turns[i].blocks) == want_reencoded
+        {
+            relaxed_matched += 1;
+            relaxed_target = Some(i);
         }
     }
+    let (target_idx, matched) = if exact_matched > 0 {
+        (exact_target, exact_matched)
+    } else {
+        (relaxed_target, relaxed_matched)
+    };
     if !gate_fired && matched > 1 {
         return None;
     }
@@ -1675,8 +1731,12 @@ pub async fn get_folder_conversation_with_live_core(
         .pending_user_message_for_conversation(conversation_id)
         .await
     {
-        detail.in_flight_user_turn_id =
-            apply_in_flight_message_id(&mut detail.turns, &pending, started_at);
+        detail.in_flight_user_turn_id = apply_in_flight_message_id(
+            &mut detail.turns,
+            &pending,
+            started_at,
+            detail.summary.agent_type,
+        );
     }
     // A user turn keeps the send id its frame names only when the
     // conversation holds that extension rewrite and its text still matches
@@ -2917,8 +2977,12 @@ mod tests {
             assistant_text_turn("turn-1", "reply", at(-29), true),
             user_text_turn("turn-2", "hello", at(1)),
         ];
-        let stamped =
-            apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "hello"), Some(turn_started()));
+        let stamped = apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "hello"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(stamped.as_deref(), Some("msg-live"), "reports the stamped id");
         assert_eq!(turns[2].id, "msg-live");
         assert_eq!(turns[0].id, "turn-0", "earlier identical-position turn intact");
@@ -2940,8 +3004,12 @@ mod tests {
             user_text_turn("turn-0", "hello", at(1)),
             assistant_text_turn("turn-1", "partial...", at(2), true),
         ];
-        let stamped =
-            apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "hello"), Some(turn_started()));
+        let stamped = apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "hello"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[0].id, "msg-live");
         assert_eq!(turns.len(), 2, "the partial reply is preserved (not dropped)");
@@ -2958,6 +3026,7 @@ mod tests {
             &mut turns,
             &pending_text("msg-live", "something else"),
             Some(turn_started()),
+            AgentType::ClaudeCode,
         );
         assert_eq!(stamped, None, "no match → nothing reported");
         assert_eq!(turns[0].id, "turn-0", "no match → left untouched");
@@ -2975,8 +3044,12 @@ mod tests {
             assistant_text_turn("turn-1", "reply", at(-29), true),
             user_text_turn("turn-2", "hello", at(1)),
         ];
-        let stamped =
-            apply_in_flight_message_id(&mut turns, &pending_text("turn-0", "hello"), Some(turn_started()));
+        let stamped = apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("turn-0", "hello"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(stamped, None, "colliding broadcast id → no stamp");
         assert_eq!(turns[2].id, "turn-2", "the in-flight prompt keeps its parser id");
         assert_eq!(turns[0].id, "turn-0", "the colliding turn is untouched");
@@ -2995,8 +3068,12 @@ mod tests {
             user_text_turn("turn-2", "ok", at(1)),
             assistant_text_turn("turn-3", "b", at(2), false),
         ];
-        let stamped =
-            apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "hello"), Some(turn_started()));
+        let stamped = apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "hello"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(stamped, None, "nothing in the running turn matches");
         assert_eq!(turns[0].id, "turn-0");
         assert_eq!(turns[2].id, "turn-2", "non-matching tail user turn untouched");
@@ -3021,6 +3098,7 @@ mod tests {
             &mut turns,
             &pending_text("msg-live", "continue"),
             Some(turn_started()),
+            AgentType::ClaudeCode,
         );
         assert_eq!(stamped, None, "ambiguous and unprovable → stamp nothing");
         assert_eq!(turns[0].id, "turn-0", "untouched");
@@ -3046,6 +3124,7 @@ mod tests {
             &mut turns,
             &pending_text("msg-live", "run the tests"),
             Some(turn_started()),
+            AgentType::ClaudeCode,
         );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[0].id, "msg-live");
@@ -3071,8 +3150,12 @@ mod tests {
                 false,
             ));
         }
-        let stamped =
-            apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "hello"), Some(turn_started()));
+        let stamped = apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "hello"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[2].id, "msg-live");
     }
@@ -3089,16 +3172,24 @@ mod tests {
         for i in 0..MAX_IN_FLIGHT_WALK_USER_TURNS {
             turns.push(user_text_turn(&format!("u-{i}"), "filler", parsed_at));
         }
-        let stamped =
-            apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "hello"), Some(turn_started()));
+        let stamped = apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "hello"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(stamped, None, "past the cost bound, stamp nothing");
         assert_eq!(turns[0].id, "wanted", "untouched");
 
         // One fewer and the same transcript is inside the bound, so it is the
         // bound that refused above and not some other gate.
         turns.pop();
-        let stamped =
-            apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "hello"), Some(turn_started()));
+        let stamped = apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "hello"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
     }
 
@@ -3119,8 +3210,12 @@ mod tests {
             assistant_text_turn("turn-1", "a", at(2), false),
             assistant_text_turn("turn-2", "b", at(3), false),
         ];
-        let stamped =
-            apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "hello"), Some(turn_started()));
+        let stamped = apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "hello"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[0].id, "msg-live");
     }
@@ -3136,8 +3231,12 @@ mod tests {
             assistant_text_turn("turn-1", "first half", at(2), false),
             user_text_turn("turn-2", "also check the tests", at(3)),
         ];
-        let stamped =
-            apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "hello"), Some(turn_started()));
+        let stamped = apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "hello"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[0].id, "msg-live", "the prompt keeps the stamp");
         assert_eq!(turns[2].id, "turn-2", "the mid-turn message is untouched");
@@ -3167,6 +3266,7 @@ mod tests {
             &mut turns,
             &pending_text("msg-live", "continue"),
             Some(turn_started()),
+            AgentType::ClaudeCode,
         );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[2].id, "msg-live", "the earliest copy is the prompt");
@@ -3204,19 +3304,375 @@ mod tests {
         };
 
         let mut turns = vec![image_turn("turn-0", "AAAA")];
-        apply_in_flight_message_id(&mut turns, &pending_image("msg-live", "AAAA"), Some(turn_started()));
+        apply_in_flight_message_id(
+            &mut turns,
+            &pending_image("msg-live", "AAAA"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(turns[0].id, "msg-live", "uri difference is ignored, data matches");
 
         let mut turns = vec![image_turn("turn-0", "AAAA")];
-        apply_in_flight_message_id(&mut turns, &pending_image("msg-live", "BBBB"), Some(turn_started()));
+        apply_in_flight_message_id(
+            &mut turns,
+            &pending_image("msg-live", "BBBB"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(turns[0].id, "turn-0", "different image bytes → no stamp");
+    }
+
+    #[test]
+    fn antigravity_stamps_reencoded_image_prompt_with_text_and_partial_reply() {
+        let persisted_user = MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
+            id: "agy-0-user".into(),
+            role: TurnRole::User,
+            blocks: vec![
+                ContentBlock::Text {
+                    text: "look at these".into(),
+                },
+                ContentBlock::Image {
+                    data: "JPEG_1".into(),
+                    mime_type: "image/jpeg".into(),
+                    uri: None,
+                },
+                ContentBlock::Image {
+                    data: "JPEG_2".into(),
+                    mime_type: "image/jpeg".into(),
+                    uri: None,
+                },
+                ContentBlock::Image {
+                    data: "JPEG_3".into(),
+                    mime_type: "image/jpeg".into(),
+                    uri: None,
+                },
+            ],
+            timestamp: at(1),
+            usage: None,
+            duration_ms: None,
+            model: None,
+            completed_at: None,
+            agent_message_id: None,
+        };
+        let pending = crate::acp::session_state::PendingUserMessage {
+            message_id: "msg-live".into(),
+            blocks: vec![
+                crate::acp::types::UserMessageBlock::Text {
+                    text: "look at these".into(),
+                },
+                crate::acp::types::UserMessageBlock::Image {
+                    data: "PNG_1".into(),
+                    mime_type: "image/png".into(),
+                },
+                crate::acp::types::UserMessageBlock::Image {
+                    data: "PNG_2".into(),
+                    mime_type: "image/png".into(),
+                },
+                crate::acp::types::UserMessageBlock::Image {
+                    data: "PNG_3".into(),
+                    mime_type: "image/png".into(),
+                },
+            ],
+        };
+        let mut turns = vec![
+            persisted_user,
+            assistant_text_turn("agy-0", "partial...", at(2), false),
+        ];
+        let stamped = apply_in_flight_message_id(
+            &mut turns,
+            &pending,
+            Some(turn_started()),
+            AgentType::Antigravity,
+        );
+        assert_eq!(stamped.as_deref(), Some("msg-live"));
+        assert_eq!(turns[0].id, "msg-live");
+        assert_eq!(turns[1].id, "agy-0");
+    }
+
+    #[test]
+    fn antigravity_stamps_reencoded_image_only_prompt() {
+        let persisted_user = MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
+            id: "agy-0-user".into(),
+            role: TurnRole::User,
+            blocks: vec![
+                ContentBlock::Image {
+                    data: "JPEG_1".into(),
+                    mime_type: "image/jpeg".into(),
+                    uri: None,
+                },
+                ContentBlock::Image {
+                    data: "JPEG_2".into(),
+                    mime_type: "image/jpeg".into(),
+                    uri: None,
+                },
+            ],
+            timestamp: at(1),
+            usage: None,
+            duration_ms: None,
+            model: None,
+            completed_at: None,
+            agent_message_id: None,
+        };
+        let pending = crate::acp::session_state::PendingUserMessage {
+            message_id: "msg-live".into(),
+            blocks: vec![
+                crate::acp::types::UserMessageBlock::Image {
+                    data: "PNG_1".into(),
+                    mime_type: "image/png".into(),
+                },
+                crate::acp::types::UserMessageBlock::Image {
+                    data: "PNG_2".into(),
+                    mime_type: "image/png".into(),
+                },
+            ],
+        };
+        let mut turns = vec![persisted_user];
+        let stamped = apply_in_flight_message_id(
+            &mut turns,
+            &pending,
+            Some(turn_started()),
+            AgentType::Antigravity,
+        );
+        assert_eq!(stamped.as_deref(), Some("msg-live"));
+        assert_eq!(turns[0].id, "msg-live");
+    }
+
+    #[test]
+    fn antigravity_does_not_stamp_when_image_count_or_text_differs() {
+        let pending = crate::acp::session_state::PendingUserMessage {
+            message_id: "msg-live".into(),
+            blocks: vec![
+                crate::acp::types::UserMessageBlock::Text {
+                    text: "look".into(),
+                },
+                crate::acp::types::UserMessageBlock::Image {
+                    data: "PNG_1".into(),
+                    mime_type: "image/png".into(),
+                },
+                crate::acp::types::UserMessageBlock::Image {
+                    data: "PNG_2".into(),
+                    mime_type: "image/png".into(),
+                },
+            ],
+        };
+        let mut wrong_count = vec![MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
+            id: "agy-0-user".into(),
+            role: TurnRole::User,
+            blocks: vec![
+                ContentBlock::Text {
+                    text: "look".into(),
+                },
+                ContentBlock::Image {
+                    data: "JPEG_1".into(),
+                    mime_type: "image/jpeg".into(),
+                    uri: None,
+                },
+            ],
+            timestamp: at(1),
+            usage: None,
+            duration_ms: None,
+            model: None,
+            completed_at: None,
+            agent_message_id: None,
+        }];
+        assert_eq!(
+            apply_in_flight_message_id(
+                &mut wrong_count,
+                &pending,
+                Some(turn_started()),
+                AgentType::Antigravity,
+            ),
+            None
+        );
+
+        let mut wrong_text = vec![MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
+            id: "agy-0-user".into(),
+            role: TurnRole::User,
+            blocks: vec![
+                ContentBlock::Text {
+                    text: "different".into(),
+                },
+                ContentBlock::Image {
+                    data: "JPEG_1".into(),
+                    mime_type: "image/jpeg".into(),
+                    uri: None,
+                },
+                ContentBlock::Image {
+                    data: "JPEG_2".into(),
+                    mime_type: "image/jpeg".into(),
+                    uri: None,
+                },
+            ],
+            timestamp: at(1),
+            usage: None,
+            duration_ms: None,
+            model: None,
+            completed_at: None,
+            agent_message_id: None,
+        }];
+        assert_eq!(
+            apply_in_flight_message_id(
+                &mut wrong_text,
+                &pending,
+                Some(turn_started()),
+                AgentType::Antigravity,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn antigravity_respects_recency_gate_and_ambiguity_for_reencoded_images() {
+        let img_user = |id: &str, text: &str, img: &str, ts| MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
+            id: id.into(),
+            role: TurnRole::User,
+            blocks: vec![
+                ContentBlock::Text { text: text.into() },
+                ContentBlock::Image {
+                    data: img.into(),
+                    mime_type: "image/jpeg".into(),
+                    uri: None,
+                },
+            ],
+            timestamp: ts,
+            usage: None,
+            duration_ms: None,
+            model: None,
+            completed_at: None,
+            agent_message_id: None,
+        };
+        let pending = crate::acp::session_state::PendingUserMessage {
+            message_id: "msg-live".into(),
+            blocks: vec![
+                crate::acp::types::UserMessageBlock::Text {
+                    text: "check this".into(),
+                },
+                crate::acp::types::UserMessageBlock::Image {
+                    data: "PNG_RAW".into(),
+                    mime_type: "image/png".into(),
+                },
+            ],
+        };
+
+        // 1. Prior identical-caption image round strictly before started_at → untouched.
+        let mut prior = vec![
+            img_user("agy-0-user", "check this", "OLD_JPEG", at(-30)),
+            assistant_text_turn("agy-0", "done", at(-20), true),
+        ];
+        assert_eq!(
+            apply_in_flight_message_id(
+                &mut prior,
+                &pending,
+                Some(turn_started()),
+                AgentType::Antigravity,
+            ),
+            None
+        );
+        assert_eq!(prior[0].id, "agy-0-user");
+
+        // 2. Two matching rounds with no timestamp proving where this turn started → refuse.
+        let mut ambiguous = vec![
+            img_user("agy-0-user", "check this", "JPEG_A", at(1)),
+            assistant_text_turn("agy-0", "done", at(2), true),
+            img_user("agy-2-user", "check this", "JPEG_B", at(3)),
+        ];
+        assert_eq!(
+            apply_in_flight_message_id(
+                &mut ambiguous,
+                &pending,
+                Some(turn_started()),
+                AgentType::Antigravity,
+            ),
+            None
+        );
+
+        // 3. With gate_fired, mid-turn image steer with same caption stamps earliest prompt.
+        let mut steered = vec![
+            img_user("agy-0-user", "old", "OLD_JPEG", at(-30)),
+            assistant_text_turn("agy-0", "old reply", at(-20), true),
+            img_user("agy-2-user", "check this", "JPEG_PROMPT", at(1)),
+            assistant_text_turn("agy-1", "first half", at(2), false),
+            img_user("agy-4-user", "check this", "JPEG_STEER", at(3)),
+        ];
+        assert_eq!(
+            apply_in_flight_message_id(
+                &mut steered,
+                &pending,
+                Some(turn_started()),
+                AgentType::Antigravity,
+            )
+            .as_deref(),
+            Some("msg-live")
+        );
+        assert_eq!(steered[2].id, "msg-live");
+        assert_eq!(steered[4].id, "agy-4-user");
+    }
+
+    #[test]
+    fn non_antigravity_still_requires_exact_image_bytes() {
+        let pending = crate::acp::session_state::PendingUserMessage {
+            message_id: "msg-live".into(),
+            blocks: vec![
+                crate::acp::types::UserMessageBlock::Text {
+                    text: "look".into(),
+                },
+                crate::acp::types::UserMessageBlock::Image {
+                    data: "PNG_RAW".into(),
+                    mime_type: "image/png".into(),
+                },
+            ],
+        };
+        for agent in [AgentType::ClaudeCode, AgentType::OpenCode] {
+            let mut turns = vec![MessageTurn {
+                send_id: None,
+                extension_appended: Vec::new(),
+                id: "turn-0".into(),
+                role: TurnRole::User,
+                blocks: vec![
+                    ContentBlock::Text {
+                        text: "look".into(),
+                    },
+                    ContentBlock::Image {
+                        data: "JPEG_REENCODED".into(),
+                        mime_type: "image/jpeg".into(),
+                        uri: None,
+                    },
+                ],
+                timestamp: at(1),
+                usage: None,
+                duration_ms: None,
+                model: None,
+                completed_at: None,
+                agent_message_id: None,
+            }];
+            assert_eq!(
+                apply_in_flight_message_id(&mut turns, &pending, Some(turn_started()), agent),
+                None,
+                "{agent:?} must still require exact image bytes"
+            );
+            assert_eq!(turns[0].id, "turn-0");
+        }
     }
 
     #[test]
     fn empty_turns_is_a_noop() {
         let mut turns: Vec<MessageTurn> = vec![];
-        let stamped =
-            apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "hello"), Some(turn_started()));
+        let stamped = apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "hello"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(stamped, None);
         assert!(turns.is_empty());
     }
@@ -3234,7 +3690,12 @@ mod tests {
             user_text_turn("turn-0", "continue", at(-60)),
             assistant_text_turn("turn-1", "done", at(-58), true),
         ];
-        apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "continue"), Some(turn_started()));
+        apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "continue"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(turns[0].id, "turn-0", "older identical prompt → untouched");
     }
 
@@ -3243,7 +3704,12 @@ mod tests {
         // Without a turn-start reference the recency gate can't run, so nothing
         // is stamped (keep-visible default).
         let mut turns = vec![user_text_turn("turn-0", "hello", at(1))];
-        apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "hello"), None);
+        apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "hello"),
+            None,
+            AgentType::ClaudeCode,
+        );
         assert_eq!(turns[0].id, "turn-0");
     }
 
@@ -3253,7 +3719,12 @@ mod tests {
         // backend broadcasts `UserMessage` before issuing the agent request), so
         // a turn exactly at the start qualifies — the boundary is inclusive.
         let mut turns = vec![user_text_turn("turn-0", "hello", at(0))];
-        apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "hello"), Some(turn_started()));
+        apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "hello"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(turns[0].id, "msg-live", "persisted exactly at the start is in-flight");
     }
 
@@ -3262,7 +3733,12 @@ mod tests {
         // Strict gate, no backward tolerance: a turn even one second before the
         // start belongs to an earlier turn, never the in-flight prompt.
         let mut turns = vec![user_text_turn("turn-0", "hello", at(-1))];
-        apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "hello"), Some(turn_started()));
+        apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "hello"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(turns[0].id, "turn-0", "one second before the start is not in-flight");
     }
 
@@ -3279,8 +3755,12 @@ mod tests {
             user_text_turn("turn-0", "continue", at(-1)),
             assistant_text_turn("turn-1", "done", at(0), true),
         ];
-        let stamped =
-            apply_in_flight_message_id(&mut turns, &pending_text("msg-live", "continue"), Some(turn_started()));
+        let stamped = apply_in_flight_message_id(
+            &mut turns,
+            &pending_text("msg-live", "continue"),
+            Some(turn_started()),
+            AgentType::ClaudeCode,
+        );
         assert_eq!(stamped, None, "fast prior identical prompt → nothing reported");
         assert_eq!(turns[0].id, "turn-0", "fast prior identical prompt → untouched");
         assert_eq!(turns.len(), 2, "the prior completed reply is preserved");

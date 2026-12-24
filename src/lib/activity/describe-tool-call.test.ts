@@ -318,6 +318,39 @@ describe("describeToolCall: commands", () => {
     expect(tool.exit).toEqual({ code: 1, signal: null })
   })
 
+  it("reads Antigravity live codeg.exitCode meta while keeping grep no-match a success", () => {
+    const failed = describeToolCall(
+      call(
+        "bash",
+        { command_line: "rg -n 'foo' src" },
+        {
+          state: "output-available",
+          output: JSON.stringify({
+            output: "rg : The term 'rg' is not recognized",
+            exit_code: 1,
+          }),
+          meta: { "codeg.exitCode": 1 },
+        }
+      )
+    )
+    expect(failed.status).toBe("failed")
+    expect(failed.exit).toEqual({ code: 1, signal: null })
+
+    const noMatch = describeToolCall(
+      call(
+        "bash",
+        { command_line: "git grep -n 'nothing-here' src" },
+        {
+          state: "output-available",
+          output: JSON.stringify({ output: "", exit_code: 1 }),
+          meta: { "codeg.exitCode": 1 },
+        }
+      )
+    )
+    expect(noMatch.status).toBe("succeeded")
+    expect(noMatch.exit).toEqual({ code: 1, signal: null })
+  })
+
   // 2.2.7 ends a command a signal killed with `Exit code: 143 (SIGTERM)` and
   // records no `exit` field for it (packages/core/src/shell/result.ts).
   it("reads OpenCode 2.2.7's signal notice as the command's failure", () => {

@@ -16,6 +16,7 @@ import { normalizePromptTextAndResources } from "@/lib/prompt-draft"
 import type {
   AgentExecutionStats,
   AgentTranscriptEntry,
+  AgentType,
   ContentBlock,
   ConversationTurnsPage,
   DbConversationDetail,
@@ -917,16 +918,19 @@ function recaptureTailBatchStart(
       // for future reloads.
       anchorRel = Math.min(anchorRel, scanFrom)
     } else {
+      const agentType = detail.summary.agent_type
       const survivingPromptKeys = new Set(
         [...session.localTurns, ...session.optimisticTurns]
           .filter((t) => t.role === "user")
-          .map((t) => canonicalPromptMatchKey(t))
+          .map((t) => canonicalPromptMatchKey(t, agentType))
       )
       if (survivingPromptKeys.size > 0) {
         for (let i = scanFrom; i < anchorRel; i++) {
           if (
             turns[i].role === "user" &&
-            survivingPromptKeys.has(canonicalPromptMatchKey(turns[i]))
+            survivingPromptKeys.has(
+              canonicalPromptMatchKey(turns[i], agentType)
+            )
           ) {
             anchorRel = i
             break
@@ -2696,6 +2700,50 @@ function userTurnContentKey(turn: MessageTurn): string {
   )
 }
 
+function agentReencodesPromptImages(
+  agentType: AgentType | null | undefined
+): boolean {
+  return agentType === "antigravity"
+}
+
+function reencodedImagePromptKey(turn: MessageTurn): string | null {
+  const textBlocks: string[] = []
+  let imageCount = 0
+  for (const b of turn.blocks) {
+    if (b.type === "text") {
+      textBlocks.push(b.text)
+    } else if (b.type === "image") {
+      imageCount += 1
+    } else {
+      return null
+    }
+  }
+  if (imageCount === 0) return null
+  const projected =
+    turn.wire_prompt_text != null
+      ? {
+          text: turn.wire_prompt_text,
+          resources: turn.wire_prompt_resources ?? [],
+        }
+      : normalizePromptTextAndResources(textBlocks)
+  return JSON.stringify({
+    t: projected.text,
+    r: projected.resources,
+    ic: imageCount,
+  })
+}
+
+function userTurnsMatchForAgent(
+  a: MessageTurn,
+  b: MessageTurn,
+  agentType: AgentType | null | undefined
+): boolean {
+  if (userTurnContentKey(a) === userTurnContentKey(b)) return true
+  if (!agentReencodesPromptImages(agentType)) return false
+  const keyA = reencodedImagePromptKey(a)
+  return keyA !== null && keyA === reencodedImagePromptKey(b)
+}
+
 /**
  * Canonical prompt signature for matching local user rounds against persisted
  * rounds during background-reload retirement and tail re-anchoring.
@@ -2710,7 +2758,10 @@ function userTurnContentKey(turn: MessageTurn): string {
  * image-only sends or synthetic `codeg://embedded/...` links) and embedded
  * text resources match the parser's `<context ref="...">` projection.
  */
-function canonicalPromptMatchKey(turn: MessageTurn): string {
+function canonicalPromptMatchKey(
+  turn: MessageTurn,
+  agentType?: AgentType | null
+): string {
   const projected =
     turn.wire_prompt_text != null
       ? {
@@ -2733,6 +2784,14 @@ function canonicalPromptMatchKey(turn: MessageTurn): string {
         other.push(b)
         break
     }
+  }
+  if (agentReencodesPromptImages(agentType) && images.length > 0) {
+    return JSON.stringify({
+      t: projected.text,
+      r: projected.resources,
+      ic: images.length,
+      o: other,
+    })
   }
   return JSON.stringify({
     t: projected.text,
@@ -3994,7 +4053,11 @@ function reducer(
       const lastPersisted = persistedTurns?.[persistedTurns.length - 1]
       if (
         lastPersisted?.role === "user" &&
-        userTurnContentKey(lastPersisted) === userTurnContentKey(action.turn)
+        userTurnsMatchForAgent(
+          lastPersisted,
+          action.turn,
+          current.detail?.summary.agent_type
+        )
       ) {
         return captureMarked(withPromptMarks(current, id, marks))
       }
@@ -4739,7 +4802,11 @@ function holdsUnseenTurnReply(
   }
   for (let i = end - 1; i >= 0; i--) {
     if (turns[i].role !== "user") continue
-    return userTurnContentKey(turns[i]) === userTurnContentKey(endedPrompt)
+    return userTurnsMatchForAgent(
+      turns[i],
+      endedPrompt,
+      detail.summary.agent_type
+    )
   }
   return false
 }
@@ -5022,7 +5089,8 @@ function matchCoveredLocalRounds(
   end: number,
   localTurns: MessageTurn[],
   extraAmbiguousPrompts: readonly MessageTurn[] = [],
-  hasStampedInFlightAfter = false
+  hasStampedInFlightAfter = false,
+  agentType: AgentType | null = null
 ): {
   retired: string[]
   afterLastMatchedPos: number
@@ -5040,7 +5108,7 @@ function matchCoveredLocalRounds(
     return {
       pos,
       nextPos,
-      key: canonicalPromptMatchKey(turns[pos]),
+      key: canonicalPromptMatchKey(turns[pos], agentType),
       hasReply: nextPos > pos + 1,
       replyTurns: turns.slice(pos + 1, nextPos),
     }
@@ -5057,7 +5125,7 @@ function matchCoveredLocalRounds(
         : localTurns.length
     return {
       pos,
-      key: canonicalPromptMatchKey(localTurns[pos]),
+      key: canonicalPromptMatchKey(localTurns[pos], agentType),
       hasReply: nextPos > pos + 1,
       ids: localTurns.slice(pos, nextPos).map((t) => t.id),
       replyTurns: localTurns.slice(pos + 1, nextPos),
@@ -5075,7 +5143,7 @@ function matchCoveredLocalRounds(
   }
   const extraPromptKeys = new Set<string>()
   for (const prompt of extraAmbiguousPrompts) {
-    const key = canonicalPromptMatchKey(prompt)
+    const key = canonicalPromptMatchKey(prompt, agentType)
     extraPromptKeys.add(key)
     localKeyCounts.set(key, (localKeyCounts.get(key) ?? 0) + 1)
     const tk0 = typedKey(key, false)
@@ -6024,7 +6092,11 @@ function collectSteeredPersistedCopyIds(
   // Read from the blocks rather than from the built turns: a block with no
   // readable stamp shows under the turn's start time, and treating THAT as the
   // bound would put this round's own prompt in range.
+  const allowReencoded = agentReencodesPromptImages(
+    session.detail?.summary.agent_type
+  )
   let steeredAt: Map<string, number> | null = null
+  let steeredReencodedAt: Map<string, number> | null = null
   let earliestSteerAt = Number.POSITIVE_INFINITY
   for (const block of session.liveMessage?.content ?? []) {
     if (block.type !== "steering") continue
@@ -6034,6 +6106,23 @@ function collectSteeredPersistedCopyIds(
     steeredAt ??= new Map<string, number>()
     const known = steeredAt.get(key)
     if (known === undefined || at < known) steeredAt.set(key, at)
+    if (allowReencoded) {
+      const reKey = reencodedImagePromptKey({
+        id: "",
+        role: "user",
+        blocks: block.blocks?.length
+          ? block.blocks
+          : [{ type: "text", text: block.text }],
+        timestamp: "",
+      })
+      if (reKey !== null) {
+        steeredReencodedAt ??= new Map<string, number>()
+        const knownRe = steeredReencodedAt.get(reKey)
+        if (knownRe === undefined || at < knownRe) {
+          steeredReencodedAt.set(reKey, at)
+        }
+      }
+    }
     if (at < earliestSteerAt) earliestSteerAt = at
   }
   if (!steeredAt) return null
@@ -6047,7 +6136,11 @@ function collectSteeredPersistedCopyIds(
     // full image data, and this runs whenever the prefix is rebuilt).
     const at = Date.parse(turn.timestamp)
     if (!Number.isFinite(at) || at < earliestSteerAt) continue
-    const steered = steeredAt.get(userTurnContentKey(turn))
+    let steered = steeredAt.get(userTurnContentKey(turn))
+    if (steered === undefined && steeredReencodedAt) {
+      const reKey = reencodedImagePromptKey(turn)
+      if (reKey !== null) steered = steeredReencodedAt.get(reKey)
+    }
     if (steered === undefined || at < steered) continue
     ids ??= new Set<string>()
     ids.add(turn.id)
@@ -6443,7 +6536,8 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
                     end,
                     latestLocal,
                     unstampedOptimistic,
-                    inFlightId !== null && end > start
+                    inFlightId !== null && end > start,
+                    detail.summary.agent_type
                   )
                 : null
             const retiredIds = matched?.retired ?? []
