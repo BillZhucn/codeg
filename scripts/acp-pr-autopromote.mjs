@@ -4,20 +4,28 @@ import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 import {
+  ACP_BUMP_AGENT_ALLOWED_FILES as AGENT_ALLOWED_FILES,
+  ACP_BUMP_BRANCH_RE,
   FORK_BASE_BRANCH,
   FORK_FULL_REPO,
   GITHUB_ACTIONS_BOT_EMAIL_RE,
   NOREPLY_EMAIL_RE,
   ghPaginateArray,
+  parseAcpBumpBranch,
   parsePrNumber,
   pollPrSnapshot,
   runGhCapture,
   runGhJson,
+  validateAcpBumpFiles,
 } from "./fork-pr-workflow.mjs"
 import { CliError } from "./with-fork-gh.mjs"
 
-export const ACP_BUMP_BRANCH_RE =
-  /^fork\/feat-acp-bump-(antigravity|codex|claude)-(\d+)\.(\d+)\.(\d+)$/
+export {
+  ACP_BUMP_BRANCH_RE,
+  AGENT_ALLOWED_FILES,
+  parseAcpBumpBranch,
+  validateAcpBumpFiles,
+}
 
 export const ALLOWED_PR_AUTHORS = new Set([
   "billzhucn",
@@ -25,82 +33,12 @@ export const ALLOWED_PR_AUTHORS = new Set([
   "app/github-actions",
 ])
 
-const REGISTRY_FILE = "src-tauri/crates/codeg-core/src/acp/registry.rs"
-
-export const AGENT_ALLOWED_FILES = {
-  antigravity: [
-    REGISTRY_FILE,
-    "src-tauri/crates/codeg-acp/src/acp/latest_release.rs",
-  ],
-  codex: [REGISTRY_FILE, "src-tauri/crates/codeg-acp/src/acp/preflight.rs"],
-  claude: [REGISTRY_FILE, "src-tauri/crates/codeg-acp/src/acp/preflight.rs"],
-}
-
 function defaultExecCapture(bin, args, opts) {
   return execFileSync(bin, args, {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     ...opts,
   })
-}
-
-export function parseAcpBumpBranch(headRef) {
-  if (typeof headRef !== "string") return null
-  const match = headRef.match(ACP_BUMP_BRANCH_RE)
-  if (!match) return null
-  return {
-    agent: match[1],
-    version: `${match[2]}.${match[3]}.${match[4]}`,
-  }
-}
-
-export function validateAcpBumpFiles(agent, files) {
-  const allowed = AGENT_ALLOWED_FILES[agent]
-  if (!allowed) {
-    return { ok: false, reason: `Unknown ACP agent '${String(agent)}'.` }
-  }
-  if (!Array.isArray(files) || files.length === 0) {
-    return { ok: false, reason: "PR has no changed files." }
-  }
-  if (files.length > allowed.length) {
-    return {
-      ok: false,
-      reason: `PR changes ${files.length} files, exceeding allowlist limit (${allowed.length}) for ${agent}.`,
-    }
-  }
-  const seen = new Set()
-  const names = []
-  for (const file of files) {
-    const filename = typeof file?.filename === "string" ? file.filename : ""
-    const status = typeof file?.status === "string" ? file.status : ""
-    if (status !== "modified") {
-      return {
-        ok: false,
-        reason: `File '${filename || "unknown"}' has disallowed status '${status || "unknown"}' (only 'modified' allowed).`,
-      }
-    }
-    if (!allowed.includes(filename)) {
-      return {
-        ok: false,
-        reason: `File '${filename}' is not allowed for ${agent} bump PR.`,
-      }
-    }
-    if (seen.has(filename)) {
-      return {
-        ok: false,
-        reason: `Duplicate file entry '${filename}' in PR diff.`,
-      }
-    }
-    seen.add(filename)
-    names.push(filename)
-  }
-  if (!seen.has(REGISTRY_FILE)) {
-    return {
-      ok: false,
-      reason: `PR diff must modify '${REGISTRY_FILE}'.`,
-    }
-  }
-  return { ok: true, files: names }
 }
 
 export function validateAcpBumpCommits(commits) {
@@ -212,7 +150,11 @@ export function evaluateAcpAutoPromote({
       version: parsedBranch.version,
     })
   }
-  if (!gate?.codexClean) {
+  const reviewOk =
+    typeof gate?.codexSatisfied === "boolean"
+      ? gate.codexSatisfied
+      : Boolean(gate?.codexClean)
+  if (!reviewOk) {
     return makeSkip(
       "codex_not_clean",
       "Codex review is not completed cleanly on current head commit.",
@@ -246,11 +188,19 @@ export function evaluateAcpAutoPromote({
       { agent: parsedBranch.agent, version: parsedBranch.version }
     )
   }
+  const reason =
+    gate?.codexSatisfactionReason === "exempt"
+      ? "acp_exempt_ready_for_ci"
+      : "codex_clean_ready_for_ci"
+  const detail =
+    reason === "acp_exempt_ready_for_ci"
+      ? `Verified ${parsedBranch.agent} ${parsedBranch.version} Draft PR is exempt from Codex review and ready to trigger Fork CI.`
+      : `Verified ${parsedBranch.agent} ${parsedBranch.version} Draft PR is Codex-clean and ready to trigger Fork CI.`
   return {
     eligible: true,
     action: "promote",
-    reason: "codex_clean_ready_for_ci",
-    detail: `Verified ${parsedBranch.agent} ${parsedBranch.version} Draft PR is Codex-clean and ready to trigger Fork CI.`,
+    reason,
+    detail,
     blockers: [],
     agent: parsedBranch.agent,
     version: parsedBranch.version,
@@ -402,10 +352,12 @@ function inspectSinglePr(
   }
 
   const { snapshot, report } = pollPrSnapshot(prNumber, readCtx)
-  const files = ghPaginateArray(
-    `repos/${FORK_FULL_REPO}/pulls/${prNumber}/files`,
-    readCtx
-  )
+  const files = Array.isArray(snapshot.files)
+    ? snapshot.files
+    : ghPaginateArray(
+        `repos/${FORK_FULL_REPO}/pulls/${prNumber}/files`,
+        readCtx
+      )
   const commits = ghPaginateArray(
     `repos/${FORK_FULL_REPO}/pulls/${prNumber}/commits`,
     readCtx

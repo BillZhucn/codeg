@@ -21,10 +21,253 @@ export const REQUIRED_CHECKS = [
   "Rust checks (Linux)",
 ]
 export const CODEX_BOT_LOGIN = "chatgpt-codex-connector[bot]"
+export const CODEX_BOT_GRAPHQL_LOGIN = "chatgpt-codex-connector"
+export const DEFAULT_MAX_CODEX_ROUNDS = 2
+export const SMALL_UI_MAX_PROD_FILES = 2
+export const SMALL_UI_MAX_PROD_LINES = 100
+export const ACP_BUMP_BRANCH_RE =
+  /^fork\/feat-acp-bump-(antigravity|codex|claude)-(\d+)\.(\d+)\.(\d+)$/
+export const ACP_BUMP_REGISTRY_FILE =
+  "src-tauri/crates/codeg-core/src/acp/registry.rs"
+export const ACP_BUMP_AGENT_ALLOWED_FILES = {
+  antigravity: [
+    ACP_BUMP_REGISTRY_FILE,
+    "src-tauri/crates/codeg-acp/src/acp/latest_release.rs",
+  ],
+  codex: [
+    ACP_BUMP_REGISTRY_FILE,
+    "src-tauri/crates/codeg-acp/src/acp/preflight.rs",
+  ],
+  claude: [
+    ACP_BUMP_REGISTRY_FILE,
+    "src-tauri/crates/codeg-acp/src/acp/preflight.rs",
+  ],
+}
+const RELEASE_ALLOWED_FILES = new Set([
+  "package.json",
+  "src-tauri/tauri.conf.json",
+  "src-tauri/Cargo.toml",
+  "src-tauri/Cargo.lock",
+  "FORK_CHANGELOG.md",
+])
+const HIGH_RISK_FRONTEND_PREFIXES = [
+  "src/stores/",
+  "src/contexts/",
+  "src/lib/transport/",
+  "src/lib/api.ts",
+  "src/lib/browser/",
+  "src/lib/delegation-card.ts",
+  "src/lib/conversation-unchecked-attendance.ts",
+  "src/components/conversations/conversation-detail-panel.tsx",
+  "src/components/files/doc-guest",
+  "src/hooks/use-message-queue.ts",
+  "src/hooks/use-connection",
+]
 export const NOREPLY_EMAIL_RE =
   /^(?:\d+\+)?billzhucn@users\.noreply\.github\.com$/i
 export const GITHUB_ACTIONS_BOT_EMAIL_RE =
   /^41898282\+github-actions\[bot\]@users\.noreply\.github\.com$/i
+
+export function isCodexBotLogin(login) {
+  return login === CODEX_BOT_LOGIN || login === CODEX_BOT_GRAPHQL_LOGIN
+}
+
+export function parseAcpBumpBranch(headRef) {
+  if (typeof headRef !== "string") return null
+  const match = headRef.match(ACP_BUMP_BRANCH_RE)
+  if (!match) return null
+  return {
+    agent: match[1],
+    version: `${match[2]}.${match[3]}.${match[4]}`,
+  }
+}
+
+export function validateAcpBumpFiles(agent, files) {
+  const allowed = ACP_BUMP_AGENT_ALLOWED_FILES[agent]
+  if (!allowed) {
+    return { ok: false, reason: `Unknown ACP agent '${String(agent)}'.` }
+  }
+  if (!Array.isArray(files) || files.length === 0) {
+    return { ok: false, reason: "PR has no changed files." }
+  }
+  if (files.length > allowed.length) {
+    return {
+      ok: false,
+      reason: `PR changes ${files.length} files, exceeding allowlist limit (${allowed.length}) for ${agent}.`,
+    }
+  }
+  const seen = new Set()
+  const names = []
+  for (const file of files) {
+    const filename = typeof file?.filename === "string" ? file.filename : ""
+    const status = typeof file?.status === "string" ? file.status : ""
+    if (status !== "modified") {
+      return {
+        ok: false,
+        reason: `File '${filename || "unknown"}' has disallowed status '${status || "unknown"}' (only 'modified' allowed).`,
+      }
+    }
+    if (!allowed.includes(filename)) {
+      return {
+        ok: false,
+        reason: `File '${filename}' is not allowed for ${agent} bump PR.`,
+      }
+    }
+    if (seen.has(filename)) {
+      return {
+        ok: false,
+        reason: `Duplicate file entry '${filename}' in PR diff.`,
+      }
+    }
+    seen.add(filename)
+    names.push(filename)
+  }
+  if (!seen.has(ACP_BUMP_REGISTRY_FILE)) {
+    return {
+      ok: false,
+      reason: `PR diff must modify '${ACP_BUMP_REGISTRY_FILE}'.`,
+    }
+  }
+  return { ok: true, files: names }
+}
+
+function isPureDocFile(p) {
+  return (
+    !p.startsWith("src-tauri/genui/") &&
+    (p.startsWith("docs/") ||
+      p.startsWith(".docs/") ||
+      p === ".github/pull_request_template.md" ||
+      p.endsWith(".md"))
+  )
+}
+
+function isLowRiskSupportFile(p) {
+  return (
+    isPureDocFile(p) ||
+    /^src\/.*\.(?:test|spec)\.[jt]sx?$/i.test(p) ||
+    /^src\/.*\/__tests__\//.test(p) ||
+    /^src\/i18n\/messages\/[^/]+\.json$/.test(p) ||
+    /^src\/.*\.css$/i.test(p)
+  )
+}
+
+function isHighRiskFrontendPath(p) {
+  return HIGH_RISK_FRONTEND_PREFIXES.some((prefix) => p.startsWith(prefix))
+}
+
+function checkFilePaths(file, pred) {
+  const filename =
+    typeof file?.filename === "string" ? file.filename.replace(/\\/g, "/") : ""
+  if (!filename) return false
+  const prev =
+    typeof file?.previous_filename === "string"
+      ? file.previous_filename.replace(/\\/g, "/")
+      : ""
+  return pred(filename) && (!prev || pred(prev))
+}
+
+export function classifyPrReviewPolicy(pr, files) {
+  const standard = {
+    tier: "standard",
+    codexRequired: true,
+    maxCodexRounds: DEFAULT_MAX_CODEX_ROUNDS,
+    reason: "default_standard",
+  }
+  if (!Array.isArray(files) || files.length === 0) {
+    return standard
+  }
+  for (const file of files) {
+    const filename =
+      typeof file?.filename === "string"
+        ? file.filename.replace(/\\/g, "/")
+        : ""
+    if (!filename) {
+      return standard
+    }
+  }
+
+  const headRef = typeof pr?.head?.ref === "string" ? pr.head.ref : ""
+  const title = typeof pr?.title === "string" ? pr.title : ""
+
+  const parsedAcp = parseAcpBumpBranch(headRef)
+  if (parsedAcp && validateAcpBumpFiles(parsedAcp.agent, files).ok) {
+    return {
+      tier: "exempt",
+      codexRequired: false,
+      maxCodexRounds: 0,
+      reason: "acp_bump",
+    }
+  }
+
+  const isReleasePr =
+    /^fork\/(?:feat-)?release-/.test(headRef) ||
+    /^chore\(release\):/i.test(title)
+  if (
+    isReleasePr &&
+    files.every((f) =>
+      checkFilePaths(f, (p) => RELEASE_ALLOWED_FILES.has(p) || isPureDocFile(p))
+    )
+  ) {
+    return {
+      tier: "exempt",
+      codexRequired: false,
+      maxCodexRounds: 0,
+      reason: "release_prep",
+    }
+  }
+
+  if (files.every((f) => checkFilePaths(f, isPureDocFile))) {
+    return {
+      tier: "exempt",
+      codexRequired: false,
+      maxCodexRounds: 0,
+      reason: "docs_only",
+    }
+  }
+
+  if (files.every((f) => checkFilePaths(f, isLowRiskSupportFile))) {
+    return {
+      tier: "exempt",
+      codexRequired: false,
+      maxCodexRounds: 0,
+      reason: "tests_or_i18n_only",
+    }
+  }
+
+  const prodFiles = files.filter(
+    (f) => !checkFilePaths(f, isLowRiskSupportFile)
+  )
+  const prodEligible = prodFiles.every(
+    (f) =>
+      checkFilePaths(
+        f,
+        (p) => p.startsWith("src/") && !isHighRiskFrontendPath(p)
+      ) &&
+      typeof f?.additions === "number" &&
+      typeof f?.deletions === "number"
+  )
+  if (prodEligible && prodFiles.length >= 1) {
+    const prodChangedLines = prodFiles.reduce(
+      (sum, f) => sum + f.additions + f.deletions,
+      0
+    )
+    if (
+      prodFiles.length <= SMALL_UI_MAX_PROD_FILES &&
+      prodChangedLines <= SMALL_UI_MAX_PROD_LINES
+    ) {
+      return {
+        tier: "exempt",
+        codexRequired: false,
+        maxCodexRounds: 0,
+        reason: "small_ui_only",
+        prodFileCount: prodFiles.length,
+        prodChangedLines,
+      }
+    }
+  }
+
+  return standard
+}
 
 export function resolveWorkflowToken(user, opts = {}) {
   const env = opts.env ?? process.env
@@ -117,7 +360,7 @@ export function formatUsage() {
     "  ready <pr> [--skip-review-check]                       Mark Draft PR ready for full CI",
     "  draft <pr>                                             Convert PR back to Draft before fixing",
     "  rerun-failed <pr>                                      Rerun failed Fork CI jobs on head commit",
-    "  merge <pr>                                             Squash-merge after all Codex & CI gates pass",
+    "  merge <pr> [--skip-review-check]                       Squash-merge after CI & review gates pass",
     "  sync [--remove-worktree <topic>] [--delete-branch <branch>] [--pr <pr>]",
   ].join("\n")
 }
@@ -401,11 +644,11 @@ export function validateStagedRelativePaths(paths) {
   return validated
 }
 
-export function extractLatestCodexState(comments) {
+export function extractLatestCodexStateEntry(comments) {
   if (!Array.isArray(comments)) {
     return null
   }
-  let latestState = null
+  let latestEntry = null
   for (const comment of comments) {
     if (comment?.user?.login !== CODEX_BOT_LOGIN) {
       continue
@@ -420,13 +663,263 @@ export function extractLatestCodexState(comments) {
     try {
       const parsed = JSON.parse(match[1])
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        latestState = parsed
+        latestEntry = {
+          state: parsed,
+          comment,
+          createdAt:
+            typeof comment?.created_at === "string" ? comment.created_at : null,
+          updatedAt:
+            typeof comment?.updated_at === "string" ? comment.updated_at : null,
+        }
       }
     } catch {
       // Ignore malformed state comment payloads
     }
   }
-  return latestState
+  return latestEntry
+}
+
+export function extractLatestCodexState(comments) {
+  return extractLatestCodexStateEntry(comments)?.state ?? null
+}
+
+export function detectCodexUsageLimitHit(
+  comments,
+  stateEntry = extractLatestCodexStateEntry(comments)
+) {
+  if (
+    !Array.isArray(comments) ||
+    stateEntry?.state?.code_review?.status !== "failed"
+  ) {
+    return false
+  }
+  const stateCreatedMs = Date.parse(stateEntry.createdAt ?? "")
+  const stateUpdatedMs = Date.parse(stateEntry.updatedAt ?? "")
+  const humanTriggerPattern = /(?:^|\s)@codex\s+review\b/i
+  let latestTriggerMs = -Infinity
+  for (const comment of comments) {
+    if (comment?.user?.login === CODEX_BOT_LOGIN) continue
+    const body = typeof comment?.body === "string" ? comment.body : ""
+    if (!humanTriggerPattern.test(body)) continue
+    const ms = Date.parse(comment?.created_at ?? "")
+    if (Number.isFinite(ms) && ms > latestTriggerMs) {
+      latestTriggerMs = ms
+    }
+  }
+  for (const comment of comments) {
+    if (comment?.user?.login !== CODEX_BOT_LOGIN) continue
+    const body = typeof comment?.body === "string" ? comment.body : ""
+    if (!/reached your codex usage limits/i.test(body)) continue
+    const ms = Date.parse(comment?.created_at ?? "")
+    if (!Number.isFinite(ms)) {
+      return true
+    }
+    if (Number.isFinite(stateCreatedMs) && ms >= stateCreatedMs - 60_000) {
+      return true
+    }
+    if (
+      Number.isFinite(stateUpdatedMs) &&
+      Math.abs(ms - stateUpdatedMs) <= 120_000
+    ) {
+      return true
+    }
+    if (Number.isFinite(latestTriggerMs) && ms >= latestTriggerMs) {
+      return true
+    }
+  }
+  return false
+}
+
+export function extractCodexFindingSeverity(body) {
+  if (typeof body !== "string") return null
+  const match = body.match(/!\[(P[0-3])\s+Badge\]/i)
+  return match ? match[1].toUpperCase() : null
+}
+
+function normalizeCommitKey(sha) {
+  if (typeof sha !== "string") return null
+  const trimmed = sha.trim().toLowerCase()
+  if (!/^[0-9a-f]{7,40}$/.test(trimmed)) return null
+  return trimmed.slice(0, 10)
+}
+
+function isSecurityReviewBlocked(securityReview, headSha) {
+  return Boolean(
+    securityReview &&
+    securityReview.status &&
+    (securityReview.status !== "completed" ||
+      securityReview.has_unresolved_findings === true ||
+      (securityReview.commit_sha &&
+        headSha &&
+        securityReview.commit_sha === headSha &&
+        securityReview.has_unresolved_findings !== false))
+  )
+}
+
+export function summarizeCodexReviewRounds({
+  comments = [],
+  reviews = [],
+  reviewComments = [],
+  reviewThreads = [],
+} = {}) {
+  const completedKeys = new Set()
+  const stateEntry = extractLatestCodexStateEntry(comments)
+  const codeReview = stateEntry?.state?.code_review ?? null
+  const stateCommitKey =
+    codeReview?.status === "completed"
+      ? normalizeCommitKey(codeReview?.commit_sha)
+      : null
+  if (stateCommitKey) {
+    completedKeys.add(stateCommitKey)
+  }
+
+  if (Array.isArray(comments)) {
+    for (const comment of comments) {
+      if (comment?.user?.login !== CODEX_BOT_LOGIN) continue
+      const body = typeof comment?.body === "string" ? comment.body : ""
+      if (!body.includes("<!-- codex-review-receipt:v1 -->")) continue
+      const shaMatch = body.match(
+        /\*\*Reviewed commit:\*\*\s*`([0-9a-f]{7,40})`/i
+      )
+      const key =
+        normalizeCommitKey(shaMatch?.[1]) ??
+        (comment?.id != null ? `receipt:${comment.id}` : null)
+      if (key) completedKeys.add(key)
+    }
+  }
+
+  const validCodexReviews = []
+  if (Array.isArray(reviews)) {
+    for (const review of reviews) {
+      if (!isCodexBotLogin(review?.user?.login)) continue
+      if (review?.state === "PENDING") continue
+      const body = typeof review?.body === "string" ? review.body : ""
+      if (
+        /reached your codex usage limits/i.test(body) ||
+        /couldn[’']t complete this review/i.test(body)
+      ) {
+        continue
+      }
+      validCodexReviews.push(review)
+      const key =
+        normalizeCommitKey(review?.commit_id) ??
+        (review?.id != null ? `review:${review.id}` : null)
+      if (key) completedKeys.add(key)
+    }
+  }
+
+  const codexInlineComments = Array.isArray(reviewComments)
+    ? reviewComments.filter((rc) => isCodexBotLogin(rc?.user?.login))
+    : []
+  for (const rc of codexInlineComments) {
+    const key = normalizeCommitKey(rc?.original_commit_id ?? rc?.commit_id)
+    if (key) completedKeys.add(key)
+  }
+
+  let unresolvedHighSeverityCount = 0
+  if (Array.isArray(reviewThreads)) {
+    for (const thread of reviewThreads) {
+      if (thread?.isResolved) continue
+      const nodes = thread?.comments?.nodes ?? []
+      for (const node of nodes) {
+        if (!isCodexBotLogin(node?.author?.login)) continue
+        const sev = extractCodexFindingSeverity(node?.body)
+        if (sev === "P0" || sev === "P1") {
+          unresolvedHighSeverityCount += 1
+        }
+      }
+    }
+  }
+
+  let latestReviewHasHighSeverity = false
+  if (
+    codeReview?.status === "completed" &&
+    codeReview?.has_any_findings === false
+  ) {
+    latestReviewHasHighSeverity = false
+  } else {
+    const inspectedBodies = []
+    if (stateCommitKey) {
+      for (const rc of codexInlineComments) {
+        const key = normalizeCommitKey(rc?.original_commit_id ?? rc?.commit_id)
+        if (key === stateCommitKey) {
+          inspectedBodies.push(rc?.body ?? "")
+        }
+      }
+      for (const review of validCodexReviews) {
+        if (normalizeCommitKey(review?.commit_id) === stateCommitKey) {
+          inspectedBodies.push(review?.body ?? "")
+        }
+      }
+    } else if (codexInlineComments.length > 0) {
+      const latestRc = codexInlineComments[codexInlineComments.length - 1]
+      const targetReviewId = latestRc?.pull_request_review_id ?? null
+      const targetCommitKey = normalizeCommitKey(
+        latestRc?.original_commit_id ?? latestRc?.commit_id
+      )
+      for (const rc of codexInlineComments) {
+        const rcCommitKey = normalizeCommitKey(
+          rc?.original_commit_id ?? rc?.commit_id
+        )
+        if (
+          (targetReviewId !== null &&
+            rc?.pull_request_review_id === targetReviewId) ||
+          (targetCommitKey !== null && rcCommitKey === targetCommitKey)
+        ) {
+          inspectedBodies.push(rc?.body ?? "")
+        }
+      }
+      for (const review of validCodexReviews) {
+        if (
+          (targetReviewId !== null && review?.id === targetReviewId) ||
+          (targetCommitKey !== null &&
+            normalizeCommitKey(review?.commit_id) === targetCommitKey)
+        ) {
+          inspectedBodies.push(review?.body ?? "")
+        }
+      }
+    } else if (validCodexReviews.length > 0) {
+      const latestReview = validCodexReviews[validCodexReviews.length - 1]
+      inspectedBodies.push(latestReview?.body ?? "")
+    }
+
+    if (
+      inspectedBodies.length === 0 &&
+      Array.isArray(reviewThreads) &&
+      reviewThreads.length > 0
+    ) {
+      for (const thread of reviewThreads) {
+        const nodes = thread?.comments?.nodes ?? []
+        for (const node of nodes) {
+          if (isCodexBotLogin(node?.author?.login)) {
+            inspectedBodies.push(node?.body ?? "")
+          }
+        }
+      }
+    }
+
+    if (
+      codeReview?.status === "completed" &&
+      (codeReview?.has_any_findings === true ||
+        codeReview?.has_unresolved_findings === true) &&
+      inspectedBodies.length === 0
+    ) {
+      // Fail closed if findings exist in state but comment bodies were unavailable
+      latestReviewHasHighSeverity = true
+    } else {
+      latestReviewHasHighSeverity = inspectedBodies.some((body) => {
+        const sev = extractCodexFindingSeverity(body)
+        return sev === "P0" || sev === "P1"
+      })
+    }
+  }
+
+  return {
+    completedRounds: completedKeys.size,
+    completedCommitKeys: Array.from(completedKeys),
+    unresolvedHighSeverityCount,
+    latestReviewHasHighSeverity,
+  }
 }
 
 export function findExistingCodexReviewTrigger(
@@ -441,7 +934,8 @@ export function findExistingCodexReviewTrigger(
     typeof headSha === "string" && headSha.trim()
       ? headSha.trim().toLowerCase()
       : null
-  const codeReview = extractLatestCodexState(comments)?.code_review ?? null
+  const stateEntry = extractLatestCodexStateEntry(comments)
+  const codeReview = stateEntry?.state?.code_review ?? null
   const reviewedCommitSha =
     typeof codeReview?.commit_sha === "string" && codeReview.commit_sha.trim()
       ? codeReview.commit_sha.trim().toLowerCase()
@@ -466,6 +960,7 @@ export function findExistingCodexReviewTrigger(
   const shaMarkerPattern =
     /<!--\s*fork-pr-review-request:v1\s+([0-9a-f]{7,40})\s*-->/i
   let latestMatchingTagged = null
+  let latestMatchingTaggedMs = -Infinity
   let latestUntaggedTrigger = null
   let latestUntaggedTriggerMs = -Infinity
 
@@ -490,7 +985,14 @@ export function findExistingCodexReviewTrigger(
           normalizedHeadSha.startsWith(taggedSha) ||
           taggedSha.startsWith(normalizedHeadSha))
       ) {
-        latestMatchingTagged = comment
+        if (Number.isFinite(createdMs)) {
+          if (createdMs >= latestMatchingTaggedMs) {
+            latestMatchingTaggedMs = createdMs
+            latestMatchingTagged = comment
+          }
+        } else if (!Number.isFinite(latestMatchingTaggedMs)) {
+          latestMatchingTagged = comment
+        }
       }
       continue
     }
@@ -517,6 +1019,23 @@ export function findExistingCodexReviewTrigger(
 
   const matched = latestMatchingTagged ?? latestUntaggedTrigger
   if (matched) {
+    if (
+      normalizedHeadSha &&
+      reviewedCommitSha === normalizedHeadSha &&
+      codeReview.status === "failed"
+    ) {
+      const failedAtMs = Date.parse(
+        stateEntry?.updatedAt ?? stateEntry?.createdAt ?? ""
+      )
+      const matchedMs = Date.parse(matched?.created_at ?? "")
+      if (
+        Number.isFinite(failedAtMs) &&
+        Number.isFinite(matchedMs) &&
+        matchedMs <= failedAtMs
+      ) {
+        return { blocked: false, retryingFailed: true }
+      }
+    }
     return {
       blocked: true,
       reason: "already_requested",
@@ -606,25 +1125,26 @@ export function evaluatePrGates(snapshot) {
   const isDraft = Boolean(pr.draft ?? snapshot?.isDraft)
   const baseOk = pr.base?.ref === FORK_BASE_BRANCH
 
-  const codexState = extractLatestCodexState(snapshot?.comments ?? [])
+  const stateEntry = extractLatestCodexStateEntry(snapshot?.comments ?? [])
+  const codexState = stateEntry?.state ?? null
   const codeReview = codexState?.code_review ?? null
   const securityReview = codexState?.security_review ?? null
+
+  const reviewPolicy = classifyPrReviewPolicy(pr, snapshot?.files ?? null)
 
   const codexReviewedHead = Boolean(
     headSha && codeReview && codeReview.commit_sha === headSha
   )
   const codexStatus = codeReview?.status ?? null
   const codexHasUnresolvedFindings = codeReview?.has_unresolved_findings ?? null
-  const securityReviewBlocked = Boolean(
-    securityReview &&
-    securityReview.status &&
-    (securityReview.status !== "completed" ||
-      securityReview.has_unresolved_findings === true ||
-      (securityReview.commit_sha &&
-        headSha &&
-        securityReview.commit_sha === headSha &&
-        securityReview.has_unresolved_findings !== false))
+  const codexRunningOnHead = Boolean(
+    codexReviewedHead && codexStatus === "running"
   )
+  const codexUsageLimitHit = detectCodexUsageLimitHit(
+    snapshot?.comments ?? [],
+    stateEntry
+  )
+  const securityReviewBlocked = isSecurityReviewBlocked(securityReview, headSha)
 
   const codexClean = Boolean(
     codexReviewedHead &&
@@ -639,6 +1159,41 @@ export function evaluatePrGates(snapshot) {
   const unresolvedThreadCount = reviewThreads.filter(
     (t) => !t?.isResolved
   ).length
+
+  const codexRounds = summarizeCodexReviewRounds({
+    comments: snapshot?.comments ?? [],
+    reviews: snapshot?.reviews ?? [],
+    reviewComments: snapshot?.reviewComments ?? [],
+    reviewThreads,
+  })
+
+  const codexRoundCapReached = Boolean(
+    reviewPolicy.codexRequired &&
+    reviewPolicy.maxCodexRounds > 0 &&
+    codexRounds.completedRounds >= reviewPolicy.maxCodexRounds &&
+    !codexRunningOnHead &&
+    !codexRounds.latestReviewHasHighSeverity &&
+    codexRounds.unresolvedHighSeverityCount === 0 &&
+    !securityReviewBlocked &&
+    unresolvedThreadCount === 0
+  )
+
+  const codexSatisfied = Boolean(
+    (!reviewPolicy.codexRequired &&
+      !codexRunningOnHead &&
+      !securityReviewBlocked &&
+      codexRounds.unresolvedHighSeverityCount === 0) ||
+    codexClean ||
+    codexRoundCapReached
+  )
+  const codexSatisfactionReason =
+    !reviewPolicy.codexRequired && codexSatisfied
+      ? "exempt"
+      : codexClean
+        ? "clean"
+        : codexRoundCapReached
+          ? "round_cap"
+          : "unsatisfied"
 
   const checksSummary = summarizeCheckRuns(snapshot?.checkRuns ?? [])
   const workflowRuns = Array.isArray(snapshot?.workflowRuns)
@@ -672,28 +1227,50 @@ export function evaluatePrGates(snapshot) {
   if (!headSha) {
     blockers.push("PR head commit SHA is missing.")
   }
-  if (!codexState) {
-    blockers.push("Codex review state comment has not appeared yet.")
-  } else {
-    if (!codexReviewedHead) {
+  if (!codexSatisfied) {
+    if (codexUsageLimitHit) {
       blockers.push(
-        `Codex reviewed commit '${codeReview?.commit_sha ?? "none"}' instead of current head '${headSha ?? "unknown"}'.`
+        "Codex review failed due to usage limits. Check credits/settings, then retry `review <pr>` or use `--skip-review-check` after local review."
       )
     }
-    if (codexStatus !== "completed") {
+    if (codexRunningOnHead) {
       blockers.push(
-        `Codex code review status is '${codexStatus ?? "none"}', expected 'completed'.`
+        "Codex code review status is 'running', expected completion."
       )
-    }
-    if (codexHasUnresolvedFindings !== false) {
-      blockers.push(
-        `Codex has_unresolved_findings is ${JSON.stringify(codexHasUnresolvedFindings)}, expected false.`
-      )
-    }
-    if (securityReviewBlocked) {
-      blockers.push(
-        `Codex security review is blocked (status=${securityReview?.status}, has_unresolved_findings=${securityReview?.has_unresolved_findings}).`
-      )
+    } else if (!reviewPolicy.codexRequired) {
+      if (securityReviewBlocked) {
+        blockers.push(
+          `Codex security review is blocked (status=${securityReview?.status}, has_unresolved_findings=${securityReview?.has_unresolved_findings}).`
+        )
+      }
+      if (codexRounds.unresolvedHighSeverityCount > 0) {
+        blockers.push(
+          `${codexRounds.unresolvedHighSeverityCount} unresolved P0/P1 Codex finding(s) remain.`
+        )
+      }
+    } else if (!codexState) {
+      blockers.push("Codex review state comment has not appeared yet.")
+    } else {
+      if (!codexReviewedHead) {
+        blockers.push(
+          `Codex reviewed commit '${codeReview?.commit_sha ?? "none"}' instead of current head '${headSha ?? "unknown"}'.`
+        )
+      }
+      if (codexStatus !== "completed") {
+        blockers.push(
+          `Codex code review status is '${codexStatus ?? "none"}', expected 'completed'.`
+        )
+      }
+      if (codexHasUnresolvedFindings !== false) {
+        blockers.push(
+          `Codex has_unresolved_findings is ${JSON.stringify(codexHasUnresolvedFindings)}, expected false.`
+        )
+      }
+      if (securityReviewBlocked) {
+        blockers.push(
+          `Codex security review is blocked (status=${securityReview?.status}, has_unresolved_findings=${securityReview?.has_unresolved_findings}).`
+        )
+      }
     }
   }
   if (unresolvedThreadCount > 0) {
@@ -727,14 +1304,13 @@ export function evaluatePrGates(snapshot) {
   }
 
   const readyToMarkReady = Boolean(
-    isOpen && baseOk && headSha && codexClean && unresolvedThreadCount === 0
+    isOpen && baseOk && headSha && codexSatisfied && unresolvedThreadCount === 0
   )
-  const readyToMerge = Boolean(
+  const readyToMergeWithoutCodex = Boolean(
     isOpen &&
     !isDraft &&
     baseOk &&
     headSha &&
-    codexClean &&
     unresolvedThreadCount === 0 &&
     checksSummary.allRequiredChecksPassed &&
     !checksSummary.hasPendingCheckRuns &&
@@ -742,16 +1318,25 @@ export function evaluatePrGates(snapshot) {
     checksSummary.failedCheckRuns.length === 0 &&
     !mergeConflict
   )
+  const readyToMerge = Boolean(readyToMergeWithoutCodex && codexSatisfied)
 
   return {
     isOpen,
     isDraft,
     baseOk,
+    reviewPolicy,
     codexReviewedHead,
     codexStatus,
     codexHasUnresolvedFindings,
     securityReviewBlocked,
     codexClean,
+    codexCompletedRounds: codexRounds.completedRounds,
+    codexMaxRounds: reviewPolicy.maxCodexRounds,
+    codexLatestReviewHasHighSeverity: codexRounds.latestReviewHasHighSeverity,
+    codexRoundCapReached,
+    codexUsageLimitHit,
+    codexSatisfied,
+    codexSatisfactionReason,
     unresolvedThreadCount,
     requiredChecks: checksSummary.requiredChecks,
     allRequiredChecksPassed: checksSummary.allRequiredChecksPassed,
@@ -760,6 +1345,7 @@ export function evaluatePrGates(snapshot) {
     failedCheckRuns: checksSummary.failedCheckRuns,
     mergeable,
     readyToMarkReady,
+    readyToMergeWithoutCodex,
     readyToMerge,
     blockers,
   }
@@ -1140,6 +1726,10 @@ export function pollPrSnapshot(prNumber, ctx) {
     `repos/${FORK_FULL_REPO}/pulls/${prNumber}/comments`,
     ctx
   )
+  const files = ghPaginateArray(
+    `repos/${FORK_FULL_REPO}/pulls/${prNumber}/files`,
+    ctx
+  )
   const gql = fetchGraphqlPrData(prNumber, ctx)
 
   const snapshot = {
@@ -1153,6 +1743,7 @@ export function pollPrSnapshot(prNumber, ctx) {
     comments,
     reviews,
     reviewComments,
+    files,
     reviewThreads: gql.reviewThreads,
   }
   const gate = evaluatePrGates(snapshot)
@@ -1642,11 +2233,52 @@ function handleReview(args, deps) {
     )
   }
   const headSha = pr.head?.sha ?? null
+  const files = ghPaginateArray(
+    `repos/${FORK_FULL_REPO}/pulls/${prNumber}/files`,
+    ctx
+  )
+  const comments = ghPaginateArray(
+    `repos/${FORK_FULL_REPO}/issues/${prNumber}/comments`,
+    ctx
+  )
+  const reviews = ghPaginateArray(
+    `repos/${FORK_FULL_REPO}/pulls/${prNumber}/reviews`,
+    ctx
+  )
+  const reviewComments = ghPaginateArray(
+    `repos/${FORK_FULL_REPO}/pulls/${prNumber}/comments`,
+    ctx
+  )
+  const reviewPolicy = classifyPrReviewPolicy(pr, files)
+  const codexRounds = summarizeCodexReviewRounds({
+    comments,
+    reviews,
+    reviewComments,
+    reviewThreads: [],
+  })
   if (!values["--force"]) {
-    const comments = ghPaginateArray(
-      `repos/${FORK_FULL_REPO}/issues/${prNumber}/comments`,
-      ctx
-    )
+    if (!reviewPolicy.codexRequired) {
+      return {
+        pr: prNumber,
+        skipped: true,
+        exempt: true,
+        reason: reviewPolicy.reason,
+        reviewPolicy,
+        message: `PR #${prNumber} is exempt from Codex cloud review (${reviewPolicy.reason}); run 'ready ${prNumber}' directly (or pass --force to review anyway).`,
+      }
+    }
+    const securityReview = extractLatestCodexState(comments)?.security_review
+    const secBlocked = isSecurityReviewBlocked(securityReview, headSha)
+    if (
+      reviewPolicy.maxCodexRounds > 0 &&
+      codexRounds.completedRounds >= reviewPolicy.maxCodexRounds &&
+      !codexRounds.latestReviewHasHighSeverity &&
+      !secBlocked
+    ) {
+      throw new CliError(
+        `Refusing Codex review round ${codexRounds.completedRounds + 1}: PR #${prNumber} already completed ${codexRounds.completedRounds}/${reviewPolicy.maxCodexRounds} round(s) with no P0/P1 findings in the latest review. Resolve remaining threads and run 'ready ${prNumber}' (or pass --force only if explicitly instructed).`
+      )
+    }
     const commits = ghPaginateArray(
       `repos/${FORK_FULL_REPO}/pulls/${prNumber}/commits`,
       ctx
@@ -1696,6 +2328,8 @@ function handleReview(args, deps) {
     commentId: res.id ?? null,
     url: res.html_url ?? null,
     createdAt: res.created_at ?? null,
+    reviewPolicy,
+    round: codexRounds.completedRounds + 1,
   }
 }
 
@@ -1796,10 +2430,16 @@ function handleReady(args, deps) {
   if (!values["--skip-review-check"]) {
     if (!gate.readyToMarkReady || gate.failedCheckRuns.length > 0) {
       const reviewBlockers = []
-      if (!gate.codexClean) {
-        reviewBlockers.push(
-          "Codex review is not completed cleanly on current head commit."
-        )
+      if (!gate.codexSatisfied) {
+        if (gate.codexUsageLimitHit) {
+          reviewBlockers.push(
+            "Codex review failed due to usage limits. Check credits/settings, retry `review`, or pass `--skip-review-check` after local review."
+          )
+        } else {
+          reviewBlockers.push(
+            "Codex review gate is not satisfied on current head commit."
+          )
+        }
       }
       if (gate.unresolvedThreadCount > 0) {
         reviewBlockers.push(
@@ -1919,20 +2559,79 @@ function handleRerunFailed(args, deps) {
 }
 
 function handleMerge(args, deps) {
-  const { positionals } = parseFlagArgs(args, {})
+  const { values, positionals } = parseFlagArgs(args, {
+    booleans: ["--skip-review-check"],
+  })
   if (positionals.length !== 1) {
-    throw new CliError("Usage: merge <pr>")
+    throw new CliError("Usage: merge <pr> [--skip-review-check]")
   }
   const prNumber = parsePrNumber(positionals[0])
+  const skipReviewCheck = Boolean(values["--skip-review-check"])
   const token = deps.resolveToken(FORK_GH_USER, {
     env: deps.env,
     execFile: deps.execFile,
   })
   const ctx = { ...deps, token }
   const { snapshot, report } = pollPrSnapshot(prNumber, ctx)
-  if (!report.gate.readyToMerge) {
+  const gate = report.gate
+  if (skipReviewCheck) {
+    if (!gate.readyToMergeWithoutCodex) {
+      const nonCodexBlockers = []
+      if (!gate.isOpen) {
+        nonCodexBlockers.push(`PR is not open (state=${report.pr.state}).`)
+      }
+      if (!gate.baseOk) {
+        nonCodexBlockers.push(
+          `Base branch is '${report.pr.baseRef ?? "unknown"}', expected '${FORK_BASE_BRANCH}'.`
+        )
+      }
+      if (gate.isDraft) {
+        nonCodexBlockers.push("PR is still in Draft status.")
+      }
+      if (!snapshot.headSha) {
+        nonCodexBlockers.push("PR head commit SHA is missing.")
+      }
+      if (gate.unresolvedThreadCount > 0) {
+        nonCodexBlockers.push(
+          `${gate.unresolvedThreadCount} unresolved review thread(s) remain.`
+        )
+      }
+      if (gate.hasPendingCheckRuns) {
+        nonCodexBlockers.push("One or more check runs are still pending.")
+      }
+      if (gate.hasPendingWorkflowRuns) {
+        nonCodexBlockers.push(
+          "One or more workflow runs on head commit are still pending."
+        )
+      }
+      for (const reqCheck of gate.requiredChecks) {
+        if (!reqCheck.ok) {
+          nonCodexBlockers.push(
+            `Required check '${reqCheck.name}' not passed (status=${reqCheck.status}, conclusion=${reqCheck.conclusion}).`
+          )
+        }
+      }
+      const requiredNames = new Set(REQUIRED_CHECKS)
+      for (const failed of gate.failedCheckRuns) {
+        if (!requiredNames.has(failed.name)) {
+          nonCodexBlockers.push(
+            `Check run '${failed.name}' finished with conclusion '${failed.conclusion}'.`
+          )
+        }
+      }
+      if (
+        gate.mergeable === "CONFLICTING" ||
+        snapshot.pr?.mergeable === false
+      ) {
+        nonCodexBlockers.push("PR has merge conflicts.")
+      }
+      throw new CliError(
+        `Refusing to merge PR #${prNumber} (--skip-review-check):\n- ${nonCodexBlockers.join("\n- ")}`
+      )
+    }
+  } else if (!gate.readyToMerge) {
     throw new CliError(
-      `Refusing to merge PR #${prNumber}:\n- ${report.gate.blockers.join("\n- ")}`
+      `Refusing to merge PR #${prNumber}:\n- ${gate.blockers.join("\n- ")}`
     )
   }
   runGhCapture(
@@ -1949,7 +2648,14 @@ function handleMerge(args, deps) {
     ],
     ctx
   )
-  return { pr: prNumber, merged: true, headSha: snapshot.headSha }
+  return skipReviewCheck
+    ? {
+        pr: prNumber,
+        merged: true,
+        headSha: snapshot.headSha,
+        skippedReviewCheck: true,
+      }
+    : { pr: prNumber, merged: true, headSha: snapshot.headSha }
 }
 
 function handleSync(args, deps) {
