@@ -10324,7 +10324,7 @@ fn build_client_capabilities_for_snapshot(
             | AgentType::Qoder
             | AgentType::OpenCode
             | AgentType::MiniMaxCode
-    ) || crate::acp::agent_family::builtin_family(agent_type) == AgentType::Antigravity
+    ) || snapshot.family == AgentType::Antigravity
     {
         client_capabilities = client_capabilities
             .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
