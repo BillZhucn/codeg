@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import {
   buildSessionSettings,
+  sanitizeSessionConfigOptions,
   type SessionChoiceSetting,
   type SessionSetting,
   type SessionSwitchSetting,
@@ -439,5 +440,155 @@ describe("buildSessionSettings — model effort ranges", () => {
     for (const setting of build(CLAUDE)) {
       if (setting.kind !== "switch") expect(setting.effortRanges).toBeNull()
     }
+  })
+})
+
+describe("sanitizeSessionConfigOptions — Claude codex-rescue filter", () => {
+  it("drops the agent selector when removing codex:codex-rescue leaves at most one choice", () => {
+    const model = select("model", "Model", "model", "opus", ["opus"])
+    const agent = select("agent", "Agent", null, "default", [
+      "default",
+      "codex:codex-rescue",
+    ])
+    const sanitized = sanitizeSessionConfigOptions([model, agent])
+    expect(sanitized.map((option) => option.id)).toEqual(["model"])
+    expect(build([model, agent]).map((setting) => setting.key)).toEqual([
+      "config:model",
+    ])
+  })
+
+  it("removes codex-rescue while keeping other agent choices", () => {
+    const agent = select("agent", "Agent", null, "default", [
+      "default",
+      "reviewer",
+      "codex-rescue",
+    ])
+    const sanitized = sanitizeSessionConfigOptions([agent])
+    expect(sanitized).toHaveLength(1)
+    expect(sanitized[0].kind).toMatchObject({
+      type: "select",
+      options: [
+        { value: "default", name: "default" },
+        { value: "reviewer", name: "reviewer" },
+      ],
+    })
+  })
+
+  it("preserves the active selection when it is already codex:codex-rescue", () => {
+    const agent = select("agent", "Agent", null, "codex:codex-rescue", [
+      "default",
+      "codex:codex-rescue",
+    ])
+    const sanitized = sanitizeSessionConfigOptions([agent])
+    expect(sanitized).toBeInstanceOf(Array)
+    expect(sanitized[0].kind).toMatchObject({
+      type: "select",
+      current_value: "codex:codex-rescue",
+      options: [
+        { value: "default", name: "default" },
+        { value: "codex:codex-rescue", name: "codex:codex-rescue" },
+      ],
+    })
+  })
+
+  it("filters grouped agent options and prunes empty groups", () => {
+    const groupedDrop: SessionConfigOptionInfo = {
+      id: "agent",
+      name: "Agent",
+      description: null,
+      category: null,
+      kind: {
+        type: "select",
+        current_value: "default",
+        options: [
+          { value: "default", name: "Default", description: null },
+          {
+            value: "codex:codex-rescue",
+            name: "codex:codex-rescue",
+            description: null,
+          },
+        ],
+        groups: [
+          {
+            key: "builtin",
+            name: "Built-in",
+            options: [{ value: "default", name: "Default", description: null }],
+          },
+          {
+            key: "plugin",
+            name: "Plugin",
+            options: [
+              {
+                value: "codex:codex-rescue",
+                name: "codex:codex-rescue",
+                description: null,
+              },
+            ],
+          },
+        ],
+      },
+    }
+    expect(sanitizeSessionConfigOptions([groupedDrop])).toEqual([])
+
+    const groupedKeep: SessionConfigOptionInfo = {
+      ...groupedDrop,
+      kind: {
+        ...groupedDrop.kind,
+        type: "select",
+        options: [
+          { value: "default", name: "Default", description: null },
+          { value: "reviewer", name: "Reviewer", description: null },
+          {
+            value: "codex:codex-rescue",
+            name: "codex:codex-rescue",
+            description: null,
+          },
+        ],
+        groups: [
+          {
+            key: "builtin",
+            name: "Built-in",
+            options: [
+              { value: "default", name: "Default", description: null },
+              { value: "reviewer", name: "Reviewer", description: null },
+            ],
+          },
+          {
+            key: "plugin",
+            name: "Plugin",
+            options: [
+              {
+                value: "codex:codex-rescue",
+                name: "codex:codex-rescue",
+                description: null,
+              },
+            ],
+          },
+        ],
+      },
+    }
+    const sanitized = sanitizeSessionConfigOptions([groupedKeep])
+    expect(sanitized).toHaveLength(1)
+    expect(sanitized[0].kind).toMatchObject({
+      type: "select",
+      groups: [
+        {
+          key: "builtin",
+          name: "Built-in",
+          options: [
+            { value: "default", name: "Default", description: null },
+            { value: "reviewer", name: "Reviewer", description: null },
+          ],
+        },
+      ],
+    })
+  })
+
+  it("keeps the original array reference for unrelated options", () => {
+    const untouched = [
+      select("model", "Model", "model", "opus", ["opus"]),
+      select("mode", "Mode", "mode", "default", ["default", "plan"]),
+    ]
+    expect(sanitizeSessionConfigOptions(untouched)).toBe(untouched)
   })
 })

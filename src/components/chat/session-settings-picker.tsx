@@ -36,6 +36,7 @@ import {
   SettingsAgentRail,
   type ComposerAgentPicker,
 } from "@/components/chat/settings-agent-rail"
+import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { useRovingFocus } from "@/hooks/use-roving-focus"
 import { useScrollbarSafeDismiss } from "@/hooks/use-scrollbar-safe-dismiss"
 import { getAgentLabel } from "@/lib/custom-agents"
@@ -347,6 +348,8 @@ function SettingsChip({
 }) {
   const t = useTranslations("Folder.chat.messageInput")
   const tSelector = useTranslations("Folder.chat.agentSelector")
+  const mobileUi = useMobileUi()
+  const useFlyoutChoices = mobileUi
   const slotRef = useRef<HTMLDivElement | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const summaryRef = useRef<HTMLSpanElement | null>(null)
@@ -372,6 +375,7 @@ function SettingsChip({
   const [expandedByKeyboard, setExpandedByKeyboard] = useState(false)
   const panelRef = useRef<HTMLDivElement | null>(null)
   const expanded =
+    useFlyoutChoices &&
     expandedKey !== null &&
     settings.some(
       (setting) => setting.key === expandedKey && setting.kind !== "switch"
@@ -415,6 +419,9 @@ function SettingsChip({
   // An error takes the place of the loading: nothing more is on its way.
   const error = agentPicker?.error ?? null
   const noneEnabled = agentPicker?.noneEnabled ?? false
+  const showAgentRail = Boolean(
+    agentPicker && !noneEnabled && (agentPicker.showRail ?? !agentPicker.locked)
+  )
   // Nothing to pick from and nothing to set: the way to enable one instead.
   const empty = noneEnabled && error !== null
   const noAgent = empty && !agentType
@@ -544,13 +551,13 @@ function SettingsChip({
         // With the agents down its side the panel keeps a height they can be
         // reached in, whatever the picked one has to set.
         className={cn(
-          "relative max-h-(--radix-popover-content-available-height) w-80 max-w-[calc(100vw-1rem)] p-0",
-          agentPicker &&
-            !noneEnabled &&
+          "relative max-h-(--radix-popover-content-available-height) max-w-[calc(100vw-1rem)] p-0",
+          useFlyoutChoices ? "w-80" : "w-[22rem]",
+          showAgentRail &&
             "min-h-[min(20rem,var(--radix-popover-content-available-height))]"
         )}
         style={
-          heldHeight && !noneEnabled
+          heldHeight && showAgentRail
             ? {
                 minHeight: `min(${heldHeight}px, var(--radix-popover-content-available-height))`,
               }
@@ -572,7 +579,7 @@ function SettingsChip({
             setExpandedKey(null)
           }}
         >
-          {agentPicker && !noneEnabled ? (
+          {showAgentRail && agentPicker ? (
             <SettingsAgentRail
               agentType={agentType}
               locked={agentPicker.locked}
@@ -623,13 +630,19 @@ function SettingsChip({
                 ) : null}
                 {(empty ? [] : settings).map((setting, index) => {
                   const previous = settings[index - 1]
-                  // A rule around the model list (it scrolls on its own) and
-                  // above the switches, which read as a group of their own.
+                  // On mobile, a rule around the model list and above the
+                  // switches; on desktop, around each list and above switches.
                   const separated =
                     previous !== undefined &&
-                    (isModelList(setting) ||
-                      isModelList(previous) ||
-                      (setting.kind === "switch" && previous.kind !== "switch"))
+                    (useFlyoutChoices
+                      ? isModelList(setting) ||
+                        isModelList(previous) ||
+                        (setting.kind === "switch" &&
+                          previous.kind !== "switch")
+                      : setting.kind === "list" ||
+                        previous.kind === "list" ||
+                        (setting.kind === "switch" &&
+                          previous.kind !== "switch"))
                   return (
                     <Fragment key={setting.key}>
                       {separated ? (
@@ -640,8 +653,17 @@ function SettingsChip({
                       ) : null}
                       {setting.kind === "switch" ? (
                         <SwitchSetting setting={setting} onChange={onChange} />
+                      ) : !useFlyoutChoices ? (
+                        setting.kind === "segmented" ? (
+                          <SegmentedSetting
+                            setting={setting}
+                            onChange={onChange}
+                          />
+                        ) : (
+                          <ListSetting setting={setting} onChange={onChange} />
+                        )
                       ) : setting.isModel ? (
-                        <ModelSetting setting={setting} onChange={onChange} />
+                        <ListSetting setting={setting} onChange={onChange} />
                       ) : (
                         <ChoiceSetting
                           setting={setting}
@@ -890,23 +912,96 @@ function SettingHeader({
   id,
   title,
   description,
+  aside,
 }: {
   id: string
   title: string
   description: string | null
+  aside?: string | null
 }) {
   return (
-    <div className="flex h-6 shrink-0 items-center px-2 text-xs font-medium text-muted-foreground">
+    <div className="flex h-6 shrink-0 items-center justify-between gap-3 px-2 text-xs font-medium text-muted-foreground">
       <span id={id} className="truncate" title={description ?? undefined}>
         {title}
       </span>
+      {aside ? <span className="shrink-0 font-normal">{aside}</span> : null}
     </div>
   )
 }
 
-/** The model picker: its list always open under its title, searchable past a
- *  threshold — the one setting changed most, a click away. */
-function ModelSetting({
+/** Inline segmented pill track used on desktop so effort, mode, and similar
+ *  short selects stay a single click away without a third-level flyout. */
+function SegmentedSetting({
+  setting,
+  onChange,
+}: {
+  setting: SessionChoiceSetting
+  onChange: OnChange
+}) {
+  const t = useTranslations("Folder.chat.messageInput")
+  const headerId = useId()
+  // Keyed by group as well: the same value may sit in two server groups.
+  const entries = setting.groups.flatMap((group) =>
+    group.options.map((option) => ({
+      key: `${group.key}:${option.value}`,
+      option,
+    }))
+  )
+  const roving = useRovingFocus(
+    entries.map((entry) => entry.key),
+    entries.find((entry) => entry.option.value === setting.currentValue)?.key ??
+      null
+  )
+  const recommended = entries.find(
+    (entry) => entry.option.value === setting.recommendedValue
+  )?.option
+  return (
+    <div className="flex shrink-0 flex-col pb-1">
+      <SettingHeader
+        id={headerId}
+        title={setting.title}
+        description={setting.description}
+        aside={
+          recommended ? `${t("recommendedBadge")} · ${recommended.name}` : null
+        }
+      />
+      <div
+        role="group"
+        aria-labelledby={headerId}
+        {...roving.groupProps}
+        className="mx-1 flex flex-wrap gap-0.5 rounded-lg bg-muted p-0.5 dark:bg-muted/60"
+      >
+        {entries.map(({ key, option }) => {
+          const pressed = option.value === setting.currentValue
+          return (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={pressed}
+              title={option.description || option.name}
+              {...roving.itemProps(key)}
+              onClick={() => {
+                if (!pressed) onChange(setting.target, option.value)
+              }}
+              className="h-6 min-w-0 flex-auto truncate rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm dark:aria-pressed:bg-input/60"
+            >
+              {option.name}
+            </button>
+          )
+        })}
+      </div>
+      {setting.currentDescription ? (
+        <p className="mt-1 px-2 text-xs leading-snug text-muted-foreground">
+          {setting.currentDescription}
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
+/** An always-open option list (the model picker on both desktop and mobile,
+ *  and long non-model selects on desktop), searchable past a threshold. */
+function ListSetting({
   setting,
   onChange,
 }: {

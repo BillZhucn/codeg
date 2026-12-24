@@ -104,6 +104,7 @@ import {
   hasRetainedSessionFeedback,
   useSessionFeedback,
 } from "@/hooks/use-session-feedback"
+import { AgentSelector } from "@/components/chat/agent-selector"
 import type { ComposerAgentPicker } from "@/components/chat/settings-agent-rail"
 import { ChatInput } from "@/components/chat/chat-input"
 import { WelcomeHero, WelcomeTip } from "@/components/chat/welcome-hero"
@@ -533,6 +534,7 @@ export const ConversationTabView = memo(function ConversationTabView({
   // (same keys the composer's own mid-turn send reports).
   const tCmp = useTranslations("Folder.chat.messageInput")
   const tWelcome = useTranslations("Folder.chat.welcomeInputPanel")
+  const tDiag = useTranslations("DiagnosticsSettings")
   const sharedT = useTranslations("Folder.chat.shared")
   const tMessageList = useTranslations("Folder.chat.messageList")
   const tAsyncTasks = useTranslations("Folder.chat.asyncTasks")
@@ -3289,6 +3291,7 @@ export const ConversationTabView = memo(function ConversationTabView({
     () => ({
       onSelect: handleAgentSelect,
       locked: !isWelcomeMode,
+      showRail: mobileUi && isWelcomeMode,
       error: agentPickerError,
       noneEnabled: noAgentEnabled,
       onOpenAgentsSettings: handleOpenAgentsSettings,
@@ -3297,6 +3300,7 @@ export const ConversationTabView = memo(function ConversationTabView({
     [
       handleAgentSelect,
       isWelcomeMode,
+      mobileUi,
       agentPickerError,
       noAgentEnabled,
       handleOpenAgentsSettings,
@@ -4363,6 +4367,46 @@ export const ConversationTabView = memo(function ConversationTabView({
               )}
             >
               <WelcomeHero />
+              {!mobileUi ? (
+                <>
+                  <div className="flex justify-center">
+                    <AgentSelector
+                      // The selector spans the row it is given (it has to measure
+                      // how much room it has), so the centring lives inside it now
+                      // — the `justify-center` above only centres a full-width box.
+                      align="center"
+                      defaultAgentType={selectedAgent}
+                      onSelect={handleAgentSelect}
+                      onFallback={handleAgentFallback}
+                      onOpenAgentsSettings={handleOpenAgentsSettings}
+                      // Drafts remain switchable while connecting; saved
+                      // conversations retain the agent they were created with.
+                      disabled={dbConversationId != null}
+                    />
+                  </div>
+                  {composerBlockedMessage && !noAgentEnabled ? (
+                    <div className="flex w-full items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                      <button
+                        type="button"
+                        onClick={handleOpenAgentsSettings}
+                        title={composerBlockedMessage}
+                        className="min-w-0 flex-1 cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap text-left transition-colors hover:text-destructive/80"
+                      >
+                        {composerBlockedMessage}
+                      </button>
+                      {selectedAgentNotInstalled ? (
+                        <button
+                          type="button"
+                          onClick={openDiagnostics}
+                          className="shrink-0 rounded border border-destructive/40 px-2 py-0.5 font-medium transition-colors hover:bg-destructive/10"
+                        >
+                          {tDiag("button")}
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
               <ChatInput
                 firstSendState={firstSendState}
                 status={retargeting ? "connecting" : composerConnStatus}
