@@ -1482,6 +1482,7 @@ mod tests {
             turns,
             session_stats: stats,
             transcript_watermark: None,
+            synthetic_timestamp_turn_ids: Vec::new(),
             in_flight_user_turn_id: None,
             turns_offset: None,
             turns_total: None,

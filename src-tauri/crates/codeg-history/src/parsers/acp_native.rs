@@ -180,6 +180,7 @@ impl AgentParser for AcpNativeParser {
             // Not a single-file byte-watermark store; the background-overlay
             // hand-off this field drives is Claude-only.
             transcript_watermark: None,
+            synthetic_timestamp_turn_ids: Vec::new(),
         })
     }
 }

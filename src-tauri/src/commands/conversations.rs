@@ -1468,6 +1468,7 @@ fn apply_in_flight_message_id(
     pending: &crate::acp::session_state::PendingUserMessage,
     started_at: Option<chrono::DateTime<chrono::Utc>>,
     agent_type: AgentType,
+    synthetic_timestamp_turn_ids: &mut [String],
 ) -> Option<String> {
     let n = turns.len();
     if n == 0 {
@@ -1577,6 +1578,12 @@ fn apply_in_flight_message_id(
             exact_matched += 1;
             exact_target = Some(i);
         } else if want_reencoded.is_some()
+            // Relaxed image-count matching cannot prove two image prompts are
+            // identical when an older step lacked `metadata.created_at` and
+            // received a synthetic `Utc::now()` fallback (which always passes
+            // the recency gate). Refuse relaxed matches without trustworthy
+            // recorded timestamp evidence.
+            && !synthetic_timestamp_turn_ids.contains(&turns[i].id)
             && sig_reencoded_from_turn_blocks(&turns[i].blocks) == want_reencoded
         {
             relaxed_matched += 1;
@@ -1607,7 +1614,13 @@ fn apply_in_flight_message_id(
     if collides {
         return None;
     }
-    turns[target_idx].id = pending.message_id.clone();
+    let old_id = std::mem::replace(&mut turns[target_idx].id, pending.message_id.clone());
+    if let Some(entry) = synthetic_timestamp_turn_ids
+        .iter_mut()
+        .find(|id| *id == &old_id)
+    {
+        *entry = pending.message_id.clone();
+    }
     Some(pending.message_id.clone())
 }
 
@@ -1736,6 +1749,7 @@ pub async fn get_folder_conversation_with_live_core(
             &pending,
             started_at,
             detail.summary.agent_type,
+            &mut detail.synthetic_timestamp_turn_ids,
         );
     }
     // A user turn keeps the send id its frame names only when the
@@ -2982,6 +2996,7 @@ mod tests {
             &pending_text("msg-live", "hello"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped.as_deref(), Some("msg-live"), "reports the stamped id");
         assert_eq!(turns[2].id, "msg-live");
@@ -3009,6 +3024,7 @@ mod tests {
             &pending_text("msg-live", "hello"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[0].id, "msg-live");
@@ -3027,6 +3043,7 @@ mod tests {
             &pending_text("msg-live", "something else"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped, None, "no match → nothing reported");
         assert_eq!(turns[0].id, "turn-0", "no match → left untouched");
@@ -3049,6 +3066,7 @@ mod tests {
             &pending_text("turn-0", "hello"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped, None, "colliding broadcast id → no stamp");
         assert_eq!(turns[2].id, "turn-2", "the in-flight prompt keeps its parser id");
@@ -3073,6 +3091,7 @@ mod tests {
             &pending_text("msg-live", "hello"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped, None, "nothing in the running turn matches");
         assert_eq!(turns[0].id, "turn-0");
@@ -3099,6 +3118,7 @@ mod tests {
             &pending_text("msg-live", "continue"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped, None, "ambiguous and unprovable → stamp nothing");
         assert_eq!(turns[0].id, "turn-0", "untouched");
@@ -3125,6 +3145,7 @@ mod tests {
             &pending_text("msg-live", "run the tests"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[0].id, "msg-live");
@@ -3155,6 +3176,7 @@ mod tests {
             &pending_text("msg-live", "hello"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[2].id, "msg-live");
@@ -3177,6 +3199,7 @@ mod tests {
             &pending_text("msg-live", "hello"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped, None, "past the cost bound, stamp nothing");
         assert_eq!(turns[0].id, "wanted", "untouched");
@@ -3189,6 +3212,7 @@ mod tests {
             &pending_text("msg-live", "hello"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
     }
@@ -3215,6 +3239,7 @@ mod tests {
             &pending_text("msg-live", "hello"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[0].id, "msg-live");
@@ -3236,6 +3261,7 @@ mod tests {
             &pending_text("msg-live", "hello"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[0].id, "msg-live", "the prompt keeps the stamp");
@@ -3267,6 +3293,7 @@ mod tests {
             &pending_text("msg-live", "continue"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[2].id, "msg-live", "the earliest copy is the prompt");
@@ -3309,6 +3336,7 @@ mod tests {
             &pending_image("msg-live", "AAAA"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(turns[0].id, "msg-live", "uri difference is ignored, data matches");
 
@@ -3318,6 +3346,7 @@ mod tests {
             &pending_image("msg-live", "BBBB"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(turns[0].id, "turn-0", "different image bytes → no stamp");
     }
@@ -3385,6 +3414,7 @@ mod tests {
             &pending,
             Some(turn_started()),
             AgentType::Antigravity,
+            &mut [],
         );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[0].id, "msg-live");
@@ -3436,6 +3466,7 @@ mod tests {
             &pending,
             Some(turn_started()),
             AgentType::Antigravity,
+            &mut [],
         );
         assert_eq!(stamped.as_deref(), Some("msg-live"));
         assert_eq!(turns[0].id, "msg-live");
@@ -3487,6 +3518,7 @@ mod tests {
                 &pending,
                 Some(turn_started()),
                 AgentType::Antigravity,
+                &mut [],
             ),
             None
         );
@@ -3524,6 +3556,7 @@ mod tests {
                 &pending,
                 Some(turn_started()),
                 AgentType::Antigravity,
+                &mut [],
             ),
             None
         );
@@ -3575,6 +3608,7 @@ mod tests {
                 &pending,
                 Some(turn_started()),
                 AgentType::Antigravity,
+                &mut [],
             ),
             None
         );
@@ -3592,6 +3626,7 @@ mod tests {
                 &pending,
                 Some(turn_started()),
                 AgentType::Antigravity,
+                &mut [],
             ),
             None
         );
@@ -3610,12 +3645,106 @@ mod tests {
                 &pending,
                 Some(turn_started()),
                 AgentType::Antigravity,
+                &mut [],
             )
             .as_deref(),
             Some("msg-live")
         );
         assert_eq!(steered[2].id, "msg-live");
         assert_eq!(steered[4].id, "agy-4-user");
+    }
+
+    #[test]
+    fn antigravity_relaxed_image_match_refuses_synthetic_timestamp_user_turn() {
+        let mut turns = vec![
+            MessageTurn {
+                send_id: None,
+                extension_appended: Vec::new(),
+                id: "agy-0-user".into(),
+                role: TurnRole::User,
+                blocks: vec![ContentBlock::Image {
+                    data: "OLD_JPEG".into(),
+                    mime_type: "image/jpeg".into(),
+                    uri: None,
+                }],
+                // Simulates `antigravity.rs` falling back to `Utc::now()` when
+                // `metadata.created_at` was missing on an earlier round.
+                timestamp: at(5),
+                usage: None,
+                duration_ms: None,
+                model: None,
+                completed_at: None,
+                agent_message_id: None,
+            },
+            assistant_text_turn("agy-0", "old completed reply", at(6), true),
+        ];
+        let pending = crate::acp::session_state::PendingUserMessage {
+            message_id: "msg-live".into(),
+            blocks: vec![crate::acp::types::UserMessageBlock::Image {
+                data: "NEW_PNG".into(),
+                mime_type: "image/png".into(),
+            }],
+        };
+        let mut synthetic = vec!["agy-0-user".to_string()];
+        assert_eq!(
+            apply_in_flight_message_id(
+                &mut turns,
+                &pending,
+                Some(turn_started()),
+                AgentType::Antigravity,
+                &mut synthetic,
+            ),
+            None
+        );
+        assert_eq!(turns[0].id, "agy-0-user");
+    }
+
+    #[test]
+    fn antigravity_relaxed_image_match_skips_synthetic_old_turn_and_stamps_recent_real_turn() {
+        let img_user = |id: &str, img: &str, ts| MessageTurn {
+            send_id: None,
+            extension_appended: Vec::new(),
+            id: id.into(),
+            role: TurnRole::User,
+            blocks: vec![ContentBlock::Image {
+                data: img.into(),
+                mime_type: "image/jpeg".into(),
+                uri: None,
+            }],
+            timestamp: ts,
+            usage: None,
+            duration_ms: None,
+            model: None,
+            completed_at: None,
+            agent_message_id: None,
+        };
+        let mut turns = vec![
+            img_user("agy-0-user", "OLD_JPEG", at(5)),
+            assistant_text_turn("agy-0", "old reply", at(5), true),
+            img_user("agy-2-user", "NEW_JPEG", at(1)),
+            assistant_text_turn("agy-2", "partial reply", at(2), false),
+        ];
+        let pending = crate::acp::session_state::PendingUserMessage {
+            message_id: "msg-live".into(),
+            blocks: vec![crate::acp::types::UserMessageBlock::Image {
+                data: "NEW_PNG".into(),
+                mime_type: "image/png".into(),
+            }],
+        };
+        let mut synthetic = vec!["agy-0-user".to_string()];
+        assert_eq!(
+            apply_in_flight_message_id(
+                &mut turns,
+                &pending,
+                Some(turn_started()),
+                AgentType::Antigravity,
+                &mut synthetic,
+            )
+            .as_deref(),
+            Some("msg-live")
+        );
+        assert_eq!(turns[0].id, "agy-0-user");
+        assert_eq!(turns[2].id, "msg-live");
     }
 
     #[test]
@@ -3656,7 +3785,7 @@ mod tests {
                 agent_message_id: None,
             }];
             assert_eq!(
-                apply_in_flight_message_id(&mut turns, &pending, Some(turn_started()), agent),
+                apply_in_flight_message_id(&mut turns, &pending, Some(turn_started()), agent, &mut []),
                 None,
                 "{agent:?} must still require exact image bytes"
             );
@@ -3672,6 +3801,7 @@ mod tests {
             &pending_text("msg-live", "hello"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped, None);
         assert!(turns.is_empty());
@@ -3695,6 +3825,7 @@ mod tests {
             &pending_text("msg-live", "continue"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(turns[0].id, "turn-0", "older identical prompt → untouched");
     }
@@ -3709,6 +3840,7 @@ mod tests {
             &pending_text("msg-live", "hello"),
             None,
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(turns[0].id, "turn-0");
     }
@@ -3724,6 +3856,7 @@ mod tests {
             &pending_text("msg-live", "hello"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(turns[0].id, "msg-live", "persisted exactly at the start is in-flight");
     }
@@ -3738,6 +3871,7 @@ mod tests {
             &pending_text("msg-live", "hello"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(turns[0].id, "turn-0", "one second before the start is not in-flight");
     }
@@ -3760,6 +3894,7 @@ mod tests {
             &pending_text("msg-live", "continue"),
             Some(turn_started()),
             AgentType::ClaudeCode,
+            &mut [],
         );
         assert_eq!(stamped, None, "fast prior identical prompt → nothing reported");
         assert_eq!(turns[0].id, "turn-0", "fast prior identical prompt → untouched");
@@ -6971,6 +7106,7 @@ mod tests {
             turns,
             session_stats: None,
             transcript_watermark: Some(123),
+            synthetic_timestamp_turn_ids: Vec::new(),
             in_flight_user_turn_id: None,
             turns_offset: None,
             turns_total: None,

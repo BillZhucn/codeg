@@ -501,6 +501,9 @@ pub(crate) fn estimate_detail_bytes(detail: &ConversationDetail) -> usize {
     total += detail.summary.title.as_deref().map_or(0, str::len);
     total += detail.summary.model.as_deref().map_or(0, str::len);
     total += detail.summary.git_branch.as_deref().map_or(0, str::len);
+    for id in &detail.synthetic_timestamp_turn_ids {
+        total += std::mem::size_of_val(id) + id.len();
+    }
     for turn in &detail.turns {
         total += std::mem::size_of_val(turn)
             + turn.id.len()
@@ -1398,6 +1401,7 @@ mod tests {
                 }],
                 session_stats: None,
                 transcript_watermark: None,
+                synthetic_timestamp_turn_ids: Vec::new(),
             }
         };
 

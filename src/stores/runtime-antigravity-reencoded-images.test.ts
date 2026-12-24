@@ -65,7 +65,8 @@ function assistantTurn(id: string, text: string, offsetSec = 1): MessageTurn {
 function makeDetail(
   agentType: AgentType,
   turns: MessageTurn[],
-  inFlightUserTurnId: string | null = null
+  inFlightUserTurnId: string | null = null,
+  syntheticTimestampTurnIds?: string[]
 ): DbConversationDetail {
   return {
     summary: {
@@ -88,6 +89,9 @@ function makeDetail(
     turns,
     session_stats: null,
     transcript_watermark: null,
+    ...(syntheticTimestampTurnIds
+      ? { synthetic_timestamp_turn_ids: syntheticTimestampTurnIds }
+      : {}),
     in_flight_user_turn_id: inFlightUserTurnId,
     turns_offset: 0,
     turns_total: turns.length,
@@ -301,6 +305,34 @@ describe("steered mid-turn image suppression", () => {
     const ids = getTimelineTurns(CID).map((t) => t.turn.id)
     expect(ids).toContain("agy-0-user")
     expect(ids).not.toContain("agy-4-user")
+  })
+
+  it("does not hide a synthetic-timestamped older re-encoded image turn during mid-turn steer", () => {
+    seed({
+      detail: makeDetail(
+        "antigravity",
+        [
+          userTurn(
+            "agy-0-user",
+            [
+              { type: "text", text: "also check this" },
+              imageBlock("image/jpeg", "JPEG_OLD"),
+            ],
+            // Synthetic `Utc::now()` fallback puts an earlier round >= steer time.
+            15
+          ),
+          assistantTurn("agy-0", "old reply", 15),
+          userTurn("agy-2-user", [{ type: "text", text: "main prompt" }], 0),
+          assistantTurn("agy-1", "first half", 1),
+        ],
+        "agy-2-user",
+        ["agy-0-user"]
+      ),
+      liveMessage: steeredLiveMessage(10),
+    })
+
+    const ids = getTimelineTurns(CID).map((t) => t.turn.id)
+    expect(ids).toContain("agy-0-user")
   })
 
   it("does not hide mismatched image bytes for claude_code mid-turn steer", () => {
@@ -590,6 +622,54 @@ describe("unseen turn-end resync", () => {
     expect(session()?.localTurns.map((t) => t.id)).toEqual([
       "opt-u4",
       "live-177-lm-4",
+    ])
+  })
+
+  it("fails closed when a relaxed image round carries a synthetic timestamp", async () => {
+    vi.useFakeTimers()
+    seed({
+      optimisticTurns: [
+        {
+          id: "opt-u5",
+          role: "user",
+          blocks: [
+            imageBlock("image/png", "PNG_NEW"),
+            { type: "text", text: "Attached 1 attachment" },
+          ],
+          wire_prompt_text: "",
+          timestamp: iso(0),
+        },
+      ],
+      liveMessage: {
+        id: "lm-5",
+        role: "assistant",
+        content: [{ type: "text", text: "New partial reply" }],
+        startedAt: T0,
+      },
+      syncState: "awaiting_persist",
+      activeTurnToken: "tok-5",
+      batchBoundaryIndex: null,
+      historyAssistantBaseline: null,
+    })
+    mockGet.mockResolvedValue(
+      makeDetail(
+        "antigravity",
+        [
+          userTurn("agy-0-user", [imageBlock("image/jpeg", "JPEG_OLD")], 5),
+          assistantTurn("agy-0", "Old reply", 5),
+        ],
+        null,
+        ["agy-0-user"]
+      )
+    )
+
+    actions().markTurnEndUnseen(SESSION)
+    actions().completeTurn(CID)
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-u5",
+      "live-177-lm-5",
     ])
   })
 })

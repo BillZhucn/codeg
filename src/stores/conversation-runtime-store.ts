@@ -4807,6 +4807,9 @@ function holdsUnseenTurnReply(
       return true
     }
     if (!agentReencodesPromptImages(detail.summary.agent_type)) return false
+    if (detail.synthetic_timestamp_turn_ids?.includes(diskTurn.id)) {
+      return false
+    }
     const diskKey = reencodedImagePromptKey(diskTurn)
     if (diskKey === null || diskKey !== reencodedImagePromptKey(endedPrompt)) {
       return false
@@ -6142,6 +6145,10 @@ function collectSteeredPersistedCopyIds(
   if (!steeredAt) return null
   const detailTurns = session.detail?.turns
   if (!detailTurns) return null
+  const syntheticTimestampIds = session.detail?.synthetic_timestamp_turn_ids
+    ?.length
+    ? new Set(session.detail.synthetic_timestamp_turn_ids)
+    : null
   let ids: Set<string> | null = null
   for (const turn of detailTurns) {
     if (turn.role !== "user") continue
@@ -6151,7 +6158,11 @@ function collectSteeredPersistedCopyIds(
     const at = Date.parse(turn.timestamp)
     if (!Number.isFinite(at) || at < earliestSteerAt) continue
     let steered = steeredAt.get(userTurnContentKey(turn))
-    if (steered === undefined && steeredReencodedAt) {
+    if (
+      steered === undefined &&
+      steeredReencodedAt &&
+      !syntheticTimestampIds?.has(turn.id)
+    ) {
       const reKey = reencodedImagePromptKey(turn)
       if (reKey !== null) steered = steeredReencodedAt.get(reKey)
     }
