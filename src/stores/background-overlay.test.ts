@@ -1099,9 +1099,10 @@ describe("branch switch background overlay clearing", () => {
     )
     actions().resolveBackgroundTask(7, {
       toolUseId: "tool-1",
-      agent: "codex",
+      taskId: "task-1",
       status: "completed",
       summary: "done",
+      result: "done",
     })
     expect(session(7)?.backgroundTurns).toHaveLength(1)
     expect(session(7)?.pendingBackgroundSettlements).toHaveLength(1)

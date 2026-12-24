@@ -230,7 +230,7 @@ export function useSubsessionSync(params: {
             applyChildUpsert(change.summary)
           } else if (change.kind === "status") {
             applyChildStatus(change.id, change.status)
-          } else {
+          } else if (change.kind === "deleted") {
             applyChildRemove(change.id)
           }
         }

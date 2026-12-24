@@ -19,8 +19,12 @@ const workspace = vi.hoisted(() => ({
 }))
 
 const apiMocks = vi.hoisted(() => ({
-  listAllConversations: vi.fn(async () => []),
-  searchConversationContents: vi.fn(async () => ({
+  listAllConversations: vi.fn<(...args: unknown[]) => Promise<unknown[]>>(
+    async () => []
+  ),
+  searchConversationContents: vi.fn<
+    (...args: unknown[]) => Promise<{ hits: unknown[]; truncated: boolean }>
+  >(async () => ({
     hits: [],
     truncated: false,
   })),
@@ -273,7 +277,7 @@ describe("SearchCommandDialog focus", () => {
   it("hides stale results immediately when the query changes during debounce and ignores late responses", async () => {
     workspace.activeFolderId = 1
     let resolveLateContent:
-      | ((value: { hits: never[]; truncated: boolean }) => void)
+      | ((value: { hits: unknown[]; truncated: boolean }) => void)
       | undefined
     apiMocks.searchConversationContents.mockImplementation(
       () =>

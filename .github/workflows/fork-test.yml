@@ -81,6 +81,7 @@ jobs:
         run: |
           node scripts/verify-disk-io-guardrails.mjs
           node --test scripts/verify-disk-io-guardrails.test.mjs
+          node --test scripts/bump-fork-version.test.mjs
           node --test scripts/generate-fork-updater-manifest.test.mjs
           node --test scripts/with-fork-gh.test.mjs
           node --test scripts/fork-pr-workflow.test.mjs
@@ -179,8 +180,8 @@ jobs:
             cargo_args: "-p codeg -p codeg-core -p codeg-acp -p codeg-work -p codeg-harness -p codeg-personal-agent --no-default-features --features codeg/server-bin --lib --bins"
             clippy_args: "-p codeg -p codeg-core -p codeg-acp -p codeg-work -p codeg-harness -p codeg-personal-agent --no-default-features --features codeg/server-bin --lib --bins"
           - mode: crates
-            cargo_args: "--locked --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --features codeg-history/test-utils,codeg-extension/test-utils"
-            clippy_args: "--locked --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --all-targets --features codeg-history/test-utils,codeg-extension/test-utils"
+            cargo_args: "--locked --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --exclude codeg-mobile --exclude tauri-plugin-codeg-native --exclude tauri-plugin-codeg-secrets --features codeg-history/test-utils,codeg-extension/test-utils"
+            clippy_args: "--locked --workspace --exclude codeg --exclude codeg-core --exclude codeg-acp --exclude codeg-work --exclude codeg-harness --exclude codeg-personal-agent --exclude codeg-mobile --exclude tauri-plugin-codeg-native --exclude tauri-plugin-codeg-secrets --all-targets --features codeg-history/test-utils,codeg-extension/test-utils"
     steps:
       - uses: actions/checkout@v4
 

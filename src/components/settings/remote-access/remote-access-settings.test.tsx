@@ -47,6 +47,8 @@ const relayApi = vi.hoisted(() => ({
   setSrnRegion: vi.fn<(regionId: string) => Promise<unknown>>(),
   refreshSrnRegions: vi.fn<() => Promise<unknown>>(),
   measureSrnRegions: vi.fn<() => Promise<unknown>>(),
+  getSrnAccountAutoApprove: vi.fn<() => Promise<boolean>>(),
+  setSrnAccountAutoApprove: vi.fn<(enabled: boolean) => Promise<boolean>>(),
   removeDirectDevice: vi.fn<(id: number) => Promise<void>>(),
   removeAllDirectDevices: vi.fn<() => Promise<unknown>>(),
 }))
@@ -90,6 +92,7 @@ vi.mock("@/lib/remote-access/use-remote-access", () => ({
 }))
 vi.mock("@/lib/relay/embedded", () => ({
   isRelayEmbedded: () => env.embedded,
+  isReachedThroughRelay: () => env.embedded,
 }))
 vi.mock("@/lib/transport", () => ({
   isDesktop: () => env.desktop,
@@ -235,6 +238,7 @@ beforeEach(() => {
   api.startWebServer.mockResolvedValue(info())
   api.stopWebServer.mockResolvedValue(undefined)
   api.probeWebServicePort.mockResolvedValue({ port: 3080, state: "free" })
+  relayApi.getSrnAccountAutoApprove.mockResolvedValue(false)
 })
 
 describe("RemoteAccessSettings — status card", () => {
@@ -524,6 +528,31 @@ describe("RemoteAccessSettings — relays", () => {
       expect(relayApi.setRelaySrnEnabled).toHaveBeenCalledWith(false)
     )
     await waitFor(() => expect(env.refreshRelay).toHaveBeenCalled())
+  })
+
+  /** Off by default; turning it on says what it costs right beside it. */
+  it("lets the SpaceRing account's devices in without asking once turned on", async () => {
+    env.relayStatus = relay({
+      links: [srnLink({ enabled: true, state: "online", tier: "free" })],
+    })
+    relayApi.setSrnAccountAutoApprove.mockResolvedValue(true)
+    mount()
+
+    expand("SpaceRing relay settings")
+    const toggle = screen.getByRole("switch", {
+      name: "Devices signed in to the same SpaceRing account don't need confirmation",
+    })
+    await waitFor(() => expect(toggle).not.toBeDisabled())
+    expect(toggle).not.toBeChecked()
+    expect(
+      screen.getByText(/If someone takes over your SpaceRing account/)
+    ).toBeInTheDocument()
+
+    fireEvent.click(toggle)
+    await waitFor(() =>
+      expect(relayApi.setSrnAccountAutoApprove).toHaveBeenCalledWith(true)
+    )
+    await waitFor(() => expect(toggle).toBeChecked())
   })
 
   it("says in words why a self-hosted relay was not added", async () => {
@@ -900,6 +929,23 @@ describe("RemoteAccessSettings — where it runs", () => {
     expect(screen.getByText("Manage it on the computer")).toBeInTheDocument()
     expect(screen.queryAllByRole("switch")).toHaveLength(0)
     expect(api.getWebServerStatus).not.toHaveBeenCalled()
+  })
+
+  it("inside the mobile app over direct access: says to manage it on the computer", () => {
+    const win = window as unknown as Record<string, unknown>
+    win.__CODEG_MOBILE__ = {}
+    try {
+      env.embedded = false
+      env.ui = true
+      env.desktop = false
+      mount()
+
+      expect(screen.getByText("Manage it on the computer")).toBeInTheDocument()
+      expect(screen.queryAllByRole("switch")).toHaveLength(0)
+      expect(api.getWebServerStatus).not.toHaveBeenCalled()
+    } finally {
+      delete win.__CODEG_MOBILE__
+    }
   })
 
   it("fork default: hides SpaceRing hosted relay and probes no SpaceRing regions while keeping direct access and self-hosted relays", async () => {

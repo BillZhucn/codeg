@@ -41,6 +41,7 @@ vi.mock("@/lib/transport", () => ({
 }))
 vi.mock("@/lib/relay/embedded", () => ({
   isRelayEmbedded: () => runtime.embedded,
+  isReachedThroughRelay: () => runtime.embedded,
 }))
 
 import {
@@ -85,6 +86,7 @@ function approval(
     userAgent: "Mozilla/5.0 (iPhone)",
     relayId: "srn",
     relayName: "SpaceRing",
+    source: "pair",
     sas: "482913",
     expiresAt: Date.now() + 60_000,
     noCapacity: false,
@@ -135,6 +137,18 @@ describe("hasRemoteAccessUi", () => {
     runtime.desktop = false
     runtime.embedded = true
     expect(hasRemoteAccessUi()).toBe(false)
+  })
+
+  it("is off inside the mobile app over direct access", () => {
+    const win = window as unknown as Record<string, unknown>
+    win.__CODEG_MOBILE__ = {}
+    try {
+      runtime.desktop = false
+      runtime.embedded = false
+      expect(hasRemoteAccessUi()).toBe(false)
+    } finally {
+      delete win.__CODEG_MOBILE__
+    }
   })
 
   /** A remote-desktop window's transport is only set once its connection is

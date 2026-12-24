@@ -26,7 +26,7 @@ pub const RELEASE_DOWNLOAD_BASE: &str =
 /// Synced upstream `spacering-net/codeg` release tag (without `v`).
 /// Comparing upstream's latest release against this base catches both upstream
 /// hotfixes (e.g. `v0.54.1`) and new minor/major versions (e.g. `v0.55.0`).
-pub const FORK_UPSTREAM_BASE_VERSION: &str = "0.56.0";
+pub const FORK_UPSTREAM_BASE_VERSION: &str = "0.59.0";
 
 pub const FORK_RELEASES_API_URL: &str =
     "https://api.github.com/repos/BillZhucn/codeg/releases/latest";
@@ -639,6 +639,40 @@ mod tests {
             .expect("expected offer on macos without mac installer");
         assert!(offer_macos.download_url.is_none());
         assert!(!offer_macos.in_place_supported);
+    }
+
+    #[test]
+    fn scheme_a_fork_build_ordering_and_offer() {
+        // Transition from legacy bare 0.56.2 to Scheme A <X.Y.Z-N>, numeric
+        // build ordering (2 < 10), and next upstream patch/minor bumps.
+        assert!(is_newer("0.59.0-1", "0.56.2"));
+        assert!(is_newer("0.59.0-2", "0.59.0-1"));
+        assert!(is_newer("0.59.0-10", "0.59.0-2"));
+        assert!(!is_newer("0.59.0-2", "0.59.0-10"));
+        assert!(is_newer("0.59.1-1", "0.59.0-10"));
+        assert!(is_newer("0.60.0-1", "0.59.1-2"));
+
+        let signed = sample_release(
+            "v0.59.0-1",
+            vec![
+                GitHubReleaseAsset {
+                    name: "codeg_0.59.0-1_x64-setup.exe".to_string(),
+                    browser_download_url: "https://github.com/BillZhucn/codeg/releases/download/v0.59.0-1/codeg_0.59.0-1_x64-setup.exe".to_string(),
+                },
+                GitHubReleaseAsset {
+                    name: "codeg_0.59.0-1_x64-setup.exe.sig".to_string(),
+                    browser_download_url: "https://github.com/BillZhucn/codeg/releases/download/v0.59.0-1/codeg_0.59.0-1_x64-setup.exe.sig".to_string(),
+                },
+                GitHubReleaseAsset {
+                    name: "latest.json".to_string(),
+                    browser_download_url: "https://github.com/BillZhucn/codeg/releases/download/v0.59.0-1/latest.json".to_string(),
+                },
+            ],
+        );
+        let offer = evaluate_fork_release(&signed, "0.56.2", "windows", "x86_64")
+            .expect("expected Scheme A fork update offer");
+        assert_eq!(offer.version, "0.59.0-1");
+        assert!(offer.in_place_supported);
     }
 
     #[test]

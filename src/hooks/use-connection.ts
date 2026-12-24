@@ -258,6 +258,26 @@ export function connRenderEqual(
   return true
 }
 
+/**
+ * A surface's connection status: its store entry's own, unless a `connect()`
+ * is in flight that the entry says nothing about yet.
+ *
+ * The backend call that creates an entry only returns after the agent has
+ * spawned, handshaken and resumed the session. Until then there is either no
+ * entry (a first connect) or the dropped connection's (a reconnect keeps it, so
+ * what it showed stays on screen). Read on its own, neither says anything is on
+ * its way. A live entry always wins: its status is the more specific truth.
+ */
+export function connectionStatusOf(
+  conn: Pick<ConnectionState, "status"> | null | undefined,
+  connectInFlight: boolean
+): ConnectionStatus | null {
+  const status = conn?.status ?? null
+  const live =
+    status !== null && status !== "disconnected" && status !== "error"
+  return connectInFlight && !live ? "connecting" : status
+}
+
 export function useConnection(contextKey: string): UseConnectionReturn {
   const store = useConnectionStore()
   const actions = useAcpActions()
@@ -298,7 +318,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
     return raw
   }, [store, contextKey])
   const connection = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
-  // A `connect()` that has started but not yet produced an entry. Rides the
+  // A `connect()` that has started but not yet produced its entry. Rides the
   // same per-key listener set, so one subscription covers both.
   const getPendingSnapshot = useCallback(
     () => store.getConnectPending(contextKey),
@@ -313,21 +333,7 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   const connectionId = connection?.connectionId ?? null
   const agentType = connection?.agentType ?? null
   const isViewer = connection?.isViewer ?? false
-  // An in-flight `connect()` IS "connecting", even though the store has no
-  // entry for it yet: the backend call that creates one only returns after the
-  // agent has spawned, handshaken and resumed the session, so reporting `null`
-  // for that whole stretch told every consumer "idle, nothing in flight" —
-  // which is how opening a historical conversation ended up with no composer
-  // A live entry always wins: once it is connecting/connected/prompting, its own
-  // status is the more specific truth. A terminal entry (`disconnected` /
-  // `error`) kept after a failed load must yield to a new in-flight connect so
-  // retrying surfaces `connecting` right away.
-  const connIsTerminal =
-    connection?.status === "disconnected" || connection?.status === "error"
-  const status =
-    connectPending && connIsTerminal
-      ? "connecting"
-      : (connection?.status ?? (connectPending ? "connecting" : null))
+  const status = connectionStatusOf(connection, connectPending !== undefined)
   const getConnectErrorSnapshot = useCallback(
     () => store.getConnectError(contextKey),
     [store, contextKey]
