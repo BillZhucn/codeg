@@ -7,15 +7,20 @@ import test from "node:test"
 import { fileURLToPath } from "node:url"
 
 import {
+  CODEX_BOT_GRAPHQL_LOGIN,
   CODEX_BOT_LOGIN,
   FORK_BASE_BRANCH,
   FORK_FULL_REPO,
   GITHUB_ACTIONS_BOT_EMAIL_RE,
   GIT_SAFE_CONFIG_ARGS,
+  classifyPrReviewPolicy,
+  detectCodexUsageLimitHit,
   evaluatePrGates,
+  extractCodexFindingSeverity,
   extractLatestCodexState,
   findExistingCodexReviewTrigger,
   getVerifiedUpstreamExcludeRefs,
+  isCodexBotLogin,
   parseGitIdent,
   parsePrNumber,
   resolveAllowedRepoDir,
@@ -23,6 +28,7 @@ import {
   resolveWorkflowToken,
   runForkPrWorkflow,
   summarizeCheckRuns,
+  summarizeCodexReviewRounds,
   validateStagedRelativePaths,
   validateThreadId,
   validateTopicBranch,
@@ -117,6 +123,16 @@ function makeBasePrSnapshot(overrides = {}) {
             status: null,
           },
         })} -->`,
+      },
+    ],
+    reviews: overrides.reviews ?? [],
+    reviewComments: overrides.reviewComments ?? [],
+    files: overrides.files ?? [
+      {
+        filename: "src/stores/app-workspace-store.ts",
+        status: "modified",
+        additions: 20,
+        deletions: 5,
       },
     ],
     reviewThreads: overrides.reviewThreads ?? [],
@@ -378,17 +394,20 @@ test("summarizeCheckRuns picks latest ID per check name and distinguishes skippe
   assert.equal(afterReady.hasPendingCheckRuns, false)
 })
 
-test("evaluatePrGates enforces review-first, thread resolution, Draft vs Ready, and CI checks", () => {
+test("evaluatePrGates enforces CI-first, review gate, thread resolution, and Draft vs Ready", () => {
   const readyOk = evaluatePrGates(makeBasePrSnapshot())
   assert.equal(readyOk.codexClean, true)
+  assert.equal(readyOk.ciReadyForReview, true)
+  assert.equal(readyOk.readyToRequestReview, false)
   assert.equal(readyOk.readyToMarkReady, true)
   assert.equal(readyOk.readyToMerge, true)
   assert.deepEqual(readyOk.blockers, [])
 
-  // Draft with clean Codex review -> readyToMarkReady=true, readyToMerge=false
-  const draftReadyToFlip = evaluatePrGates(
+  // Draft PR can always be marked Ready to start free CI, but is not CI-ready or mergeable
+  const draftToRunCi = evaluatePrGates(
     makeBasePrSnapshot({
       pr: { draft: true },
+      comments: [],
       checkRuns: [
         {
           id: 1,
@@ -411,10 +430,38 @@ test("evaluatePrGates enforces review-first, thread resolution, Draft vs Ready, 
       ],
     })
   )
-  assert.equal(draftReadyToFlip.readyToMarkReady, true)
-  assert.equal(draftReadyToFlip.readyToMerge, false)
+  assert.equal(draftToRunCi.ciReadyForReview, false)
+  assert.equal(draftToRunCi.readyToRequestReview, false)
+  assert.equal(draftToRunCi.readyToMarkReady, true)
+  assert.equal(draftToRunCi.readyToMerge, false)
 
-  // Stale Codex commit SHA blocks both ready and merge
+  // Ready standard PR with green CI and no Codex review yet -> readyToRequestReview=true
+  const ciGreenNeedsReview = evaluatePrGates(
+    makeBasePrSnapshot({ comments: [] })
+  )
+  assert.equal(ciGreenNeedsReview.ciReadyForReview, true)
+  assert.equal(ciGreenNeedsReview.readyToRequestReview, true)
+  assert.equal(ciGreenNeedsReview.readyToMerge, false)
+
+  // Ready exempt PR with green CI -> readyToRequestReview=false, readyToMerge=true
+  const ciGreenExempt = evaluatePrGates(
+    makeBasePrSnapshot({
+      comments: [],
+      files: [
+        {
+          filename: "src/components/ui/image-preview-dialog.tsx",
+          status: "modified",
+          additions: 10,
+          deletions: 2,
+        },
+      ],
+    })
+  )
+  assert.equal(ciGreenExempt.ciReadyForReview, true)
+  assert.equal(ciGreenExempt.readyToRequestReview, false)
+  assert.equal(ciGreenExempt.readyToMerge, true)
+
+  // Stale Codex commit SHA keeps PR eligible for review once CI is green, blocks merge
   const staleSha = evaluatePrGates(
     makeBasePrSnapshot({
       comments: [
@@ -433,21 +480,23 @@ test("evaluatePrGates enforces review-first, thread resolution, Draft vs Ready, 
     })
   )
   assert.equal(staleSha.codexClean, false)
-  assert.equal(staleSha.readyToMarkReady, false)
+  assert.equal(staleSha.readyToRequestReview, true)
+  assert.equal(staleSha.readyToMarkReady, true)
   assert.equal(staleSha.readyToMerge, false)
 
-  // Codex unresolved findings / unresolved thread block both ready and merge
+  // Unresolved review thread blocks merge
   const unresolved = evaluatePrGates(
     makeBasePrSnapshot({
       reviewThreads: [{ id: "PRRT_12345678", isResolved: false }],
     })
   )
-  assert.equal(unresolved.readyToMarkReady, false)
+  assert.equal(unresolved.readyToMarkReady, true)
   assert.equal(unresolved.readyToMerge, false)
 
-  // Pending workflow runs block merge
+  // Pending workflow runs block CI readiness, review trigger, and merge
   const pendingWf = evaluatePrGates(
     makeBasePrSnapshot({
+      comments: [],
       workflowRuns: [
         {
           id: 99,
@@ -458,6 +507,8 @@ test("evaluatePrGates enforces review-first, thread resolution, Draft vs Ready, 
       ],
     })
   )
+  assert.equal(pendingWf.ciReadyForReview, false)
+  assert.equal(pendingWf.readyToRequestReview, false)
   assert.equal(pendingWf.readyToMerge, false)
 })
 
@@ -468,12 +519,25 @@ function setupMockGhHandlers({
   workflowRuns,
   comments,
   commits,
+  reviews,
+  reviewComments,
+  files,
 }) {
   const headSha = pr.head.sha
   const effectiveCommits = commits ?? [
     {
       sha: headSha,
       commit: { committer: { date: "2026-01-01T00:00:00Z" } },
+    },
+  ]
+  const effectiveReviews = reviews ?? []
+  const effectiveReviewComments = reviewComments ?? []
+  const effectiveFiles = files ?? [
+    {
+      filename: "src/stores/app-workspace-store.ts",
+      status: "modified",
+      additions: 20,
+      deletions: 5,
     },
   ]
   return {
@@ -543,14 +607,19 @@ function setupMockGhHandlers({
             `repos/${FORK_FULL_REPO}/pulls/${pr.number}/reviews`
           )
         ) {
-          return JSON.stringify([])
+          return JSON.stringify(effectiveReviews)
         }
         if (
           pathArg.startsWith(
             `repos/${FORK_FULL_REPO}/pulls/${pr.number}/comments`
           )
         ) {
-          return JSON.stringify([])
+          return JSON.stringify(effectiveReviewComments)
+        }
+        if (
+          pathArg.startsWith(`repos/${FORK_FULL_REPO}/pulls/${pr.number}/files`)
+        ) {
+          return JSON.stringify(effectiveFiles)
         }
         if (
           pathArg.startsWith(
@@ -581,11 +650,11 @@ function setupMockGhHandlers({
   }
 }
 
-test("create defaults to --draft and ready enforces Codex gate before marking ready", () => {
+test("create defaults to Ready, supports --draft, and ready opens Draft PRs for CI-first", () => {
   const headSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   const snap = makeBasePrSnapshot({
     headSha,
-    pr: { number: 15, draft: true },
+    pr: { number: 15, draft: false },
     comments: [],
     checkRuns: [
       {
@@ -611,9 +680,9 @@ test("create defaults to --draft and ready enforces Codex gate before marking re
       data: {
         repository: {
           pullRequest: {
-            isDraft: true,
+            isDraft: false,
             mergeable: "MERGEABLE",
-            mergeStateStatus: "DRAFT",
+            mergeStateStatus: "CLEAN",
             reviewThreads: {
               pageInfo: { hasNextPage: false, endCursor: null },
               nodes: [],
@@ -645,24 +714,82 @@ test("create defaults to --draft and ready enforces Codex gate before marking re
   )
   assert.equal(status, 0)
   const createCall = ghActions.find((a) => a[0] === "pr" && a[1] === "create")
-  assert.ok(createCall.includes("--draft"))
-  assert.equal(JSON.parse(stdout.read()).draft, true)
+  assert.equal(createCall.includes("--draft"), false)
+  assert.equal(JSON.parse(stdout.read()).draft, false)
 
-  // ready fails while Codex review is missing
+  // --draft explicitly creates a Draft PR; combining --draft and --ready is rejected
+  const draftActions = []
+  const draftSnap = makeBasePrSnapshot({
+    headSha,
+    pr: { number: 15, draft: true },
+    comments: [],
+    checkRuns: snap.checkRuns,
+  })
+  const draftMock = setupMockGhHandlers({
+    pr: draftSnap.pr,
+    checkRuns: draftSnap.checkRuns,
+    workflowRuns: draftSnap.workflowRuns,
+    comments: draftSnap.comments,
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: true,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "DRAFT",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+  })
+  const draftCreateOut = makeCaptureStream()
+  runForkPrWorkflow(
+    ["create", "--title", "chore: wip", "--body-file", "pr-body.md", "--draft"],
+    {
+      repoRoot: "/repo",
+      fs: makeFakeFs(),
+      pathOpts: { caseInsensitive: false },
+      resolveToken: () => "tok-fork",
+      execFile(bin, args, opts) {
+        if (bin === "gh") draftActions.push(args)
+        return draftMock.execHandler(bin, args, opts)
+      },
+      stdout: draftCreateOut.stream,
+    }
+  )
+  assert.ok(
+    draftActions
+      .find((a) => a[0] === "pr" && a[1] === "create")
+      .includes("--draft")
+  )
+  assert.equal(JSON.parse(draftCreateOut.read()).draft, true)
+
   assert.throws(
     () =>
-      runForkPrWorkflow(["ready", "15"], {
-        repoRoot: "/repo",
-        fs: makeFakeFs(),
-        resolveToken: () => "tok-fork",
-        execFile: (bin, args, opts) => mock.execHandler(bin, args, opts),
-        stdout: makeCaptureStream().stream,
-      }),
+      runForkPrWorkflow(
+        [
+          "create",
+          "--title",
+          "chore: conflict",
+          "--body-file",
+          "pr-body.md",
+          "--draft",
+          "--ready",
+        ],
+        {
+          repoRoot: "/repo",
+          fs: makeFakeFs(),
+          resolveToken: () => "tok-fork",
+        }
+      ),
     CliError
   )
 
-  // Once Codex completes cleanly on headSha, ready succeeds
-  snap.comments.push(makeBasePrSnapshot({ headSha }).comments[0])
+  // ready marks Draft PR ready immediately even before Codex review runs (CI-first)
   const readyCalls = []
   const readyOut = makeCaptureStream()
   runForkPrWorkflow(["ready", "15"], {
@@ -674,7 +801,7 @@ test("create defaults to --draft and ready enforces Codex gate before marking re
         readyCalls.push(args)
         return ""
       }
-      return mock.execHandler(bin, args, opts)
+      return draftMock.execHandler(bin, args, opts)
     },
     stdout: readyOut.stream,
   })
@@ -1249,7 +1376,7 @@ test("findExistingCodexReviewTrigger and review prevent duplicate triggers per h
   const basePr = {
     number: 44,
     state: "open",
-    draft: true,
+    draft: false,
     head: { ref: "fork/feat-single-trigger", sha: headSha },
     base: { ref: FORK_BASE_BRANCH },
   }
@@ -1257,7 +1384,7 @@ test("findExistingCodexReviewTrigger and review prevent duplicate triggers per h
     data: {
       repository: {
         pullRequest: {
-          isDraft: true,
+          isDraft: false,
           mergeable: "MERGEABLE",
           mergeStateStatus: "CLEAN",
           reviewThreads: {
@@ -1292,8 +1419,29 @@ test("findExistingCodexReviewTrigger and review prevent duplicate triggers per h
   const queuedMock = setupMockGhHandlers({
     pr: basePr,
     gql: baseGql,
-    checkRuns: [],
-    workflowRuns: [],
+    checkRuns: [
+      {
+        id: 201,
+        name: "Frontend checks (Linux)",
+        status: "completed",
+        conclusion: "success",
+      },
+      {
+        id: 202,
+        name: "Rust checks (Linux)",
+        status: "completed",
+        conclusion: "success",
+      },
+    ],
+    workflowRuns: [
+      {
+        id: 9001,
+        name: "Fork CI",
+        event: "pull_request",
+        status: "completed",
+        conclusion: "success",
+      },
+    ],
     comments: queuedComments,
     commits: [{ sha: headSha, commit: { committer: { date: commitDate } } }],
   })
@@ -1577,6 +1725,885 @@ test("push allows GitHub Actions bot commits in history while local identity sta
       ),
     /non-noreply/
   )
+})
+
+test("classifyPrReviewPolicy separates exempt low-risk PRs from standard PRs", () => {
+  const acpOk = classifyPrReviewPolicy(
+    { head: { ref: "fork/feat-acp-bump-antigravity-1.6.4" } },
+    [
+      {
+        filename: "src-tauri/crates/codeg-core/src/acp/registry.rs",
+        status: "modified",
+        additions: 14,
+        deletions: 14,
+      },
+      {
+        filename: "src-tauri/crates/codeg-acp/src/acp/latest_release.rs",
+        status: "modified",
+        additions: 10,
+        deletions: 10,
+      },
+    ]
+  )
+  assert.equal(acpOk.tier, "exempt")
+  assert.equal(acpOk.reason, "acp_bump")
+  assert.equal(acpOk.codexRequired, false)
+
+  const acpExtra = classifyPrReviewPolicy(
+    { head: { ref: "fork/feat-acp-bump-antigravity-1.6.4" } },
+    [
+      {
+        filename: "src-tauri/crates/codeg-core/src/acp/registry.rs",
+        status: "modified",
+      },
+      { filename: "src/lib/api.ts", status: "modified" },
+    ]
+  )
+  assert.equal(acpExtra.tier, "standard")
+
+  const releaseOk = classifyPrReviewPolicy(
+    {
+      head: { ref: "fork/feat-release-v0.59.0-2" },
+      title: "chore(release): prepare v0.59.0-2",
+    },
+    [
+      { filename: "package.json", status: "modified" },
+      { filename: "src-tauri/Cargo.lock", status: "modified" },
+      { filename: "FORK_CHANGELOG.md", status: "modified" },
+    ]
+  )
+  assert.equal(releaseOk.reason, "release_prep")
+  assert.equal(releaseOk.codexRequired, false)
+
+  const releaseSneaky = classifyPrReviewPolicy(
+    {
+      head: { ref: "fork/feat-release-v0.59.0-2" },
+      title: "chore(release): prepare v0.59.0-2",
+    },
+    [
+      { filename: "package.json", status: "modified" },
+      { filename: "src/components/ui/button.tsx", status: "modified" },
+    ]
+  )
+  assert.equal(releaseSneaky.tier, "standard")
+
+  assert.equal(
+    classifyPrReviewPolicy({}, [{ filename: "docs/a.md", status: "modified" }])
+      .reason,
+    "docs_only"
+  )
+  assert.equal(
+    classifyPrReviewPolicy({}, [
+      { filename: "src-tauri/genui/spec.md", status: "modified" },
+    ]).tier,
+    "standard"
+  )
+  assert.equal(
+    classifyPrReviewPolicy({}, [
+      {
+        filename: "docs/moved.md",
+        previous_filename: "src/lib/api.ts",
+        status: "renamed",
+      },
+    ]).tier,
+    "standard"
+  )
+
+  assert.equal(
+    classifyPrReviewPolicy({}, [
+      { filename: "src/i18n/messages/en.json", status: "modified" },
+      { filename: "src/components/ui/button.test.tsx", status: "modified" },
+      { filename: "src/app/globals.css", status: "modified" },
+    ]).reason,
+    "tests_or_i18n_only"
+  )
+  assert.equal(
+    classifyPrReviewPolicy({}, [
+      { filename: "scripts/fork-pr-workflow.test.mjs", status: "modified" },
+    ]).tier,
+    "standard"
+  )
+
+  const smallUi = classifyPrReviewPolicy({}, [
+    {
+      filename: "src/components/ui/image-preview-dialog.tsx",
+      status: "modified",
+      additions: 44,
+      deletions: 13,
+    },
+    {
+      filename: "src/hooks/use-picture-zoom.ts",
+      status: "modified",
+      additions: 11,
+      deletions: 1,
+    },
+    {
+      filename: "src/components/ui/image-preview-dialog.test.tsx",
+      status: "modified",
+      additions: 62,
+      deletions: 0,
+    },
+  ])
+  assert.equal(smallUi.tier, "exempt")
+  assert.equal(smallUi.reason, "small_ui_only")
+  assert.equal(smallUi.prodFileCount, 2)
+  assert.equal(smallUi.prodChangedLines, 69)
+
+  // Over 2 prod files, over 100 prod lines, high-risk paths, or missing counts stay standard
+  assert.equal(
+    classifyPrReviewPolicy({}, [
+      { filename: "src/a.tsx", additions: 1, deletions: 0 },
+      { filename: "src/b.tsx", additions: 1, deletions: 0 },
+      { filename: "src/c.tsx", additions: 1, deletions: 0 },
+    ]).tier,
+    "standard"
+  )
+  assert.equal(
+    classifyPrReviewPolicy({}, [
+      { filename: "src/a.tsx", additions: 60, deletions: 41 },
+    ]).tier,
+    "standard"
+  )
+  assert.equal(
+    classifyPrReviewPolicy({}, [
+      {
+        filename: "src/stores/app-workspace-store.ts",
+        additions: 1,
+        deletions: 1,
+      },
+    ]).tier,
+    "standard"
+  )
+  assert.equal(
+    classifyPrReviewPolicy({}, [
+      {
+        filename: "src/contexts/acp-connections-context.tsx",
+        additions: 1,
+        deletions: 1,
+      },
+    ]).tier,
+    "standard"
+  )
+  assert.equal(
+    classifyPrReviewPolicy({}, [
+      {
+        filename: "src/components/conversations/conversation-detail-panel.tsx",
+        additions: 1,
+        deletions: 1,
+      },
+    ]).tier,
+    "standard"
+  )
+  assert.equal(
+    classifyPrReviewPolicy({}, [{ filename: "src/a.tsx" }]).tier,
+    "standard"
+  )
+  assert.equal(
+    classifyPrReviewPolicy({}, [
+      { filename: "src-tauri/src/lib.rs", additions: 1, deletions: 0 },
+    ]).tier,
+    "standard"
+  )
+  assert.equal(classifyPrReviewPolicy({}, []).tier, "standard")
+  assert.equal(classifyPrReviewPolicy({}, null).tier, "standard")
+})
+
+test("findExistingCodexReviewTrigger retries after failed status and detects usage limits", () => {
+  const headSha = "1234567890abcdef1234567890abcdef12345678"
+  const failedComments = [
+    {
+      id: 1,
+      user: { login: "BillZhucn" },
+      created_at: "2026-12-24T22:17:16Z",
+      body: `@codex review\n<!-- fork-pr-review-request:v1 ${headSha} -->`,
+    },
+    {
+      id: 2,
+      user: { login: CODEX_BOT_LOGIN },
+      created_at: "2026-12-24T22:17:23Z",
+      updated_at: "2026-12-24T22:17:23Z",
+      body: `<!-- codex-review-state:v1 ${JSON.stringify({
+        code_review: {
+          commit_sha: headSha,
+          has_any_findings: true,
+          has_unresolved_findings: true,
+          status: "failed",
+        },
+        security_review: {
+          commit_sha: null,
+          has_any_findings: null,
+          has_unresolved_findings: null,
+          status: null,
+        },
+      })} -->`,
+    },
+    {
+      id: 3,
+      user: { login: CODEX_BOT_LOGIN },
+      created_at: "2026-12-24T22:17:25Z",
+      body: "You have reached your Codex usage limits for code reviews.",
+    },
+  ]
+
+  assert.equal(detectCodexUsageLimitHit(failedComments), true)
+  assert.deepEqual(
+    findExistingCodexReviewTrigger(
+      headSha,
+      failedComments,
+      "2026-12-24T22:15:00Z"
+    ),
+    { blocked: false, retryingFailed: true }
+  )
+
+  // Posting a new retry comment after failedAt blocks duplicate retries again
+  const retriedComments = [
+    ...failedComments,
+    {
+      id: 4,
+      user: { login: "BillZhucn" },
+      created_at: "2026-12-24T22:30:00Z",
+      body: `@codex review\n<!-- fork-pr-review-request:v1 ${headSha} -->`,
+    },
+  ]
+  assert.deepEqual(
+    findExistingCodexReviewTrigger(
+      headSha,
+      retriedComments,
+      "2026-12-24T22:15:00Z"
+    ),
+    {
+      blocked: true,
+      reason: "already_requested",
+      headSha,
+      commentId: 4,
+      createdAt: "2026-12-24T22:30:00Z",
+    }
+  )
+})
+
+test("summarizeCodexReviewRounds, P0/P1 gating, exempt PRs, and merge --skip-review-check", () => {
+  assert.equal(isCodexBotLogin(CODEX_BOT_LOGIN), true)
+  assert.equal(isCodexBotLogin(CODEX_BOT_GRAPHQL_LOGIN), true)
+  assert.equal(isCodexBotLogin("BillZhucn"), false)
+  assert.equal(extractCodexFindingSeverity("![P1 Badge](url)"), "P1")
+  assert.equal(extractCodexFindingSeverity("![P2 Badge](url)"), "P2")
+  assert.equal(extractCodexFindingSeverity("no badge"), null)
+
+  const sha1 = "1111111111111111111111111111111111111111"
+  const sha2 = "2222222222222222222222222222222222222222"
+  const sha3 = "3333333333333333333333333333333333333333"
+
+  // Exempt small_ui_only PR satisfies gate even with a prior failed usage-limit state
+  const exemptGate = evaluatePrGates(
+    makeBasePrSnapshot({
+      headSha: sha1,
+      pr: { draft: true },
+      files: [
+        {
+          filename: "src/components/ui/image-preview-dialog.tsx",
+          status: "modified",
+          additions: 10,
+          deletions: 2,
+        },
+      ],
+      comments: [
+        {
+          id: 1,
+          user: { login: CODEX_BOT_LOGIN },
+          created_at: "2026-12-24T22:17:23Z",
+          body: `<!-- codex-review-state:v1 ${JSON.stringify({
+            code_review: {
+              commit_sha: sha1,
+              status: "failed",
+              has_unresolved_findings: true,
+            },
+          })} -->`,
+        },
+        {
+          id: 2,
+          user: { login: CODEX_BOT_LOGIN },
+          created_at: "2026-12-24T22:17:25Z",
+          body: "You have reached your Codex usage limits for code reviews.",
+        },
+      ],
+    })
+  )
+  assert.equal(exemptGate.codexUsageLimitHit, true)
+  assert.equal(exemptGate.codexSatisfied, true)
+  assert.equal(exemptGate.codexSatisfactionReason, "exempt")
+  assert.equal(exemptGate.readyToMarkReady, true)
+
+  // Exempt PR still blocks while a review is actively running
+  const exemptRunning = evaluatePrGates(
+    makeBasePrSnapshot({
+      headSha: sha1,
+      files: [
+        {
+          filename: "docs/guide.md",
+          status: "modified",
+          additions: 5,
+          deletions: 0,
+        },
+      ],
+      comments: [
+        {
+          id: 1,
+          user: { login: CODEX_BOT_LOGIN },
+          body: `<!-- codex-review-state:v1 ${JSON.stringify({
+            code_review: { commit_sha: sha1, status: "running" },
+          })} -->`,
+        },
+      ],
+    })
+  )
+  assert.equal(exemptRunning.codexSatisfied, false)
+  assert.equal(exemptRunning.readyToMerge, false)
+
+  // Standard PR with 2 completed P2 rounds and 0 unresolved threads hits round cap
+  const roundCapSnap = makeBasePrSnapshot({
+    headSha: sha3,
+    comments: [
+      {
+        id: 10,
+        user: { login: CODEX_BOT_LOGIN },
+        body: `<!-- codex-review-state:v1 ${JSON.stringify({
+          code_review: {
+            commit_sha: sha2,
+            has_any_findings: true,
+            has_unresolved_findings: true,
+            status: "completed",
+          },
+        })} -->`,
+      },
+    ],
+    reviewComments: [
+      {
+        id: 101,
+        pull_request_review_id: 1,
+        user: { login: CODEX_BOT_LOGIN },
+        original_commit_id: sha1,
+        body: "![P2 Badge](x) minor edge case 1",
+      },
+      {
+        id: 102,
+        pull_request_review_id: 2,
+        user: { login: CODEX_BOT_LOGIN },
+        original_commit_id: sha2,
+        body: "![P2 Badge](x) minor edge case 2",
+      },
+    ],
+    reviewThreads: [{ id: "PRRT_resolved1", isResolved: true }],
+  })
+  const roundCapGate = evaluatePrGates(roundCapSnap)
+  assert.equal(roundCapGate.codexCompletedRounds, 2)
+  assert.equal(roundCapGate.codexLatestReviewHasHighSeverity, false)
+  assert.equal(roundCapGate.codexRoundCapReached, true)
+  assert.equal(roundCapGate.codexSatisfied, true)
+  assert.equal(roundCapGate.codexSatisfactionReason, "round_cap")
+  assert.equal(roundCapGate.readyToMarkReady, true)
+  assert.equal(roundCapGate.readyToMerge, true)
+
+  // Standard PR with P1 in Round 2 does NOT cap out and allows Round 3
+  const p1RoundComments = [
+    {
+      id: 201,
+      pull_request_review_id: 1,
+      user: { login: CODEX_BOT_LOGIN },
+      original_commit_id: sha1,
+      body: "![P2 Badge](x) minor edge case",
+    },
+    {
+      id: 202,
+      pull_request_review_id: 2,
+      user: { login: CODEX_BOT_LOGIN },
+      original_commit_id: sha2,
+      body: "![P1 Badge](x) real data loss risk",
+    },
+  ]
+  const p1Gate = evaluatePrGates(
+    makeBasePrSnapshot({
+      headSha: sha3,
+      comments: roundCapSnap.comments,
+      reviewComments: p1RoundComments,
+      reviewThreads: [],
+    })
+  )
+  assert.equal(p1Gate.codexCompletedRounds, 2)
+  assert.equal(p1Gate.codexLatestReviewHasHighSeverity, true)
+  assert.equal(p1Gate.codexRoundCapReached, false)
+  assert.equal(p1Gate.codexSatisfied, false)
+
+  // GraphQL login without [bot] still flags unresolved P1 findings on exempt PRs
+  const gqlP1Summary = summarizeCodexReviewRounds({
+    reviewThreads: [
+      {
+        id: "PRRT_high1",
+        isResolved: false,
+        comments: {
+          nodes: [
+            {
+              author: { login: CODEX_BOT_GRAPHQL_LOGIN },
+              body: "![P1 Badge](x) severe issue",
+            },
+          ],
+        },
+      },
+    ],
+  })
+  assert.equal(gqlP1Summary.unresolvedHighSeverityCount, 1)
+
+  // Abbreviated SHA in receipt (7 chars) deduplicates with full 40-char SHA in state/review
+  const abbrevSummary = summarizeCodexReviewRounds({
+    comments: [
+      {
+        id: 1,
+        user: { login: CODEX_BOT_LOGIN },
+        body: `<!-- codex-review-state:v1 ${JSON.stringify({
+          code_review: {
+            commit_sha: "1234567890abcdef1234567890abcdef12345678",
+            status: "completed",
+            has_any_findings: true,
+            has_unresolved_findings: true,
+          },
+        })} -->`,
+      },
+      {
+        id: 2,
+        user: { login: CODEX_BOT_LOGIN },
+        body: "<!-- codex-review-receipt:v1 -->\n**Reviewed commit:** `1234567`",
+      },
+    ],
+    reviews: [
+      {
+        id: 10,
+        user: { login: CODEX_BOT_LOGIN },
+        state: "COMMENTED",
+        commit_id: "1234567890abcdef1234567890abcdef12345678",
+        body: "review body",
+      },
+    ],
+    reviewComments: [
+      {
+        id: 20,
+        pull_request_review_id: 10,
+        user: { login: CODEX_BOT_LOGIN },
+        original_commit_id: "1234567890",
+        body: "![P1 Badge](x) matches full state SHA",
+      },
+    ],
+  })
+  assert.equal(abbrevSummary.completedRounds, 1)
+  assert.deepEqual(abbrevSummary.completedCommitKeys, [
+    "1234567890abcdef1234567890abcdef12345678",
+  ])
+  assert.equal(abbrevSummary.latestReviewHasHighSeverity, true)
+
+  // handleReview skips exempt PR without POSTing unless --force is passed
+  const exemptPrMock = setupMockGhHandlers({
+    pr: {
+      number: 85,
+      state: "open",
+      draft: true,
+      head: { ref: "fork/fix-ui-tiny", sha: sha1 },
+      base: { ref: FORK_BASE_BRANCH },
+    },
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: true,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "DRAFT",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+    checkRuns: [],
+    workflowRuns: [],
+    comments: [],
+    files: [
+      {
+        filename: "src/components/ui/image-preview-dialog.tsx",
+        status: "modified",
+        additions: 12,
+        deletions: 4,
+      },
+    ],
+  })
+  let postCount = 0
+  const skipOut = makeCaptureStream()
+  runForkPrWorkflow(["review", "85"], {
+    repoRoot: "/repo",
+    fs: makeFakeFs(),
+    resolveToken: () => "tok-fork",
+    execFile(bin, args, opts) {
+      if (bin === "gh" && args.includes("POST")) {
+        postCount += 1
+        return JSON.stringify({ id: 500 })
+      }
+      return exemptPrMock.execHandler(bin, args, opts)
+    },
+    stdout: skipOut.stream,
+  })
+  assert.equal(postCount, 0)
+  assert.equal(JSON.parse(skipOut.read()).exempt, true)
+
+  runForkPrWorkflow(["review", "85", "--force"], {
+    repoRoot: "/repo",
+    fs: makeFakeFs(),
+    resolveToken: () => "tok-fork",
+    execFile(bin, args, opts) {
+      if (bin === "gh" && args.includes("POST")) {
+        postCount += 1
+        return JSON.stringify({ id: 501 })
+      }
+      return exemptPrMock.execHandler(bin, args, opts)
+    },
+    stdout: makeCaptureStream().stream,
+  })
+  assert.equal(postCount, 1)
+
+  // handleReview blocks Round 3 on capped PR (P2 only) and allows Round 3 on P1 PR
+  const capMock = setupMockGhHandlers({
+    pr: roundCapSnap.pr,
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: false,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+    checkRuns: roundCapSnap.checkRuns,
+    workflowRuns: roundCapSnap.workflowRuns,
+    comments: roundCapSnap.comments,
+    reviewComments: roundCapSnap.reviewComments,
+  })
+  assert.throws(
+    () =>
+      runForkPrWorkflow(["review", "12"], {
+        repoRoot: "/repo",
+        fs: makeFakeFs(),
+        resolveToken: () => "tok-fork",
+        execFile: (bin, args, opts) => capMock.execHandler(bin, args, opts),
+      }),
+    /round 3/i
+  )
+
+  const p1Mock = setupMockGhHandlers({
+    pr: roundCapSnap.pr,
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: false,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+    checkRuns: roundCapSnap.checkRuns,
+    workflowRuns: roundCapSnap.workflowRuns,
+    comments: roundCapSnap.comments,
+    reviewComments: p1RoundComments,
+  })
+  const p1ReviewOut = makeCaptureStream()
+  runForkPrWorkflow(["review", "12"], {
+    repoRoot: "/repo",
+    fs: makeFakeFs(),
+    resolveToken: () => "tok-fork",
+    execFile(bin, args, opts) {
+      if (bin === "gh" && args.includes("POST")) {
+        return JSON.stringify({ id: 777 })
+      }
+      return p1Mock.execHandler(bin, args, opts)
+    },
+    stdout: p1ReviewOut.stream,
+  })
+  assert.equal(JSON.parse(p1ReviewOut.read()).round, 3)
+
+  // handleMerge --skip-review-check succeeds with clean CI & 0 threads even without Codex
+  const noCodexSnap = makeBasePrSnapshot({
+    pr: { number: 88, draft: false },
+    comments: [],
+  })
+  const noCodexMock = setupMockGhHandlers({
+    pr: noCodexSnap.pr,
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: false,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+    checkRuns: noCodexSnap.checkRuns,
+    workflowRuns: noCodexSnap.workflowRuns,
+    comments: [],
+  })
+  assert.throws(
+    () =>
+      runForkPrWorkflow(["merge", "88"], {
+        repoRoot: "/repo",
+        fs: makeFakeFs(),
+        resolveToken: () => "tok-fork",
+        execFile: (bin, args, opts) => noCodexMock.execHandler(bin, args, opts),
+      }),
+    CliError
+  )
+  const skipMergeOut = makeCaptureStream()
+  runForkPrWorkflow(["merge", "88", "--skip-review-check"], {
+    repoRoot: "/repo",
+    fs: makeFakeFs(),
+    resolveToken: () => "tok-fork",
+    execFile(bin, args, opts) {
+      if (bin === "gh" && args[0] === "pr" && args[1] === "merge") {
+        return ""
+      }
+      return noCodexMock.execHandler(bin, args, opts)
+    },
+    stdout: skipMergeOut.stream,
+  })
+  assert.equal(JSON.parse(skipMergeOut.read()).skippedReviewCheck, true)
+
+  // --skip-review-check still refuses when CI failed
+  const badCiMock = setupMockGhHandlers({
+    pr: noCodexSnap.pr,
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: false,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+    checkRuns: [
+      {
+        id: 1,
+        name: "Frontend checks (Linux)",
+        status: "completed",
+        conclusion: "failure",
+      },
+      {
+        id: 2,
+        name: "Rust checks (Linux)",
+        status: "completed",
+        conclusion: "success",
+      },
+    ],
+    workflowRuns: noCodexSnap.workflowRuns,
+    comments: [],
+  })
+  assert.throws(
+    () =>
+      runForkPrWorkflow(["merge", "88", "--skip-review-check"], {
+        repoRoot: "/repo",
+        fs: makeFakeFs(),
+        resolveToken: () => "tok-fork",
+        execFile: (bin, args, opts) => badCiMock.execHandler(bin, args, opts),
+      }),
+    /Frontend checks/
+  )
+})
+
+test("review enforces CI-first before spending Codex credits on standard PRs", () => {
+  const headSha = "9999999999999999999999999999999999999999"
+  const draftMock = setupMockGhHandlers({
+    pr: {
+      number: 91,
+      state: "open",
+      draft: true,
+      head: { ref: "fork/feat-ci-first", sha: headSha },
+      base: { ref: FORK_BASE_BRANCH },
+    },
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: true,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "DRAFT",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+    checkRuns: [],
+    workflowRuns: [],
+    comments: [],
+  })
+  assert.throws(
+    () =>
+      runForkPrWorkflow(["review", "91"], {
+        repoRoot: "/repo",
+        fs: makeFakeFs(),
+        resolveToken: () => "tok-fork",
+        execFile: (bin, args, opts) => draftMock.execHandler(bin, args, opts),
+      }),
+    /still in Draft/
+  )
+
+  const pendingCiMock = setupMockGhHandlers({
+    pr: {
+      number: 91,
+      state: "open",
+      draft: false,
+      head: { ref: "fork/feat-ci-first", sha: headSha },
+      base: { ref: FORK_BASE_BRANCH },
+    },
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: false,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+    checkRuns: [
+      {
+        id: 1,
+        name: "Frontend checks (Linux)",
+        status: "in_progress",
+        conclusion: null,
+      },
+    ],
+    workflowRuns: [
+      {
+        id: 10,
+        name: "Fork CI",
+        status: "in_progress",
+        conclusion: null,
+      },
+    ],
+    comments: [],
+  })
+  assert.throws(
+    () =>
+      runForkPrWorkflow(["review", "91"], {
+        repoRoot: "/repo",
+        fs: makeFakeFs(),
+        resolveToken: () => "tok-fork",
+        execFile: (bin, args, opts) =>
+          pendingCiMock.execHandler(bin, args, opts),
+      }),
+    /Fork CI must pass cleanly/
+  )
+
+  const failedCiMock = setupMockGhHandlers({
+    pr: {
+      number: 91,
+      state: "open",
+      draft: false,
+      head: { ref: "fork/feat-ci-first", sha: headSha },
+      base: { ref: FORK_BASE_BRANCH },
+    },
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: false,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+    checkRuns: [
+      {
+        id: 1,
+        name: "Frontend checks (Linux)",
+        status: "completed",
+        conclusion: "failure",
+      },
+      {
+        id: 2,
+        name: "Rust checks (Linux)",
+        status: "completed",
+        conclusion: "success",
+      },
+    ],
+    workflowRuns: [
+      {
+        id: 10,
+        name: "Fork CI",
+        status: "completed",
+        conclusion: "failure",
+      },
+    ],
+    comments: [],
+  })
+  assert.throws(
+    () =>
+      runForkPrWorkflow(["review", "91"], {
+        repoRoot: "/repo",
+        fs: makeFakeFs(),
+        resolveToken: () => "tok-fork",
+        execFile: (bin, args, opts) =>
+          failedCiMock.execHandler(bin, args, opts),
+      }),
+    /Fork CI must pass cleanly/
+  )
+
+  // --force overrides the CI-first guard when explicitly requested
+  let forcePosted = false
+  runForkPrWorkflow(["review", "91", "--force"], {
+    repoRoot: "/repo",
+    fs: makeFakeFs(),
+    resolveToken: () => "tok-fork",
+    execFile(bin, args, opts) {
+      if (bin === "gh" && args.includes("POST")) {
+        forcePosted = true
+        return JSON.stringify({ id: 901 })
+      }
+      return failedCiMock.execHandler(bin, args, opts)
+    },
+    stdout: makeCaptureStream().stream,
+  })
+  assert.equal(forcePosted, true)
 })
 
 test("CLI subprocess smoke tests for --help and rejected subcommands", () => {
