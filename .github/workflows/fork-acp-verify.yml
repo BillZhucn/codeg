@@ -142,7 +142,7 @@ jobs:
   publish-and-pr:
     needs: [check, smoke-matrix]
     if: always() && github.repository != 'spacering-net/codeg' && needs.check.outputs.has_targets == 'true'
-    name: Publish summary and open Draft bump PR
+    name: Publish summary and open ACP bump PR
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
@@ -179,7 +179,7 @@ jobs:
           cat acp-verify-summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - id: open_pr
-        name: Apply verified bump and open Draft PR
+        name: Apply verified bump and open ACP bump PR
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.FORK_ACP_BOT_TOKEN || secrets.GITHUB_TOKEN }}
@@ -320,17 +320,26 @@ jobs:
               continue
             fi
 
-            if PR_JSON=$(node scripts/fork-pr-workflow.mjs create \
-              --title "chore(acp): bump ${DISPLAY_NAME} to ${LATEST_VER}" \
-              --body-file "acp-bump-artifacts/pr-body-${AGENT}.md" \
-              --head "${BRANCH}" 2>"acp-bump-artifacts/pr-create-${AGENT}.err"); then
-              PR_NUM=$(node -e 'const d=JSON.parse(process.argv[1]);console.log(d.pr??"")' "${PR_JSON}")
+            CREATE_ARGS=(
+              create
+              --title "chore(acp): bump ${DISPLAY_NAME} to ${LATEST_VER}"
+              --body-file "acp-bump-artifacts/pr-body-${AGENT}.md"
+              --head "${BRANCH}"
+            )
+            if [[ "${USING_PAT}" == "true" ]]; then
+              CREATE_ARGS+=(--ready)
+            else
+              CREATE_ARGS+=(--draft)
+            fi
+            if PR_JSON=$(node scripts/fork-pr-workflow.mjs "${CREATE_ARGS[@]}" 2>"acp-bump-artifacts/pr-create-${AGENT}.err"); then
               PR_URL=$(node -e 'const d=JSON.parse(process.argv[1]);console.log(d.url??"")' "${PR_JSON}")
-              echo "Created Draft PR: ${PR_URL}"
-              if [[ -n "${PR_NUM}" ]]; then
-                node scripts/fork-pr-workflow.mjs review "${PR_NUM}" || echo "::warning::Failed posting @codex review comment on PR #${PR_NUM}"
+              if [[ "${USING_PAT}" == "true" ]]; then
+                echo "Created Ready PR: ${PR_URL}"
+                echo "- ✅ 已创建 Ready 升级 PR（ACP 版本升级已免 Codex 审查，将直接触发 Fork CI）：${PR_URL}" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "Created Draft PR: ${PR_URL}"
+                echo "- ✅ 已创建 Draft 升级 PR（未配置 \`FORK_ACP_BOT_TOKEN\`，请人工转为 Ready 以触发 Fork CI）：${PR_URL}" >> "$GITHUB_STEP_SUMMARY"
               fi
-              echo "- ✅ 已创建 Draft 升级 PR：${PR_URL}" >> "$GITHUB_STEP_SUMMARY"
             else
               PR_FAILED="true"
               PR_ERR=$(cat "acp-bump-artifacts/pr-create-${AGENT}.err" || true)

@@ -340,6 +340,17 @@ test("evaluateAcpAutoPromote enforces every Plan B safety gate", () => {
   assert.deepEqual(notClean.blockers, [
     "Codex code review status is 'running'.",
   ])
+  const exemptOk = evaluateAcpAutoPromote({
+    ...baseArgs,
+    gate: makeGate({
+      codexClean: false,
+      codexSatisfied: true,
+      codexSatisfactionReason: "exempt",
+    }),
+  })
+  assert.equal(exemptOk.eligible, true)
+  assert.equal(exemptOk.action, "promote")
+  assert.equal(exemptOk.reason, "acp_exempt_ready_for_ci")
   assert.equal(
     evaluateAcpAutoPromote({
       ...baseArgs,
