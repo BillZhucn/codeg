@@ -8,6 +8,7 @@ import enMessages from "@/i18n/messages/en.json"
 import type {
   ConnectErrorInfo,
   ConnectionState,
+  ConnectPendingInfo,
 } from "@/contexts/acp-connections-context"
 
 const fake = vi.hoisted(() => {
@@ -16,11 +17,10 @@ const fake = vi.hoisted(() => {
     // a disconnected composer — teardown REMOVES the entry, it doesn't park a
     // "disconnected" one.
     conn: undefined as ConnectionState | undefined,
-    connectPending: undefined as
-      | { agentType: string; workingDir: string | null }
-      | undefined,
     /** Why the last connect failed (the store's side table). */
     connectError: undefined as ConnectErrorInfo | undefined,
+    /** The connect in flight (the store's side table). */
+    connectPending: undefined as ConnectPendingInfo | undefined,
     reconnectInfo: null as {
       agentType: string
       workingDir: string | null
@@ -115,6 +115,7 @@ describe("ComposerConnectionStatus", () => {
     fake.state.conn = connected()
     fake.state.connectPending = undefined
     fake.state.connectError = undefined
+    fake.state.connectPending = undefined
     fake.state.reconnectInfo = {
       agentType: "claude_code",
       workingDir: "/Users/dev/repo",
@@ -279,6 +280,18 @@ describe("ComposerConnectionStatus", () => {
       await screen.findByRole("button", { name: copy.reconnect })
     )
     expect(fake.state.reconnectedKeys).toEqual(["tab-1"])
+  })
+
+  it("reads as connecting while a dropped connection is being replaced", () => {
+    fake.state.conn = connected({ status: "disconnected" })
+    fake.state.connectPending = {
+      agentType: "claude_code",
+      workingDir: "/Users/dev/repo",
+    }
+    renderStatus()
+    expect(
+      screen.getByRole("button", { name: new RegExp(copy.connecting, "i") })
+    ).toBeInTheDocument()
   })
 
   it("lets a live entry's own state win over a stale connect failure", () => {

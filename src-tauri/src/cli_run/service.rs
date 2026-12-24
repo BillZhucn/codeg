@@ -4943,7 +4943,7 @@ mod tests {
                     actions: Vec::new(),
                     resolved: false,
                     echoed_in_reply: true,
-                    echoed_reply_text: None,
+                    echoed_text: None,
                 },
             },
         )
@@ -4974,7 +4974,7 @@ mod tests {
                     actions: Vec::new(),
                     resolved: false,
                     echoed_in_reply: false,
-                    echoed_reply_text: None,
+                    echoed_text: None,
                 },
             },
         )

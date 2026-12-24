@@ -34,6 +34,7 @@
 //! | a panel has placements, without repeats | `noPlacements`, `duplicatePlacement` |
 //! | `nav` needs the `page` placement | `navWithoutPage` |
 //! | at most one panel has `nav` | `multipleNavPanels` |
+//! | `keepPagesAlive` needs a panel with the `page` placement | `keepPagesAliveWithoutPage` |
 //! | a panel's `actions`: at most 3, ids unique in the panel, the `page` placement, an action without `command` only on a frame panel, `command` names one of `contributes.commands` | `tooManyPanelActions`, `duplicatePanelAction`, `panelActionsWithoutPage`, `panelActionWithoutCommand`, `unknownReference` |
 //! | a frame panel's entry is an `.html` file under `ui/`; a declarative entry is `.json` | `frameEntryInvalid`, `declarativeEntryNotJson` |
 //! | a hook's `timeoutMs` is 1–10000 | `hookTimeoutOutOfRange` |
@@ -471,6 +472,9 @@ pub enum ManifestProblem {
     /// `nav` without the `page` placement.
     #[error("`nav` needs the `page` placement")]
     NavWithoutPage,
+    /// `keepPagesAlive` without any panel that has the `page` placement.
+    #[error("`keepPagesAlive` needs a panel with the `page` placement")]
+    KeepPagesAliveWithoutPage,
     /// More than one panel declares `nav`.
     #[error("only one panel may declare `nav`; these do: {panels:?}")]
     MultipleNavPanels {
@@ -1737,6 +1741,12 @@ fn check_ids(manifest: &Manifest, report: &mut ValidationReport) {
 
 fn check_panels(manifest: &Manifest, report: &mut ValidationReport) {
     let panels = &manifest.contributes.panels;
+    if manifest.keep_pages_alive && !manifest.has_page() {
+        report.error(
+            "/keepPagesAlive".to_owned(),
+            ManifestProblem::KeepPagesAliveWithoutPage,
+        );
+    }
     // A panel only a phase-two mount point shows (a sidebar view, a file
     // viewer, a timeline item's renderer, an action's panel) needs no
     // placement of its own.
@@ -1798,6 +1808,25 @@ fn check_panels(manifest: &Manifest, report: &mut ValidationReport) {
                 max: MAX_STATUS_BAR_ITEMS as u32,
             },
         );
+    }
+    let panel_ids: BTreeSet<&str> = manifest
+        .contributes
+        .panels
+        .iter()
+        .map(|panel| panel.id.as_str())
+        .collect();
+    for (index, item) in manifest.contributes.status_bar.iter().enumerate() {
+        if let Some(panel) = &item.popover {
+            if !panel_ids.contains(panel.as_str()) {
+                report.error(
+                    format!("/contributes/statusBar/{index}/popover"),
+                    ManifestProblem::UnknownReference {
+                        contribution: ContributionKind::Panel,
+                        id: panel.as_str().to_owned(),
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -2357,6 +2386,11 @@ fn mounted_panels(c: &super::Contributes) -> BTreeSet<&str> {
     }
     for view in &c.sidebar_views {
         panels.insert(view.panel.as_str());
+    }
+    for item in &c.status_bar {
+        if let Some(panel) = &item.popover {
+            panels.insert(panel.as_str());
+        }
     }
     panels
 }
@@ -3569,6 +3603,85 @@ mod tests {
                     capability: Capability::HooksSession
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn validate_status_bar_popover_panel_ref() {
+        let ok_manifest = with(
+            with(
+                base(),
+                "runtime",
+                json!({ "node": ">=20", "main": "dist/index.js" }),
+            ),
+            "contributes",
+            json!({
+                "panels": [
+                    { "id": "quick", "title": { "en": "Quick" }, "placements": [], "ui": "declarative" }
+                ],
+                "statusBar": [{ "id": "gpu", "popover": "quick" }]
+            }),
+        );
+        assert!(
+            errors_at(&ok_manifest).is_empty(),
+            "valid popover panel with empty placements should pass"
+        );
+
+        let bad_manifest = with(
+            with(
+                base(),
+                "runtime",
+                json!({ "node": ">=20", "main": "dist/index.js" }),
+            ),
+            "contributes",
+            json!({
+                "statusBar": [{ "id": "gpu", "popover": "missing" }]
+            }),
+        );
+        let errs = errors_at(&bad_manifest);
+        assert!(
+            errs.iter()
+                .any(|(p, _)| p == "/contributes/statusBar/0/popover"),
+            "undeclared popover panel must fail validation: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn validate_keep_pages_alive_needs_a_page() {
+        let manifest = |keep: Value, placement: &str| {
+            with(
+                with(base(), "keepPagesAlive", keep),
+                "contributes",
+                json!({
+                    "panels": [
+                        { "id": "a", "title": { "en": "A" }, "placements": [placement], "ui": "declarative", "entry": "panels/a.json" }
+                    ]
+                }),
+            )
+        };
+        assert!(errors_at(&manifest(json!(true), "page")).is_empty());
+        assert!(errors_at(&manifest(json!(false), "workspace")).is_empty());
+        assert_eq!(
+            errors_at(&manifest(json!(true), "workspace")),
+            [(
+                "/keepPagesAlive".to_owned(),
+                ManifestProblem::KeepPagesAliveWithoutPage
+            )]
+        );
+
+        // Off unless declared, and not written back.
+        let undeclared = parse_manifest_value(&base()).expect("manifest");
+        assert!(!undeclared.keep_pages_alive);
+        let wire = serde_json::to_value(&undeclared).expect("serialize");
+        assert!(wire.get("keepPagesAlive").is_none());
+        let declared = parse_manifest_value(&manifest(json!(true), "page")).expect("manifest");
+        assert!(declared.keep_pages_alive);
+        // Not something the user consents to: a change asks nothing again.
+        assert_eq!(
+            declared.grants(),
+            parse_manifest_value(&manifest(json!(false), "page"))
+                .expect("manifest")
+                .grants()
         );
     }
 

@@ -68,12 +68,15 @@
   - **后台定时唤醒**。必须先调用 `schedule` 并取得 `task-XXX` ID 才能声明已设定时器。回执中明确引用本次 ID，随后结束当前回合等待系统唤醒。
 - **排队与卡顿退避**：若 Codex 审查看似排队或卡顿（无 👀 响应或 `codex-review-state:v1` 未更新），**严禁**重复评论 `@codex review` 或反复切换 Draft/Ready 堆叠 `ready_for_review` 请求（积压恢复后会连发多轮冗余审查）；按上述等待方式退避轮询（例如间隔 3–5 分钟，最多 2–3 轮），仍无响应则暂停并向用户汇报，仅在用户显式指示时才允许使用 `review <pr> --force`。
 - **自动合入与清理**：当 `gate.readyToMerge === true` 时，执行 `node scripts/fork-pr-workflow.mjs merge <pr>` 完成 Squash Merge 并删除远端分支；随后执行 `node scripts/fork-pr-workflow.mjs sync [--remove-worktree <topic>] --delete-branch <branch> --pr <pr>` 在干净主仓库同步 `fork/personal` 并清理临时 worktree/本地分支，确认全程未改动本机全局 `gh` 活跃账号。
-- **暂停交由用户拍板的边界**：仅当遇到需要用户决定的产品/交互/架构歧义、合并冲突涉及他人未预期改动、超出原任务范围的高风险变更，或 CI/权限/外部审查连续异常无法自动恢复时，暂停并向用户汇报；**打发版标签（`v0.56.x`）、触发发版流程以及升级或重启宿主 `codeg.exe` 始终需要用户显式指令，不在自动合入范围内**。
+- **暂停交由用户拍板的边界**：仅当遇到需要用户决定的产品/交互/架构歧义、合并冲突涉及他人未预期改动、超出原任务范围的高风险变更，或 CI/权限/外部审查连续异常无法自动恢复时，暂停并向用户汇报；**打发版标签（`vX.Y.Z-N`，如 `v0.59.0-1`）、触发发版流程以及升级或重启宿主 `codeg.exe` 始终需要用户显式指令，不在自动合入范围内**。
 
-## 3. 发版流程与中文通俗版 `FORK_CHANGELOG.md`
+## 3. 发版流程、版本号规范（`<上游版本>-<N>`）与中文通俗版 `FORK_CHANGELOG.md`
 
-- **日常开发与发版解耦**：普通功能/修复 PR **不要顺手递增版本号**，避免并发 PR 在 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 与 `FORK_CHANGELOG.md` 上互相冲突。
-- **发版步骤**：仅在准备发布新版本时统一执行发版变更——运行 `node scripts/bump-fork-version.mjs <0.56.x>` 同步三处版本文件与 `Cargo.lock` 中全部 workspace crate，并在 `FORK_CHANGELOG.md` 中补充该版本说明；脚本会自动调用 `node scripts/verify-fork-metadata.mjs` 校验 10 种语言包与元数据一致性。合入 `fork/personal` 后，在用户显式指示下再推送 `v0.56.x` 标签触发 `.github/workflows/fork-release.yml` 构建 Windows x64 NSIS 安装包并归档至仓库根目录下未追踪的 `dist/` 目录（`dist/` 与二进制安装包不纳入 Git）。
+- **个人版版本号规范（方案 A：`<MAJOR>.<MINOR>.<PATCH>-<BUILD>`）**：
+  - 为彻底避免上游高频更新（含 Patch 热修如 `0.58.1`、`0.58.2`）与个人版发生 Git Tag 同名冲突或 SemVer 倒挂，自 `v0.59.0` 基线起个人版统一采用 **`<上游基线版本>-<N>`** 格式（如 **`0.59.0-1`**、**`0.59.0-2`**、…、**`0.59.0-10`**，`N >= 1` 且无前导零；对应 Git 标签 **`v0.59.0-1`**）。
+  - **逢发必带 `-N` 后缀（铁律）**：在 SemVer 2.0 优先级中 `0.59.0-1 < 0.59.0`，因此个人版**永远从 `-1` 起步、绝不发布无后缀的裸版本号 `X.Y.Z`**（哪怕某次仅纯同步上游无额外改动，首个同步版也命名为 `X.Y.Z-1`）。这样既与上游裸标签 `vX.Y.Z` 物理隔离，又保证 `0.59.0-1 < 0.59.0-2 < 0.59.0-10 < 0.59.1-1 < 0.60.0-1` 在 Cargo、NSIS（`SemverCompare`）与 `tauri-plugin-updater` 中严格单调递增；构建彩排统一使用 `fork-release.yml` 的 `workflow_dispatch`（不勾选 `publish_release`），不使用 `-rc` 或 `+build` 后缀。
+- **日常开发与发版解耦**：普通功能/修复/上游同步 PR **不要顺手递增产品 `version`**（上游同步 PR 仅同步更新 `upstreamVersion` / `FORK_UPSTREAM_BASE_VERSION`），避免并发 PR 在 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 与 `FORK_CHANGELOG.md` 上互相冲突。
+- **发版步骤**：仅在准备发布新版本时统一执行发版变更——运行 `node scripts/bump-fork-version.mjs <X.Y.Z-N> [--upstream <U.V.W>]`（如 `node scripts/bump-fork-version.mjs 0.59.0-1`）同步三处版本文件与 `Cargo.lock` 中全部 workspace crate，并在 `FORK_CHANGELOG.md` 中补充 `## vX.Y.Z-N` 版本说明；脚本会自动调用 `node scripts/verify-fork-metadata.mjs` 校验版本规范、10 种语言包与元数据一致性。合入 `fork/personal` 后，在用户显式指示下再推送 `vX.Y.Z-N` 标签触发 `.github/workflows/fork-release.yml` 构建签名 Windows x64 NSIS 安装包与 `latest.json`（本地归档的 `dist/` 与二进制安装包不纳入 Git）。
 - **中文通俗版发版说明**：新增的 `FORK_CHANGELOG.md` 条目应以普通用户看得懂的中文分节撰写（如 `### ✨ 新增功能`、`### 🐛 问题修复`、`### ⚡ 体验与性能优化`），结合对应 PR 摘要说明对实际使用体验的影响并附带 `(#PR)` 编号，避免在发版说明中堆砌内部函数名或源码路径（技术细节保留在 PR 与 commit 中）。
 
 ## 4. Git 身份核验与多 `gh` 账号并发隔离
@@ -117,6 +120,7 @@
     - `node scripts/verify-fork-metadata.mjs`
     - `node scripts/verify-disk-io-guardrails.mjs`
     - `node --test scripts/verify-disk-io-guardrails.test.mjs`
+    - `node --test scripts/bump-fork-version.test.mjs`
     - `node --test scripts/generate-fork-updater-manifest.test.mjs`
     - `node --test scripts/with-fork-gh.test.mjs`
     - `node --test scripts/fork-pr-workflow.test.mjs`

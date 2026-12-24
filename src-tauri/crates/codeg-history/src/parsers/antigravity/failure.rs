@@ -8,8 +8,9 @@
 //! harness has already stored the same failure as an `error_message` step
 //! with `should_show_user` set, carrying the executor's raw error string
 //! (`short_error`: "agent executor error: Error 403, Message: …, Status: …,
-//! Details: [map[…]]: …"). Its `user_error_message` is only the generic
-//! "Agent execution terminated due to error.".
+//! Details: [map[…]]: …"). Its `user_error_message` is the generic "Agent
+//! execution terminated due to error.", or agy's own sentence for the errors
+//! it knows (many more of them since 1.6.3).
 //!
 //! [`turn_failure_text`] turns that raw string into the words the server sent,
 //! by the server's own rules (1.5.2 `server.py` `prompt`): the browser-MCP
@@ -34,6 +35,14 @@ pub fn turn_failure_text(raw: &str) -> String {
         .or_else(|| mcp_load_failed_message(raw))
         .or_else(|| quota_exhausted_message(raw))
         .unwrap_or_else(|| format_execution_error(raw))
+}
+
+/// Whether [`turn_failure_text`] tells the user something agy's own sentence
+/// for `raw` leaves out. Since 1.6.3 agy words an exhausted quota "You have
+/// exhausted your quota on this model." and an account to verify "Verification
+/// Required", without the reset time and the link the raw error carries.
+pub(super) fn says_more_than_agy(raw: &str) -> bool {
+    quota_exhausted_message(raw).is_some() || action_link(raw).is_some()
 }
 
 /// The AIR failure category (`access|limit|request|service|unknown`) the raw
@@ -258,6 +267,38 @@ pub fn transient_failure(raw: &str) -> Option<TransientFailure> {
         Some(TransientFailure::UnknownModelKey)
     } else {
         None
+    }
+}
+
+/// A model call that failed and that agy makes again on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCallRetry {
+    /// Which try failed, counted from 1.
+    pub attempt: Option<u32>,
+    /// The HTTP status the model API answered, when it answered one.
+    pub http_status: Option<u16>,
+    pub text: String,
+}
+
+/// Read `API error (attempt 2): Error 503, Message: …, Status: …, Details: […]`.
+/// A call that got no answer has the transport's error there instead.
+pub(super) fn model_call_retry(raw: &str) -> ModelCallRetry {
+    static ATTEMPT: OnceLock<Regex> = OnceLock::new();
+    let attempt = ATTEMPT
+        .get_or_init(|| Regex::new(r"^API error \(attempt (\d+)\):\s*").unwrap())
+        .captures(raw);
+    let error = attempt.as_ref().map_or(raw, |caps| &raw[caps[0].len()..]);
+    let api_error = api_error_re().captures(error);
+    ModelCallRetry {
+        attempt: attempt.as_ref().and_then(|caps| caps[1].parse().ok()),
+        http_status: api_error.as_ref().and_then(|caps| caps["code"].parse().ok()),
+        text: super::truncate_str(
+            api_error
+                .as_ref()
+                .map_or(error, |caps| &caps["message"])
+                .trim(),
+            super::TOOL_OUTPUT_CAP,
+        ),
     }
 }
 

@@ -9,13 +9,10 @@ import { AgentIcon } from "@/components/agent-icon"
 import { SegmentedFilter } from "@/components/token-usage/token-usage-filters"
 import { Button } from "@/components/ui/button"
 import { useAcpAgents } from "@/hooks/use-acp-agents"
-import { usageLimitsRefresh } from "@/lib/api"
-import { toErrorMessage } from "@/lib/app-error"
 import { getAgentLabel } from "@/lib/custom-agents"
 import type { AgentUsageRow } from "@/lib/types"
 import {
   latestTimestamp,
-  refreshWait,
   sortReports,
   timeAgo,
 } from "@/lib/usage-limits/format"
@@ -32,6 +29,7 @@ import { useNotApplicableText } from "./not-applicable"
 import { UsageLimitCard } from "./usage-limit-card"
 import { UsageLimitsSettingsDialog } from "./usage-limits-settings-dialog"
 import { UsageLimitsTrendsSection } from "./usage-limits-trends"
+import { useUsageLimitsRefresh } from "./usage-refresh"
 
 /**
  * The Subscription limits page's body: one card per account the
@@ -46,7 +44,6 @@ export function UsageLimitsPanel() {
   const locale = useLocale()
   const snapshot = useUsageLimitsStore((s) => s.snapshot)
   const watch = useUsageLimitsStore((s) => s.watch)
-  const offer = useUsageLimitsStore((s) => s.offer)
   const codexResetStatus = useCodexResetStore((s) => s.status)
   const codexResetLoading = useCodexResetStore((s) => s.loading)
   const fetchCodexReset = useCodexResetStore((s) => s.fetch)
@@ -60,6 +57,7 @@ export function UsageLimitsPanel() {
 
   useEffect(() => watch(), [watch])
 
+  const { refresh: refreshLimits, isPending } = useUsageLimitsRefresh()
   // Only agents this window lists, enabled and installed.
   const rows = useMemo(() => {
     const shown = new Set(
@@ -129,23 +127,11 @@ export function UsageLimitsPanel() {
     })
   }
 
-  // The backend skips a location read too recently (or told to wait), and
-  // answers with nothing changed: when none of the asked-for ones started,
-  // say why and for how long rather than look dead.
   const refresh = (ids?: string[]) => {
     if (!ids && codexResetEnabled) {
       void fetchCodexReset(locale, true)
     }
-    usageLimitsRefresh({ ids, manual: true })
-      .then((next) => {
-        offer(next)
-        const asked = next.reports.filter((r) => !ids || ids.includes(r.id))
-        if (asked.length === 0 || asked.some((r) => r.fetching)) return
-        const at = Date.now()
-        const wait = Math.min(...asked.map((r) => refreshWait(r, at)))
-        toastRefreshWait(wait)
-      })
-      .catch((error) => toast.error(toErrorMessage(error)))
+    refreshLimits(ids)
   }
   const without = rows.filter((row) => row.status.kind !== "report")
   const lastUpdate = latestTimestamp(
@@ -180,7 +166,7 @@ export function UsageLimitsPanel() {
           <Button
             type="button"
             variant="ghost"
-            className="h-8 rounded-full bg-muted/70 px-3 text-[0.8125rem] text-muted-foreground hover:bg-muted hover:text-foreground"
+            className="h-8 rounded-4xl bg-muted/70 px-3 text-[0.8125rem] text-muted-foreground hover:bg-muted hover:text-foreground"
             onClick={() => setFingerprintOpen(true)}
           >
             <Fingerprint />
@@ -189,7 +175,7 @@ export function UsageLimitsPanel() {
           <Button
             type="button"
             variant="ghost"
-            className="h-8 rounded-full bg-muted/70 px-3 text-[0.8125rem] text-muted-foreground hover:bg-muted hover:text-foreground"
+            className="h-8 rounded-4xl bg-muted/70 px-3 text-[0.8125rem] text-muted-foreground hover:bg-muted hover:text-foreground"
             disabled={!snapshot.settings.enabled || reports.length === 0}
             onClick={() => refresh()}
           >
@@ -205,7 +191,7 @@ export function UsageLimitsPanel() {
           </Button>
           <Button
             type="button"
-            className="h-8 rounded-full px-3 text-[0.8125rem]"
+            className="h-8 rounded-4xl px-3 text-[0.8125rem]"
             onClick={() => setSettingsOpen(true)}
           >
             <SlidersHorizontal />
@@ -246,6 +232,7 @@ export function UsageLimitsPanel() {
                   report={report}
                   readout={readout}
                   now={now}
+                  pending={isPending(report.id)}
                   onRefresh={(id) => refresh([id])}
                   codexReset={
                     report.source === "codex" && codexResetEnabled

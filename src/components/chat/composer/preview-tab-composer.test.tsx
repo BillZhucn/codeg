@@ -138,6 +138,7 @@ vi.mock("@/lib/platform", () => ({
 }))
 vi.mock("@/lib/transport", () => ({
   getActiveRemoteConnectionId: () => null,
+  getShellTransport: () => ({}),
   isDesktop: () => false,
   isRemoteDesktopMode: () => false,
 }))
@@ -621,7 +622,6 @@ describe("preview tab composer 4-part suite (real RichComposer + TipTap)", () =>
           injectContent={{
             mode: "replace",
             text: "analyze repo",
-            skill: { id: "review", label: "Review" },
           }}
           onInjectConsumed={onInjectConsumed}
         >

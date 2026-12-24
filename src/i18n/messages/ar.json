@@ -179,10 +179,14 @@
       "terminalLigaturesHint": "تنطبق الحروف المتصلة في الطرفية على خطوط البرمجة المضمّنة فقط.",
       "preview": "معاينة"
     },
-    "welcomePanel": {
-      "sectionTitle": "منطقة اختيار الوضع",
-      "sectionDescription": "بطاقات الاختصار «تطوير الكود / الأعمال المكتبية» التي تظهر أعلى مربع الإدخال في صفحة المحادثة الجديدة.",
-      "showQuickActions": "العرض في صفحة المحادثة الجديدة"
+    "islandGap": {
+      "sectionTitle": "تباعد الجزر",
+      "sectionDescription": "المسافة بين لوحات مساحة العمل، مثل المحادثات والملفات والطرفية.",
+      "options": {
+        "compact": "مضغوط",
+        "medium": "متوسط",
+        "roomy": "واسع"
+      }
     },
     "chatAnimations": {
       "sectionTitle": "حركات المحادثة",
@@ -1181,7 +1185,9 @@
       "gcpLocationLabel": "GCP location",
       "missingGeminiApiKey": "Enter a Gemini API key, or pick a different authentication method — sessions will fail to start without it.",
       "missingAgentPlatformConfig": "Enter an API key, or both a project and a location — sessions will fail to start without one of the two.",
-      "settingsFileHint": "ملف الإعدادات الخاص بـ Antigravity CLI (يدمج codeg مفاتيح الأذونات المهيكلة أدناه فقط ويحافظ على بقية إعدادات CLI كما هي).",
+      "settingsFileHint": "ملف الإعدادات الخاص بـ Antigravity CLI (يدمج codeg إعداد أرصدة الذكاء الاصطناعي ومفاتيح الأذونات المهيكلة أدناه فقط ويحافظ على بقية إعدادات CLI كما هي).",
+      "aiCreditsLabel": "استخدام أرصدة الذكاء الاصطناعي",
+      "aiCreditsHint": "عند نفاد حصة الخطة، تتم المتابعة بأرصدة الذكاء الاصطناعي الموجودة في حسابك. هذا يستهلك الأرصدة. لخطتي Google AI Pro وUltra الشخصيتين. يستخدم `agy` في الطرفية الإعداد نفسه.",
       "save": "Save",
       "permissionsTitle": "الأذونات",
       "permissionModeLabel": "وضع الأذونات",
@@ -1324,7 +1330,7 @@
       "suppressUnstableFeaturesWarningAria": "إخفاء تحذير Codex الخاص بالميزات قيد التطوير",
       "suppressUnstableFeaturesWarningHint": "يُخفي إشعار \"Under-development features enabled\" في codex.",
       "sandboxGroupTitle": "بيئة العزل والموافقات",
-      "sandboxGroupHint": "قيم افتراضية للسلاسل في ملف ~/.codex/config.toml العام، مشتركة مع codex CLI وIDE. تتبع الطلبات العادية إعداد مربع الكتابة، ومنذ codex-acp 2.16.1 يحتفظ فيه «Workspace access» و«Auto review» بالمجلدات الإضافية القابلة للكتابة والوصول إلى الشبكة المضبوطة هنا. أعد تشغيل الجلسة لتطبيقها.",
+      "sandboxGroupHint": "قيم افتراضية للسلاسل في ملف ~/.codex/config.toml العام، مشتركة مع codex CLI وIDE. تتبع الطلبات العادية، و/goal منذ codex-acp 2.17.0، إعداد مربع الكتابة، ومنذ 2.16.1 يحتفظ فيه «Workspace access» و«Auto review» بالمجلدات الإضافية القابلة للكتابة والوصول إلى الشبكة المضبوطة هنا. أعد تشغيل الجلسة لتطبيقها.",
       "sandboxShadowedWarning": "يضبط config.toml قيمة default_permissions، لذا يستخدم codex ملف الصلاحيات ذاك ويتجاهل sandbox_mode. احذف default_permissions لاستخدام الخيارات أدناه.",
       "sandboxPermissionsTableWarning": "يحتوي config.toml على ملفات [permissions] دون default_permissions، لذا لا يبدأ codex. اضبط default_permissions في المحرر الخام أدناه.",
       "approvalPolicyLabel": "سياسة الموافقة",
@@ -2436,6 +2442,7 @@
       "statusRunningBadge": "قيد التشغيل",
       "runningCountBadge": "{count} جلسة قيد التشغيل",
       "statusCancelledBadge": "ملغى",
+      "unread": "غير مقروء",
       "awaitingCountBadge": "{count, plural, other {# جلسات تنتظرك}}",
       "statusAwaiting": {
         "permission": "بانتظار إذنك",
@@ -3000,6 +3007,14 @@
       "processExited": "انتهت العملية",
       "processExitedWithCode": "انتهت العملية (الرمز {code})",
       "unavailable": "جلسة الطرفية غير متاحة. ربما انتهت أو أُعيد تشغيل الخادم.",
+      "clipboard": {
+        "copy": "نسخ",
+        "paste": "لصق",
+        "copyTitle": "نسخ مخرجات الطرفية",
+        "pasteTitle": "لصق في الطرفية",
+        "copyHint": "حدّد النص الذي تحتاجه، أو اضغط على «نسخ» لنسخ كل النص المعروض هنا. يمكنك أيضًا الضغط مطولًا لاستخدام قائمة النسخ في النظام.",
+        "pasteHint": "اضغط مطولًا على الحقل للصق النص من الحافظة."
+      },
       "keybar": {
         "label": "مفاتيح الطرفية الافتراضية",
         "show": "إظهار المفاتيح الافتراضية",
@@ -3470,6 +3485,7 @@
     "gitChangesTab": {
       "workspace": "مساحة العمل",
       "noChanges": "لا توجد تغييرات محلية",
+      "noChangesHint": "شجرة العمل نظيفة. ستظهر الملفات المعدّلة هنا.",
       "notAGitRepoTitle": "ليس مستودع Git",
       "notAGitRepoHint": "قم بتهيئة Git من قائمة الفروع أعلاه، أو افتح مستودعًا موجودًا.",
       "trackedChanges": "التغييرات المتعقبة ({count})",
@@ -3857,12 +3873,11 @@
       "chatInput": {
         "connecting": "جارٍ الاتصال...",
         "agentResponding": "{agent} يرد...",
-        "sendMessage": "اكتب / للأوامر والمهارات · @ للإشارة إلى الملفات والوكلاء وغيرها"
+        "sendMessage": "/ للأوامر، @ للإشارة إلى الوكلاء والملفات وغيرها",
+        "askAnything": "اسأل عن أي شيء"
       },
       "messageInput": {
-        "askAnything": "اكتب / للأوامر والمهارات · @ للإشارة إلى الملفات والوكلاء وغيرها",
-        "promptSuggestion": "{suggestion} (اضغط Tab للاستخدام)",
-        "usePromptSuggestion": "استخدام الرد المقترح",
+        "askAnything": "/ للأوامر، @ للإشارة إلى الوكلاء والملفات وغيرها",
         "removeAttachmentAria": "إزالة {name}",
         "attachFiles": "إرفاق ملفات",
         "addActions": "إضافة",
@@ -3888,11 +3903,13 @@
         "toggleOn": "تشغيل",
         "toggleOff": "إيقاف",
         "agentSettings": "إعدادات الوكيل",
+        "agentList": "الوكلاء",
+        "agentLocked": "لا يمكن تبديل الوكيل في محادثة قائمة",
+        "noAgentSettings": "لا توجد إعدادات قابلة للضبط",
         "searchModel": "البحث عن النماذج...",
         "searchModelAria": "البحث عن النماذج",
         "modelListLabel": "النماذج",
         "recommendedBadge": "موصى به",
-        "recommendedValue": "موصى به: {value}",
         "effortRange": "جهد الاستدلال: {range}",
         "searchOptions": "البحث في الخيارات...",
         "searchOptionsAria": "البحث في الخيارات",
@@ -3936,7 +3953,9 @@
         "mentionGroupCommit": "عمليات الإيداع",
         "mentionGroupSkill": "المهارات",
         "mentionGroupAssistant": "المساعدون",
-        "mentionManageAssistants": "إدارة المساعدين…"
+        "mentionManageAssistants": "إدارة المساعدين…",
+        "promptSuggestionHint": "المسافة للاستخدام",
+        "writeWhileOffline": "اكتب الآن وأرسل بعد الاتصال"
       },
       "messageQueue": {
         "addToQueue": "إضافة للقائمة",
@@ -3959,7 +3978,7 @@
         "agentAdapterNotInstalled": "محوّل ACP الخاص بـ {agent} غير مثبّت (وهو منفصل عن واجهة الأوامر لديك) · افتح إعدادات Agents لتثبيته"
       },
       "welcomePanel": {
-        "greeting": "ماذا تودّ أن <highlight>تفعل اليوم</highlight>؟",
+        "greeting": "ماذا تودّ أن <highlight>تفعل</highlight>؟",
         "tips": {
           "tileTabs": "انقر بزر الفأرة الأيمن على تبويب محادثة واختر «عرض متجانب» لمقارنة عدة جلسات جنبًا إلى جنب.",
           "pinTab": "انقر نقرًا مزدوجًا على تبويب محادثة لتثبيته كي لا تستبدله جلسة جديدة تلقائيًا.",
@@ -3993,23 +4012,14 @@
         },
         "quickActions": {
           "excel": "مصنّف Excel",
-          "excelDesc": "جداول بيانات وصيغ ومخططات",
           "word": "مستند Word",
-          "wordDesc": "تقارير ورسائل ومذكرات",
           "ppt": "عرض تقديمي",
-          "pptDesc": "شرائح بتصميم احترافي",
           "pitchDeck": "عرض استثماري",
-          "pitchDeckDesc": "عرض تمويل بمؤشرات رئيسية",
           "morph": "حركة Morph",
-          "morphDesc": "انتقالات شرائح سينمائية",
           "morph3d": "Morph ثلاثي الأبعاد",
-          "morph3dDesc": "نماذج ثلاثية الأبعاد وحركات كاميرا",
           "academic": "ورقة أكاديمية",
-          "academicDesc": "بحث باستشهادات وبنية",
           "financial": "نموذج مالي",
-          "financialDesc": "قوائم وDCF وتوقعات",
           "dashboard": "لوحة بيانات",
-          "dashboardDesc": "مؤشرات وتحليلات من بياناتك",
           "prompts": {
             "excel": "أنشئ مصنّف Excel وفق المتطلبات التالية:\n\n[صف هنا بياناتك وجداولك وصيغك ومخططاتك]",
             "word": "أنشئ مستند Word وفق المتطلبات التالية:\n\n[صف هنا محتوى المستند وبنيته وتنسيقه]",
@@ -4019,58 +4029,20 @@
             "morph3d": "أنشئ عرض Morph ثلاثي الأبعاد بنماذج GLB وحركات كاميرا:\n\n[صف هنا موضوعك ومفهومك المرئي ثلاثي الأبعاد]",
             "academic": "اكتب ورقة أكاديمية في Word وفق المتطلبات التالية:\n\n[صف هنا موضوع بحثك ومنهجيتك وأبرز نتائجك]",
             "financial": "أنشئ نموذجًا ماليًا في Excel وفق المتطلبات التالية:\n\n[صف هنا قوائمك المالية وتوقعاتك وتحليلاتك]",
-            "dashboard": "أنشئ لوحة بيانات في Excel وفق المتطلبات التالية:\n\n[صف هنا مصدر بياناتك ومؤشراتك ومخططاتك]",
-            "scientific-brainstorming": "ساعدني في توليد أفكار بحثية: استكشف الروابط متعددة التخصصات، وتحدَّ الافتراضات، واكشف الفجوات الواعدة. المجال الذي أستكشفه: ",
-            "hypothesis-generation": "ساعدني في تحويل هذه الملاحظات إلى فرضيات قابلة للاختبار، مع تنبؤات واضحة وآليات معقولة وتجارب لاختبارها. ملاحظاتي: ",
-            "experimental-design": "ساعدني في تصميم تجربة دقيقة قبل جمع البيانات: التصميم والعشوائية والضوابط وكيفية تجنّب الالتباس. ما أريد دراسته: ",
-            "statistical-power": "ساعدني في تحديد حجم العينة المطلوب: أرشدني خلال تحليل القوة الإحصائية (حجم الأثر، ألفا، القوة) لتصميمي. التفاصيل: ",
-            "statistical-analysis": "ساعدني في تحليل هذه البيانات بشكل صحيح: اختر الاختبار المناسب، وتحقق من الافتراضات، وأبلغ عن أحجام الأثر، واكتب النتائج. بياناتي وسؤالي: ",
-            "exploratory-data-analysis": "قم بتحليل استكشافي لملف بياناتي: لخّص بنيته وجودته والأنماط اللافتة، ثم اقترح الخطوات التالية. الملف هو: ",
-            "scientific-visualization": "ساعدني في إنشاء شكل بجودة النشر: تخطيط واضح، وأشرطة خطأ صادقة، ولوحة ألوان مناسبة لعمى الألوان، وتنسيق المجلة. ما أريد عرضه: ",
-            "scientific-critical-thinking": "ساعدني في التقييم النقدي لهذه الدراسة أو الادعاء: قيّم جودة الأدلة، وارصد التحيّزات والعوامل المربكة، وزِن الاستنتاجات. إليك المحتوى: ",
-            "paper-lookup": "ساعدني في العثور على أوراق ذات صلة ونص كامل مفتوح الوصول عبر قواعد البيانات الأكاديمية، مع استشهادات يمكنني إعادة استخدامها. أبحث عن: "
-          },
-          "paper-lookup": "البحث عن الأوراق البحثية",
-          "paper-lookupDesc": "البحث في 18 واجهة برمجية أكاديمية (PubMed وarXiv وOpenAlex وCrossref…) عن الأوراق والاستشهادات والنص الكامل المفتوح.",
-          "scientific-critical-thinking": "التفكير النقدي",
-          "scientific-critical-thinkingDesc": "تقييم الادعاءات العلمية وجودة الأدلة: رصد التحيّزات والعوامل المربكة وتطبيق أطر GRADE ومخاطر التحيّز.",
-          "scientific-visualization": "التصور العلمي",
-          "scientific-visualizationDesc": "أشكال نشر صادقة وسهلة الوصول: تخطيطات متعددة اللوحات، وعرض عدم اليقين، وتدقيق الألوان والتباين، وتخطيط التصدير للمجلات.",
-          "exploratory-data-analysis": "تحليل البيانات الاستكشافي",
-          "exploratory-data-analysisDesc": "استكشاف محلي ومحدود لملفات البيانات العلمية المدعومة: البنية، وتدقيق القيم المفقودة والشاذة، وتقرير تحليل استكشافي.",
-          "statistical-analysis": "التحليل الإحصائي",
-          "statistical-analysisDesc": "تحليل إحصائي موجَّه: اختيار الاختبار، والتحقق من الافتراضات، وأحجام الأثر، والتقارير بأسلوب APA.",
-          "statistical-power": "القوة الإحصائية",
-          "statistical-powerDesc": "تحليل حجم العينة والقوة الإحصائية: عدد المشاركين اللازم، وأصغر تأثير قابل للكشف، ومنحنيات القوة.",
-          "experimental-design": "تصميم التجارب",
-          "experimental-designDesc": "تصميم دراسات دقيقة قبل جمع البيانات: العشوائية والتجميع والضوابط وتصاميم العوامل/DOE.",
-          "hypothesis-generation": "توليد الفرضيات",
-          "hypothesis-generationDesc": "تحويل الملاحظات إلى فرضيات قابلة للاختبار مع تنبؤات وآليات وتجارب لاختبارها.",
-          "scientific-brainstorming": "العصف الذهني العلمي",
-          "scientific-brainstormingDesc": "توليد أفكار بحثية مفتوحة: استكشاف الروابط متعددة التخصصات وتحدّي الافتراضات وكشف الفجوات البحثية.",
-          "tabs": {
-            "office": "الأعمال المكتبية",
-            "coding": "تطوير الكود",
-            "research": "البحث العلمي"
-          },
-          "coding": {
-            "brainstormingDesc": "استكشف النية والمتطلبات قبل البناء",
-            "debuggingDesc": "حدد السبب الجذري قبل اقتراح الإصلاحات",
-            "writingSkillsDesc": "أنشئ وحرّر وتحقق من مهارات قابلة لإعادة الاستخدام"
+            "dashboard": "أنشئ لوحة بيانات في Excel وفق المتطلبات التالية:\n\n[صف هنا مصدر بياناتك ومؤشراتك ومخططاتك]"
           },
           "notEnabled": {
             "title": "المهارة ”{skill}“ غير مُفعّلة بعد لـ {agent}",
             "description": "فعّلها من هندسة Harness › حزم المهارات لاستخدامها هنا.",
             "action": "تفعيل",
-            "hint": "المهارة غير مُفعّلة",
             "showPlugin": "عرض الإضافة"
-          },
-          "scrollPrev": "عرض المهارات السابقة",
-          "scrollNext": "عرض المزيد من المهارات"
+          }
         }
       },
       "agentSelector": {
         "noEnabledAgents": "لا يوجد وكلاء مفعّلون",
+        "noEnabledAgentsHint": "فعّل وكيلاً لبدء محادثة.",
+        "noAgent": "لا يوجد وكيل",
         "openAgentsSettings": "فتح إعدادات الوكلاء",
         "notInstalled": "غير مثبّت",
         "moreAgents": "وكلاء إضافيون ({count})"
@@ -4218,12 +4190,14 @@
         },
         "ruleAutocompleteLabel": "اقتراحات القواعد",
         "proactiveSuggestTitle": "تم السماح بـ {rule} يدوياً {count} مرات. هل تريد حفظها كقاعدة؟",
-        "proactiveSuggestDismiss": "ليس الآن"
+        "proactiveSuggestDismiss": "ليس الآن",
+        "respondFailed": "لم يتم إرسال الرد. حاول مرة أخرى."
       },
       "questionDialog": {
         "title": "الوكيل يطرح سؤالاً",
         "placeholder": "اكتب إجابتك...",
-        "send": "إرسال"
+        "send": "إرسال",
+        "sendFailed": "لم يتم إرسال الإجابة. تم الاحتفاظ بها هنا، حاول مرة أخرى."
       },
       "messageBranch": {
         "previousBranchAria": "الفرع السابق",
@@ -4518,6 +4492,7 @@
           "reply": "الرد",
           "steps": "{count, plural, zero {لا خطوات} one {خطوة واحدة} two {خطوتان} few {# خطوات} many {# خطوة} other {# خطوة}}",
           "commands": "{count, plural, zero {لا أوامر} one {أمر واحد} two {أمران} few {# أوامر} many {# أمراً} other {# أمر}}",
+          "tasks": "{count, plural, zero {# مهمة} one {مهمة واحدة} two {مهمتان} few {# مهام} many {# مهمة} other {# مهمة}}",
           "edits": "{count, plural, zero {لا تعديلات} one {تعديل واحد} two {تعديلان} few {# تعديلات} many {# تعديلاً} other {# تعديل}}",
           "agents": "{count, plural, zero {لا وكلاء} one {وكيل واحد} two {وكيلان} few {# وكلاء} many {# وكيلاً} other {# وكيل}}",
           "mcp": "{count, plural, zero {لا استدعاءات MCP} one {استدعاء MCP واحد} two {استدعاءا MCP} few {# استدعاءات MCP} many {# استدعاءً MCP} other {# استدعاء MCP}}",
@@ -4540,6 +4515,8 @@
           "exploring": "جارٍ الاستكشاف",
           "ranCommands": "{count, plural, zero {لم يُنفَّذ أي أمر} one {نفّذ أمراً واحداً} two {نفّذ أمرين} few {نفّذ # أوامر} many {نفّذ # أمراً} other {نفّذ # أمر}}",
           "runningCommands": "{count, plural, zero {لا أوامر قيد التنفيذ} one {ينفّذ أمراً واحداً} two {ينفّذ أمرين} few {ينفّذ # أوامر} many {ينفّذ # أمراً} other {ينفّذ # أمر}}",
+          "waitingTasks": "{count, plural, zero {في انتظار نتائج # مهمة} one {في انتظار نتيجة مهمة واحدة} two {في انتظار نتائج مهمتين} few {في انتظار نتائج # مهام} many {في انتظار نتائج # مهمة} other {في انتظار نتائج # مهمة}}",
+          "waitedTasks": "{count, plural, zero {تم انتظار نتائج # مهمة} one {تم انتظار نتيجة مهمة واحدة} two {تم انتظار نتائج مهمتين} few {تم انتظار نتائج # مهام} many {تم انتظار نتائج # مهمة} other {تم انتظار نتائج # مهمة}}",
           "edited": "عدّل",
           "editing": "جارٍ التعديل",
           "created": "أنشأ",
@@ -4996,6 +4973,10 @@
       "proposedPlan": {
         "title": "الخطة المقترحة",
         "planning": "جارٍ التخطيط…"
+      },
+      "blockingCard": {
+        "expand": "توسيع",
+        "collapse": "طي"
       }
     },
     "diffPreview": {
@@ -5037,9 +5018,7 @@
       "push": "Push",
       "merge": "Merge",
       "toasts": {
-        "folderChanged": "Switched to {name}",
         "openFolderFailed": "Failed to open folder",
-        "switchedToChatMode": "تم التبديل إلى وضع المحادثة",
         "openStashFailed": "Failed to open stash window",
         "openMergeFailed": "Failed to open merge window"
       }
@@ -5165,6 +5144,7 @@
       "removeDevice": {
         "title": "إزالة «{name}»؟",
         "description": "سيُفصل فورًا، وسيحتاج إلى الإقران برمز QR من جديد ليعود.",
+        "descriptionBoth": "يُقطع اتصاله فورًا، المباشر وعبر المُرحِّل، ويجب إضافته من جديد ليعود.",
         "confirm": "إزالة"
       },
       "removeRelay": {
@@ -5259,7 +5239,9 @@
         "limits": "حتى {hosts, plural, zero {# حواسيب} one {حاسوب واحد} two {حاسوبين} few {# حواسيب} many {# حاسوبًا} other {# حاسوب}}، و{devices, plural, zero {# أجهزة} one {جهاز واحد} two {جهازين} few {# أجهزة} many {# جهازًا} other {# جهاز}} لكل حاسوب",
         "account": "الحساب",
         "manageAccount": "الإدارة في إعدادات النظام",
-        "details": "إعدادات مُرحِّل SpaceRing"
+        "details": "إعدادات مُرحِّل SpaceRing",
+        "accountAutoApprove": "لا تحتاج الأجهزة المسجّل دخولها إلى حساب SpaceRing نفسه إلى تأكيد",
+        "accountAutoApproveHint": "تتصل دون أن يُطلب منك التأكيد هنا. إذا استولى أحد على حسابك في SpaceRing، فسيتمكن من التحكم الكامل في هذا الكمبيوتر."
       },
       "region": {
         "label": "المنطقة",
@@ -5449,7 +5431,9 @@
     "spaceRing": "SpaceRing",
     "connect": {
       "title": "إضافة جهاز",
-      "description": "امسح الرمز بهاتفك، أو افتحه في متصفح على حاسوب آخر، لتستخدم Codeg الموجود على هذا الحاسوب من ذلك الجهاز.",
+      "description": "امسح الرمز بتطبيق Codeg على هاتفك، أو افتحه في متصفح على حاسوب آخر، لتستخدم Codeg الموجود على هذا الحاسوب من ذلك الجهاز.",
+      "appTitle": "نزّل تطبيق Codeg",
+      "appDownload": "تنزيل لـ {platform}",
       "tabRelay": "أي شبكة · امسح للإقران",
       "tabDirect": "الوصول المباشر",
       "loading": "جارٍ التحميل…",
@@ -5473,8 +5457,8 @@
       "relayNoneOnlineDetail": "المُرحِّلات التي فعّلتها لم تتصل بعد. سيظهر رمز QR هنا حالما يتصل أحدها.",
       "relaySteps": {
         "scan": {
-          "title": "امسح رمز QR",
-          "detail": "بكاميرا الهاتف، فيُفتح Codeg في المتصفح"
+          "title": "امسح باستخدام تطبيق Codeg",
+          "detail": "ليس لديك التطبيق؟ يمكنك المسح بكاميرا الهاتف أيضًا، فيُفتح Codeg في المتصفح"
         },
         "verify": {
           "title": "طابِق الأرقام",
@@ -5491,7 +5475,7 @@
       "relayChooser": "المُرحِّل الذي يُفتح عبره رمز QR",
       "via": "عبر {relay}",
       "directOffTitle": "الوصول المباشر متوقف",
-      "directOffDetail": "بعد تفعيله، يمكن للأجهزة على الشبكة نفسها فتح Codeg الموجود على هذا الحاسوب في المتصفح.",
+      "directOffDetail": "بعد تفعيله، يمكن للأجهزة على الشبكة نفسها فتح Codeg الموجود على هذا الحاسوب في تطبيق Codeg أو في المتصفح.",
       "turnOn": "تفعيل",
       "confirmStartTitle": "فتح Codeg للشبكة المحلية؟",
       "confirmStartDescription": "سيستمع الوصول المباشر على {address}. يمكن لأي جهاز على الشبكة نفسها الوصول إلى Codeg برمز الوصول، بما في ذلك الطرفيات والوكلاء.",
@@ -5511,12 +5495,29 @@
         }
       },
       "addedTitle": "تمت إضافة {device}",
-      "addedDescription": "في المرة القادمة افتحه مباشرة على الهاتف (يُستحسن «الإضافة إلى الشاشة الرئيسية» في المتصفح). يمكنك إزالته في أي وقت من «الإعدادات ← الوصول عن بُعد ← الأجهزة».",
+      "addedDescription": "من الآن افتحه على الهاتف: في تطبيق Codeg، أو في المتصفح الذي أُضيف منه (نصيحة: \"إضافة إلى الشاشة الرئيسية\"). يمكنك إزالته في أي وقت من الإعدادات ← الوصول عن بُعد ← الأجهزة.",
       "addAnother": "إضافة جهاز آخر",
       "finish": "تم",
       "qrPairingLabel": "رمز QR لإقران جهاز",
       "qrAddressLabel": "رمز QR لعنوان الوصول المباشر",
-      "needsAccessToken": "يلزم التأكيد برمز الوصول"
+      "needsAccessToken": "يلزم التأكيد برمز الوصول",
+      "directScanSteps": {
+        "scan": {
+          "title": "امسح باستخدام تطبيق Codeg",
+          "detail": "في التطبيق على هاتفك، أضف حاسوبًا وامسح هذا الرمز"
+        },
+        "allow": {
+          "title": "اسمح هنا",
+          "detail": "يظهر اسم الجهاز هنا؛ انقر على السماح"
+        },
+        "done": {
+          "title": "تم",
+          "detail": "من الآن يتصل تلقائيًا دون رمز وصول"
+        }
+      },
+      "addManually": "إضافة يدويًا",
+      "scanInstead": "المسح بالتطبيق",
+      "qrDirectPairingLabel": "رمز QR لإضافة جهاز باستخدام تطبيق Codeg"
     },
     "approval": {
       "title": "إضافة هذا الجهاز؟",
@@ -5532,7 +5533,18 @@
       "via": "عبر {relay}",
       "matchHint": "انقر «سماح» فقط إن تطابق الطرفان",
       "fullControl": "سيتمكن هذا الجهاز من التحكم الكامل في هذا الحاسوب. إزالته لاحقًا تقطع وصوله فقط، ولا تتراجع عن التغييرات التي أجراها بالفعل.",
-      "answerFailed": "تعذّر إرسال ردّك. أعد المحاولة."
+      "answerFailed": "تعذّر إرسال ردّك. أعد المحاولة.",
+      "viaDirect": "الوصول المباشر",
+      "directAsk": "يريد {device} الاتصال عبر الوصول المباشر",
+      "directFrom": "من <code>{address}</code>",
+      "directHint": "اسمح فقط إذا كنت قد مسحت الرمز للتو على ذلك الجهاز.",
+      "directDevicesFull": "لا يوجد مكان لجهاز وصول مباشر آخر. أزل جهازًا لم تعد تستخدمه من الأجهزة، ثم امسح مرة أخرى.",
+      "addsKnownDevice": "أحد أجهزتك بالفعل",
+      "addsLanAsk": "يريد {device} إضافة الوصول عبر الشبكة المحلية",
+      "addsRelayAsk": "يريد {device} إضافة الوصول عبر المُرحِّل",
+      "addsHint": "يمكنه الوصول إلى هذا الكمبيوتر بطريقة واحدة بالفعل. اسمح له باستخدام هذه الطريقة أيضًا؛ وإزالة الجهاز لاحقًا تزيل الطريقتين معًا.",
+      "accountAsk": "يريد {device} من حسابك على SpaceRing الاتصال بهذا الكمبيوتر",
+      "accountHint": "اسمح فقط إذا كنت قد اخترت هذا الكمبيوتر للتو على ذلك الجهاز."
     },
     "srnSignOut": {
       "title": "تسجيل الخروج من SpaceRing؟",
@@ -5713,7 +5725,8 @@
       "fr": "الفرنسية",
       "pt": "البرتغالية",
       "ar": "العربية"
-    }
+    },
+    "moreActions": "مزيد من الإجراءات لـ {name}"
   },
   "ModelProviderSettings": {
     "sectionTitle": "مزودو النماذج",
@@ -6018,7 +6031,9 @@
       "save": "حفظ",
       "delete": "حذف",
       "dragSort": "اسحب لإعادة الترتيب",
-      "dragSortMessage": "اسحب لإعادة ترتيب الرسالة السريعة: {name}"
+      "dragSortMessage": "اسحب لإعادة ترتيب الرسالة السريعة: {name}",
+      "editOrder": "تعديل الترتيب",
+      "doneOrder": "تم"
     },
     "fields": {
       "title": "العنوان",
@@ -6041,7 +6056,8 @@
       "created": "تم إنشاء الرسالة السريعة",
       "saved": "تم حفظ الرسالة السريعة",
       "deleted": "تم حذف الرسالة السريعة"
-    }
+    },
+    "noMatch": "لا توجد رسائل سريعة تطابق البحث."
   },
   "ConversationTags": {
     "tags": "الوسوم",
@@ -6577,6 +6593,7 @@
     "reconnectingDescription": "تتم محاولة إعادة الاتصال بالخادم. عادةً ما يُستعاد الاتصال تلقائيًا خلال ثوانٍ قليلة.",
     "reconnectingInline": "جارٍ إعادة الاتصال بالخادم — يتم الاحتفاظ بالرسائل غير المرسلة.",
     "reconnectNow": "إعادة الاتصال الآن",
+    "switchComputer": "تبديل الحاسوب",
     "sessionExpiredTitle": "انتهت الجلسة",
     "sessionExpiredDescription": "لم تعد جلستك صالحة. يُرجى تسجيل الدخول مرة أخرى للمتابعة.",
     "proxySignInTitle": "انتهت صلاحية تسجيل الدخول",
@@ -6586,7 +6603,20 @@
     "versionChangedDescription": "لا تزال هذه الصفحة على الإصدار {version}. أعد تحميلها لاستخدام إصدار الخادم.",
     "reloadPage": "إعادة التحميل",
     "relayRefusedTitle": "رُفض الاتصال",
-    "relayRefusedDescription": "رفض Codeg على الحاسوب هذا الجهاز. أعد تحميل الصفحة للاتصال مجددًا؛ وإذا استمر الرفض، فاربط هذا الجهاز من جديد من الحاسوب."
+    "relayRefusedDescription": "رفض Codeg على الحاسوب هذا الجهاز. أعد تحميل الصفحة للاتصال مجددًا؛ وإذا استمر الرفض، فاربط هذا الجهاز من جديد من الحاسوب.",
+    "connecting": "جارٍ الاتصال…",
+    "reconnecting": "جارٍ إعادة الاتصال…",
+    "phoneOffline": "الهاتف غير متصل بالشبكة",
+    "deviceOffline": "هذا الجهاز غير متصل بالشبكة",
+    "serverUnreachable": "تعذر الوصول إلى الخادم",
+    "computerOffline": "{name} غير متصل",
+    "computerUnreachable": "تعذر الوصول إلى {name}",
+    "theComputer": "الحاسوب",
+    "retry": "إعادة المحاولة",
+    "retrying": "جارٍ المحاولة…",
+    "phoneRemovedTitle": "تمت إزالة هذا الهاتف",
+    "phoneRemovedDescription": "لم يعد الحاسوب يقبل هذا الهاتف. أضف الحاسوب من جديد لمتابعة استخدامه هنا.",
+    "addAgain": "الإضافة من جديد"
   },
   "RelayApp": {
     "uploadTooLarge": "لا يمكن رفع ملفات أكبر من 512 ميغابايت عند الوصول عبر المُرحِّل."
@@ -6616,7 +6646,15 @@
     "expired": "انتهت صلاحية الاشتراك. فعّل الإشعارات الفورية من جديد.",
     "limitations": "يتطلب iOS الإصدار 16.4 أو أحدث، مع إضافة هذه الصفحة إلى الشاشة الرئيسية أولًا. يستقبل Chrome الإشعارات الفورية عبر FCM، ويجب أن يتمكن الحاسوب من الوصول إليها؛ وعلى شبكات البر الرئيسي للصين لا يتمكن من ذلك عادةً.",
     "homeScreenRequired": "على iPhone وiPad لا تعمل الإشعارات الفورية إلا بعد إضافة هذه الصفحة إلى الشاشة الرئيسية: اضغط «مشاركة» ثم «إضافة إلى الشاشة الرئيسية»، وافتح Codeg من هناك (iOS 16.4 أو أحدث).",
-    "unsupported": "لا يمكن لهذا المتصفح استقبال الإشعارات الفورية."
+    "unsupported": "لا يمكن لهذا المتصفح استقبال الإشعارات الفورية.",
+    "nativeDescription": "تلقَّ الإشعارات على هذا الهاتف حتى عندما يكون تطبيق Codeg مغلقًا أو في الخلفية.",
+    "nativeExpired": "انتهت صلاحية تسجيل الإشعارات الفورية لهذا الهاتف. يجدّده التطبيق في المرة التالية التي يفتح فيها هذا الحاسوب.",
+    "nativePermissionDenied": "إشعارات Codeg متوقفة في إعدادات النظام. فعّلها هناك وستُستأنف الإشعارات الفورية تلقائيًا.",
+    "nativeUnsupported": "لا تتوفر على هذا الهاتف خدمة الإشعارات الفورية من Google، لذا لا يستطيع Codeg تنبيهك إلا والتطبيق مفتوح.",
+    "nativeNoToken": "لم تستجب خدمة الإشعارات في الهاتف بعد. حاول مرة أخرى بعد قليل.",
+    "nativeRateLimited": "تطلب خدمة إشعارات Codeg الانتظار. حاول مرة أخرى بعد دقيقة.",
+    "nativeGatewayFailed": "تعذّر الوصول إلى خدمة إشعارات Codeg. حاول مرة أخرى لاحقًا.",
+    "nativeLimitations": "تصل الإشعارات الفورية إلى الهاتف عبر خدمة إشعارات Codeg ثم Apple أو Google، ولا تحمل إلا محتوى مشفّرًا لا يقرؤه سوى هذا الهاتف."
   },
   "LiveFeedback": {
     "placeholder": "أرسل ملاحظة إلى {agent} أثناء عمله…",
@@ -6736,7 +6774,8 @@
     "eventsTitle": "الأحداث",
     "eventsHint": "أوقف أي حدث لا تريده أن يقاطعك. تُدمج تكرارات الحدث نفسه خلال ثوانٍ في إشعار واحد. تشمل طلبات الإذن الموافقة على الخطط.",
     "eventBackgroundTask": "مهمة في الخلفية",
-    "eventWorkTask": "مهمة عمل"
+    "eventWorkTask": "مهمة عمل",
+    "nativeAppNote": "في تطبيق Codeg، تصل التنبيهات إلى هذا الهاتف كإشعارات دفع من التطبيق؛ ولا تُستخدم إشعارات المتصفح هنا."
   },
   "WindowAttentionSettings": {
     "title": "تنبيهات شريط المهام وDock",
@@ -7446,6 +7485,7 @@
     "requeueSessionLabel": "جلسة التشغيل التالي",
     "requeueSessionContinue": "متابعة الجلسة الملغاة",
     "requeueSessionFresh": "البدء من جديد في جلسة جديدة",
+    "moreActions": "إجراءات إضافية",
     "actionArchive": "أرشفة",
     "actionUnarchive": "إلغاء الأرشفة",
     "actionDefer": "المعالجة لاحقًا",
@@ -8265,6 +8305,14 @@
     "title": "لوحة المستودع",
     "pickFolder": "اختر مجلد مشروع",
     "noRemote": "لا يحتوي هذا المجلد على remote معروف (origin)",
+    "noRemoteTitle": "لا يوجد remote لمنصة استضافة",
+    "unsupportedHostTitle": "منصة استضافة غير مدعومة",
+    "emptyOpenIssues": "لا توجد مشكلات مفتوحة",
+    "emptyOpenPrs": "لا توجد طلبات سحب مفتوحة",
+    "emptyOpenMrs": "لا توجد طلبات دمج مفتوحة",
+    "emptyOpenIssuesHint": "أنشئ مشكلة جديدة، أو اطّلع على المغلقة ضمن «الكل».",
+    "emptyOpenChangesHint": "المغلقة والمدمجة تظهر ضمن «الكل».",
+    "showAllStates": "عرض الكل",
     "errors": {
       "noAccount": "لا يوجد حساب {provider} مُهيّأ للمضيف {host}. أضف حسابًا من الإعدادات ← التحكم بالإصدارات لتحميل هذا المستودع.",
       "unsupportedHost": "لوحة المستودع تدعم GitHub و GitLab و Gitea و CNB فقط، و{host} لا يُعرَف كأي منها. إذا كان مثيلًا مستضافًا ذاتيًا من GitHub Enterprise أو GitLab أو Gitea أو Forgejo أو CNB، فأضف له حسابًا من الإعدادات ← التحكم بالإصدارات.",
@@ -12739,7 +12787,8 @@
         "hiddenMark": "مخفي",
         "setUpPrimary": "إعداد المساعد الرئيسي",
         "filter": "تصفية",
-        "showHidden": "إظهار المساعدين المخفيين ({count})"
+        "showHidden": "إظهار المساعدين المخفيين ({count})",
+        "primary": "الرئيسي"
       },
       "choice": {
         "other": "غير ذلك",
@@ -14602,6 +14651,12 @@
     "manageOnComputer": {
       "title": "أدِر حساب SpaceRing من الحاسوب",
       "text": "لا يمكن تسجيل الدخول إلى SpaceRing أو الخروج منه إلا في Codeg المفتوح مباشرةً (على الحاسوب الذي يعمل عليه، أو عبر الوصول المباشر)، وليس عبر مُرحِّل أو نافذة بعيدة."
+    },
+    "readOnly": {
+      "signedOut": "هذا الحاسوب غير مسجَّل الدخول إلى SRN",
+      "pending": "يجري تسجيل الدخول على الحاسوب",
+      "unreadable": "سجّل الدخول مجددًا على الحاسوب",
+      "manageOnComputer": "سجّل الدخول أو أدِر الحساب من الحاسوب"
     }
   },
   "SrnCallback": {
@@ -15175,6 +15230,9 @@
         "autoAnswer": "الرد على الأذونات تلقائيًا",
         "autoAnswerHint": "يسمح لهذا الامتداد بالرد على طلبات أذونات الوكلاء نيابةً عنك (يُحتسب خطافه و⁦permissions/respond⁩ كلاهما). عند الإيقاف لا تسري ردوده أبدًا وتصلك الطلبات كالمعتاد. يوفّره ⁦Codeg⁩.",
         "autoAnswerFailed": "تعذّر تغيير الرد التلقائي على الأذونات",
+        "keepPages": "إبقاء الصفحات مفتوحة في الخلفية",
+        "keepPagesHint": "عند الانتقال إلى صفحة أخرى تبقى صفحات هذا الامتداد كما تركتها، وتستمر في العمل واستخدام الذاكرة. عند الإيقاف تُغلق الصفحة فور مغادرتها ويُعاد تحميلها عند عودتك.",
+        "keepPagesFailed": "تعذّر تغيير إبقاء الصفحات مفتوحة",
         "noOtherSettings": "لا توجد إعدادات أخرى.",
         "fromCodeg": "مقدَّم من Codeg"
       },
@@ -15648,5 +15706,135 @@
     "yes": "نعم",
     "no": "لا",
     "disclaimer": "النتائج تقديرات ضمن مجموعة مغلقة في قاعدة مرجع lm.ikale.io. قد تُطابق النماذج غير المدرجة أو المعدلة بشدة مع أقرب نموذج معروف."
+  },
+  "NativeShell": {
+    "saveFailed": "تعذّر حفظ الملف: {message}"
+  },
+  "Mobile": {
+    "tabs": {
+      "conversations": "الجلسات",
+      "assistant": "المساعد",
+      "tasks": "المهام",
+      "settings": "الإعدادات"
+    },
+    "tabBar": "التنقل الرئيسي",
+    "back": "رجوع",
+    "linkNotFound": "لم يتم العثور على المحادثة المرتبطة",
+    "offer": {
+      "text": "تستخدم جهازًا يعمل باللمس؟ واجهة الجوال أسهل استخدامًا.",
+      "switch": "تبديل",
+      "dismiss": "إغلاق"
+    },
+    "conversations": {
+      "groups": {
+        "needs_you": "بحاجة إليك",
+        "running": "قيد التشغيل",
+        "pinned": "المثبتة",
+        "unread": "نتائج جديدة",
+        "recent": "الأخيرة"
+      },
+      "empty": "لا توجد محادثات بعد",
+      "loadFailed": "تعذّر تحميل الجلسات",
+      "retry": "إعادة المحاولة",
+      "untitled": "جلسة بلا عنوان",
+      "unread": "غير مقروءة",
+      "open": "فتح",
+      "markRead": "تعليم كمقروءة",
+      "markReadFailed": "تعذّر التعليم كمقروءة",
+      "delete": "حذف",
+      "deleteTitle": "حذف هذه الجلسة؟",
+      "deleteText": "سيتم حذف الجلسة ورسائلها.",
+      "deleteFailed": "تعذّر حذف الجلسة",
+      "cancel": "إلغاء",
+      "emptyFiltered": "لا شيء يطابق هذا الفلتر",
+      "markAllRead": "تعليم الكل كمقروء"
+    },
+    "conversation": {
+      "newTitle": "محادثة جديدة",
+      "untitled": "محادثة بلا عنوان",
+      "chat": "دردشة",
+      "files": "الملفات والتغييرات",
+      "more": "إجراءات أخرى",
+      "newConversation": "محادثة جديدة",
+      "rename": "إعادة التسمية",
+      "renameTitle": "إعادة تسمية المحادثة",
+      "renameFailed": "تعذّرت إعادة تسمية المحادثة",
+      "save": "حفظ",
+      "cancel": "إلغاء",
+      "pin": "تثبيت",
+      "unpin": "إلغاء التثبيت",
+      "delete": "حذف",
+      "deleteTitle": "حذف هذه المحادثة؟",
+      "deleteText": "سيتم حذف المحادثة ورسائلها.",
+      "deleteFailed": "تعذّر حذف المحادثة",
+      "notFound": "هذه المحادثة لم تعد موجودة",
+      "folderNotFound": "هذا المجلد غير موجود في مساحة العمل",
+      "terminal": "الطرفية"
+    },
+    "files": {
+      "title": "الملفات والتغييرات",
+      "close": "إغلاق"
+    },
+    "me": {
+      "machine": "الحاسوب",
+      "thisMachine": "هذا الجهاز",
+      "current": "الحالي",
+      "addMachine": "إضافة جهاز آخر",
+      "addMachineHint": "التبديل بين أجهزة الكمبيوتر من هنا",
+      "switchMachine": "تبديل الحاسوب",
+      "switchMachineHint": "افتح حاسوبًا آخر من حواسيبك، أو أضف واحدًا",
+      "comingSoon": "قريبًا",
+      "workbench": "منضدة العمل",
+      "extensions": "الإضافات",
+      "status": "حالة الخدمات",
+      "projects": "المشاريع",
+      "system": "النظام",
+      "agentsModels": "الوكلاء والنماذج",
+      "preferences": "التفضيلات"
+    },
+    "newConversation": "محادثة جديدة",
+    "row": {
+      "needs": {
+        "permission": "بانتظار الموافقة",
+        "question": "بانتظار الإجابة",
+        "plan": "بانتظار تأكيد الخطة",
+        "other": "بانتظارك"
+      },
+      "cancelled": "أُلغيت"
+    },
+    "filter": {
+      "title": "تصفية",
+      "tags": "الوسوم",
+      "scope": "النطاق",
+      "all": "كل المحادثات",
+      "chatHint": "بلا مشروع",
+      "count": "{count, plural, zero {لا محادثات} one {محادثة واحدة} two {محادثتان} few {# محادثات} many {# محادثة} other {# محادثة}}",
+      "branchWithWorktrees": "{branch} +{count} مسارات عمل",
+      "ungrouped": "بلا مجموعة"
+    },
+    "tasks": {
+      "modes": {
+        "todo": "المهام",
+        "prs": "طلبات الدمج",
+        "issues": "المشكلات"
+      },
+      "switchTo": "عرض",
+      "closeMenu": "إغلاق القائمة"
+    },
+    "split": {
+      "showList": "إظهار القائمة",
+      "hideList": "إخفاء القائمة",
+      "emptyConversations": "اختر محادثة",
+      "emptyConversationsHint": "اختر واحدة من القائمة أو ابدأ محادثة جديدة.",
+      "emptyAssistant": "اختر مساعدًا",
+      "emptyAssistantHint": "اختر مساعدًا من القائمة للتحدث معه.",
+      "emptySettings": "اختر صفحة",
+      "emptySettingsHint": "اختر صفحة من القائمة لفتحها هنا."
+    }
+  },
+  "MobileAgentSettings": {
+    "editOrder": "تعديل الترتيب",
+    "done": "تم",
+    "chooseAgent": "اختر وكيلًا لعرض تفاصيله."
   }
 }

@@ -5623,6 +5623,9 @@ pub fn grok_launch_permission_mode_for_env(
 /// launch-time channel that makes the user's own config mean anything, exactly
 /// like [`grok_launch_permission_mode`] above.
 ///
+/// From codex-acp 2.17.0 (#920) that covers the turns of a `/goal` too, which
+/// earlier adapters ran under codex's own thread settings.
+///
 /// ## What the presets mean, per adapter generation
 ///
 /// | preset | ≤1.6.2 | 1.7.0–1.13.x | ≥2.0.0 |
@@ -6392,8 +6395,10 @@ const KIMI_SYNTHETIC_TOKEN_ACCESS: &str = "codeg-local-gate";
 /// into the request's output cap (`llm.request.maxTokens = 262144`), which an
 /// OpenAI-compatible server rejects when it is above the model's own output limit.
 /// From 2.2.0 it no longer sets the cap: an `openai` / `openai_responses` block
-/// sends none, and a `kimi` block caps output at this window minus the context in
-/// use. Users on a bigger window raise it in the config panel.
+/// sends none. A `kimi` block capped output at this window minus the context in
+/// use through 2.10.1, and from 2.10.2 sends the whole window
+/// (`max_completion_tokens = 262144`). Users on a bigger window raise it in the
+/// config panel.
 const KIMI_DEFAULT_MAX_CONTEXT_SIZE: i64 = 262_144;
 /// The six native provider `type` values Kimi accepts in `[providers.<name>]`.
 const KIMI_INTERFACE_TYPES: &[&str] = &[
@@ -9751,7 +9756,7 @@ async fn hermes_setup_argvs() -> (Vec<String>, Vec<String>) {
         // Unreachable: Hermes is always an Npx distribution. Fall through to
         // the npx guidance with the same pinned spec so a future match-arm
         // change can't resurrect a stale recipe.
-        _ => "hermes-agent@1.0.4",
+        _ => "hermes-agent@1.0.8",
     };
     (
         hermes_npx_argv(package, &["acp", "--setup"]),
@@ -10392,7 +10397,8 @@ fn agent_local_config_path(agent_type: AgentType) -> Option<PathBuf> {
         // Antigravity CLI (`agy acp`) 的自身配置文件位于
         // `<GEMINI_HOME>/antigravity-cli/settings.json`（与 Gemini CLI 的
         // `~/.gemini/settings.json` 及旧版 `antigravity-acp/settings.json` 不同）。
-        // 暴露路径供设置页展示与打开，codeg 本身不再向其写入 `auth.type`。
+        // 暴露路径供设置页展示与打开；codeg 不写入 `auth.type`，只写面板里的
+        // `useG1Credits`（见 `persist_antigravity_settings`）。
         AgentType::Antigravity => Some(
             crate::parsers::antigravity::resolve_antigravity_cli_dir().join("settings.json"),
         ),
@@ -10808,6 +10814,42 @@ fn persist_agent_local_config_json(
         .map_err(|e| AcpError::protocol(format!("write local config failed: {e}")))?;
 
     Ok(())
+}
+
+/// Merge `patch` into agy's own `settings.json`, which the user's terminal
+/// `agy` reads and writes too: a file that does not parse is left alone and
+/// the save refused, never started over.
+fn persist_antigravity_settings(path: &Path, patch: &str) -> Result<(), AcpError> {
+    let patch = serde_json::from_str::<serde_json::Value>(patch)
+        .map_err(|e| AcpError::protocol(format!("invalid config_json: {e}")))?;
+    let mut settings = match fs::read_to_string(path) {
+        Ok(raw) if raw.trim().is_empty() => serde_json::json!({}),
+        Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .filter(serde_json::Value::is_object)
+            .ok_or_else(|| {
+                AcpError::protocol(format!(
+                    "{} is not a valid JSON object; fix it first",
+                    path.display()
+                ))
+            })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => {
+            return Err(AcpError::protocol(format!(
+                "read {} failed: {e}",
+                path.display()
+            )))
+        }
+    };
+    merge_json_values(&mut settings, &patch);
+    let serialized = serde_json::to_string_pretty(&settings)
+        .map_err(|e| AcpError::protocol(format!("serialize config_json failed: {e}")))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| AcpError::protocol(format!("create config directory failed: {e}")))?;
+    }
+    fs::write(path, format!("{serialized}\n"))
+        .map_err(|e| AcpError::protocol(format!("write {} failed: {e}", path.display())))
 }
 
 pub fn skill_storage_spec(agent_type: AgentType) -> Option<SkillStorageSpec> {
@@ -15827,6 +15869,16 @@ pub async fn acp_update_agent_config_core(
     if agent_type == AgentType::Cline {
         if let Some(raw) = config_json.as_deref() {
             persist_cline_local_config(Some(raw))?;
+        }
+        emit_acp_agents_updated(emitter, "config_updated", Some(agent_type));
+        return Ok(());
+    }
+
+    if agent_type == AgentType::Antigravity {
+        if let (Some(raw), Some(path)) =
+            (config_json.as_deref(), agent_local_config_path(agent_type))
+        {
+            persist_antigravity_settings(&path, raw)?;
         }
         emit_acp_agents_updated(emitter, "config_updated", Some(agent_type));
         return Ok(());
@@ -22197,6 +22249,40 @@ wire_api = "chat"
     }
 
     #[test]
+    fn antigravity_settings_keep_every_other_key_and_an_unreadable_file() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("antigravity-cli").join("settings.json");
+        let on = r#"{"useG1Credits":true}"#;
+        persist_antigravity_settings(&path, on).expect("creates the file");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\n  \"useG1Credits\": true\n}\n"
+        );
+
+        fs::write(
+            &path,
+            r#"{"auth":{"type":"oauth-personal"},"useG1Credits":true,"permissions":{"allow":["command(ls)"]}}"#,
+        )
+        .unwrap();
+        persist_antigravity_settings(&path, r#"{"useG1Credits":false}"#).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            settings,
+            serde_json::json!({
+                "auth": { "type": "oauth-personal" },
+                "useG1Credits": false,
+                "permissions": { "allow": ["command(ls)"] },
+            })
+        );
+
+        let broken = r#"{"permissions": {"allow": ["command(ls)"]"#;
+        fs::write(&path, broken).unwrap();
+        persist_antigravity_settings(&path, on).expect_err("refused");
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+    }
+
+    #[test]
     fn agent_runtime_config_env_survives_a_non_string_value() {
         // A settings.json corrupted by the old merge (env values as JSON null)
         // must not cost the launch env everything else in the file: the bad
@@ -23300,7 +23386,7 @@ wire_api = "chat"
     // version is also the recorded fallback when detection comes up empty.
     #[test]
     fn hermes_custom_version_spec_keeps_lifecycle_scripts_and_records_its_version() {
-        let spec = build_npm_install_spec("hermes-agent@1.0.4", Some("0.24.0")).unwrap();
+        let spec = build_npm_install_spec("hermes-agent@1.0.8", Some("0.24.0")).unwrap();
         assert_eq!(spec, "hermes-agent@0.24.0");
         assert!(npm_package_requires_scripts(&spec));
         assert!(npm_package_bootstraps_runtime(&spec));
@@ -25220,11 +25306,11 @@ wire_api = "chat"
     fn installs_name_the_packages_whose_scripts_npm_must_run() {
         for (specs, name) in [
             (
-                &["hermes-agent@1.0.4", "hermes-agent@0.24.0", "hermes-agent"][..],
+                &["hermes-agent@1.0.8", "hermes-agent@0.24.0", "hermes-agent"][..],
                 "hermes-agent",
             ),
             (
-                &["@xai-official/grok@1.0.112", "@xai-official/grok"][..],
+                &["@xai-official/grok@1.0.116", "@xai-official/grok"][..],
                 "@xai-official/grok",
             ),
         ] {
@@ -25242,23 +25328,23 @@ wire_api = "chat"
         // Every other agent keeps the user's own script policy, and so does a
         // package whose name only starts like one of those.
         for spec in [
-            "cline@3.0.76",
+            "cline@3.0.77",
             "@xai-official/grok-darwin-arm64@1.0.77",
             "hermes-agent-npm@1.0.0",
         ] {
             assert!(npm_run_scripts_args(spec).is_empty(), "{spec}");
         }
         // Grok's postinstall downloads nothing and leaves no runtime to check.
-        assert!(!npm_package_bootstraps_runtime("@xai-official/grok@1.0.112"));
+        assert!(!npm_package_bootstraps_runtime("@xai-official/grok@1.0.116"));
         assert_eq!(
-            hermes_npx_argv("hermes-agent@1.0.4", &["acp", "--setup"]),
+            hermes_npx_argv("hermes-agent@1.0.8", &["acp", "--setup"]),
             [
                 "npx",
                 "-y",
                 "--ignore-scripts=false",
                 "--allow-scripts=hermes-agent",
                 "--package",
-                "hermes-agent@1.0.4",
+                "hermes-agent@1.0.8",
                 "hermes",
                 "acp",
                 "--setup",
@@ -25285,7 +25371,7 @@ wire_api = "chat"
                     .expect("npx recipe must pin via --package");
                 assert_eq!(
                     argv.get(pkg_idx + 1).map(String::as_str),
-                    Some("hermes-agent@1.0.4")
+                    Some("hermes-agent@1.0.8")
                 );
                 assert_eq!(argv.get(pkg_idx + 2).map(String::as_str), Some("hermes"));
             } else {
@@ -25913,7 +25999,7 @@ model = "gpt"
             )
         };
 
-        let annotated = annotate_npm_bootstrap_failure("hermes-agent@1.0.4", download());
+        let annotated = annotate_npm_bootstrap_failure("hermes-agent@1.0.8", download());
         let text = annotated.to_string();
         assert!(text.contains("fetch failed"), "keeps the original error");
         assert!(text.contains("HTTP(S)_PROXY"), "adds the proxy hint");
@@ -25923,7 +26009,7 @@ model = "gpt"
         // whose postinstall codeg also runs but which downloads nothing.
         for other in [
             "@zed-industries/claude-code-acp",
-            "@xai-official/grok@1.0.112",
+            "@xai-official/grok@1.0.116",
         ] {
             let other = annotate_npm_bootstrap_failure(other, download());
             assert!(!other.to_string().contains("HTTP(S)_PROXY"));
@@ -25931,7 +26017,7 @@ model = "gpt"
 
         // A hermes failure that isn't a download stays untouched.
         let permissions = annotate_npm_bootstrap_failure(
-            "hermes-agent@1.0.4",
+            "hermes-agent@1.0.8",
             AcpError::Protocol("failed to install npm package globally: EACCES".to_string()),
         );
         assert!(!permissions.to_string().contains("HTTP(S)_PROXY"));

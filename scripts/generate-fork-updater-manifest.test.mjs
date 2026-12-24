@@ -71,6 +71,25 @@ test("buildUpdaterManifest emits both Windows x64 platform keys and Chinese note
   })
 })
 
+test("buildUpdaterManifest supports Scheme A <X.Y.Z-N> versions and tags", () => {
+  const sig = makeTauriSig("version:0.59.0-1")
+  const manifest = buildUpdaterManifest({
+    version: "0.59.0-1",
+    tag: "v0.59.0-1",
+    repo: "BillZhucn/codeg",
+    installerFilename: "codeg_0.59.0-1_x64-setup.exe",
+    signatureB64: sig,
+    notes: "### ✨ 新增功能\n- 同步上游 v0.59.0\n",
+    pubDate: "2026-12-24T00:00:00Z",
+  })
+
+  assert.equal(manifest.version, "0.59.0-1")
+  const expectedUrl =
+    "https://github.com/BillZhucn/codeg/releases/download/v0.59.0-1/codeg_0.59.0-1_x64-setup.exe"
+  assert.equal(manifest.platforms["windows-x86_64"].url, expectedUrl)
+  assert.equal(manifest.platforms["windows-x86_64-nsis"].url, expectedUrl)
+})
+
 test("buildUpdaterManifest rejects mismatched signature version", () => {
   const sig = makeTauriSig("version:0.54.5")
   assert.throws(

@@ -978,11 +978,9 @@ type Action =
       message: string
       /** The agent's own words, as opposed to codeg's verdict. */
       fromAgent: boolean
-      /** `message` also streamed as reply text, which the line replaces
+      /** The reply text that told this failure, which the line replaces
        *  (`SessionFailureRecord.echoed_in_reply`). */
-      echoedInReply?: boolean
-      /** Exact streamed reply text when it differs from `message`. */
-      echoedReplyText?: string | null
+      echoedText?: string
       /** Optional collapsible diagnostic details. */
       details?: string | null
       /** The failure record's category is `limit`. */
@@ -2047,7 +2045,7 @@ function ensureLiveMessage(prev: LiveMessage | null): LiveMessage {
 }
 
 /**
- * `content` without the failure account `message` a reply chunk told (see
+ * `content` without the failure account `echo` a reply chunk told (see
  * `SessionFailureRecord.echoed_in_reply`): its LAST occurrence in the last
  * main-thread text block is cut out — anything the agent appended after it
  * (Antigravity's citation notice) stays — and the block goes once nothing is
@@ -2063,10 +2061,10 @@ function ensureLiveMessage(prev: LiveMessage | null): LiveMessage {
  */
 export function dropEchoedFailureText(
   content: LiveContentBlock[],
-  message: string,
+  echo: string,
   continued = false
 ): LiveContentBlock[] {
-  const account = message.trim()
+  const account = echo.trim()
   if (!account) return content
   let index = -1
   for (let i = content.length - 1; i >= 0; i--) {
@@ -3765,8 +3763,8 @@ function connectionsReducer(
       // The account already streamed as reply text (Antigravity tells a dead
       // executor as an ordinary reply chunk, and only its trajectory says it
       // ended the turn): the line takes those words' place, as on reload.
-      const echoedNeedle = action.echoedReplyText?.trim() || message
-      const content = action.echoedInReply
+      const echoedNeedle = action.echoedText?.trim()
+      const content = echoedNeedle
         ? dropEchoedFailureText(prev.content, echoedNeedle)
         : prev.content
       const next = new Map(state)
@@ -3976,7 +3974,8 @@ function connectionsReducer(
 // ── Ref-based store (replaces useReducer + Context) ──
 
 /**
- * A `connect()` that has started but has not yet produced a store entry.
+ * A `connect()` that has started but has not yet produced a store entry (on a
+ * reconnect the dropped connection's entry is still there meanwhile).
  *
  * The whole establishment leg — agent spawn, ACP `initialize`, then
  * `session/resume|load|new` — happens inside ONE `await acpConnect(...)`, and
@@ -6997,6 +6996,10 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
             // reply this line closes, so it lands first.
             flushStreamingQueue(contextKey)
             const own = e.record.title.trim()
+            const echoedOverride =
+              e.record.echoed_text?.trim() ||
+              e.record.echoed_reply_text?.trim() ||
+              ""
             dispatch({
               type: "TURN_FAILED",
               contextKey,
@@ -7004,9 +7007,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
                 own ||
                 tFailure(sessionFailureCategoryLabelKey(e.record.category)),
               fromAgent: own.length > 0,
-              echoedInReply:
-                own.length > 0 && e.record.echoed_in_reply === true,
-              echoedReplyText: e.record.echoed_reply_text,
+              echoedText: e.record.echoed_in_reply
+                ? echoedOverride || (own.length > 0 ? own : undefined)
+                : undefined,
               details: e.record.details,
               limit: e.record.category === "limit",
               failedAt: Date.now(),
@@ -7177,7 +7180,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
               reportsError: e.message.trim().length > 0,
             },
             echoedText: e.echoed_in_reply
-              ? e.echoed_reply_text?.trim() || e.message
+              ? e.echoed_text?.trim() ||
+                e.echoed_reply_text?.trim() ||
+                e.message
               : undefined,
           })
           break
@@ -9369,6 +9374,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           agentType,
           workingDir: nextWorkingDir,
         })
+        // The entry speaks for itself from here: with the marker still up, one
+        // that fails while its snapshot loads would read as still connecting.
+        setConnectPending(contextKey, null)
 
         // Subscribe-with-Snapshot path. When the active transport supports
         // the attach protocol (currently web mode), the per-connection WS
@@ -10195,11 +10203,14 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     ): Promise<boolean> => {
       const conn = storeRef.current.connections.get(contextKey)
       if (!conn) {
-        console.error(
-          "[AcpConnections] respondPermission: no connection for",
-          contextKey
+        // Throw, don't silently return (as `answerQuestion` below): the
+        // permission card awaits this and holds its options disabled and its
+        // collapse locked until it settles. A quiet resolve clears nothing, so
+        // the card would sit "sending" for good; the throw routes to its
+        // retryable inline error instead.
+        throw new Error(
+          `[AcpConnections] respondPermission: no connection for ${contextKey}`
         )
-        return false
       }
       try {
         lastActivityRef.current.set(contextKey, Date.now())

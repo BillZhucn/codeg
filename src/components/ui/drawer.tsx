@@ -4,6 +4,7 @@ import * as React from "react"
 import { Drawer as DrawerPrimitive } from "@base-ui/react/drawer"
 
 import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
+import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { OverlayPortalContainerProvider } from "@/components/ui/overlay-portal-container"
 import { attachRef } from "@/lib/attach-ref"
 import { cn } from "@/lib/utils"
@@ -21,6 +22,11 @@ import {
 
 type DrawerContextProps = {
   hasSnapPoints: boolean
+  /** The phone UI's (`/mobile`) presentation: see `Drawer`. */
+  phoneSheet: boolean
+  /** A phone sheet standing in for a drawer from the side: as tall as the
+   *  screen allows, dragged down by its grabber only. */
+  tallSheet: boolean
   modal: DrawerPrimitive.Root.Props["modal"]
   showSwipeHandle: boolean
   swipeDirection: NonNullable<DrawerPrimitive.Root.Props["swipeDirection"]>
@@ -259,15 +265,34 @@ function Drawer({
 }) {
   const hasSnapPoints = snapPoints != null && snapPoints.length > 0
   const { attachPopup, suspendLease } = useDrawerLease()
+  // On the phone (`/mobile`) every drawer is a bottom sheet, the way a phone
+  // presents one: over a dimmed page that a tap closes it on, attached to the
+  // bottom edge, with a grabber to drag it down by. A drawer from the side
+  // there — the desktop's panels — would be a floating card over a page left
+  // live behind it.
+  const phoneSheet = useMobileUi()
+  const tallSheet = phoneSheet && swipeDirection !== "down"
+  const effectiveModal = phoneSheet ? true : modal
+  const effectiveDirection = phoneSheet ? "down" : swipeDirection
   const contextValue = React.useMemo(
     () => ({
       hasSnapPoints,
-      modal,
-      showSwipeHandle,
-      swipeDirection,
+      phoneSheet,
+      tallSheet,
+      modal: effectiveModal,
+      showSwipeHandle: phoneSheet || showSwipeHandle,
+      swipeDirection: effectiveDirection,
       attachPopup,
     }),
-    [hasSnapPoints, modal, showSwipeHandle, swipeDirection, attachPopup]
+    [
+      hasSnapPoints,
+      phoneSheet,
+      tallSheet,
+      effectiveModal,
+      showSwipeHandle,
+      effectiveDirection,
+      attachPopup,
+    ]
   )
 
   useEscapeShieldProbe()
@@ -292,11 +317,11 @@ function Drawer({
       <DrawerLeaseSuspension.Provider value={suspendLease}>
         <DrawerPrimitive.Root
           data-slot="drawer"
-          modal={modal}
-          disablePointerDismissal={disablePointerDismissal}
+          modal={effectiveModal}
+          disablePointerDismissal={phoneSheet ? false : disablePointerDismissal}
           onOpenChange={handleOpenChange}
           snapPoints={snapPoints}
-          swipeDirection={swipeDirection}
+          swipeDirection={effectiveDirection}
           {...props}
         />
       </DrawerLeaseSuspension.Provider>
@@ -341,7 +366,7 @@ function DrawerSwipeHandle({
       data-slot="drawer-swipe-handle"
       aria-hidden="true"
       className={cn(
-        "relative z-10 flex shrink-0 cursor-grab transition-opacity duration-200 group-data-nested-drawer-open/drawer-popup:opacity-0 group-data-nested-drawer-swiping/drawer-popup:opacity-100 group-data-[swipe-axis=x]/drawer-popup:h-full group-data-[swipe-axis=x]/drawer-popup:w-3 group-data-[swipe-axis=x]/drawer-popup:items-center group-data-[swipe-axis=y]/drawer-popup:h-3 group-data-[swipe-axis=y]/drawer-popup:w-full group-data-[swipe-axis=y]/drawer-popup:justify-center group-data-[swipe-direction=down]/drawer-popup:items-end group-data-[swipe-direction=left]/drawer-popup:order-last group-data-[swipe-direction=left]/drawer-popup:justify-start group-data-[swipe-direction=right]/drawer-popup:justify-end group-data-[swipe-direction=up]/drawer-popup:order-last group-data-[swipe-direction=up]/drawer-popup:items-start after:block after:shrink-0 after:rounded-full after:bg-muted group-data-[swipe-axis=x]/drawer-popup:after:h-[6.25rem] group-data-[swipe-axis=x]/drawer-popup:after:w-1.5 group-data-[swipe-axis=y]/drawer-popup:after:h-1.5 group-data-[swipe-axis=y]/drawer-popup:after:w-[6.25rem] active:cursor-grabbing",
+        "relative z-10 flex shrink-0 cursor-grab transition-opacity duration-200 group-data-nested-drawer-open/drawer-popup:opacity-0 group-data-nested-drawer-swiping/drawer-popup:opacity-100 group-data-[swipe-axis=x]/drawer-popup:h-full group-data-[swipe-axis=x]/drawer-popup:w-3 group-data-[swipe-axis=x]/drawer-popup:items-center group-data-[swipe-axis=y]/drawer-popup:h-3 group-data-[swipe-axis=y]/drawer-popup:w-full group-data-[swipe-axis=y]/drawer-popup:justify-center group-data-[swipe-direction=down]/drawer-popup:items-end group-data-[swipe-direction=left]/drawer-popup:order-last group-data-[swipe-direction=left]/drawer-popup:justify-start group-data-[swipe-direction=right]/drawer-popup:justify-end group-data-[swipe-direction=up]/drawer-popup:order-last group-data-[swipe-direction=up]/drawer-popup:items-start after:block after:shrink-0 after:rounded-4xl after:bg-muted group-data-[swipe-axis=x]/drawer-popup:after:h-[6.25rem] group-data-[swipe-axis=x]/drawer-popup:after:w-1.5 group-data-[swipe-axis=y]/drawer-popup:after:h-1.5 group-data-[swipe-axis=y]/drawer-popup:after:w-[6.25rem] active:cursor-grabbing",
         className
       )}
       {...props}
@@ -350,6 +375,35 @@ function DrawerSwipeHandle({
 }
 
 const RESIZE_DRAG_THRESHOLD_PX = 2
+
+/**
+ * A phone sheet's grabber: a short, thick bar at the top centre, the strip
+ * around it the place to drag the sheet down from.
+ */
+function PhoneSheetGrabber() {
+  return (
+    <div
+      data-slot="drawer-swipe-handle"
+      aria-hidden="true"
+      className="relative z-10 flex h-6 w-full shrink-0 cursor-grab touch-none items-center justify-center transition-opacity duration-200 group-data-nested-drawer-open/drawer-popup:opacity-0 group-data-nested-drawer-swiping/drawer-popup:opacity-100 active:cursor-grabbing"
+    >
+      <div className="h-[5px] w-9 rounded-full bg-muted-foreground/40" />
+    </div>
+  )
+}
+
+/**
+ * A phone sheet's shape, after the caller's classes so it wins over the side
+ * panels' widths and insets: the full width (centred, capped, on a tablet),
+ * on the bottom edge — the safe area kept clear inside it — rounded on top
+ * only, never taller than the screen below the status bar. Beside a status
+ * bar at the side (an iPhone Duo's), as wide as the page is.
+ */
+const PHONE_SHEET_CLASS =
+  "data-[swipe-axis=y]:right-[var(--safe-right,0px)] data-[swipe-axis=y]:left-[var(--safe-left,0px)] mx-auto w-auto max-w-2xl rounded-t-2xl rounded-b-none pb-[var(--safe-bottom,0px)] ring-0 data-[swipe-axis=y]:[--drawer-content-max-height:calc(100dvh-var(--safe-top,0px)-0.5rem)] [--drawer-inset:0px]"
+
+/** A tall sheet (one standing in for a side drawer) fills that height. */
+const TALL_SHEET_CLASS = "h-[calc(100dvh-var(--safe-top,0px)-0.5rem)]"
 
 function DrawerContent({
   className,
@@ -375,8 +429,15 @@ function DrawerContent({
   resizable?: boolean
   resizeLabel?: string
 }) {
-  const { hasSnapPoints, modal, showSwipeHandle, swipeDirection, attachPopup } =
-    useDrawer()
+  const {
+    hasSnapPoints,
+    phoneSheet,
+    tallSheet,
+    modal,
+    showSwipeHandle,
+    swipeDirection,
+    attachPopup,
+  } = useDrawer()
   const swipeAxis =
     swipeDirection === "down" || swipeDirection === "up" ? "y" : "x"
   const hasSidePanelClass =
@@ -384,8 +445,9 @@ function DrawerContent({
   const hasFixedWidth =
     typeof style === "object" && style != null && style.width != null
   const isResizable =
-    resizable ??
-    (swipeDirection === "right" && hasSidePanelClass && !hasFixedWidth)
+    !phoneSheet &&
+    (resizable ??
+      (swipeDirection === "right" && hasSidePanelClass && !hasFixedWidth))
   const sidePanelWidth = useSidePanelWidth()
   const [resizing, setResizing] = React.useState(false)
   const [dragging, setDragging] = React.useState(false)
@@ -548,9 +610,12 @@ function DrawerContent({
       {modal === true && (
         <DrawerOverlay
           data-snap-points={hasSnapPoints ? "" : undefined}
-          className={
-            hostHidden ? "conversation-tab-hidden invisible" : undefined
-          }
+          className={cn(
+            // A phone dims the page under a sheet, it doesn't black it out.
+            phoneSheet &&
+              "bg-black/40 supports-backdrop-filter:backdrop-blur-none",
+            hostHidden && "conversation-tab-hidden invisible"
+          )}
         />
       )}
       <DrawerPrimitive.Viewport
@@ -613,7 +678,9 @@ function DrawerContent({
             // (e.g. `relative`) cannot break edge anchoring (`right-0`,
             // `inset-y-0`) or viewport-bounded scroll height.
             "fixed",
-            resizing && "transition-none"
+            resizing && "transition-none",
+            phoneSheet && PHONE_SHEET_CLASS,
+            tallSheet && TALL_SHEET_CLASS
           )}
           {...props}
         >
@@ -644,9 +711,17 @@ function DrawerContent({
               />
             </div>
           )}
-          {showSwipeHandle && <DrawerSwipeHandle />}
+          {phoneSheet ? (
+            <PhoneSheetGrabber />
+          ) : (
+            showSwipeHandle && <DrawerSwipeHandle />
+          )}
           <DrawerPrimitive.Content
             data-slot="drawer-content"
+            // A tall sheet holds a desktop panel — terminals, editors, lists
+            // that handle their own touches — so a drag in there is theirs;
+            // the sheet comes down by its grabber.
+            data-base-ui-swipe-ignore={tallSheet ? "" : undefined}
             className={cn(
               "flex min-h-0 flex-1 flex-col overflow-hidden overscroll-contain rounded-[inherit] transition-opacity duration-300 ease-[cubic-bezier(0.45,1.005,0,1.005)] select-text group-data-nested-drawer-open/drawer-popup:opacity-0 group-data-nested-drawer-swiping/drawer-popup:opacity-100 group-data-swiping/drawer-popup:select-none"
             )}
@@ -685,11 +760,15 @@ function DrawerContent({
 }
 
 function DrawerHeader({ className, ...props }: React.ComponentProps<"div">) {
+  // A side panel's header stays left-aligned when the phone shows the panel
+  // as a sheet.
+  const tallSheet = React.useContext(DrawerContext)?.tallSheet ?? false
   return (
     <div
       data-slot="drawer-header"
       className={cn(
-        "flex shrink-0 flex-col gap-0.5 p-4 pb-0 group-data-[swipe-axis=y]/drawer-popup:text-center md:gap-1.5 md:text-left",
+        "flex shrink-0 flex-col gap-0.5 p-4 pb-0 md:gap-1.5 md:text-left",
+        !tallSheet && "group-data-[swipe-axis=y]/drawer-popup:text-center",
         className
       )}
       {...props}

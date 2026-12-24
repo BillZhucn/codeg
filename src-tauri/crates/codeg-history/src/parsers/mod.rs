@@ -719,6 +719,20 @@ fn take_degraded_frames(text: &mut String, send_id: &mut Option<String>) -> bool
     true
 }
 
+/// Return `raw` with codeg's internal routing/brief/extension frames removed
+/// (the same pass [`RouteSanitized`] applies to user turns), or `None` when
+/// nothing user-visible remains. Parsers that choose titles or count summary
+/// turns before `RouteSanitized` runs use this without mutating the raw blocks
+/// that `RouteSanitized` and turn-timing journals still inspect.
+pub(crate) fn visible_user_text_without_internal_frames(raw: &str) -> Option<String> {
+    let mut text = raw.to_string();
+    let mut send_id = None;
+    sanitize_text(&mut text);
+    take_degraded_frames(&mut text, &mut send_id);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// Expand a leading `~` in a relocation env var, for the agents whose OWN
 /// resolver does that.
 ///
@@ -3369,16 +3383,18 @@ mod tests {
         // Natively 1M models need no marker: Claude Code's baked catalog
         // (CLI 2.1.293) flags Opus from 4.7, Sonnet from 5, Haiku from 5.5 and
         // every Fable and Mythos as `native_1m` (CLI 2.1.321 adds Fable 5.2 and
-        // Mythos 5.2, both `native_1m`).
+        // Mythos 5.2, CLI 2.1.354 Opus 5.6 and Sonnet 5.6).
         for model in [
             "claude-haiku-5-5",
             "claude-sonnet-5",
             "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             "claude-sonnet-5-20260101",
             "claude-opus-4-7",
             "claude-opus-4-8",
             "claude-opus-5",
             "claude-opus-5-5",
+            "claude-opus-5-6",
             "claude-fable-5",
             "claude-fable-5-1",
             "claude-fable-5-2",

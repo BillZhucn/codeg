@@ -51,7 +51,14 @@ import {
   shouldProactivelySuggestRule,
 } from "@/lib/antigravity-rule-frequency"
 import { toErrorMessage } from "@/lib/app-error"
-import { copyTextToClipboard } from "@/lib/utils"
+import {
+  BlockingCardCollapseButton,
+  isPromiseLike,
+  useBlockingCardCollapse,
+  useBlockingCardResponse,
+} from "@/components/chat/blocking-card-collapse"
+import { PermissionAnswerRefusedError } from "@/lib/extensions/acp-compat"
+import { cn, copyTextToClipboard } from "@/lib/utils"
 import {
   buildPermissionRejectionMessage,
   parsePermissionOptionChanges,
@@ -147,7 +154,15 @@ function buildRuleCompletions(
 
 interface PermissionDialogProps {
   permission: PendingPermission | null
-  onRespond: (requestId: string, optionId: string) => void
+  /**
+   * Answer the request. A host that returns a promise gets the in-flight
+   * state: the card stays open and its options wait until the promise
+   * settles, and a rejection shows inline with the options usable again —
+   * save a `PermissionAnswerRefusedError`, which the host has already told
+   * the person about: the options come back, with no inline error. A host
+   * that returns nothing keeps the card as it was: fire and forget.
+   */
+  onRespond: (requestId: string, optionId: string) => void | Promise<void>
   onRejectWithNote?: (
     requestId: string,
     optionId: string,
@@ -402,6 +417,15 @@ export function PermissionDialog({
     effectDraftTrimmed,
   ])
 
+  // The outcome of answering, for the request it was sent for only.
+  const requestId = permission?.request_id ?? null
+  const response = useBlockingCardResponse(requestId)
+  const responseState = response.state
+  const sending = responseState === "sending"
+  const collapse = useBlockingCardCollapse(requestId, {
+    locked: sending || savingRule || submittingRejectNote,
+  })
+
   if (!permission) return null
 
   const currentRequestId = permission.request_id
@@ -419,7 +443,26 @@ export function PermissionDialog({
   const rejectIncludeContext = isCurrentRejectNoteState
     ? rejectNoteState.includeContext
     : true
-  const controlsBusy = savingRule || submittingRejectNote
+  const controlsBusy = sending || savingRule || submittingRejectNote
+
+  const respond = (optionId: string) => {
+    if (sending) return
+    const id = permission.request_id
+    const result = onRespond(id, optionId)
+    if (!isPromiseLike(result)) return
+    response.record(id, "sending")
+    // Settled: nothing to do — the resolved request leaves the card. A refusal
+    // (an extension still deciding) was already explained in a toast by the
+    // host, and the request is still open: the options come back without a
+    // second, vaguer error under them.
+    result.then(undefined, (e: unknown) =>
+      response.record(
+        id,
+        e instanceof PermissionAnswerRefusedError ? "idle" : "failed"
+      )
+    )
+  }
+
   const rawScope: AntigravityPermissionScope = isCurrentRuleState
     ? ruleState.scope
     : defaultScope
@@ -552,7 +595,7 @@ export function PermissionDialog({
     const targetBucket = override?.bucket ?? ruleBucket
     const targetScope = override?.scope ?? ruleScope
     const trimmed = (override?.rule ?? ruleDraft).trim()
-    const requestId = permission.request_id
+    const id = permission.request_id
     if (!trimmed || savingRule) return
     if (targetScope === "session" && !connectionId) return
     if (targetScope === "project" && !workspacePath) return
@@ -580,9 +623,9 @@ export function PermissionDialog({
       if (targetBucket === "allow") {
         markAntigravityRulePromoted(workspacePath, trimmed)
       }
-      if (latestRequestIdRef.current === requestId) {
+      if (latestRequestIdRef.current === id) {
         setRuleState({
-          requestId,
+          requestId: id,
           open: false,
           scope: targetScope,
           bucket: targetBucket,
@@ -590,7 +633,7 @@ export function PermissionDialog({
           edited: true,
         })
         if (settleOptionId) {
-          onRespond(requestId, settleOptionId)
+          respond(settleOptionId)
         }
       }
     } catch (error) {
@@ -634,13 +677,13 @@ export function PermissionDialog({
 
   const handleCopyCommand = async () => {
     if (!parsed.command) return
-    const requestId = currentRequestId
+    const id = currentRequestId
     const ok = await copyTextToClipboard(parsed.command)
-    if (!ok || latestRequestIdRef.current !== requestId) return
-    setCopiedCommandRequestId(requestId)
+    if (!ok || latestRequestIdRef.current !== id) return
+    setCopiedCommandRequestId(id)
     window.clearTimeout(copyTimerRef.current)
     copyTimerRef.current = window.setTimeout(() => {
-      setCopiedCommandRequestId((prev) => (prev === requestId ? null : prev))
+      setCopiedCommandRequestId((prev) => (prev === id ? null : prev))
     }, 1500)
   }
 
@@ -694,8 +737,17 @@ export function PermissionDialog({
         trimmedContentText !== trimmedInputNote))
 
   return (
-    <div className="w-full min-w-0 rounded-xl border border-border/70 bg-card/95 p-3 shadow-sm">
-      <div className="flex items-start justify-between gap-2">
+    <div
+      role="group"
+      aria-label={displayedTitle}
+      className="w-full min-w-0 rounded-xl border border-border/70 bg-card/95 p-3 shadow-sm"
+    >
+      <div
+        className={cn(
+          "flex justify-between gap-2",
+          collapse.collapsed ? "items-center" : "items-start"
+        )}
+      >
         <div className="min-w-0 space-y-1">
           <div className="flex items-start gap-1.5 text-sm font-medium">
             <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
@@ -714,40 +766,46 @@ export function PermissionDialog({
               more informative than the boilerplate subtitle it replaces, and
               the only place codex-acp ≥1.7.0 still carries it. Wraps rather
               than truncating: this is the sentence the decision rests on. */}
-          <p className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-            {parsed.reason ??
-              (networkHost
-                ? t("networkQuestion")
-                : (distinctInputNote ?? t("subtitle")))}
-          </p>
-          {(parsed.reason || networkHost) && distinctInputNote && (
-            <p className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-              {distinctInputNote}
-            </p>
-          )}
-          {autoReview && (
-            <div className="flex items-center gap-1.5 text-2xs text-amber-600 dark:text-amber-400">
-              <Sparkles className="h-3 w-3 shrink-0" />
-              <span>
-                {autoReviewTriggerText
-                  ? t("autoReviewEscalated", {
-                      mode: autoReviewModeLabel,
-                      trigger: autoReviewTriggerText,
-                    })
-                  : t("autoReviewEscalatedGeneric", {
-                      mode: autoReviewModeLabel,
-                    })}
-              </span>
-            </div>
-          )}
-          {highRiskGuard && (
-            <div className="mt-1.5 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-destructive">
-              <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <div className="min-w-0 space-y-0.5">
-                <p className="font-medium">{t("highRiskGuardTitle")}</p>
-                <p className="text-2xs opacity-90">{highRiskGuard.reason}</p>
-              </div>
-            </div>
+          {!collapse.collapsed && (
+            <>
+              <p className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                {parsed.reason ??
+                  (networkHost
+                    ? t("networkQuestion")
+                    : (distinctInputNote ?? t("subtitle")))}
+              </p>
+              {(parsed.reason || networkHost) && distinctInputNote && (
+                <p className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                  {distinctInputNote}
+                </p>
+              )}
+              {autoReview && (
+                <div className="flex items-center gap-1.5 text-2xs text-amber-600 dark:text-amber-400">
+                  <Sparkles className="h-3 w-3 shrink-0" />
+                  <span>
+                    {autoReviewTriggerText
+                      ? t("autoReviewEscalated", {
+                          mode: autoReviewModeLabel,
+                          trigger: autoReviewTriggerText,
+                        })
+                      : t("autoReviewEscalatedGeneric", {
+                          mode: autoReviewModeLabel,
+                        })}
+                  </span>
+                </div>
+              )}
+              {highRiskGuard && (
+                <div className="mt-1.5 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-destructive">
+                  <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="font-medium">{t("highRiskGuardTitle")}</p>
+                    <p className="text-2xs opacity-90">
+                      {highRiskGuard.reason}
+                    </p>
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
@@ -763,887 +821,774 @@ export function PermissionDialog({
               ? t("kindNetwork")
               : formatKindLabel(parsed.normalizedKind, t("kindFallbackTool"))}
           </Badge>
+          <BlockingCardCollapseButton collapse={collapse} />
         </div>
       </div>
 
-      <div className="mt-3 max-h-[min(42vh,22rem)] space-y-2 overflow-y-auto pr-1">
-        {networkHost && (
-          <div className="flex items-center gap-2 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
-            <GlobeLock className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-            <span className="text-muted-foreground">{t("networkHost")}</span>
-            <span className="break-all font-mono text-foreground/90" dir="ltr">
-              {networkHost}
-            </span>
-          </div>
-        )}
-
-        {parsed.command && (
-          <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
-            <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-              <div className="flex items-center gap-1">
-                <Terminal className="h-3.5 w-3.5" />
-                <span>{t("command")}</span>
-              </div>
-              <button
-                aria-label={commandCopied ? t("copied") : t("copyCommand")}
-                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-2xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
-                onClick={() => void handleCopyCommand()}
-                title={commandCopied ? t("copied") : t("copyCommand")}
-                type="button"
+      {/* Folded, the body and the options are hidden, not unmounted: the
+          scroll position and an opened <details> are still there on opening.
+          No option is offered on the folded line — a one-line strip is too
+          easy to hit by accident. */}
+      <div id={collapse.bodyId} hidden={collapse.collapsed}>
+        <div className="mt-3 max-h-[min(42vh,22rem)] space-y-2 overflow-y-auto pr-1">
+          {networkHost && (
+            <div className="flex items-center gap-2 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
+              <GlobeLock className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <span className="text-muted-foreground">{t("networkHost")}</span>
+              <span
+                className="break-all font-mono text-foreground/90"
+                dir="ltr"
               >
-                {commandCopied ? (
-                  <Check className="h-3 w-3" />
-                ) : (
-                  <Copy className="h-3 w-3" />
-                )}
-                <span>{commandCopied ? t("copied") : t("copyCommand")}</span>
-              </button>
-            </div>
-            <CodeBlock
-              code={parsed.command}
-              language="bash"
-              preClassName="px-3 py-2.5 text-xs leading-relaxed"
-              wrapLines
-            />
-            {parsed.cwd && (
-              <div className="break-all text-xs text-muted-foreground">
-                {t("cwd", { cwd: parsed.cwd })}
-              </div>
-            )}
-          </div>
-        )}
-
-        {hasFileChanges && parsed.diffPreview && (
-          <UnifiedDiffPreview diffText={parsed.diffPreview} />
-        )}
-
-        {hasFileChanges && !parsed.diffPreview && (
-          <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
-            <div className="flex items-center gap-1 text-muted-foreground">
-              <FileText className="h-3.5 w-3.5" />
-              <span>
-                {t("filesSummary", { count: parsed.fileChanges.length })}
+                {networkHost}
               </span>
             </div>
-            <ul className="space-y-1 rounded-md bg-muted/40 p-2 font-mono text-foreground/90">
-              {parsed.fileChanges.slice(0, 5).map((change) => (
-                <li key={change.path} className="break-all" dir="ltr">
-                  {change.path}
-                </li>
-              ))}
-              {parsed.fileChanges.length > 5 && (
-                <li className="font-sans text-muted-foreground">
-                  {t("moreFiles", { count: parsed.fileChanges.length - 5 })}
-                </li>
-              )}
-            </ul>
-          </div>
-        )}
+          )}
 
-        {hasPlan && (
-          <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
-            <div className="flex items-center gap-1 text-xs text-muted-foreground">
-              <ListTodo className="h-3.5 w-3.5" />
-              <span>{t("plan")}</span>
+          {parsed.command && (
+            <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
+              <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                <div className="flex items-center gap-1">
+                  <Terminal className="h-3.5 w-3.5" />
+                  <span>{t("command")}</span>
+                </div>
+                <button
+                  aria-label={commandCopied ? t("copied") : t("copyCommand")}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-2xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                  onClick={() => void handleCopyCommand()}
+                  title={commandCopied ? t("copied") : t("copyCommand")}
+                  type="button"
+                >
+                  {commandCopied ? (
+                    <Check className="h-3 w-3" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  <span>{commandCopied ? t("copied") : t("copyCommand")}</span>
+                </button>
+              </div>
+              <CodeBlock
+                code={parsed.command}
+                language="bash"
+                preClassName="px-3 py-2.5 text-xs leading-relaxed"
+                wrapLines
+              />
+              {parsed.cwd && (
+                <div className="break-all text-xs text-muted-foreground">
+                  {t("cwd", { cwd: parsed.cwd })}
+                </div>
+              )}
             </div>
-            {parsed.planExplanation && (
-              <p className="text-xs text-foreground/90">
-                {parsed.planExplanation}
-              </p>
-            )}
-            {parsed.planEntries.length > 0 && (
+          )}
+
+          {hasFileChanges && parsed.diffPreview && (
+            <UnifiedDiffPreview diffText={parsed.diffPreview} />
+          )}
+
+          {hasFileChanges && !parsed.diffPreview && (
+            <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
+              <div className="flex items-center gap-1 text-muted-foreground">
+                <FileText className="h-3.5 w-3.5" />
+                <span>
+                  {t("filesSummary", { count: parsed.fileChanges.length })}
+                </span>
+              </div>
+              <ul className="space-y-1 rounded-md bg-muted/40 p-2 font-mono text-foreground/90">
+                {parsed.fileChanges.slice(0, 5).map((change) => (
+                  <li key={change.path} className="break-all" dir="ltr">
+                    {change.path}
+                  </li>
+                ))}
+                {parsed.fileChanges.length > 5 && (
+                  <li className="font-sans text-muted-foreground">
+                    {t("moreFiles", { count: parsed.fileChanges.length - 5 })}
+                  </li>
+                )}
+              </ul>
+            </div>
+          )}
+
+          {hasPlan && (
+            <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
+              <div className="flex items-center gap-1 text-xs text-muted-foreground">
+                <ListTodo className="h-3.5 w-3.5" />
+                <span>{t("plan")}</span>
+              </div>
+              {parsed.planExplanation && (
+                <p className="text-xs text-foreground/90">
+                  {parsed.planExplanation}
+                </p>
+              )}
+              {parsed.planEntries.length > 0 && (
+                <div className="space-y-1 rounded-md bg-muted/40 p-2">
+                  {parsed.planEntries.map((entry, index) => (
+                    <div key={`${entry.text}-${index}`} className="text-xs">
+                      <span className="text-foreground/90">{entry.text}</span>
+                      {entry.status && (
+                        <span className="ml-2 text-muted-foreground">
+                          ({entry.status})
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {hasPlanMarkdown && (
+            <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
+              <div className="flex items-center gap-1 text-xs text-muted-foreground">
+                <FileText className="h-3.5 w-3.5" />
+                <span>{t("plan")}</span>
+              </div>
+              <div className="text-sm prose prose-sm dark:prose-invert max-w-none [&_ul]:list-inside [&_ol]:list-inside">
+                <MessageResponse>{parsed.planMarkdown!}</MessageResponse>
+              </div>
+            </div>
+          )}
+
+          {hasAllowedPrompts && (
+            <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
+              <div className="flex items-center gap-1 text-xs text-muted-foreground">
+                <Terminal className="h-3.5 w-3.5" />
+                <span>{t("allowedActions")}</span>
+              </div>
               <div className="space-y-1 rounded-md bg-muted/40 p-2">
-                {parsed.planEntries.map((entry, index) => (
-                  <div key={`${entry.text}-${index}`} className="text-xs">
-                    <span className="text-foreground/90">{entry.text}</span>
-                    {entry.status && (
-                      <span className="ml-2 text-muted-foreground">
-                        ({entry.status})
-                      </span>
+                {parsed.allowedPrompts.map((item, index) => (
+                  <div
+                    key={`${item.prompt}-${index}`}
+                    className="flex items-center gap-2 text-xs"
+                  >
+                    {item.tool && (
+                      <Badge variant="outline" className="shrink-0 text-3xs">
+                        {item.tool}
+                      </Badge>
                     )}
+                    <span className="min-w-0 text-foreground/90 [overflow-wrap:anywhere]">
+                      {item.prompt}
+                    </span>
                   </div>
                 ))}
               </div>
-            )}
-          </div>
-        )}
+            </div>
+          )}
 
-        {hasPlanMarkdown && (
-          <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
-            <div className="flex items-center gap-1 text-xs text-muted-foreground">
-              <FileText className="h-3.5 w-3.5" />
-              <span>{t("plan")}</span>
+          {parsed.modeTarget && (
+            <div className="rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
+              <div className="flex items-center gap-1 text-muted-foreground">
+                <Compass className="h-3.5 w-3.5" />
+                <span>{t("targetMode", { mode: parsed.modeTarget })}</span>
+              </div>
             </div>
-            <div className="text-sm prose prose-sm dark:prose-invert max-w-none [&_ul]:list-inside [&_ol]:list-inside">
-              <MessageResponse>{parsed.planMarkdown!}</MessageResponse>
-            </div>
-          </div>
-        )}
+          )}
 
-        {hasAllowedPrompts && (
-          <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
-            <div className="flex items-center gap-1 text-xs text-muted-foreground">
-              <Terminal className="h-3.5 w-3.5" />
-              <span>{t("allowedActions")}</span>
-            </div>
-            <div className="space-y-1 rounded-md bg-muted/40 p-2">
-              {parsed.allowedPrompts.map((item, index) => (
-                <div
-                  key={`${item.prompt}-${index}`}
-                  className="flex items-center gap-2 text-xs"
-                >
-                  {item.tool && (
-                    <Badge variant="outline" className="shrink-0 text-3xs">
-                      {item.tool}
-                    </Badge>
-                  )}
-                  <span className="min-w-0 text-foreground/90 [overflow-wrap:anywhere]">
-                    {item.prompt}
+          {hasWeb && (
+            <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
+              {parsed.url && (
+                <div className="flex items-center gap-2 text-xs">
+                  <Globe className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  <span className="break-all font-mono text-foreground/90">
+                    {parsed.url}
                   </span>
                 </div>
-              ))}
+              )}
+              {parsed.query && (
+                <div className="flex items-center gap-2 text-xs">
+                  <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  <span className="break-all text-foreground/90">
+                    {parsed.query}
+                  </span>
+                </div>
+              )}
+              {parsed.prompt && (
+                <div className="mt-1 text-xs text-muted-foreground">
+                  <MessageResponse>{parsed.prompt}</MessageResponse>
+                </div>
+              )}
             </div>
-          </div>
-        )}
+          )}
 
-        {parsed.modeTarget && (
-          <div className="rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
-            <div className="flex items-center gap-1 text-muted-foreground">
-              <Compass className="h-3.5 w-3.5" />
-              <span>{t("targetMode", { mode: parsed.modeTarget })}</span>
+          {shouldShowContentText && (
+            <div className="rounded-md border border-border/60 bg-muted/20 p-2 text-xs text-foreground/90">
+              <MessageResponse>{parsed.contentText!}</MessageResponse>
             </div>
-          </div>
-        )}
+          )}
 
-        {hasWeb && (
-          <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
-            {parsed.url && (
-              <div className="flex items-center gap-2 text-xs">
-                <Globe className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                <span className="break-all font-mono text-foreground/90">
-                  {parsed.url}
-                </span>
-              </div>
-            )}
-            {parsed.query && (
-              <div className="flex items-center gap-2 text-xs">
-                <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                <span className="break-all text-foreground/90">
-                  {parsed.query}
-                </span>
-              </div>
-            )}
-            {parsed.prompt && (
-              <div className="mt-1 text-xs text-muted-foreground">
-                <MessageResponse>{parsed.prompt}</MessageResponse>
-              </div>
-            )}
-          </div>
-        )}
+          {hasStructured && parsed.extraInputFields.length > 0 && (
+            <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
+              <PermissionInputFieldList fields={parsed.extraInputFields} />
+            </div>
+          )}
 
-        {shouldShowContentText && (
-          <div className="rounded-md border border-border/60 bg-muted/20 p-2 text-xs text-foreground/90">
-            <MessageResponse>{parsed.contentText!}</MessageResponse>
-          </div>
-        )}
-
-        {hasStructured && parsed.extraInputFields.length > 0 && (
-          <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
-            <PermissionInputFieldList fields={parsed.extraInputFields} />
-          </div>
-        )}
-
-        {hasStructured && !networkHost && permission.tool_call != null && (
-          <div className="text-xs">
-            <button
-              aria-expanded={jsonExpanded}
-              className="inline-flex cursor-pointer items-center gap-1 text-muted-foreground hover:text-foreground"
-              onClick={() =>
-                setJsonOpenRequestId(jsonExpanded ? null : currentRequestId)
-              }
-              type="button"
-            >
-              <ChevronRight
-                className={`h-3.5 w-3.5 transition-transform ${
-                  jsonExpanded ? "rotate-90" : ""
-                }`}
-              />
-              <span>JSON</span>
-            </button>
-            {jsonExpanded && (
-              <pre
-                className="mt-1 whitespace-pre-wrap break-all rounded-md border border-border/60 bg-muted/20 p-2 text-foreground/90"
-                data-testid="permission-json-preview"
+          {hasStructured && !networkHost && permission.tool_call != null && (
+            <div className="text-xs">
+              <button
+                aria-expanded={jsonExpanded}
+                className="inline-flex cursor-pointer items-center gap-1 text-muted-foreground hover:text-foreground"
+                onClick={() =>
+                  setJsonOpenRequestId(jsonExpanded ? null : currentRequestId)
+                }
+                type="button"
               >
-                {parsed.jsonPreview}
-              </pre>
-            )}
-          </div>
-        )}
-
-        {/* Nothing above applies (an MCP tool's call, say): its parameters
-            one by one, a long text with its line breaks — not the whole call
-            as escaped JSON. Every input field is listed, a nested one under
-            its parent's name; the whole request's JSON (what lies outside the
-            input too) stays one click away below. */}
-        {!hasStructured && parsed.inputFields.length > 0 && (
-          <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
-            <PermissionInputFieldList fields={parsed.inputFields} />
-            <details>
-              <summary className="cursor-pointer text-muted-foreground">
-                JSON
-              </summary>
-              <pre className="mt-1 whitespace-pre-wrap break-all text-foreground/90">
-                {parsed.jsonPreview}
-              </pre>
-            </details>
-          </div>
-        )}
-
-        {!hasStructured && parsed.inputFields.length === 0 && (
-          <pre className="rounded-md border border-border/60 bg-muted/20 p-2 text-xs whitespace-pre-wrap break-all text-foreground/90">
-            {parsed.jsonPreview}
-          </pre>
-        )}
-
-        {/* What the buttons below would actually grant (codex-acp ≥1.1.8 /
-            claude-agent-acp ≥0.64.1 `_meta.permission.changes`). Kept OUT of the
-            buttons: a grant list inside a filled button turns every option into
-            a full-width block of small text on the accent colour, and claude
-            attaches one to every request. As the last body section it sits
-            directly above the options it describes, and a pathological list
-            scrolls with the rest instead of pushing the buttons off screen. */}
-        {hasOptionChanges && (
-          <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
-            <div className="flex items-center gap-1 text-xs text-muted-foreground">
-              <KeyRound className="h-3.5 w-3.5" />
-              <span>{t("optionGrants")}</span>
+                <ChevronRight
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    jsonExpanded ? "rotate-90" : ""
+                  }`}
+                />
+                <span>JSON</span>
+              </button>
+              {jsonExpanded && (
+                <pre
+                  className="mt-1 whitespace-pre-wrap break-all rounded-md border border-border/60 bg-muted/20 p-2 text-foreground/90"
+                  data-testid="permission-json-preview"
+                >
+                  {parsed.jsonPreview}
+                </pre>
+              )}
             </div>
-            <div className="space-y-2 rounded-md bg-muted/40 p-2">
-              {options.map((opt) => {
-                const changes = optionChanges[opt.option_id] ?? []
-                if (changes.length === 0) return null
-                return (
-                  <div key={opt.option_id} className="space-y-1">
-                    {/* Names the button, since only some options carry a list
-                        (claude tags the always-allow one alone). */}
-                    <div className="min-w-0 text-xs font-medium text-foreground/90 [overflow-wrap:anywhere]">
-                      {opt.name}
-                    </div>
-                    {changes.map((change, index) => (
-                      <div
-                        key={index}
-                        className="flex items-start gap-2 text-xs"
-                      >
-                        {/* Duration first, so it reads as a scannable column —
-                            only codex states it in its own sentences, and
-                            "Always Allow" alone never says whether the rule
-                            dies with the session or lands in committed
-                            settings. */}
-                        {change.scope && (
-                          <Badge
-                            variant="outline"
-                            className="shrink-0 text-3xs"
-                          >
-                            {t(CHANGE_SCOPE_LABEL_KEYS[change.scope])}
-                          </Badge>
-                        )}
-                        <span className="min-w-0 break-words [overflow-wrap:anywhere] text-foreground/90">
-                          {change.description}
-                        </span>
+          )}
+
+          {/* Nothing above applies (an MCP tool's call, say): its parameters
+              one by one, a long text with its line breaks — not the whole call
+              as escaped JSON. Every input field is listed, a nested one under
+              its parent's name; the whole request's JSON (what lies outside the
+              input too) stays one click away below. */}
+          {!hasStructured && parsed.inputFields.length > 0 && (
+            <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
+              <PermissionInputFieldList fields={parsed.inputFields} />
+              <details>
+                <summary className="cursor-pointer text-muted-foreground">
+                  JSON
+                </summary>
+                <pre className="mt-1 whitespace-pre-wrap break-all text-foreground/90">
+                  {parsed.jsonPreview}
+                </pre>
+              </details>
+            </div>
+          )}
+
+          {!hasStructured && parsed.inputFields.length === 0 && (
+            <pre className="rounded-md border border-border/60 bg-muted/20 p-2 text-xs whitespace-pre-wrap break-all text-foreground/90">
+              {parsed.jsonPreview}
+            </pre>
+          )}
+
+          {/* What the buttons below would actually grant (codex-acp ≥1.1.8 /
+              claude-agent-acp ≥0.64.1 `_meta.permission.changes`). Kept OUT of the
+              buttons: a grant list inside a filled button turns every option into
+              a full-width block of small text on the accent colour, and claude
+              attaches one to every request. As the last body section it sits
+              directly above the options it describes, and a pathological list
+              scrolls with the rest instead of pushing the buttons off screen. */}
+          {hasOptionChanges && (
+            <div className="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
+              <div className="flex items-center gap-1 text-xs text-muted-foreground">
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>{t("optionGrants")}</span>
+              </div>
+              <div className="space-y-2 rounded-md bg-muted/40 p-2">
+                {options.map((opt) => {
+                  const changes = optionChanges[opt.option_id] ?? []
+                  if (changes.length === 0) return null
+                  return (
+                    <div key={opt.option_id} className="space-y-1">
+                      {/* Names the button, since only some options carry a list
+                          (claude tags the always-allow one alone). */}
+                      <div className="min-w-0 text-xs font-medium text-foreground/90 [overflow-wrap:anywhere]">
+                        {opt.name}
                       </div>
-                    ))}
-                  </div>
-                )
-              })}
+                      {changes.map((change, index) => (
+                        <div
+                          key={index}
+                          className="flex items-start gap-2 text-xs"
+                        >
+                          {/* Duration first, so it reads as a scannable column —
+                              only codex states it in its own sentences, and
+                              "Always Allow" alone never says whether the rule
+                              dies with the session or lands in committed
+                              settings. */}
+                          {change.scope && (
+                            <Badge
+                              variant="outline"
+                              className="shrink-0 text-3xs"
+                            >
+                              {t(CHANGE_SCOPE_LABEL_KEYS[change.scope])}
+                            </Badge>
+                          )}
+                          <span className="min-w-0 break-words [overflow-wrap:anywhere] text-foreground/90">
+                            {change.description}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )
+                })}
+              </div>
             </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
 
-      {canSaveAntigravityRule && ruleDrawerOpen && (
-        <div className="mt-3 space-y-2 rounded-lg border border-border/70 bg-muted/30 p-2.5">
-          {suggestions.length > 0 && (
+        {canSaveAntigravityRule && ruleDrawerOpen && (
+          <div className="mt-3 space-y-2 rounded-lg border border-border/70 bg-muted/30 p-2.5">
+            {suggestions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-2xs text-muted-foreground">
+                  {t("ruleGranularityLabel")}
+                </span>
+                {suggestions.map((item) => {
+                  const active = ruleDraft.trim() === item.rule
+                  return (
+                    <Button
+                      key={item.rule}
+                      className="h-6 max-w-full min-w-0 shrink px-2 font-mono text-3xs"
+                      disabled={savingRule}
+                      onClick={() =>
+                        setRuleState({
+                          requestId: currentRequestId,
+                          open: true,
+                          scope: ruleScope,
+                          bucket: ruleBucket,
+                          draft: item.rule,
+                          edited: true,
+                        })
+                      }
+                      size="sm"
+                      title={`${t(`ruleKind.${item.labelKind}`)}: ${item.rule}`}
+                      type="button"
+                      variant={active ? "secondary" : "outline"}
+                    >
+                      <span className="truncate">{item.rule}</span>
+                    </Button>
+                  )
+                })}
+              </div>
+            )}
+            {suggestions.length === 0 && unavailableReason && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-2xs text-amber-700 dark:text-amber-300">
+                <span className="min-w-0 flex-1">
+                  {t(`ruleUnavailable.${unavailableReason}`)}
+                </span>
+                {unavailableReason === "compound_or_metachar_command" &&
+                  ruleBucket === "allow" && (
+                    <Button
+                      className="h-6 shrink-0 px-2 text-3xs"
+                      disabled={savingRule}
+                      onClick={() => {
+                        setRuleState({
+                          requestId: currentRequestId,
+                          open: true,
+                          scope: ruleScope,
+                          bucket: "deny",
+                          draft: "",
+                          edited: false,
+                        })
+                        setAutocompleteOpenRequestId(null)
+                      }}
+                      size="sm"
+                      type="button"
+                      variant="outline"
+                    >
+                      {t("ruleSwitchToDeny")}
+                    </Button>
+                  )}
+              </div>
+            )}
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-2xs text-muted-foreground">
-                {t("ruleGranularityLabel")}
-              </span>
-              {suggestions.map((item) => {
-                const active = ruleDraft.trim() === item.rule
-                return (
-                  <Button
-                    key={item.rule}
-                    className="h-6 max-w-full min-w-0 shrink px-2 font-mono text-3xs"
-                    disabled={savingRule}
-                    onClick={() =>
-                      setRuleState({
-                        requestId: currentRequestId,
-                        open: true,
-                        scope: ruleScope,
-                        bucket: ruleBucket,
-                        draft: item.rule,
-                        edited: true,
-                      })
-                    }
-                    size="sm"
-                    title={`${t(`ruleKind.${item.labelKind}`)}: ${item.rule}`}
-                    type="button"
-                    variant={active ? "secondary" : "outline"}
-                  >
-                    <span className="truncate">{item.rule}</span>
-                  </Button>
-                )
-              })}
-            </div>
-          )}
-          {suggestions.length === 0 && unavailableReason && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-2xs text-amber-700 dark:text-amber-300">
-              <span className="min-w-0 flex-1">
-                {t(`ruleUnavailable.${unavailableReason}`)}
-              </span>
-              {unavailableReason === "compound_or_metachar_command" &&
-                ruleBucket === "allow" && (
-                  <Button
-                    className="h-6 shrink-0 px-2 text-3xs"
-                    disabled={savingRule}
-                    onClick={() => {
-                      setRuleState({
-                        requestId: currentRequestId,
-                        open: true,
-                        scope: ruleScope,
-                        bucket: "deny",
-                        draft: "",
-                        edited: false,
-                      })
-                      setAutocompleteOpenRequestId(null)
-                    }}
-                    size="sm"
-                    type="button"
-                    variant="outline"
-                  >
-                    {t("ruleSwitchToDeny")}
-                  </Button>
-                )}
-            </div>
-          )}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Select
-              disabled={savingRule}
-              onValueChange={(value) => {
-                if (
-                  value !== "session" &&
-                  value !== "project" &&
-                  value !== "global"
-                ) {
-                  return
-                }
-                setRuleState({
-                  requestId: currentRequestId,
-                  open: true,
-                  scope: value,
-                  bucket: ruleBucket,
-                  draft: ruleDraft,
-                  edited: isCurrentRuleState ? ruleState.edited : false,
-                })
-              }}
-              value={ruleScope}
-            >
-              <SelectTrigger
-                aria-label={t("saveRuleScopeLabel")}
-                className="h-7 w-28 text-xs"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent align="start">
-                {connectionId ? (
-                  <SelectItem value="session">
-                    {t("saveRuleScopeSession")}
-                  </SelectItem>
-                ) : null}
-                {workspacePath ? (
-                  <SelectItem value="project">
-                    {t("saveRuleScopeProject")}
-                  </SelectItem>
-                ) : null}
-                <SelectItem value="global">
-                  {t("saveRuleScopeGlobal")}
-                </SelectItem>
-              </SelectContent>
-            </Select>
-            <Select
-              disabled={savingRule}
-              onValueChange={(value) => {
-                if (value !== "allow" && value !== "ask" && value !== "deny") {
-                  return
-                }
-                setRuleState({
-                  requestId: currentRequestId,
-                  open: true,
-                  scope: ruleScope,
-                  bucket: value,
-                  draft:
-                    isCurrentRuleState && ruleState.edited ? ruleDraft : "",
-                  edited: isCurrentRuleState ? ruleState.edited : false,
-                })
-                setAutocompleteOpenRequestId(null)
-              }}
-              value={ruleBucket}
-            >
-              <SelectTrigger
-                aria-label={t("saveRuleBucketLabel")}
-                className="h-7 w-24 text-xs"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent align="start">
-                <SelectItem value="allow">
-                  {t("saveRuleBucketAllow")}
-                </SelectItem>
-                <SelectItem value="ask">{t("saveRuleBucketAsk")}</SelectItem>
-                <SelectItem value="deny">{t("saveRuleBucketDeny")}</SelectItem>
-              </SelectContent>
-            </Select>
-            <div className="relative min-w-44 flex-1">
-              <Input
-                aria-autocomplete="list"
-                aria-expanded={autocompleteOpen && completions.length > 0}
-                aria-label={t("saveRulePlaceholder")}
-                className="h-7 w-full font-mono text-xs"
+              <Select
                 disabled={savingRule}
-                onBlur={() => setAutocompleteOpenRequestId(null)}
-                onChange={(e) => {
+                onValueChange={(value) => {
+                  if (
+                    value !== "session" &&
+                    value !== "project" &&
+                    value !== "global"
+                  ) {
+                    return
+                  }
+                  setRuleState({
+                    requestId: currentRequestId,
+                    open: true,
+                    scope: value,
+                    bucket: ruleBucket,
+                    draft: ruleDraft,
+                    edited: isCurrentRuleState ? ruleState.edited : false,
+                  })
+                }}
+                value={ruleScope}
+              >
+                <SelectTrigger
+                  aria-label={t("saveRuleScopeLabel")}
+                  className="h-7 w-28 text-xs"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="start">
+                  {connectionId ? (
+                    <SelectItem value="session">
+                      {t("saveRuleScopeSession")}
+                    </SelectItem>
+                  ) : null}
+                  {workspacePath ? (
+                    <SelectItem value="project">
+                      {t("saveRuleScopeProject")}
+                    </SelectItem>
+                  ) : null}
+                  <SelectItem value="global">
+                    {t("saveRuleScopeGlobal")}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              <Select
+                disabled={savingRule}
+                onValueChange={(value) => {
+                  if (
+                    value !== "allow" &&
+                    value !== "ask" &&
+                    value !== "deny"
+                  ) {
+                    return
+                  }
                   setRuleState({
                     requestId: currentRequestId,
                     open: true,
                     scope: ruleScope,
-                    bucket: ruleBucket,
-                    draft: e.target.value,
-                    edited: true,
+                    bucket: value,
+                    draft:
+                      isCurrentRuleState && ruleState.edited ? ruleDraft : "",
+                    edited: isCurrentRuleState ? ruleState.edited : false,
                   })
-                  setAutocompleteIndex(0)
-                  setAutocompleteOpenRequestId(currentRequestId)
+                  setAutocompleteOpenRequestId(null)
                 }}
-                onFocus={() => setAutocompleteOpenRequestId(currentRequestId)}
-                onKeyDown={(e) => {
-                  if (!autocompleteOpen || completions.length === 0) return
-                  if (e.key === "ArrowDown") {
-                    e.preventDefault()
-                    setAutocompleteIndex((prev) =>
-                      prev + 1 >= completions.length ? 0 : prev + 1
-                    )
-                  } else if (e.key === "ArrowUp") {
-                    e.preventDefault()
-                    setAutocompleteIndex((prev) =>
-                      prev - 1 < 0 ? completions.length - 1 : prev - 1
-                    )
-                  } else if (e.key === "Escape") {
-                    e.preventDefault()
-                    setAutocompleteOpenRequestId(null)
-                  } else if (e.key === "Tab" || e.key === "Enter") {
-                    const chosen =
-                      completions[
-                        Math.min(autocompleteIndex, completions.length - 1)
-                      ]
-                    if (chosen) {
+                value={ruleBucket}
+              >
+                <SelectTrigger
+                  aria-label={t("saveRuleBucketLabel")}
+                  className="h-7 w-24 text-xs"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align="start">
+                  <SelectItem value="allow">
+                    {t("saveRuleBucketAllow")}
+                  </SelectItem>
+                  <SelectItem value="ask">{t("saveRuleBucketAsk")}</SelectItem>
+                  <SelectItem value="deny">
+                    {t("saveRuleBucketDeny")}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              <div className="relative min-w-44 flex-1">
+                <Input
+                  aria-autocomplete="list"
+                  aria-expanded={autocompleteOpen && completions.length > 0}
+                  aria-label={t("saveRulePlaceholder")}
+                  className="h-7 w-full font-mono text-xs"
+                  disabled={savingRule}
+                  onBlur={() => setAutocompleteOpenRequestId(null)}
+                  onChange={(e) => {
+                    setRuleState({
+                      requestId: currentRequestId,
+                      open: true,
+                      scope: ruleScope,
+                      bucket: ruleBucket,
+                      draft: e.target.value,
+                      edited: true,
+                    })
+                    setAutocompleteIndex(0)
+                    setAutocompleteOpenRequestId(currentRequestId)
+                  }}
+                  onFocus={() => setAutocompleteOpenRequestId(currentRequestId)}
+                  onKeyDown={(e) => {
+                    if (!autocompleteOpen || completions.length === 0) return
+                    if (e.key === "ArrowDown") {
                       e.preventDefault()
-                      setRuleState({
-                        requestId: currentRequestId,
-                        open: true,
-                        scope: ruleScope,
-                        bucket: ruleBucket,
-                        draft: chosen,
-                        edited: true,
-                      })
-                      if (!chosen.endsWith("(")) {
-                        setAutocompleteOpenRequestId(null)
+                      setAutocompleteIndex((prev) =>
+                        prev + 1 >= completions.length ? 0 : prev + 1
+                      )
+                    } else if (e.key === "ArrowUp") {
+                      e.preventDefault()
+                      setAutocompleteIndex((prev) =>
+                        prev - 1 < 0 ? completions.length - 1 : prev - 1
+                      )
+                    } else if (e.key === "Escape") {
+                      e.preventDefault()
+                      setAutocompleteOpenRequestId(null)
+                    } else if (e.key === "Tab" || e.key === "Enter") {
+                      const chosen =
+                        completions[
+                          Math.min(autocompleteIndex, completions.length - 1)
+                        ]
+                      if (chosen) {
+                        e.preventDefault()
+                        setRuleState({
+                          requestId: currentRequestId,
+                          open: true,
+                          scope: ruleScope,
+                          bucket: ruleBucket,
+                          draft: chosen,
+                          edited: true,
+                        })
+                        if (!chosen.endsWith("(")) {
+                          setAutocompleteOpenRequestId(null)
+                        }
                       }
                     }
-                  }
-                }}
-                placeholder={t("saveRulePlaceholder")}
-                value={ruleDraft}
-              />
-              {autocompleteOpen && completions.length > 0 && (
-                <ul
-                  aria-label={t("ruleAutocompleteLabel")}
-                  className="absolute left-0 right-0 top-full z-20 mt-1 max-h-44 overflow-y-auto rounded-md border border-border bg-popover p-1 shadow-md"
-                  role="listbox"
+                  }}
+                  placeholder={t("saveRulePlaceholder")}
+                  value={ruleDraft}
+                />
+                {autocompleteOpen && completions.length > 0 && (
+                  <ul
+                    aria-label={t("ruleAutocompleteLabel")}
+                    className="absolute left-0 right-0 top-full z-20 mt-1 max-h-44 overflow-y-auto rounded-md border border-border bg-popover p-1 shadow-md"
+                    role="listbox"
+                  >
+                    {completions.map((item, idx) => {
+                      const active =
+                        idx ===
+                        Math.min(autocompleteIndex, completions.length - 1)
+                      return (
+                        <li
+                          aria-selected={active}
+                          className={`cursor-pointer truncate rounded px-2 py-1 font-mono text-3xs ${
+                            active
+                              ? "bg-accent text-accent-foreground"
+                              : "text-popover-foreground hover:bg-accent/60"
+                          }`}
+                          key={item}
+                          onMouseDown={(e) => {
+                            e.preventDefault()
+                            setRuleState({
+                              requestId: currentRequestId,
+                              open: true,
+                              scope: ruleScope,
+                              bucket: ruleBucket,
+                              draft: item,
+                              edited: true,
+                            })
+                            if (!item.endsWith("(")) {
+                              setAutocompleteOpenRequestId(null)
+                            }
+                          }}
+                          role="option"
+                        >
+                          {item}
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
+              </div>
+              {primarySettleOption && primarySettleLabel && (
+                <Button
+                  className="h-7 px-2.5 text-xs"
+                  disabled={savingRule || !ruleDraft.trim()}
+                  onClick={() => handleSaveRule(primarySettleOption.option_id)}
+                  size="sm"
+                  type="button"
                 >
-                  {completions.map((item, idx) => {
-                    const active =
-                      idx ===
-                      Math.min(autocompleteIndex, completions.length - 1)
-                    return (
-                      <li
-                        aria-selected={active}
-                        className={`cursor-pointer truncate rounded px-2 py-1 font-mono text-3xs ${
-                          active
-                            ? "bg-accent text-accent-foreground"
-                            : "text-popover-foreground hover:bg-accent/60"
-                        }`}
-                        key={item}
-                        onMouseDown={(e) => {
-                          e.preventDefault()
-                          setRuleState({
-                            requestId: currentRequestId,
-                            open: true,
-                            scope: ruleScope,
-                            bucket: ruleBucket,
-                            draft: item,
-                            edited: true,
-                          })
-                          if (!item.endsWith("(")) {
-                            setAutocompleteOpenRequestId(null)
-                          }
-                        }}
-                        role="option"
-                      >
-                        {item}
-                      </li>
-                    )
-                  })}
-                </ul>
+                  {savingRule ? (
+                    <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                  ) : null}
+                  {primarySettleLabel}
+                </Button>
               )}
-            </div>
-            {primarySettleOption && primarySettleLabel && (
               <Button
                 className="h-7 px-2.5 text-xs"
                 disabled={savingRule || !ruleDraft.trim()}
-                onClick={() => handleSaveRule(primarySettleOption.option_id)}
+                onClick={() => handleSaveRule()}
                 size="sm"
                 type="button"
+                variant="outline"
               >
-                {savingRule ? (
-                  <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                ) : null}
-                {primarySettleLabel}
+                {t("saveRuleOnly")}
               </Button>
-            )}
-            <Button
-              className="h-7 px-2.5 text-xs"
-              disabled={savingRule || !ruleDraft.trim()}
-              onClick={() => handleSaveRule()}
-              size="sm"
-              type="button"
-              variant="outline"
-            >
-              {t("saveRuleOnly")}
-            </Button>
-          </div>
-          {ruleDraft.trim() && activeValidation && (
-            <div className="space-y-1">
-              <div
-                className={`flex items-start gap-1.5 text-2xs ${
-                  activeValidation.matches_current
-                    ? "text-emerald-600 dark:text-emerald-400"
-                    : "text-amber-600 dark:text-amber-400"
-                }`}
-              >
-                {activeValidation.matches_current ? (
-                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                )}
-                <span className="min-w-0">
-                  {activeValidation.matches_current
-                    ? t("ruleMatchOk")
-                    : t("ruleMatchFail", {
-                        reason: t(
-                          `ruleMismatch.${activeValidation.mismatch_reason ?? "pattern_mismatch"}`
-                        ),
-                      })}
-                </span>
-              </div>
-              {activeValidation.broad_warning && (
-                <div className="flex items-start gap-1.5 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1 text-2xs text-destructive">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            </div>
+            {ruleDraft.trim() && activeValidation && (
+              <div className="space-y-1">
+                <div
+                  className={`flex items-start gap-1.5 text-2xs ${
+                    activeValidation.matches_current
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : "text-amber-600 dark:text-amber-400"
+                  }`}
+                >
+                  {activeValidation.matches_current ? (
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  )}
                   <span className="min-w-0">
-                    <span className="font-medium">
-                      {t("ruleBroadWarningTitle")}:{" "}
-                    </span>
-                    {t(`ruleBroadWarning.${activeValidation.broad_warning}`)}
+                    {activeValidation.matches_current
+                      ? t("ruleMatchOk")
+                      : t("ruleMatchFail", {
+                          reason: t(
+                            `ruleMismatch.${activeValidation.mismatch_reason ?? "pattern_mismatch"}`
+                          ),
+                        })}
                   </span>
                 </div>
+                {activeValidation.broad_warning && (
+                  <div className="flex items-start gap-1.5 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1 text-2xs text-destructive">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span className="min-w-0">
+                      <span className="font-medium">
+                        {t("ruleBroadWarningTitle")}:{" "}
+                      </span>
+                      {t(`ruleBroadWarning.${activeValidation.broad_warning}`)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+            {scopeExplanationKind && scopeExplanationArg !== null && (
+              <p className="text-2xs text-muted-foreground">
+                {t("ruleScopeLabel")}{" "}
+                {t(`ruleScopeExplain.${scopeExplanationKind}`, {
+                  arg: scopeExplanationArg,
+                })}
+              </p>
+            )}
+            <p className="text-2xs text-muted-foreground">
+              {ruleScope === "session"
+                ? t("saveRuleSessionNote")
+                : ruleScope === "project"
+                  ? t("saveRuleProjectNote")
+                  : t("saveRuleRestartNote")}
+            </p>
+          </div>
+        )}
+
+        {canRejectWithNote && rejectDrawerOpen && (
+          <div className="mt-3 space-y-2 rounded-lg border border-border/70 bg-muted/30 p-2.5">
+            <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
+                <input
+                  checked={rejectIncludeContext}
+                  className="h-3.5 w-3.5 rounded border-border accent-primary"
+                  disabled={submittingRejectNote}
+                  onChange={(e) =>
+                    setRejectNoteState({
+                      requestId: currentRequestId,
+                      open: true,
+                      draft: rejectDraft,
+                      includeContext: e.target.checked,
+                    })
+                  }
+                  type="checkbox"
+                />
+                <span>{t("rejectWithNoteIncludeContext")}</span>
+              </label>
+              {rejectIncludeContext && quoteSummaryLines.length > 0 && (
+                <span
+                  className="min-w-0 flex-1 truncate font-mono opacity-80"
+                  title={quoteSummaryLines.join(" · ")}
+                >
+                  {quoteSummaryLines.join(" · ")}
+                </span>
               )}
             </div>
-          )}
-          {scopeExplanationKind && scopeExplanationArg !== null && (
-            <p className="text-2xs text-muted-foreground">
-              {t("ruleScopeLabel")}{" "}
-              {t(`ruleScopeExplain.${scopeExplanationKind}`, {
-                arg: scopeExplanationArg,
-              })}
-            </p>
-          )}
-          <p className="text-2xs text-muted-foreground">
-            {ruleScope === "session"
-              ? t("saveRuleSessionNote")
-              : ruleScope === "project"
-                ? t("saveRuleProjectNote")
-                : t("saveRuleRestartNote")}
-          </p>
-        </div>
-      )}
-
-      {canRejectWithNote && rejectDrawerOpen && (
-        <div className="mt-3 space-y-2 rounded-lg border border-border/70 bg-muted/30 p-2.5">
-          <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
-            <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
-              <input
-                checked={rejectIncludeContext}
-                className="h-3.5 w-3.5 rounded border-border accent-primary"
-                disabled={submittingRejectNote}
-                onChange={(e) =>
-                  setRejectNoteState({
-                    requestId: currentRequestId,
-                    open: true,
-                    draft: rejectDraft,
-                    includeContext: e.target.checked,
-                  })
-                }
-                type="checkbox"
-              />
-              <span>{t("rejectWithNoteIncludeContext")}</span>
-            </label>
-            {rejectIncludeContext && quoteSummaryLines.length > 0 && (
-              <span
-                className="min-w-0 flex-1 truncate font-mono opacity-80"
-                title={quoteSummaryLines.join(" · ")}
-              >
-                {quoteSummaryLines.join(" · ")}
-              </span>
-            )}
-          </div>
-          <Textarea
-            autoFocus
-            className="min-h-16 text-xs"
-            disabled={submittingRejectNote}
-            onChange={(e) =>
-              setRejectNoteState({
-                requestId: currentRequestId,
-                open: true,
-                draft: e.target.value,
-                includeContext: rejectIncludeContext,
-              })
-            }
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.preventDefault()
+            <Textarea
+              autoFocus
+              className="min-h-16 text-xs"
+              disabled={submittingRejectNote}
+              onChange={(e) =>
                 setRejectNoteState({
                   requestId: currentRequestId,
-                  open: false,
-                  draft: rejectDraft,
+                  open: true,
+                  draft: e.target.value,
                   includeContext: rejectIncludeContext,
                 })
-                return
               }
-              if (
-                e.key === "Enter" &&
-                !e.shiftKey &&
-                !e.nativeEvent.isComposing &&
-                e.nativeEvent.keyCode !== 229
-              ) {
-                e.preventDefault()
-                if (rejectDraft.trim() && !submittingRejectNote) {
-                  void handleRejectWithNote()
-                }
-              }
-            }}
-            placeholder={t("rejectWithNotePlaceholder")}
-            rows={2}
-            value={rejectDraft}
-          />
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-2xs text-muted-foreground">
-              {t("rejectWithNoteHint")}
-            </span>
-            <div className="flex items-center gap-1.5">
-              <Button
-                className="h-7 px-2.5 text-xs"
-                disabled={submittingRejectNote}
-                onClick={() =>
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault()
                   setRejectNoteState({
                     requestId: currentRequestId,
                     open: false,
                     draft: rejectDraft,
                     includeContext: rejectIncludeContext,
                   })
+                  return
                 }
-                size="sm"
-                type="button"
-                variant="ghost"
-              >
-                {t("rejectWithNoteCancel")}
-              </Button>
-              <Button
-                className="h-7 px-2.5 text-xs"
-                disabled={submittingRejectNote || !rejectDraft.trim()}
-                onClick={() => void handleRejectWithNote()}
-                size="sm"
-                type="button"
-              >
-                {submittingRejectNote ? (
-                  <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                ) : null}
-                {t("rejectWithNoteSend")}
-              </Button>
+                if (
+                  e.key === "Enter" &&
+                  !e.shiftKey &&
+                  !e.nativeEvent.isComposing &&
+                  e.nativeEvent.keyCode !== 229
+                ) {
+                  e.preventDefault()
+                  if (rejectDraft.trim() && !submittingRejectNote) {
+                    void handleRejectWithNote()
+                  }
+                }
+              }}
+              placeholder={t("rejectWithNotePlaceholder")}
+              rows={2}
+              value={rejectDraft}
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-2xs text-muted-foreground">
+                {t("rejectWithNoteHint")}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  className="h-7 px-2.5 text-xs"
+                  disabled={submittingRejectNote}
+                  onClick={() =>
+                    setRejectNoteState({
+                      requestId: currentRequestId,
+                      open: false,
+                      draft: rejectDraft,
+                      includeContext: rejectIncludeContext,
+                    })
+                  }
+                  size="sm"
+                  type="button"
+                  variant="ghost"
+                >
+                  {t("rejectWithNoteCancel")}
+                </Button>
+                <Button
+                  className="h-7 px-2.5 text-xs"
+                  disabled={submittingRejectNote || !rejectDraft.trim()}
+                  onClick={() => void handleRejectWithNote()}
+                  size="sm"
+                  type="button"
+                >
+                  {submittingRejectNote ? (
+                    <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                  ) : null}
+                  {t("rejectWithNoteSend")}
+                </Button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
-
-      {showProactiveBanner && topSafeAllowSuggestion && allowOption && (
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/5 px-2.5 py-2 text-2xs">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 text-foreground/90">
-            <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
-            <span className="min-w-0 break-words [overflow-wrap:anywhere]">
-              {t("proactiveSuggestTitle", {
-                count: proactiveCount,
-                rule: topSafeAllowSuggestion.rule,
-              })}
-            </span>
-          </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-            {connectionId ? (
-              <Button
-                className="h-6 px-2 text-3xs"
-                disabled={controlsBusy}
-                onClick={() =>
-                  handleSaveRule(allowOption.option_id, {
-                    bucket: "allow",
-                    scope: "session",
-                    rule: topSafeAllowSuggestion.rule,
-                  })
-                }
-                size="sm"
-                type="button"
-                variant="outline"
-              >
-                {t("allowForSession")}
-              </Button>
-            ) : null}
-            {workspacePath ? (
-              <Button
-                className="h-6 px-2 text-3xs"
-                disabled={controlsBusy}
-                onClick={() =>
-                  handleSaveRule(allowOption.option_id, {
-                    bucket: "allow",
-                    scope: "project",
-                    rule: topSafeAllowSuggestion.rule,
-                  })
-                }
-                size="sm"
-                type="button"
-                variant="outline"
-              >
-                {t("allowForProject")}
-              </Button>
-            ) : null}
-            <Button
-              className="h-6 px-2 text-3xs"
-              disabled={controlsBusy}
-              onClick={() => {
-                dismissAntigravityRulePromotion(
-                  workspacePath,
-                  topSafeAllowSuggestion.rule
-                )
-                setDismissedProactiveKey(proactiveKey)
-              }}
-              size="sm"
-              type="button"
-              variant="ghost"
-            >
-              {t("proactiveSuggestDismiss")}
-            </Button>
-          </div>
-        </div>
-      )}
-
-      {/* `_meta.permission.defaultToNo` (claude-agent-acp ≥0.77.0) marks an ask
-          that "must not be approvable by a stray keystroke". codeg pre-selects
-          nothing and binds no key, and the adapter already sends the reject
-          options first — so all that is left is the emphasis, which today puts
-          the single filled button on "Allow". Inverting it keeps every option
-          one click away while making the decline the one the eye lands on. */}
-      <div className="mt-3 flex min-w-0 flex-wrap gap-2">
-        {options.map((opt) => {
-          const isReject = opt.kind.startsWith("reject")
-          const preferReject = parsed.defaultToNo || Boolean(highRiskGuard)
-          const emphasized = preferReject ? isReject : !isReject
-          return (
-            <Button
-              key={opt.option_id}
-              variant={emphasized ? "default" : "outline"}
-              className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
-              disabled={controlsBusy}
-              title={opt.name}
-              onClick={() => {
-                if (
-                  canSaveAntigravityRule &&
-                  !highRiskGuard &&
-                  opt.kind === "allow_once" &&
-                  topSafeAllowSuggestion
-                ) {
-                  recordManualAntigravityApproval(
-                    workspacePath,
-                    topSafeAllowSuggestion.rule
-                  )
-                }
-                onRespond(permission.request_id, opt.option_id)
-              }}
-            >
-              <span className="min-w-0 line-clamp-3">{opt.name}</span>
-            </Button>
-          )
-        })}
-        {canRejectWithNote && (
-          <Button
-            className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start gap-1.5 rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
-            disabled={controlsBusy}
-            onClick={() => {
-              const nextOpen = !rejectDrawerOpen
-              setRejectNoteState({
-                requestId: currentRequestId,
-                open: nextOpen,
-                draft: rejectDraft,
-                includeContext: rejectIncludeContext,
-              })
-              if (nextOpen && ruleDrawerOpen) {
-                setRuleState({
-                  requestId: currentRequestId,
-                  open: false,
-                  scope: ruleScope,
-                  bucket: ruleBucket,
-                  draft: ruleDraft,
-                  edited: isCurrentRuleState ? ruleState.edited : false,
-                })
-              }
-            }}
-            type="button"
-            variant="outline"
-          >
-            <MessageSquareText className="h-3.5 w-3.5" />
-            {t("rejectWithNoteToggle")}
-          </Button>
         )}
-        {canSaveAntigravityRule &&
-          !highRiskGuard &&
-          allowOption &&
-          allowSuggestedRule && (
-            <>
+
+        {showProactiveBanner && topSafeAllowSuggestion && allowOption && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/5 px-2.5 py-2 text-2xs">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 text-foreground/90">
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" />
+              <span className="min-w-0 break-words [overflow-wrap:anywhere]">
+                {t("proactiveSuggestTitle", {
+                  count: proactiveCount,
+                  rule: topSafeAllowSuggestion.rule,
+                })}
+              </span>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               {connectionId ? (
                 <Button
-                  className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
+                  className="h-6 px-2 text-3xs"
                   disabled={controlsBusy}
                   onClick={() =>
                     handleSaveRule(allowOption.option_id, {
                       bucket: "allow",
                       scope: "session",
-                      rule: allowSuggestedRule,
+                      rule: topSafeAllowSuggestion.rule,
                     })
                   }
-                  title={allowSuggestedRule}
+                  size="sm"
                   type="button"
                   variant="outline"
                 >
@@ -1652,53 +1597,187 @@ export function PermissionDialog({
               ) : null}
               {workspacePath ? (
                 <Button
-                  className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
+                  className="h-6 px-2 text-3xs"
                   disabled={controlsBusy}
                   onClick={() =>
                     handleSaveRule(allowOption.option_id, {
                       bucket: "allow",
                       scope: "project",
-                      rule: allowSuggestedRule,
+                      rule: topSafeAllowSuggestion.rule,
                     })
                   }
-                  title={allowSuggestedRule}
+                  size="sm"
                   type="button"
                   variant="outline"
                 >
                   {t("allowForProject")}
                 </Button>
               ) : null}
-            </>
-          )}
-        {canSaveAntigravityRule && (
-          <Button
-            className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start gap-1.5 rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
-            disabled={controlsBusy}
-            onClick={() => {
-              const nextOpen = !ruleDrawerOpen
-              setRuleState({
-                requestId: currentRequestId,
-                open: nextOpen,
-                scope: ruleScope,
-                bucket: ruleBucket,
-                draft: ruleDraft,
-                edited: isCurrentRuleState ? ruleState.edited : false,
-              })
-              if (nextOpen && rejectDrawerOpen) {
+              <Button
+                className="h-6 px-2 text-3xs"
+                disabled={controlsBusy}
+                onClick={() => {
+                  dismissAntigravityRulePromotion(
+                    workspacePath,
+                    topSafeAllowSuggestion.rule
+                  )
+                  setDismissedProactiveKey(proactiveKey)
+                }}
+                size="sm"
+                type="button"
+                variant="ghost"
+              >
+                {t("proactiveSuggestDismiss")}
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* `_meta.permission.defaultToNo` (claude-agent-acp ≥0.77.0) marks an ask
+            that "must not be approvable by a stray keystroke". codeg pre-selects
+            nothing and binds no key, and the adapter already sends the reject
+            options first — so all that is left is the emphasis, which today puts
+            the single filled button on "Allow". Inverting it keeps every option
+            one click away while making the decline the one the eye lands on. */}
+        <div className="mt-3 flex min-w-0 flex-wrap gap-2">
+          {options.map((opt) => {
+            const isReject = opt.kind.startsWith("reject")
+            const preferReject = parsed.defaultToNo || Boolean(highRiskGuard)
+            const emphasized = preferReject ? isReject : !isReject
+            return (
+              <Button
+                key={opt.option_id}
+                variant={emphasized ? "default" : "outline"}
+                className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
+                disabled={controlsBusy}
+                title={opt.name}
+                onClick={() => {
+                  if (
+                    canSaveAntigravityRule &&
+                    !highRiskGuard &&
+                    opt.kind === "allow_once" &&
+                    topSafeAllowSuggestion
+                  ) {
+                    recordManualAntigravityApproval(
+                      workspacePath,
+                      topSafeAllowSuggestion.rule
+                    )
+                  }
+                  respond(opt.option_id)
+                }}
+              >
+                <span className="min-w-0 line-clamp-3">{opt.name}</span>
+              </Button>
+            )
+          })}
+          {canRejectWithNote && (
+            <Button
+              className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start gap-1.5 rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
+              disabled={controlsBusy}
+              onClick={() => {
+                const nextOpen = !rejectDrawerOpen
                 setRejectNoteState({
                   requestId: currentRequestId,
-                  open: false,
+                  open: nextOpen,
                   draft: rejectDraft,
                   includeContext: rejectIncludeContext,
                 })
-              }
-            }}
-            type="button"
-            variant="outline"
-          >
-            <ShieldPlus className="h-3.5 w-3.5" />
-            {t("saveRuleToggle")}
-          </Button>
+                if (nextOpen && ruleDrawerOpen) {
+                  setRuleState({
+                    requestId: currentRequestId,
+                    open: false,
+                    scope: ruleScope,
+                    bucket: ruleBucket,
+                    draft: ruleDraft,
+                    edited: isCurrentRuleState ? ruleState.edited : false,
+                  })
+                }
+              }}
+              type="button"
+              variant="outline"
+            >
+              <MessageSquareText className="h-3.5 w-3.5" />
+              {t("rejectWithNoteToggle")}
+            </Button>
+          )}
+          {canSaveAntigravityRule &&
+            !highRiskGuard &&
+            allowOption &&
+            allowSuggestedRule && (
+              <>
+                {connectionId ? (
+                  <Button
+                    className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
+                    disabled={controlsBusy}
+                    onClick={() =>
+                      handleSaveRule(allowOption.option_id, {
+                        bucket: "allow",
+                        scope: "session",
+                        rule: allowSuggestedRule,
+                      })
+                    }
+                    title={allowSuggestedRule}
+                    type="button"
+                    variant="outline"
+                  >
+                    {t("allowForSession")}
+                  </Button>
+                ) : null}
+                {workspacePath ? (
+                  <Button
+                    className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
+                    disabled={controlsBusy}
+                    onClick={() =>
+                      handleSaveRule(allowOption.option_id, {
+                        bucket: "allow",
+                        scope: "project",
+                        rule: allowSuggestedRule,
+                      })
+                    }
+                    title={allowSuggestedRule}
+                    type="button"
+                    variant="outline"
+                  >
+                    {t("allowForProject")}
+                  </Button>
+                ) : null}
+              </>
+            )}
+          {canSaveAntigravityRule && (
+            <Button
+              className="h-auto min-h-9 max-w-full min-w-0 shrink justify-start gap-1.5 rounded-2xl py-1.5 text-left whitespace-normal [overflow-wrap:anywhere]"
+              disabled={controlsBusy}
+              onClick={() => {
+                const nextOpen = !ruleDrawerOpen
+                setRuleState({
+                  requestId: currentRequestId,
+                  open: nextOpen,
+                  scope: ruleScope,
+                  bucket: ruleBucket,
+                  draft: ruleDraft,
+                  edited: isCurrentRuleState ? ruleState.edited : false,
+                })
+                if (nextOpen && rejectDrawerOpen) {
+                  setRejectNoteState({
+                    requestId: currentRequestId,
+                    open: false,
+                    draft: rejectDraft,
+                    includeContext: rejectIncludeContext,
+                  })
+                }
+              }}
+              type="button"
+              variant="outline"
+            >
+              <ShieldPlus className="h-3.5 w-3.5" />
+              {t("saveRuleToggle")}
+            </Button>
+          )}
+        </div>
+        {responseState === "failed" && (
+          <p role="alert" className="mt-2 text-xs text-destructive">
+            {t("respondFailed")}
+          </p>
         )}
       </div>
     </div>

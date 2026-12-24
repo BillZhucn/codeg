@@ -1424,6 +1424,7 @@ describe("resolveDelegationStatus live child DB reconciliation", () => {
     expect(
       resolveDelegationStatus({
         binding: {
+          parentConnectionId: "p-detached",
           parentToolUseId: "pt-detached",
           childConnectionId: "c-detached",
           childConversationId: 375,
@@ -1431,6 +1432,11 @@ describe("resolveDelegationStatus live child DB reconciliation", () => {
           status: "err",
           errorCode: "detached",
           settledAtSeq: 1,
+          task: null,
+          taskId: null,
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
         },
         parsedMeta: null,
         toolOutput: null,
@@ -1447,6 +1453,7 @@ describe("resolveDelegationStatus live child DB reconciliation", () => {
     expect(
       resolveDelegationStatus({
         binding: {
+          parentConnectionId: "p-detached-ok",
           parentToolUseId: "pt-detached-ok",
           childConnectionId: "c-detached-ok",
           childConversationId: 380,
@@ -1454,6 +1461,11 @@ describe("resolveDelegationStatus live child DB reconciliation", () => {
           status: "ok",
           detached: true,
           settledAtSeq: 1,
+          task: null,
+          taskId: null,
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
         },
         parsedMeta: null,
         toolOutput: null,
@@ -1468,6 +1480,7 @@ describe("resolveDelegationStatus live child DB reconciliation", () => {
     expect(
       resolveDelegationStatus({
         binding: {
+          parentConnectionId: "p-detached-canceled",
           parentToolUseId: "pt-detached-canceled",
           childConnectionId: "c-detached-canceled",
           childConversationId: 381,
@@ -1476,6 +1489,11 @@ describe("resolveDelegationStatus live child DB reconciliation", () => {
           errorCode: "canceled",
           detached: true,
           settledAtSeq: 1,
+          task: null,
+          taskId: null,
+          assistantId: null,
+          assistantName: null,
+          botUid: null,
         },
         parsedMeta: null,
         toolOutput: null,

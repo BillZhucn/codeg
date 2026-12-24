@@ -37,7 +37,8 @@ struct Row {
     planner: bool,
     final_answer: bool,
     error: bool,
-    transient_retry: Option<TransientRetryNotice>,
+    /// The failed model call agy is about to make again.
+    retry: Option<ModelCallRetry>,
 }
 
 impl Row {
@@ -98,9 +99,7 @@ impl Row {
                 .as_ref()
                 .is_some_and(|e| e.should_show_user)
                 || (step.planner_response.is_some() && matches!(step.status, 4..=7 | 12)),
-            transient_retry: foreground
-                .then(|| step.transient_retry_notice())
-                .flatten(),
+            retry: step.error_message.as_ref().and_then(|e| e.retrying()),
         }
     }
 }
@@ -158,10 +157,9 @@ struct Reader {
     /// How many reports each settled sub-agent's settlement carried: a later
     /// one settles its card again, with every report, as history shows it.
     launch_reports: HashMap<String, usize>,
-    /// Highest step index already surfaced (or superseded) for transient retry notices.
-    last_retry_idx: i64,
-    /// Latest un-superseded foreground transient retry discovered during [`Self::refresh`].
-    pending_retry: Option<TransientRetryNotice>,
+    /// The model call the last read found agy waiting to make again: the
+    /// newest step, so nothing has come of it yet.
+    retrying: Option<ModelCallRetry>,
 }
 
 impl Reader {
@@ -199,8 +197,7 @@ impl Reader {
             last_step_change_at: Instant::now(),
             settled_launches: Vec::new(),
             launch_reports: HashMap::new(),
-            last_retry_idx: next - 1,
-            pending_retry: None,
+            retrying: None,
         }
     }
 
@@ -213,7 +210,6 @@ impl Reader {
     }
 
     fn refresh(&mut self, foreground: bool) -> rusqlite::Result<Option<AcpEvent>> {
-        self.pending_retry = None;
         if self.conn.is_none() {
             let path = session_db_path(&self.directory, self.fallback.as_deref(), &self.session);
             self.conn = Self::open(&path);
@@ -269,11 +265,9 @@ impl Reader {
             if end < self.next {
                 self.rows.retain(|idx, _| *idx < end);
                 self.delivered_through = self.delivered_through.min(end - 1);
-                self.last_retry_idx = self.last_retry_idx.min(end - 1);
             }
             self.next = end;
-            let mut latest_retry: Option<(i64, TransientRetryNotice)> = None;
-            let mut max_superseding_idx: i64 = -1;
+            self.retrying = None;
             for (idx, parsed) in updates {
                 let Some((terminal, mut row)) = parsed else {
                     self.rows.remove(&idx);
@@ -282,29 +276,15 @@ impl Reader {
                 if !terminal {
                     self.revisit.push(idx);
                 }
+                if idx + 1 == end {
+                    self.retrying = row.retry.take();
+                }
                 if self
                     .rows
                     .get(&idx)
                     .is_some_and(|prev| prev.arrived_while_idle)
                 {
                     row.arrived_while_idle = true;
-                }
-                if foreground {
-                    if let Some(notice) = row.transient_retry.take() {
-                        if idx > self.last_retry_idx
-                            && latest_retry.as_ref().is_none_or(|(prev, _)| idx >= *prev)
-                        {
-                            latest_retry = Some((idx, notice));
-                        }
-                    }
-                    if row.user
-                        || row.planner
-                        || row.task.is_some()
-                        || row.launch.is_some()
-                        || row.error
-                    {
-                        max_superseding_idx = max_superseding_idx.max(idx);
-                    }
                 }
                 if row.task.is_some()
                     || row.launch.is_some()
@@ -314,17 +294,6 @@ impl Reader {
                     || row.error
                 {
                     self.rows.insert(idx, row);
-                }
-            }
-            if foreground {
-                if let Some((retry_idx, notice)) = latest_retry {
-                    let superseded_in_rows = self.rows.range((retry_idx + 1)..).any(|(_, r)| {
-                        r.user || r.planner || r.task.is_some() || r.launch.is_some() || r.error
-                    });
-                    if max_superseding_idx <= retry_idx && !superseded_in_rows {
-                        self.pending_retry = Some(notice);
-                    }
-                    self.last_retry_idx = self.last_retry_idx.max(retry_idx);
                 }
             }
             self.version = Some(version);
@@ -488,7 +457,7 @@ impl Reader {
                 )?;
                 let mut steps = Vec::new();
                 for item in stmt.query_map([start, end], |r| r.get::<_, Vec<u8>>(0))? {
-                    if let Ok(step) = Step::decode(item?.as_slice()) {
+                    if let Ok(step) = decode_step(item?.as_slice()) {
                         steps.push(step);
                     }
                 }
@@ -564,19 +533,38 @@ impl Watch {
         let reader = Arc::clone(&self.reader);
         // No connection/state lock across disk I/O. A failed read never
         // publishes an empty set or advances the last confirmed cursor.
-        let Ok(Ok((event, launches, pending_retry))) = tokio::task::spawn_blocking(move || {
+        let Ok(Ok((event, launches, retrying))) = tokio::task::spawn_blocking(move || {
             let mut reader = reader.lock().expect("antigravity trajectory reader");
             let event = reader.refresh(foreground)?;
             Ok::<_, rusqlite::Error>((
                 event,
                 std::mem::take(&mut reader.settled_launches),
-                reader.pending_retry.take(),
+                reader.retrying.take(),
             ))
         })
         .await
         else {
             return false;
         };
+        // agy rides out an overloaded or unreachable model for up to two and a
+        // half minutes without a word on the ACP channel. The retry line is a
+        // turn's, and the next output takes it down.
+        if let Some(retry) = retrying.filter(|_| foreground) {
+            emit_with_state(
+                state,
+                emitter,
+                AcpEvent::TurnRetrying {
+                    message: retry.text,
+                    error_status: retry.http_status.map(i64::from),
+                    attempt: retry.attempt,
+                    max_retries: None,
+                    retry_delay_ms: None,
+                    echoed_in_reply: false,
+                    echoed_text: None,
+                },
+            )
+            .await;
+        }
         // A launch whose card is still in the streaming reply: the settle below
         // can only reach a card once its turn has ended, so the card takes its
         // settled output as an update of its own call now.
@@ -615,26 +603,6 @@ impl Watch {
                     },
                 )
                 .await;
-            }
-        }
-        if foreground {
-            if let Some(retry) = pending_retry {
-                if state.read().await.turn_in_flight {
-                    emit_with_state(
-                        state,
-                        emitter,
-                        AcpEvent::TurnRetrying {
-                            message: retry.message,
-                            error_status: retry.error_status,
-                            attempt: retry.attempt,
-                            max_retries: None,
-                            retry_delay_ms: None,
-                            echoed_in_reply: false,
-                            echoed_reply_text: None,
-                        },
-                    )
-                    .await;
-                }
             }
         }
         if let Some(event) = event {
@@ -928,6 +896,76 @@ mod tests {
         assert_eq!(output, Some(marker));
     }
 
+    /// agy waits out an overloaded model in silence; the step it stores for
+    /// each failed try raises the retry line, once, while a turn is running
+    /// and nothing has come of the retry yet.
+    #[tokio::test]
+    async fn a_model_call_agy_makes_again_raises_the_retry_line() {
+        let failed_try = |n: u32| Step {
+            status: STEP_STATUS_DONE,
+            error_message: Some(ErrorMessageStep {
+                error: Some(ErrorDetails {
+                    short_error: format!(
+                        "API error (attempt {n}): Error 503, Message: The model is overloaded., \
+                         Status: UNAVAILABLE, Details: []"
+                    ),
+                    ..Default::default()
+                }),
+                effect: 4,
+                ..Default::default()
+            }),
+            ..Step::default()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let writer = db(&tmp.path().join("session.db"));
+        let watch = Watch {
+            reader: Arc::new(Mutex::new(Reader::new(
+                tmp.path().into(),
+                None,
+                "session".into(),
+            ))),
+        };
+        let state = Arc::new(RwLock::new(SessionState::new(
+            "connection".into(),
+            AgentType::Antigravity,
+            None,
+            "main".into(),
+            None,
+        )));
+        let mut events = state.read().await.event_stream().subscribe();
+        let mut refresh = async |foreground: bool| {
+            assert!(watch.refresh(&state, &EventEmitter::Noop, foreground).await);
+            let mut tries = Vec::new();
+            while let Ok(envelope) = events.try_recv() {
+                if let AcpEvent::TurnRetrying {
+                    message,
+                    error_status,
+                    attempt,
+                    ..
+                } = &envelope.payload
+                {
+                    assert_eq!(message, "The model is overloaded.");
+                    assert_eq!(*error_status, Some(503));
+                    tries.push(*attempt);
+                }
+            }
+            tries
+        };
+
+        put(&writer, 0, failed_try(1));
+        assert_eq!(refresh(true).await, [Some(1)]);
+        assert!(refresh(true).await.is_empty(), "told once");
+        put(&writer, 1, failed_try(2));
+        put(&writer, 2, failed_try(3));
+        assert_eq!(refresh(true).await, [Some(3)], "only the wait under way");
+        put(&writer, 3, failed_try(4));
+        put(&writer, 4, answer("done"));
+        assert!(refresh(true).await.is_empty(), "the retry went through");
+        put(&writer, 5, failed_try(1));
+        assert!(refresh(false).await.is_empty(), "no turn to show it in");
+        assert!(refresh(true).await.is_empty());
+    }
+
     #[tokio::test]
     async fn an_unreadable_store_preserves_pending_work_and_releases_a_text_only_turn() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1088,7 +1126,7 @@ mod tests {
                             exit_code: Some(7),
                             output: "failed".into(),
                         }),
-                        subagent: None,
+                        ..Default::default()
                     }],
                 }),
                 ..Default::default()
@@ -1134,71 +1172,5 @@ mod tests {
         };
         assert!(turns.is_empty());
         assert!(reader.refresh(false).unwrap().is_none());
-    }
-
-    #[test]
-    fn foreground_transient_retry_step_sets_pending_retry_once() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("session.db");
-        let writer = db(&path);
-        let mut reader = Reader::new(tmp.path().into(), None, "session".into());
-        put(
-            &writer,
-            0,
-            Step {
-                status: STEP_STATUS_ERROR,
-                error_message: Some(ErrorMessageStep {
-                    error: Some(ErrorDetails {
-                        short_error: "API error (attempt 2): transport error (Unavailable, HTTP 503): No capacity available for model gemini-flash-worker-agy"
-                            .into(),
-                        ..Default::default()
-                    }),
-                    should_show_user: false,
-                    effect: ERROR_EFFECT_RETRY_TRANSIENT,
-                }),
-                ..Step::default()
-            },
-        );
-        assert!(reader.refresh(true).unwrap().is_none());
-        let retry = reader
-            .pending_retry
-            .take()
-            .expect("expected transient retry notice");
-        assert_eq!(retry.error_status, Some(503));
-        assert_eq!(retry.attempt, Some(2));
-        assert!(retry.message.contains("No capacity available"));
-        assert!(!reader.rows.contains_key(&0));
-
-        // Subsequent poll without new retry steps does not re-emit.
-        assert!(reader.refresh(true).unwrap().is_none());
-        assert!(reader.pending_retry.is_none());
-    }
-
-    #[test]
-    fn transient_retry_superseded_in_same_batch_is_suppressed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("session.db");
-        let writer = db(&path);
-        let mut reader = Reader::new(tmp.path().into(), None, "session".into());
-        put(
-            &writer,
-            0,
-            Step {
-                status: STEP_STATUS_ERROR,
-                error_message: Some(ErrorMessageStep {
-                    error: Some(ErrorDetails {
-                        short_error: "API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available"
-                            .into(),
-                        ..Default::default()
-                    }),
-                    should_show_user: false,
-                    effect: ERROR_EFFECT_RETRY_TRANSIENT,
-                }),
-                ..Step::default()
-            },
-        );
-        put(&writer, 1, answer("recovered"));
-        assert!(reader.refresh(true).unwrap().is_none());
-        assert!(reader.pending_retry.is_none());
     }
 }

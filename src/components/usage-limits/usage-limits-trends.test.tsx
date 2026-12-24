@@ -156,7 +156,7 @@ describe("UsageLimitsTrendsSection", () => {
       ...codexReport,
       succeeded_at: iso(NOW - 3600_000),
     }
-    let resolveRefetch: ((v: UsageLimitsHistorySnapshot) => void) | null = null
+    let resolveRefetch: ((v: UsageLimitsHistorySnapshot) => void) | undefined
     const refetchPromise = new Promise<UsageLimitsHistorySnapshot>(
       (resolve) => {
         resolveRefetch = resolve

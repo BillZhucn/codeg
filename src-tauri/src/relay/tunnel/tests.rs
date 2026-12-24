@@ -31,7 +31,10 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 
 use super::state::{Consumed, HttpIn, Pick, SharedBudget, State, StreamKind};
-use super::{spawn_with_config, RelayDeviceId, Tunnel, TunnelConfig, TunnelOptions, DATA_CHUNK};
+use super::{
+    send_or_cancel, spawn_with_config, RelayDeviceId, Sent, Tunnel, TunnelConfig, TunnelOptions,
+    DATA_CHUNK,
+};
 
 const TOKEN: &str = "internal-test-token";
 /// The paired device the test tunnels serve.
@@ -1333,6 +1336,87 @@ async fn close_sends_bye_then_the_code() {
         tokio::time::timeout(WAIT, t.ctrl.recv()).await.unwrap(),
         None
     );
+}
+
+#[tokio::test]
+async fn closing_never_drops_a_sealed_message() {
+    // Closing races the send. Whichever wins, the socket took the message
+    // or it comes back to go out with the last words: dropped, it would
+    // leave everything sealed after it (the `bye`) unreadable.
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    for _ in 0..64 {
+        let mut sink: Vec<Message> = Vec::new();
+        let message = vec![7u8; 16];
+        match send_or_cancel(&cancel, WAIT, &mut sink, message.clone()).await {
+            Sent::Closing(Some(held)) => {
+                assert!(sink.is_empty());
+                assert_eq!(held, message);
+            }
+            Sent::Yes | Sent::Closing(None) => {
+                assert_eq!(sink, vec![Message::Binary(message.into())]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_close_while_a_send_waits_still_delivers_it_and_the_bye() {
+    // A socket that holds little: the Host's writer waits on it mid-body.
+    let mut t = start_with_buffer(TunnelConfig::default(), true, 4096).await;
+    t.device.http(1, "GET", "/api/big", &[], None).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    t.tunnel.close(1000, "revoked");
+    // Every frame still decrypts (the one the writer had sealed went out
+    // first), and the bye comes before the close.
+    let mut bye = false;
+    loop {
+        match t.device.event().await {
+            Event::Frame(frame) if frame.op == Op::Ctrl => {
+                assert_eq!(
+                    frame.parse_ctrl().unwrap(),
+                    Ctrl::Bye {
+                        reason: "revoked".to_owned()
+                    }
+                );
+                bye = true;
+            }
+            Event::Frame(frame) => assert_eq!(frame.stream, 1, "{:?}", frame.op),
+            Event::Closed(code) => {
+                assert_eq!(code, 1000);
+                break;
+            }
+        }
+    }
+    assert!(bye, "the bye went missing");
+}
+
+#[tokio::test]
+async fn a_closed_tunnel_keeps_its_socket_until_the_close_is_answered() {
+    let mut t = start(TunnelConfig::default(), true).await;
+    t.tunnel.close(1000, "revoked");
+    // Reported at once, not after the other side's answer.
+    tokio::time::timeout(WAIT, t.tunnel.closed()).await.unwrap();
+    // What the Device had under way still finds the socket open. Dropped
+    // there, a TCP socket is reset and takes the bye down with it.
+    for _ in 0..3 {
+        t.device.send(Frame::pong([0u8; 8])).await;
+        tokio::task::yield_now().await;
+    }
+    let frame = t.device.frame().await;
+    assert_eq!(
+        frame.parse_ctrl().unwrap(),
+        Ctrl::Bye {
+            reason: "revoked".to_owned()
+        }
+    );
+    assert_eq!(t.device.close_code().await, 1000);
+    // Reading on answers the close, and the Host lets go.
+    let end = tokio::time::timeout(WAIT, t.device.ws.next())
+        .await
+        .unwrap();
+    assert!(!matches!(end, Some(Ok(_))), "{end:?}");
 }
 
 #[tokio::test]

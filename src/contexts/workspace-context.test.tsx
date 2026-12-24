@@ -6891,7 +6891,10 @@ describe("WorkspaceProvider files-follow-session", () => {
         folderId: 1,
         workingDir: "/repo",
         initialSend: {
-          draft: { text: "Draft ask", attachments: [] },
+          draft: {
+            blocks: [{ type: "text", text: "Draft ask" }],
+            displayText: "Draft ask",
+          },
           modeId: null,
         },
         title: "New Ask",

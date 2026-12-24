@@ -179,10 +179,14 @@
       "terminalLigaturesHint": "Les ligatures du terminal ne s’appliquent qu’aux polices de programmation intégrées.",
       "preview": "Aperçu"
     },
-    "welcomePanel": {
-      "sectionTitle": "Zone de sélection du mode",
-      "sectionDescription": "Les cartes de raccourci « Développement / Bureautique » affichées au-dessus du champ de saisie sur la page de nouvelle conversation.",
-      "showQuickActions": "Afficher sur la page de nouvelle conversation"
+    "islandGap": {
+      "sectionTitle": "Espacement des îlots",
+      "sectionDescription": "L'espace entre les panneaux de l'espace de travail, comme les conversations, les fichiers et le terminal.",
+      "options": {
+        "compact": "Compact",
+        "medium": "Moyen",
+        "roomy": "Aéré"
+      }
     },
     "chatAnimations": {
       "sectionTitle": "Animations du chat",
@@ -1181,7 +1185,9 @@
       "gcpLocationLabel": "GCP location",
       "missingGeminiApiKey": "Enter a Gemini API key, or pick a different authentication method — sessions will fail to start without it.",
       "missingAgentPlatformConfig": "Enter an API key, or both a project and a location — sessions will fail to start without one of the two.",
-      "settingsFileHint": "Fichier de configuration propre à Antigravity CLI (codeg fusionne uniquement les clés de permissions structurées ci-dessous et conserve tous les autres paramètres CLI).",
+      "settingsFileHint": "Fichier de configuration propre à Antigravity CLI (codeg fusionne uniquement le réglage des crédits IA et les clés de permissions structurées ci-dessous, en conservant tous les autres paramètres CLI).",
+      "aiCreditsLabel": "Utiliser les crédits IA",
+      "aiCreditsHint": "Une fois le quota du forfait épuisé, continue avec les crédits IA déjà présents sur votre compte. Cela consomme des crédits. Pour les forfaits personnels Google AI Pro et Ultra. Le `agy` de votre terminal utilise le même réglage.",
       "save": "Save",
       "permissionsTitle": "Autorisations",
       "permissionModeLabel": "Mode d'autorisation",
@@ -1324,7 +1330,7 @@
       "suppressUnstableFeaturesWarningAria": "Masquer l'avertissement Codex des fonctionnalités en développement",
       "suppressUnstableFeaturesWarningHint": "Masque l'avis « Under-development features enabled » de codex.",
       "sandboxGroupTitle": "Bac à sable et approbations",
-      "sandboxGroupHint": "Valeurs par défaut des fils dans le ~/.codex/config.toml global, partagées avec codex CLI et l'IDE. Les requêtes ordinaires suivent le préréglage du champ de saisie ; depuis codex-acp 2.16.1, ses « Workspace access » et « Auto review » gardent les dossiers inscriptibles supplémentaires et l'accès réseau définis ici. Redémarrez la session pour les appliquer.",
+      "sandboxGroupHint": "Valeurs par défaut des fils dans le ~/.codex/config.toml global, partagées avec codex CLI et l'IDE. Les requêtes ordinaires, et /goal depuis codex-acp 2.17.0, suivent le préréglage du champ de saisie ; depuis la 2.16.1, ses « Workspace access » et « Auto review » gardent les dossiers inscriptibles supplémentaires et l'accès réseau définis ici. Redémarrez la session pour les appliquer.",
       "sandboxShadowedWarning": "config.toml définit default_permissions, donc codex utilise ce profil de permissions et ignore sandbox_mode. Supprimez default_permissions pour utiliser les options ci-dessous.",
       "sandboxPermissionsTableWarning": "config.toml contient des profils [permissions] mais pas de default_permissions, donc codex ne démarre pas. Définissez default_permissions dans l'éditeur brut ci-dessous.",
       "approvalPolicyLabel": "Politique d'approbation",
@@ -2436,6 +2442,7 @@
       "statusRunningBadge": "En cours",
       "runningCountBadge": "{count, plural, one {# session en cours} other {# sessions en cours}}",
       "statusCancelledBadge": "Annulé",
+      "unread": "Non lu",
       "awaitingCountBadge": "{count, plural, one {# session t'attend} other {# sessions t'attendent}}",
       "statusAwaiting": {
         "permission": "Attend ton autorisation",
@@ -3000,6 +3007,14 @@
       "processExited": "Processus terminé",
       "processExitedWithCode": "Processus terminé (code {code})",
       "unavailable": "Session de terminal indisponible. Elle s'est peut-être terminée ou le serveur a redémarré.",
+      "clipboard": {
+        "copy": "Copier",
+        "paste": "Coller",
+        "copyTitle": "Copier la sortie du terminal",
+        "pasteTitle": "Coller dans le terminal",
+        "copyHint": "Sélectionnez le texte voulu ou touchez Copier pour copier tout le texte affiché ici. Vous pouvez aussi appuyer longuement pour ouvrir le menu de copie du système.",
+        "pasteHint": "Appuyez longuement sur le champ pour coller du texte depuis le presse-papiers."
+      },
       "keybar": {
         "label": "Touches virtuelles du terminal",
         "show": "Afficher les touches virtuelles",
@@ -3470,6 +3485,7 @@
     "gitChangesTab": {
       "workspace": "espace de travail",
       "noChanges": "Aucun changement local",
+      "noChangesHint": "L'arbre de travail est propre. Les fichiers modifiés apparaîtront ici.",
       "notAGitRepoTitle": "Pas un dépôt Git",
       "notAGitRepoHint": "Initialisez Git depuis le menu des branches ci-dessus, ou ouvrez un dépôt existant.",
       "trackedChanges": "Changements suivis ({count})",
@@ -3857,12 +3873,11 @@
       "chatInput": {
         "connecting": "Connexion...",
         "agentResponding": "{agent} répond...",
-        "sendMessage": "Tapez / pour les commandes et compétences · @ pour mentionner fichiers, agents, etc."
+        "sendMessage": "/ pour les commandes, @ pour mentionner agents, fichiers, etc.",
+        "askAnything": "Posez votre question"
       },
       "messageInput": {
-        "askAnything": "Tapez / pour les commandes et compétences · @ pour mentionner fichiers, agents, etc.",
-        "promptSuggestion": "{suggestion} (Tab pour l’utiliser)",
-        "usePromptSuggestion": "Utiliser la réponse suggérée",
+        "askAnything": "/ pour les commandes, @ pour mentionner agents, fichiers, etc.",
         "removeAttachmentAria": "Retirer {name}",
         "attachFiles": "Joindre des fichiers",
         "addActions": "Ajouter",
@@ -3888,11 +3903,13 @@
         "toggleOn": "Activé",
         "toggleOff": "Désactivé",
         "agentSettings": "Paramètres de l'agent",
+        "agentList": "Agents",
+        "agentLocked": "Impossible de changer d'agent dans une conversation existante",
+        "noAgentSettings": "Aucun paramètre à régler",
         "searchModel": "Rechercher des modèles...",
         "searchModelAria": "Rechercher des modèles",
         "modelListLabel": "Modèles",
         "recommendedBadge": "Recommandé",
-        "recommendedValue": "Recommandé : {value}",
         "effortRange": "Effort de raisonnement : {range}",
         "searchOptions": "Rechercher des options...",
         "searchOptionsAria": "Rechercher des options",
@@ -3936,7 +3953,9 @@
         "mentionGroupCommit": "Commits",
         "mentionGroupSkill": "Compétences",
         "mentionGroupAssistant": "Assistants",
-        "mentionManageAssistants": "Gérer les assistants…"
+        "mentionManageAssistants": "Gérer les assistants…",
+        "promptSuggestionHint": "Espace pour utiliser",
+        "writeWhileOffline": "Écrivez, puis envoyez une fois connecté"
       },
       "messageQueue": {
         "addToQueue": "Mettre en file",
@@ -3959,7 +3978,7 @@
         "agentAdapterNotInstalled": "L'adaptateur ACP de {agent} n'est pas installé (distinct de votre propre CLI) · ouvrez les paramètres Agents pour l'installer"
       },
       "welcomePanel": {
-        "greeting": "Que souhaites-tu <highlight>faire aujourd'hui</highlight> ?",
+        "greeting": "Que souhaites-tu <highlight>faire</highlight> ?",
         "tips": {
           "tileTabs": "Faites un clic droit sur un onglet de conversation et choisissez Affichage en mosaïque pour comparer plusieurs sessions côte à côte.",
           "pinTab": "Double-cliquez sur un onglet de conversation pour l'épingler : une nouvelle session ne le remplacera plus automatiquement.",
@@ -3993,23 +4012,14 @@
         },
         "quickActions": {
           "excel": "Classeur Excel",
-          "excelDesc": "Tableaux, formules et graphiques",
           "word": "Document Word",
-          "wordDesc": "Rapports, lettres et notes",
           "ppt": "Présentation",
-          "pptDesc": "Diapositives au design professionnel",
           "pitchDeck": "Pitch Deck",
-          "pitchDeckDesc": "Présentation de levée avec indicateurs",
           "morph": "Animation Morph",
-          "morphDesc": "Transitions de diapositive cinématographiques",
           "morph3d": "Morph 3D",
-          "morph3dDesc": "Modèles 3D avec mouvements de caméra",
           "academic": "Article académique",
-          "academicDesc": "Recherche avec citations et structure",
           "financial": "Modèle financier",
-          "financialDesc": "États, DCF et projections",
           "dashboard": "Tableau de bord",
-          "dashboardDesc": "KPI et analyses à partir de vos données",
           "prompts": {
             "excel": "Crée un classeur Excel avec les exigences suivantes :\n\n[décris ici tes données, tableaux, formules et graphiques]",
             "word": "Crée un document Word avec les exigences suivantes :\n\n[décris ici le contenu, la structure et la mise en forme du document]",
@@ -4019,58 +4029,20 @@
             "morph3d": "Crée une présentation Morph 3D avec des modèles GLB et des mouvements de caméra :\n\n[décris ici ton sujet et le concept visuel en 3D]",
             "academic": "Rédige un article académique dans Word avec les exigences suivantes :\n\n[décris ici ton sujet de recherche, la méthodologie et les principaux résultats]",
             "financial": "Crée un modèle financier dans Excel avec les exigences suivantes :\n\n[décris ici tes états financiers, projections et analyses]",
-            "dashboard": "Crée un tableau de bord de données dans Excel avec les exigences suivantes :\n\n[décris ici ta source de données, les KPI et les graphiques]",
-            "scientific-brainstorming": "Aide-moi à imaginer des pistes de recherche : explore les liens interdisciplinaires, questionne les hypothèses et repère les lacunes prometteuses. Le domaine que j'explore : ",
-            "hypothesis-generation": "Aide-moi à transformer ces observations en hypothèses testables, avec des prédictions claires, des mécanismes plausibles et des expériences. Mes observations : ",
-            "experimental-design": "Aide-moi à concevoir une expérience rigoureuse avant de collecter des données : le plan, la randomisation, les contrôles et comment éviter les facteurs de confusion. Ce que je veux étudier : ",
-            "statistical-power": "Aide-moi à déterminer la taille d'échantillon nécessaire : guide-moi dans une analyse de puissance (taille d'effet, alpha, puissance) pour mon plan. Détails : ",
-            "statistical-analysis": "Aide-moi à analyser ces données correctement : choisir le bon test, vérifier les hypothèses, rapporter les tailles d'effet et rédiger. Mes données et ma question : ",
-            "exploratory-data-analysis": "Fais une analyse exploratoire de mon fichier de données : résume sa structure, sa qualité et les motifs notables, puis propose les prochaines étapes. Le fichier est : ",
-            "scientific-visualization": "Aide-moi à créer une figure de qualité publication : mise en page claire, barres d'erreur honnêtes, palette adaptée au daltonisme et mise en forme de revue. Ce que je veux montrer : ",
-            "scientific-critical-thinking": "Aide-moi à évaluer de façon critique cette étude ou affirmation : apprécie la qualité des preuves, repère les biais et facteurs de confusion, et pèse les conclusions. La voici : ",
-            "paper-lookup": "Aide-moi à trouver des articles pertinents et du texte intégral en libre accès dans les bases de données savantes, avec des citations réutilisables. Je cherche : "
-          },
-          "paper-lookup": "Recherche d'articles",
-          "paper-lookupDesc": "Rechercher dans 18 API savantes (PubMed, arXiv, OpenAlex, Crossref…) articles, citations et texte intégral en libre accès.",
-          "scientific-critical-thinking": "Pensée critique",
-          "scientific-critical-thinkingDesc": "Évaluer les affirmations scientifiques et la qualité des preuves : repérer biais et facteurs de confusion, appliquer GRADE.",
-          "scientific-visualization": "Visualisation scientifique",
-          "scientific-visualizationDesc": "Figures de publication fidèles et accessibles : dispositions multipanneaux, représentation de l'incertitude, audit couleur et contraste, et planification de l'export pour les revues.",
-          "exploratory-data-analysis": "Analyse exploratoire des données",
-          "exploratory-data-analysisDesc": "Exploration locale et bornée des fichiers de données scientifiques pris en charge : structure, audit des valeurs manquantes et aberrantes, et rapport EDA.",
-          "statistical-analysis": "Analyse statistique",
-          "statistical-analysisDesc": "Analyse statistique guidée : choix du test, vérification des hypothèses, tailles d'effet et rapport au format APA.",
-          "statistical-power": "Puissance statistique",
-          "statistical-powerDesc": "Analyse de la taille d'échantillon et de la puissance : effectifs nécessaires, effets minimaux détectables, courbes de puissance.",
-          "experimental-design": "Plan d'expérience",
-          "experimental-designDesc": "Concevoir des études rigoureuses avant la collecte : randomisation, blocs, contrôles et plans factoriels/DOE.",
-          "hypothesis-generation": "Génération d'hypothèses",
-          "hypothesis-generationDesc": "Transformer des observations en hypothèses testables avec prédictions, mécanismes et expériences de test.",
-          "scientific-brainstorming": "Brainstorming scientifique",
-          "scientific-brainstormingDesc": "Idéation de recherche ouverte : explorer les liens interdisciplinaires, questionner les hypothèses, repérer les lacunes.",
-          "tabs": {
-            "office": "Bureautique",
-            "coding": "Développement",
-            "research": "Recherche"
-          },
-          "coding": {
-            "brainstormingDesc": "Explorer intention et besoins avant de coder",
-            "debuggingDesc": "Trouver la cause racine avant de corriger",
-            "writingSkillsDesc": "Créer, modifier et vérifier des skills réutilisables"
+            "dashboard": "Crée un tableau de bord de données dans Excel avec les exigences suivantes :\n\n[décris ici ta source de données, les KPI et les graphiques]"
           },
           "notEnabled": {
             "title": "La compétence « {skill} » n’est pas encore activée pour {agent}",
             "description": "Activez-la dans Ingénierie du harness › Packs de compétences pour l’utiliser ici.",
             "action": "Activer",
-            "hint": "Compétence non activée",
             "showPlugin": "Afficher le plugin"
-          },
-          "scrollPrev": "Afficher les compétences précédentes",
-          "scrollNext": "Afficher plus de compétences"
+          }
         }
       },
       "agentSelector": {
         "noEnabledAgents": "Aucun agent activé",
+        "noEnabledAgentsHint": "Activez un agent pour démarrer une conversation.",
+        "noAgent": "Aucun agent",
         "openAgentsSettings": "Ouvrir les paramètres des agents",
         "notInstalled": "Non installé",
         "moreAgents": "Plus d'agents ({count})"
@@ -4218,12 +4190,14 @@
         },
         "ruleAutocompleteLabel": "Suggestions de règles",
         "proactiveSuggestTitle": "Autorisé {count} fois manuellement : {rule}. Enregistrer comme règle ?",
-        "proactiveSuggestDismiss": "Plus tard"
+        "proactiveSuggestDismiss": "Plus tard",
+        "respondFailed": "La réponse n'a pas abouti. Réessayez."
       },
       "questionDialog": {
         "title": "L'agent pose une question",
         "placeholder": "Tapez votre réponse...",
-        "send": "Envoyer"
+        "send": "Envoyer",
+        "sendFailed": "La réponse n'a pas été envoyée. Elle est conservée ici ; réessayez."
       },
       "messageBranch": {
         "previousBranchAria": "Branche précédente",
@@ -4518,6 +4492,7 @@
           "reply": "Réponse",
           "steps": "{count, plural, one {# étape} other {# étapes}}",
           "commands": "{count, plural, one {# commande} other {# commandes}}",
+          "tasks": "{count, plural, one {# tâche} other {# tâches}}",
           "edits": "{count, plural, one {# modification} other {# modifications}}",
           "agents": "{count, plural, one {# agent} other {# agents}}",
           "mcp": "{count, plural, one {# appel MCP} other {# appels MCP}}",
@@ -4540,6 +4515,8 @@
           "exploring": "Exploration",
           "ranCommands": "{count, plural, one {A exécuté # commande} other {A exécuté # commandes}}",
           "runningCommands": "{count, plural, one {Exécute # commande} other {Exécute # commandes}}",
+          "waitingTasks": "{count, plural, one {En attente du résultat de # tâche} other {En attente des résultats de # tâches}}",
+          "waitedTasks": "{count, plural, one {Résultat de # tâche attendu} other {Résultats de # tâches attendus}}",
           "edited": "Modifié",
           "editing": "Modification",
           "created": "Créé",
@@ -4996,6 +4973,10 @@
       "proposedPlan": {
         "title": "Plan proposé",
         "planning": "Planification…"
+      },
+      "blockingCard": {
+        "expand": "Déplier",
+        "collapse": "Replier"
       }
     },
     "diffPreview": {
@@ -5037,9 +5018,7 @@
       "push": "Pousser",
       "merge": "Fusionner",
       "toasts": {
-        "folderChanged": "Basculé vers {name}",
         "openFolderFailed": "Échec de l'ouverture du dossier",
-        "switchedToChatMode": "Basculé en mode discussion",
         "openStashFailed": "Échec de l'ouverture de la fenêtre de remisage",
         "openMergeFailed": "Échec de l'ouverture de la fenêtre de fusion"
       }
@@ -5165,6 +5144,7 @@
       "removeDevice": {
         "title": "Retirer « {name} » ?",
         "description": "Il est déconnecté immédiatement et devra être associé à nouveau par code QR pour revenir.",
+        "descriptionBoth": "Il est déconnecté aussitôt, en direct comme par le relais, et doit être ajouté de nouveau pour revenir.",
         "confirm": "Retirer"
       },
       "removeRelay": {
@@ -5259,7 +5239,9 @@
         "limits": "Jusqu’à {hosts, plural, one {# ordinateur} other {# ordinateurs}}, {devices, plural, one {# appareil} other {# appareils}} chacun",
         "account": "Compte",
         "manageAccount": "Gérer dans Système",
-        "details": "Réglages du relais SpaceRing"
+        "details": "Réglages du relais SpaceRing",
+        "accountAutoApprove": "Les appareils connectés au même compte SpaceRing n'ont pas besoin de confirmation",
+        "accountAutoApproveHint": "Ils se connectent sans demande préalable ici. Si quelqu'un prend le contrôle de votre compte SpaceRing, il pourra contrôler entièrement cet ordinateur."
       },
       "region": {
         "label": "Région",
@@ -5449,7 +5431,9 @@
     "spaceRing": "SpaceRing",
     "connect": {
       "title": "Ajouter un appareil",
-      "description": "Scannez avec votre téléphone, ou ouvrez-le dans le navigateur d’un autre ordinateur, pour utiliser le Codeg de cet ordinateur sur cet appareil.",
+      "description": "Scannez avec l’app Codeg de votre téléphone, ou ouvrez-le dans le navigateur d’un autre ordinateur, pour utiliser le Codeg de cet ordinateur sur cet appareil.",
+      "appTitle": "Télécharger l’app Codeg",
+      "appDownload": "Télécharger pour {platform}",
       "tabRelay": "N’importe quel réseau · Scanner pour associer",
       "tabDirect": "Accès direct",
       "loading": "Chargement…",
@@ -5473,8 +5457,8 @@
       "relayNoneOnlineDetail": "Les relais activés ne sont pas encore connectés. Le code QR s’affichera ici dès que l’un d’eux le sera.",
       "relaySteps": {
         "scan": {
-          "title": "Scannez le code QR",
-          "detail": "Avec l’appareil photo du téléphone ; Codeg s’ouvre dans le navigateur"
+          "title": "Scannez avec l’app Codeg",
+          "detail": "Pas encore l’app ? L’appareil photo du téléphone convient aussi et ouvre Codeg dans le navigateur"
         },
         "verify": {
           "title": "Vérifiez les chiffres",
@@ -5491,7 +5475,7 @@
       "relayChooser": "Relais par lequel le code QR s’ouvre",
       "via": "Via {relay}",
       "directOffTitle": "L’accès direct est désactivé",
-      "directOffDetail": "Une fois activé, les appareils du même réseau peuvent ouvrir le Codeg de cet ordinateur dans un navigateur.",
+      "directOffDetail": "Une fois activé, les appareils du même réseau peuvent ouvrir le Codeg de cet ordinateur dans l’app Codeg ou un navigateur.",
       "turnOn": "Activer",
       "confirmStartTitle": "Ouvrir Codeg au réseau local ?",
       "confirmStartDescription": "L’accès direct écoutera sur {address}. Tout appareil du même réseau pourra accéder à Codeg avec le jeton d’accès, y compris à ses terminaux et agents.",
@@ -5511,12 +5495,29 @@
         }
       },
       "addedTitle": "{device} ajouté",
-      "addedDescription": "La prochaine fois, ouvrez-le directement sur le téléphone (astuce : « Ajouter à l’écran d’accueil » dans le navigateur). Vous pouvez le retirer à tout moment dans Paramètres → Accès à distance → Appareils.",
+      "addedDescription": "Désormais, ouvrez-le sur le téléphone : dans l'app Codeg, ou dans le navigateur depuis lequel il a été ajouté (astuce : « Sur l'écran d'accueil »). Vous pouvez le retirer à tout moment dans Réglages → Accès à distance → Appareils.",
       "addAnother": "En ajouter un autre",
       "finish": "Terminé",
       "qrPairingLabel": "Code QR pour associer un appareil",
       "qrAddressLabel": "Code QR de l’adresse d’accès direct",
-      "needsAccessToken": "une confirmation avec le jeton d’accès est nécessaire"
+      "needsAccessToken": "une confirmation avec le jeton d’accès est nécessaire",
+      "directScanSteps": {
+        "scan": {
+          "title": "Scanner avec l'app Codeg",
+          "detail": "Dans l'app sur votre téléphone, ajoutez un ordinateur et scannez ce code"
+        },
+        "allow": {
+          "title": "Autoriser ici",
+          "detail": "Le nom de l'appareil s'affiche ici ; cliquez sur Autoriser"
+        },
+        "done": {
+          "title": "Terminé",
+          "detail": "Il se connecte désormais tout seul, sans jeton d'accès"
+        }
+      },
+      "addManually": "Ajouter manuellement",
+      "scanInstead": "Scanner avec l'app",
+      "qrDirectPairingLabel": "Code QR pour ajouter un appareil avec l'app Codeg"
     },
     "approval": {
       "title": "Ajouter cet appareil ?",
@@ -5532,7 +5533,18 @@
       "via": "Via {relay}",
       "matchHint": "Cliquez sur Autoriser seulement s’ils sont identiques",
       "fullControl": "Cet appareil pourra contrôler entièrement cet ordinateur. Le retirer plus tard ne fait que lui couper l’accès ; cela n’annule pas les modifications qu’il a déjà faites.",
-      "answerFailed": "Votre réponse n’a pas pu être transmise. Réessayez."
+      "answerFailed": "Votre réponse n’a pas pu être transmise. Réessayez.",
+      "viaDirect": "Accès direct",
+      "directAsk": "{device} souhaite se connecter par accès direct",
+      "directFrom": "Depuis <code>{address}</code>",
+      "directHint": "N'autorisez que si vous venez de scanner le code sur cet appareil.",
+      "directDevicesFull": "Il n'y a plus de place pour un autre appareil en accès direct. Retirez-en un que vous n'utilisez plus dans Appareils, puis scannez à nouveau.",
+      "addsKnownDevice": "Déjà un de vos appareils",
+      "addsLanAsk": "{device} veut ajouter l'accès LAN",
+      "addsRelayAsk": "{device} veut ajouter l'accès par relais",
+      "addsHint": "Il peut déjà joindre cet ordinateur d'une façon. Autorisez-le à utiliser aussi celle-ci ; retirer l'appareil plus tard retire les deux.",
+      "accountAsk": "{device}, sur votre compte SpaceRing, souhaite se connecter à cet ordinateur",
+      "accountHint": "N'autorisez que si vous venez de choisir cet ordinateur sur cet appareil."
     },
     "srnSignOut": {
       "title": "Se déconnecter de SpaceRing ?",
@@ -5713,7 +5725,8 @@
       "fr": "Français",
       "pt": "Portugais",
       "ar": "Arabe"
-    }
+    },
+    "moreActions": "Autres actions pour {name}"
   },
   "ModelProviderSettings": {
     "sectionTitle": "Fournisseurs de Modèles",
@@ -6018,7 +6031,9 @@
       "save": "Enregistrer",
       "delete": "Supprimer",
       "dragSort": "Glisser pour réorganiser",
-      "dragSortMessage": "Réorganiser le message rapide : {name}"
+      "dragSortMessage": "Réorganiser le message rapide : {name}",
+      "editOrder": "Modifier l’ordre",
+      "doneOrder": "Terminé"
     },
     "fields": {
       "title": "Titre",
@@ -6041,7 +6056,8 @@
       "created": "Message rapide créé",
       "saved": "Message rapide enregistré",
       "deleted": "Message rapide supprimé"
-    }
+    },
+    "noMatch": "Aucun message rapide ne correspond à la recherche."
   },
   "ConversationTags": {
     "tags": "Étiquettes",
@@ -6577,6 +6593,7 @@
     "reconnectingDescription": "Tentative de reconnexion au serveur. Cela se rétablit généralement tout seul en quelques secondes.",
     "reconnectingInline": "Reconnexion au serveur — les messages non envoyés sont conservés.",
     "reconnectNow": "Se reconnecter maintenant",
+    "switchComputer": "Changer d'ordinateur",
     "sessionExpiredTitle": "Session expirée",
     "sessionExpiredDescription": "Votre session n'est plus valide. Veuillez vous reconnecter pour continuer.",
     "proxySignInTitle": "Connexion expirée",
@@ -6586,7 +6603,20 @@
     "versionChangedDescription": "Cette page est encore en version {version}. Rechargez-la pour utiliser la version du serveur.",
     "reloadPage": "Recharger",
     "relayRefusedTitle": "Connexion refusée",
-    "relayRefusedDescription": "Codeg sur l’ordinateur a refusé cet appareil. Rechargez pour vous reconnecter ; s’il refuse toujours, connectez de nouveau cet appareil depuis l’ordinateur."
+    "relayRefusedDescription": "Codeg sur l’ordinateur a refusé cet appareil. Rechargez pour vous reconnecter ; s’il refuse toujours, connectez de nouveau cet appareil depuis l’ordinateur.",
+    "connecting": "Connexion…",
+    "reconnecting": "Reconnexion…",
+    "phoneOffline": "Le téléphone est hors ligne",
+    "deviceOffline": "Cet appareil est hors ligne",
+    "serverUnreachable": "Serveur injoignable",
+    "computerOffline": "{name} est hors ligne",
+    "computerUnreachable": "{name} est injoignable",
+    "theComputer": "Ordinateur",
+    "retry": "Réessayer",
+    "retrying": "Nouvel essai…",
+    "phoneRemovedTitle": "Ce téléphone a été supprimé",
+    "phoneRemovedDescription": "L'ordinateur n'accepte plus ce téléphone. Ajoutez de nouveau l'ordinateur pour continuer à l'utiliser ici.",
+    "addAgain": "Ajouter de nouveau"
   },
   "RelayApp": {
     "uploadTooLarge": "Les fichiers de plus de 512 Mo ne peuvent pas être envoyés via l’accès par relais."
@@ -6616,7 +6646,15 @@
     "expired": "L’abonnement a expiré. Réactivez le push.",
     "limitations": "iOS nécessite la version 16.4 ou ultérieure, et cette page doit d’abord être ajoutée à l’écran d’accueil. Chrome reçoit le push via FCM, que l’ordinateur doit pouvoir joindre ; sur les réseaux de Chine continentale, ce n’est généralement pas le cas.",
     "homeScreenRequired": "Sur iPhone et iPad, le push ne fonctionne qu’une fois cette page sur l’écran d’accueil : touchez Partager, choisissez « Sur l’écran d’accueil », puis ouvrez Codeg depuis celui-ci (iOS 16.4 ou ultérieur).",
-    "unsupported": "Ce navigateur ne peut pas recevoir de notifications push."
+    "unsupported": "Ce navigateur ne peut pas recevoir de notifications push.",
+    "nativeDescription": "Recevez des notifications sur ce téléphone même lorsque l’app Codeg est fermée ou en arrière-plan.",
+    "nativeExpired": "L’inscription push de ce téléphone a expiré. L’app la renouvelle la prochaine fois qu’elle ouvre cet ordinateur.",
+    "nativePermissionDenied": "Les notifications de Codeg sont désactivées dans les réglages du système. Réactivez-les là-bas et le push reprendra de lui-même.",
+    "nativeUnsupported": "Ce téléphone n’a pas le service push de Google : Codeg ne peut vous alerter que lorsque l’app est ouverte.",
+    "nativeNoToken": "Le service de notifications du téléphone n'a pas encore répondu. Réessayez dans un instant.",
+    "nativeRateLimited": "Le service de notifications de Codeg demande de patienter. Réessayez dans une minute.",
+    "nativeGatewayFailed": "Impossible de joindre le service de notifications de Codeg. Réessayez plus tard.",
+    "nativeLimitations": "Les push arrivent sur le téléphone via le service push de Codeg et Apple ou Google. Ils ne transportent qu’un contenu chiffré que seul ce téléphone peut lire."
   },
   "LiveFeedback": {
     "placeholder": "Envoyez une note à {agent} pendant qu'il travaille…",
@@ -6736,7 +6774,8 @@
     "eventsTitle": "Événements",
     "eventsHint": "Désactivez les événements qui ne doivent pas vous interrompre. Les répétitions d'un même événement en quelques secondes sont regroupées en une seule notification. Les demandes d'autorisation incluent les validations de plan.",
     "eventBackgroundTask": "Tâche en arrière-plan",
-    "eventWorkTask": "Tâche de travail"
+    "eventWorkTask": "Tâche de travail",
+    "nativeAppNote": "Dans l'app Codeg, les alertes arrivent sur ce téléphone sous forme de notifications push de l'app ; les notifications du navigateur ne sont pas utilisées ici."
   },
   "WindowAttentionSettings": {
     "title": "Alertes de la barre des tâches et du Dock",
@@ -7446,6 +7485,7 @@
     "requeueSessionLabel": "Session de la prochaine exécution",
     "requeueSessionContinue": "Reprendre la session annulée",
     "requeueSessionFresh": "Repartir de zéro dans une nouvelle session",
+    "moreActions": "Plus d'actions",
     "actionArchive": "Archiver",
     "actionUnarchive": "Désarchiver",
     "actionDefer": "Traiter plus tard",
@@ -8265,6 +8305,14 @@
     "title": "Panneau du dépôt",
     "pickFolder": "Choisir un dossier de projet",
     "noRemote": "Ce dossier n'a pas de remote reconnaissable (origin)",
+    "noRemoteTitle": "Aucun remote de forge",
+    "unsupportedHostTitle": "Forge non prise en charge",
+    "emptyOpenIssues": "Aucune issue ouverte",
+    "emptyOpenPrs": "Aucune pull request ouverte",
+    "emptyOpenMrs": "Aucune merge request ouverte",
+    "emptyOpenIssuesHint": "Créez une issue ou consultez les issues fermées dans Tous.",
+    "emptyOpenChangesHint": "Celles qui sont fermées ou fusionnées figurent dans Tous.",
+    "showAllStates": "Tout afficher",
     "errors": {
       "noAccount": "Aucun compte {provider} n'est configuré pour {host}. Ajoutez-en un dans Paramètres → Contrôle de version pour charger ce dépôt.",
       "unsupportedHost": "Le panneau du dépôt ne prend en charge que GitHub, GitLab, Gitea et CNB, et {host} n'est reconnu comme aucun d'entre eux. S'il s'agit d'une instance auto-hébergée de GitHub Enterprise, GitLab, Gitea, Forgejo ou CNB, ajoutez-y un compte dans Paramètres → Contrôle de version.",
@@ -12739,7 +12787,8 @@
         "hiddenMark": "Masqué",
         "setUpPrimary": "Configurer l'assistant principal",
         "filter": "Filtrer",
-        "showHidden": "Afficher les assistants masqués ({count})"
+        "showHidden": "Afficher les assistants masqués ({count})",
+        "primary": "Principal"
       },
       "choice": {
         "other": "Autre",
@@ -14602,6 +14651,12 @@
     "manageOnComputer": {
       "title": "Gérez le compte SpaceRing sur l’ordinateur",
       "text": "La connexion à SpaceRing et la déconnexion ne se font que dans Codeg ouvert directement (sur l’ordinateur où il tourne, ou par l’accès direct), pas via un relais ni une fenêtre distante."
+    },
+    "readOnly": {
+      "signedOut": "Cet ordinateur n’est pas connecté à SRN",
+      "pending": "Une connexion est en cours sur l’ordinateur",
+      "unreadable": "Reconnectez-vous sur l’ordinateur",
+      "manageOnComputer": "Connectez-vous ou gérez-le sur l’ordinateur"
     }
   },
   "SrnCallback": {
@@ -15175,6 +15230,9 @@
         "autoAnswer": "Répondre automatiquement aux autorisations",
         "autoAnswerHint": "Permet à cette extension de répondre à votre place aux demandes d’autorisation des agents (son hook et permissions/respond comptent tous deux). Désactivé : ses réponses ne s’appliquent jamais et les demandes vous parviennent comme d’habitude. Fourni par Codeg.",
         "autoAnswerFailed": "Impossible de modifier les réponses automatiques aux autorisations",
+        "keepPages": "Garder les pages ouvertes en arrière-plan",
+        "keepPagesHint": "Quand vous passez à une autre page, les pages de cette extension restent telles que vous les avez laissées. Elles continuent de fonctionner et d’utiliser de la mémoire. Désactivé : une page se ferme dès que vous la quittez et se recharge à votre retour.",
+        "keepPagesFailed": "Impossible de modifier le maintien des pages ouvertes",
         "noOtherSettings": "Elle n’a pas d’autres réglages.",
         "fromCodeg": "Fourni par Codeg"
       },
@@ -15648,5 +15706,135 @@
     "yes": "Oui",
     "no": "Non",
     "disclaimer": "Les résultats sont des estimations en ensemble fermé dans la base lm.ikale.io. Les modèles absents ou fortement modifiés peuvent correspondre au modèle connu le plus proche."
+  },
+  "NativeShell": {
+    "saveFailed": "Impossible d’enregistrer le fichier : {message}"
+  },
+  "Mobile": {
+    "tabs": {
+      "conversations": "Sessions",
+      "assistant": "Assistant",
+      "tasks": "Tâches",
+      "settings": "Paramètres"
+    },
+    "tabBar": "Navigation principale",
+    "back": "Retour",
+    "linkNotFound": "Conversation liée introuvable",
+    "offer": {
+      "text": "Sur un appareil tactile ? La version mobile est plus pratique.",
+      "switch": "Basculer",
+      "dismiss": "Fermer"
+    },
+    "conversations": {
+      "groups": {
+        "needs_you": "Vous attend",
+        "running": "En cours",
+        "pinned": "Épinglées",
+        "unread": "Nouveaux résultats",
+        "recent": "Récentes"
+      },
+      "empty": "Aucune conversation pour l’instant",
+      "loadFailed": "Impossible de charger les sessions",
+      "retry": "Réessayer",
+      "untitled": "Session sans titre",
+      "unread": "Non lu",
+      "open": "Ouvrir",
+      "markRead": "Marquer comme lu",
+      "markReadFailed": "Impossible de marquer comme lu",
+      "delete": "Supprimer",
+      "deleteTitle": "Supprimer cette session ?",
+      "deleteText": "La session et ses messages seront supprimés.",
+      "deleteFailed": "Impossible de supprimer la session",
+      "cancel": "Annuler",
+      "emptyFiltered": "Rien ne correspond à ce filtre",
+      "markAllRead": "Tout marquer comme lu"
+    },
+    "conversation": {
+      "newTitle": "Nouvelle conversation",
+      "untitled": "Conversation sans titre",
+      "chat": "Discussion",
+      "files": "Fichiers et modifications",
+      "more": "Plus d'actions",
+      "newConversation": "Nouvelle conversation",
+      "rename": "Renommer",
+      "renameTitle": "Renommer la conversation",
+      "renameFailed": "Impossible de renommer la conversation",
+      "save": "Enregistrer",
+      "cancel": "Annuler",
+      "pin": "Épingler",
+      "unpin": "Désépingler",
+      "delete": "Supprimer",
+      "deleteTitle": "Supprimer cette conversation ?",
+      "deleteText": "La conversation et ses messages seront supprimés.",
+      "deleteFailed": "Impossible de supprimer la conversation",
+      "notFound": "Cette conversation n'existe plus",
+      "folderNotFound": "Ce dossier n'est pas dans l'espace de travail",
+      "terminal": "Terminal"
+    },
+    "files": {
+      "title": "Fichiers et modifications",
+      "close": "Fermer"
+    },
+    "me": {
+      "machine": "Ordinateur",
+      "thisMachine": "Cette machine",
+      "current": "Actuelle",
+      "addMachine": "Ajouter une autre machine",
+      "addMachineHint": "Passez d’un ordinateur à l’autre depuis ici",
+      "switchMachine": "Changer d'ordinateur",
+      "switchMachineHint": "Ouvrez un autre de vos ordinateurs, ou ajoutez-en un",
+      "comingSoon": "Bientôt",
+      "workbench": "Atelier",
+      "extensions": "Extensions",
+      "status": "État des services",
+      "projects": "Projets",
+      "system": "Système",
+      "agentsModels": "Agents et modèles",
+      "preferences": "Préférences"
+    },
+    "newConversation": "Nouvelle conversation",
+    "row": {
+      "needs": {
+        "permission": "À approuver",
+        "question": "À répondre",
+        "plan": "Plan à valider",
+        "other": "En attente"
+      },
+      "cancelled": "Annulée"
+    },
+    "filter": {
+      "title": "Filtrer",
+      "tags": "Étiquettes",
+      "scope": "Portée",
+      "all": "Toutes les conversations",
+      "chatHint": "Sans projet",
+      "count": "{count, plural, one {# conversation} other {# conversations}}",
+      "branchWithWorktrees": "{branch} +{count, plural, one {# worktree} other {# worktrees}}",
+      "ungrouped": "Sans groupe"
+    },
+    "tasks": {
+      "modes": {
+        "todo": "À faire",
+        "prs": "Pull requests",
+        "issues": "Issues"
+      },
+      "switchTo": "Afficher",
+      "closeMenu": "Fermer le menu"
+    },
+    "split": {
+      "showList": "Afficher la liste",
+      "hideList": "Masquer la liste",
+      "emptyConversations": "Choisissez une conversation",
+      "emptyConversationsHint": "Choisissez-en une dans la liste ou démarrez une nouvelle conversation.",
+      "emptyAssistant": "Choisissez un assistant",
+      "emptyAssistantHint": "Choisissez-en un dans la liste pour lui parler.",
+      "emptySettings": "Choisissez une page",
+      "emptySettingsHint": "Choisissez une page dans la liste pour l'ouvrir ici."
+    }
+  },
+  "MobileAgentSettings": {
+    "editOrder": "Modifier l’ordre",
+    "done": "Terminé",
+    "chooseAgent": "Choisissez un agent pour voir ses détails."
   }
 }

@@ -105,13 +105,15 @@ vi.mock("react-markdown", () => ({
 vi.mock("remark-gfm", () => ({ default: () => undefined }))
 
 // The SpaceRing account card heads the page and reads its own account from
-// the backend; it has tests of its own, so the page's tests leave it out.
+// the backend; it has tests of its own, so the page's tests stand it in with
+// a marker — enough to see whether the page mounted it.
 vi.mock("@/components/settings/srn-account-card", () => ({
-  SrnAccountCard: () => null,
+  SrnAccountCard: () => <div data-testid="srn-account-card" />,
 }))
 
 import { SystemNetworkSettings } from "./system-network-settings"
 import { UpdateProvider } from "@/components/providers/update-provider"
+import { MobileUiProvider } from "@/contexts/mobile-ui-context"
 import arMessages from "@/i18n/messages/ar.json"
 import deMessages from "@/i18n/messages/de.json"
 import enMessages from "@/i18n/messages/en.json"
@@ -224,6 +226,32 @@ const FULL_DISK = {
     reason: "No space left on device (os error 28)",
   },
 }
+
+describe("SystemNetworkSettings — check on entry", () => {
+  it("asks the release source even when a fresh answer is cached", async () => {
+    // Fresh by the provider's two-hour rule, so its scheduler wouldn't ask.
+    localStorage.setItem(
+      "codeg.updateCheck.last",
+      JSON.stringify({ at: Date.now(), currentVersion: "0.16.0", info: null })
+    )
+    mockGetProxy.mockResolvedValue({ enabled: false, proxy_url: null })
+    call.mockImplementation(
+      liveServerCalls(
+        { seq: 1, status: "idle" },
+        { update: { version: "0.17.0", body: "", date: null } }
+      )
+    )
+
+    renderWithIntl()
+
+    expect(
+      await screen.findByRole("button", { name: "Upgrade to v0.17.0" })
+    ).toBeVisible()
+    expect(
+      call.mock.calls.filter(([e]) => e === "check_app_update")
+    ).toHaveLength(1)
+  })
+})
 
 describe("SystemNetworkSettings — install the server can't write", () => {
   it("offers the release page and says why before anyone clicks", async () => {
@@ -947,5 +975,34 @@ describe("SystemNetworkSettings — fork download and upstream notice", () => {
     expect(
       screen.queryByRole("button", { name: /Upgrade to v0\.54\.6/ })
     ).toBeNull()
+  })
+})
+
+describe("SystemNetworkSettings — SpaceRing account card gated off in personal fork", () => {
+  beforeEach(() => {
+    mockGetProxy.mockResolvedValue({ enabled: false, proxy_url: null })
+    call.mockImplementation(liveServerCalls({ seq: 1, status: "idle" }))
+  })
+
+  it("hides the official SpaceRing account card on desktop", async () => {
+    renderWithIntl()
+
+    await screen.findByRole("heading", { name: "Network Proxy" })
+    expect(screen.queryByTestId("srn-account-card")).not.toBeInTheDocument()
+  })
+
+  it("hides the official SpaceRing account card in the phone Settings tab", async () => {
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <UpdateProvider>
+          <MobileUiProvider>
+            <SystemNetworkSettings />
+          </MobileUiProvider>
+        </UpdateProvider>
+      </NextIntlClientProvider>
+    )
+
+    await screen.findByRole("heading", { name: "Network Proxy" })
+    expect(screen.queryByTestId("srn-account-card")).not.toBeInTheDocument()
   })
 })

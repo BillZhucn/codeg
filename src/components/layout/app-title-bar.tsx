@@ -11,6 +11,7 @@ import {
   returnFromInPlaceAppPage,
 } from "@/lib/relay/open-app-path"
 import { cn } from "@/lib/utils"
+import { isTauriRuntime } from "@/lib/transport/detect"
 import { WindowControls } from "./window-controls"
 
 interface AppTitleBarProps {
@@ -50,8 +51,7 @@ export function AppTitleBar({
 }: AppTitleBarProps) {
   const { isMac, isWindows, isLinux } = usePlatform()
   const isMobile = useIsMobile()
-  const isDesktopRuntime =
-    typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
+  const isDesktopRuntime = isTauriRuntime()
   const hasDesktopWindowChrome = showWindowControls && isDesktopRuntime
   const showsInPlaceClose =
     showWindowControls && !isDesktopRuntime && opensAppPagesInPlace()

@@ -74,6 +74,7 @@ vi.mock("@/lib/platform", () => ({
 }))
 vi.mock("@/lib/transport", () => ({
   getActiveRemoteConnectionId: () => null,
+  getShellTransport: () => ({}),
   isDesktop: () => false,
   isRemoteDesktopMode: () => false,
 }))
@@ -139,7 +140,7 @@ describe("MessageInput lazyMountComposer & unmount draft flush", () => {
     expect(container.querySelector('[role="textbox"]')).toBeNull()
     expect(composerHandle.current).toBeNull()
     expect(
-      container.querySelector(".grow.px-3.py-2.text-sm.text-muted-foreground")
+      container.querySelector("[data-lazy-composer-placeholder]")
     ).not.toBeNull()
 
     // Attachment events while lazy do not throw when editor is not mounted yet.

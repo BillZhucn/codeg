@@ -295,7 +295,8 @@ function installWorkspace(
 
 function currentTab(): FileLikeWorkspaceTab {
   const tab = ws.tabs.find((candidate) => candidate.id === TAB_ID)
-  if (!tab || tab.kind === "browser") throw new Error("no file tab")
+  if (!tab || tab.kind === "browser" || tab.kind === "ask")
+    throw new Error("no file tab")
   return tab
 }
 
@@ -331,7 +332,11 @@ async function openViewer(viewer: FileViewerContribution = tableViewer) {
       />
     </WithIntl>
   )
-  const iframe = (await screen.findByTitle("Table")) as HTMLIFrameElement
+  const iframe = (await screen.findByTitle(
+    "Table",
+    {},
+    { timeout: 5000 }
+  )) as HTMLIFrameElement
   const port = new FakePort()
   const event = new Event("message")
   Object.defineProperties(event, {

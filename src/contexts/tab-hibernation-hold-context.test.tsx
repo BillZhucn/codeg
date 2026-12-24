@@ -13,6 +13,7 @@ vi.mock("next-intl", () => ({
   useTranslations: () => (key: string) => key,
   useLocale: () => "en",
 }))
+vi.mock("@/hooks/use-web-link", () => ({ useWebLinkDown: () => false }))
 
 function HoldConsumer({ active }: { active: boolean }) {
   useTabHibernationHold(active)

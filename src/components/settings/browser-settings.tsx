@@ -262,6 +262,10 @@ function HostRulesEditor({
     if (problem === "duplicate") setProblem(null)
   }
 
+  // Narrower than `sm` (a phone) a rule's pattern takes a line of its own and
+  // the action fills the line under it; the add form likewise puts the
+  // pattern above its action and button. Beside a `w-40` action the pattern
+  // would be cut to a few characters.
   return (
     <div className="space-y-1.5">
       {managed.map((rule, index) => (
@@ -287,12 +291,12 @@ function HostRulesEditor({
           // Position plus pattern: two rows can carry the same pattern when
           // the table was written by hand, and the key must still be unique.
           key={`${index}:${rule.pattern}`}
-          className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-background px-3 py-2"
+          className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-background px-3 py-2 max-sm:flex-wrap max-sm:gap-y-1.5"
         >
-          <span className="min-w-0 truncate font-mono text-xs">
+          <span className="min-w-0 truncate font-mono text-xs max-sm:w-full">
             {rule.pattern}
           </span>
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1 max-sm:w-full">
             <Select
               value={rule.action}
               onValueChange={(value) =>
@@ -301,7 +305,7 @@ function HostRulesEditor({
             >
               <SelectTrigger
                 size="sm"
-                className="w-40 bg-background text-xs"
+                className="w-40 bg-background text-xs max-sm:flex-1"
                 aria-label={t("ruleActionFor", { pattern: rule.pattern })}
               >
                 <SelectValue />
@@ -332,13 +336,13 @@ function HostRulesEditor({
         <p className="text-xs text-muted-foreground">{t("rulesEmpty")}</p>
       ) : null}
       <form
-        className="flex items-start gap-2"
+        className="flex items-start gap-2 max-sm:flex-wrap"
         onSubmit={(event) => {
           event.preventDefault()
           add()
         }}
       >
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 max-sm:basis-full">
           <Input
             value={draft}
             onChange={(event) => {
@@ -366,7 +370,7 @@ function HostRulesEditor({
         >
           <SelectTrigger
             size="sm"
-            className="w-40 bg-background text-xs"
+            className="w-40 bg-background text-xs max-sm:flex-1"
             aria-label={t("ruleActionLabel")}
           >
             <SelectValue />
