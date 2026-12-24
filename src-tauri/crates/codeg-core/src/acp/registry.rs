@@ -224,7 +224,7 @@ impl AcpAgentMeta {
 /// Google publishes the CLI as one self-contained binary per target under a
 /// plain release tag (`1.5.32`), which is exactly the shape the binary cache
 /// installs — the same bytes its own `install.sh` / `install.ps1` fetch.
-const ANTIGRAVITY_CLI_VERSION: &str = "1.6.2";
+const ANTIGRAVITY_CLI_VERSION: &str = "1.6.3";
 
 /// The six release archives for [`ANTIGRAVITY_CLI_VERSION`], one per target
 /// `current_platform()` can name.
@@ -243,33 +243,33 @@ const ANTIGRAVITY_CLI_VERSION: &str = "1.6.2";
 const ANTIGRAVITY_PLATFORMS: &[PlatformBinary] = &[
     PlatformBinary {
         platform: "darwin-aarch64",
-        url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.2/agy_cli_mac_arm64.tar.gz",
-        sha256: Some("4efcdc73c64d8b4021f0eab2b448da902fad8d7398c632fc32de66964e82e59a"),
+        url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.3/agy_cli_mac_arm64.tar.gz",
+        sha256: Some("fd90cfb16d0d9b8a5c30941f87bbcab8abe88435bc020593df910b56254d785e"),
     },
     PlatformBinary {
         platform: "darwin-x86_64",
-        url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.2/agy_cli_mac_x64.tar.gz",
-        sha256: Some("a721cb3281d1e503a5e176f2ad6747f163e4a9c89b2293fcc5b2105f1967c2e3"),
+        url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.3/agy_cli_mac_x64.tar.gz",
+        sha256: Some("15081ec762ded9a3557a212fe5940aed6ebe2324d3f1b3a8c4a1adcb5de00f64"),
     },
     PlatformBinary {
         platform: "linux-aarch64",
-        url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.2/agy_cli_linux_arm64.tar.gz",
-        sha256: Some("857296f25ea145a2f435690a67bb9b5ffabcf1d6d9841be3d03a3a0cd0b25a69"),
+        url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.3/agy_cli_linux_arm64.tar.gz",
+        sha256: Some("5706f8bdf8214035790e93fd4c334a330c139fe1b1812ec56eb41c0d322e6fac"),
     },
     PlatformBinary {
         platform: "linux-x86_64",
-        url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.2/agy_cli_linux_x64.tar.gz",
-        sha256: Some("5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a"),
+        url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.3/agy_cli_linux_x64.tar.gz",
+        sha256: Some("1896de6a1430d1d3d2441dacba76750fa1c525186acb7bdba4fd1a17d727417d"),
     },
     PlatformBinary {
         platform: "windows-aarch64",
-        url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.2/agy_cli_windows_arm64.zip",
-        sha256: Some("4a05a46e86a8edbb3a340d2f5f217d6b528b0d46bee37599c5054327e9c79dc1"),
+        url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.3/agy_cli_windows_arm64.zip",
+        sha256: Some("73d964511550319859c17a39c010739e93f5702d41f680615c169a6a67a673ee"),
     },
     PlatformBinary {
         platform: "windows-x86_64",
-        url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.2/agy_cli_windows_x64.zip",
-        sha256: Some("901fb1050c3806a5acd1143b4c7d3a1a74f7b355976e2d7de6a5782e563d54f1"),
+        url: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.3/agy_cli_windows_x64.zip",
+        sha256: Some("787610eb8fa90c3ec56aa55d195431872d2152378c99fdbe8ff2e1e1e103c783"),
     },
 ];
 
@@ -13305,7 +13305,7 @@ mod tests {
         assert!(meta.supports_mcp);
         assert_eq!(registry_id_for(AgentType::Antigravity), "antigravity-acp");
         assert_eq!(meta.registry_version(), Some(ANTIGRAVITY_CLI_VERSION));
-        assert_eq!(ANTIGRAVITY_CLI_VERSION, "1.6.2");
+        assert_eq!(ANTIGRAVITY_CLI_VERSION, "1.6.3");
         match meta.distribution {
             AgentDistribution::Binary {
                 version,
