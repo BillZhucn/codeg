@@ -481,4 +481,115 @@ describe("unseen turn-end resync", () => {
       "agy-0",
     ])
   })
+
+  it("does not accept an older re-encoded image round when batchBoundaryIndex is null", async () => {
+    vi.useFakeTimers()
+    seed({
+      optimisticTurns: [
+        {
+          id: "opt-u3",
+          role: "user",
+          blocks: [
+            imageBlock("image/png", "PNG_NEW"),
+            { type: "text", text: "Attached 1 attachment" },
+          ],
+          wire_prompt_text: "",
+          timestamp: iso(0),
+        },
+      ],
+      liveMessage: {
+        id: "lm-3",
+        role: "assistant",
+        content: [{ type: "text", text: "New partial reply" }],
+        startedAt: T0,
+      },
+      syncState: "awaiting_persist",
+      activeTurnToken: "tok-3",
+      batchBoundaryIndex: null,
+      historyAssistantBaseline: null,
+    })
+    mockGet
+      .mockResolvedValueOnce(
+        makeDetail("antigravity", [
+          userTurn("agy-0-user", [imageBlock("image/jpeg", "JPEG_OLD")], -10),
+          assistantTurn("agy-0", "Old reply", -5),
+        ])
+      )
+      .mockResolvedValueOnce(
+        makeDetail("antigravity", [
+          userTurn("agy-0-user", [imageBlock("image/jpeg", "JPEG_OLD")], -10),
+          assistantTurn("agy-0", "Old reply", -5),
+          userTurn("agy-2-user", [imageBlock("image/jpeg", "JPEG_NEW")], 1),
+          assistantTurn("agy-1", "New persisted reply", 2),
+        ])
+      )
+
+    actions().markTurnEndUnseen(SESSION)
+    actions().completeTurn(CID)
+    await vi.advanceTimersByTimeAsync(0)
+
+    // Still showing the promoted round — the older image round must not replace it.
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-u3",
+      "live-177-lm-3",
+    ])
+
+    await vi.advanceTimersByTimeAsync(500)
+    expect(mockGet).toHaveBeenCalledTimes(2)
+    expect(session()?.localTurns).toEqual([])
+    expect(getTimelineTurns(CID).map((t) => t.turn.id)).toEqual([
+      "agy-0-user",
+      "agy-0",
+      "agy-2-user",
+      "agy-1",
+    ])
+  })
+
+  it("fails closed when a relaxed image round lacks a parseable timestamp", async () => {
+    vi.useFakeTimers()
+    seed({
+      optimisticTurns: [
+        {
+          id: "opt-u4",
+          role: "user",
+          blocks: [
+            imageBlock("image/png", "PNG_NEW"),
+            { type: "text", text: "Attached 1 attachment" },
+          ],
+          wire_prompt_text: "",
+          timestamp: iso(0),
+        },
+      ],
+      liveMessage: {
+        id: "lm-4",
+        role: "assistant",
+        content: [{ type: "text", text: "New partial reply" }],
+        startedAt: T0,
+      },
+      syncState: "awaiting_persist",
+      activeTurnToken: "tok-4",
+      batchBoundaryIndex: null,
+      historyAssistantBaseline: null,
+    })
+    mockGet.mockResolvedValue(
+      makeDetail("antigravity", [
+        {
+          id: "agy-0-user",
+          role: "user",
+          blocks: [imageBlock("image/jpeg", "JPEG_UNKNOWN_TS")],
+          timestamp: "",
+        },
+        assistantTurn("agy-0", "Old reply", -5),
+      ])
+    )
+
+    actions().markTurnEndUnseen(SESSION)
+    actions().completeTurn(CID)
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(session()?.localTurns.map((t) => t.id)).toEqual([
+      "opt-u4",
+      "live-177-lm-4",
+    ])
+  })
 })

@@ -4802,10 +4802,24 @@ function holdsUnseenTurnReply(
   }
   for (let i = end - 1; i >= 0; i--) {
     if (turns[i].role !== "user") continue
-    return userTurnsMatchForAgent(
-      turns[i],
-      endedPrompt,
-      detail.summary.agent_type
+    const diskTurn = turns[i]
+    if (userTurnContentKey(diskTurn) === userTurnContentKey(endedPrompt)) {
+      return true
+    }
+    if (!agentReencodesPromptImages(detail.summary.agent_type)) return false
+    const diskKey = reencodedImagePromptKey(diskTurn)
+    if (diskKey === null || diskKey !== reencodedImagePromptKey(endedPrompt)) {
+      return false
+    }
+    // A relaxed image-count match cannot distinguish two different image-only
+    // prompts (or different images under the same caption). Without a batch
+    // boundary, require the persisted prompt to be no older than the promoted
+    // one before accepting this round as covering it; failing closed keeps the
+    // promoted round visible instead of dropping it for an earlier round.
+    const diskMs = Date.parse(diskTurn.timestamp)
+    const localMs = Date.parse(endedPrompt.timestamp)
+    return (
+      Number.isFinite(diskMs) && Number.isFinite(localMs) && diskMs >= localMs
     )
   }
   return false
