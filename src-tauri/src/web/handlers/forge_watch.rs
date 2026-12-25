@@ -53,7 +53,7 @@ pub async fn list_session_forge_watches(
         state
             .forge_watch_service
             .list_active_for_conversation(params.conversation_id)
-            .await,
+            .await?,
     ))
 }
 
@@ -71,6 +71,6 @@ pub async fn cancel_session_forge_watch(
         state
             .forge_watch_service
             .cancel_by_watch_id(&params.watch_id)
-            .await,
+            .await?,
     ))
 }

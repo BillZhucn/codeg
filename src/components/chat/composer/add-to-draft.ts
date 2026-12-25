@@ -14,11 +14,15 @@ export function addToDraft(draftKey: string, text: string): void {
     saved?.kind === "legacyMarkdown"
       ? textToSeededDoc(saved.markdown)
       : saved?.doc
-  saveMessageInputDraftV2(draftKey, {
-    type: "doc",
-    content: [
-      ...(before?.content ?? []),
-      { type: "paragraph", content: textToInlineContent(text) },
-    ],
-  })
+  saveMessageInputDraftV2(
+    draftKey,
+    {
+      type: "doc",
+      content: [
+        ...(before?.content ?? []),
+        { type: "paragraph", content: textToInlineContent(text) },
+      ],
+    },
+    saved?.kind === "doc" ? saved.quotes : undefined
+  )
 }

@@ -45,7 +45,7 @@ use crate::srn::types::{
 use crate::web::auth::{refuse_device, AuthKind};
 use crate::web::relay_guard::RequestChannel;
 
-/// The process's account; every runtime makes one at startup.
+/// The process account, if installed. Personal builds skip startup login.
 fn service() -> Result<Arc<AccountService>, AppCommandError> {
     crate::srn::account_service().ok_or_else(|| {
         Problem::Internal {
@@ -156,6 +156,7 @@ pub async fn srn_account_summary(
 pub async fn srn_check_online(
     Json(params): Json<CheckOnlineParams>,
 ) -> Result<Json<SrnAccountState>, AppCommandError> {
+    crate::srn::require_instance_sign_in()?;
     Ok(Json(
         service()?.check(params.trigger.unwrap_or_default()).await?,
     ))
@@ -221,6 +222,7 @@ pub async fn srn_instance_begin_login(
     if !origin_is_the_requests(&headers, &params.origin) {
         return Err(Problem::OriginRefused.into());
     }
+    crate::srn::require_instance_sign_in()?;
     let language = page_language(&state, params.locale).await;
     Ok(Json(
         service()?
@@ -236,6 +238,7 @@ pub async fn srn_instance_complete(
     Json(params): Json<CompleteParams>,
 ) -> Result<Json<SrnAccountState>, AppCommandError> {
     refuse_device(&auth)?;
+    crate::srn::require_instance_sign_in()?;
     Ok(Json(
         service()?
             .complete_web_sign_in(&params.code, &params.state)
@@ -323,6 +326,42 @@ mod tests {
     fn is_refused_for_device(error: &AppCommandError) -> bool {
         matches!(error.code, AppErrorCode::PermissionDenied)
             && error.detail.as_deref() == Some(SHARED_TOKEN_REQUIRED_DETAIL)
+    }
+
+    #[tokio::test]
+    async fn the_personal_fork_refuses_instance_login_and_online_checks() {
+        let (state, _dir) = app_state().await;
+        let auth = || Some(Extension(AuthKind::SharedToken));
+        let origin = "http://localhost:3080";
+        let begin = srn_instance_begin_login(
+            Extension(state),
+            auth(),
+            headers(&[("origin", origin)]),
+            Json(BeginLoginParams {
+                origin: origin.into(),
+                locale: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        let complete = srn_instance_complete(
+            auth(),
+            Json(CompleteParams {
+                code: "unused".into(),
+                state: "unused".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        let check = srn_check_online(Json(CheckOnlineParams {
+            trigger: Some(CheckTrigger::User),
+        }))
+        .await
+        .unwrap_err();
+        for error in [begin, complete, check] {
+            assert!(matches!(error.code, AppErrorCode::ConfigurationMissing));
+            assert_eq!(error.detail.as_deref(), Some("srn_sign_in_disabled"));
+        }
     }
 
     /// A direct-access device's own token may not sign this computer out of

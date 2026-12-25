@@ -6,11 +6,8 @@
 //! of `web::handlers::srn_account`, which also start and complete a sign-in
 //! that returns to a web page (codeg-server's way of signing in).
 //!
-//! Signing in while signed in is refused, except for a sign-in that lacks
-//! the relay's scope (`relay:host`): signing in again grants it.
-//!
-//! No command returns the token. Every failure is an `SrnAccount.errors.*`
-//! key with a stable `code` param (`srn/error.rs`).
+//! The personal fork refuses sign-in and online checks before starting the
+//! account service. No command returns the token.
 
 use tauri::AppHandle;
 
@@ -34,6 +31,7 @@ pub async fn srn_sign_in(
     app: AppHandle,
     locale: Option<AppLocale>,
 ) -> Result<SrnAccountState, AppCommandError> {
+    crate::srn::require_instance_sign_in()?;
     let language = desktop::page_language(&app, locale).await;
     Ok(desktop::service(&app).sign_in(language).await?)
 }
@@ -41,6 +39,7 @@ pub async fn srn_sign_in(
 /// Opens the pending sign-in's page again.
 #[tauri::command]
 pub async fn srn_reopen_sign_in(app: AppHandle) -> Result<SrnAccountState, AppCommandError> {
+    crate::srn::require_instance_sign_in()?;
     Ok(desktop::service(&app).reopen()?)
 }
 
@@ -57,6 +56,7 @@ pub async fn srn_check_online(
     app: AppHandle,
     trigger: Option<CheckTrigger>,
 ) -> Result<SrnAccountState, AppCommandError> {
+    crate::srn::require_instance_sign_in()?;
     Ok(desktop::service(&app)
         .check(trigger.unwrap_or_default())
         .await?)

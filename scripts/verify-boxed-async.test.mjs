@@ -612,3 +612,24 @@ test("end-to-end git repo handles added, removed-attr, legacy, renamed, and untr
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test("inaccessible method owners cannot match unrelated root calls", () => {
+  const src = [
+    "impl Host { pub async fn run(mut self, inbox: Inbox) {} }",
+    "pub(super) struct Host { inbox: Inbox }",
+    "impl other::Host { pub async fn qualified(&self) {} }",
+    "mod remote {",
+    "  pub struct Host { value: u32 }",
+    "  impl Host { pub async fn run(&self) {} }",
+    "}",
+    "pub async fn run() {}",
+  ].join("\n")
+  const parsed = parseMiddleLayerFile(
+    src,
+    "src-tauri/crates/codeg-core/src/engine.rs"
+  )
+  assert.deepEqual(
+    parsed.functions.map((fn) => fn.key),
+    ["method:Host::qualified", "method:Host:remote:run", "fn:::run"]
+  )
+})

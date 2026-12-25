@@ -1067,6 +1067,33 @@ pub async fn reconcile_codex_inflated_timestamps_from_summaries(
     Ok((healed, touched_folder_ids))
 }
 
+/// A readable but empty mount can pass the directory walk. Keep both startup
+/// repairs retryable if there is existing Codex history but no root summary.
+/// A fresh profile with no imported history can still converge immediately.
+async fn codex_scan_can_finish(
+    conn: &DatabaseConnection,
+    summaries: &[ConversationSummary],
+    scan_complete: bool,
+) -> Result<bool, DbError> {
+    if !scan_complete {
+        return Ok(false);
+    }
+    if summaries
+        .iter()
+        .any(|summary| summary.agent_type == AgentType::Codex && summary.parent_id.is_none())
+    {
+        return Ok(true);
+    }
+    Ok(conversation::Entity::find()
+        .filter(conversation::Column::AgentType.eq(agent_type_db_str(&AgentType::Codex)))
+        .filter(conversation::Column::DeletedAt.is_null())
+        .filter(conversation::Column::ParentId.is_null())
+        .filter(conversation::Column::ExternalId.is_not_null())
+        .one(conn)
+        .await?
+        .is_none())
+}
+
 /// Run the Codex activity-timestamp reconciliation with an explicit
 /// `scan_complete` flag. [`CODEX_ACTIVITY_RECONCILE_KEY`] is only recorded as
 /// `"true"` when `scan_complete` is `true` so an unmounted/incomplete Codex
@@ -1086,7 +1113,7 @@ pub async fn reconcile_codex_inflated_timestamps_with_scan(
     }
 
     let result = reconcile_codex_inflated_timestamps_from_summaries(conn, summaries).await?;
-    if scan_complete {
+    if codex_scan_can_finish(conn, summaries, scan_complete).await? {
         crate::db::service::app_metadata_service::upsert_value(
             conn,
             CODEX_ACTIVITY_RECONCILE_KEY,
@@ -1212,7 +1239,7 @@ pub async fn reconcile_codex_external_sessions_with_scan(
     }
 
     let result = reconcile_codex_external_sessions_from_summaries(conn, summaries).await?;
-    if scan_complete {
+    if codex_scan_can_finish(conn, summaries, scan_complete).await? {
         crate::db::service::app_metadata_service::upsert_value(
             conn,
             CODEX_EXTERNAL_SESSIONS_CLEANUP_KEY,
@@ -2622,6 +2649,20 @@ mod tests {
             .expect("inflate updated_at");
 
         // Incomplete scan (e.g. unmounted history dir) must NOT mark completion.
+        let empty = reconcile_codex_inflated_timestamps_with_scan(&db.conn, &[], true)
+            .await
+            .expect("readable but empty mount");
+        assert_eq!(empty, Some((0, Vec::new())));
+        assert_eq!(
+            crate::db::service::app_metadata_service::get_value(
+                &db.conn,
+                CODEX_ACTIVITY_RECONCILE_KEY
+            )
+            .await
+            .expect("read key"),
+            None
+        );
+
         let incomplete = reconcile_codex_inflated_timestamps_with_scan(&db.conn, &[], false)
             .await
             .expect("incomplete scan");
@@ -3040,6 +3081,20 @@ mod tests {
         )
         .await
         .expect("seed");
+
+        let empty = reconcile_codex_external_sessions_with_scan(&db.conn, &[], true)
+            .await
+            .expect("readable but empty mount");
+        assert_eq!(empty, Some((0, Vec::new())));
+        assert_eq!(
+            crate::db::service::app_metadata_service::get_value(
+                &db.conn,
+                CODEX_EXTERNAL_SESSIONS_CLEANUP_KEY
+            )
+            .await
+            .expect("read key"),
+            None
+        );
 
         let incomplete = reconcile_codex_external_sessions_with_scan(&db.conn, &[], false)
             .await

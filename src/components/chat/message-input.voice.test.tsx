@@ -479,29 +479,33 @@ it("offers a text to copy when a queued message was opened meanwhile", async () 
 })
 
 describe("leaving while dictating", () => {
-  it("adds the text to the draft, badges and all", async () => {
+  it("adds the text to the draft, keeping badges and detached quotes", async () => {
     useAppWorkspaceStore.setState({ conversations: [{ id: 7 }] as never })
-    saveMessageInputDraftV2("conv:7", {
-      type: "doc",
-      content: [
-        {
-          type: "paragraph",
-          content: [
-            { type: "text", text: "see " },
-            {
-              type: "reference",
-              attrs: {
-                refType: "file",
-                id: "src/app.ts",
-                label: "app.ts",
-                uri: "file:///repo/src/app.ts",
-                meta: null,
+    saveMessageInputDraftV2(
+      "conv:7",
+      {
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "see " },
+              {
+                type: "reference",
+                attrs: {
+                  refType: "file",
+                  id: "src/app.ts",
+                  label: "app.ts",
+                  uri: "file:///repo/src/app.ts",
+                  meta: null,
+                },
               },
-            },
-          ],
-        },
-      ],
-    })
+            ],
+          },
+        ],
+      },
+      ["first quote", "second quote"]
+    )
     const { unmount } = await open({
       draftStorageKey: "conv:7",
       conversationId: 7,
@@ -518,6 +522,7 @@ describe("leaving while dictating", () => {
     const draft = loadMessageInputDraftV2("conv:7")
     expect(draft).toMatchObject({
       kind: "doc",
+      quotes: ["first quote", "second quote"],
       doc: {
         content: [
           {

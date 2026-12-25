@@ -198,6 +198,7 @@ import {
 } from "@/components/chat/composer/composer-quote-tiles"
 import { useComposerAttachments } from "@/components/chat/composer/use-composer-attachments"
 import { useComposerShortcuts } from "@/components/chat/composer/use-composer-shortcuts"
+import { LegacyDraftRecovery } from "@/components/chat/composer/legacy-draft-recovery"
 import { addToDraft } from "@/components/chat/composer/add-to-draft"
 import { VoiceBar, VoiceButton } from "@/components/chat/composer/voice"
 import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
@@ -2466,6 +2467,12 @@ export function MessageInput({
 
   // Clear the editor + quotes + attachments after a send / enqueue / save.
   const resetComposer = useCallback(() => {
+    // Clearing a quote-only draft leaves the editor document unchanged,
+    // so there is no editor update to retire its saved tiles. A queue edit
+    // shares this box but must leave the original draft alone.
+    if (!isEditingQueueItem && effectiveDraftStorageKey) {
+      clearMessageInputDraftV2(effectiveDraftStorageKey)
+    }
     editorRef.current?.clear()
     setComposerEmpty(true)
     updateQuotedItems([])
@@ -2473,7 +2480,13 @@ export function MessageInput({
     closeSlashMenu()
     historyIndexRef.current = null
     historyDraftRef.current = null
-  }, [updateQuotedItems, clearAttachments, closeSlashMenu])
+  }, [
+    updateQuotedItems,
+    clearAttachments,
+    closeSlashMenu,
+    isEditingQueueItem,
+    effectiveDraftStorageKey,
+  ])
 
   // The editor stays editable while `disabled` (the agent is busy) so the user
   // can keep typing, but a plain send is blocked — only enqueue / queue-edit
@@ -2592,9 +2605,6 @@ export function MessageInput({
     }
 
     onSend(draft, showModeSelector ? effectiveModeId : null)
-    if (effectiveDraftStorageKey) {
-      clearMessageInputDraftV2(effectiveDraftStorageKey)
-    }
     resetComposer()
   }, [
     tAttach,
@@ -2606,7 +2616,6 @@ export function MessageInput({
     onSend,
     effectiveModeId,
     showModeSelector,
-    effectiveDraftStorageKey,
     resetComposer,
   ])
   const handleSend = useCallback(() => {
@@ -3287,6 +3296,28 @@ export function MessageInput({
             >
               {showActiveFlow && (
                 <span aria-hidden="true" className="codeg-composer-flow-ring" />
+              )}
+              {effectiveComposerReady && effectiveDraftStorageKey && (
+                <LegacyDraftRecovery
+                  key={effectiveDraftStorageKey}
+                  draftKey={effectiveDraftStorageKey}
+                  editorRef={editorRef}
+                  available={
+                    !locked &&
+                    !isEditingQueueItem &&
+                    !firstSend &&
+                    !injectContent &&
+                    !hasSendableContent &&
+                    !voiceUp &&
+                    !intakePending
+                  }
+                  onRestore={(editor, quotes) => {
+                    updateQuotedItems(
+                      quotes.map((text) => ({ id: randomUUID(), text }))
+                    )
+                    setComposerEmpty(editor.isEmpty())
+                  }}
+                />
               )}
               {firstSend && (
                 <div className="flex items-center gap-2 px-3 pt-2 text-xs text-muted-foreground">

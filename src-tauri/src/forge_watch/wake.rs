@@ -12,7 +12,7 @@ use crate::acp::feedback::{FeedbackSubmitOutcome, MAX_FEEDBACK_CHARS};
 use crate::acp::manager::ConnectionManager;
 use crate::acp::prompt_admission::PromptSource;
 use crate::acp::types::{ConnectionStatus, PromptInputBlock, PromptSendOutcome};
-use crate::db::service::{agent_setting_service, conversation_service, folder_service};
+use crate::db::service::{agent_setting_service, folder_service};
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
 use crate::web::event_bridge::EventEmitter;
@@ -35,9 +35,13 @@ pub async fn deliver_wake_message(
     conversation_id: i32,
     message: String,
 ) -> WakeOutcome {
-    let target = match conversation_service::get_by_id(&db.conn, conversation_id).await {
-        Ok(row) => row,
-        Err(_) => return WakeOutcome::ConversationDeleted,
+    let target = match super::live_conversation(db, conversation_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return WakeOutcome::ConversationDeleted,
+        Err(e) => {
+            tracing::warn!("[forge_watch] could not look up session #{conversation_id}: {e}");
+            return WakeOutcome::Deferred;
+        }
     };
 
     let fence = manager.relocation_fence(&db.conn, target.id).await;
@@ -259,9 +263,36 @@ pub async fn deliver_wake_message(
 
 async fn is_agent_disabled(conn: &sea_orm::DatabaseConnection, agent_type: AgentType) -> bool {
     let Ok(rows) = agent_setting_service::list(conn).await else {
-        return false;
+        // Do not start an offline agent until its settings can be checked.
+        return true;
     };
     rows.into_iter().any(|row| {
         !row.enabled && serde_json::from_str::<AgentType>(&row.agent_type).ok() == Some(agent_type)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_a_successful_lookup_can_report_conversation_deleted() {
+        let manager = ConnectionManager::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = AppDatabase {
+            conn: sea_orm::Database::connect("sqlite::memory:").await.unwrap(),
+        };
+        let outcome = deliver_wake_message(
+            &db, &manager, &EventEmitter::Noop, dir.path(), 42, "wake".into(),
+        )
+        .await;
+        assert_eq!(outcome, WakeOutcome::Deferred);
+
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let outcome = deliver_wake_message(
+            &db, &manager, &EventEmitter::Noop, dir.path(), 42, "wake".into(),
+        )
+        .await;
+        assert_eq!(outcome, WakeOutcome::ConversationDeleted);
+    }
 }

@@ -1,7 +1,9 @@
 import type { JSONContent } from "@tiptap/core"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import {
+  legacyDraftKey,
+  recoverLegacyDraft,
   adoptLegacyNewConversationDraft,
   buildNewConversationDraftStorageKey,
   clearMessageInputDraftV2,
@@ -13,6 +15,19 @@ import {
   sweepOrphanDraftKeys,
 } from "./message-input-draft"
 
+const backend = vi.hoisted(() => ({
+  id: null as number | null,
+  url: "",
+  relay: false,
+}))
+vi.mock("@/lib/transport", () => ({
+  getActiveRemoteConnectionId: () => backend.id,
+  getServerBaseUrl: () => backend.url,
+}))
+vi.mock("@/lib/relay/embedded", () => ({
+  isRelayEmbedded: () => backend.relay,
+}))
+
 const DOC: JSONContent = {
   type: "doc",
   content: [{ type: "paragraph", content: [{ type: "text", text: "hello" }] }],
@@ -23,6 +38,79 @@ const V2 = (k: string) => `codeg:message-input-draft:v2:${k}`
 
 beforeEach(() => {
   localStorage.clear()
+})
+
+describe("draft ownership", () => {
+  beforeEach(() => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {})
+  })
+  afterEach(() => {
+    backend.id = null
+    backend.url = ""
+    backend.relay = false
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+  it("isolates caches, clears and the orphan sweep by backend and address", () => {
+    const key = "conv:73"
+    const tab = "draft:shared"
+    saveMessageInputDraftV2(key, DOC, ["local"])
+    saveMessageInputDraftV2(tab, DOC)
+    backend.id = 1
+    backend.url = "https://first.test"
+    expect(loadMessageInputDraftV2(key)).toBeNull()
+    saveMessageInputDraft(key, "first")
+    saveMessageInputDraftV2(tab, DOC)
+    sweepOrphanDraftKeys(() => new Set())
+    expect(loadMessageInputDraftV2(tab)).toBeNull()
+    backend.url = "https://second.test"
+    expect(loadMessageInputDraftV2(key)).toBeNull()
+    clearMessageInputDraftV2(key)
+    backend.url = "https://first.test"
+    expect(loadMessageInputDraftV2(key)).toMatchObject({ markdown: "first" })
+    backend.id = null
+    expect(loadMessageInputDraftV2(key)).toMatchObject({ quotes: ["local"] })
+    expect(loadMessageInputDraftV2(tab)).toMatchObject({ doc: DOC })
+    expect(localStorage.getItem(V2("local:" + tab))).not.toBeNull()
+  })
+  it("keeps the relay frame in memory without adopting or sweeping shared keys", () => {
+    backend.relay = true
+    const key = "draft:relay-only"
+    localStorage.setItem(V2(key), JSON.stringify({ doc: DOC }))
+    localStorage.setItem(V1("new"), JSON.stringify({ text: "private" }))
+    adoptLegacyNewConversationDraft(key)
+    expect(loadMessageInputDraftV2(key)).toBeNull()
+    expect(legacyDraftKey(key)).toBeNull()
+    saveMessageInputDraftV2(key, DOC, ["in memory"])
+    expect(loadMessageInputDraftV2(key)).toMatchObject({
+      quotes: ["in memory"],
+    })
+    clearMessageInputDraftV2(key)
+    sweepOrphanDraftKeys(() => new Set())
+    expect(localStorage.getItem(V2(key))).toEqual(JSON.stringify({ doc: DOC }))
+    expect(localStorage.length).toBe(2)
+  })
+  it("keeps old desktop keys when a copy fails or a local draft already exists", () => {
+    const key = "draft:older"
+    localStorage.setItem(V1("new"), JSON.stringify({ text: "prior" }))
+    adoptLegacyNewConversationDraft(key)
+    expect(loadMessageInputDraftV2(key)).toBeNull()
+    expect(legacyDraftKey(key)).toBe("new")
+    const fail = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementationOnce(() => {
+        throw new Error("quota")
+      })
+    expect(recoverLegacyDraft(key, "new")).toBeNull()
+    fail.mockRestore()
+    expect(localStorage.getItem(V1("new"))).not.toBeNull()
+    saveMessageInputDraftV2(key, DOC)
+    expect(recoverLegacyDraft(key, "new")).toBeNull()
+    clearMessageInputDraftV2(key)
+    expect(recoverLegacyDraft(key, "new")).toMatchObject({ markdown: "prior" })
+    expect(localStorage.getItem(V1("new"))).toBeNull()
+    expect(loadMessageInputDraftV2(key)).toMatchObject({ markdown: "prior" })
+  })
 })
 
 describe("message-input-draft v2", () => {

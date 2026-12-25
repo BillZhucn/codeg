@@ -13,7 +13,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
   checks: read
   pull-requests: read
 
@@ -35,7 +35,6 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       publish: ${{ steps.meta.outputs.publish }}
-      prerelease: ${{ steps.meta.outputs.prerelease }}
       skip_rust_checks: ${{ steps.rust_gate.outputs.skip }}
     steps:
       - uses: actions/checkout@v4
@@ -56,45 +55,21 @@ jobs:
       - id: meta
         name: Verify version metadata and resolve release target
         shell: bash
+        env:
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            DEFAULT_BRANCH="${{ github.event.repository.default_branch }}"
-            git fetch origin "${DEFAULT_BRANCH}"
-            TAG="${GITHUB_REF_NAME}"
-            TAG_COMMIT=$(git rev-list -n 1 "${TAG}")
-            if ! git merge-base --is-ancestor "${TAG_COMMIT}" "origin/${DEFAULT_BRANCH}"; then
-              echo "::error::Tag ${TAG} is not reachable from ${DEFAULT_BRANCH}"
-              exit 1
-            fi
-            node scripts/verify-fork-metadata.mjs --tag "${TAG}"
-            PUBLISH="true"
-          else
-            node scripts/verify-fork-metadata.mjs
-            TAG="v$(node -p "require('./package.json').version")"
-            if [[ "${{ inputs.publish_release }}" == "true" ]]; then
-              DEFAULT_BRANCH="${{ github.event.repository.default_branch }}"
-              git fetch origin "${DEFAULT_BRANCH}"
-              HEAD_COMMIT=$(git rev-parse HEAD)
-              if ! git merge-base --is-ancestor "${HEAD_COMMIT}" "origin/${DEFAULT_BRANCH}"; then
-                echo "::error::HEAD ${HEAD_COMMIT} is not reachable from ${DEFAULT_BRANCH}; refusing to publish release"
-                exit 1
-              fi
-              PUBLISH="true"
-            else
-              PUBLISH="false"
-            fi
-          fi
-          VERSION="${TAG#v}"
-          PRERELEASE="false"
-          if [[ "${TAG}" == *"-rc"* ]]; then
-            PRERELEASE="true"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          TAG="v$(node -p "require('./package.json').version")"
+          node scripts/verify-fork-metadata.mjs --tag "${TAG}"
+          node scripts/fork-release-target.mjs
 
+      - name: Extract release notes
+        shell: bash
+        env:
+          PUBLISH: ${{ steps.meta.outputs.publish }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
           mkdir -p .release-meta
           if [[ "${PUBLISH}" == "true" ]]; then
             node scripts/extract-fork-release-notes.mjs "${TAG}" --strict --out .release-meta/release-notes.md
@@ -108,6 +83,7 @@ jobs:
           node scripts/verify-disk-io-guardrails.mjs
           node --test scripts/verify-disk-io-guardrails.test.mjs
           node --test scripts/bump-fork-version.test.mjs
+          node --test scripts/fork-release-target.test.mjs
           node --test scripts/generate-fork-updater-manifest.test.mjs
 
       - id: rust_gate
@@ -458,9 +434,9 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  build-and-publish-windows:
+  build-windows:
     if: always() && github.repository != 'spacering-net/codeg' && needs.prepare-and-frontend.result == 'success' && (needs.check-rust.result == 'success' || needs.check-rust.result == 'skipped') && needs.build-speech.result == 'success'
-    name: Build & publish Windows x64 NSIS
+    name: Build Windows x64 NSIS
     needs: [prepare-and-frontend, check-rust, build-speech]
     runs-on: windows-latest
     timeout-minutes: 60
@@ -633,30 +609,45 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  publish:
+    name: Publish verified Windows release
+    if: >-
+      !cancelled() && needs.prepare-and-frontend.result == 'success' &&
+      needs.build-windows.result == 'success' && needs.prepare-and-frontend.outputs.publish == 'true' &&
+      (github.event_name == 'push' || inputs.publish_release == true)
+    needs: [prepare-and-frontend, build-windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: codeg-fork-windows-x64-nsis
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: codeg-fork-release-notes
+          path: .release-meta
       - name: Publish GitHub Release
-        if: needs.prepare-and-frontend.outputs.publish == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.prepare-and-frontend.outputs.tag }}
-          PRERELEASE: ${{ needs.prepare-and-frontend.outputs.prerelease }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          EXPECTED_TAG: ${{ needs.prepare-and-frontend.outputs.tag }}
         run: |
           set -euo pipefail
-          TITLE="codeg ${TAG} (Personal Fork)"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" \
-              --title "${TITLE}" \
-              --notes-file .release-meta/release-notes.md
-          elif [[ "${PRERELEASE}" == "true" ]]; then
-            gh release create "${TAG}" release-assets/* \
-              --title "${TITLE}" \
-              --notes-file .release-meta/release-notes.md \
-              --target "${GITHUB_SHA}" \
-              --prerelease
-          else
-            gh release create "${TAG}" release-assets/* \
-              --title "${TITLE}" \
-              --notes-file .release-meta/release-notes.md \
-              --target "${GITHUB_SHA}"
+          test -n "${EXPECTED_TAG}"
+          node scripts/fork-release-target.mjs
+          if gh release view "${EXPECTED_TAG}" >/dev/null 2>&1; then
+            echo "::error::Release ${EXPECTED_TAG} already exists. Refusing to replace published assets."
+            exit 1
           fi
+          gh release create "${EXPECTED_TAG}" release-assets/* \
+            --verify-tag --title "codeg ${EXPECTED_TAG} (Personal Fork)" \
+            --notes-file .release-meta/release-notes.md

@@ -2615,9 +2615,10 @@ pub async fn list_page_by_activity(
 /// Soft-deleted children are filtered out so a removed sub-session stays hidden
 /// in the parent's tool-call view too.
 /// The live (not deleted) conversations among `ids`, in no particular order;
-/// an id with no such row is left out. For the inbox only: `child_count` and
-/// `tag_ids` are left empty (no [`fill_summary_extras`]), so these summaries
-/// must not reach the sidebar.
+/// an id with no such row is left out. For the inbox and forge watches:
+/// `child_count` and `tag_ids` are left empty (no [`fill_summary_extras`]),
+/// so these summaries must not reach the sidebar.
+#[codeg_macros::boxed_async]
 pub async fn list_by_ids(
     conn: &DatabaseConnection,
     ids: &[i32],

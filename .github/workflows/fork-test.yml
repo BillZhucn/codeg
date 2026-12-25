@@ -82,6 +82,7 @@ jobs:
           node scripts/verify-disk-io-guardrails.mjs
           node --test scripts/verify-disk-io-guardrails.test.mjs
           node --test scripts/bump-fork-version.test.mjs
+          node --test scripts/fork-release-target.test.mjs
           node --test scripts/generate-fork-updater-manifest.test.mjs
           node --test scripts/with-fork-gh.test.mjs
           node --test scripts/fork-pr-workflow.test.mjs

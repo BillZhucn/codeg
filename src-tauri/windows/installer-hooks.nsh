@@ -70,10 +70,9 @@
 ; without asking. An install stopped later on, at some other file, leaves a
 ; moved file where it is; the next install deletes it and writes the new one.
 ;
-; The engine loads every backend library it finds beside it, so those of the
-; version before are deleted ahead of the install: one the new version no
-; longer has would be loaded along with its own. One still in use is moved
-; aside like a sidecar, under a name the engine does not load.
+; The engine loads every backend library it finds beside it. Keep the
+; previous directory apart until the new engine has been unpacked, so an
+; interrupted install can put the whole set back without mixing versions.
 ;
 ; codeg-cli.exe, the command-line client, is never stopped: a codeg-cli that
 ; runs is the user's own command, a review a CI job is waiting for, say. One
@@ -210,20 +209,90 @@
   ${EndIf}
 !macroend
 
-; The engine's libraries of the version before: deleted, or moved aside where
-; one is still in use (see above).
-!macro CODEG_CLEAR_SPEECH_LIBRARIES
-  System::Call 'kernel32::GetTickCount() i .R8'
-  FindFirst $R6 $R7 "$INSTDIR\codeg-speech\*.dll"
-  ${DoWhile} $R7 != ""
-    ClearErrors
-    Delete "$INSTDIR\codeg-speech\$R7"
-    ${If} ${Errors}
-      Rename "$INSTDIR\codeg-speech\$R7" "$INSTDIR\codeg-speech\$R7.$R8.old"
+; The Windows x64 engine and its libraries are a unit. Never reuse an
+; existing backup name or delete a backup left by a failed restore.
+Var CodegSpeechAside
+!macro CODEG_BACK_UP_SPEECH
+  ${If} ${FileExists} "$INSTDIR\codeg-speech\codeg-speech.exe"
+    System::Call 'kernel32::GetTickCount() i .R8'
+    StrCpy $R9 "$INSTDIR\codeg-speech.$R8.previous"
+    ${For} $R7 1 50
+      ClearErrors
+      Rename "$INSTDIR\codeg-speech" "$R9"
+      ${IfNot} ${Errors}
+        StrCpy $CodegSpeechAside "$R9"
+        ${ExitFor}
+      ${EndIf}
+      Sleep 100
+    ${Next}
+    ${If} $CodegSpeechAside == ""
+      Abort "Could not back up the installed speech engine."
     ${EndIf}
-    FindNext $R6 $R7
-  ${Loop}
-  FindClose $R6
+  ${EndIf}
+!macroend
+
+!macro CODEG_RESTORE_SPEECH
+  ${If} $CodegSpeechAside != ""
+    ; Keep partial files separate. A scanner can briefly lock either tree.
+    ${For} $R7 1 50
+      ${If} ${FileExists} "$INSTDIR\codeg-speech\*.*"
+        Rename "$INSTDIR\codeg-speech" "$CodegSpeechAside.partial"
+      ${EndIf}
+      ClearErrors
+      Rename "$CodegSpeechAside" "$INSTDIR\codeg-speech"
+      ${IfNot} ${Errors}
+        StrCpy $CodegSpeechAside ""
+        ${ExitFor}
+      ${EndIf}
+      Sleep 100
+    ${Next}
+    ${IfThen} $CodegSpeechAside != "" ${|} DetailPrint "Could not restore speech engine from $CodegSpeechAside" ${|}
+  ${EndIf}
+!macroend
+
+; A skipped write can leave an empty file. $R9 stays false after any miss.
+!macro CODEG_REQUIRE_SPEECH_FILE name
+  ClearErrors
+  FileOpen $R6 "$INSTDIR\codeg-speech\${name}" r
+  ${If} ${Errors}
+    StrCpy $R9 0
+  ${Else}
+    StrCpy $R8 0
+    FileSeek $R6 0 END $R8
+    FileClose $R6
+    ${IfThen} $R8 <= 0 ${|} StrCpy $R9 0 ${|}
+  ${EndIf}
+!macroend
+
+!macro CODEG_FINISH_SPEECH
+  ${If} $CodegSpeechAside != ""
+    StrCpy $R9 1
+    !insertmacro CODEG_REQUIRE_SPEECH_FILE "codeg-speech.exe"
+    !insertmacro CODEG_REQUIRE_SPEECH_FILE "transcribe.dll"
+    !insertmacro CODEG_REQUIRE_SPEECH_FILE "ggml.dll"
+    !insertmacro CODEG_REQUIRE_SPEECH_FILE "ggml-base.dll"
+    !insertmacro CODEG_REQUIRE_SPEECH_FILE "ggml-vulkan.dll"
+    FindFirst $R5 $R7 "$INSTDIR\codeg-speech\ggml-cpu*.dll"
+    ${If} $R7 == ""
+      StrCpy $R9 0
+    ${Else}
+      ${DoWhile} $R7 != ""
+        !insertmacro CODEG_REQUIRE_SPEECH_FILE "$R7"
+        FindNext $R5 $R7
+      ${Loop}
+    ${EndIf}
+    FindClose $R5
+    ClearErrors
+    ${If} $R9 = 1
+      Delete "$CodegSpeechAside\codeg-speech.exe"
+      Delete "$CodegSpeechAside\*.dll"
+      Delete "$CodegSpeechAside\NOTICE.md"
+      RMDir "$CodegSpeechAside"
+      StrCpy $CodegSpeechAside ""
+    ${Else}
+      !insertmacro CODEG_RESTORE_SPEECH
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 !macro CODEG_DELETE_ASIDE
@@ -366,6 +435,15 @@ Var CodegAppAside
 ; can use neither, hence $CodegApp.
 Function .onInstFailed
   !insertmacro CODEG_RESTORE_APP
+  !insertmacro CODEG_RESTORE_SPEECH
+FunctionEnd
+
+; Modern UI owns .onUserAbort. Its custom callback is invoked after the
+; cancellation was accepted. Both restore macros are safe to call twice.
+!define MUI_CUSTOMFUNCTION_ABORT CodegRestoreOnAbort
+Function CodegRestoreOnAbort
+  !insertmacro CODEG_RESTORE_APP
+  !insertmacro CODEG_RESTORE_SPEECH
 FunctionEnd
 
 !macro NSIS_HOOK_PREINSTALL
@@ -374,6 +452,11 @@ FunctionEnd
   ${EndIf}
   !insertmacro CODEG_STOP_SIDECARS
   !insertmacro CODEG_DELETE_ASIDE
+  ; Unlike the single-file sidecars, the engine has a restore hook even
+  ; when an interactive install is cancelled at the close-app prompt.
+  !if "${ARCH}" == "x64"
+    !insertmacro CODEG_BACK_UP_SPEECH
+  !endif
   ; Silent and passive installs close a running codeg without asking. An
   ; interactive one asks only if codeg runs, and codeg.exe's file is in use
   ; while it does.
@@ -387,9 +470,9 @@ FunctionEnd
     !insertmacro CODEG_MOVE_ASIDE_IF_IN_USE "codeg-mcp.exe"
     !insertmacro CODEG_MOVE_ASIDE_IF_IN_USE "codeg-computer-helper.exe"
     !insertmacro CODEG_MOVE_ASIDE_IF_IN_USE "codeg-cli.exe"
-    !insertmacro CODEG_MOVE_ASIDE_IF_IN_USE "codeg-speech.exe"
-    !insertmacro CODEG_MOVE_ASIDE_IF_IN_USE "codeg-speech\codeg-speech.exe"
-    !insertmacro CODEG_CLEAR_SPEECH_LIBRARIES
+    !if "${ARCH}" == "arm64"
+      !insertmacro CODEG_MOVE_ASIDE_IF_IN_USE "codeg-speech.exe"
+    !endif
   ${EndIf}
   ${If} $UpdateMode = 1
     !insertmacro CODEG_CLEAR_APP_FOR_CHECK
@@ -399,6 +482,9 @@ FunctionEnd
 !macro NSIS_HOOK_POSTINSTALL
   ; codeg.exe's own write can fail and be skipped.
   !insertmacro CODEG_RESTORE_APP
+  !if "${ARCH}" == "x64"
+    !insertmacro CODEG_FINISH_SPEECH
+  !endif
   CreateDirectory "$INSTDIR\bin"
   !insertmacro CODEG_MOVE_ASIDE_IF_IN_USE "bin\codeg-cli.exe"
   ClearErrors
