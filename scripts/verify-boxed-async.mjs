@@ -395,14 +395,27 @@ function consumeAnnotatedItemEnd(codeNoComments, startAfterAttr) {
 
 export function isWholeFileTestOnly(codeNoComments) {
   let i = 0
+  let braceDepth = 0
   while (i < codeNoComments.length) {
     const lit = consumeRustLiteral(codeNoComments, i)
     if (lit) {
       i = lit.end
       continue
     }
+    const ch = codeNoComments[i]
+    if (ch === "{") {
+      braceDepth += 1
+      i += 1
+      continue
+    }
+    if (ch === "}") {
+      if (braceDepth > 0) braceDepth -= 1
+      i += 1
+      continue
+    }
     if (
-      codeNoComments[i] === "#" &&
+      braceDepth === 0 &&
+      ch === "#" &&
       codeNoComments[i + 1] === "!" &&
       codeNoComments[i + 2] === "["
     ) {
@@ -417,20 +430,10 @@ export function isWholeFileTestOnly(codeNoComments) {
   return false
 }
 
-/**
- * Strip items guarded by `#[cfg(test)]`, `#[cfg(feature = "test-utils")]`,
- * `#[cfg(any(test, feature = "test-utils"))]`, or `#[cfg(all(test, ...))]`,
- * blanking the whole file when guarded by an equivalent inner `#![cfg(...)]`.
- * Must be called on comment-stripped source BEFORE `blankRustLiterals`.
- */
-export function stripTestOnlyItems(codeNoComments) {
-  if (isWholeFileTestOnly(codeNoComments)) {
-    return blankPreservingNewlines(codeNoComments)
-  }
-
-  const chunks = []
+function stripNestedInnerTestOnlyBlocks(codeNoComments) {
+  const ranges = []
+  const braceStack = []
   let i = 0
-  let copyStart = 0
 
   while (i < codeNoComments.length) {
     const lit = consumeRustLiteral(codeNoComments, i)
@@ -438,13 +441,89 @@ export function stripTestOnlyItems(codeNoComments) {
       i = lit.end
       continue
     }
-    if (codeNoComments[i] === "#" && codeNoComments[i + 1] === "[") {
-      const attrEnd = consumeBalanced(codeNoComments, i + 1, "[", "]")
-      const inner = codeNoComments.slice(i + 2, attrEnd - 1)
+    const ch = codeNoComments[i]
+    if (ch === "{") {
+      braceStack.push(i)
+      i += 1
+      continue
+    }
+    if (ch === "}") {
+      if (braceStack.length > 0) braceStack.pop()
+      i += 1
+      continue
+    }
+    if (
+      braceStack.length > 0 &&
+      ch === "#" &&
+      codeNoComments[i + 1] === "!" &&
+      codeNoComments[i + 2] === "["
+    ) {
+      const attrEnd = consumeBalanced(codeNoComments, i + 2, "[", "]")
+      const inner = codeNoComments.slice(i + 3, attrEnd - 1)
       if (isTestOnlyCfgExpr(inner)) {
-        if (i > copyStart) chunks.push(codeNoComments.slice(copyStart, i))
-        const itemEnd = consumeAnnotatedItemEnd(codeNoComments, attrEnd)
-        chunks.push(blankPreservingNewlines(codeNoComments.slice(i, itemEnd)))
+        const openIdx = braceStack.pop()
+        const blockEnd = consumeBalanced(codeNoComments, openIdx, "{", "}")
+        const blankStart = openIdx + 1
+        const blankEnd = Math.max(blankStart, blockEnd - 1)
+        ranges.push([blankStart, blankEnd])
+        i = blockEnd
+        continue
+      }
+      i = attrEnd
+      continue
+    }
+    i += 1
+  }
+
+  if (ranges.length === 0) return codeNoComments
+  const chunks = []
+  let pos = 0
+  for (const [start, end] of ranges) {
+    if (start > pos) chunks.push(codeNoComments.slice(pos, start))
+    if (end > start) {
+      chunks.push(blankPreservingNewlines(codeNoComments.slice(start, end)))
+    }
+    pos = end
+  }
+  if (pos < codeNoComments.length) {
+    chunks.push(codeNoComments.slice(pos))
+  }
+  return chunks.join("")
+}
+
+/**
+ * Strip items guarded by `#[cfg(test)]`, `#[cfg(feature = "test-utils")]`,
+ * `#[cfg(any(test, feature = "test-utils"))]`, or `#[cfg(all(test, ...))]`,
+ * blanking the whole file when guarded by a file-level `#![cfg(...)]` and
+ * blanking only the enclosing block when `#![cfg(...)]` appears inside an
+ * inline module. Must be called on comment-stripped source BEFORE
+ * `blankRustLiterals`.
+ */
+export function stripTestOnlyItems(codeNoComments) {
+  if (isWholeFileTestOnly(codeNoComments)) {
+    return blankPreservingNewlines(codeNoComments)
+  }
+
+  const withoutNestedInner = stripNestedInnerTestOnlyBlocks(codeNoComments)
+  const chunks = []
+  let i = 0
+  let copyStart = 0
+
+  while (i < withoutNestedInner.length) {
+    const lit = consumeRustLiteral(withoutNestedInner, i)
+    if (lit) {
+      i = lit.end
+      continue
+    }
+    if (withoutNestedInner[i] === "#" && withoutNestedInner[i + 1] === "[") {
+      const attrEnd = consumeBalanced(withoutNestedInner, i + 1, "[", "]")
+      const inner = withoutNestedInner.slice(i + 2, attrEnd - 1)
+      if (isTestOnlyCfgExpr(inner)) {
+        if (i > copyStart) chunks.push(withoutNestedInner.slice(copyStart, i))
+        const itemEnd = consumeAnnotatedItemEnd(withoutNestedInner, attrEnd)
+        chunks.push(
+          blankPreservingNewlines(withoutNestedInner.slice(i, itemEnd))
+        )
         i = itemEnd
         copyStart = itemEnd
         continue
@@ -455,8 +534,8 @@ export function stripTestOnlyItems(codeNoComments) {
     i += 1
   }
 
-  if (copyStart < codeNoComments.length) {
-    chunks.push(codeNoComments.slice(copyStart))
+  if (copyStart < withoutNestedInner.length) {
+    chunks.push(withoutNestedInner.slice(copyStart))
   }
   return chunks.join("")
 }
@@ -1446,40 +1525,149 @@ export function buildRootCallIndex(rootDir, readFile, relFiles = null) {
   }
 }
 
-function moduleReexportsSymbol(index, crate, modSegs, fnName, childModName) {
+function arraysEqual(a, b) {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+function isSuffixPath(relSegs, targetPath) {
+  if (relSegs.length === 0 || relSegs.length > targetPath.length) return false
+  const offset = targetPath.length - relSegs.length
+  for (let i = 0; i < relSegs.length; i += 1) {
+    if (targetPath[offset + i] !== relSegs[i]) return false
+  }
+  return true
+}
+
+function stripLeadingPathPrefixes(segs, crateIdent) {
+  let start = 0
+  while (start < segs.length) {
+    const s = segs[start]
+    if (
+      s === "crate" ||
+      s === "self" ||
+      s === "super" ||
+      s === "codeg_lib" ||
+      s === crateIdent
+    ) {
+      start += 1
+    } else {
+      break
+    }
+  }
+  return segs.slice(start)
+}
+
+function candidateFullModPath(candidate) {
+  return [...(candidate.modulePath ?? []), ...(candidate.modChain ?? [])]
+}
+
+function moduleReexportsSymbol(
+  index,
+  crate,
+  modSegs,
+  fnName,
+  targetSubPath,
+  visited = new Set()
+) {
+  const visitKey = `${crate}:${modSegs.join("::")}`
+  if (visited.has(visitKey)) return false
+  visited.add(visitKey)
+
+  const remaining = targetSubPath.slice(modSegs.length)
+  if (remaining.length === 0) return true
+
+  const crateIdent = crate.replace(/-/g, "_")
   const baseDir = path.posix.join("src-tauri/crates", crate, "src", ...modSegs)
   const candidates =
     modSegs.length === 0
       ? [`${baseDir}/lib.rs`]
       : [`${baseDir}/mod.rs`, `${baseDir}.rs`]
+
   for (const rel of candidates) {
-    if (index.reexportCache.has(rel)) {
-      const cached = index.reexportCache.get(rel)
-      if (cached.symbols.has(fnName) || cached.wildcards.has(childModName)) {
+    let cached = index.reexportCache.get(rel)
+    if (!cached) {
+      const raw = index.readFile(rel)
+      if (raw === null) continue
+      const code = blankRustLiterals(stripTestOnlyItems(stripRustComments(raw)))
+      const useInfo = {
+        importedSymbols: [],
+        moduleAliases: new Map(),
+        wildcardPaths: [],
+      }
+      const pubUseRe = /(?:^|[\s;{}])pub(?:\s*\([^)]*\))?\s+use\s+([\s\S]*?);/g
+      let m
+      while ((m = pubUseRe.exec(code)) !== null) {
+        parseUseTree(m[1], [], useInfo)
+      }
+      cached = {
+        importedSymbols: useInfo.importedSymbols,
+        wildcardPaths: useInfo.wildcardPaths,
+      }
+      index.reexportCache.set(rel, cached)
+    }
+
+    const nextMod = remaining[0]
+    for (const sym of cached.importedSymbols) {
+      if (sym.local !== fnName) continue
+      const pubSegs = sym.segments.slice(0, -1).filter(Boolean)
+      if (pubSegs.length === 0) continue
+      if (pubSegs[0].startsWith("codeg_") && pubSegs[0] !== crateIdent) {
+        continue
+      }
+      const pubRel = stripLeadingPathPrefixes(pubSegs, crateIdent)
+      if (
+        arraysEqual(pubRel, remaining) ||
+        arraysEqual(pubRel, targetSubPath)
+      ) {
         return true
       }
-      continue
+      if (
+        remaining.length > 1 &&
+        (arraysEqual(pubRel, [nextMod]) ||
+          arraysEqual(pubRel, [...modSegs, nextMod])) &&
+        moduleReexportsSymbol(
+          index,
+          crate,
+          [...modSegs, nextMod],
+          fnName,
+          targetSubPath,
+          visited
+        )
+      ) {
+        return true
+      }
     }
-    const raw = index.readFile(rel)
-    if (raw === null) continue
-    const code = blankRustLiterals(stripTestOnlyItems(stripRustComments(raw)))
-    const useInfo = {
-      importedSymbols: [],
-      moduleAliases: new Map(),
-      wildcardPaths: [],
-    }
-    const pubUseRe = /(?:^|[\s;{}])pub(?:\s*\([^)]*\))?\s+use\s+([\s\S]*?);/g
-    let m
-    while ((m = pubUseRe.exec(code)) !== null) {
-      parseUseTree(m[1], [], useInfo)
-    }
-    const symbols = new Set(useInfo.importedSymbols.map((s) => s.local))
-    const wildcards = new Set(
-      useInfo.wildcardPaths.map((segs) => segs[segs.length - 1]).filter(Boolean)
-    )
-    index.reexportCache.set(rel, { symbols, wildcards })
-    if (symbols.has(fnName) || wildcards.has(childModName)) {
-      return true
+
+    for (const wildSegs of cached.wildcardPaths) {
+      const segs = wildSegs.filter(Boolean)
+      if (segs.length === 0) continue
+      if (segs[0].startsWith("codeg_") && segs[0] !== crateIdent) continue
+      const wildRel = stripLeadingPathPrefixes(segs, crateIdent)
+      if (
+        arraysEqual(wildRel, remaining) ||
+        arraysEqual(wildRel, targetSubPath)
+      ) {
+        return true
+      }
+      if (
+        remaining.length > 1 &&
+        (arraysEqual(wildRel, [nextMod]) ||
+          arraysEqual(wildRel, [...modSegs, nextMod])) &&
+        moduleReexportsSymbol(
+          index,
+          crate,
+          [...modSegs, nextMod],
+          fnName,
+          targetSubPath,
+          visited
+        )
+      ) {
+        return true
+      }
     }
   }
   return false
@@ -1513,45 +1701,98 @@ function rootLibReexportsCandidate(index, candidate) {
   for (const sym of cached.importedSymbols) {
     if (
       sym.local === candidate.name &&
-      pathMatchesCandidate(index, candidate, sym.segments, true)
+      pathMatchesCandidate(index, candidate, sym.segments, true, false)
     ) {
       return true
     }
   }
   return cached.wildcardPaths.some((segs) =>
-    pathMatchesCandidate(index, candidate, segs, false)
+    pathMatchesCandidate(index, candidate, segs, false, false)
   )
 }
 
-function pathMatchesCandidate(index, candidate, segments, isExactSymbol) {
-  const segs = isExactSymbol ? segments.slice(0, -1) : segments
-  if (segs.includes("web") || segs.includes("handlers")) {
+function pathMatchesCandidate(
+  index,
+  candidate,
+  segments,
+  isExactSymbol,
+  allowRootLib = true
+) {
+  const segs = (isExactSymbol ? segments.slice(0, -1) : segments).filter(
+    Boolean
+  )
+  if (segs.length === 0 || segs.includes("web") || segs.includes("handlers")) {
     return false
   }
   if (
-    segs.includes(candidate.moduleName) ||
-    segs.includes(candidate.crateIdent)
+    segs[0].startsWith("codeg_") &&
+    segs[0] !== candidate.crateIdent &&
+    segs[0] !== "codeg_lib"
+  ) {
+    return false
+  }
+
+  const relSegs = stripLeadingPathPrefixes(segs, candidate.crateIdent)
+  const fullModPath = candidateFullModPath(candidate)
+  const targetMod = segs[segs.length - 1]
+
+  // Case 1: direct crate-root import `codeg_core::foo`
+  if (relSegs.length === 0 && targetMod === candidate.crateIdent) {
+    if (fullModPath.length === 0) return true
+    return moduleReexportsSymbol(
+      index,
+      candidate.crate,
+      [],
+      candidate.name,
+      fullModPath
+    )
+  }
+
+  // Case 2: root crate `lib.rs` re-export `crate::foo` / `codeg_lib::foo`
+  if (
+    relSegs.length === 0 &&
+    (targetMod === "crate" || targetMod === "codeg_lib")
+  ) {
+    return allowRootLib ? rootLibReexportsCandidate(index, candidate) : false
+  }
+
+  // Case 3: direct defining module match
+  if (
+    fullModPath.length > 0 &&
+    targetMod === fullModPath[fullModPath.length - 1] &&
+    isSuffixPath(relSegs, fullModPath)
   ) {
     return true
   }
-  for (let i = 0; i < candidate.ancestorMods.length; i += 1) {
-    const mod = candidate.ancestorMods[i]
-    if (segs.includes(mod)) {
-      const subPath = candidate.ancestorMods.slice(0, i + 1)
+
+  // Case 4: verified ancestor module re-export
+  for (let i = 0; i < fullModPath.length - 1; i += 1) {
+    if (targetMod === fullModPath[i]) {
+      const ancPath = fullModPath.slice(0, i + 1)
       if (
+        isSuffixPath(relSegs, ancPath) &&
         moduleReexportsSymbol(
           index,
           candidate.crate,
-          subPath,
+          ancPath,
           candidate.name,
-          candidate.moduleName
+          fullModPath
         )
       ) {
         return true
       }
     }
   }
+
   return false
+}
+
+function expandQualifiedSegments(file, segments) {
+  const first = segments[0]
+  const entries = file.importedByLocal.get(first)
+  if (!entries || entries.length === 0) return [segments]
+  const rest = segments.slice(1)
+  return entries.map((e) => [...e.segments, ...rest])
 }
 
 /**
@@ -1568,8 +1809,7 @@ export function findRootCallSites(candidate, index) {
       if (cmd.name !== candidate.name) continue
       if (
         cmd.segments.length === 1 ||
-        cmd.segments.includes(candidate.moduleName) ||
-        cmd.segments.includes(candidate.crateIdent)
+        pathMatchesCandidate(index, candidate, cmd.segments, true)
       ) {
         hits.push(`src-tauri/src/invoke_handler.rs (${cmd.fullPath})`)
       }
@@ -1580,27 +1820,12 @@ export function findRootCallSites(candidate, index) {
     if (candidate.kind === "fn") {
       for (const q of file.qualifiedCalls) {
         if (q.name !== candidate.name) continue
-        if (q.segments.includes("handlers")) continue
-        const resolvedQual = file.moduleAliases.get(q.qual) ?? q.qual
-        const directMatch =
-          resolvedQual === candidate.moduleName ||
-          resolvedQual === candidate.crateIdent
-        let reexportMatch = false
-        if (!directMatch) {
-          const idx = candidate.ancestorMods.indexOf(resolvedQual)
-          if (idx !== -1) {
-            reexportMatch = moduleReexportsSymbol(
-              index,
-              candidate.crate,
-              candidate.ancestorMods.slice(0, idx + 1),
-              candidate.name,
-              candidate.moduleName
-            )
-          } else if (resolvedQual === "crate") {
-            reexportMatch = rootLibReexportsCandidate(index, candidate)
-          }
-        }
-        if (directMatch || reexportMatch) {
+        const expanded = expandQualifiedSegments(file, q.segments)
+        if (
+          expanded.some((segs) =>
+            pathMatchesCandidate(index, candidate, segs, true)
+          )
+        ) {
           hits.push(`${file.relPath} (${q.fullPath})`)
           break
         }
@@ -1631,8 +1856,12 @@ export function findRootCallSites(candidate, index) {
     } else if (candidate.kind === "assoc_fn") {
       for (const q of file.qualifiedCalls) {
         if (q.name !== candidate.name) continue
-        const resolvedQual = file.moduleAliases.get(q.qual) ?? q.qual
-        if (resolvedQual === candidate.ownerType) {
+        const matchesOwner =
+          q.qual === candidate.ownerType ||
+          file.importedByLocal
+            .get(q.qual)
+            ?.some((e) => e.orig === candidate.ownerType)
+        if (matchesOwner) {
           hits.push(`${file.relPath} (${q.fullPath})`)
           break
         }
