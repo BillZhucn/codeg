@@ -21,6 +21,7 @@ import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useAuxPanelContext } from "@/contexts/aux-panel-context"
+import { useAuxTabRefresh } from "@/contexts/aux-panel-refresh-context"
 import { useTabStore } from "@/contexts/tab-context"
 import { useTerminalContext } from "@/contexts/terminal-context"
 import { useAuxTabActive } from "@/hooks/use-aux-tab-active"
@@ -1573,6 +1574,15 @@ export function FileTreeTab() {
     },
     [folder?.path, workspaceState]
   )
+
+  useAuxTabRefresh("file_tree", () => {
+    if (!folder?.path || folderStale) return
+    if (workspaceState.degraded) {
+      void workspaceState.restart()
+      return
+    }
+    void fetchTree()
+  })
 
   // While hidden, the envelope subscription is detached so FS changes inside
   // lazy-loaded directories beyond snapshot depth cannot invalidate our cache.

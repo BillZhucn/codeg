@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/input-group"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Skeleton } from "@/components/ui/skeleton"
+import { useAuxTabRefresh } from "@/contexts/aux-panel-refresh-context"
 import { useTasksView } from "@/contexts/tasks-view-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useActiveProjectFolderId } from "@/hooks/use-active-project-folder"
@@ -86,7 +87,7 @@ const SECTION_TONE: Record<BoardColumnId, string> = {
 export function TasksAuxTab() {
   const t = useTranslations("Tasks")
   const tAux = useTranslations("Folder.auxPanel")
-  const { tasks, loading, refreshTasks, addTask } = useTasksView()
+  const { tasks, loading, refetch, refreshTasks, addTask } = useTasksView()
   const projectFolderId = useActiveProjectFolderId()
   const allFolders = useAppWorkspaceStore((s) => s.allFolders)
   const { setRoute } = useWorkbenchRoute()
@@ -127,6 +128,12 @@ export function TasksAuxTab() {
     const id = window.setInterval(() => setNow(Date.now()), 60_000)
     return () => window.clearInterval(id)
   }, [active])
+
+  useAuxTabRefresh("tasks", () => {
+    if (projectFolderId == null) return
+    setNow(Date.now())
+    void refetch?.()
+  })
 
   const projectTasks = useMemo(
     () =>

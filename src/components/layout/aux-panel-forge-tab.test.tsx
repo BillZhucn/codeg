@@ -10,6 +10,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
 import type { ForgePageEmbed } from "@/components/forge/forge-page"
+import {
+  AuxPanelRefreshProvider,
+  createAuxTabRefreshBus,
+} from "@/contexts/aux-panel-refresh-context"
 
 const scene = vi.hoisted(() => ({
   active: true,
@@ -131,5 +135,38 @@ describe("ForgeAuxTab", () => {
     expect(
       screen.getByText(enMessages.Folder.auxPanel.noFolderTitle)
     ).toBeInTheDocument()
+  })
+
+  it("forwards matching aux-tab refresh events to the embedded page", () => {
+    const bus = createAuxTabRefreshBus()
+    const reload = vi.fn()
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <AuxPanelRefreshProvider bus={bus}>
+          <ForgeAuxTab auxTab="pull_requests" forgeTab="prs" />
+        </AuxPanelRefreshProvider>
+      </NextIntlClientProvider>
+    )
+    const registerRefresh = last().registerRefresh
+    expect(typeof registerRefresh).toBe("function")
+    act(() => {
+      registerRefresh?.(reload)
+    })
+
+    act(() => {
+      bus.emit("issues")
+    })
+    expect(reload).not.toHaveBeenCalled()
+
+    act(() => {
+      bus.emit("pull_requests")
+    })
+    expect(reload).toHaveBeenCalledTimes(1)
+
+    act(() => {
+      registerRefresh?.(null)
+      bus.emit("pull_requests")
+    })
+    expect(reload).toHaveBeenCalledTimes(1)
   })
 })

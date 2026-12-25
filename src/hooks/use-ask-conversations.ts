@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import {
   listAskConversations,
   listCheckConversations,
@@ -123,22 +123,29 @@ export function useDelegatedConversations(
  *  {@link useAskConversations}). */
 export function useLinkedConversations(
   parentId: number | null,
-  kind: LinkedConversationKind
+  kind: LinkedConversationKind,
+  refreshNonce?: number
 ): readonly DbConversationSummary[] | null {
   const [loaded, setLoaded] = useState<LoadedAsks | null>(null)
+  const loadRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
-    if (parentId == null) return
+    if (parentId == null) {
+      loadRef.current = null
+      return
+    }
     let disposed = false
+    let reqSeq = 0
     // Events that land before the fetch answers are replayed onto it: the
     // fetch may have read the table before an ask created meanwhile.
     let early: ConversationChange[] | null = []
 
     const load = () => {
+      const seq = ++reqSeq
       early = early ?? []
       listOf(kind, parentId)
         .then((fetched) => {
-          if (disposed) return
+          if (disposed || seq !== reqSeq) return
           let rows: readonly DbConversationSummary[] = fetched
           for (const change of early ?? []) {
             rows = applyAskConversationChange(rows, parentId, change, kind)
@@ -152,7 +159,7 @@ export function useLinkedConversations(
           setLoaded({ parentId, kind, rows })
         })
         .catch((error: unknown) => {
-          if (disposed) return
+          if (disposed || seq !== reqSeq) return
           console.error(`[${kind}-conversations] list failed:`, error)
           early = null
           setLoaded((prev) =>
@@ -162,6 +169,7 @@ export function useLinkedConversations(
           )
         })
     }
+    loadRef.current = load
 
     let unlisten: (() => void) | undefined
     void (async () => {
@@ -207,10 +215,18 @@ export function useLinkedConversations(
 
     return () => {
       disposed = true
+      loadRef.current = null
       unlisten?.()
       offReconnect?.()
     }
   }, [parentId, kind])
+
+  const prevRefreshNonceRef = useRef(refreshNonce)
+  useEffect(() => {
+    if (refreshNonce === prevRefreshNonceRef.current) return
+    prevRefreshNonceRef.current = refreshNonce
+    loadRef.current?.()
+  }, [refreshNonce])
 
   if (
     parentId == null ||

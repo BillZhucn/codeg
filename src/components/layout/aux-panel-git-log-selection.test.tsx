@@ -10,6 +10,10 @@ import { NextIntlClientProvider } from "next-intl"
 import { useEffect, type ReactNode } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import {
+  AuxPanelRefreshProvider,
+  createAuxTabRefreshBus,
+} from "@/contexts/aux-panel-refresh-context"
 import { GitLogTab } from "./aux-panel-git-log-tab"
 import enMessages from "@/i18n/messages/en.json"
 import type { GitBranchList, GitLogEntry } from "@/lib/types"
@@ -29,6 +33,7 @@ const state = vi.hoisted(() => ({
   heldDeferredFolder: null as TestFolder | null,
   gitLog: vi.fn(async () => ({ entries: [] as GitLogEntry[] })),
   gitNewBranch: vi.fn(async () => {}),
+  gitListAllBranches: vi.fn(),
   deferBranches: false,
   pendingBranches: [] as PendingBranchList[],
   listeners: new Map<string, (payload: { folder_id: number }) => void>(),
@@ -80,8 +85,9 @@ vi.mock("@/lib/api", async (importOriginal) => ({
   gitNewBranch: state.gitNewBranch,
   getGitBranch: async (path: string) =>
     path === "/worktrees/a" ? "mainA" : "mainB",
-  gitListAllBranches: (path: string) =>
-    state.deferBranches
+  gitListAllBranches: (path: string) => {
+    state.gitListAllBranches(path)
+    return state.deferBranches
       ? new Promise<GitBranchList>((resolve, reject) => {
           state.pendingBranches.push({ path, resolve, reject })
         })
@@ -90,7 +96,8 @@ vi.mock("@/lib/api", async (importOriginal) => ({
           remote: [],
           worktree_branches: [],
           main_worktree_branch: null,
-        }),
+        })
+  },
   gitCurrentUser: async () => null,
 }))
 
@@ -174,6 +181,7 @@ describe("Commits tab branch query", () => {
     state.gitLog.mockReset()
     state.gitLog.mockResolvedValue({ entries: [] })
     state.gitNewBranch.mockClear()
+    state.gitListAllBranches.mockClear()
     state.deferBranches = false
     state.pendingBranches = []
     state.listeners.clear()
@@ -430,6 +438,30 @@ describe("Commits tab branch query", () => {
       true,
       false
     )
+  })
+
+  it("refreshes commits and branches on aux-tab refresh", async () => {
+    state.gitLog.mockResolvedValue({ entries: [COMMIT] })
+    const bus = createAuxTabRefreshBus()
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <AuxPanelRefreshProvider bus={bus}>
+          <GitLogTab />
+        </AuxPanelRefreshProvider>
+      </NextIntlClientProvider>
+    )
+    await screen.findByText(COMMIT.message)
+    await screen.findByText("mainA")
+    const logCalls = state.gitLog.mock.calls.length
+    const branchCalls = state.gitListAllBranches.mock.calls.length
+
+    act(() => {
+      bus.emit("git_log")
+    })
+    await waitFor(() =>
+      expect(state.gitLog).toHaveBeenCalledTimes(logCalls + 1)
+    )
+    expect(state.gitListAllBranches).toHaveBeenCalledTimes(branchCalls + 1)
   })
 })
 

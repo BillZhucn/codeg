@@ -19,6 +19,10 @@ import type {
 import type { MessageNavEntry } from "@/components/message/conversation-message-nav"
 import { SessionViewerHostContext } from "@/components/message/session-viewer-host-context"
 import {
+  AuxPanelRefreshProvider,
+  createAuxTabRefreshBus,
+} from "@/contexts/aux-panel-refresh-context"
+import {
   publishTranscriptInsights,
   retractTranscriptInsights,
   useTranscriptInsightsStore,
@@ -74,9 +78,9 @@ const {
   mockUseSwarmBoard,
   mockUseTeamworkBoard,
 } = vi.hoisted(() => ({
-  mockAsks: vi.fn<(parentId: number | null, kind: string) => unknown>(
-    () => null
-  ),
+  mockAsks: vi.fn<
+    (parentId: number | null, kind: string, refreshNonce?: number) => unknown
+  >(() => null),
   mockDetach: vi.fn(),
   mockDetachDelegate: vi.fn(),
   mockOpenConversationSummary: vi.fn(async () => {}),
@@ -118,8 +122,11 @@ vi.mock("@/hooks/use-antigravity-teamwork-board", () => ({
   useAntigravityTeamworkBoard: (opts: unknown) => mockUseTeamworkBoard(opts),
 }))
 vi.mock("@/hooks/use-ask-conversations", () => ({
-  useLinkedConversations: (parentId: number | null, kind: string) =>
-    mockAsks(parentId, kind),
+  useLinkedConversations: (
+    parentId: number | null,
+    kind: string,
+    refreshNonce?: number
+  ) => mockAsks(parentId, kind, refreshNonce),
 }))
 vi.mock("@/hooks/use-open-conversation-tab", () => ({
   useOpenConversationTab: () => ({
@@ -1368,6 +1375,52 @@ describe("SessionDetailsInsights", () => {
         teamworkSessionId: SESSION,
         live: true,
       })
+    })
+
+    it("refreshes swarm, teamwork, and linked conversations on aux-tab refresh", () => {
+      const refreshSwarm = vi.fn(async () => {})
+      const refreshTeamwork = vi.fn(async () => {})
+      mockUseSwarmBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: refreshSwarm,
+      })
+      mockUseTeamworkBoard.mockReturnValue({
+        board: null,
+        loading: false,
+        refreshing: false,
+        error: null,
+        refresh: refreshTeamwork,
+      })
+      const bus = createAuxTabRefreshBus()
+      render(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <AuxPanelRefreshProvider bus={bus}>
+            <SessionDetailsInsights
+              conversationId={CONVERSATION}
+              dbConversationId={267}
+              agentType="antigravity"
+              externalId={SESSION}
+              active
+            />
+          </AuxPanelRefreshProvider>
+        </NextIntlClientProvider>
+      )
+      expect(mockAsks).toHaveBeenCalledWith(267, "delegate", 0)
+      expect(mockAsks).toHaveBeenCalledWith(267, "ask", 0)
+      expect(mockAsks).toHaveBeenCalledWith(267, "check", 0)
+
+      mockAsks.mockClear()
+      act(() => {
+        bus.emit("session_details")
+      })
+      expect(refreshSwarm).toHaveBeenCalledTimes(1)
+      expect(refreshTeamwork).toHaveBeenCalledTimes(1)
+      expect(mockAsks).toHaveBeenCalledWith(267, "delegate", 1)
+      expect(mockAsks).toHaveBeenCalledWith(267, "ask", 1)
+      expect(mockAsks).toHaveBeenCalledWith(267, "check", 1)
     })
   })
 })

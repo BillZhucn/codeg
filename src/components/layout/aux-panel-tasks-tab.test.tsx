@@ -25,6 +25,7 @@ const scene = vi.hoisted(() => ({
 const view = {
   tasks: [] as WorkTask[],
   loading: false,
+  refetch: vi.fn(async () => {}),
   refreshTasks: vi.fn(),
   addTask: vi.fn(),
   viewMode: "board" as "board" | "list",
@@ -120,6 +121,10 @@ vi.mock("@/components/shared/folder-select", () => ({
 }))
 
 import { TasksPage } from "@/components/tasks/tasks-page"
+import {
+  AuxPanelRefreshProvider,
+  createAuxTabRefreshBus,
+} from "@/contexts/aux-panel-refresh-context"
 import { TasksAuxTab } from "./aux-panel-tasks-tab"
 
 function task(overrides: Partial<WorkTask>): WorkTask {
@@ -458,5 +463,21 @@ describe("shared task time filter", () => {
     })
     expect(screen.queryByText("Expiring task")).not.toBeInTheDocument()
     expect(screen.getByText(enMessages.Tasks.listEmpty)).toBeInTheDocument()
+  })
+
+  it("refetches tasks on aux-tab refresh", () => {
+    view.refetch.mockClear()
+    const bus = createAuxTabRefreshBus()
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <AuxPanelRefreshProvider bus={bus}>
+          <TasksAuxTab />
+        </AuxPanelRefreshProvider>
+      </NextIntlClientProvider>
+    )
+    act(() => {
+      bus.emit("tasks")
+    })
+    expect(view.refetch).toHaveBeenCalledTimes(1)
   })
 })

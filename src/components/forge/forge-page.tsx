@@ -698,6 +698,8 @@ export interface ForgePageEmbed {
   active: boolean
   /** Opens the full repository panel on this folder and tab. */
   onOpenFullPage: () => void
+  /** Registers an imperative reload trigger (used when re-clicking the active aux tab). */
+  registerRefresh?: (fn: (() => void) | null) => void
 }
 
 export function ForgePage({
@@ -743,6 +745,7 @@ export function ForgePage({
 
   const [remote, setRemote] = useState<ForgeRemote | null>(null)
   const [remoteLoading, setRemoteLoading] = useState(false)
+  const [remoteReloadNonce, setRemoteReloadNonce] = useState(0)
   /** Bumped when the backend reports it had this host's forge wrong. It is a
    *  dependency of the remote lookup, so bumping it re-derives `provider` —
    *  which is what makes the correction visible in the tab wording too, not
@@ -942,7 +945,7 @@ export function ForgePage({
     return () => {
       cancelled = true
     }
-  }, [effectiveFolderId, forgeCorrection])
+  }, [effectiveFolderId, forgeCorrection, remoteReloadNonce])
 
   /**
    * The remote only when codeg can actually read it.
@@ -1305,6 +1308,29 @@ export function ForgePage({
     // eslint-disable-next-line react-hooks/set-state-in-effect -- list fetch; fetchPage flips the loading flag before awaiting
     if (readable != null && !paused) void fetchPage()
   }, [readable, fetchPage, paused])
+
+  const embedRefreshRef = useRef<() => void>(() => {})
+  useEffect(() => {
+    embedRefreshRef.current = () => {
+      if (readable != null) {
+        if (!listBusyRef.current && !loading) {
+          void fetchPage()
+        }
+      } else if (
+        remote == null &&
+        !remoteLoading &&
+        effectiveFolderId != null
+      ) {
+        setRemoteReloadNonce((n) => n + 1)
+      }
+    }
+  }, [readable, remote, remoteLoading, effectiveFolderId, loading, fetchPage])
+  const registerEmbedRefresh = embed?.registerRefresh
+  useEffect(() => {
+    if (!registerEmbedRefresh) return
+    registerEmbedRefresh(() => embedRefreshRef.current())
+    return () => registerEmbedRefresh(null)
+  }, [registerEmbedRefresh])
 
   // Read through a ref so the probe below can consult the numbers it writes
   // without depending on them — a dependency there would re-arm the effect

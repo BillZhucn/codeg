@@ -58,6 +58,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useActiveFolder } from "@/contexts/active-folder-context"
+import { useAuxTabRefresh } from "@/contexts/aux-panel-refresh-context"
 import { useTabStore } from "@/contexts/tab-context"
 import { useWorkspaceActions } from "@/contexts/workspace-context"
 import { useAuxTabActive, useAuxTabShown } from "@/hooks/use-aux-tab-active"
@@ -656,6 +657,15 @@ export function GitChangesTab() {
     void workspaceState.requestResync("git_action:tab_shown", {
       ifStarted: true,
     })
+  })
+
+  useAuxTabRefresh("changes", () => {
+    if (!folder?.path || folderStale) return
+    if (workspaceState.degraded) {
+      void workspaceState.restart()
+      return
+    }
+    void workspaceState.requestResync("git_action:manual_refresh")
   })
 
   const trackedChanges = useMemo(

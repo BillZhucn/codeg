@@ -5,6 +5,10 @@ import { toast } from "sonner"
 import { describe, expect, it, vi } from "vitest"
 
 import {
+  AuxPanelRefreshProvider,
+  createAuxTabRefreshBus,
+} from "@/contexts/aux-panel-refresh-context"
+import {
   capChangeTreeToBudget,
   type ChangeTreeNode,
   countVisibleChangeRows,
@@ -138,6 +142,9 @@ const store = vi.hoisted(() => ({
     additions: number
     deletions: number
   }[],
+  degraded: false,
+  requestResync: vi.fn(async () => {}),
+  restart: vi.fn(async () => {}),
 }))
 
 const gitCommitMock = vi.hoisted(() =>
@@ -162,10 +169,10 @@ vi.mock("@/hooks/use-workspace-state-store", () => ({
     tree: [],
     git: store.git,
     error: null,
-    degraded: false,
+    degraded: store.degraded,
     isGitRepo: true,
-    requestResync: async () => {},
-    restart: async () => {},
+    requestResync: store.requestResync,
+    restart: store.restart,
     subscribeEnvelopes: () => () => {},
   }),
 }))
@@ -951,5 +958,43 @@ describe("GitChangesTab selector narrowing", () => {
     expect(onRender).toHaveBeenCalledTimes(afterFileSwitchCount)
 
     tabStoreRef.setState?.({ tabs: [], activeTabId: null })
+  })
+})
+
+describe("GitChangesTab aux-tab refresh", () => {
+  it("requests manual resync when healthy and restarts when degraded", () => {
+    store.requestResync.mockClear()
+    store.restart.mockClear()
+    store.degraded = false
+    const bus = createAuxTabRefreshBus()
+    const { rerender } = render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <AuxPanelRefreshProvider bus={bus}>
+          <GitChangesTab />
+        </AuxPanelRefreshProvider>
+      </NextIntlClientProvider>
+    )
+
+    act(() => {
+      bus.emit("changes")
+    })
+    expect(store.requestResync).toHaveBeenCalledWith(
+      "git_action:manual_refresh"
+    )
+    expect(store.restart).not.toHaveBeenCalled()
+
+    store.degraded = true
+    rerender(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <AuxPanelRefreshProvider bus={bus}>
+          <GitChangesTab />
+        </AuxPanelRefreshProvider>
+      </NextIntlClientProvider>
+    )
+    act(() => {
+      bus.emit("changes")
+    })
+    expect(store.restart).toHaveBeenCalledTimes(1)
+    store.degraded = false
   })
 })

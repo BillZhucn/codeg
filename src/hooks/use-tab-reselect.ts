@@ -10,8 +10,8 @@ import {
 
 /**
  * Turns a click on a Radix tab that was ALREADY selected into `onReselect` —
- * the aux panel closes itself on one, the way an editor's activity bar hides
- * its side bar when the open view's icon is clicked again.
+ * the aux panel uses this to refresh the currently shown tab when its icon is
+ * clicked again.
  *
  * Radix gives no signal for it: Tabs never calls `onValueChange` for the value
  * it already holds. Nor can the click itself tell, because a trigger activates
@@ -23,9 +23,7 @@ import {
  * over for scrolling ends in pointercancel.
  *
  * Pointer clicks only. A click the keyboard synthesizes (`detail` 0: Enter or
- * Space on a focused tab) still just keeps the tab selected, as tabs do —
- * closing the panel from there would drop focus to the page along with the
- * rail it sat on. The panel's toggle and shortcut close it from the keyboard.
+ * Space on a focused tab) still just keeps the tab selected, as tabs do.
  */
 export function useTabReselect(selected: boolean, onReselect: () => void) {
   const armedRef = useRef(false)

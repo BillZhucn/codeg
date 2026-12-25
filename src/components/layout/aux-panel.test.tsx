@@ -65,16 +65,42 @@ vi.mock("motion/react", async () => {
 })
 
 // The tab bodies are whole subsystems of their own; only which one shows
-// matters here.
-vi.mock("./aux-panel-session-details-tab", () => ({
-  SessionDetailsTab: () => <div data-testid="body-session_details" />,
+// matters here, plus a refresh spy to observe reselect emissions.
+const refreshed = vi.hoisted(() => ({
+  session_details: vi.fn(),
+  file_tree: vi.fn(),
+  changes: vi.fn(),
 }))
-vi.mock("./aux-panel-file-tree-tab", () => ({
-  FileTreeTab: () => <div data-testid="body-file_tree" />,
-}))
-vi.mock("./aux-panel-git-changes-tab", () => ({
-  GitChangesTab: () => <div data-testid="body-changes" />,
-}))
+vi.mock("./aux-panel-session-details-tab", async () => {
+  const { useAuxTabRefresh } =
+    await import("@/contexts/aux-panel-refresh-context")
+  return {
+    SessionDetailsTab: () => {
+      useAuxTabRefresh("session_details", refreshed.session_details)
+      return <div data-testid="body-session_details" />
+    },
+  }
+})
+vi.mock("./aux-panel-file-tree-tab", async () => {
+  const { useAuxTabRefresh } =
+    await import("@/contexts/aux-panel-refresh-context")
+  return {
+    FileTreeTab: () => {
+      useAuxTabRefresh("file_tree", refreshed.file_tree)
+      return <div data-testid="body-file_tree" />
+    },
+  }
+})
+vi.mock("./aux-panel-git-changes-tab", async () => {
+  const { useAuxTabRefresh } =
+    await import("@/contexts/aux-panel-refresh-context")
+  return {
+    GitChangesTab: () => {
+      useAuxTabRefresh("changes", refreshed.changes)
+      return <div data-testid="body-changes" />
+    },
+  }
+})
 vi.mock("./aux-panel-git-log-tab", () => ({
   GitLogTab: () => <div data-testid="body-git_log" />,
 }))
@@ -96,7 +122,7 @@ vi.mock("./aux-panel-forge-tab", () => ({
 // An extension's panel is the panel host's business: which one the tab asks
 // for, and where, is what matters here.
 vi.mock("@/components/extensions/panel-host", async () => {
-  const { useLayoutEffect } = await import("react")
+  const { useLayoutEffect, useState } = await import("react")
   const { useExtensionPanelShown } =
     await import("@/components/extensions/panel-context")
   return {
@@ -110,6 +136,7 @@ vi.mock("@/components/extensions/panel-host", async () => {
       context: PanelContext | null
     }) {
       const shown = useExtensionPanelShown()
+      const [mountId] = useState(() => ++given.hostMounts)
       // What a declarative panel takes at `/codeg/context`: each new place
       // while it is on screen.
       useLayoutEffect(() => {
@@ -125,6 +152,7 @@ vi.mock("@/components/extensions/panel-host", async () => {
           data-placement={placement}
           data-panel-key={panelKey}
           data-shown={String(shown)}
+          data-mount-id={String(mountId)}
         />
       )
     },
@@ -136,6 +164,7 @@ const given = vi.hoisted(() => ({
     folderId?: string | null
     conversationId?: string | null
   }[],
+  hostMounts: 0,
 }))
 
 const scene = vi.hoisted(() => ({
@@ -364,6 +393,10 @@ describe("AuxPanel", () => {
     motion.onReorder = null
     motion.dragStart.clear()
     motion.dragEnd.clear()
+    refreshed.session_details.mockClear()
+    refreshed.file_tree.mockClear()
+    refreshed.changes.mockClear()
+    given.hostMounts = 0
   })
 
   it("renders nothing while closed", () => {
@@ -447,21 +480,25 @@ describe("AuxPanel", () => {
     )
   })
 
-  it("hides the panel when the tab already showing is clicked again", async () => {
+  it("refreshes the active tab when clicked again instead of closing the panel", async () => {
     const user = userEvent.setup()
-    const { container } = renderPanel()
+    renderPanel()
 
     // A first click only switches. Radix selects on the mousedown, so by the
     // time this click lands the tab is selected — it must not count as the
     // second one.
     await user.click(screen.getByRole("tab", { name: "Files" }))
     expect(shownTitle()).toHaveTextContent("Files")
+    expect(refreshed.file_tree).not.toHaveBeenCalled()
 
     await user.click(screen.getByRole("tab", { name: "Files" }))
-    expect(container).toBeEmptyDOMElement()
+    expect(rail()).toBeVisible()
+    expect(shownTitle()).toHaveTextContent("Files")
+    expect(refreshed.file_tree).toHaveBeenCalledTimes(1)
+    expect(refreshed.session_details).not.toHaveBeenCalled()
   })
 
-  it("keeps the panel when a press on the tab showing turns into a drag", async () => {
+  it("does not refresh when a press on the tab showing turns into a drag", async () => {
     const user = userEvent.setup()
     renderPanel()
     const details = screen.getByRole("tab", { name: "Session Details" })
@@ -473,6 +510,7 @@ describe("AuxPanel", () => {
 
     expect(rail()).toBeVisible()
     expect(details).toHaveAttribute("aria-selected", "true")
+    expect(refreshed.session_details).not.toHaveBeenCalled()
   })
 
   it("leaves Enter and Space on the tab showing to the tabs", async () => {
@@ -493,6 +531,7 @@ describe("AuxPanel", () => {
 
     expect(rail()).toBeVisible()
     expect(details).toHaveAttribute("aria-selected", "true")
+    expect(refreshed.session_details).not.toHaveBeenCalled()
   })
 
   it("follows the stored order, and a reorder made in another window", () => {
@@ -801,7 +840,7 @@ describe("AuxPanel", () => {
     ).toEqual(REVERSED_NAMES)
   })
 
-  it("closes the drawer when the tab already showing is tapped again", async () => {
+  it("refreshes the active tab when tapped again in the drawer instead of closing", async () => {
     scene.mobile = true
     const user = userEvent.setup()
     const { container } = renderPanel()
@@ -811,10 +850,51 @@ describe("AuxPanel", () => {
       "aria-selected",
       "true"
     )
-    expect(container).not.toBeEmptyDOMElement()
+    expect(refreshed.changes).not.toHaveBeenCalled()
 
     await user.click(screen.getByRole("tab", { name: "Changes" }))
-    expect(container).toBeEmptyDOMElement()
+    expect(container).not.toBeEmptyDOMElement()
+    expect(screen.getByRole("tab", { name: "Changes" })).toHaveAttribute(
+      "aria-selected",
+      "true"
+    )
+    expect(refreshed.changes).toHaveBeenCalledTimes(1)
+  })
+
+  it("keeps the drawer open when extraTab is tapped again and invokes optional onReselect", async () => {
+    scene.mobile = true
+    const user = userEvent.setup()
+    const onExtraReselect = vi.fn()
+    function Host({ onReselect }: { onReselect?: () => void }) {
+      const [selected, setSelected] = useState(false)
+      return (
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <AuxPanel
+            extraTab={{
+              key: "extra",
+              label: "Terminal",
+              icon: <span />,
+              content: <div data-testid="extra-body" />,
+              selected,
+              onSelectedChange: setSelected,
+              onReselect,
+            }}
+            renderHeader={(title) => <h3>{title}</h3>}
+          />
+        </NextIntlClientProvider>
+      )
+    }
+    const { rerender } = render(<Host onReselect={onExtraReselect} />)
+    await user.click(screen.getByRole("tab", { name: "Terminal" }))
+    expect(onExtraReselect).not.toHaveBeenCalled()
+
+    await user.click(screen.getByRole("tab", { name: "Terminal" }))
+    expect(screen.getByTestId("extra-body")).toBeVisible()
+    expect(onExtraReselect).toHaveBeenCalledTimes(1)
+
+    rerender(<Host />)
+    await user.click(screen.getByRole("tab", { name: "Terminal" }))
+    expect(screen.getByTestId("extra-body")).toBeVisible()
   })
 
   it("adds a host's own tab at the end of the mobile row, and titles the header with the tab shown", async () => {
@@ -1093,6 +1173,25 @@ describe("AuxPanel", () => {
       expect(shownTitle()).toHaveTextContent("Session Details")
       // The stored order still holds its place.
       expect(storedOrder()).toContain(BOARD)
+    })
+
+    it("remounts an extension tab's panel host when clicked again", async () => {
+      const user = userEvent.setup()
+      contribute(true)
+      renderPanel()
+      const trigger = screen.getByRole("tab", { name: "Jira board" })
+      await user.click(trigger)
+      const firstMountId = screen
+        .getByTestId(`body-${BOARD}`)
+        .getAttribute("data-mount-id")
+      expect(firstMountId).toBe("1")
+
+      await user.click(trigger)
+      expect(rail()).toBeVisible()
+      expect(shownTitle()).toHaveTextContent("Jira board")
+      expect(
+        screen.getByTestId(`body-${BOARD}`).getAttribute("data-mount-id")
+      ).toBe("2")
     })
 
     it("shows no extension tab while extensions are off", () => {

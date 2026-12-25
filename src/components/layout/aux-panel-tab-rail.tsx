@@ -81,7 +81,7 @@ interface AuxPanelTabRailProps {
    *  extension's packaged image. */
   iconOf: (tab: AuxTabKey, className: string) => ReactNode
   labelOf: (tab: AuxTabKey) => string
-  /** The tab the panel shows: the one whose click closes it. */
+  /** The tab the panel shows: the one whose click refreshes it. */
   activeTab: AuxTabKey
   /** Tabs listed but not usable yet, each with the reason its hover shows. */
   disabledTabs?: ReadonlyMap<AuxTabKey, string>
@@ -119,7 +119,7 @@ function saveShownOrder(shown: AuxTabOrder): void {
  * tabs move freely under the pointer and the preference — which other windows
  * are listening to — is written once, on release.
  *
- * Clicking the tab that is already selected hides the panel (see
+ * Clicking the tab that is already selected refreshes it (see
  * `useTabReselect`); a drag that starts on it does not.
  *
  * Extension tabs move like the built-in ones. The stored order also holds
@@ -317,7 +317,7 @@ function AuxTabRailItem({
       whileDrag={WHILE_DRAG}
       onDragStart={() => {
         // Grabbing the selected tab to move it is not a click on it: the
-        // release must leave the panel open.
+        // release must not trigger a refresh.
         reselect.cancel()
         if (!guardHeldRef.current) {
           guardHeldRef.current = true

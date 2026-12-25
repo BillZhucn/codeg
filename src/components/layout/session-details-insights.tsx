@@ -92,6 +92,7 @@ import type {
   PlanEntryInfo,
 } from "@/lib/types"
 import { cn } from "@/lib/utils"
+import { useAuxTabRefresh } from "@/contexts/aux-panel-refresh-context"
 import { useOptionalWorkspaceActions } from "@/contexts/workspace-context"
 import { SESSION_DETAILS_GUTTER } from "./session-details-layout"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
@@ -241,6 +242,17 @@ export function SessionDetailsInsights({
     return ids
   }, [swarmBoard, teamworkBoard, transcriptTeamworkSentinels, swarmSessionId])
 
+  const [linkedRefreshNonce, setLinkedRefreshNonce] = useState(0)
+  useAuxTabRefresh("session_details", () => {
+    if (swarmSessionId != null) {
+      void refreshSwarm()
+      void refreshTeamwork()
+    }
+    if (dbConversationId != null) {
+      setLinkedRefreshNonce((n) => n + 1)
+    }
+  })
+
   return (
     // The sections are the tab's own children, spaced like the rest of it.
     <SessionViewerHost conversationId={conversationId}>
@@ -268,15 +280,18 @@ export function SessionDetailsInsights({
       <LinkedConversationsSection
         kind="delegate"
         parentConversationId={dbConversationId}
+        refreshNonce={linkedRefreshNonce}
       />
       <LinkedConversationsSection
         kind="ask"
         parentConversationId={dbConversationId}
         askTarget={askTarget}
+        refreshNonce={linkedRefreshNonce}
       />
       <LinkedConversationsSection
         kind="check"
         parentConversationId={dbConversationId}
+        refreshNonce={linkedRefreshNonce}
       />
       <MessageNavSection conversationId={conversationId} active={active} />
     </SessionViewerHost>
@@ -1123,16 +1138,18 @@ function LinkedConversationsSection({
   kind,
   parentConversationId,
   askTarget = null,
+  refreshNonce,
 }: {
   kind: LinkedConversationKind
   parentConversationId: number | null
   askTarget?: SessionDetailsAskTarget | null
+  refreshNonce?: number
 }) {
   const section = LINKED_SECTION[kind]
   // The words of converting, and its dialog's, are the asks' for all three.
   const t = useTranslations("Folder.askConversations")
   const tSection = useTranslations(section.namespace)
-  const asks = useLinkedConversations(parentConversationId, kind)
+  const asks = useLinkedConversations(parentConversationId, kind, refreshNonce)
   const [open, setOpen] = useSessionDetailsSectionOpen(section.pref)
   const openExisting = useAskConversationDrawerStore((s) => s.openExisting)
   const openId = useAskConversationDrawerStore(

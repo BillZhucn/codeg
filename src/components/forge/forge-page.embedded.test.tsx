@@ -383,4 +383,55 @@ describe("ForgePage embedded in the aux panel", () => {
     ).not.toBeInTheDocument()
     expect(forgeListIssues).not.toHaveBeenCalled()
   })
+
+  it("reloads via registered refresh callback and skips overlapping requests", async () => {
+    let registered: (() => void) | null = null
+    const registerRefresh = (fn: (() => void) | null) => {
+      registered = fn
+    }
+    render(<Host embed={embedOf({ registerRefresh })} />)
+    await screen.findByText("Login times out")
+    expect(registered).not.toBeNull()
+    const before = sentQueries().length
+
+    let resolveReload: (value: ForgeIssueList) => void = () => {}
+    vi.mocked(forgeListIssues).mockImplementationOnce(
+      () => new Promise((resolve) => (resolveReload = resolve))
+    )
+
+    act(() => {
+      registered?.()
+    })
+    act(() => {
+      registered?.()
+    })
+    expect(sentQueries().length).toBe(before + 1)
+
+    await act(async () => {
+      resolveReload(listOf([issue(42, "Login times out")]))
+    })
+    await waitFor(() =>
+      expect(screen.getByText("Login times out")).toBeVisible()
+    )
+  })
+
+  it("re-probes forge remote when refresh runs after initial remote was null", async () => {
+    let registered: (() => void) | null = null
+    const registerRefresh = (fn: (() => void) | null) => {
+      registered = fn
+    }
+    vi.mocked(folderForgeRemote).mockResolvedValueOnce(null)
+    render(<Host embed={embedOf({ registerRefresh })} />)
+    expect(await screen.findByText("No forge remote")).toBeInTheDocument()
+    expect(folderForgeRemote).toHaveBeenCalledTimes(1)
+    expect(forgeListIssues).not.toHaveBeenCalled()
+
+    vi.mocked(folderForgeRemote).mockResolvedValueOnce(REMOTE)
+    act(() => {
+      registered?.()
+    })
+    expect(await screen.findByText("Login times out")).toBeInTheDocument()
+    expect(folderForgeRemote).toHaveBeenCalledTimes(2)
+    expect(forgeListIssues).toHaveBeenCalledTimes(1)
+  })
 })
