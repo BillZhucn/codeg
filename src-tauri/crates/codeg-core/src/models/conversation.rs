@@ -195,6 +195,10 @@ pub struct DbConversationDetail {
     /// the parser detail on the DB-backed fetch path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_watermark: Option<u64>,
+    /// See [`ConversationDetail::synthetic_timestamp_turn_ids`] — threaded
+    /// through from the parser detail on the DB-backed fetch path.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub synthetic_timestamp_turn_ids: Vec<String>,
     /// Id of the persisted user turn the live-correlation pass identified as the
     /// in-flight prompt (only present while a turn is running on this
     /// conversation's connection; `None` otherwise). The frontend uses it to

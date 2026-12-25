@@ -1455,6 +1455,7 @@ fn parse_detail(path: &Path, conversation_id: &str) -> Result<ConversationDetail
         turns,
         session_stats,
         transcript_watermark: Some(transcript_watermark),
+        synthetic_timestamp_turn_ids: Vec::new(),
     })
 }
 
