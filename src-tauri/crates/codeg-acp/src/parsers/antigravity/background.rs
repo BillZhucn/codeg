@@ -967,6 +967,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_transport_error_retry_raises_a_deduplicated_retry_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let writer = db(&tmp.path().join("session.db"));
+        let watch = Watch {
+            reader: Arc::new(Mutex::new(Reader::new(
+                tmp.path().into(),
+                None,
+                "session".into(),
+            ))),
+        };
+        let state = Arc::new(RwLock::new(SessionState::new(
+            "connection".into(),
+            AgentType::Antigravity,
+            None,
+            "main".into(),
+            None,
+        )));
+        let mut events = state.read().await.event_stream().subscribe();
+
+        put(
+            &writer,
+            0,
+            Step {
+                status: STEP_STATUS_ERROR,
+                error_message: Some(ErrorMessageStep {
+                    error: Some(ErrorDetails {
+                        short_error: "API error (attempt 2): transport error (Unavailable, HTTP \
+                                      503): No capacity available for model \
+                                      gemini-pro-orchestrator-neon on the server: UNAVAILABLE \
+                                      (code 503): No capacity available for model \
+                                      gemini-pro-orchestrator-neon on the server"
+                            .into(),
+                        ..Default::default()
+                    }),
+                    should_show_user: false,
+                    effect: ERROR_EFFECT_RETRY_TRANSIENT,
+                }),
+                ..Step::default()
+            },
+        );
+
+        assert!(watch.refresh(&state, &EventEmitter::Noop, true).await);
+        let mut emitted = Vec::new();
+        while let Ok(envelope) = events.try_recv() {
+            if let AcpEvent::TurnRetrying {
+                message,
+                error_status,
+                attempt,
+                ..
+            } = envelope.payload
+            {
+                emitted.push((message, error_status, attempt));
+            }
+        }
+        assert_eq!(
+            emitted,
+            vec![(
+                "No capacity available for model gemini-pro-orchestrator-neon on the server".into(),
+                Some(503),
+                Some(2),
+            )]
+        );
+
+        assert!(watch.refresh(&state, &EventEmitter::Noop, true).await);
+        let mut second = Vec::new();
+        while let Ok(envelope) = events.try_recv() {
+            if matches!(envelope.payload, AcpEvent::TurnRetrying { .. }) {
+                second.push(envelope.payload);
+            }
+        }
+        assert!(second.is_empty(), "told once");
+    }
+
+    #[tokio::test]
     async fn an_unreadable_store_preserves_pending_work_and_releases_a_text_only_turn() {
         let tmp = tempfile::tempdir().unwrap();
         let watch = Watch {

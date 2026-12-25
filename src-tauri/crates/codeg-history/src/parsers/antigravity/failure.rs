@@ -96,97 +96,6 @@ impl TransientFailure {
 const NOT_FOUND_MARKER: &str = "NOT_FOUND (code 404)";
 const UNKNOWN_MODEL_KEY_MARKER: &str = "unknown model key MODEL_PLACEHOLDER_";
 
-pub const TRANSIENT_RETRY_MESSAGE_CAP: usize = 240;
-
-/// A transient upstream API retry notice extracted from a non-user-facing
-/// `error_message` step (`effect == ERROR_EFFECT_RETRY_TRANSIENT`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransientRetryNotice {
-    pub message: String,
-    pub error_status: Option<i64>,
-    pub attempt: Option<u32>,
-}
-
-/// Extract a concise, single-line retry notice from Go `agy`'s
-/// `ERROR_EFFECT_RETRY_TRANSIENT` `short_error` string.
-pub fn parse_transient_retry_error(raw: &str) -> Option<TransientRetryNotice> {
-    static ATTEMPT_RE: OnceLock<Regex> = OnceLock::new();
-    static STATUS_RE: OnceLock<Regex> = OnceLock::new();
-    static TRANSPORT_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
-    static TRANSPORT_CODE_TAIL_RE: OnceLock<Regex> = OnceLock::new();
-
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-
-    let attempt_re =
-        ATTEMPT_RE.get_or_init(|| Regex::new(r"^\s*API error \(attempt (\d+)\):\s*").unwrap());
-    let (attempt, body) = match attempt_re.captures(raw) {
-        Some(caps) => (
-            caps[1].parse::<u32>().ok().filter(|&n| n >= 1),
-            &raw[caps.get(0)?.end()..],
-        ),
-        None => (None, raw),
-    };
-
-    let status_re = STATUS_RE.get_or_init(|| {
-        Regex::new(r"(?:\bHTTP\s+(\d{3})\b|\(code\s+(\d{3})\)|\bError\s+(\d{3}),)").unwrap()
-    });
-    let error_status = status_re.captures(body).and_then(|caps| {
-        (1..=3)
-            .filter_map(|i| caps.get(i))
-            .find_map(|m| m.as_str().parse::<i64>().ok())
-            .filter(|code| (400..=599).contains(code))
-    });
-
-    let no_details = strip_details(body);
-    let trimmed = no_details.trim();
-    let extracted = if let Some(caps) = api_error_re().captures(trimmed) {
-        caps.name("message")
-            .map(|m| m.as_str().trim())
-            .filter(|msg| !msg.is_empty())
-            .unwrap_or(trimmed)
-    } else if trimmed.starts_with("transport error (") {
-        let tail_re = TRANSPORT_CODE_TAIL_RE
-            .get_or_init(|| Regex::new(r"(?s):\s*([A-Z_]+ \(code \d{3}\): .+)$").unwrap());
-        let prefix_re = TRANSPORT_PREFIX_RE
-            .get_or_init(|| Regex::new(r"(?s)^transport error \([^)]*\):\s*").unwrap());
-        if let Some(caps) = tail_re.captures(trimmed) {
-            caps.get(1).map_or(trimmed, |m| m.as_str().trim())
-        } else {
-            let stripped = prefix_re.replace(trimmed, "");
-            if stripped.trim().is_empty() {
-                trimmed
-            } else {
-                // Borrow/own consistently below.
-                return build_retry_notice(stripped.trim(), error_status, attempt);
-            }
-        }
-    } else {
-        trimmed
-    };
-
-    build_retry_notice(extracted, error_status, attempt)
-}
-
-fn build_retry_notice(
-    extracted: &str,
-    error_status: Option<i64>,
-    attempt: Option<u32>,
-) -> Option<TransientRetryNotice> {
-    let collapsed = extracted.split_whitespace().collect::<Vec<_>>().join(" ");
-    let message = crate::parsers::truncate_str(&collapsed, TRANSIENT_RETRY_MESSAGE_CAP);
-    if message.is_empty() && error_status.is_none() {
-        return None;
-    }
-    Some(TransientRetryNotice {
-        message,
-        error_status,
-        attempt,
-    })
-}
-
 /// Whether a streamed Antigravity reply `chunk` matches a turn failure
 /// account (`failure_text` or its underlying `raw_text`), including Go
 /// `agy acp`'s `⚠ <raw>` framing.
@@ -270,6 +179,9 @@ pub fn transient_failure(raw: &str) -> Option<TransientFailure> {
     }
 }
 
+/// Maximum length of the single-line message shown on the retry banner.
+const MODEL_CALL_RETRY_TEXT_CAP: usize = 240;
+
 /// A model call that failed and that agy makes again on its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelCallRetry {
@@ -280,26 +192,132 @@ pub struct ModelCallRetry {
     pub text: String,
 }
 
-/// Read `API error (attempt 2): Error 503, Message: …, Status: …, Details: […]`.
-/// A call that got no answer has the transport's error there instead.
-pub(super) fn model_call_retry(raw: &str) -> ModelCallRetry {
-    static ATTEMPT: OnceLock<Regex> = OnceLock::new();
-    let attempt = ATTEMPT
-        .get_or_init(|| Regex::new(r"^API error \(attempt (\d+)\):\s*").unwrap())
-        .captures(raw);
-    let error = attempt.as_ref().map_or(raw, |caps| &raw[caps[0].len()..]);
-    let api_error = api_error_re().captures(error);
-    ModelCallRetry {
-        attempt: attempt.as_ref().and_then(|caps| caps[1].parse().ok()),
-        http_status: api_error.as_ref().and_then(|caps| caps["code"].parse().ok()),
-        text: super::truncate_str(
-            api_error
-                .as_ref()
-                .map_or(error, |caps| &caps["message"])
-                .trim(),
-            super::TOOL_OUTPUT_CAP,
-        ),
+/// Read `API error (attempt 2): Error 503, Message: …, Status: …, Details: […]`
+/// as well as Go `agy`'s `transport error (Unavailable, HTTP 503): <msg>:
+/// UNAVAILABLE (code 503): <msg>` wrapper, deduplicating repeated RPC tails,
+/// extracting HTTP status codes (400..=599), stripping `Details: [...]`,
+/// collapsing whitespace, and capping length at [`MODEL_CALL_RETRY_TEXT_CAP`].
+pub(super) fn model_call_retry(raw: &str) -> Option<ModelCallRetry> {
+    static ATTEMPT_RE: OnceLock<Regex> = OnceLock::new();
+    static STATUS_RE: OnceLock<Regex> = OnceLock::new();
+
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
     }
+
+    let attempt_re =
+        ATTEMPT_RE.get_or_init(|| Regex::new(r"^\s*API error \(attempt (\d+)\):\s*").unwrap());
+    let (attempt, body) = match attempt_re.captures(raw) {
+        Some(caps) => (
+            caps.get(1)
+                .and_then(|m| m.as_str().parse::<u32>().ok())
+                .filter(|&n| n >= 1),
+            caps.get(0).map_or(raw, |m| &raw[m.end()..]),
+        ),
+        None => (None, raw),
+    };
+
+    let no_details = strip_details(body);
+    let trimmed = no_details.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let api_error = api_error_re().captures(trimmed);
+    let status_re = STATUS_RE.get_or_init(|| {
+        Regex::new(r"(?:\bHTTP\s+(\d{3})\b|\(code\s+(\d{3})\)|\bError\s+(\d{3}),)").unwrap()
+    });
+    let http_status = api_error
+        .as_ref()
+        .and_then(|caps| caps["code"].parse::<u16>().ok())
+        .filter(|code| (400..=599).contains(code))
+        .or_else(|| {
+            status_re.captures_iter(trimmed).find_map(|caps| {
+                (1..=3)
+                    .filter_map(|i| caps.get(i))
+                    .find_map(|m| m.as_str().parse::<u16>().ok())
+                    .filter(|code| (400..=599).contains(code))
+            })
+        });
+
+    let extracted = if let Some(msg) = api_error
+        .as_ref()
+        .and_then(|caps| caps.name("message"))
+        .map(|m| m.as_str().trim())
+        .filter(|msg| !msg.is_empty())
+    {
+        msg
+    } else if trimmed.starts_with("transport error (") {
+        extract_transport_retry_text(trimmed)
+    } else {
+        trimmed
+    };
+
+    let collapsed = extracted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = crate::parsers::truncate_str(&collapsed, MODEL_CALL_RETRY_TEXT_CAP);
+    if text.is_empty() && http_status.is_none() {
+        return None;
+    }
+    Some(ModelCallRetry {
+        attempt,
+        http_status,
+        text,
+    })
+}
+
+fn extract_transport_retry_text(trimmed: &str) -> &str {
+    static TRANSPORT_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    static LEADING_RPC_RE: OnceLock<Regex> = OnceLock::new();
+    static TRAILING_RPC_RE: OnceLock<Regex> = OnceLock::new();
+
+    let prefix_re = TRANSPORT_PREFIX_RE
+        .get_or_init(|| Regex::new(r"(?s)^transport error \([^)]*\):\s*").unwrap());
+    let after_prefix = match prefix_re.find(trimmed) {
+        Some(m) => trimmed[m.end()..].trim(),
+        None => return trimmed,
+    };
+    if after_prefix.is_empty() {
+        return trimmed;
+    }
+
+    let leading_re = LEADING_RPC_RE
+        .get_or_init(|| Regex::new(r"(?s)^([A-Z_]+)\s*\(code\s+\d+\):\s*(.*)$").unwrap());
+    if let Some(caps) = leading_re.captures(after_prefix) {
+        let detail = caps.get(2).map_or("", |m| m.as_str().trim());
+        if !detail.is_empty() {
+            return detail;
+        }
+        let status = caps.get(1).map_or("", |m| m.as_str().trim());
+        return if !status.is_empty() {
+            status
+        } else {
+            after_prefix
+        };
+    }
+
+    let trailing_re = TRAILING_RPC_RE
+        .get_or_init(|| Regex::new(r"(?s):\s*([A-Z_]+)\s*\(code\s+\d+\):\s*(.*)$").unwrap());
+    if let Some(caps) = trailing_re.captures(after_prefix) {
+        let detail = caps.get(2).map_or("", |m| m.as_str().trim());
+        if !detail.is_empty() {
+            return detail;
+        }
+        let head = caps
+            .get(0)
+            .map_or("", |m| after_prefix[..m.start()].trim());
+        if !head.is_empty() {
+            return head;
+        }
+        let status = caps.get(1).map_or("", |m| m.as_str().trim());
+        return if !status.is_empty() {
+            status
+        } else {
+            after_prefix
+        };
+    }
+
+    after_prefix
 }
 
 // ---------------------------------------------------------------------------
@@ -836,32 +854,126 @@ mod tests {
     }
 
     #[test]
-    fn transient_retry_error_parses_503_transport_attempt_without_duplication() {
-        let raw = "API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available for model gemini-flash-worker-agy on the server: UNAVAILABLE (code 503): No capacity available for model gemini-flash-worker-agy on the server";
-        let notice = parse_transient_retry_error(raw).expect("503 retry notice");
-        assert_eq!(notice.attempt, Some(1));
-        assert_eq!(notice.error_status, Some(503));
+    fn model_call_retry_deduplicates_transport_error_variants() {
+        let duplicated = "API error (attempt 2): transport error (Unavailable, HTTP 503): No capacity available for model gemini-pro-orchestrator-neon on the server: UNAVAILABLE (code 503): No capacity available for model gemini-pro-orchestrator-neon on the server";
         assert_eq!(
-            notice.message,
-            "UNAVAILABLE (code 503): No capacity available for model gemini-flash-worker-agy on the server"
+            model_call_retry(duplicated),
+            Some(ModelCallRetry {
+                attempt: Some(2),
+                http_status: Some(503),
+                text: "No capacity available for model gemini-pro-orchestrator-neon on the server"
+                    .into(),
+            })
+        );
+
+        let single_prefix = "API error (attempt 2): transport error (Unavailable, HTTP 503): No capacity available for model gemini-flash-worker-agy";
+        assert_eq!(
+            model_call_retry(single_prefix),
+            Some(ModelCallRetry {
+                attempt: Some(2),
+                http_status: Some(503),
+                text: "No capacity available for model gemini-flash-worker-agy".into(),
+            })
+        );
+
+        let leading_rpc = "API error (attempt 1): transport error (Unavailable, HTTP 503): UNAVAILABLE (code 503): No capacity available";
+        assert_eq!(
+            model_call_retry(leading_rpc),
+            Some(ModelCallRetry {
+                attempt: Some(1),
+                http_status: Some(503),
+                text: "No capacity available".into(),
+            })
+        );
+
+        let grpc_tail = "API error (attempt 1): transport error (Unavailable, HTTP 503): Backend overloaded: UNAVAILABLE (code 14): Backend overloaded";
+        assert_eq!(
+            model_call_retry(grpc_tail),
+            Some(ModelCallRetry {
+                attempt: Some(1),
+                http_status: Some(503),
+                text: "Backend overloaded".into(),
+            })
+        );
+
+        let empty_detail = "API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available: UNAVAILABLE (code 503): ";
+        assert_eq!(
+            model_call_retry(empty_detail),
+            Some(ModelCallRetry {
+                attempt: Some(1),
+                http_status: Some(503),
+                text: "No capacity available".into(),
+            })
+        );
+
+        let empty_head_and_detail = "API error (attempt 1): transport error (Unavailable, HTTP 503): UNAVAILABLE (code 503): ";
+        assert_eq!(
+            model_call_retry(empty_head_and_detail),
+            Some(ModelCallRetry {
+                attempt: Some(1),
+                http_status: Some(503),
+                text: "UNAVAILABLE".into(),
+            })
+        );
+
+        let non_http = "API error (attempt 2): transport error (DeadlineExceeded): context deadline exceeded";
+        assert_eq!(
+            model_call_retry(non_http),
+            Some(ModelCallRetry {
+                attempt: Some(2),
+                http_status: None,
+                text: "context deadline exceeded".into(),
+            })
         );
     }
 
     #[test]
-    fn transient_retry_error_parses_go_api_error_and_plain_network_error() {
+    fn model_call_retry_parses_go_api_error_network_error_and_caps_text() {
         let go = "API error (attempt 2): Error 429, Message: Too many requests right now., Status: RESOURCE_EXHAUSTED, Details: [map[secret:1]]";
-        let notice = parse_transient_retry_error(go).expect("429 retry notice");
-        assert_eq!(notice.attempt, Some(2));
-        assert_eq!(notice.error_status, Some(429));
-        assert_eq!(notice.message, "Too many requests right now.");
+        assert_eq!(
+            model_call_retry(go),
+            Some(ModelCallRetry {
+                attempt: Some(2),
+                http_status: Some(429),
+                text: "Too many requests right now.".into(),
+            })
+        );
+
+        let details_spoof = "API error (attempt 1): connection reset, Details: [HTTP 503]";
+        assert_eq!(
+            model_call_retry(details_spoof),
+            Some(ModelCallRetry {
+                attempt: Some(1),
+                http_status: None,
+                text: "connection reset".into(),
+            })
+        );
 
         let net = "API error (attempt 2): connection reset by peer";
-        let notice = parse_transient_retry_error(net).expect("network retry notice");
-        assert_eq!(notice.attempt, Some(2));
-        assert_eq!(notice.error_status, None);
-        assert_eq!(notice.message, "connection reset by peer");
+        assert_eq!(
+            model_call_retry(net),
+            Some(ModelCallRetry {
+                attempt: Some(2),
+                http_status: None,
+                text: "connection reset by peer".into(),
+            })
+        );
 
-        assert_eq!(parse_transient_retry_error("   "), None);
+        assert_eq!(model_call_retry("   "), None);
+        assert_eq!(model_call_retry("API error (attempt 1):   "), None);
+        assert_eq!(
+            model_call_retry("API error (attempt 0): connection reset").and_then(|r| r.attempt),
+            None
+        );
+
+        let multiline = format!(
+            "API error (attempt 3): line one\n   line\ttwo {}",
+            "x".repeat(MODEL_CALL_RETRY_TEXT_CAP + 40)
+        );
+        let capped = model_call_retry(&multiline).expect("capped retry");
+        assert_eq!(capped.attempt, Some(3));
+        assert!(capped.text.starts_with("line one line two "));
+        assert!(capped.text.chars().count() <= MODEL_CALL_RETRY_TEXT_CAP);
     }
 
     #[test]
