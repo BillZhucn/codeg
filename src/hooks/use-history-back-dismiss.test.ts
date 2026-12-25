@@ -215,4 +215,23 @@ describe("useHistoryBackDismiss", () => {
     await goBack()
     expect(onDismiss).toHaveBeenCalledTimes(1)
   })
+
+  it("re-arms when onDismiss returns false so a second back still dismisses", async () => {
+    const onDismiss = vi
+      .fn()
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true)
+    renderHook(() => useHistoryBackDismiss(true, onDismiss))
+    expect(pushSpy).toHaveBeenCalledTimes(1)
+    expect(depthOf(window.history.state)).toBe(1)
+
+    await goBack()
+    expect(onDismiss).toHaveBeenCalledTimes(1)
+    expect(depthOf(window.history.state)).toBe(1)
+    expect(pushSpy).toHaveBeenCalledTimes(2)
+
+    await goBack()
+    expect(onDismiss).toHaveBeenCalledTimes(2)
+    expect(depthOf(window.history.state)).toBeUndefined()
+  })
 })

@@ -20,6 +20,7 @@ import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Skeleton } from "@/components/ui/skeleton"
+import { useConversationAttentionIndex } from "@/hooks/use-conversation-attention"
 import { cn } from "@/lib/utils"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useConversationTagsStore } from "@/stores/conversation-tags-store"
@@ -37,13 +38,17 @@ import {
 } from "../mobile-navigator"
 import { MOBILE_HEADER_BUTTON, MobileTabHeader } from "../mobile-tab-header"
 import {
+  MAX_MOBILE_SUBSESSION_DEPTH,
   MobileConversationRow,
+  MobileSubsessionStatusRow,
+  childConversationRowOf,
   type ConversationRowData,
 } from "../rows/conversation-row"
 import { ConversationRowMenu } from "../rows/conversation-row-menu"
 import { ROW_TIME_GROUPS, rowTimeGroupOf } from "../rows/row-time"
 import { useSharedNow } from "../use-shared-now"
 import { ConversationsFilterSheet } from "./conversations-filter-sheet"
+import { useMobileSubsessions } from "./use-mobile-subsessions"
 import {
   EMPTY_CONVERSATIONS_FILTER,
   buildConversationsSections,
@@ -235,17 +240,118 @@ export function ConversationsScreen() {
   const selectedId = useMobileLocationSelect(({ view }) =>
     !compact && view?.v === "conv" ? view.id : null
   )
+  const attention = useConversationAttentionIndex()
+
+  // "Recent", by day.
+  const recent = useMemo(
+    () => sections.recent.slice(0, recentShown),
+    [sections.recent, recentShown]
+  )
+  const recentLeft = Math.max(0, sections.recent.length - recentShown)
+  const recentGroups = useMemo(
+    () =>
+      ROW_TIME_GROUPS.map((group) => ({
+        group,
+        rows: recent.filter((row) => rowTimeGroupOf(row.at, now) === group),
+      })).filter((g) => g.rows.length > 0),
+    [recent, now]
+  )
+
+  const visibleRoots = useMemo(
+    () => [
+      ...(pinsClosed ? [] : sections.pinned),
+      ...sections.needs,
+      ...sections.running,
+      ...sections.unread,
+      ...recent,
+    ],
+    [
+      pinsClosed,
+      sections.pinned,
+      sections.needs,
+      sections.running,
+      sections.unread,
+      recent,
+    ]
+  )
+  const {
+    expandedIds,
+    childrenByParent,
+    loadingParentIds,
+    failedParentIds,
+    toggleExpand,
+    retryLoad,
+  } = useMobileSubsessions({ visibleRoots, selectedId })
+
+  const renderRowTree = (
+    row: ConversationRowData,
+    depth: number,
+    waitingCtx: Pick<ConversationRowData, "waitingChildId" | "waitingBlock">,
+    visited: ReadonlySet<number>
+  ): ReactNode[] => {
+    const isExpanded = expandedIds.has(row.id)
+    const nodes: ReactNode[] = [
+      <MobileConversationRow
+        key={row.id}
+        row={row}
+        depth={depth}
+        expanded={isExpanded}
+        onToggleExpand={toggleExpand}
+        onOpen={open}
+        onMenu={setMenuRow}
+        selected={row.id === selectedId}
+      />,
+    ]
+    if (
+      isExpanded &&
+      row.childCount > 0 &&
+      depth < MAX_MOBILE_SUBSESSION_DEPTH
+    ) {
+      const kids = childrenByParent.get(row.id)
+      const isLoading = loadingParentIds.has(row.id)
+      const isFailed = failedParentIds.has(row.id)
+      if (kids === undefined || (kids.length === 0 && isLoading)) {
+        nodes.push(
+          <MobileSubsessionStatusRow
+            key={`subsession-status-${row.id}`}
+            parentId={row.id}
+            depth={depth + 1}
+            failed={isFailed}
+            onRetry={retryLoad}
+          />
+        )
+      } else {
+        const nextVisited = new Set(visited)
+        nextVisited.add(row.id)
+        for (const child of kids) {
+          if (nextVisited.has(child.id)) continue
+          const childRow = childConversationRowOf(child, {
+            waitingChildId: waitingCtx.waitingChildId,
+            waitingBlock: waitingCtx.waitingBlock,
+            awaitingKind: attention?.get(child.id) ?? null,
+          })
+          nodes.push(
+            ...renderRowTree(childRow, depth + 1, waitingCtx, nextVisited)
+          )
+        }
+      }
+    }
+    return nodes
+  }
+
   const rows = (list: readonly ConversationRowData[]) => (
     <ul>
-      {list.map((row) => (
-        <MobileConversationRow
-          key={row.id}
-          row={row}
-          onOpen={open}
-          onMenu={setMenuRow}
-          selected={row.id === selectedId}
-        />
-      ))}
+      {list.flatMap((row) =>
+        renderRowTree(
+          row,
+          0,
+          {
+            waitingChildId: row.waitingChildId,
+            waitingBlock: row.waitingBlock,
+          },
+          new Set()
+        )
+      )}
     </ul>
   )
 
@@ -275,14 +381,6 @@ export function ConversationsScreen() {
       sections.unread.length +
       sections.recent.length >
     0
-
-  // "Recent", by day.
-  const recent = sections.recent.slice(0, recentShown)
-  const recentLeft = Math.max(0, sections.recent.length - recentShown)
-  const recentGroups = ROW_TIME_GROUPS.map((group) => ({
-    group,
-    rows: recent.filter((row) => rowTimeGroupOf(row.at, now) === group),
-  })).filter((g) => g.rows.length > 0)
 
   const liveSection = (
     key: "needs" | "running" | "unread",
