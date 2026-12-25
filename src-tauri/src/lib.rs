@@ -93,6 +93,8 @@ pub use codeg_acp::usage_limits;
 pub mod web;
 #[cfg(feature = "tauri-runtime")]
 mod webview_visibility;
+#[cfg(all(target_os = "windows", any(feature = "tauri-runtime", test)))]
+mod window_drag;
 pub use codeg_work::work_task;
 pub mod workspace_state;
 pub use codeg_core::workspace_transfer;
@@ -683,6 +685,11 @@ mod tauri_app {
             // macOS delivers the same URL via the deep-link plugin instead.
             crate::deep_link::handle_argv(app, &argv);
         }));
+
+        // A quick click on a title bar must not end dragging for that window
+        // (see `window_drag`).
+        #[cfg(target_os = "windows")]
+        let builder = builder.plugin(crate::window_drag::plugin());
 
         builder
             // Persist every window flag EXCEPT decorations. Decorations are a
