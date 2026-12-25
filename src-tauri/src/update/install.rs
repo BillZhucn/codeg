@@ -175,6 +175,14 @@ pub(super) fn has_speech_engine(dir: &Path) -> bool {
 /// The engine unpacked at `new_src` put in place at `target`, the previous
 /// one kept as its `.bak`.
 pub(super) fn replace_speech_dir(target: &Path, new_src: &Path) -> Result<(), AppCommandError> {
+    replace_speech_with_backup(target, new_src, &bak_path(target))
+}
+
+fn replace_speech_with_backup(
+    target: &Path,
+    new_src: &Path,
+    bak: &Path,
+) -> Result<(), AppCommandError> {
     // The archive carries the program executable; without the bit the server
     // takes the engine for not installed, so it is not left to that alone.
     #[cfg(unix)]
@@ -184,7 +192,7 @@ pub(super) fn replace_speech_dir(target: &Path, new_src: &Path) -> Result<(), Ap
         std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755))
             .map_err(AppCommandError::io)?;
     }
-    replace_dir(target, new_src)
+    replace_dir(target, new_src, bak)
 }
 
 /// Whether the update may put the bundle's `codeg-cli` at `target`: when
@@ -554,10 +562,24 @@ fn rollback_targets(
             .try_exists()
             .map_err(|e| unwritable_target_error(absent.parent().unwrap_or(&absent), &e))?
     };
-    let web_backed_up = has_bak(&targets.web_dir)?;
+    let has_pending = |path: &Path| -> Result<bool, AppCommandError> {
+        for marker in [
+            next_path(&bak_path(path)),
+            next_path(&absent_path(path)),
+            untouched_path(path),
+        ] {
+            if marker.try_exists().map_err(AppCommandError::io)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let web_backed_up = has_bak(&targets.web_dir)? || has_pending(&targets.web_dir)?;
     let speech_backed_up = has_bak(&targets.speech_dir)?;
     // What an interrupted swap left, which settling it below writes to.
-    let mut swap_left = false;
+    let mut swap_left = has_pending(&targets.mcp_bin)?
+        || has_pending(&targets.helper_bin)?
+        || has_pending(&targets.speech_dir)?;
     for left in [
         swap_record_path(&targets.server_bin),
         rollback_record_path(&targets.server_bin),
@@ -870,13 +892,13 @@ fn sync_file(path: &Path) -> std::io::Result<()> {
 }
 
 /// Replace `target` with `new_src`, keeping the previous file at
-/// `target.bak`. Staging happens in `target`'s own directory so the final
+/// `bak`. Staging happens in `target`'s own directory so the final
 /// rename is same-filesystem (atomic). Renaming over a running executable is
 /// fine on Linux (the inode stays open) and permitted on Windows (rename to
 /// `.bak` first, then move the new file in).
-fn replace_file(target: &Path, new_src: &Path) -> Result<(), AppCommandError> {
+fn replace_file(target: &Path, new_src: &Path, bak: &Path) -> Result<(), AppCommandError> {
     let staged = stage_file(target, new_src)?;
-    commit_file(target, &staged, &bak_path(target))
+    commit_file(target, &staged, bak)
 }
 
 /// The first half of [`replace_file`]: `new_src` copied next to `target`,
@@ -968,7 +990,7 @@ fn copy_synced(target: &Path, bak: &Path) -> Result<(), AppCommandError> {
     })
 }
 
-fn replace_dir(target: &Path, new_src: &Path) -> Result<(), AppCommandError> {
+fn replace_dir(target: &Path, new_src: &Path, bak: &Path) -> Result<(), AppCommandError> {
     let parent = target
         .parent()
         .ok_or_else(|| AppCommandError::io_error("Cannot resolve target directory"))?;
@@ -981,8 +1003,9 @@ fn replace_dir(target: &Path, new_src: &Path) -> Result<(), AppCommandError> {
     let _ = std::fs::remove_dir_all(&staged);
     copy_dir_recursive(new_src, &staged)?;
 
-    let bak = bak_path(target);
-    let _ = std::fs::remove_dir_all(&bak);
+    if bak.try_exists().map_err(AppCommandError::io)? {
+        std::fs::remove_dir_all(bak).map_err(AppCommandError::io)?;
+    }
     if target.exists() {
         // Prefer a single atomic swap so `target` is *never* absent mid-operation
         // — `rename(2)` of a populated directory can't overwrite another, so the
@@ -992,20 +1015,21 @@ fn replace_dir(target: &Path, new_src: &Path) -> Result<(), AppCommandError> {
         // swaps the two inodes in one step: afterwards `target` holds the new
         // tree and `staged` holds the previous one, which becomes `.bak`.
         if exchange_dirs(target, &staged).is_ok() {
-            // The live swap is done and crash-safe; keeping the previous tree as
-            // `.bak` is best-effort (a same-dir rename that has every reason to
-            // succeed). Don't fail an already-committed upgrade if it doesn't —
-            // rollback is best-effort per artifact anyway.
-            let _ = std::fs::rename(&staged, &bak);
+            // Without this backup the rest of the transaction could no
+            // longer be undone. Revert the exchange on a rename failure.
+            if let Err(e) = std::fs::rename(&staged, bak) {
+                exchange_dirs(target, &staged).map_err(AppCommandError::io)?;
+                return Err(AppCommandError::io(e));
+            }
         } else {
             // No atomic exchange here (syscall unsupported, older kernel, or a
             // cross-filesystem layout): fall back to backup-then-rename. The
             // missing-`web/` window reopens, but it is recoverable — re-running
             // the update restores the directory.
-            match move_dir(target, &bak) {
+            match move_dir(target, bak) {
                 Ok(()) => {
                     if let Err(e) = std::fs::rename(&staged, target) {
-                        let _ = move_dir(&bak, target);
+                        let _ = move_dir(bak, target);
                         return Err(AppCommandError::io(e));
                     }
                 }
@@ -1014,7 +1038,7 @@ fn replace_dir(target: &Path, new_src: &Path) -> Result<(), AppCommandError> {
                 // EXDEV even within the same mount — so in a container the
                 // live `web/` shipped by the image can never be moved aside.
                 // Swap by copying instead.
-                Err(e) if is_exdev(&e) => swap_dir_via_copy(target, &staged, &bak)?,
+                Err(e) if is_exdev(&e) => swap_dir_via_copy(target, &staged, bak)?,
                 Err(e) => return Err(AppCommandError::io(e)),
             }
         }
@@ -1321,125 +1345,90 @@ struct Bundle<'a> {
     speech: &'a Path,
 }
 
-/// Swap the bundle in — web → speech → mcp → helper → cli → server, the
-/// server last (it is the one the restart relaunches) — undoing what was
-/// swapped on any failure. The speech engine, the helper and the CLI only
-/// where the bundle has them.
-///
-/// The server's rename is the commit point, for the rollback records too:
-/// the server's `.bak` and the CLI's (its `.bak`, or `.absent` for a CLI the
-/// update added) change release only with it, so they always belong to one
-/// release. Until the rename, this update's records wait apart as pending
-/// ones — the CLI's `.bak.next` or `.absent.next`, written durably before
-/// the CLI is touched, and the server's `.bak.next` — and the previous
-/// release's stay whole. Right before the rename, the swap record names the
-/// new server by its contents and says what was done to the CLI; after it,
-/// the pending records replace the previous release's, and the swap record
-/// goes. An attempt that died anywhere in between is settled by the next
-/// update or rollback before it starts: finished if its server went live,
-/// undone if not (see [`settle_interrupted_swap`]).
+/// A companion's pending backup belongs to the running release, while its
+/// final backup still belongs to the previous one. Never consume the latter
+/// before the server's commit. An addition has no old contents to restore;
+/// an omitted optional component must retire a stale backup only on commit.
+fn swap_companion(
+    target: &Path,
+    source: Option<&Path>,
+    replace: fn(&Path, &Path, &Path) -> Result<(), AppCommandError>,
+) -> Result<(), AppCommandError> {
+    let bak = bak_path(target);
+    let Some(source) = source else {
+        if bak.try_exists().map_err(AppCommandError::io)? {
+            create_synced(&untouched_path(target)).map_err(AppCommandError::io)?;
+        }
+        return Ok(());
+    };
+    if !target.try_exists().map_err(AppCommandError::io)? {
+        create_synced(&next_path(&absent_path(target))).map_err(AppCommandError::io)?;
+    }
+    replace(target, source, &next_path(&bak))
+}
+
+fn untouched_path(target: &Path) -> PathBuf {
+    let mut path = target.as_os_str().to_os_string();
+    path.push(".untouched.next");
+    PathBuf::from(path)
+}
+
+/// Replaying a partial finish or undo is safe. Move a pending backup to its
+/// final name on commit or back over the live component on failure. Leave
+/// pending records in place on errors so the next attempt can finish.
+fn settle_companions(targets: &Targets, committed: bool) -> Result<bool, AppCommandError> {
+    let mut changed = false;
+    for (target, directory) in [
+        (&targets.web_dir, true),
+        (&targets.speech_dir, true),
+        (&targets.mcp_bin, false),
+        (&targets.helper_bin, false),
+    ] {
+        let bak = bak_path(target);
+        let pending = next_path(&bak);
+        let absent = next_path(&absent_path(target));
+        let untouched = untouched_path(target);
+        if pending.try_exists().map_err(AppCommandError::io)? {
+            let dest = if committed { &bak } else { target };
+            if directory {
+                restore_dir_from(dest, &pending)?;
+            } else {
+                promote(&pending, dest)?;
+            }
+        } else {
+            let added = absent.try_exists().map_err(AppCommandError::io)?;
+            if !added && !untouched.try_exists().map_err(AppCommandError::io)? {
+                continue;
+            }
+            if committed || added {
+                let obsolete = if committed { &bak } else { target };
+                if directory {
+                    if obsolete.try_exists().map_err(AppCommandError::io)? {
+                        std::fs::remove_dir_all(obsolete).map_err(AppCommandError::io)?;
+                    }
+                } else {
+                    remove_live_file(obsolete)?;
+                }
+            }
+            remove_if_there(if added { &absent } else { &untouched })?;
+        }
+        if let Some(dir) = target.parent() {
+            sync_dir(dir).map_err(AppCommandError::io)?;
+        }
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Swap web → speech → mcp → helper → cli → server. The server's rename
+/// is the commit point. A failure uses the same undo as an interrupted swap.
 fn swap_bundle(targets: &Targets, new: &Bundle) -> Result<(), AppCommandError> {
     settle_interrupted_swap(targets)?;
-    let cli = &targets.cli_bin;
-    let next_bak = next_path(&bak_path(cli));
-    let next_absent = next_path(&absent_path(cli));
-    let swap_cli = new.cli.is_file() && cli_is_ours_to_replace(cli);
-    let had_cli = std::fs::symlink_metadata(cli).is_ok();
-    // Before the commit: the CLI goes back by its pending record, and the
-    // previous release's records stay as they are.
-    let undo_cli = || {
-        if swap_cli {
-            if had_cli {
-                if next_bak.exists() {
-                    let _ = std::fs::rename(&next_bak, cli);
-                }
-            } else if next_absent.exists() {
-                let _ = std::fs::remove_file(cli);
-            }
-        }
-        let _ = std::fs::remove_file(&next_bak);
-        let _ = std::fs::remove_file(&next_absent);
-        if let Some(dir) = cli.parent() {
-            let _ = sync_dir(dir);
-        }
-    };
-    let swap_speech = has_speech_engine(new.speech);
-    let had_speech = targets.speech_dir.exists();
-    let undo_dirs = || {
-        if swap_speech {
-            if had_speech {
-                let _ = restore_dir_from_bak(&targets.speech_dir);
-            } else {
-                let _ = std::fs::remove_dir_all(&targets.speech_dir);
-            }
-        }
-        let _ = restore_dir_from_bak(&targets.web_dir);
-    };
-    let undo_before_cli = || {
-        let _ = restore_from_bak(&targets.helper_bin);
-        let _ = restore_from_bak(&targets.mcp_bin);
-        undo_dirs();
-    };
-
-    if new.web.is_dir() {
-        replace_dir(&targets.web_dir, new.web)?;
-    }
-    if swap_speech {
-        if let Err(e) = replace_speech_dir(&targets.speech_dir, new.speech) {
-            let _ = restore_dir_from_bak(&targets.web_dir);
-            return Err(e);
-        }
-    }
-    if new.mcp.exists() {
-        if let Err(e) = replace_file(&targets.mcp_bin, new.mcp) {
-            undo_dirs();
-            return Err(e);
-        }
-    }
-    if new.helper.is_file() {
-        if let Err(e) = replace_file(&targets.helper_bin, new.helper) {
-            let _ = restore_from_bak(&targets.mcp_bin);
-            undo_dirs();
-            return Err(e);
-        }
-    }
-    if swap_cli {
-        // An addition's pending record first, durably: from here on an
-        // attempt that dies is undone by the next one. (A replacement's is
-        // the backup `commit_file` makes, synced with its rename.)
-        if !had_cli {
-            if let Err(e) = create_synced(&next_absent) {
-                undo_before_cli();
-                return Err(AppCommandError::io(e));
-            }
-        }
-        let swapped =
-            stage_file(cli, new.cli).and_then(|staged| commit_file(cli, &staged, &next_bak));
-        if let Err(e) = swapped {
-            undo_cli();
-            undo_before_cli();
-            return Err(e);
-        }
-    }
-    let staged_server = match stage_file(&targets.server_bin, new.server) {
-        Ok(staged) => staged,
-        Err(e) => {
-            undo_cli();
-            undo_before_cli();
-            return Err(e);
-        }
-    };
-    let change = match (swap_cli, had_cli) {
-        (false, _) => CliChange::Untouched,
-        (true, true) => CliChange::Replaced,
-        (true, false) => CliChange::Added,
-    };
-    let record = match commit_server(&targets.server_bin, &staged_server, change) {
+    let record = match install_bundle(targets, new) {
         Ok(record) => record,
-        Err(e) => {
-            undo_cli();
-            undo_before_cli();
-            return Err(e);
+        Err(error) => {
+            settle_interrupted_swap(targets)?;
+            return Err(error);
         }
     };
     // Committed. What is left only moves records, and the swap record stays
@@ -1453,6 +1442,48 @@ fn swap_bundle(targets: &Targets, new: &Bundle) -> Result<(), AppCommandError> {
         );
     }
     Ok(())
+}
+
+fn install_bundle(targets: &Targets, new: &Bundle) -> Result<SwapRecord, AppCommandError> {
+    swap_companion(
+        &targets.web_dir,
+        new.web.is_dir().then_some(new.web),
+        replace_dir,
+    )?;
+    swap_companion(
+        &targets.speech_dir,
+        has_speech_engine(new.speech).then_some(new.speech),
+        replace_speech_with_backup,
+    )?;
+    swap_companion(
+        &targets.mcp_bin,
+        new.mcp.is_file().then_some(new.mcp),
+        replace_file,
+    )?;
+    swap_companion(
+        &targets.helper_bin,
+        new.helper.is_file().then_some(new.helper),
+        replace_file,
+    )?;
+    let cli = &targets.cli_bin;
+    let change = if new.cli.is_file() && cli_is_ours_to_replace(cli) {
+        let had_cli = std::fs::symlink_metadata(cli).is_ok();
+        if !had_cli {
+            create_synced(&next_path(&absent_path(cli))).map_err(AppCommandError::io)?;
+        }
+        let staged = stage_file(cli, new.cli)?;
+        commit_file(cli, &staged, &next_path(&bak_path(cli)))?;
+        if had_cli {
+            CliChange::Replaced
+        } else {
+            CliChange::Added
+        }
+    } else {
+        CliChange::Untouched
+    };
+    let server = &targets.server_bin;
+    let staged = stage_file(server, new.server)?;
+    commit_server(server, &staged, change)
 }
 
 /// What a swap did to the CLI, as its swap record keeps it.
@@ -1670,6 +1701,7 @@ fn finish_swap(targets: &Targets, record: &SwapRecord) -> Result<(), AppCommandE
             remove_if_there(&absent)?;
         }
     }
+    settle_companions(targets, true)?;
     // The records final, durably, before the record that would redo them goes.
     let dirs = [targets.server_bin.parent(), cli.parent()];
     for dir in dirs.into_iter().flatten() {
@@ -1737,6 +1769,7 @@ fn settle_interrupted_swap(targets: &Targets) -> Result<bool, AppCommandError> {
         settled = true;
     }
     let cli = &targets.cli_bin;
+    settled |= settle_companions(targets, false)?;
     settled |= recover_pending_cli(
         cli,
         &next_path(&bak_path(cli)),
@@ -1986,9 +2019,15 @@ fn restore_cli_from_bak(target: &Path) -> Result<bool, AppCommandError> {
 }
 
 fn restore_dir_from_bak(target: &Path) -> Result<bool, AppCommandError> {
-    let bak = bak_path(target);
-    if !bak.exists() {
-        return Ok(false);
+    restore_dir_from(target, &bak_path(target))
+}
+
+fn restore_dir_from(target: &Path, bak: &Path) -> Result<bool, AppCommandError> {
+    match std::fs::symlink_metadata(bak) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(AppCommandError::io_error("Expected a directory backup")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(AppCommandError::io(e)),
     }
     // Out of the way by name first where a program may run from it, which
     // could not be deleted, and would be left half deleted.
@@ -2000,7 +2039,7 @@ fn restore_dir_from_bak(target: &Path) -> Result<bool, AppCommandError> {
     }
     #[cfg(unix)]
     let _ = std::fs::remove_dir_all(target);
-    move_dir(&bak, target).map_err(AppCommandError::io)?;
+    move_dir(bak, target).map_err(AppCommandError::io)?;
     Ok(true)
 }
 
@@ -2106,7 +2145,7 @@ mod tests {
         let src = dir.path().join("new-bin");
         std::fs::write(&src, b"new").unwrap();
 
-        replace_file(&target, &src).unwrap();
+        replace_file(&target, &src, &bak_path(&target)).unwrap();
 
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert_eq!(std::fs::read(bak_path(&target)).unwrap(), b"old");
@@ -2266,7 +2305,7 @@ mod tests {
         std::fs::write(src.join("index.html"), b"new").unwrap();
         std::fs::write(src.join("assets/app.js"), b"js").unwrap();
 
-        replace_dir(&target, &src).unwrap();
+        replace_dir(&target, &src, &bak_path(&target)).unwrap();
 
         assert_eq!(std::fs::read(target.join("index.html")).unwrap(), b"new");
         assert_eq!(std::fs::read(target.join("assets/app.js")).unwrap(), b"js");
@@ -2654,6 +2693,124 @@ mod tests {
         read(&dir.join(speech_bin_filename()))
     }
 
+    /// A → B left complete A backups. B → C then fails after all companions
+    /// were swapped. Both the immediate undo and a later rollback must agree.
+    #[test]
+    fn failed_second_update_preserves_the_whole_previous_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (targets, bundle) = second_update(dir.path());
+        std::fs::write(&targets.helper_bin, b"B").unwrap();
+        std::fs::write(bundle.join("codeg-computer-helper"), b"C").unwrap();
+        for path in [&targets.mcp_bin, &targets.helper_bin] {
+            std::fs::write(bak_path(path), b"A").unwrap();
+        }
+        write_engine(&bak_path(&targets.speech_dir), "A");
+        write_engine(&targets.speech_dir, "B");
+        write_engine(&bundle.join("codeg-speech"), "C");
+        std::fs::remove_file(bundle.join("codeg-server")).unwrap();
+
+        assert!(swap(&targets, &bundle).is_err());
+        assert_eq!(read(&targets.server_bin), b"new");
+        assert_eq!(read(&targets.web_dir.join("index.html")), b"new");
+        assert_eq!(engine(&targets.speech_dir), b"B");
+        assert_left_nothing(&targets);
+        for path in [&targets.mcp_bin, &targets.helper_bin, &targets.cli_bin] {
+            assert_eq!(read(path), b"B");
+            assert_eq!(read(&bak_path(path)), b"A");
+        }
+
+        rollback_targets(&targets, |_| Ok(())).unwrap();
+        assert_eq!(read(&targets.server_bin), b"old");
+        assert_eq!(read(&targets.web_dir.join("index.html")), b"old");
+        assert_eq!(engine(&targets.speech_dir), b"A");
+        assert!(targets.speech_dir.join("libA.so").is_file());
+        assert!(!targets.speech_dir.join("libB.so").exists());
+        for path in [&targets.mcp_bin, &targets.helper_bin, &targets.cli_bin] {
+            assert_eq!(read(path), b"A");
+        }
+    }
+
+    #[test]
+    fn interrupted_companion_swap_is_settled_before_the_next_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (targets, bundle) = second_update(dir.path());
+        swap_companion(&targets.web_dir, Some(&bundle.join("web")), replace_dir).unwrap();
+        let speech = bundle.join("codeg-speech");
+        write_engine(&speech, "C");
+        swap_companion(
+            &targets.speech_dir,
+            Some(&speech),
+            replace_speech_with_backup,
+        )
+        .unwrap();
+
+        assert!(settle_interrupted_swap(&targets).unwrap());
+        assert!(!settle_interrupted_swap(&targets).unwrap());
+        assert!(!targets.speech_dir.exists());
+        assert_eq!(read(&targets.web_dir.join("index.html")), b"new");
+        assert_eq!(read(&bak_path(&targets.web_dir).join("index.html")), b"old");
+    }
+
+    #[test]
+    fn omitted_companions_retire_stale_backups_only_when_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (targets, bundle) = second_update(dir.path());
+        write_engine(&bak_path(&targets.speech_dir), "A");
+        write_engine(&targets.speech_dir, "B");
+        std::fs::write(bak_path(&targets.helper_bin), b"A").unwrap();
+        std::fs::write(&targets.helper_bin, b"B").unwrap();
+
+        swap(&targets, &bundle).unwrap();
+        rollback_targets(&targets, |_| Ok(())).unwrap();
+        assert_eq!(engine(&targets.speech_dir), b"B");
+        assert_eq!(read(&targets.helper_bin), b"B");
+    }
+
+    #[test]
+    fn windows_installer_keeps_the_previous_engine_until_postinstall() {
+        let hooks = include_str!("../../windows/installer-hooks.nsh");
+        let section = |start: &str| {
+            hooks
+                .split_once(start)
+                .unwrap()
+                .1
+                .split("!macroend")
+                .next()
+                .unwrap()
+        };
+        let pre = section("!macro NSIS_HOOK_PREINSTALL");
+        assert!(pre.contains(r#"!if "${ARCH}" == "x64""#));
+        assert!(pre.contains("!insertmacro CODEG_BACK_UP_SPEECH"));
+        assert!(!pre.contains("!insertmacro CODEG_FINISH_SPEECH"));
+        assert!(hooks.contains("!define MUI_CUSTOMFUNCTION_ABORT CodegRestoreOnAbort"));
+        for callback in ["Function .onInstFailed", "Function CodegRestoreOnAbort"] {
+            let body = hooks
+                .split_once(callback)
+                .unwrap()
+                .1
+                .split("FunctionEnd")
+                .next()
+                .unwrap();
+            assert!(body.contains("!insertmacro CODEG_RESTORE_SPEECH"));
+        }
+        let post = section("!macro NSIS_HOOK_POSTINSTALL");
+        assert!(post.contains("!insertmacro CODEG_FINISH_SPEECH"));
+        let verify = section("!macro CODEG_REQUIRE_SPEECH_FILE");
+        assert!(verify.contains(r#"FileOpen $R6 "$INSTDIR\codeg-speech\${name}" r"#));
+        let finish = section("!macro CODEG_FINISH_SPEECH");
+        for name in [
+            "codeg-speech.exe",
+            "transcribe.dll",
+            "ggml.dll",
+            "ggml-base.dll",
+            "ggml-vulkan.dll",
+            "ggml-cpu*.dll",
+        ] {
+            assert!(finish.contains(name), "{name}");
+        }
+        assert!(finish.contains("!insertmacro CODEG_RESTORE_SPEECH"));
+    }
+
     /// The speech engine is swapped whole — a library only the old release
     /// had is gone, since the engine loads what it finds — and goes back
     /// with a rollback.
@@ -2933,6 +3090,16 @@ mod tests {
     }
 
     fn assert_left_nothing(targets: &Targets) {
+        for path in [
+            &targets.web_dir,
+            &targets.speech_dir,
+            &targets.mcp_bin,
+            &targets.helper_bin,
+        ] {
+            assert!(!next_path(&bak_path(path)).exists());
+            assert!(!next_path(&absent_path(path)).exists());
+            assert!(!untouched_path(path).exists());
+        }
         for left in [
             swap_record_path(&targets.server_bin),
             next_path(&bak_path(&targets.server_bin)),
@@ -3053,6 +3220,8 @@ mod tests {
         rollback_targets(&targets, |_| Ok(())).unwrap();
         assert_eq!(read(&targets.server_bin), b"new");
         assert_eq!(read(&targets.cli_bin), b"B");
+        assert_eq!(read(&targets.web_dir.join("index.html")), b"new");
+        assert_eq!(read(&targets.mcp_bin), b"B");
         assert_left_nothing(&targets);
     }
 

@@ -733,7 +733,11 @@ function classifyImplHeader(headerNoAttrs) {
   }
   const ownerMatch = target.match(/([A-Za-z_][A-Za-z0-9_]*)$/)
   if (!ownerMatch) return { kind: "ignore" }
-  return { kind: "inherent_impl", ownerType: ownerMatch[1] }
+  return {
+    kind: "inherent_impl",
+    ownerType: ownerMatch[1],
+    localName: target === ownerMatch[1],
+  }
 }
 
 function classifyScopeOpen(header) {
@@ -1090,6 +1094,11 @@ export function parseMiddleLayerFile(rawSource, relPath) {
   const code = blankRustLiterals(prodRaw)
   const modInfo = moduleInfoFromRelPath(norm)
 
+  // A public method on a restricted type cannot be called from another
+  // crate. Match only unqualified impls in the defining inline module.
+  const internalTypes = new Set()
+  const exportedTypes = new Set()
+  const typeKey = (mods, name) => [...mods, name].join("::")
   const functions = []
   const placementErrors = []
   const scopeStack = []
@@ -1105,6 +1114,19 @@ export function parseMiddleLayerFile(rawSource, relPath) {
       const headerNoAttrs = header.slice(sigStart).trim()
 
       const openInfo = inDecl ? classifyScopeOpen(header) : { kind: "ignore" }
+
+      if (inDecl && openInfo.kind === "type_body") {
+        const decl = headerNoAttrs.match(
+          /^(?:(pub(?:\s*\([^)]*\))?)\s+)?(?:struct|enum|union)\s+([A-Za-z_][A-Za-z0-9_]*)\b/
+        )
+        if (decl) {
+          const mods = scopeStack
+            .filter((s) => s.kind === "mod")
+            .map((s) => s.modName)
+          const types = decl[1] === "pub" ? exportedTypes : internalTypes
+          types.add(typeKey(mods, decl[2]))
+        }
+      }
 
       if (inDecl && openInfo.kind === "fn_body") {
         const sig = parseFnSignatureFromHeader(headerNoAttrs)
@@ -1160,6 +1182,7 @@ export function parseMiddleLayerFile(rawSource, relPath) {
             hasTauriCommand: attrs.hasTauriCommand,
             hasIgnoreComment,
             isThinTauriWrapper: false,
+            _localOwner: isInImpl && topScope.localName,
             _bodyText: bodyText,
           })
         }
@@ -1175,10 +1198,16 @@ export function parseMiddleLayerFile(rawSource, relPath) {
     }
   }
 
+  const visibleFunctions = functions.filter((fn) => {
+    if (!fn._localOwner) return true
+    const key = typeKey(fn.modChain, fn.ownerType)
+    return !internalTypes.has(key) || exportedTypes.has(key)
+  })
   const boxedFnNamesInFile = new Set(
-    functions.filter((f) => f.hasBoxedAsync).map((f) => f.name)
+    visibleFunctions.filter((f) => f.hasBoxedAsync).map((f) => f.name)
   )
-  for (const fn of functions) {
+  for (const fn of visibleFunctions) {
+    delete fn._localOwner
     if (fn.hasTauriCommand && !fn.hasBoxedAsync) {
       fn.isThinTauriWrapper = isThinWrapperBody(
         fn._bodyText,
@@ -1189,7 +1218,7 @@ export function parseMiddleLayerFile(rawSource, relPath) {
     delete fn._bodyText
   }
 
-  return { functions, placementErrors, isTestOnly: false }
+  return { functions: visibleFunctions, placementErrors, isTestOnly: false }
 }
 
 function unwrapInnerTypeName(typeExpr) {

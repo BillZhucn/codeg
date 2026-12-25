@@ -52,6 +52,7 @@ import { ArrowUp } from "lucide-react"
 import { toast } from "sonner"
 
 import { SyncedSpinner } from "@/components/ui/synced-spinner"
+import { LegacyDraftRecovery } from "@/components/chat/composer/legacy-draft-recovery"
 import { addToDraft } from "@/components/chat/composer/add-to-draft"
 import { ComposerAddMenu } from "@/components/chat/composer/composer-add-menu"
 import {
@@ -714,6 +715,15 @@ export function PersonalAgentComposer({
         >
           {/* 0.5rem in from the border and between the parts, the text
               included (see `COMPOSER_FRAME_PAD`). */}
+          {hydrated && (
+            <LegacyDraftRecovery
+              key={draftKey}
+              draftKey={draftKey}
+              editorRef={editorRef}
+              available={!readOnly && !locked && empty && !openAnyway}
+              onRestore={(editor) => setText(editor.getText())}
+            />
+          )}
           <ComposerFrame
             open={open}
             line={SHAPE_LINE}

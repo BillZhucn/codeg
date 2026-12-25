@@ -1318,6 +1318,48 @@ describe("MessageInput injectContent", () => {
     )
   })
 
+  it("only recovers an unassigned desktop draft on explicit request", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {})
+    const draftStorageKey = "conv:old-desktop"
+    const old = "codeg:message-input-draft:v2:" + draftStorageKey
+    const onSend = vi.fn()
+    try {
+      localStorage.setItem(
+        old,
+        JSON.stringify({
+          doc: {
+            type: "doc",
+            content: [
+              {
+                type: "paragraph",
+                content: [{ type: "text", text: "prior body" }],
+              },
+            ],
+          },
+          quotes: ["prior quote"],
+        })
+      )
+      const { view, editor } = await mount({ draftStorageKey, onSend })
+      const recover = await screen.findByRole("button", {
+        name: enMessages.Folder.chat.messageInput.legacyDraftRestore,
+      })
+      expect(serializeDocToText(editor.state.doc)).toBe("")
+      expect(screen.queryByTestId("composer-quote-tile")).toBeNull()
+      fireEvent.click(recover)
+      expect(serializeDocToText(editor.state.doc)).toBe("prior body")
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "prior quote"
+      )
+      expect(onSend).not.toHaveBeenCalled()
+      expect(localStorage.getItem(old)).toBeNull()
+      view.unmount()
+    } finally {
+      clearMessageInputDraftV2(draftStorageKey)
+      localStorage.removeItem(old)
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("persists and restores detached Quote Tiles with v2 drafts across remount", async () => {
     const draftStorageKey = "conv:quote-tile-persist-test"
     localStorage.clear()
@@ -2975,6 +3017,39 @@ describe("MessageInput mid-turn send (live-feedback channel)", () => {
     expect(screen.getByLabelText(MI.steerIntoTurn)).toBeInTheDocument()
     expect(screen.getByTitle(MI.cancel)).toBeInTheDocument()
   })
+
+  it.each(["queue", "steer"])(
+    "retires a quote-only draft after %s",
+    async (action) => {
+      const draftStorageKey = "conv:quoted-" + action
+      const onSteer = vi.fn().mockResolvedValue(undefined)
+      const onEnqueue = vi.fn()
+      const user = userEvent.setup()
+      await mountPrompting({
+        onEnqueue,
+        onSteer,
+        draftStorageKey,
+        injectContent: { quote: "quote only" },
+      })
+      await screen.findByTestId("composer-quote-tile")
+      expect(loadMessageInputDraftV2(draftStorageKey)).toMatchObject({
+        quotes: ["quote only"],
+      })
+      if (action === "queue") {
+        await user.click(screen.getByTitle(MI.queueMessage))
+        expect(onEnqueue).toHaveBeenCalled()
+      } else {
+        await user.click(screen.getByLabelText(MI.steerIntoTurn))
+        await user.click(
+          await screen.findByRole("menuitem", { name: MI.steerIntoTurn })
+        )
+        expect(onSteer).toHaveBeenCalled()
+      }
+      await waitFor(() =>
+        expect(loadMessageInputDraftV2(draftStorageKey)).toBeNull()
+      )
+    }
+  )
 
   it("steers the draft text and clears the composer on success", async () => {
     const user = userEvent.setup()

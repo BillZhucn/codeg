@@ -15,8 +15,8 @@
 //!
 //! ## What may route through here
 //!
-//! Only parsers whose cached summary is a *pure function of one file's bytes*:
-//! Claude, Codex, CodeBuddy, and Pi each derive the summary they hand to the
+//! Codex tracks its own chain of inherited files in [`get_or_parse_codex`].
+//! Claude, CodeBuddy, and Pi each derive the summary they hand to the
 //! cache from the single file being parsed (`folder_path` comes from an in-file
 //! `cwd`). Claude additionally fills a *missing* `folder_path` from the file's
 //! parent-directory name, but that fallback runs in the list loop AFTER the
@@ -99,7 +99,6 @@ struct Fingerprint {
 struct CacheEntry {
     fingerprint: Fingerprint,
     /// `None` is only stored when the caller opted into `cache_none` via
-    /// [`get_or_parse_caching_none`] or
     /// [`get_or_parse_sqlite_with_companions`].
     summary: Option<ConversationSummary>,
 }
@@ -171,8 +170,9 @@ where
     get_or_parse_with_companions(agent_type, path, &[], parse)
 }
 
-/// Like [`get_or_parse`], but also caches a clean `Ok(None)` outcome keyed
-/// by the file's `(mtime, size)` fingerprint.
+/// Cache a Codex summary or a clean `Ok(None)` until the current rollout
+/// or any ancestor changes. A missing id is a dependency too. The caller
+/// supplies its scan index and resolves every inherited id via the callback.
 ///
 /// Callers MUST propagate transient open/read I/O errors as `Err(_)` rather
 /// than degrading them to `Ok(None)`, so unreadable files are never cached
@@ -180,15 +180,73 @@ where
 /// read and intentionally skipped (e.g. an unstarted Codex `attached_thread`
 /// side conversation), avoiding repeated reads on every background sync
 /// sweep while still invalidating immediately once the file grows.
-pub fn get_or_parse_caching_none<F>(
-    agent_type: AgentType,
+pub fn get_or_parse_codex<F>(
     path: &Path,
+    by_rollout_id: &HashMap<&str, &Path>,
     parse: F,
 ) -> Result<Option<ConversationSummary>, ParseError>
 where
-    F: FnOnce() -> Result<Option<ConversationSummary>, ParseError>,
+    F: FnOnce(
+        &mut dyn FnMut(&str) -> Option<PathBuf>,
+    ) -> Result<Option<ConversationSummary>, ParseError>,
 {
-    get_or_parse_inner(agent_type, path, &[], true, file_fingerprint, parse)
+    // A revert or attached thread can depend on earlier rollouts. Their ids
+    // are discovered only while parsing. Validate only those ids against the
+    // same directory walk that selected the current rollout, including misses.
+    type Ancestor = (String, Option<(PathBuf, FileToken)>);
+    struct Entry {
+        primary: FileToken,
+        ancestors: Vec<Ancestor>,
+        summary: Option<ConversationSummary>,
+    }
+    type Entries = Mutex<HashMap<PathBuf, std::sync::Arc<Entry>>>;
+    static ROLLOUTS: OnceLock<Entries> = OnceLock::new();
+    let entries = ROLLOUTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let unchanged = |entry: &Entry| {
+        entry.ancestors.iter().all(|(id, expected)| {
+            match (by_rollout_id.get(id.as_str()), expected) {
+                (None, None) => true,
+                (Some(path), Some((original, token))) => {
+                    *path == original.as_path() && file_token(path) == Some(*token)
+                }
+                _ => false,
+            }
+        })
+    };
+
+    let primary = file_token(path);
+    // Release the lock before any dependency I/O.
+    let cached = entries.lock().ok().and_then(|map| map.get(path).cloned());
+    if let Some(entry) = cached {
+        if Some(entry.primary) == primary && unchanged(&entry) {
+            return Ok(entry.summary.clone());
+        }
+    }
+
+    let mut ancestors = Vec::new();
+    let mut cacheable = true;
+    let summary = parse(&mut |id| {
+        let resolved = by_rollout_id.get(id).copied();
+        let fingerprint = resolved.and_then(|p| file_token(p).map(|token| (p.to_owned(), token)));
+        if resolved.is_some() && fingerprint.is_none() {
+            cacheable = false;
+        }
+        ancestors.push((id.to_owned(), fingerprint));
+        resolved.map(Path::to_owned)
+    })?;
+    if let Some(primary) = primary.filter(|token| cacheable && Some(*token) == file_token(path)) {
+        let entry = Entry {
+            primary,
+            ancestors,
+            summary: summary.clone(),
+        };
+        if unchanged(&entry) {
+            if let Ok(mut map) = entries.lock() {
+                map.insert(path.to_owned(), std::sync::Arc::new(entry));
+            }
+        }
+    }
+    Ok(summary)
 }
 
 /// [`get_or_parse`] for a summary that is a pure function of a FIXED SET of
@@ -651,14 +709,40 @@ mod tests {
     }
 
     #[test]
-    fn get_or_parse_caching_none_caches_none_and_invalidates_on_append() {
+    fn codex_revalidates_ancestor_files_before_serving_a_cached_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revert.jsonl");
+        let base = dir.path().join("ancestor.jsonl");
+        write(&path, b"revert");
+        write(&base, b"ancestor");
+        let index = HashMap::from([("original", base.as_path())]);
+        let calls = Cell::new(0);
+        let run = || {
+            get_or_parse_codex(&path, &index, |resolve| {
+                calls.set(calls.get() + 1);
+                assert_eq!(resolve("original").as_deref(), Some(base.as_path()));
+                Ok(Some(dummy_agent(AgentType::Codex, "child")))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        run();
+        run();
+        assert_eq!(calls.get(), 1);
+        append(&base, b" restored");
+        run();
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn get_or_parse_codex_caches_none_and_invalidates_on_append() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("attached-empty.jsonl");
         write(&path, b"preamble\n");
 
         let calls = Cell::new(0);
         let run = |has_turn: bool| {
-            get_or_parse_caching_none(AgentType::Codex, &path, || {
+            get_or_parse_codex(&path, &HashMap::new(), |_| {
                 calls.set(calls.get() + 1);
                 if has_turn {
                     Ok(Some(dummy_agent(AgentType::Codex, "c")))
@@ -683,7 +767,7 @@ mod tests {
         write(&err_path, b"x\n");
         let err_calls = Cell::new(0);
         let run_err = || {
-            get_or_parse_caching_none(AgentType::Codex, &err_path, || {
+            get_or_parse_codex(&err_path, &HashMap::new(), |_| {
                 err_calls.set(err_calls.get() + 1);
                 Err(ParseError::Io(std::io::Error::other("transient read error")))
             })

@@ -181,7 +181,7 @@ fn read_own_rollout_lines(path: &Path) -> Result<Vec<String>, ParseError> {
         match line {
             Ok(line) => own.push(line),
             // Preserve tolerance for trailing invalid UTF-8 while propagating
-            // real OS I/O errors so `get_or_parse_caching_none` never caches
+            // real OS I/O errors so `get_or_parse_codex` never caches
             // a transient read failure as `Ok(None)`.
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => break,
             Err(err) => return Err(err.into()),
@@ -1437,9 +1437,8 @@ impl CodexParser {
     /// not an error: the rollout may have been pruned, or live in a codex home
     /// this parser isn't pointed at. What was reached renders on its own rather
     /// than the conversation being refused. One that is there but fails to
-    /// open is an error, as this rollout's own file would be: the summary cache
-    /// keys on this rollout alone, so rendering what was reached would keep
-    /// serving the truncated history after the failure cleared.
+    /// open is an error, as this rollout's own file would be. Never cache
+    /// a truncated history after a transient open failure.
     ///
     /// The assembled order reproduces codex's own inline shape exactly — the
     /// child's header, then the inherited stream, then the child's body —
@@ -1459,14 +1458,16 @@ impl CodexParser {
     /// be read from the file name.
     fn rollout_lines_tagged(&self, path: &Path) -> Result<Vec<(String, bool)>, ParseError> {
         let own = read_own_rollout_lines(path)?;
-        self.rollout_lines_tagged_with_initial(path, own, None)
+        self.rollout_lines_tagged_with_initial(path, own, &mut |id| {
+            self.find_rollout_by_rollout_id(id)
+        })
     }
 
     fn rollout_lines_tagged_with_initial(
         &self,
         path: &Path,
         mut lines: Vec<String>,
-        snapshot: Option<&RolloutSnapshot>,
+        resolve: &mut dyn FnMut(&str) -> Option<PathBuf>,
     ) -> Result<Vec<(String, bool)>, ParseError> {
         let own_thread = RolloutFileName::parse(path).map(|name| name.thread_id.to_string());
         let foreign = |file: &Path| match (&own_thread, RolloutFileName::parse(file)) {
@@ -1491,11 +1492,7 @@ impl CodexParser {
                 );
                 break;
             }
-            let base_path = match snapshot {
-                Some(snap) => snap.by_rollout_id.get(&base_id).cloned(),
-                None => self.find_rollout_by_rollout_id(&base_id),
-            };
-            let Some(base_path) = base_path else {
+            let Some(base_path) = resolve(&base_id) else {
                 tracing::debug!(target: "codeg_lib::parsers::codex",
                     rollout_id = %base_id,
                     "[codex] rollout inherits from a rollout with no file here"
@@ -2685,6 +2682,7 @@ impl CodexParser {
         &self,
         path: &Path,
         own: &[String],
+        resolve: &mut dyn FnMut(&str) -> Option<PathBuf>,
     ) -> Result<bool, ParseError> {
         if lines_have_own_conversation_activity(own.iter().map(String::as_str)) {
             return Ok(true);
@@ -2709,7 +2707,7 @@ impl CodexParser {
             if !visited.insert(base_id.clone()) {
                 break;
             }
-            let Some(base_path) = self.find_rollout_by_rollout_id(&base_id) else {
+            let Some(base_path) = resolve(&base_id) else {
                 break;
             };
             if !RolloutFileName::parse(&base_path).is_some_and(|name| name.thread_id == own_thread)
@@ -2731,16 +2729,27 @@ impl CodexParser {
         Ok(false)
     }
 
+    #[cfg(test)]
     fn parse_jsonl_summary(
         &self,
         path: &Path,
     ) -> Result<Option<ConversationSummary>, ParseError> {
+        self.parse_summary_with_ancestors(path, &mut |id| self.find_rollout_by_rollout_id(id))
+    }
+
+    fn parse_summary_with_ancestors(
+        &self,
+        path: &Path,
+        resolve: &mut dyn FnMut(&str) -> Option<PathBuf>,
+    ) -> Result<Option<ConversationSummary>, ParseError> {
         let own = read_own_rollout_lines(path)?;
-        if is_attached_thread_header(&own) && !self.attached_thread_has_own_activity(path, &own)? {
+        if is_attached_thread_header(&own)
+            && !self.attached_thread_has_own_activity(path, &own, resolve)?
+        {
             return Ok(None);
         }
         let lines: Vec<String> = self
-            .rollout_lines_tagged_with_initial(path, own, None)?
+            .rollout_lines_tagged_with_initial(path, own, resolve)?
             .into_iter()
             .map(|(line, _)| line)
             .collect();
@@ -3308,7 +3317,10 @@ impl CodexParser {
         // they are prefixes its current one inherits (see `rollout_lines`), not
         // conversations of their own.
         let mut current: HashMap<&str, (&str, &str)> = HashMap::new();
-        for name in names.iter().flatten() {
+        let mut by_rollout_id = HashMap::new();
+        for (path, name) in paths.iter().zip(&names) {
+            let Some(name) = name else { continue };
+            by_rollout_id.entry(name.rollout_id).or_insert(path.as_path());
             current
                 .entry(name.thread_id)
                 .and_modify(|newest| *newest = (*newest).max(name.recency()))
@@ -3320,8 +3332,8 @@ impl CodexParser {
                 continue;
             }
 
-            match super::summary_cache::get_or_parse_caching_none(AgentType::Codex, path, || {
-                self.parse_jsonl_summary(path)
+            match super::summary_cache::get_or_parse_codex(path, &by_rollout_id, |resolve| {
+                self.parse_summary_with_ancestors(path, resolve)
             }) {
                 Ok(Some(mut summary)) => {
                     if let Some(title) = indexed_titles.get(&summary.id) {
@@ -5704,20 +5716,30 @@ fn is_forked_thread_header(value: &serde_json::Value) -> bool {
             .is_some_and(|id| !id.trim().is_empty())
 }
 
+/// Use the same cross-day selection as usage attribution and terminal state.
+fn indexed_child<'a>(snapshot: Option<&'a RolloutSnapshot>, agent_id: &str) -> Option<&'a Path> {
+    snapshot?
+        .current_first_max
+        .get(agent_id)
+        .map(|(_, path)| path.as_path())
+}
+
 fn resolve_codex_subagent_stats_file(
     session_dir: &std::path::Path,
     agent_id: &str,
+    indexed: Option<&Path>,
 ) -> Option<PathBuf> {
     if agent_id.len() > 64 || agent_id.contains("..") || agent_id.contains('/') {
         return None;
     }
 
-    // Try exact filename first (e.g., "agent-{agent_id}.jsonl"), then fall
-    // back to files whose stem ends with the agent_id. Collect and sort
-    // candidates to ensure deterministic selection across platforms.
+    // Keep legacy agent files first. A modern child may start on a different
+    // day, so reuse the rollout snapshot before trying local suffix matches.
     let exact_path = session_dir.join(format!("agent-{}.jsonl", agent_id));
     if exact_path.is_file() {
         Some(exact_path)
+    } else if let Some(rollout) = indexed {
+        Some(rollout.to_owned())
     } else {
         let mut candidates: Vec<_> = fs::read_dir(session_dir)
             .ok()?
@@ -5762,6 +5784,8 @@ fn estimate_agent_execution_stats_bytes(stats: &Option<AgentExecutionStats>) -> 
 fn parse_codex_subagent_stats_tracked_win(
     session_dir: &std::path::Path,
     agent_id: &str,
+    indexed: Option<&Path>,
+    parent: &str,
 ) -> (
     Option<AgentExecutionStats>,
     Option<PathBuf>,
@@ -5771,7 +5795,7 @@ fn parse_codex_subagent_stats_tracked_win(
     const MAX_BYTES: usize = 16 * 1024 * 1024;
     const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
     type StatsCache = detail_cache::ByteBoundedLru<
-        PathBuf,
+        (PathBuf, String),
         (detail_cache::StrongFileToken, Option<AgentExecutionStats>),
     >;
     static CACHE: OnceLock<Mutex<StatsCache>> = OnceLock::new();
@@ -5786,20 +5810,22 @@ fn parse_codex_subagent_stats_tracked_win(
     if agent_id.len() > 64 || agent_id.contains("..") || agent_id.contains('/') {
         return (None, None, detail_cache::DependencyState::Absent);
     }
-    let Some(session_file) = resolve_codex_subagent_stats_file(session_dir, agent_id) else {
+    let Some(session_file) = resolve_codex_subagent_stats_file(session_dir, agent_id, indexed) else {
         return (None, None, detail_cache::DependencyState::Absent);
     };
+    let expected_parent = RolloutFileName::parse(&session_file).map(|_| parent);
+    let key = (session_file.clone(), parent.to_owned());
 
     let cached_tok = cache
         .lock()
         .ok()
-        .and_then(|mut g| g.get(&session_file).map(|(tok, _)| tok.clone()));
+        .and_then(|mut g| g.get(&key).map(|(tok, _)| tok.clone()));
     let mut can_store = true;
     if let Some(cached_tok) = cached_tok {
         match detail_cache::strong_file_token_append_only(&session_file) {
             detail_cache::DependencyState::Verified(live_tok) if live_tok == cached_tok => {
                 if let Ok(mut g) = cache.lock() {
-                    if let Some((tok, stats)) = g.get(&session_file) {
+                    if let Some((tok, stats)) = g.get(&key) {
                         if *tok == live_tok {
                             return (
                                 stats.clone(),
@@ -5812,7 +5838,7 @@ fn parse_codex_subagent_stats_tracked_win(
             }
             detail_cache::DependencyState::Absent => {
                 if let Ok(mut g) = cache.lock() {
-                    g.remove(&session_file);
+                    g.remove(&key);
                 }
                 return (None, None, detail_cache::DependencyState::Absent);
             }
@@ -5841,7 +5867,7 @@ fn parse_codex_subagent_stats_tracked_win(
         };
 
     if meta_before.len() > MAX_ENTRY_BYTES as u64 {
-        let stats = parse_codex_subagent_stats_from_reader(BufReader::new(file));
+        let stats = parse_codex_subagent_stats_from_reader(BufReader::new(file), expected_parent);
         return (
             stats,
             Some(session_file),
@@ -5864,7 +5890,7 @@ fn parse_codex_subagent_stats_tracked_win(
     }
     if bytes.len() > MAX_ENTRY_BYTES {
         let reader = BufReader::new(std::io::Cursor::new(bytes).chain(file));
-        let stats = parse_codex_subagent_stats_from_reader(reader);
+        let stats = parse_codex_subagent_stats_from_reader(reader, expected_parent);
         return (
             stats,
             Some(session_file),
@@ -5890,13 +5916,16 @@ fn parse_codex_subagent_stats_tracked_win(
             )
         })
         .flatten();
-    let stats = parse_codex_subagent_stats_from_reader(BufReader::new(std::io::Cursor::new(&bytes)));
+    let stats = parse_codex_subagent_stats_from_reader(
+        BufReader::new(std::io::Cursor::new(&bytes)),
+        expected_parent,
+    );
     if can_store {
         if let Some(tok) = token {
             let est = estimate_agent_execution_stats_bytes(&stats);
             if est <= MAX_ENTRY_BYTES {
                 if let Ok(mut g) = cache.lock() {
-                    g.insert(session_file.clone(), (tok.clone(), stats.clone()), est);
+                    g.insert(key, (tok.clone(), stats.clone()), est);
                 }
                 return (
                     stats,
@@ -5917,17 +5946,22 @@ fn parse_codex_subagent_stats_tracked_win(
 fn parse_codex_subagent_stats(
     session_dir: &std::path::Path,
     agent_id: &str,
+    indexed: Option<&Path>,
+    parent: &str,
 ) -> Option<AgentExecutionStats> {
-    let session_file = resolve_codex_subagent_stats_file(session_dir, agent_id)?;
+    let session_file = resolve_codex_subagent_stats_file(session_dir, agent_id, indexed)?;
+    let expected_parent = RolloutFileName::parse(&session_file).map(|_| parent);
     let (file, _) = detail_cache::with_reader_tag(detail_cache::ReaderTag::Statistics, || {
         detail_cache::open_checked_regular_file(&session_file)
     })
     .ok()?;
-    parse_codex_subagent_stats_from_reader(BufReader::new(file))
+    parse_codex_subagent_stats_from_reader(BufReader::new(file), expected_parent)
 }
 
-fn parse_codex_subagent_stats_from_reader<R: BufRead>(reader: R) -> Option<AgentExecutionStats> {
-
+fn parse_codex_subagent_stats_from_reader<R: BufRead>(
+    reader: R,
+    expected_parent: Option<&str>,
+) -> Option<AgentExecutionStats> {
     let mut tool_calls = Vec::new();
     // A code-mode `exec` call expands to one entry per inner `tools.*` call, so
     // the sub-agent stats count real tools instead of a pile of `exec`.
@@ -5952,6 +5986,16 @@ fn parse_codex_subagent_stats_from_reader<R: BufRead>(reader: R) -> Option<Agent
             checked_header = true;
             if is_forked_thread_header(&value) {
                 return None;
+            }
+            // A reference copied from a different thread must not attach
+            // that thread's tools to this parent. Legacy agent files have
+            // no parent field and are scoped to the local session directory.
+            if let Some(parent) = expected_parent {
+                if value.get("type").and_then(|v| v.as_str()) != Some("session_meta")
+                    || codex_parent_thread_id(value.get("payload")?).as_deref() != Some(parent)
+                {
+                    return None;
+                }
             }
         }
 
@@ -6197,10 +6241,13 @@ fn validate_codex_lineage_meta_fast(meta: &CodexLineageMeta) -> bool {
         if expected_state.is_unverifiable() {
             return false;
         }
+        let indexed = expected_path
+            .as_deref()
+            .filter(|path| RolloutFileName::parse(path).is_some());
         let live_path = meta
             .session_dir
             .as_deref()
-            .and_then(|dir| resolve_codex_subagent_stats_file(dir, agent_id));
+            .and_then(|dir| resolve_codex_subagent_stats_file(dir, agent_id, indexed));
         if live_path != *expected_path {
             return false;
         }
@@ -6254,10 +6301,11 @@ fn validate_codex_lineage_meta(
         if expected_state.is_unverifiable() {
             return false;
         }
+        let indexed = indexed_child(Some(snapshot), agent_id);
         let live_path = meta
             .session_dir
             .as_deref()
-            .and_then(|dir| resolve_codex_subagent_stats_file(dir, agent_id));
+            .and_then(|dir| resolve_codex_subagent_stats_file(dir, agent_id, indexed));
         if live_path != *expected_path {
             return false;
         }
@@ -6437,7 +6485,10 @@ impl CodexParser {
         #[cfg(unix)]
         let lines = detail_cache::with_reader_tag(detail_cache::ReaderTag::Primary, || {
             let own = read_own_rollout_lines(path)?;
-            self.rollout_lines_tagged_with_initial(path, own, active_snapshot)
+            self.rollout_lines_tagged_with_initial(path, own, &mut |id| match active_snapshot {
+                Some(snap) => snap.by_rollout_id.get(id).cloned(),
+                None => self.find_rollout_by_rollout_id(id),
+            })
         })?;
         #[cfg(not(unix))]
         let WinTaggedRolloutLines {
@@ -8730,7 +8781,12 @@ impl CodexParser {
                                     let stats = agent_stats_cache
                                         .entry(agent_id.to_string())
                                         .or_insert_with(|| {
-                                            parse_codex_subagent_stats(dir, agent_id)
+                                            parse_codex_subagent_stats(
+                                                dir,
+                                                agent_id,
+                                                indexed_child(active_snapshot, agent_id),
+                                                conversation_id,
+                                            )
                                         });
                                     #[cfg(not(unix))]
                                     let stats = agent_stats_cache
@@ -8738,7 +8794,10 @@ impl CodexParser {
                                         .or_insert_with(|| {
                                             let (st, resolved_path, dep_state) =
                                                 parse_codex_subagent_stats_tracked_win(
-                                                    dir, agent_id,
+                                                    dir,
+                                                    agent_id,
+                                                    indexed_child(active_snapshot, agent_id),
+                                                    conversation_id,
                                                 );
                                             if dep_state.is_unverifiable() {
                                                 attr_tracker.deps_complete = false;
@@ -12779,11 +12838,29 @@ mod tests {
         assert_eq!(rendered_texts(&detail), vec!["older", "newer"]);
     }
 
+    #[test]
+    fn summary_tracks_missing_and_restored_base_without_a_primary_append() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let sessions = temp_dir.path().join("sessions");
+        let thread = "01a0c3d4-5555-7aaa-8bbb-000000000005";
+        reverted_thread_fixture(&sessions, thread, "01a0c3d9-6666-7ccc-8ddd-000000000006");
+        let original = sessions
+            .join("2026/09/20")
+            .join(format!("rollout-2026-09-20T10-00-00-{thread}.jsonl"));
+        let aside = temp_dir.path().join("original.jsonl");
+        let parser = CodexParser::with_base_dir(sessions);
+        let count = || parser.list_conversations().unwrap()[0].message_count;
+        assert_eq!(count(), 4);
+        fs::rename(&original, &aside).unwrap();
+        assert_eq!(count(), 2);
+        fs::rename(&aside, &original).unwrap();
+        assert_eq!(count(), 4);
+    }
+
     /// An inherited rollout that is there but fails to open fails the read, and
     /// nothing from that failure is remembered: once the file opens again the
     /// thread lists and renders whole. Rendering what was reached instead would
-    /// have the summary cache, keyed on the unchanged current rollout, keep
-    /// serving the truncated summary.
+    /// cache a truncated summary while both files' fingerprints stay unchanged.
     #[cfg(unix)]
     #[test]
     fn an_inherited_rollout_that_fails_to_open_is_retried_not_remembered() {
@@ -18022,6 +18099,82 @@ mod tests {
     }
 
     #[test]
+    fn cross_day_spawn_stats_follow_the_child_and_validate_its_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        let parent = "01a0e600-0000-7000-8000-000000000001";
+        let child = "01a0e601-0000-7000-8000-000000000002";
+        write_rollout(
+            &sessions,
+            &format!("rollout-2026-09-21T10-00-00-{parent}.jsonl"),
+            &[
+                header_line(0, parent, serde_json::json!({})),
+                prompt_line(1, "delegate"),
+                rollout_line(
+                    "2026-09-22T00:00:01Z",
+                    "response_item",
+                    serde_json::json!({
+                        "type": "function_call", "call_id": "launch", "name": "spawn_agent",
+                        "arguments": serde_json::json!({"message": "test"}).to_string(),
+                    }),
+                ),
+                rollout_line(
+                    "2026-09-22T00:00:02Z",
+                    "response_item",
+                    serde_json::json!({
+                        "type": "function_call_output", "call_id": "launch",
+                        "output": serde_json::json!({"agent_id": child}).to_string(),
+                    }),
+                ),
+            ],
+        );
+        let tomorrow = sessions.join("2026/09/22");
+        fs::create_dir_all(&tomorrow).unwrap();
+        let child_path = tomorrow.join(format!("rollout-2026-09-22T00-00-02-{child}.jsonl"));
+        let write_child = |owner: &str| {
+            fs::write(
+                &child_path,
+                [
+                    rollout_line(
+                        "2026-09-22T00:00:02Z",
+                        "session_meta",
+                        serde_json::json!({"id": child, "parent_thread_id": owner}),
+                    ),
+                    rollout_line(
+                        "2026-09-22T00:00:04Z",
+                        "response_item",
+                        serde_json::json!({
+                            "type": "function_call", "call_id": "check", "name": "exec_command",
+                            "arguments": serde_json::json!({"cmd": "git status"}).to_string(),
+                        }),
+                    ),
+                ]
+                .join("\n"),
+            )
+            .unwrap();
+        };
+        let parser = CodexParser::with_base_dir(sessions);
+        let stats = || {
+            let detail = parser.get_conversation(parent).unwrap();
+            detail
+                .turns
+                .into_iter()
+                .flat_map(|t| t.blocks)
+                .find_map(|block| match block {
+                    ContentBlock::ToolResult { agent_stats, .. } => agent_stats,
+                    _ => None,
+                })
+        };
+        write_child(parent);
+        let first = stats().expect("the next day's tool list");
+        assert_eq!(first.tool_calls.len(), 1);
+        assert_eq!(first.total_duration_ms, Some(2_000));
+        assert_eq!(stats().unwrap().total_duration_ms, Some(2_000));
+        write_child("another-parent");
+        assert!(stats().is_none(), "must not borrow another parent's tools");
+    }
+
+    #[test]
     fn forked_child_transcript_yields_no_stats() {
         // A codex 0.147 sub-agent thread opens with its own `session_meta`
         // (carrying `parent_thread_id` AND `forked_from_id`) and then replays the
@@ -18064,7 +18217,7 @@ mod tests {
         )
         .expect("write forked child");
         assert!(
-            parse_codex_subagent_stats(&dir, child).is_none(),
+            parse_codex_subagent_stats(&dir, child, None, "parent").is_none(),
             "a forked child transcript must contribute no stats"
         );
 
@@ -18106,7 +18259,7 @@ mod tests {
         )
         .expect("write structured forked child");
         assert!(
-            parse_codex_subagent_stats(&dir, structured).is_none(),
+            parse_codex_subagent_stats(&dir, structured, None, "parent").is_none(),
             "the structured subagent shape must be refused too"
         );
 
@@ -18142,8 +18295,8 @@ mod tests {
             .join("\n"),
         )
         .expect("write clean child");
-        let clean_stats =
-            parse_codex_subagent_stats(&dir, clean).expect("a non-replayed child keeps its stats");
+        let clean_stats = parse_codex_subagent_stats(&dir, clean, None, "parent")
+            .expect("a non-replayed child keeps its stats");
         assert_eq!(clean_stats.tool_calls.len(), 1);
 
         // The legacy shape has no replayed prefix and still resolves.
@@ -18167,7 +18320,8 @@ mod tests {
             .join("\n"),
         )
         .expect("write own thread");
-        let stats = parse_codex_subagent_stats(&dir, "solo").expect("stats for an own thread");
+        let stats = parse_codex_subagent_stats(&dir, "solo", None, "parent")
+            .expect("stats for an own thread");
         assert_eq!(stats.tool_calls.len(), 1);
 
         let _ = fs::remove_dir_all(dir);
@@ -23955,6 +24109,19 @@ MEMORY.md:1-2|note=[ctx]
         );
 
         let parser = CodexParser::with_base_dir(sessions_dir.clone());
+        // Losing and restoring the same-thread ancestor must also invalidate
+        // the cached None from an apparently unstarted attached thread.
+        let previous = sessions_dir
+            .join("2026/09/21")
+            .join(format!("rollout-2026-09-21T10-01-00-{side_id}.jsonl"));
+        let aside = temp_dir.path().join("previous.jsonl");
+        fs::rename(&previous, &aside).unwrap();
+        assert!(parser
+            .list_conversations()
+            .unwrap()
+            .iter()
+            .all(|s| s.id != side_id));
+        fs::rename(&aside, &previous).unwrap();
         let listed_keep = parser.list_conversations().expect("list keep revert");
         assert!(
             listed_keep.iter().any(|s| s.id == side_id),
@@ -24242,10 +24409,12 @@ MEMORY.md:1-2|note=[ctx]
             1,
             std::io::ErrorKind::PermissionDenied,
         );
-        let (miss_stats, _, miss_state) = parse_codex_subagent_stats_tracked_win(&sessions, "child1");
+        let (miss_stats, _, miss_state) =
+            parse_codex_subagent_stats_tracked_win(&sessions, "child1", None, "parent");
         assert!(miss_stats.is_none());
         assert!(miss_state.is_unverifiable());
-        let (ok_stats, _, ok_state) = parse_codex_subagent_stats_tracked_win(&sessions, "child1");
+        let (ok_stats, _, ok_state) =
+            parse_codex_subagent_stats_tracked_win(&sessions, "child1", None, "parent");
         assert!(ok_stats.is_some());
         assert!(ok_state.is_verified());
     }

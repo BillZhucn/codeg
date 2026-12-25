@@ -24,6 +24,7 @@ use crate::acp::forge_watch::{
     MAX_FORGE_WATCH_NOTE_CHARS,
 };
 use crate::acp::manager::ConnectionManager;
+use crate::db::error::DbError;
 use crate::db::service::conversation_service;
 use crate::db::AppDatabase;
 use crate::forge::{normalize_repo, DeliveryTarget, ForgeError, ForgeItemKind, ForgeProvider};
@@ -35,6 +36,20 @@ use store::{
     new_shared_store, new_watch_id, PrWatchSnapshot, SharedWatchStore, StoredForgeWatch,
     WorkflowRunWatchSnapshot,
 };
+
+/// These consumers only need the row itself, without sidebar extras. An
+/// empty result means deleted; a failed query must leave the watches intact.
+async fn live_conversation(
+    db: &AppDatabase,
+    id: i32,
+) -> Result<Option<crate::models::DbConversationSummary>, DbError> {
+    Ok(conversation_service::list_by_ids(&db.conn, &[id]).await?.pop())
+}
+
+fn storage_failure(error: DbError) -> &'static str {
+    tracing::warn!("[forge_watch] store operation failed: {error}");
+    "Could not access the watch store. Check the database and retry."
+}
 
 /// Production [`ForgeWatchAccess`] implementation shared across Tauri and Axum.
 pub struct ForgeWatchService {
@@ -92,13 +107,13 @@ impl ForgeWatchService {
     pub async fn list_active_for_conversation(
         &self,
         conversation_id: i32,
-    ) -> Vec<ForgeWatchSummary> {
-        store::refresh_from_db(&self.db.conn, &self.store).await;
+    ) -> Result<Vec<ForgeWatchSummary>, DbError> {
+        store::refresh_from_db(&self.db.conn, &self.store).await?;
         let guard = self.store.lock().await;
-        guard.active_summaries_for(conversation_id)
+        Ok(guard.active_summaries_for(conversation_id))
     }
 
-    pub async fn cancel_by_watch_id(&self, watch_id: &str) -> bool {
+    pub async fn cancel_by_watch_id(&self, watch_id: &str) -> Result<bool, DbError> {
         let conv_id = store::mutate_and_persist(
             &self.db.conn,
             &self.data_dir,
@@ -117,13 +132,11 @@ impl ForgeWatchService {
                 Some(w.conversation_id)
             },
         )
-        .await;
+        .await?;
         if let Some(cid) = conv_id {
             self.emit_changed(cid).await;
-            true
-        } else {
-            false
         }
+        Ok(conv_id.is_some())
     }
 
     async fn resolve_target(
@@ -235,11 +248,15 @@ impl ForgeWatchAccess for ForgeWatchService {
                 "Calling connection is not bound to a persisted conversation.",
             );
         };
-        let conv = match conversation_service::get_by_id(&self.db.conn, conversation_id).await {
-            Ok(row) => row,
-            Err(e) => {
-                return WatchPullRequestOutcome::refused("conversation_not_found", e.to_string())
+        let conv = match live_conversation(&self.db, conversation_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return WatchPullRequestOutcome::refused(
+                    "conversation_not_found",
+                    "The calling conversation no longer exists.",
+                )
             }
+            Err(e) => return WatchPullRequestOutcome::refused("storage_error", storage_failure(e)),
         };
 
         let (provider, server_host, owner_repo, maybe_num, maybe_url) = match self
@@ -403,7 +420,7 @@ impl ForgeWatchAccess for ForgeWatchService {
         let note = normalize_note(input.note);
         let now = Utc::now();
 
-        let Some(summary) = store::mutate_and_persist(
+        let summary = match store::mutate_and_persist(
             &self.db.conn,
             &self.data_dir,
             &self.write_gate,
@@ -481,13 +498,17 @@ impl ForgeWatchAccess for ForgeWatchService {
             },
         )
         .await
-        else {
-            return WatchPullRequestOutcome::refused(
-                "limit_exceeded",
-                format!(
-                    "This session already has {MAX_ACTIVE_WATCHES_PER_SESSION} active watches. Unwatch one first."
-                ),
-            );
+        {
+            Ok(Some(summary)) => summary,
+            Ok(None) => {
+                return WatchPullRequestOutcome::refused(
+                    "limit_exceeded",
+                    format!(
+                        "This session already has {MAX_ACTIVE_WATCHES_PER_SESSION} active watches. Unwatch one first."
+                    ),
+                )
+            }
+            Err(e) => return WatchPullRequestOutcome::refused("storage_error", storage_failure(e)),
         };
 
         self.emit_changed(conversation_id).await;
@@ -521,11 +542,15 @@ impl ForgeWatchAccess for ForgeWatchService {
                 "Calling connection is not bound to a persisted conversation.",
             );
         };
-        let conv = match conversation_service::get_by_id(&self.db.conn, conversation_id).await {
-            Ok(row) => row,
-            Err(e) => {
-                return WatchWorkflowRunOutcome::refused("conversation_not_found", e.to_string())
+        let conv = match live_conversation(&self.db, conversation_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return WatchWorkflowRunOutcome::refused(
+                    "conversation_not_found",
+                    "The calling conversation no longer exists.",
+                )
             }
+            Err(e) => return WatchWorkflowRunOutcome::refused("storage_error", storage_failure(e)),
         };
 
         let (provider, server_host, owner_repo, maybe_run_id, maybe_url) = match self
@@ -628,7 +653,7 @@ impl ForgeWatchAccess for ForgeWatchService {
             etag: run.etag,
         };
 
-        let Some(summary) = store::mutate_and_persist(
+        let summary = match store::mutate_and_persist(
             &self.db.conn,
             &self.data_dir,
             &self.write_gate,
@@ -703,13 +728,17 @@ impl ForgeWatchAccess for ForgeWatchService {
             },
         )
         .await
-        else {
-            return WatchWorkflowRunOutcome::refused(
-                "limit_exceeded",
-                format!(
-                    "This session already has {MAX_ACTIVE_WATCHES_PER_SESSION} active watches. Unwatch one first."
-                ),
-            );
+        {
+            Ok(Some(summary)) => summary,
+            Ok(None) => {
+                return WatchWorkflowRunOutcome::refused(
+                    "limit_exceeded",
+                    format!(
+                        "This session already has {MAX_ACTIVE_WATCHES_PER_SESSION} active watches. Unwatch one first."
+                    ),
+                )
+            }
+            Err(e) => return WatchWorkflowRunOutcome::refused("storage_error", storage_failure(e)),
         };
 
         self.emit_changed(conversation_id).await;
@@ -752,7 +781,7 @@ impl ForgeWatchAccess for ForgeWatchService {
             .or_else(|| parsed_url.as_ref().map(|p| p.number));
 
         let now = Utc::now();
-        let (removed_ids, remaining) = store::mutate_and_persist(
+        let (removed_ids, remaining) = match store::mutate_and_persist(
             &self.db.conn,
             &self.data_dir,
             &self.write_gate,
@@ -793,7 +822,11 @@ impl ForgeWatchAccess for ForgeWatchService {
                 (removed, remaining)
             },
         )
-        .await;
+        .await
+        {
+            Ok(result) => result,
+            Err(e) => return UnwatchForgeOutcome::refused("storage_error", storage_failure(e)),
+        };
 
         if !removed_ids.is_empty() {
             self.emit_changed(conversation_id).await;

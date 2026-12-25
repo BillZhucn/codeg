@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::acp::forge_watch::{ForgeWatchKind, ForgeWatchState, ForgeWatchSummary};
+use crate::db::error::DbError;
 use crate::db::service::app_metadata_service;
 use crate::forge::feedback::FeedbackItem;
 use crate::forge::github::WatchFeedbackPageState;
@@ -361,9 +362,12 @@ pub fn new_watch_id() -> String {
     format!("fw_{}", &raw[..12])
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WatchStore {
     pub watches: Vec<StoredForgeWatch>,
+    // The single poller stops on an acknowledgement error. Retry only that
+    // write, never a second prompt while this process still owns the poller.
+    pub(super) pending_ack: Option<(String, Vec<String>)>,
     loaded: bool,
     last_persisted_json: Option<String>,
     /// Per-account rate-limit cooldown until timestamp (in-memory only).
@@ -371,9 +375,13 @@ pub struct WatchStore {
 }
 
 impl WatchStore {
-    pub fn sync_from_db_raw(&mut self, raw: Option<String>, now: DateTime<Utc>) -> Vec<i32> {
+    pub fn sync_from_db_raw(
+        &mut self,
+        raw: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<i32>, DbError> {
         if self.loaded && raw == self.last_persisted_json {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let prev_active_by_conv: HashMap<i32, Vec<ForgeWatchSummary>> = {
             let mut map: HashMap<i32, Vec<ForgeWatchSummary>> = HashMap::new();
@@ -407,14 +415,8 @@ impl WatchStore {
             .collect();
 
         let mut next_watches = match raw.as_deref() {
-            Some(json) => match serde_json::from_str::<Vec<StoredForgeWatch>>(json) {
-                Ok(items) => items,
-                Err(e) => {
-                    tracing::warn!("[forge_watch] failed to parse persisted watches: {e}");
-                    self.loaded = true;
-                    return Vec::new();
-                }
-            },
+            Some(json) => serde_json::from_str::<Vec<StoredForgeWatch>>(json)
+                .map_err(|e| DbError::Validation(format!("Invalid forge watch data: {e}")))?,
             None => Vec::new(),
         };
 
@@ -454,7 +456,7 @@ impl WatchStore {
         self.watches = next_watches;
         self.loaded = true;
         self.last_persisted_json = raw;
-        changed_convs
+        Ok(changed_convs)
     }
 
     pub fn active_summaries_for(&self, conversation_id: i32) -> Vec<ForgeWatchSummary> {
@@ -483,13 +485,14 @@ impl WatchStore {
 
     /// Returns the serialized JSON to write if persistence state changed,
     /// or `None` when nothing changed (zero-write guarantee).
-    pub fn take_dirty_json(&mut self, now: DateTime<Utc>) -> Option<String> {
+    pub fn take_dirty_json(&mut self, now: DateTime<Utc>) -> Result<Option<String>, DbError> {
         self.prune_ended(now);
-        let serialized = serde_json::to_string(&self.watches).ok()?;
+        let serialized = serde_json::to_string(&self.watches)
+            .map_err(|e| DbError::Validation(format!("Cannot encode forge watches: {e}")))?;
         if self.last_persisted_json.as_deref() == Some(serialized.as_str()) {
-            return None;
+            return Ok(None);
         }
-        Some(serialized)
+        Ok(Some(serialized))
     }
 
     pub fn mark_persisted(&mut self, json: String) {
@@ -505,12 +508,12 @@ pub fn new_shared_store() -> SharedWatchStore {
 
 /// Exclusive advisory lock file serializing read-modify-write store mutations
 /// across desktop and server processes sharing the same `data_dir`.
-async fn acquire_store_lock(data_dir: &Path) -> Option<std::fs::File> {
+async fn acquire_store_lock(data_dir: &Path) -> Result<std::fs::File, DbError> {
     let lock_path = data_dir.join(format!(
         "{}.forge-watch-store.lock",
         crate::db::database_file_name()
     ));
-    match tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+    tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -520,74 +523,181 @@ async fn acquire_store_lock(data_dir: &Path) -> Option<std::fs::File> {
         Ok(file)
     })
     .await
-    {
-        Ok(Ok(file)) => Some(file),
-        Ok(Err(e)) => {
-            tracing::warn!("[forge_watch] store lock failed: {e}");
-            None
-        }
-        Err(e) => {
-            tracing::warn!("[forge_watch] store lock task join failed: {e}");
-            None
-        }
-    }
+    .map_err(std::io::Error::other)?
+    .map_err(DbError::from)
 }
 
-/// Refresh in-memory watches from SQLite (single indexed primary-key read,
-/// zero disk write). Returns `conversation_id`s whose active watch summaries
-/// changed relative to the previous in-memory view.
-pub async fn refresh_from_db(conn: &DatabaseConnection, store: &SharedWatchStore) -> Vec<i32> {
-    let raw = app_metadata_service::get_value(conn, KEY_FORGE_WATCHES)
-        .await
-        .ok()
-        .flatten();
+/// Serialize the indexed read with publication of a successful write so an
+/// older snapshot cannot overwrite a newer one.
+pub async fn refresh_from_db(
+    conn: &DatabaseConnection,
+    store: &SharedWatchStore,
+) -> Result<Vec<i32>, DbError> {
     let mut guard = store.lock().await;
+    let raw = app_metadata_service::get_value(conn, KEY_FORGE_WATCHES).await?;
     guard.sync_from_db_raw(raw, Utc::now())
 }
 
-/// Atomically reload the latest DB blob under an inter-process advisory lock,
-/// apply `mutate`, and persist back only if the serialized JSON changed.
+/// Never run a mutation against an unreadable snapshot or without the lock.
+/// Stage it separately so a failed write (or cancellation during the await)
+/// cannot make an uncommitted change visible to the poller or UI.
 pub async fn mutate_and_persist<F, R>(
     conn: &DatabaseConnection,
     data_dir: &Path,
     write_gate: &Mutex<()>,
     store: &SharedWatchStore,
     mutate: F,
-) -> R
+) -> Result<R, DbError>
 where
     F: FnOnce(&mut WatchStore) -> R,
 {
     let _gate = write_gate.lock().await;
-    let _file_lock = acquire_store_lock(data_dir).await;
-    let raw = app_metadata_service::get_value(conn, KEY_FORGE_WATCHES)
-        .await
-        .ok()
-        .flatten();
+    let _file_lock = acquire_store_lock(data_dir).await?;
+    let mut guard = store.lock().await;
+    let raw = app_metadata_service::get_value(conn, KEY_FORGE_WATCHES).await?;
     let now = Utc::now();
-    let (result, payload) = {
-        let mut guard = store.lock().await;
-        guard.sync_from_db_raw(raw, now);
-        let result = mutate(&mut guard);
-        let payload = guard.take_dirty_json(now);
-        (result, payload)
-    };
-    if let Some(json) = payload {
-        match app_metadata_service::upsert_value(conn, KEY_FORGE_WATCHES, &json).await {
-            Ok(()) => {
-                let mut guard = store.lock().await;
-                guard.mark_persisted(json);
-            }
-            Err(e) => {
-                tracing::warn!("[forge_watch] failed to persist watches: {e}");
-            }
-        }
+    guard.sync_from_db_raw(raw, now)?;
+    let mut staged = guard.clone();
+    let result = mutate(&mut staged);
+    if let Some(json) = staged.take_dirty_json(now)? {
+        app_metadata_service::upsert_value(conn, KEY_FORGE_WATCHES, &json).await?;
+        staged.mark_persisted(json);
     }
-    result
+    *guard = staged;
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::acp::forge_watch::ForgeWatchRuntimeConfig;
+    use crate::acp::manager::ConnectionManager;
+    use crate::db::test_helpers::fresh_in_memory_db;
+    use crate::forge_watch::{poll, ForgeWatchService};
+    use crate::web::event_bridge::EventEmitter;
+    use sea_orm::{ConnectionTrait, Database};
+
+    async fn service_with_watch(dir: &Path, watch: StoredForgeWatch) -> ForgeWatchService {
+        let db = fresh_in_memory_db().await;
+        let json = serde_json::to_string(&[watch]).unwrap();
+        app_metadata_service::upsert_value(&db.conn, KEY_FORGE_WATCHES, &json)
+            .await
+            .unwrap();
+        let service = ForgeWatchService::new(
+            Arc::new(db),
+            Arc::new(ConnectionManager::new()),
+            EventEmitter::Noop,
+            dir.to_path_buf(),
+            ForgeWatchRuntimeConfig::new(),
+        );
+        refresh_from_db(&service.db.conn, &service.store).await.unwrap();
+        service
+    }
+
+    async fn reject_writes(conn: &DatabaseConnection) {
+        conn.execute_unprepared(
+            "CREATE TRIGGER reject_writes BEFORE INSERT ON app_metadata
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_lock_and_decode_failures_never_apply_a_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service_with_watch(dir.path(), sample_watch("fw", 1, Utc::now())).await;
+        let store = &service.store;
+        let gate = &service.write_gate;
+        let unavailable = Database::connect("sqlite::memory:").await.unwrap(); // No tables.
+        assert!(refresh_from_db(&unavailable, store).await.is_err());
+        fn never(_: &mut WatchStore) {
+            panic!("mutation ran without a valid snapshot");
+        }
+        assert!(mutate_and_persist(&unavailable, dir.path(), gate, store, never).await.is_err());
+        let conn = &service.db.conn;
+        let missing_dir = dir.path().join("missing");
+        assert!(mutate_and_persist(conn, &missing_dir, gate, store, never).await.is_err());
+        app_metadata_service::upsert_value(conn, KEY_FORGE_WATCHES, "{").await.unwrap();
+        assert!(service.list_active_for_conversation(1).await.is_err());
+        assert!(service.cancel_by_watch_id("fw").await.is_err());
+        assert_eq!(store.lock().await.active_count_for(1), 1);
+        assert_eq!(
+            app_metadata_service::get_value(conn, KEY_FORGE_WATCHES).await.unwrap().as_deref(),
+            Some("{")
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_write_leaves_the_committed_watch_and_no_phantom_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service_with_watch(dir.path(), sample_watch("fw", 1, Utc::now())).await;
+        let conn = &service.db.conn;
+        reject_writes(conn).await;
+        assert!(service.cancel_by_watch_id("fw").await.is_err());
+        let result = mutate_and_persist(
+            conn,
+            dir.path(),
+            &service.write_gate,
+            &service.store,
+            |guard| guard.watches.push(sample_watch("fw2", 2, Utc::now())),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(service.list_active_for_conversation(1).await.unwrap().len(), 1);
+        assert!(service.list_active_for_conversation(2).await.unwrap().is_empty());
+        // The same trigger would fail an unnecessary write.
+        mutate_and_persist(conn, dir.path(), &service.write_gate, &service.store, |_| {})
+            .await
+            .unwrap();
+        conn.execute_unprepared("DROP TRIGGER reject_writes").await.unwrap();
+        assert!(service.cancel_by_watch_id("fw").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn not_modified_advances_the_clock_without_writing_or_masking_a_failed_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let delay = Duration::seconds(45);
+        let mut watch = sample_watch("fw", 1, now);
+        let service = service_with_watch(dir.path(), watch.clone()).await;
+        let conn = &service.db.conn;
+        reject_writes(conn).await;
+        poll::record_not_modified(&service, &watch, now, delay).await.unwrap();
+        assert_eq!(service.store.lock().await.watches[0].next_poll_at, Some(now + delay));
+
+        conn.execute_unprepared("DROP TRIGGER reject_writes").await.unwrap();
+        watch.last_error = Some("rate limit".into());
+        let raw = serde_json::to_string(std::slice::from_ref(&watch)).unwrap();
+        app_metadata_service::upsert_value(conn, KEY_FORGE_WATCHES, &raw).await.unwrap();
+        refresh_from_db(conn, &service.store).await.unwrap();
+        reject_writes(conn).await;
+        assert!(poll::record_not_modified(&service, &watch, now, delay).await.is_err());
+        assert_eq!(service.store.lock().await.watches[0].last_error, watch.last_error);
+        conn.execute_unprepared("DROP TRIGGER reject_writes").await.unwrap();
+        poll::record_not_modified(&service, &watch, now, delay).await.unwrap();
+        assert!(service.store.lock().await.watches[0].last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_acknowledgement_retries_the_write_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watch = sample_watch("fw", 1, Utc::now());
+        watch.state = ForgeWatchState::Ended;
+        watch.enqueue_wake("done".into());
+        let service = service_with_watch(dir.path(), watch).await;
+        let conn = &service.db.conn;
+        service.store.lock().await.pending_ack = Some(("fw".into(), vec!["done".into()]));
+        reject_writes(conn).await;
+        assert!(poll::poller_tick(&service).await.is_err());
+        assert!(service.store.lock().await.pending_ack.is_some());
+        conn.execute_unprepared("DROP TRIGGER reject_writes").await.unwrap();
+        poll::poller_tick(&service).await.unwrap();
+        let guard = service.store.lock().await;
+        assert!(guard.pending_ack.is_none());
+        assert!(guard.watches[0].pending_wake_messages.is_empty());
+    }
 
     fn sample_watch(watch_id: &str, conv_id: i32, updated_at: DateTime<Utc>) -> StoredForgeWatch {
         StoredForgeWatch {
@@ -636,12 +746,12 @@ mod tests {
         w1.next_poll_at = Some(future_poll);
         w1.last_checked_at = Some(t0);
         let raw_initial = serde_json::to_string(&vec![w1.clone()]).unwrap();
-        let changed = store.sync_from_db_raw(Some(raw_initial.clone()), t1);
+        let changed = store.sync_from_db_raw(Some(raw_initial.clone()), t1).unwrap();
         assert_eq!(changed, vec![10]);
 
         // Unchanged raw JSON is a strict no-op and preserves poll clock.
         store.watches[0].next_poll_at = Some(future_poll);
-        assert!(store.sync_from_db_raw(Some(raw_initial), t1).is_empty());
+        assert!(store.sync_from_db_raw(Some(raw_initial), t1).unwrap().is_empty());
         assert_eq!(store.watches[0].next_poll_at, Some(future_poll));
 
         // External process registers fw_2 on conv 20 and cancels fw_1 on conv 10.
@@ -651,7 +761,7 @@ mod tests {
         w1_cancelled.updated_at = t1;
         let w2 = sample_watch("fw_2", 20, t1);
         let raw_next = serde_json::to_string(&vec![w1_cancelled, w2]).unwrap();
-        let changed = store.sync_from_db_raw(Some(raw_next), t1);
+        let changed = store.sync_from_db_raw(Some(raw_next), t1).unwrap();
         assert_eq!(changed, vec![10, 20]);
         assert_eq!(store.watches[0].state, ForgeWatchState::Ended);
         assert_eq!(store.watches[1].next_poll_at, Some(t1));
