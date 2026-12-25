@@ -101,7 +101,11 @@ import {
   type SessionSettingTarget,
 } from "@/lib/session-settings"
 import { useAgentSkills } from "@/hooks/use-agent-skills"
-import { isPrimaryPointerCoarse } from "@/hooks/use-is-coarse-pointer"
+import {
+  isPrimaryPointerCoarse,
+  useIsCoarsePointer,
+} from "@/hooks/use-is-coarse-pointer"
+import { useMobileUi } from "@/contexts/mobile-ui-context"
 import { useAgentVocabulary } from "@/hooks/use-agent-vocabulary"
 import {
   clearMessageInputDraftV2,
@@ -745,6 +749,14 @@ export function MessageInput({
   // works over the editable text. Resolved on the client after mount so SSR and
   // the first client render agree (no hydration mismatch on the trigger).
   const [clipboardReadSupported, setClipboardReadSupported] = useState(false)
+  const mobileUi = useMobileUi()
+  const isCoarsePointer = useIsCoarsePointer()
+  const customContextMenuEnabled =
+    clipboardReadSupported && !mobileUi && !isCoarsePointer
+  const [contextMenuOpen, setContextMenuOpen] = useState(false)
+  // Tracks whether the most recent pointer gesture was direct touch/pen so
+  // hybrid fine-pointer touchscreen laptops still keep native menus on touch.
+  const lastPointerWasDirectRef = useRef(false)
   // Snapshotted when the custom right-click menu opens: whether the editor holds
   // a non-empty selection, which gates the Cut/Copy items. Read from the editor's
   // ProseMirror state (not the DOM Selection) so it stays correct after the radix
@@ -754,6 +766,10 @@ export function MessageInput({
   // so every item below acts on it. Null when the pointer found nothing to act
   // on (whitespace, the chrome around the text); cleared when the menu closes.
   const [contextToken, setContextToken] = useState<TextToken | null>(null)
+  if (!customContextMenuEnabled && contextMenuOpen) {
+    setContextMenuOpen(false)
+    setContextToken(null)
+  }
   const isPromptingRef = useRef(isPrompting)
   const hydratedRef = useRef(false)
   // Tracks the last queue-item id hydrated, so a re-edit of the *same* item
@@ -1736,6 +1752,18 @@ export function MessageInput({
     editor.chain().focus().selectAll().run()
   }, [editingDisabled])
 
+  const handleComposerPointerDownCapture = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      lastPointerWasDirectRef.current =
+        event.pointerType === "touch" || event.pointerType === "pen"
+    },
+    []
+  )
+
+  const handleComposerKeyDownCapture = useCallback(() => {
+    lastPointerWasDirectRef.current = false
+  }, [])
+
   // A right click over the text picks up the token under the pointer first — an
   // address, a link, a path, a word — and selects it, so Cut/Copy and the
   // token's own row act on it without the user highlighting anything by hand. A
@@ -1747,6 +1775,10 @@ export function MessageInput({
   // no text under those to mean anything.
   const handleComposerContextMenu = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
+      if (mobileUi || isCoarsePointer || lastPointerWasDirectRef.current) {
+        setContextToken(null)
+        return
+      }
       const editor = editorRef.current?.getEditor()
       const target = event.target
       const overText =
@@ -1759,7 +1791,7 @@ export function MessageInput({
         selectTokenForContextMenu(editor, event.clientX, event.clientY)
       )
     },
-    []
+    [isCoarsePointer, mobileUi]
   )
 
   // Opening the custom right-click menu: snapshot whether there's a selection
@@ -1772,14 +1804,19 @@ export function MessageInput({
   const handleContextMenuOpenChange = useCallback(
     (open: boolean) => {
       if (!open) {
+        setContextMenuOpen(false)
         setContextToken(null)
+        return
+      }
+      if (!customContextMenuEnabled || lastPointerWasDirectRef.current) {
         return
       }
       const editor = editorRef.current?.getEditor()
       setContextSelectionActive(editor ? !editor.state.selection.empty : false)
+      setContextMenuOpen(true)
       menuShortcuts.refreshQuickMessages()
     },
-    [menuShortcuts]
+    [customContextMenuEnabled, menuShortcuts]
   )
 
   // Plain-text ("paste without formatting") paste, shared by the custom
@@ -2778,13 +2815,28 @@ export function MessageInput({
             "ring-1 ring-primary/40"
         )}
       >
-        <ContextMenu onOpenChange={handleContextMenuOpenChange}>
-          {/* Disabled in non-secure web (no async clipboard read) so the native
-              context menu — whose Paste still works over the editor text — is
-              not suppressed. Desktop/secure-web get the full custom menu. */}
-          <ContextMenuTrigger asChild disabled={!clipboardReadSupported}>
+        <ContextMenu
+          open={customContextMenuEnabled && contextMenuOpen}
+          onOpenChange={handleContextMenuOpenChange}
+        >
+          {/* Disabled in non-secure web (no async clipboard read) and on
+              mobile/touch (`mobileUi` or coarse pointer) so the native editing
+              menu and touch callout stay intact; quick messages remain
+              available in the "+" menu (`ComposerAddMenu`). Desktop/secure-web
+              get the full custom menu. */}
+          <ContextMenuTrigger
+            asChild
+            disabled={!customContextMenuEnabled}
+            style={
+              customContextMenuEnabled
+                ? undefined
+                : { WebkitTouchCallout: "default" }
+            }
+          >
             <div
               {...chromeFocus}
+              onPointerDownCapture={handleComposerPointerDownCapture}
+              onKeyDownCapture={handleComposerKeyDownCapture}
               onContextMenuCapture={handleComposerContextMenu}
               className={cn(
                 // `codeg-composer-chrome` paints the text I-beam across the box's
