@@ -307,11 +307,14 @@ pub struct BrokerWatchWorkflowRunRequest {
 
 /// Stop watching one or all PR / workflow-run watches belonging to the calling
 /// session (`unwatch_pull_request` / `unwatch_workflow_run`).
+///
+/// Field is named `watch_kind` (not `kind`) so it does not collide with
+/// `BrokerMessage`'s `#[serde(tag = "kind")]` envelope tag.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrokerUnwatchForgeRequest {
     pub token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<crate::acp::forge_watch::ForgeWatchKind>,
+    pub watch_kind: Option<crate::acp::forge_watch::ForgeWatchKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1946,7 +1949,7 @@ mod tests {
 
         let unwatch = BrokerMessage::UnwatchForge(BrokerUnwatchForgeRequest {
             token: "tok-unwatch".into(),
-            kind: Some(crate::acp::forge_watch::ForgeWatchKind::PullRequest),
+            watch_kind: Some(crate::acp::forge_watch::ForgeWatchKind::PullRequest),
             watch_id: Some("fw_123".into()),
             url: None,
             repository: None,
@@ -1956,11 +1959,12 @@ mod tests {
         });
         let unwatch_json = serde_json::to_value(&unwatch).unwrap();
         assert_eq!(unwatch_json["kind"], "unwatch_forge");
+        assert_eq!(unwatch_json["watch_kind"], "pull_request");
         match serde_json::from_value::<BrokerMessage>(unwatch_json).unwrap() {
             BrokerMessage::UnwatchForge(req) => {
                 assert_eq!(req.token, "tok-unwatch");
                 assert_eq!(
-                    req.kind,
+                    req.watch_kind,
                     Some(crate::acp::forge_watch::ForgeWatchKind::PullRequest)
                 );
                 assert_eq!(req.watch_id.as_deref(), Some("fw_123"));

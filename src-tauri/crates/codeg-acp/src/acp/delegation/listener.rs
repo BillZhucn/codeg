@@ -1368,7 +1368,7 @@ impl DelegationListener {
             .unwatch(
                 &entry.parent_connection_id,
                 UnwatchForgeInput {
-                    kind: req.kind,
+                    kind: req.watch_kind,
                     watch_id: req.watch_id,
                     url: req.url,
                     repository: req.repository,
@@ -5754,7 +5754,7 @@ mod tests {
 
         let bad_unwatch = serve(BrokerMessage::UnwatchForge(BrokerUnwatchForgeRequest {
             token: "bad".into(),
-            kind: None,
+            watch_kind: None,
             watch_id: None,
             url: None,
             repository: None,
@@ -5768,7 +5768,7 @@ mod tests {
 
         let ok_unwatch = serve(BrokerMessage::UnwatchForge(BrokerUnwatchForgeRequest {
             token: "tok-fw".into(),
-            kind: None,
+            watch_kind: None,
             watch_id: Some("fw_1".into()),
             url: None,
             repository: None,

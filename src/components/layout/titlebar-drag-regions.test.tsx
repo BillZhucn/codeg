@@ -152,7 +152,10 @@ vi.mock("@tauri-apps/api/window", () => ({
     close: async () => {},
   }),
 }))
-vi.mock("@/lib/platform", () => ({ isDesktop: () => true }))
+vi.mock("@/lib/platform", () => ({
+  isDesktop: () => true,
+  subscribe: () => Promise.resolve(() => {}),
+}))
 vi.mock("@/lib/api", () => ({
   openSettingsWindow: vi.fn(async () => {}),
   updateConversationTitle: vi.fn(async () => {}),

@@ -1612,7 +1612,7 @@ async fn build_tools_call_spawn(
             };
             let req = BrokerUnwatchForgeRequest {
                 token: ctx.token.clone(),
-                kind,
+                watch_kind: kind,
                 watch_id,
                 url: opt_str("url"),
                 repository: opt_str("repository"),
