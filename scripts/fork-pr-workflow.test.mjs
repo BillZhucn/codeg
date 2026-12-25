@@ -1979,6 +1979,83 @@ test("findExistingCodexReviewTrigger retries after failed status and detects usa
       createdAt: "2026-12-24T22:30:00Z",
     }
   )
+
+  // Newer manual untagged @codex review after failedAt must not be masked by
+  // the older failed script-tagged comment
+  const manualRetryComments = [
+    ...failedComments,
+    {
+      id: 5,
+      user: { login: "BillZhucn" },
+      created_at: "2026-12-24T22:25:00Z",
+      body: "@codex review",
+    },
+  ]
+  assert.deepEqual(
+    findExistingCodexReviewTrigger(
+      headSha,
+      manualRetryComments,
+      "2026-12-24T22:15:00Z"
+    ),
+    {
+      blocked: true,
+      reason: "already_requested",
+      headSha,
+      commentId: 5,
+      createdAt: "2026-12-24T22:25:00Z",
+    }
+  )
+
+  // Older untagged @codex review followed by newer failed tagged request still
+  // allows retrying the failed request
+  const olderUntaggedComments = [
+    {
+      id: 6,
+      user: { login: "BillZhucn" },
+      created_at: "2026-12-24T22:16:00Z",
+      body: "@codex review",
+    },
+    ...failedComments,
+  ]
+  assert.deepEqual(
+    findExistingCodexReviewTrigger(
+      headSha,
+      olderUntaggedComments,
+      "2026-12-24T22:15:00Z"
+    ),
+    { blocked: false, retryingFailed: true }
+  )
+
+  // Tagged request with missing created_at stays conservatively blocked even
+  // when an older untagged request also exists
+  const untimestampedTaggedComments = [
+    {
+      id: 7,
+      user: { login: "BillZhucn" },
+      created_at: "2026-12-24T22:16:00Z",
+      body: "@codex review",
+    },
+    {
+      id: 8,
+      user: { login: "BillZhucn" },
+      body: `@codex review\n<!-- fork-pr-review-request:v1 ${headSha} -->`,
+    },
+    failedComments[1],
+  ]
+  assert.deepEqual(
+    findExistingCodexReviewTrigger(
+      headSha,
+      untimestampedTaggedComments,
+      "2026-12-24T22:15:00Z"
+    ),
+    {
+      blocked: true,
+      reason: "already_requested",
+      headSha,
+      commentId: 8,
+      createdAt: null,
+    }
+  )
 })
 
 test("summarizeCodexReviewRounds, P0/P1 gating, exempt PRs, and merge --skip-review-check", () => {

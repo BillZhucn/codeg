@@ -212,8 +212,8 @@ jobs:
           else
             GIT_NAME="github-actions[bot]"
             GIT_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
-            echo "::warning::FORK_ACP_BOT_TOKEN is not configured; PRs and @codex review comments authored by github-actions[bot] will not auto-trigger Codex review or fork-acp-autopromote.yml."
-            echo "- ⚠️ 未配置 \`FORK_ACP_BOT_TOKEN\`：本次将退回 \`GITHUB_TOKEN\` 建 PR，\`@codex review\` 与 \`fork-acp-autopromote.yml\` 无法自动触发（请配置单仓最小权限 Fine-grained PAT）。" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::FORK_ACP_BOT_TOKEN is not configured; Draft PRs created by github-actions[bot] will not auto-trigger Fork CI (configure a single-repo Fine-grained PAT or manually run fork-acp-autopromote.yml via workflow_dispatch)."
+            echo "- ⚠️ 未配置 \`FORK_ACP_BOT_TOKEN\`：本次将退回 \`GITHUB_TOKEN\` 建 Draft PR，不会自动触发 \`Fork CI\`（请配置单仓最小权限 Fine-grained PAT，或手动通过 \`workflow_dispatch\` 运行 \`fork-acp-autopromote.yml\`）。" >> "$GITHUB_STEP_SUMMARY"
           fi
           git config user.name "${GIT_NAME}"
           git config user.email "${GIT_EMAIL}"
