@@ -202,7 +202,7 @@ describe("StatusBarMcp", () => {
           { key: "ask", enabled: true },
           { key: "sessions", enabled: false },
           { key: "session_messaging", enabled: true },
-      { key: "forge_watch", enabled: true },
+          { key: "forge_watch", enabled: true },
           { key: "automations", enabled: false },
           { key: "taskboard", enabled: false },
         ],

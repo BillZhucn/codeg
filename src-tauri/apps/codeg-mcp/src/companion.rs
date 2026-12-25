@@ -6312,6 +6312,7 @@ mod tests {
         ask: false,
         sessions: true,
         session_messaging: false,
+        forge_watch: false,
         tasks: false,
         result: false,
         automations: false,

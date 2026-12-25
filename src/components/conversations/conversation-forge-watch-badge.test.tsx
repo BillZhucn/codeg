@@ -160,7 +160,9 @@ describe("ConversationForgeWatchBadge", () => {
 
   it("updates live on forge-watch://changed events", async () => {
     renderBadge(42)
-    await waitFor(() => expect(handlers.has(FORGE_WATCH_CHANGED_EVENT)).toBe(true))
+    await waitFor(() =>
+      expect(handlers.has(FORGE_WATCH_CHANGED_EVENT)).toBe(true)
+    )
 
     const emit = handlers.get(FORGE_WATCH_CHANGED_EVENT)
     act(() => {

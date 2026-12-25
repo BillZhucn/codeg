@@ -11,6 +11,7 @@ import {
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
+import { BrowserLink } from "@/components/ui/browser-link"
 import { Button } from "@/components/ui/button"
 import {
   Popover,
@@ -30,7 +31,9 @@ interface ConversationForgeWatchBadgeProps {
   conversationId: number | null
 }
 
-function activeOnly(list: ForgeWatchSummary[] | undefined): ForgeWatchSummary[] {
+function activeOnly(
+  list: ForgeWatchSummary[] | undefined
+): ForgeWatchSummary[] {
   if (!Array.isArray(list)) return []
   return list.filter((w) => w.state === "watching")
 }
@@ -45,7 +48,6 @@ export const ConversationForgeWatchBadge = memo(
 
     useEffect(() => {
       if (conversationId == null) {
-        // eslint-disable-next-line react-hooks/set-state-in-effect -- clears state when detached from a conversation
         setWatches([])
         return
       }
@@ -188,10 +190,8 @@ export const ConversationForgeWatchBadge = memo(
                           aria-hidden
                         />
                         {watch.url ? (
-                          <a
+                          <BrowserLink
                             href={watch.url}
-                            target="_blank"
-                            rel="noreferrer"
                             className="inline-flex min-w-0 items-center gap-1 truncate hover:underline"
                             title={t("openExternal")}
                           >
@@ -200,7 +200,7 @@ export const ConversationForgeWatchBadge = memo(
                               className="h-3 w-3 shrink-0 opacity-70"
                               aria-hidden
                             />
-                          </a>
+                          </BrowserLink>
                         ) : (
                           <span className="truncate">{target}</span>
                         )}
@@ -233,10 +233,7 @@ export const ConversationForgeWatchBadge = memo(
                   ) : null}
                   {watch.last_error ? (
                     <div className="mt-1 flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400">
-                      <AlertTriangle
-                        className="h-3 w-3 shrink-0"
-                        aria-hidden
-                      />
+                      <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
                       <span className="truncate">
                         {t("errorPrefix", { error: watch.last_error })}
                       </span>

@@ -543,6 +543,7 @@ async fn gitlab(
                     path: None,
                     line: None,
                     at: None,
+                    updated_at: None,
                     url: None,
                 });
             }

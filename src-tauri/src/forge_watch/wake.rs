@@ -105,13 +105,7 @@ pub async fn deliver_wake_message(
                             }
                             WakeOutcome::Deferred
                         }
-                        Ok(FeedbackSubmitOutcome::Denied(_))
-                        | Err(
-                            AcpError::NoActiveTurn
-                            | AcpError::FeedbackDisabled
-                            | AcpError::TurnInProgress,
-                        )
-                        | Err(_) => WakeOutcome::Deferred,
+                        _ => WakeOutcome::Deferred,
                     };
                 }
                 return match manager
