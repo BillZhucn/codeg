@@ -665,6 +665,7 @@ export function MessageInput({
   const historyDraftRef = useRef<{
     json: JSONContent | null
     text: string
+    quotes: ComposerQuoteItem[]
   } | null>(null)
   // True while the history itself writes the document, so the resulting
   // onChange is not mistaken for a user edit that ends navigation.
@@ -1310,6 +1311,10 @@ export function MessageInput({
   const handleRemoveQuote = useCallback(
     (id: string) => {
       setFirstSend((prev) => (prev ? null : prev))
+      if (historyIndexRef.current !== null) {
+        historyIndexRef.current = null
+        historyDraftRef.current = null
+      }
       updateQuotedItems((prev) => prev.filter((item) => item.id !== id))
       scheduleDraftSave()
       editorRef.current?.focusProgrammatic("end")
@@ -1364,6 +1369,7 @@ export function MessageInput({
         historyDraftRef.current = {
           json: editorRef.current?.getJSON() ?? null,
           text: editorRef.current?.getText() ?? "",
+          quotes: quotedItemsRef.current,
         }
         // A save the typing just before this keypress scheduled would fire
         // ~300ms from now, AFTER the recall, and persist the recalled prompt
@@ -1374,11 +1380,16 @@ export function MessageInput({
       }
       applyingHistoryRef.current = true
       if (step.action === "show") {
-        editorRef.current?.setText(step.text ?? "")
+        const extracted = splitLeadingQuoteBlocks(step.text ?? "")
+        updateQuotedItems(
+          extracted.quotes.map((text) => ({ id: randomUUID(), text }))
+        )
+        editorRef.current?.setText(extracted.body)
       } else {
         const draft = historyDraftRef.current
         if (draft?.json) editorRef.current?.setDoc(draft.json)
         else editorRef.current?.setText(draft?.text ?? "")
+        updateQuotedItems(draft?.quotes ?? [])
         historyDraftRef.current = null
       }
       // Land on the edge we travelled from, so the SAME key keeps stepping.
@@ -1389,7 +1400,7 @@ export function MessageInput({
       historyIndexRef.current = step.index
       return true
     },
-    [flushDraftSave, getSentHistory, isEditingQueueItem]
+    [flushDraftSave, getSentHistory, isEditingQueueItem, updateQuotedItems]
   )
 
   const handleComposerReady = useCallback(() => {

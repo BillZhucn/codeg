@@ -191,20 +191,30 @@ export function splitLeadingQuoteBlocks(text: string): {
   quotes: string[]
   body: string
 } {
-  const blocks = parseQuoteBlocks(text)
+  const lines = text.split("\n")
   const quotes: string[] = []
   let index = 0
-  while (index < blocks.length && blocks[index].kind === "quote") {
-    const block = blocks[index] as Extract<QuoteBlock, { kind: "quote" }>
-    const normalized = normalizeQuotedText(
-      quoteBlocksToPlainText(block.children)
-    )
+
+  while (index < lines.length && quoteMarkerLength(lines[index]) > 0) {
+    const inner: string[] = []
+    while (index < lines.length) {
+      const marker = quoteMarkerLength(lines[index])
+      if (marker === 0) break
+      inner.push(lines[index].slice(marker))
+      index += 1
+    }
+    const normalized = normalizeQuotedText(inner.join("\n"))
     if (normalized) quotes.push(normalized)
-    index += 1
+
+    // Mirror `parseQuoteBlocks`: consume at most ONE structural blank line
+    // after each leading quote block, keeping everything after it verbatim.
+    if (index < lines.length && lines[index] === "") {
+      index += 1
+    }
   }
+
   if (quotes.length === 0) return { quotes: [], body: text }
-  const body = quoteBlocksToPlainText(blocks.slice(index))
-  return { quotes, body }
+  return { quotes, body: lines.slice(index).join("\n") }
 }
 
 /**

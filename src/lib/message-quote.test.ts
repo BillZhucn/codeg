@@ -206,6 +206,16 @@ describe("quote tile helpers", () => {
       quotes: ["first\nline 2", "second"],
       body: "reply\n\n> tail",
     })
+    expect(
+      splitLeadingQuoteBlocks("> lead quote\n\nalpha\n> beta\ngamma")
+    ).toEqual({
+      quotes: ["lead quote"],
+      body: "alpha\n> beta\ngamma",
+    })
+    expect(splitLeadingQuoteBlocks("> lead quote\n\n\nreply")).toEqual({
+      quotes: ["lead quote"],
+      body: "\nreply",
+    })
     expect(splitLeadingQuoteBlocks("> only quoted")).toEqual({
       quotes: ["only quoted"],
       body: "",

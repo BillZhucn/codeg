@@ -3733,6 +3733,53 @@ describe("MessageInput prompt history", () => {
     clearMessageInputDraftV2(draftKey)
   })
 
+  it("stashes, swaps, and restores detached Quote Tiles across history navigation", async () => {
+    const { handle, editor } = await mountWithHistory(
+      ["plain prompt", "> old quote\n\nold prompt"],
+      { injectContent: { quote: "draft quote" } }
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "draft quote"
+      )
+    )
+    act(() => editor.commands.insertContent("my draft"))
+    act(() => editor.commands.focus("start"))
+
+    press(editor, "ArrowUp")
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "old quote"
+      )
+    )
+    expect(handle.getText()).toBe("old prompt")
+
+    act(() => editor.commands.focus("start"))
+    press(editor, "ArrowUp")
+    await waitFor(() =>
+      expect(screen.queryByTestId("composer-quote-tile")).toBeNull()
+    )
+    expect(handle.getText()).toBe("plain prompt")
+
+    act(() => editor.commands.focus("end"))
+    press(editor, "ArrowDown")
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "old quote"
+      )
+    )
+    expect(handle.getText()).toBe("old prompt")
+
+    act(() => editor.commands.focus("end"))
+    press(editor, "ArrowDown")
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "draft quote"
+      )
+    )
+    expect(handle.getText()).toBe("my draft")
+  })
+
   it("editing a recalled prompt leaves history mode", async () => {
     const { handle, editor } = await mountWithHistory(["first", "latest"])
 
