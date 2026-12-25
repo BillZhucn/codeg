@@ -136,6 +136,13 @@ test("parseMiddleLayerFile matches codeg-macros eligibility and opt-out rules", 
     "        local_inner().await;",
     "    }",
     "}",
+    "#[cfg(test)]",
+    "mod tests {",
+    "    // boxed_async: ignore inside preceding test module",
+    "    #[test]",
+    "    fn dummy() {}",
+    "}",
+    "pub async fn after_test_mod() {}",
   ].join("\n")
 
   const parsed = parseMiddleLayerFile(
@@ -144,6 +151,7 @@ test("parseMiddleLayerFile matches codeg-macros eligibility and opt-out rules", 
   )
   const names = parsed.functions.map((f) => f.name).sort()
   assert.deepEqual(names, [
+    "after_test_mod",
     "ignored_fn",
     "inherent_assoc",
     "inherent_method",
@@ -153,6 +161,8 @@ test("parseMiddleLayerFile matches codeg-macros eligibility and opt-out rules", 
   ])
   const ignored = parsed.functions.find((f) => f.name === "ignored_fn")
   assert.equal(ignored.hasIgnoreComment, true)
+  const afterTestMod = parsed.functions.find((f) => f.name === "after_test_mod")
+  assert.equal(afterTestMod.hasIgnoreComment, false)
   const method = parsed.functions.find((f) => f.name === "inherent_method")
   assert.equal(method.kind, "method")
   assert.equal(method.ownerType, "Foo")
@@ -217,6 +227,7 @@ test("root call index resolves qualified, aliased, imported, AppState fields, an
 
   const files = {
     "src-tauri/src/app_state.rs": appStateSrc,
+    "src-tauri/src/lib.rs": "pub use acp::scratch_dir::scratch_sweep_task;\n",
     "src-tauri/src/invoke_handler.rs":
       "fn handler() { tauri::generate_handler![crate::commands::acp::fat_cmd] }",
     "src-tauri/src/web/handlers/demo.rs": [
@@ -227,6 +238,7 @@ test("root call index resolves qualified, aliased, imported, AppState fields, an
       "    folders::direct_fn().await;",
       "    fld::aliased_fn().await;",
       "    explicit_fn().await;",
+      "    crate::scratch_sweep_task().await;",
       "    state.delegation_broker.detach_child(1).await;",
       "    obj.set_keep_pages_alive(true).await;",
       "}",
@@ -290,6 +302,19 @@ test("root call index resolves qualified, aliased, imported, AppState fields, an
         kind: "method",
         ownerType: "DelegationBroker",
         name: "detach_child",
+      }),
+      index
+    ).length > 0
+  )
+  assert.ok(
+    findRootCallSites(
+      makeCand({
+        crate: "codeg-acp",
+        crateIdent: "codeg_acp",
+        moduleName: "scratch_dir",
+        ancestorMods: ["acp"],
+        modulePath: ["acp", "scratch_dir"],
+        name: "scratch_sweep_task",
       }),
       index
     ).length > 0

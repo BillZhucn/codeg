@@ -501,6 +501,7 @@ export function collectTestOnlyModuleFiles(relFiles, readFile) {
   for (const rel of relFiles) {
     const raw = readFile(rel)
     if (raw === null) continue
+    if (!raw.includes("cfg") || !raw.includes("mod")) continue
     const noComments = stripRustComments(raw)
     const modNames = findTestOnlyModDecls(noComments)
     if (modNames.length === 0) continue
@@ -912,6 +913,73 @@ function isThinWrapperBody(bodyText, fnName, boxedFnNamesInFile) {
   return false
 }
 
+function hasImmediateIgnoreComment(rawSource, stmtStart, fnOffset) {
+  const region = rawSource.slice(stmtStart, fnOffset)
+  const lines = region.split("\n")
+  const kept = []
+  let inBlockComment = false
+  let attrDepth = 0
+
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    if (inBlockComment) {
+      kept.push(line)
+      if (trimmed.includes("/*")) {
+        inBlockComment = false
+      }
+      continue
+    }
+    if (attrDepth > 0) {
+      for (let k = line.length - 1; k >= 0; k -= 1) {
+        if (line[k] === "]") attrDepth += 1
+        else if (line[k] === "[") attrDepth -= 1
+      }
+      if (attrDepth <= 0) {
+        attrDepth = 0
+      }
+      continue
+    }
+    if (trimmed.startsWith("//")) {
+      kept.push(line)
+      continue
+    }
+    if (trimmed.endsWith("*/")) {
+      kept.push(line)
+      if (
+        !trimmed.startsWith("/*") ||
+        trimmed.indexOf("/*") > trimmed.lastIndexOf("*/")
+      ) {
+        inBlockComment = true
+      }
+      continue
+    }
+    const withoutTrailingComment = trimmed.replace(/\/\/.*$/, "").trim()
+    if (withoutTrailingComment.endsWith("]")) {
+      let d = 0
+      for (let k = withoutTrailingComment.length - 1; k >= 0; k -= 1) {
+        if (withoutTrailingComment[k] === "]") d += 1
+        else if (withoutTrailingComment[k] === "[") d -= 1
+      }
+      if (d === 0 && withoutTrailingComment.startsWith("#[")) {
+        continue
+      }
+      if (d > 0) {
+        attrDepth = d
+        continue
+      }
+    }
+    if (trimmed.startsWith("#[") && !trimmed.includes(";")) {
+      continue
+    }
+    break
+  }
+
+  if (kept.length === 0) return false
+  return IGNORE_COMMENT_RE.test(kept.reverse().join("\n"))
+}
+
 /**
  * Parse a middle-layer Rust source file and return eligible `pub async fn`
  * items (with their `#[boxed_async]` / `#[tauri::command]` metadata and
@@ -947,9 +1015,12 @@ export function parseMiddleLayerFile(rawSource, relPath) {
       if (inDecl && openInfo.kind === "fn_body") {
         const sig = parseFnSignatureFromHeader(headerNoAttrs)
         const attrs = analyzeAttrBlock(attrText)
-        const rawPrelude = rawSource.slice(stmtStart, stmtStart + sigStart)
-        const hasIgnoreComment = IGNORE_COMMENT_RE.test(rawPrelude)
         const fnOffset = stmtStart + sigStart
+        const hasIgnoreComment = hasImmediateIgnoreComment(
+          rawSource,
+          stmtStart,
+          fnOffset
+        )
         const line = lineNumberAt(code, fnOffset)
 
         if (attrs.badPlacement) {
@@ -1399,6 +1470,44 @@ function moduleReexportsSymbol(index, crate, modSegs, fnName, childModName) {
   return false
 }
 
+function rootLibReexportsCandidate(index, candidate) {
+  const cacheKey = "root:src-tauri/src/lib.rs"
+  let cached = index.reexportCache.get(cacheKey)
+  if (!cached) {
+    const raw = index.readFile("src-tauri/src/lib.rs")
+    const useInfo = {
+      importedSymbols: [],
+      moduleAliases: new Map(),
+      wildcardPaths: [],
+    }
+    if (raw !== null) {
+      const code = blankRustLiterals(stripTestOnlyItems(stripRustComments(raw)))
+      const pubUseRe = /(?:^|[\s;{}])pub(?:\s*\([^)]*\))?\s+use\s+([\s\S]*?);/g
+      let m
+      while ((m = pubUseRe.exec(code)) !== null) {
+        parseUseTree(m[1], [], useInfo)
+      }
+    }
+    cached = {
+      importedSymbols: useInfo.importedSymbols,
+      wildcardPaths: useInfo.wildcardPaths,
+    }
+    index.reexportCache.set(cacheKey, cached)
+  }
+
+  for (const sym of cached.importedSymbols) {
+    if (
+      sym.local === candidate.name &&
+      pathMatchesCandidate(index, candidate, sym.segments, true)
+    ) {
+      return true
+    }
+  }
+  return cached.wildcardPaths.some((segs) =>
+    pathMatchesCandidate(index, candidate, segs, false)
+  )
+}
+
 function pathMatchesCandidate(index, candidate, segments, isExactSymbol) {
   const segs = isExactSymbol ? segments.slice(0, -1) : segments
   if (segs.includes("web") || segs.includes("handlers")) {
@@ -1472,14 +1581,8 @@ export function findRootCallSites(candidate, index) {
               candidate.name,
               candidate.moduleName
             )
-          } else if (resolvedQual === candidate.crateIdent) {
-            reexportMatch = moduleReexportsSymbol(
-              index,
-              candidate.crate,
-              [],
-              candidate.name,
-              candidate.moduleName
-            )
+          } else if (resolvedQual === "crate") {
+            reexportMatch = rootLibReexportsCandidate(index, candidate)
           }
         }
         if (directMatch || reexportMatch) {
@@ -1565,12 +1668,23 @@ function parseGitNameStatus(output) {
 }
 
 function defaultGit(rootDir, args) {
-  return execFileSync("git", args, {
+  return execFileSync("git", ["-c", "core.quotepath=false", ...args], {
     cwd: rootDir,
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   })
+}
+
+function memoizeReader(readFile) {
+  const cache = new Map()
+  return (rel) => {
+    const key = rel.replace(/\\/g, "/")
+    if (cache.has(key)) return cache.get(key)
+    const value = readFile(key)
+    cache.set(key, value)
+    return value
+  }
 }
 
 function readGitBlob(rootDir, ref, relPath, gitExec) {
@@ -1613,12 +1727,11 @@ function listRefRsFiles(rootDir, ref, prefix, gitExec) {
   }
 }
 
-function collectGlobalPlacementErrors(rootDir, headRef, gitExec) {
+function collectGlobalPlacementErrors(rootDir, headRef, gitExec, readFn) {
   const errors = []
   for (const crate of MIDDLE_CRATES) {
     const prefix = `src-tauri/crates/${crate}/src`
     const files = listRefRsFiles(rootDir, headRef, prefix, gitExec)
-    const readFn = (rel) => readRefOrDisk(rootDir, headRef, rel, gitExec)
     const excluded = collectTestOnlyModuleFiles(files, readFn)
     for (const rel of files) {
       if (excluded.has(rel)) continue
@@ -1641,10 +1754,14 @@ export function runBoxedAsyncCheck({
   noDiff = false,
   gitExec = defaultGit,
 } = {}) {
+  const readHeadFn = memoizeReader((rel) =>
+    readRefOrDisk(rootDir, headRef, rel, gitExec)
+  )
   const placementErrors = collectGlobalPlacementErrors(
     rootDir,
     headRef,
-    gitExec
+    gitExec,
+    readHeadFn
   )
   const missingBoxed = []
 
@@ -1699,7 +1816,6 @@ export function runBoxedAsyncCheck({
     }
   }
 
-  const readHeadFn = (rel) => readRefOrDisk(rootDir, headRef, rel, gitExec)
   const headTestExcludedByCrate = new Map()
   for (const crate of MIDDLE_CRATES) {
     const prefix = `src-tauri/crates/${crate}/src`
