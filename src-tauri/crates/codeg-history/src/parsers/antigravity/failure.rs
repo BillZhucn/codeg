@@ -973,7 +973,8 @@ mod tests {
         let capped = model_call_retry(&multiline).expect("capped retry");
         assert_eq!(capped.attempt, Some(3));
         assert!(capped.text.starts_with("line one line two "));
-        assert!(capped.text.chars().count() <= MODEL_CALL_RETRY_TEXT_CAP);
+        assert!(capped.text.ends_with("..."));
+        assert_eq!(capped.text.chars().count(), MODEL_CALL_RETRY_TEXT_CAP + 3);
     }
 
     #[test]

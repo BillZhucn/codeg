@@ -1016,9 +1016,9 @@ mod tests {
                 error_status,
                 attempt,
                 ..
-            } = envelope.payload
+            } = &envelope.payload
             {
-                emitted.push((message, error_status, attempt));
+                emitted.push((message.clone(), *error_status, *attempt));
             }
         }
         assert_eq!(
@@ -1031,13 +1031,13 @@ mod tests {
         );
 
         assert!(watch.refresh(&state, &EventEmitter::Noop, true).await);
-        let mut second = Vec::new();
+        let mut second = 0usize;
         while let Ok(envelope) = events.try_recv() {
             if matches!(envelope.payload, AcpEvent::TurnRetrying { .. }) {
-                second.push(envelope.payload);
+                second += 1;
             }
         }
-        assert!(second.is_empty(), "told once");
+        assert_eq!(second, 0, "told once");
     }
 
     #[tokio::test]
