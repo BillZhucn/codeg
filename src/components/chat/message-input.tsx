@@ -876,7 +876,7 @@ export function MessageInput({
   /** Persist (or clear) the draft from the document as it stands right now. */
   const writeDraftNow = useCallback(() => {
     const ed = editorRef.current
-    if (!ed || !effectiveDraftStorageKey) return
+    if (!ed || !effectiveDraftStorageKey || isEditingQueueItem) return
     const quoteTexts = quotedItemsRef.current.map((item) => item.text)
     if (ed.isEmpty() && quoteTexts.length === 0) {
       clearMessageInputDraftV2(effectiveDraftStorageKey)
@@ -887,7 +887,7 @@ export function MessageInput({
         quoteTexts
       )
     }
-  }, [effectiveDraftStorageKey])
+  }, [effectiveDraftStorageKey, isEditingQueueItem])
   const scheduleDraftSave = useCallback(() => {
     if (typeof window === "undefined") return
     if (!effectiveDraftStorageKey || isEditingQueueItem) return

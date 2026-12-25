@@ -1361,6 +1361,65 @@ describe("MessageInput injectContent", () => {
     )
     expect(serializeDocToText(editor.state.doc).trim()).toBe("queued question")
   })
+
+  it("preserves the saved normal draft when quoting during queue edits", async () => {
+    const draftStorageKey = "conv:quote-tile-queue-edit-preserve-test"
+    localStorage.clear()
+
+    const { view, editor } = await mount({ draftStorageKey })
+    view.rerender(
+      tree({
+        draftStorageKey,
+        injectContent: { quote: "original draft quote" },
+      })
+    )
+    await waitFor(() =>
+      expect(screen.getAllByTestId("composer-quote-tile")).toHaveLength(1)
+    )
+    act(() => {
+      editor.commands.setContent("original draft body")
+    })
+    view.unmount()
+
+    composerHandle.current = null
+    const editingProps = {
+      draftStorageKey,
+      isEditingQueueItem: true,
+      editingItemId: "q-edit-2",
+      editingDraftBlocks: [{ type: "text" as const, text: "queued draft" }],
+    }
+    const queueEdit = await mount(editingProps)
+    await waitFor(() =>
+      expect(serializeDocToText(queueEdit.editor.state.doc)).toContain(
+        "queued draft"
+      )
+    )
+    queueEdit.view.rerender(
+      tree({
+        ...editingProps,
+        injectContent: { quote: "quoted during queue edit" },
+      })
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "quoted during queue edit"
+      )
+    )
+    queueEdit.view.unmount()
+
+    composerHandle.current = null
+    const remount = await mount({ draftStorageKey })
+    await waitFor(() =>
+      expect(screen.getAllByTestId("composer-quote-tile")).toHaveLength(1)
+    )
+    expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+      "original draft quote"
+    )
+    expect(serializeDocToText(remount.editor.state.doc)).toBe(
+      "original draft body"
+    )
+    localStorage.clear()
+  })
 })
 
 // A surface with no message queue (a canvas card) still renders this composer
