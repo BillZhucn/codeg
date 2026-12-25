@@ -1,6 +1,7 @@
 import type { ContentBlock, MessageTurn } from "./types"
 import { normalizeToolName } from "./tool-call-normalization"
 import { estimateChangedLineStats } from "./line-change-stats"
+import { foldReferenceLinks } from "./reference-link"
 import { generateUnifiedDiff } from "./unified-diff-generator"
 
 export type FileOperation = "read" | "edit" | "write" | "apply_patch"
@@ -737,11 +738,15 @@ function computeLineDiff(
   return null
 }
 
+const MAX_USER_MESSAGE_LABEL_CHARS = 300
+
 function extractUserMessage(turn: MessageTurn): string {
   for (const block of turn.blocks) {
     if (block.type === "text" && block.text) {
-      const text = block.text.trim()
-      if (text.length > 80) return `${text.slice(0, 77)}...`
+      const text = foldReferenceLinks(block.text).replace(/\s+/g, " ").trim()
+      if (text.length > MAX_USER_MESSAGE_LABEL_CHARS) {
+        return `${text.slice(0, MAX_USER_MESSAGE_LABEL_CHARS - 3).trimEnd()}...`
+      }
       return text
     }
   }

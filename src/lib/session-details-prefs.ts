@@ -30,7 +30,6 @@ const KEY_PREFIX = "workspace:session-details:"
 const SECTION_OPEN_KEY_PREFIX = `${KEY_PREFIX}open:`
 const DIFF_VIEW_KEY = `${KEY_PREFIX}diff-view`
 const MESSAGE_NAV_ORDER_KEY = `${KEY_PREFIX}message-nav-order`
-const MESSAGE_NAV_FILES_OPEN_KEY = `${KEY_PREFIX}message-nav-files-open`
 
 export type MessageNavOrder = "desc" | "asc"
 
@@ -186,24 +185,5 @@ export function useSessionDetailsMessageNavOrder(): [
   return [
     parseMessageNavOrder(useStoredPref(MESSAGE_NAV_ORDER_KEY)),
     saveSessionDetailsMessageNavOrder,
-  ]
-}
-
-export function loadSessionDetailsMessageNavFilesOpen(): boolean {
-  return parseOpen(readPref(MESSAGE_NAV_FILES_OPEN_KEY))
-}
-
-export function saveSessionDetailsMessageNavFilesOpen(open: boolean): void {
-  writePref(MESSAGE_NAV_FILES_OPEN_KEY, open ? "open" : "closed")
-}
-
-/** Whether an open message row expands its changed-file list by default. */
-export function useSessionDetailsMessageNavFilesOpen(): [
-  boolean,
-  (open: boolean) => void,
-] {
-  return [
-    parseOpen(useStoredPref(MESSAGE_NAV_FILES_OPEN_KEY)),
-    saveSessionDetailsMessageNavFilesOpen,
   ]
 }

@@ -357,6 +357,7 @@ describe("buildActivityRows", () => {
       conversation: conv(1, 10, {
         created_at: "2026-01-01T00:00:00.000Z",
         updated_at: "2026-01-05T12:00:00.000Z",
+        tree_updated_at: "2026-01-06T12:00:00.000Z",
       }),
     }
     expect(conversationRowTimestamp(rootRow, "created")).toBe(

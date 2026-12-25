@@ -293,16 +293,17 @@ export function formatRelative(iso: string, now: number): string {
 /**
  * The timestamp a conversation row's relative time label reads.
  *
- * The label has to explain where its row sits, so it reads the stamp the row
- * is ordered by:
+ * Root rows always display their OWN timestamp (`updated_at` or `created_at`),
+ * never a child's `tree_updated_at`, while sorting and date-bucket grouping
+ * continue to use {@link conversationTreeUpdatedAt}:
  * - Sub-sessions read `created_at`. They are creation-ordered under every
  *   parent whatever the sidebar's `sortMode` says (see
  *   {@link mergeChildrenById}), so the copies under a Recent parent also read
  *   the same as their twins under the folder. Told apart by `parent_id`, the
  *   card's own test, not by depth: a folder's own rows sit at depth ≥ 1 too,
  *   one level under their folder header.
- * - Recent's and Chat's own rows read `updated_at`. Both sections order by
- *   last activity whatever `sortMode` says (see
+ * - Recent's, Activity's, and Chat's own rows read `updated_at`. Those buckets
+ *   order by last activity whatever `sortMode` says (see
  *   {@link selectRecentConversationsWithReuse} and
  *   {@link selectChatConversationsWithReuse}). A Chat row is recognised by what
  *   that bucket admits: a chat-kind conversation that is not pinned (a pinned
@@ -313,18 +314,13 @@ export function formatRelative(iso: string, now: number): string {
  */
 export function conversationRowTimestamp(
   row: ConversationRow,
-  sortMode: SidebarSortMode,
-  childrenByParent: ReadonlyMap<
-    number,
-    readonly DbConversationSummary[]
-  > = EMPTY_CHILDREN
+  sortMode: SidebarSortMode
 ): string {
   const conv = row.conversation
   if (conv.parent_id != null) return conv.created_at
-  const treeUpdated = conversationTreeUpdatedAt(conv, childrenByParent)
-  if (row.recent || row.activity) return treeUpdated
-  if (conv.kind === "chat" && conv.pinned_at == null) return treeUpdated
-  return sortMode === "updated" ? treeUpdated : conv.created_at
+  if (row.recent || row.activity) return conv.updated_at
+  if (conv.kind === "chat" && conv.pinned_at == null) return conv.updated_at
+  return sortMode === "updated" ? conv.updated_at : conv.created_at
 }
 
 function arraysShallowEqual<T>(a: readonly T[], b: readonly T[]): boolean {

@@ -2653,8 +2653,9 @@ describe("buildRows — per-folder preview limit", () => {
       ).map((c) => c.id)
     ).toEqual([103, 101, 102])
 
-    // Root row timestamp reflects tree update time in updated-sorted / Recent /
-    // Activity views, while child rows keep reading their own `created_at`.
+    // Root row timestamp always reflects the parent's own timestamp (never a
+    // child's `tree_updated_at`), while sorting and grouping above still use
+    // `conversationTreeUpdatedAt`, and child rows keep reading `created_at`.
     const rootFolderRow: ConversationRow = {
       kind: "conversation",
       conversation: olderRoot,
@@ -2665,22 +2666,17 @@ describe("buildRows — per-folder preview limit", () => {
       conversation: newerLoadedChild,
       depth: 2,
     }
+    expect(conversationRowTimestamp(rootFolderRow, "updated")).toBe(fiveDaysAgo)
+    expect(conversationRowTimestamp(rootFolderRow, "created")).toBe(
+      olderRoot.created_at
+    )
     expect(
-      conversationRowTimestamp(rootFolderRow, "updated", childrenByParent)
-    ).toBe(oneMinuteAgo)
-    expect(
-      conversationRowTimestamp(rootFolderRow, "created", childrenByParent)
+      conversationRowTimestamp({ ...rootFolderRow, recent: true }, "created")
     ).toBe(fiveDaysAgo)
     expect(
-      conversationRowTimestamp(
-        { ...rootFolderRow, recent: true },
-        "created",
-        childrenByParent
-      )
-    ).toBe(oneMinuteAgo)
-    expect(
-      conversationRowTimestamp(childRow, "updated", childrenByParent)
-    ).toBe(oneMinuteAgo)
+      conversationRowTimestamp({ ...rootFolderRow, activity: true }, "created")
+    ).toBe(fiveDaysAgo)
+    expect(conversationRowTimestamp(childRow, "updated")).toBe(oneMinuteAgo)
 
     // Upward `parentByConversationId` detects awaiting nested descendants before
     // `childrenByParent` is expanded.

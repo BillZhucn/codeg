@@ -200,7 +200,7 @@ describe("the backend's message navigator outline", () => {
       includeEmpty: true,
     })
     expect(groups.map((g) => g.userMessage)).toEqual([
-      "Make the parser stream its output, then update the docs and the changelog so ...",
+      "Make the parser stream its output, then update the docs and the changelog so both describe the new behaviour",
       "User message",
       "",
     ])
@@ -218,6 +218,23 @@ describe("the backend's message navigator outline", () => {
     // even when a later result has one.
     expect(diffOf("/repo/README.md")).toContain("+new line")
     expect(diffOf("/repo/README.md")).not.toContain("never read")
+  })
+  it("folds reference links, collapses whitespace, and preserves text past 80 chars", () => {
+    const groups = extractSessionFilesGrouped(
+      [
+        userTurn(
+          "u1",
+          "New idea [Preload subsequent videos for sequential playback](codeg://session/486) and check [app.ts](file:///very/long/path/to/src/components/app.ts)\n\nkeep trailing context"
+        ),
+        userTurn("u2", "x".repeat(320)),
+      ],
+      { includeEmpty: true }
+    )
+    expect(groups[0].userMessage).toBe(
+      "New idea Preload subsequent videos for sequential playback and check app.ts keep trailing context"
+    )
+    expect(groups[1].userMessage).toHaveLength(300)
+    expect(groups[1].userMessage.endsWith("...")).toBe(true)
   })
 })
 
