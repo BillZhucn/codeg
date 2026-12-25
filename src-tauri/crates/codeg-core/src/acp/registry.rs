@@ -514,7 +514,7 @@ pub const PI_MIN_RUNTIME_VERSION: &str = "0.84.4";
 /// for when the installed copy's own package.json cannot be read. A runtime
 /// resolved to this value is marked unconfirmed (`codex_runtime`), so it never
 /// counts as the version a catalog was checked against. Move it with the pin.
-pub const CODEX_NESTED_VERSION_FALLBACK: &str = "0.179.0";
+pub const CODEX_NESTED_VERSION_FALLBACK: &str = "0.180.0";
 
 /// The npm package the built-in Claude Code entry runs — and the name the
 /// adapter reports as `agentInfo.name` at `initialize`, which is its
@@ -6486,8 +6486,8 @@ fn build_builtin_agent_meta(agent_type: AgentType) -> AcpAgentMeta {
             // under `CODEX_ACP_EXTERNAL_SANDBOX=true`, and #927's minimum codex
             // (0.166.0) concerns only a `CODEX_PATH` of the user's own.
             distribution: AgentDistribution::Npx {
-                version: "2.17.0",
-                package: "@agentclientprotocol/codex-acp@2.17.0",
+                version: "2.18.0",
+                package: "@agentclientprotocol/codex-acp@2.18.0",
                 cmd: "codex-acp",
                 args: &[],
                 env: &[],
@@ -14733,8 +14733,8 @@ mod tests {
         );
         assert_npx_version(
             AgentType::Codex,
-            "2.17.0",
-            "@agentclientprotocol/codex-acp@2.17.0",
+            "2.18.0",
+            "@agentclientprotocol/codex-acp@2.18.0",
             Some("20.3.0"),
         );
         assert_npx_version(AgentType::Pi, "0.0.36", "pi-acp@0.0.36", Some("22.0.0"));
