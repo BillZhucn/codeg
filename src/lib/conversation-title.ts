@@ -1,3 +1,4 @@
+import { extractPrimaryUserText } from "@/lib/message-quote"
 import { foldReferenceLinks } from "@/lib/reference-link"
 
 /**
@@ -10,6 +11,10 @@ import { foldReferenceLinks } from "@/lib/reference-link"
  * leaving all other title text untouched, so titles display the way the message
  * does. Display-only — the stored title (rename, search, export) is unchanged.
  *
+ * When a message starts with Markdown quote lines (`> …`), the user's own
+ * reply prose is preferred over the quoted passage (falling back to the
+ * flattened quote text on quote-only messages).
+ *
  * The folding itself (a single-pass O(n) scan, ReDoS-safe) lives in the shared
  * {@link foldReferenceLinks} so the title, the transcript extractor and every
  * other reference-link consumer parse `[label](uri)` exactly one way.
@@ -17,5 +22,8 @@ import { foldReferenceLinks } from "@/lib/reference-link"
 export function formatConversationTitle(
   title: string | null | undefined
 ): string {
-  return foldReferenceLinks(title)
+  if (!title) return ""
+  const primary = extractPrimaryUserText(title)
+  const folded = foldReferenceLinks(primary.text)
+  return primary.hasQuote ? folded.replace(/\s+/g, " ").trim() : folded
 }

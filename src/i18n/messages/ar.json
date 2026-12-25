@@ -3955,7 +3955,11 @@
         "mentionGroupAssistant": "المساعدون",
         "mentionManageAssistants": "إدارة المساعدين…",
         "promptSuggestionHint": "المسافة للاستخدام",
-        "writeWhileOffline": "اكتب الآن وأرسل بعد الاتصال"
+        "writeWhileOffline": "اكتب الآن وأرسل بعد الاتصال",
+        "removeQuote": "إزالة الاقتباس",
+        "expandQuote": "توسيع الاقتباس",
+        "collapseQuote": "طي الاقتباس",
+        "quoteLines": "{count} أسطر"
       },
       "messageQueue": {
         "addToQueue": "إضافة للقائمة",

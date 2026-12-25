@@ -9,17 +9,29 @@ interface PersistedDraftState {
 }
 
 /** v2 draft payload: the composer's Tiptap document (preserves reference badges,
- *  which a Markdown round-trip would downgrade to plain links). */
+ *  which a Markdown round-trip would downgrade to plain links) plus optional
+ *  detached quote tiles rendered above the editor. */
 interface PersistedDraftStateV2 {
   doc: JSONContent
+  quotes?: string[]
 }
 
 const STORAGE_PREFIX = "codeg:message-input-draft:v1"
 const STORAGE_PREFIX_V2 = "codeg:message-input-draft:v2"
 const draftTextCache = new Map<string, string>()
-const draftDocCache = new Map<string, JSONContent>()
+const draftDocCache = new Map<string, PersistedDraftStateV2>()
 const pendingPersistDrafts = new Map<string, string>()
-const pendingPersistDocs = new Map<string, JSONContent>()
+const pendingPersistDocs = new Map<string, PersistedDraftStateV2>()
+
+function normalizeDraftQuotes(
+  quotes?: readonly string[]
+): string[] | undefined {
+  if (!quotes || quotes.length === 0) return undefined
+  const filtered = quotes.filter(
+    (quote) => typeof quote === "string" && quote.trim().length > 0
+  )
+  return filtered.length > 0 ? filtered : undefined
+}
 let idlePersistHandle: number | null = null
 let persistenceListenersBound = false
 
@@ -67,12 +79,12 @@ function flushPendingDraftPersistence(): void {
       // Ignore storage quota/permission failures.
     }
   }
-  for (const [draftKey, doc] of docEntries) {
+  for (const [draftKey, payload] of docEntries) {
     let persisted = false
     try {
       localStorage.setItem(
         storageKeyForDraftKeyV2(draftKey),
-        JSON.stringify({ doc } satisfies PersistedDraftStateV2)
+        JSON.stringify(payload)
       )
       persisted = true
     } catch {
@@ -166,7 +178,7 @@ export function moveMessageInputDraft(fromKey: string, toKey: string): void {
   const loaded = loadMessageInputDraftV2(fromKey)
   if (!loaded) return
   if (loaded.kind === "doc") {
-    saveMessageInputDraftV2(toKey, loaded.doc)
+    saveMessageInputDraftV2(toKey, loaded.doc, loaded.quotes)
   } else {
     saveMessageInputDraft(toKey, loaded.markdown)
   }
@@ -296,7 +308,7 @@ export function clearMessageInputDraft(draftKey: string): void {
  * string to hydrate via `setText` (migration), or null when no draft exists.
  */
 export type LoadedDraftV2 =
-  | { kind: "doc"; doc: JSONContent }
+  | { kind: "doc"; doc: JSONContent; quotes?: string[] }
   | { kind: "legacyMarkdown"; markdown: string }
   | null
 
@@ -309,7 +321,11 @@ export type LoadedDraftV2 =
  */
 export function loadMessageInputDraftV2(draftKey: string): LoadedDraftV2 {
   const cached = draftDocCache.get(draftKey)
-  if (cached) return { kind: "doc", doc: cached }
+  if (cached) {
+    return cached.quotes
+      ? { kind: "doc", doc: cached.doc, quotes: cached.quotes }
+      : { kind: "doc", doc: cached.doc }
+  }
 
   if (typeof window !== "undefined") {
     try {
@@ -322,8 +338,14 @@ export function loadMessageInputDraftV2(draftKey: string): LoadedDraftV2 {
           // silently discard the WHOLE doc (losing the user's text and badges).
           // A draft already in the plain-text schema passes through untouched.
           const doc = sanitizeComposerDraftDoc(parsed.doc)
-          draftDocCache.set(draftKey, doc)
-          return { kind: "doc", doc }
+          const quotes = Array.isArray(parsed.quotes)
+            ? normalizeDraftQuotes(parsed.quotes)
+            : undefined
+          const payload: PersistedDraftStateV2 = quotes
+            ? { doc, quotes }
+            : { doc }
+          draftDocCache.set(draftKey, payload)
+          return quotes ? { kind: "doc", doc, quotes } : { kind: "doc", doc }
         }
       }
     } catch {
@@ -340,19 +362,25 @@ export function loadMessageInputDraftV2(draftKey: string): LoadedDraftV2 {
 
 /**
  * Persist the composer document for a key (v2). The host calls this only for a
- * non-empty document and {@link clearMessageInputDraftV2} otherwise. The in-memory
- * `draftDocCache` makes the v2 document win immediately; any legacy v1 text draft
- * is only removed once the v2 write is durably flushed (see the flush path), so a
- * deferred write that later fails cannot lose the draft.
+ * non-empty document (or non-empty quotes) and {@link clearMessageInputDraftV2}
+ * otherwise. The in-memory `draftDocCache` makes the v2 document win
+ * immediately; any legacy v1 text draft is only removed once the v2 write is
+ * durably flushed (see the flush path), so a deferred write that later fails
+ * cannot lose the draft.
  */
 export function saveMessageInputDraftV2(
   draftKey: string,
-  doc: JSONContent
+  doc: JSONContent,
+  quotes?: readonly string[]
 ): void {
-  draftDocCache.set(draftKey, doc)
+  const normalizedQuotes = normalizeDraftQuotes(quotes)
+  const payload: PersistedDraftStateV2 = normalizedQuotes
+    ? { doc, quotes: normalizedQuotes }
+    : { doc }
+  draftDocCache.set(draftKey, payload)
   if (typeof window === "undefined") return
 
-  pendingPersistDocs.set(draftKey, doc)
+  pendingPersistDocs.set(draftKey, payload)
   scheduleDraftPersistence()
 }
 

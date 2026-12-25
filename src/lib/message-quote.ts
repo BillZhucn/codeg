@@ -21,7 +21,16 @@
  * insert entirely. The result carries no trailing newline — separating it from
  * whatever is already in the draft is the caller's decision.
  */
-export function buildQuotedMarkdown(text: string): string {
+/**
+ * Normalize a raw transcript text selection for quoting:
+ * - CR / CRLF newlines normalize to `\n`.
+ * - Leading and trailing blank lines are dropped.
+ * - Per-line trailing whitespace is dropped so a stray double space can't turn
+ *   into a Markdown hard break.
+ *
+ * Returns `""` when the selection has no visible content.
+ */
+export function normalizeQuotedText(text: string): string {
   const lines = text.replace(/\r\n?/g, "\n").split("\n")
 
   let start = 0
@@ -32,11 +41,37 @@ export function buildQuotedMarkdown(text: string): string {
 
   return lines
     .slice(start, end)
-    .map((line) => {
-      const trimmed = line.trimEnd()
-      return trimmed === "" ? ">" : `> ${trimmed}`
-    })
+    .map((line) => line.trimEnd())
     .join("\n")
+}
+
+export function buildQuotedMarkdown(text: string): string {
+  const normalized = normalizeQuotedText(text)
+  if (!normalized) return ""
+
+  return normalized
+    .split("\n")
+    .map((line) => (line === "" ? ">" : `> ${line}`))
+    .join("\n")
+}
+
+/** Format multiple quoted passages as consecutive Markdown blockquotes. */
+export function formatQuotedBlocksMarkdown(quotes: readonly string[]): string {
+  return quotes
+    .map((quote) => buildQuotedMarkdown(quote))
+    .filter((block) => block.length > 0)
+    .join("\n\n")
+}
+
+/** Prepend quoted passages (as Markdown blockquotes) ahead of a message body. */
+export function prependQuotesToText(
+  quotes: readonly string[],
+  body: string
+): string {
+  const quoted = formatQuotedBlocksMarkdown(quotes)
+  if (!quoted) return body
+  if (!body.trim()) return quoted
+  return `${quoted}\n\n${body}`
 }
 
 /**
@@ -133,4 +168,75 @@ export function parseQuoteBlocks(text: string): QuoteBlock[] {
   }
   flushProse(false)
   return blocks
+}
+
+/** Reconstruct plain text from parsed {@link QuoteBlock} nodes. */
+export function quoteBlocksToPlainText(blocks: readonly QuoteBlock[]): string {
+  return blocks
+    .map((block) =>
+      block.kind === "quote"
+        ? buildQuotedMarkdown(quoteBlocksToPlainText(block.children))
+        : block.text
+    )
+    .join("\n\n")
+}
+
+/**
+ * Split consecutive leading Markdown quote blocks off a message so a composer
+ * (queue-edit / hand-back) can restore them as Quote Tiles while leaving the
+ * user's own reply in the editor. Quotes that appear after prose remain in
+ * `body` verbatim.
+ */
+export function splitLeadingQuoteBlocks(text: string): {
+  quotes: string[]
+  body: string
+} {
+  const blocks = parseQuoteBlocks(text)
+  const quotes: string[] = []
+  let index = 0
+  while (index < blocks.length && blocks[index].kind === "quote") {
+    const block = blocks[index] as Extract<QuoteBlock, { kind: "quote" }>
+    const normalized = normalizeQuotedText(
+      quoteBlocksToPlainText(block.children)
+    )
+    if (normalized) quotes.push(normalized)
+    index += 1
+  }
+  if (quotes.length === 0) return { quotes: [], body: text }
+  const body = quoteBlocksToPlainText(blocks.slice(index))
+  return { quotes, body }
+}
+
+/**
+ * Extract the user's primary reply prose when a message carries blockquote
+ * lines, falling back to flattened quote text on quote-only messages.
+ * Unquoted messages return verbatim with `hasQuote: false`.
+ */
+export function extractPrimaryUserText(text: string): {
+  text: string
+  hasQuote: boolean
+} {
+  const blocks = parseQuoteBlocks(text)
+  const hasQuote = blocks[0]?.kind === "quote"
+  if (!hasQuote) return { text, hasQuote: false }
+
+  const prose = blocks
+    .filter(
+      (block): block is Extract<QuoteBlock, { kind: "text" }> =>
+        block.kind === "text"
+    )
+    .map((block) => block.text.trim())
+    .filter((part) => part.length > 0)
+    .join(" ")
+  if (prose) return { text: prose, hasQuote: true }
+
+  const fallback = blocks
+    .map((block) =>
+      block.kind === "quote"
+        ? quoteBlocksToPlainText(block.children)
+        : block.text
+    )
+    .join(" ")
+    .trim()
+  return { text: fallback, hasQuote: true }
 }

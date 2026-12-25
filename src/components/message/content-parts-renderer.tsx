@@ -61,9 +61,14 @@ const TextPart = memo(function TextPart({
   /** The prose the agent is writing right now: its words fade in. */
   live?: boolean
 }) {
+  const tList = useTranslations("Folder.chat.messageList")
   const sessionEnvelope = useMemo(
     () => (isUser ? parseSessionMessageEnvelope(text) : null),
     [isUser, text]
+  )
+  const quoteLabels = useMemo(
+    () => ({ showMore: tList("showMore"), showLess: tList("showLess") }),
+    [tList]
   )
   if (isUser) {
     if (sessionEnvelope) {
@@ -71,7 +76,7 @@ const TextPart = memo(function TextPart({
     }
     return (
       <div className="break-words text-sm">
-        <PlainTextWithBadges text={text} />
+        <PlainTextWithBadges text={text} quoteLabels={quoteLabels} />
       </div>
     )
   }

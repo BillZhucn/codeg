@@ -3955,7 +3955,11 @@
         "mentionGroupAssistant": "Assistentes",
         "mentionManageAssistants": "Gerenciar assistentes…",
         "promptSuggestionHint": "Espaço para usar",
-        "writeWhileOffline": "Escreva agora e envie ao conectar"
+        "writeWhileOffline": "Escreva agora e envie ao conectar",
+        "removeQuote": "Remover citação",
+        "expandQuote": "Expandir citação",
+        "collapseQuote": "Recolher citação",
+        "quoteLines": "{count} linhas"
       },
       "messageQueue": {
         "addToQueue": "Adicionar à fila",
