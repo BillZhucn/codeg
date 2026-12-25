@@ -50,7 +50,7 @@
   - `node scripts/fork-pr-workflow.mjs branch <branch>` — 从 `origin/fork/personal` 拉取 `fork/*` 分支
   - `node scripts/fork-pr-workflow.mjs worktree-add <topic> <branch>` — 创建同级 `../codeg-wt/<topic>` worktree
   - `node scripts/fork-pr-workflow.mjs commit (--message <msg> | --message-file <path>) (--all-modified | --files <path...>) [--dir <dir>]` — 校验身份后提交
-  - `node scripts/fork-pr-workflow.mjs push [--dir <dir>] [branch]` — 非强推主题分支并核验 `noreply` 历史
+  - `node scripts/fork-pr-workflow.mjs push [--dir <dir>] [--allow-upstream-history] [branch]` — 非强推主题分支并核验 `noreply` 历史与上游跨仓引用（`fork/sync-upstream-*` 默认拦截未压平合并提交，确需保留上游合并祖先时传 `--allow-upstream-history`）
   - `node scripts/fork-pr-workflow.mjs create --title <title> --body-file <path> [--head <branch>] [--dir <dir>] [--draft]` — 创建 PR（默认 Ready 立即跑免费 CI；WIP 传 `--draft`）
   - `node scripts/fork-pr-workflow.mjs poll <pr>                                              ` — 拉取 CI、`codex-review-state:v1` 与未解决线程
   - `node scripts/fork-pr-workflow.mjs review <pr> [--force]` — 要求当前 `HEAD` CI 全绿后按分级规则与 2 轮止损（P0/P1 例外）触发 `@codex review`；免审 PR 自动跳过，同一 `HEAD` 若上次 `status: "failed"` 可直接重试
@@ -58,9 +58,9 @@
   - `node scripts/fork-pr-workflow.mjs ready <pr>` — 将 Draft PR 转为 Ready 立即跑免费 CI（无需等待 Codex）
   - `node scripts/fork-pr-workflow.mjs draft <pr>` — 退回 Draft 以便修复重审
   - `node scripts/fork-pr-workflow.mjs rerun-failed <pr>` — 重跑当前 `HEAD` 失败的 CI 任务
-  - `node scripts/fork-pr-workflow.mjs merge <pr> [--skip-review-check]` — 门禁全绿后 Squash Merge 并删远端分支（`--skip-review-check` 仅豁免 Codex 审查，仍校验 CI 与未解决线程）
+  - `node scripts/fork-pr-workflow.mjs merge <pr> [--skip-review-check]` — 门禁全绿后显式传干净 `--subject`/`--body` 执行 Squash Merge 并删远端分支，防止 GitHub 自动拼接上游 commit 正文触发跨仓引用（`--skip-review-check` 仅豁免 Codex 审查，仍校验 CI 与未解决线程）
   - `node scripts/fork-pr-workflow.mjs sync [--remove-worktree <topic>] [--delete-branch <branch>] [--pr <pr>]` — 在干净主仓库同步 `fork/personal` 并清理 worktree/本地分支
-- **`upstream` 祖先提交豁免**：`push` 会在校验本地维护者 `noreply` 提交身份时自动豁免经 `upstream`（`spacering-net/codeg`）核验的上游祖先提交，以兼容 `fork/sync-upstream-*` 同步分支。
+- **`upstream` 祖先提交豁免与防跨仓引用**：当使用 `--allow-upstream-history` 保留合并祖先时，`push` 会在校验本地维护者 `noreply` 提交身份与消息跨仓引用时自动豁免经 `upstream`（`spacering-net/codeg`）核验的上游祖先提交；默认情况下，`fork/sync-upstream-*` 推送前应压平为基于 `origin/fork/personal` 的单条干净提交，且本地提交消息与 PR 标题禁止出现上游 Issue/PR 链接、`spacering-net/codeg#NNN` 或裸关闭关键词（`Fixes/Closes/Resolves #NNN`）。
 - **防篡改授权规则**：**禁止**在工作区 Allow 列表中放行工作区内可写的 `command(node scripts/fork-pr-workflow.mjs)`；如需免确认执行，应由维护者在 PR 合入后手动将 `scripts/fork-pr-workflow.mjs` 与 `scripts/with-fork-gh.mjs` 复制到工作区之外的受信任目录（可选设只读），并在工作区 Allow 规则中**仅**放行 `command(node <trusted-tools-dir>/fork-pr-workflow.mjs)`（脚本会自动识别 `cwd`、核验 `origin` 指向 `BillZhucn/codeg` 并禁用工作区本地 git hooks 与 `fsmonitor`）。
 
 ### 2.4 Codex 自动代码审查、自动合入与暂停边界
@@ -184,3 +184,4 @@
 2. **个人版测试迁入主路径**：同步中若删除或替换了旧字段/旧函数上的个人版单测，必须把其覆盖的真实场景（如 `agy` 的 `transport error (Unavailable, HTTP 503)` 重复文案）迁入新入口的单元与集成单测，避免旧单测测死代码制造“测试全绿但线上退化”的假象。
 3. **合并后孤立代码与调用链复核**：冲突解决完成后，针对第 8 节登记的所有定制模块以及本次合并冲突文件，核查个人版新增的 `pub` 符号、分支与守卫是否仍挂在真实主路径上（而非仅被历史分支或自身单测引用）。
 4. **定制模块索引同步维护**：每次新增、并入上游入口或退役个人版定制后，同步更新第 8 节速查表，确保下次同步账本准确。
+5. **推送前压平同步提交并隔离上游引用**：本地完成三方合并与冲突消解后，使用 `git reset --soft origin/fork/personal` 将同步结果压平为**单条干净的自有提交**再推送建 PR（不要把上游数百个 commit 及其正文中的 `Fixes #NNN`、上游 Issue/PR 链接或 `@mention` 带入 PR 与 Squash 提交；`fork-pr-workflow.mjs push` 默认拦截未压平的 `fork/sync-upstream-*` 合并提交及本地提交中的上游引用，`merge` 始终显式传干净 `--subject`/`--body`）。
