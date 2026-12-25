@@ -238,7 +238,13 @@ import {
 import { userPromptHistory } from "@/lib/composer-history"
 import { contentBlocksFromUserMessage } from "@/lib/user-message-blocks"
 import { getAgentLabel } from "@/lib/custom-agents"
-import { getSavedModeId } from "@/lib/selector-prefs-storage"
+import {
+  applyConfigValuesToOptions,
+  getSavedModeId,
+  getSavedPrefsForConnect,
+  getSelectorPrefsVersion,
+  subscribeSelectorPrefs,
+} from "@/lib/selector-prefs-storage"
 import {
   adoptLegacyNewConversationDraft,
   buildConversationDraftStorageKey,
@@ -1209,14 +1215,47 @@ export const ConversationTabView = memo(function ConversationTabView({
   // (worse) let a send reach the wrong agent. Reconcile everything the composer
   // reads against `selectedAgent`, falling back to that agent's own cached
   // selectors (empty until it connects).
+  const selectorPrefsVersion = useSyncExternalStore(
+    subscribeSelectorPrefs,
+    getSelectorPrefsVersion,
+    getSelectorPrefsVersion
+  )
   const connIsForOtherAgent =
     conn.agentType != null && conn.agentType !== selectedAgent
   const effectiveModes = connIsForOtherAgent
     ? (getCachedSelectors(selectedAgent)?.modes ?? null)
     : conn.modes
-  const effectiveConfigOptions = connIsForOtherAgent
+  const baseConfigOptions = connIsForOtherAgent
     ? (getCachedSelectors(selectedAgent)?.configOptions ?? null)
     : conn.configOptions
+  const usingCachedConfigOptions =
+    connIsForOtherAgent || conn.hasLiveConfigOptions === false
+  const pendingPicksForSelected =
+    conn.pendingConfigPicks?.agentType === selectedAgent
+      ? conn.pendingConfigPicks.values
+      : null
+  const effectiveConfigOptions = useMemo(() => {
+    void selectorPrefsVersion
+    if (!usingCachedConfigOptions || !baseConfigOptions) {
+      return baseConfigOptions
+    }
+    const saved = !hasPersistedConversation
+      ? getSavedPrefsForConnect(selectedAgent, tabId).configValues
+      : null
+    const overlay =
+      saved && pendingPicksForSelected
+        ? { ...saved, ...pendingPicksForSelected }
+        : (pendingPicksForSelected ?? saved)
+    return applyConfigValuesToOptions(baseConfigOptions, overlay)
+  }, [
+    selectorPrefsVersion,
+    usingCachedConfigOptions,
+    baseConfigOptions,
+    hasPersistedConversation,
+    selectedAgent,
+    tabId,
+    pendingPicksForSelected,
+  ])
   const effectivePromptCapabilities =
     connIsForOtherAgent || !conn.connectionId
       ? (getCachedSelectors(selectedAgent)?.promptCapabilities ??
@@ -1315,10 +1354,10 @@ export const ConversationTabView = memo(function ConversationTabView({
       // showing at submit.
       if (connRef.current.selectorsLocked) return
       handleSetConfigOption(configId, valueId, {
-        saveAsDefault: isDraftForDefaults(),
+        saveAsDefault: true,
       })
     },
-    [handleSetConfigOption, isDraftForDefaults]
+    [handleSetConfigOption]
   )
   // Read by the queue auto-flush for items that were queued before this tab knew
   // its modes (it runs from a timer, so it must not close over a stale value).

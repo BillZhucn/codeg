@@ -199,6 +199,40 @@ vi.mock("@/lib/utils", async (importOriginal) => {
 const prefs = vi.hoisted(() => ({
   getSavedModeId: vi.fn((): string | null => null),
   saveModePreference: vi.fn(),
+  saveLastSelectedAgent: vi.fn(),
+  getSavedPrefsForConnect: vi.fn(() => ({
+    modeId: null as string | null,
+    configValues: null as Record<string, string> | null,
+  })),
+  applyConfigValuesToOptions: vi.fn(
+    (
+      options: Array<{
+        id: string
+        kind: {
+          type: string
+          current_value: string | boolean
+          options?: Array<{ value: string }>
+          groups?: Array<{ options: Array<{ value: string }> }>
+        }
+      }>,
+      values: Record<string, string> | null | undefined
+    ) => {
+      if (!values) return options
+      return options.map((o) => {
+        const next = values[o.id]
+        if (next == null) return o
+        return {
+          ...o,
+          kind: {
+            ...o.kind,
+            current_value: o.kind.type === "boolean" ? next === "true" : next,
+          },
+        }
+      })
+    }
+  ),
+  getSelectorPrefsVersion: vi.fn(() => 0),
+  subscribeSelectorPrefs: vi.fn(() => () => {}),
 }))
 vi.mock("@/lib/selector-prefs-storage", () => prefs)
 
@@ -312,6 +346,11 @@ describe("a draft card whose connection still belongs to the previous agent", ()
     api.createConversation.mockReset()
     api.createChatConversation.mockReset()
     prefs.saveModePreference.mockReset()
+    prefs.saveLastSelectedAgent.mockReset()
+    prefs.getSavedPrefsForConnect.mockReturnValue({
+      modeId: null,
+      configValues: null,
+    })
   })
   afterEach(() => cleanup())
 
@@ -460,6 +499,79 @@ describe("a draft card whose connection still belongs to the previous agent", ()
 
     expect(api.createConversation).toHaveBeenCalledWith(7, "codex", "hello")
     expect(lifecycle.handleSend).toHaveBeenCalledTimes(1)
+  })
+
+  it("saves config picks as default on persisted cards too", () => {
+    lifecycle.conn = connection("codex", "connected")
+    lifecycle.handleSetConfigOption.mockClear()
+    render(
+      <CanvasConversationSurface
+        contextKey="canvas-1"
+        conversationId={12}
+        agentType="codex"
+        onAgentTypeChange={vi.fn()}
+        isActive
+      />
+    )
+
+    const onConfig = shell.props?.onConfigOptionChange as
+      | ((configId: string, valueId: string) => void)
+      | undefined
+    onConfig?.("model", "gpt-5.4")
+    expect(lifecycle.handleSetConfigOption).toHaveBeenCalledWith(
+      "model",
+      "gpt-5.4",
+      { saveAsDefault: true }
+    )
+  })
+
+  it("remembers manual agent picks but not automatic fallbacks", () => {
+    registry.agents = [agent("claude_code", "1.0.0")]
+    lifecycle.conn = connection("codex", "disconnected")
+    const onAgentTypeChange = vi.fn()
+    renderDraftCard(onAgentTypeChange)
+    expect(onAgentTypeChange).toHaveBeenCalledWith("claude_code")
+    expect(prefs.saveLastSelectedAgent).not.toHaveBeenCalled()
+
+    act(() => agentPicker()?.onSelect("claude_code"))
+    expect(prefs.saveLastSelectedAgent).toHaveBeenCalledWith("claude_code")
+  })
+
+  it("overlays saved preferences onto cached draft config previews", () => {
+    const codexOptions = [
+      {
+        id: "model",
+        name: "Model",
+        description: null,
+        category: "model",
+        kind: {
+          type: "select" as const,
+          current_value: "gpt-5.5",
+          options: [
+            { value: "gpt-5.5", name: "GPT-5.5", description: null },
+            { value: "gpt-5.4", name: "GPT-5.4", description: null },
+          ],
+          groups: [],
+        },
+      },
+    ]
+    cachedSelectors.set("codex", {
+      modes: CODEX_MODES,
+      configOptions: codexOptions,
+    })
+    prefs.getSavedPrefsForConnect.mockReturnValue({
+      modeId: null,
+      configValues: { model: "gpt-5.4" },
+    })
+    lifecycle.conn = {
+      ...connection("codex", "connecting"),
+      hasLiveConfigOptions: false,
+      configOptions: codexOptions,
+    }
+    renderDraftCard()
+
+    const rendered = shell.props?.configOptions as typeof codexOptions
+    expect(rendered[0].kind.current_value).toBe("gpt-5.4")
   })
 })
 

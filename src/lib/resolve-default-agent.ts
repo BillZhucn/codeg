@@ -10,6 +10,10 @@ export interface ResolveDefaultAgentInput {
    */
   inherit: AgentType | null
   /**
+   * Last agent explicitly selected by the user in any draft composer.
+   */
+  lastSelected?: AgentType | null
+  /**
    * User-sorted list of enabled+available agents. Empty during cold start
    * before the first successful `acpListAgents()` call.
    */
@@ -30,7 +34,7 @@ export interface ResolveDefaultAgentResult {
   provisional: boolean
   /** Which rule decided. Not derivable from `provisional`: a fresh fallback is
    *  as settled as an explicit choice, yet nobody chose it. */
-  source: "folderDefault" | "inherit" | "fallback"
+  source: "folderDefault" | "inherit" | "lastSelected" | "fallback"
 }
 
 /**
@@ -43,19 +47,21 @@ export interface ResolveDefaultAgentResult {
  *   1. `folderDefault` — the user explicitly pinned a default on this folder.
  *   2. `inherit` — "new conversation" launched from inside an existing
  *      conversation should produce another conversation with the same agent.
- *   3. `sortedTypes[0]` — first entry of the user-managed drag-sorted list.
- *   4. `AGENT_DISPLAY_ORDER[0]` — final fallback when even the sorted list
+ *   3. `lastSelected` — last agent the user picked by hand (honored while cold
+ *      starting or when still present in `sortedTypes`).
+ *   4. `sortedTypes[0]` — first entry of the user-managed drag-sorted list.
+ *   5. `AGENT_DISPLAY_ORDER[0]` — final fallback when even the sorted list
  *      isn't available yet (cold start).
  *
- * The result is marked `provisional: true` for cases 3 and 4 when `fresh`
- * is false — i.e. the sorted list might still be stale or empty seed data
- * from localStorage, and the caller should re-resolve once fresh data
- * arrives.
+ * The result is marked `provisional: true` for cases 3 (before `fresh`), 4,
+ * and 5 when `fresh` is false — i.e. the sorted list might still be stale or
+ * empty seed data from localStorage, and the caller should re-resolve once
+ * fresh data arrives.
  */
 export function resolveDefaultAgent(
   input: ResolveDefaultAgentInput
 ): ResolveDefaultAgentResult {
-  const { folderDefault, inherit, sortedTypes, fresh } = input
+  const { folderDefault, inherit, lastSelected, sortedTypes, fresh } = input
   if (folderDefault) {
     return {
       agentType: folderDefault,
@@ -65,6 +71,13 @@ export function resolveDefaultAgent(
   }
   if (inherit) {
     return { agentType: inherit, provisional: false, source: "inherit" }
+  }
+  if (lastSelected != null && (!fresh || sortedTypes.includes(lastSelected))) {
+    return {
+      agentType: lastSelected,
+      provisional: !fresh,
+      source: "lastSelected",
+    }
   }
   if (sortedTypes.length > 0) {
     return {
