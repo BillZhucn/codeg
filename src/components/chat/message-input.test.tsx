@@ -3329,6 +3329,217 @@ describe("MessageInput right-click token selection", () => {
   })
 })
 
+describe("MessageInput mobile and touch context menu suppression", () => {
+  let pointerCoarse = false
+  let originalClipboardDescriptor: PropertyDescriptor | undefined
+  const pointerListeners = new Set<() => void>()
+
+  function setPointerCoarse(coarse: boolean) {
+    pointerCoarse = coarse
+    act(() => {
+      pointerListeners.forEach((listener) => listener())
+    })
+  }
+
+  beforeEach(() => {
+    originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard"
+    )
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { readText: async () => "", writeText: async () => {} },
+    })
+    pointerCoarse = false
+    const desktop = window.matchMedia
+    vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+      query === "(pointer: coarse)"
+        ? ({
+            media: query,
+            get matches() {
+              return pointerCoarse
+            },
+            addEventListener: (_type: string, listener: () => void) =>
+              pointerListeners.add(listener),
+            removeEventListener: (_type: string, listener: () => void) =>
+              pointerListeners.delete(listener),
+          } as unknown as MediaQueryList)
+        : desktop(query)
+    )
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    cleanup()
+    composerHandle.current = null
+    pointerListeners.clear()
+    pointerCoarse = false
+    vi.mocked(window.matchMedia).mockRestore()
+    if (originalClipboardDescriptor) {
+      Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor)
+    } else {
+      Reflect.deleteProperty(
+        navigator as unknown as Record<string, unknown>,
+        "clipboard"
+      )
+    }
+  })
+
+  async function mountEditor({ mobile = false }: { mobile?: boolean } = {}) {
+    const content = (
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <MessageInput onSend={vi.fn()} promptCapabilities={CAPS} />
+      </NextIntlClientProvider>
+    )
+    render(mobile ? <MobileUiProvider>{content}</MobileUiProvider> : content)
+    await waitFor(
+      () => expect(composerHandle.current?.getEditor()).toBeTruthy(),
+      { timeout: 5000 }
+    )
+    const editor = composerHandle.current?.getEditor()
+    if (!editor) throw new Error("composer editor not mounted")
+    return editor
+  }
+
+  function seed(editor: Editor, text: string, caret: number) {
+    act(() => {
+      editor.commands.setContent(text)
+      editor.commands.setTextSelection(caret)
+    })
+  }
+
+  function editingSurface(): HTMLElement {
+    const surface = document.querySelector<HTMLElement>(".ProseMirror")
+    if (!surface) throw new Error("composer editing surface not mounted")
+    return surface
+  }
+
+  function selectedText(editor: Editor): string {
+    const { from, to } = editor.state.selection
+    return editor.state.doc.textBetween(from, to)
+  }
+
+  it("disables the custom menu and touch callout suppression inside MobileUiProvider", async () => {
+    const editor = await mountEditor({ mobile: true })
+    seed(editor, "ping adam@example.com today", 8)
+
+    const surface = editingSurface()
+    const trigger = surface.closest<HTMLElement>(
+      '[data-slot="context-menu-trigger"]'
+    )
+    expect(trigger).not.toBeNull()
+    expect(trigger).toHaveAttribute("data-disabled", "")
+    expect(
+      (trigger!.style as CSSStyleDeclaration & { WebkitTouchCallout?: string })
+        .WebkitTouchCallout
+    ).not.toBe("none")
+    expect(trigger!.style.getPropertyValue("-webkit-touch-callout")).not.toBe(
+      "none"
+    )
+
+    const notCanceled = fireEvent.contextMenu(surface, {
+      clientX: 40,
+      clientY: 12,
+    })
+    expect(notCanceled).toBe(true)
+    expect(screen.queryByRole("menuitem", { name: "Copy" })).toBeNull()
+    expect(selectedText(editor)).toBe("")
+
+    vi.useFakeTimers()
+    try {
+      firePointer(surface, "pointerdown", "touch")
+      act(() => {
+        vi.advanceTimersByTime(800)
+      })
+      expect(screen.queryByRole("menuitem", { name: "Copy" })).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("disables the custom menu and token hijacking on coarse pointers", async () => {
+    pointerCoarse = true
+    const editor = await mountEditor()
+    seed(editor, "ping adam@example.com today", 8)
+
+    const surface = editingSurface()
+    const notCanceled = fireEvent.contextMenu(surface, {
+      clientX: 40,
+      clientY: 12,
+    })
+    expect(notCanceled).toBe(true)
+    expect(screen.queryByRole("menuitem", { name: "Copy" })).toBeNull()
+    expect(selectedText(editor)).toBe("")
+
+    vi.useFakeTimers()
+    try {
+      firePointer(surface, "pointerdown", "touch")
+      act(() => {
+        vi.advanceTimersByTime(800)
+      })
+      expect(screen.queryByRole("menuitem", { name: "Copy" })).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("closes an open custom menu when pointer switches to coarse and does not reopen when restored", async () => {
+    const editor = await mountEditor()
+    seed(editor, "ping adam@example.com today", 8)
+
+    fireEvent.contextMenu(editingSurface(), { clientX: 40, clientY: 12 })
+    await screen.findByRole("menuitem", { name: "Copy" })
+
+    setPointerCoarse(true)
+    await waitFor(() =>
+      expect(screen.queryByRole("menuitem", { name: "Copy" })).toBeNull()
+    )
+
+    setPointerCoarse(false)
+    expect(screen.queryByRole("menuitem", { name: "Copy" })).toBeNull()
+  })
+
+  it("keeps native touch handling on hybrid fine-pointer screens while preserving mouse and keyboard menus", async () => {
+    const editor = await mountEditor()
+    seed(editor, "ping adam@example.com today", 8)
+    const surface = editingSurface()
+
+    vi.useFakeTimers()
+    try {
+      firePointer(surface, "pointerdown", "touch")
+      act(() => {
+        vi.advanceTimersByTime(800)
+      })
+      expect(screen.queryByRole("menuitem", { name: "Copy" })).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+
+    fireEvent.contextMenu(surface, { clientX: 40, clientY: 12 })
+    expect(screen.queryByRole("menuitem", { name: "Copy" })).toBeNull()
+    expect(selectedText(editor)).toBe("")
+
+    firePointer(surface, "pointerdown", "mouse")
+    fireEvent.contextMenu(surface, { clientX: 40, clientY: 12 })
+    await screen.findByRole("menuitem", { name: "Copy" })
+    expect(selectedText(editor)).toBe("adam@example.com")
+
+    // Close menu and verify keyboard input clears a prior touch state.
+    fireEvent.keyDown(screen.getByRole("menuitem", { name: "Copy" }), {
+      key: "Escape",
+    })
+    await waitFor(() =>
+      expect(screen.queryByRole("menuitem", { name: "Copy" })).toBeNull()
+    )
+    seed(editor, "ping adam@example.com today", 8)
+    firePointer(surface, "pointerdown", "touch")
+    fireEvent.keyDown(surface, { key: "ContextMenu" })
+    fireEvent.contextMenu(surface, { clientX: 40, clientY: 12 })
+    await screen.findByRole("menuitem", { name: "Copy" })
+    expect(selectedText(editor)).toBe("adam@example.com")
+  })
+})
+
 describe("MessageInput prompt history", () => {
   async function mountWithHistory(
     history: string[],
