@@ -3399,7 +3399,7 @@ mod tests {
             .iter()
             .enumerate()
             .filter_map(|(i, turn)| match turn.blocks.as_slice() {
-                [ContentBlock::TurnError { message }] => Some((i, message.clone())),
+                [ContentBlock::TurnError { message, .. }] => Some((i, message.clone())),
                 _ => None,
             })
             .collect()

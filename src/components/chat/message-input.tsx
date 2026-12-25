@@ -861,11 +861,14 @@ export function MessageInput({
     })
     return () => cancelAnimationFrame(raf)
   }, [sendPending])
-  const handleEditorFocus = useCallback(() => {
-    // No pointer comes near the microphone first.
-    if (isPrimaryPointerCoarse()) prewarmVoice()
-    onFocus?.()
-  }, [onFocus, prewarmVoice])
+  const handleEditorFocus = useCallback(
+    (source?: "user" | "programmatic") => {
+      // No pointer comes near the microphone first.
+      if (isPrimaryPointerCoarse()) prewarmVoice()
+      onFocus?.(source)
+    },
+    [onFocus, prewarmVoice]
+  )
 
   // Attachments (images → thumbnail strip, files → inline badges) and the "+"
   // menu's insertable shortcuts. Both are shared with the to-do task composers,

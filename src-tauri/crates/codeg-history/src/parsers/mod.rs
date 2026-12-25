@@ -1313,7 +1313,7 @@ pub(crate) fn turn_error_lines(turns: &[MessageTurn]) -> Vec<(usize, String)> {
         .iter()
         .enumerate()
         .filter_map(|(i, turn)| match turn.blocks.as_slice() {
-            [ContentBlock::TurnError { message }] => {
+            [ContentBlock::TurnError { message, .. }] => {
                 assert!(matches!(turn.role, TurnRole::System));
                 Some((i, message.clone()))
             }

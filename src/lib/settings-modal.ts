@@ -7,6 +7,7 @@ export type SettingsModalHref =
   | "/settings/agents"
   | "/settings/model-providers"
   | "/settings/quick-messages"
+  | "/settings/voice"
   | "/settings/browser"
   | "/settings/computer-use"
   | "/settings/shortcuts"
@@ -25,6 +26,7 @@ const SETTINGS_SLUG_MAP: Readonly<Record<string, SettingsModalHref>> = {
   agents: "/settings/agents",
   "model-providers": "/settings/model-providers",
   "quick-messages": "/settings/quick-messages",
+  voice: "/settings/voice",
   browser: "/settings/browser",
   "computer-use": "/settings/computer-use",
   shortcuts: "/settings/shortcuts",
