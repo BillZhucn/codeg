@@ -61,6 +61,8 @@ pub use codeg_core::logging;
 pub use codeg_core::models;
 pub mod model_fingerprint;
 pub use codeg_core::network;
+pub use codeg_core::voice;
+pub use codeg_work::voice_polish;
 pub use codeg_core::office_watch;
 pub use codeg_acp::parsers;
 pub use codeg_base::paths;
@@ -92,6 +94,8 @@ pub use codeg_history::turn_timings;
 pub mod update;
 pub use codeg_acp::usage_limits;
 pub mod web;
+#[cfg(feature = "tauri-runtime")]
+mod webview_focus;
 #[cfg(feature = "tauri-runtime")]
 mod webview_visibility;
 #[cfg(all(target_os = "windows", any(feature = "tauri-runtime", test)))]
@@ -196,6 +200,9 @@ mod tauri_app {
             tm.kill_all();
         }
         crate::office_watch::stop_all_office_watches();
+        if let Some(voice) = app.try_state::<std::sync::Arc<crate::voice::VoiceService>>() {
+            voice.shut_down();
+        }
         if let Some(cm) = app.try_state::<ConnectionManager>() {
             tauri::async_runtime::block_on(cm.disconnect_all());
         }
@@ -1556,6 +1563,19 @@ mod tauri_app {
                         bus,
                         Some(broker_for_lifecycle),
                     ));
+                }
+
+                // Voice input, for the windows' commands and the web service
+                // started below alike.
+                {
+                    let voice = crate::voice::VoiceService::new(
+                        app.state::<db::AppDatabase>().conn.clone(),
+                        crate::web::event_bridge::EventEmitter::from_app(app.handle()),
+                    );
+                    if let Ok(dir) = app.path().resource_dir() {
+                        voice.set_resource_dir(dir);
+                    }
+                    app.manage(voice);
                 }
 
                 // Headless `codeg-cli` runs: the service and its loopback

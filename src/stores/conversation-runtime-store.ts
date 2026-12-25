@@ -2059,41 +2059,27 @@ export interface TurnMetadataPatch {
   agent_message_id?: string | null
 }
 
-/** A failed round's closing line: a `system` turn of `turn_error` blocks. */
-function isTurnErrorTurn(turn: MessageTurn): boolean {
-  return (
-    turn.role === "system" &&
-    turn.blocks.length > 0 &&
-    turn.blocks.every((block) => block.type === "turn_error")
-  )
-}
-
 /**
- * Whether the parse holds the round that just ended — `parseEndsWithAssistant`
- * below. It does when its last turn is the reply. Agents write the prompt
- * before anything else of a round, so a trailing USER turn still means the
- * transcript is behind.
- *
- * It also does when it ends on a FAILED round's line (written as that round's
- * last record) — but only if the round that just ended here failed too.
- * Otherwise the line is an EARLIER round's: the transcript has not reached
- * this client's newest round at all, and a parser split of the failed reply
- * could cancel the deficit `offset` would show, naming the newest reply after
- * the failed one.
+ * Whether the parse still lacks the prompt this session ended on: the newest
+ * local turn is a prompt with nothing after it — the user stopped the turn
+ * before the agent answered — and the transcript does not hold it yet. Its
+ * rewind point ("edit and resend") is on its own record, so that record is
+ * what the reparse waits for; there is no reply to wait for. Counted per text,
+ * so an earlier prompt that reads the same does not stand in for it, and in
+ * all, for a prompt the parser reads in other words.
  */
-export function parseHoldsTheLatestRound(
-  parsedTurns: MessageTurn[],
-  localTurns: MessageTurn[]
+export function awaitsStoppedPrompt(
+  localTurns: readonly MessageTurn[],
+  parsedTurns: readonly MessageTurn[]
 ): boolean {
-  const last = parsedTurns[parsedTurns.length - 1]
-  if (!last) return false
-  if (last.role === "assistant") return true
-  const newestLocal = localTurns[localTurns.length - 1]
-  return (
-    isTurnErrorTurn(last) &&
-    newestLocal !== undefined &&
-    isTurnErrorTurn(newestLocal)
-  )
+  const newest = localTurns[localTurns.length - 1]
+  if (newest?.role !== "user" || newest.agent_message_id) return false
+  const text = userTurnText(newest)
+  const local = localTurns.filter((t) => t.role === "user")
+  const parsed = parsedTurns.filter((t) => t.role === "user")
+  const copies = (prompts: readonly MessageTurn[]) =>
+    prompts.filter((t) => userTurnText(t) === text).length
+  return parsed.length < local.length && copies(parsed) < copies(local)
 }
 
 /**
@@ -2264,15 +2250,6 @@ export function computeTurnMetadataPatches(params: {
    * path, history that was never loaded) and rounds pair from the END.
    */
   parseOpensAtBatch: boolean
-  /**
-   * Whether the LAST turn of the parse (any role) is an assistant turn — i.e.
-   * the reply that just completed has reached disk — or the line closing the
-   * failed round that just ended (see `parseHoldsTheLatestRound`). Agents
-   * append the user prompt before the reply, so a trailing USER turn is the
-   * transcript telling us it is still behind. Only the names consult this; a
-   * stats round the parse does not hold yet simply stays unpatched.
-   */
-  parseEndsWithAssistant: boolean
 }): TurnMetadataPatch[] {
   const { localTurns } = params
   const sessionTurns = params.parsedTurns.slice(
@@ -2374,13 +2351,14 @@ export function computeTurnMetadataPatches(params: {
       // A user turn's agent id is what "edit and resend" cuts the agent's
       // session at, so a wrong one cuts the conversation somewhere the user
       // did not point: placed only on a parse cut at the batch, on a prompt
-      // that paired by its very text, once its reply is on disk.
+      // that paired by its very text. The id is on the prompt's own record,
+      // whole the moment it is written, so unlike a reply's name it needs
+      // nothing after it: a turn stopped before the agent answered never gets
+      // a reply, and its prompt is the one the user most wants to edit.
       if (r === 0 || !params.parseOpensAtBatch || !pairing.byText[r]) return
-      const replyOnDisk =
-        closed || (p === lastParsedRound && params.parseEndsWithAssistant)
       const localUser = localUsers[r - 1]
       const parsedUser = parsedUsers[p - 1]
-      if (replyOnDisk && localUser !== undefined && parsedUser !== undefined) {
+      if (localUser !== undefined && parsedUser !== undefined) {
         userNames.push({ index: localUser, parsed: sessionTurns[parsedUser] })
       }
     })
@@ -2629,7 +2607,7 @@ function pairRoundsFromStart(
 
 /** A user turn's text as the rewind compares it (`user_turn_text` in
  *  `crate::acp::rewind`): its text blocks joined, whitespace runs collapsed. */
-export function userTurnText(turn: MessageTurn): string {
+export function userTurnText(turn: Pick<MessageTurn, "blocks">): string {
   return turn.blocks
     .flatMap((block) => (block.type === "text" ? [block.text] : []))
     .join("\n")
@@ -7157,10 +7135,6 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
                     parsedTurns,
                     persistedAssistantCount,
                     parseOpensAtBatch: windowVerified || legacyCut,
-                    parseEndsWithAssistant: parseHoldsTheLatestRound(
-                      parsed.turns,
-                      cur.localTurns
-                    ),
                   })
             // An unverified window is worth another look ONLY when the
             // transcript is behind: `fromIndex` clamps to the total, so an
@@ -7221,6 +7195,14 @@ export const useConversationRuntimeStore = create<ConversationRuntimeStore>()((
                 ? undefined
                 : after?.localTurns[lastLocalAssistantIndex]
             if (
+              after != null &&
+              !windowUnverifiableForGood &&
+              awaitsStoppedPrompt(after.localTurns, parsedTurns)
+            ) {
+              // Stopped before the agent answered: the newest reply is an
+              // earlier turn's and says nothing about this one.
+              scheduleNext(attempt)
+            } else if (
               newest != null &&
               (newest.usage == null || newest.completed_at == null)
             ) {
