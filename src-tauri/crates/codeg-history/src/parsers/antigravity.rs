@@ -52,10 +52,7 @@
 
 mod failure;
 
-pub use failure::{
-    matches_echoed_chunk, parse_transient_retry_error, ModelCallRetry, TransientFailure,
-    TransientRetryNotice, TRANSIENT_RETRY_MESSAGE_CAP,
-};
+pub use failure::{matches_echoed_chunk, ModelCallRetry, TransientFailure};
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -2803,11 +2800,10 @@ impl ErrorMessageStep {
     /// seconds first, and says nothing of either on the ACP channel. The step
     /// is on disk as the wait begins (1.6.1 and 1.6.2).
     pub fn retrying(&self) -> Option<ModelCallRetry> {
-        const RETRY_TRANSIENT: i32 = 4;
-        if self.should_show_user || self.effect != RETRY_TRANSIENT {
+        if self.should_show_user || self.effect != ERROR_EFFECT_RETRY_TRANSIENT {
             return None;
         }
-        Some(failure::model_call_retry(self.error.as_ref()?.raw_error()?))
+        failure::model_call_retry(self.error.as_ref()?.raw_error()?)
     }
 }
 
@@ -3081,17 +3077,6 @@ impl Step {
             .into_iter()
             .map(str::trim)
             .find(|s| !s.is_empty())
-    }
-
-    /// Transient upstream retry notice carried on a non-user-facing
-    /// `error_message` step (`effect == ERROR_EFFECT_RETRY_TRANSIENT`).
-    pub fn transient_retry_notice(&self) -> Option<TransientRetryNotice> {
-        let step = self
-            .error_message
-            .as_ref()
-            .filter(|e| !e.should_show_user && e.effect == ERROR_EFFECT_RETRY_TRANSIENT)?;
-        let raw = step.error.as_ref()?.raw_error()?;
-        failure::parse_transient_retry_error(raw)
     }
 
     pub fn generic_result(&self) -> Option<&GenericResult> {
@@ -6665,12 +6650,6 @@ pub fn project_steps_in(
             continue;
         }
 
-        // Transient API retry steps are surfaced live via the composer retry
-        // banner; skip them in history so they leave no orphan tool-result cards.
-        if step.transient_retry_notice().is_some() && correlating_call(step).is_none() {
-            continue;
-        }
-
         if let Some(model) = step
             .metadata
             .as_ref()
@@ -9005,6 +8984,22 @@ mod tests {
                     .into(),
             })
         );
+        assert_eq!(
+            step(
+                ERROR_EFFECT_RETRY_TRANSIENT,
+                "API error (attempt 2): transport error (Unavailable, HTTP 503): No capacity \
+                 available for model gemini-pro-orchestrator-neon on the server: UNAVAILABLE \
+                 (code 503): No capacity available for model gemini-pro-orchestrator-neon on \
+                 the server",
+            )
+            .retrying(),
+            Some(ModelCallRetry {
+                attempt: Some(2),
+                http_status: Some(503),
+                text: "No capacity available for model gemini-pro-orchestrator-neon on the server"
+                    .into(),
+            })
+        );
         // Handed back to the model, retried at once.
         assert_eq!(step(2, "model output error: please try again").retrying(), None);
         let mut ended = step(4, "API error (attempt 1): busy");
@@ -9474,42 +9469,6 @@ mod tests {
             .execute("INSERT INTO gen_metadata (idx, data) VALUES (0, 123)", [])
             .unwrap();
         assert!(try_read_recent_response_models(&mem_bad_row, None).is_err());
-    }
-
-    #[test]
-    fn transient_retry_notice_filters_by_effect_and_user_visibility() {
-        let retry_step = Step {
-            error_message: Some(ErrorMessageStep {
-                error: Some(ErrorDetails {
-                    short_error: "API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity: UNAVAILABLE (code 503): No capacity".into(),
-                    ..Default::default()
-                }),
-                should_show_user: false,
-                effect: ERROR_EFFECT_RETRY_TRANSIENT,
-            }),
-            ..Default::default()
-        };
-        let notice = retry_step.transient_retry_notice().expect("transient notice");
-        assert_eq!(notice.error_status, Some(503));
-        assert_eq!(notice.attempt, Some(1));
-
-        let shown = Step {
-            error_message: Some(ErrorMessageStep {
-                should_show_user: true,
-                ..retry_step.error_message.clone().unwrap()
-            }),
-            ..Default::default()
-        };
-        assert_eq!(shown.transient_retry_notice(), None);
-
-        let feedback = Step {
-            error_message: Some(ErrorMessageStep {
-                effect: 2,
-                ..retry_step.error_message.unwrap()
-            }),
-            ..Default::default()
-        };
-        assert_eq!(feedback.transient_retry_notice(), None);
     }
 
     /// A `CHECKPOINT` step as agy 1.5.20 stores one for `/compact`.
