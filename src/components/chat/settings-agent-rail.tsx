@@ -19,6 +19,11 @@ export interface ComposerAgentPicker {
   /** The conversation keeps the agent it was started with: the list only
    *  shows which one. */
   locked: boolean
+  /** Whether to show the agent icon rail down the side of the popover.
+   *  Defaults to `!locked` when omitted — hidden for existing conversations
+   *  that cannot switch agents, and disabled on desktop tabs where the
+   *  welcome screen renders `AgentSelector` directly above the composer. */
+  showRail?: boolean
   /** Why the agent shown cannot be used: not installed, failed to connect. */
   error: string | null
   /** No agent is enabled: no list to show, and a draft has no agent. */

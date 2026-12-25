@@ -39,6 +39,7 @@ import {
   scopesModelList,
   type ModelOptionGroup,
 } from "@/lib/model-config-groups"
+import { sanitizeSessionConfigOptions } from "@/lib/session-settings"
 import type {
   AcpAgentInfo,
   AgentOptionsSnapshot,
@@ -143,8 +144,9 @@ export function buildOptionRows(
   snapshot: AgentOptionsSnapshot,
   vocabulary: Vocabulary
 ): OptionRow[] {
+  const configOptions = sanitizeSessionConfigOptions(snapshot.config_options)
   const modes = snapshot.modes?.available_modes ?? []
-  const hasOptions = snapshot.config_options.length > 0
+  const hasOptions = configOptions.length > 0
   const rows: OptionRow[] = []
   if (modes.length > 0 && !hasOptions && snapshot.modes) {
     rows.push({
@@ -154,7 +156,7 @@ export function buildOptionRows(
       currentId: snapshot.modes.current_mode_id,
     })
   }
-  for (const raw of snapshot.config_options) {
+  for (const raw of configOptions) {
     const option = vocabulary.configOption(raw)
     if (option.kind.type === "boolean") {
       rows.push({

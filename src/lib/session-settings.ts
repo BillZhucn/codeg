@@ -262,17 +262,88 @@ export interface BuildSessionSettingsInput {
   modeTitle: string
 }
 
+function isClaudeCodexRescueAgentValue(value: string): boolean {
+  const normalized = value.trim().toLowerCase()
+  return normalized === "codex:codex-rescue" || normalized === "codex-rescue"
+}
+
+/**
+ * Strip the Codex companion plugin's internal `codex:codex-rescue` subagent
+ * from Claude Code's `agent` session config option. Preserves the active
+ * selection if already set to it, and drops the whole `agent` selector when
+ * stripping leaves at most one choice (e.g. only `default`).
+ */
+export function sanitizeSessionConfigOptions(
+  configOptions: SessionConfigOptionInfo[]
+): SessionConfigOptionInfo[] {
+  let changed = false
+  const next: SessionConfigOptionInfo[] = []
+  for (const option of configOptions) {
+    if (
+      option.id.trim().toLowerCase() !== "agent" ||
+      option.kind.type !== "select"
+    ) {
+      next.push(option)
+      continue
+    }
+    const current = option.kind.current_value.trim().toLowerCase()
+    const keep = (item: { value: string }) =>
+      item.value.trim().toLowerCase() === current ||
+      !isClaudeCodexRescueAgentValue(item.value)
+    const filteredOptions = option.kind.options.filter(keep)
+    const groupOptionsBefore = option.kind.groups.reduce(
+      (sum, group) => sum + group.options.length,
+      0
+    )
+    const filteredGroups = option.kind.groups
+      .map((group) => {
+        const items = group.options.filter(keep)
+        return items.length === group.options.length
+          ? group
+          : { ...group, options: items }
+      })
+      .filter((group) => group.options.length > 0)
+    const groupOptionsAfter = filteredGroups.reduce(
+      (sum, group) => sum + group.options.length,
+      0
+    )
+    const removed =
+      filteredOptions.length < option.kind.options.length ||
+      groupOptionsAfter < groupOptionsBefore
+    if (!removed) {
+      next.push(option)
+      continue
+    }
+    changed = true
+    const remaining =
+      option.kind.groups.length > 0 ? groupOptionsAfter : filteredOptions.length
+    if (remaining <= 1) continue
+    next.push({
+      ...option,
+      kind: {
+        ...option.kind,
+        options: filteredOptions,
+        groups: filteredGroups,
+      },
+    })
+  }
+  return changed ? next : configOptions
+}
+
 export function buildSessionSettings({
   configOptions,
   modes,
   currentModeId,
   modeTitle,
 }: BuildSessionSettingsInput): SessionSetting[] {
+  const sanitizedConfigOptions = sanitizeSessionConfigOptions(configOptions)
   const ranked: { setting: SessionSetting; rank: number; index: number }[] = []
   // Names the levels in the model list's effort ranges.
   const effortOption =
-    configOptions.find((option) => option.category === "thought_level") ?? null
-  configOptions.forEach((option, index) => {
+    sanitizedConfigOptions.find(
+      (option) => option.category === "thought_level"
+    ) ?? null
+  sanitizedConfigOptions.forEach((option, index) => {
     const setting = configOptionSetting(option, effortOption)
     if (setting) ranked.push({ setting, rank: rankOf(setting, option), index })
   })

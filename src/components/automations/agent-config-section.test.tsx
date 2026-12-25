@@ -283,14 +283,6 @@ async function openChip(user: ReturnType<typeof userEvent.setup>) {
   return screen.findByRole("dialog", { name: MSGS.agentSettings })
 }
 
-// A pick-one setting's row other than the model's (its title, then its value):
-// opens its options beside the panel.
-function settingRow(popover: HTMLElement, title: string) {
-  return within(popover).getByRole("button", {
-    name: new RegExp(`^${title}, `),
-  })
-}
-
 // The automation and task editors' bottom bar is the chat composer's settings
 // chip: every value in one chip, each one adjusted in its popover.
 describe("AgentConfigSection inline chip", () => {
@@ -337,14 +329,14 @@ describe("AgentConfigSection inline chip", () => {
     const { onConfigChange } = renderChip()
     const popover = await openChip(user)
 
-    await user.click(settingRow(popover, "Effort"))
     const effort = within(popover).getByRole("group", { name: "Effort" })
     await user.click(within(effort).getByRole("button", { name: "Low" }))
     expect(onConfigChange).toHaveBeenLastCalledWith("effort", "low")
     expect(chipSummary()).toBe("Opus/Low/Fast")
-    // The options close on the pick; the row reads the new value.
-    expect(settingRow(popover, "Effort")).toHaveAccessibleName("Effort, Low")
-    expect(within(popover).queryByRole("group", { name: "Effort" })).toBeNull()
+    expect(within(effort).getByRole("button", { name: "Low" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    )
 
     await user.click(within(popover).getByRole("switch", { name: "Fast" }))
     expect(onConfigChange).toHaveBeenLastCalledWith("fast", "false")
@@ -373,7 +365,6 @@ describe("AgentConfigSection inline chip", () => {
     // A `default` value is left out of the label — unless it is all there is.
     expect(chipSummary()).toBe("Default")
     const popover = await openChip(user)
-    await user.click(settingRow(popover, "Mode"))
     const mode = within(popover).getByRole("group", { name: "Mode" })
     await user.click(within(mode).getByRole("button", { name: /^Plan/ }))
     expect(onModeChange).toHaveBeenLastCalledWith("plan")
@@ -465,6 +456,49 @@ describe("AgentConfigSection inline chip", () => {
         name: new RegExp(`^${MSGS.agentSettings}`),
       })
     ).toBeNull()
+  })
+
+  it("hides Claude codex:codex-rescue agent option in inline, stacked, and effective selections", async () => {
+    const withRescue: AgentOptionsSnapshot = {
+      ...CHIP,
+      config_options: [
+        ...CHIP.config_options,
+        {
+          id: "agent",
+          name: "Agent",
+          description: null,
+          category: null,
+          kind: {
+            type: "select",
+            current_value: "default",
+            options: [
+              { value: "default", name: "Default", description: null },
+              {
+                value: "codex:codex-rescue",
+                name: "codex:codex-rescue",
+                description: null,
+              },
+            ],
+            groups: [],
+          },
+        },
+      ],
+    }
+    const user = userEvent.setup()
+    renderChip({ snapshot: withRescue })
+    const popover = await openChip(user)
+    expect(within(popover).queryByText("Agent")).toBeNull()
+    expect(within(popover).queryByText("codex:codex-rescue")).toBeNull()
+    expect(effectiveSelections(withRescue, null, {}).config_values).toEqual({
+      model: "opus",
+      effort: "high",
+      fast: "true",
+    })
+    cleanup()
+
+    renderWith({ snapshot: withRescue })
+    expect(screen.queryByRole("combobox", { name: "Agent" })).toBeNull()
+    expect(screen.queryByText("codex:codex-rescue")).toBeNull()
   })
 })
 

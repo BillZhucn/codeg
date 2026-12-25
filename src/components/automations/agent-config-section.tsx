@@ -14,7 +14,10 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { SessionSettingsPicker } from "@/components/chat/session-settings-picker"
-import { buildSessionSettings } from "@/lib/session-settings"
+import {
+  buildSessionSettings,
+  sanitizeSessionConfigOptions,
+} from "@/lib/session-settings"
 import { cn } from "@/lib/utils"
 import type {
   AgentOptionsSnapshot,
@@ -127,8 +130,9 @@ export function AgentConfigSection({
   }
   if (!snapshot) return null
 
+  const configOptions = sanitizeSessionConfigOptions(snapshot.config_options)
   const hasModes = !!snapshot.modes && snapshot.modes.available_modes.length > 0
-  const hasOptions = snapshot.config_options.length > 0
+  const hasOptions = configOptions.length > 0
   // The probe asked for the selected model and the agent did not switch to
   // it: the options below are its OTHER model's. They stay editable (each one
   // may also be left to the agent), but the user must know — even when the
@@ -183,7 +187,7 @@ export function AgentConfigSection({
     // "agent default" item to fall back on here (see `effectiveSelections`).
     const settings = buildSessionSettings({
       configOptions: vocabulary
-        .configOptions(snapshot.config_options)
+        .configOptions(configOptions)
         .map((option) => withSelection(option, configValues[option.id])),
       modes: modes ? vocabulary.modes(modes.available_modes) : [],
       currentModeId: modes ? (modeId ?? modes.current_mode_id) : null,
@@ -222,7 +226,7 @@ export function AgentConfigSection({
           }))}
         />
       ) : null}
-      {snapshot.config_options.map((option) => (
+      {configOptions.map((option) => (
         <ConfigOptionRow
           key={option.id}
           option={vocabulary.configOption(option)}
@@ -278,8 +282,9 @@ export function effectiveSelections(
   // No probe landed → nothing concrete was ever shown; persist the raw overrides.
   if (!snapshot) return { mode_id: modeId, config_values: configValues }
 
+  const configOptions = sanitizeSessionConfigOptions(snapshot.config_options)
   const config: Record<string, string> = {}
-  for (const option of snapshot.config_options) {
+  for (const option of configOptions) {
     // A switch shows its current state when untouched, so it pins it too.
     const effective =
       configValues[option.id] ??
@@ -298,7 +303,7 @@ export function effectiveSelections(
   // shown — and thus only pinnable — when the agent has modes but no config
   // options; otherwise leave the user's mode choice (incl. null) untouched.
   const hasModes = !!snapshot.modes && snapshot.modes.available_modes.length > 0
-  const hasOptions = snapshot.config_options.length > 0
+  const hasOptions = configOptions.length > 0
   const mode_id =
     modeId ?? (hasModes && !hasOptions ? snapshot.modes!.current_mode_id : null)
 
@@ -343,7 +348,8 @@ export function snapshotLabels(
   }
 
   const config_labels: Record<string, string> = {}
-  for (const option of snapshot.config_options) {
+  const configOptions = sanitizeSessionConfigOptions(snapshot.config_options)
+  for (const option of configOptions) {
     const value = configValues[option.id]
     if (value == null) continue
     if (option.kind.type === "boolean") {
