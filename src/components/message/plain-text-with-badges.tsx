@@ -1,6 +1,7 @@
 "use client"
 
-import { memo, useContext, useMemo } from "react"
+import { memo, useContext, useMemo, useState } from "react"
+import { ChevronDown } from "lucide-react"
 
 import { SessionLinkButton } from "@/components/ai-elements/session-link-button"
 import {
@@ -8,7 +9,11 @@ import {
   SessionLinkOpenerContext,
 } from "@/components/ai-elements/session-link-opener"
 import { ReferenceBadge } from "@/components/chat/composer/badges/reference-badge"
-import { parseQuoteBlocks, type QuoteBlock } from "@/lib/message-quote"
+import {
+  parseQuoteBlocks,
+  quoteBlocksToPlainText,
+  type QuoteBlock,
+} from "@/lib/message-quote"
 import { cn } from "@/lib/utils"
 
 import { FileReferenceActions } from "./file-reference-actions"
@@ -73,15 +78,104 @@ const TextRun = memo(function TextRun({ text }: { text: string }) {
  * disappears. Quoted text keeps the surrounding color rather than going muted —
  * muted on `bg-secondary` washes out, and the rule already marks it as quoted.
  */
-function renderBlock(block: QuoteBlock, key: number) {
+export interface PlainTextQuoteLabels {
+  showMore: string
+  showLess: string
+}
+
+const DEFAULT_QUOTE_LABELS: PlainTextQuoteLabels = {
+  showMore: "Show more",
+  showLess: "Show less",
+}
+
+const QUOTE_COLLAPSE_MAX_LINES = 3
+const QUOTE_COLLAPSE_MAX_CHARS = 180
+
+function isLongQuoteBlock(
+  block: Extract<QuoteBlock, { kind: "quote" }>
+): boolean {
+  const plain = quoteBlocksToPlainText(block.children)
+  return (
+    plain.split("\n").length > QUOTE_COLLAPSE_MAX_LINES ||
+    plain.length > QUOTE_COLLAPSE_MAX_CHARS
+  )
+}
+
+function UserMessageQuoteTile({
+  block,
+  quoteLabels,
+}: {
+  block: Extract<QuoteBlock, { kind: "quote" }>
+  quoteLabels: PlainTextQuoteLabels
+}) {
+  const collapsible = useMemo(() => isLongQuoteBlock(block), [block])
+  const [expanded, setExpanded] = useState(false)
+  const children = block.children.map((child, idx) =>
+    renderBlock(child, idx, 1, quoteLabels)
+  )
+
+  return (
+    <div
+      data-testid="user-message-quote"
+      data-quote-collapsed={collapsible && !expanded ? "true" : undefined}
+      className="my-1.5 rounded-md border-s-2 border-foreground/30 bg-foreground/[0.045] px-2.5 py-1.5 first:mt-0 last:mb-0"
+    >
+      {collapsible ? (
+        <>
+          <div className={cn(!expanded && "line-clamp-3 overflow-hidden")}>
+            {children}
+          </div>
+          <button
+            type="button"
+            data-testid="user-message-quote-toggle"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((prev) => !prev)}
+            className="mt-1 inline-flex items-center gap-0.5 text-2xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span>
+              {expanded ? quoteLabels.showLess : quoteLabels.showMore}
+            </span>
+            <ChevronDown
+              aria-hidden="true"
+              className={cn(
+                "size-3 motion-safe:transition-transform",
+                expanded && "rotate-180"
+              )}
+            />
+          </button>
+        </>
+      ) : (
+        children
+      )}
+    </div>
+  )
+}
+
+function renderBlock(
+  block: QuoteBlock,
+  key: number,
+  depth: number,
+  quoteLabels: PlainTextQuoteLabels
+) {
   if (block.kind === "quote") {
+    if (depth === 0) {
+      return (
+        <UserMessageQuoteTile
+          key={key}
+          block={block}
+          quoteLabels={quoteLabels}
+        />
+      )
+    }
     return (
       <div
         key={key}
         data-testid="user-message-quote"
-        className="my-1.5 border-s-2 border-foreground/25 ps-3 first:mt-0 last:mb-0"
+        className="my-1 border-s-2 border-foreground/25 ps-2.5 first:mt-0 last:mb-0"
       >
-        {block.children.map(renderBlock)}
+        {block.children.map((child, idx) =>
+          renderBlock(child, idx, depth + 1, quoteLabels)
+        )}
       </div>
     )
   }
@@ -117,9 +211,11 @@ function renderBlock(block: QuoteBlock, key: number) {
 export const PlainTextWithBadges = memo(function PlainTextWithBadges({
   text,
   className,
+  quoteLabels = DEFAULT_QUOTE_LABELS,
 }: {
   text: string
   className?: string
+  quoteLabels?: PlainTextQuoteLabels
 }) {
   const blocks = useMemo(() => parseQuoteBlocks(text), [text])
 
@@ -138,7 +234,7 @@ export const PlainTextWithBadges = memo(function PlainTextWithBadges({
 
   return (
     <div className={cn("break-words", className)} dir="auto">
-      {blocks.map(renderBlock)}
+      {blocks.map((block, index) => renderBlock(block, index, 0, quoteLabels))}
     </div>
   )
 })

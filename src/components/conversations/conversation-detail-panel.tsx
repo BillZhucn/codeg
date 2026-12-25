@@ -72,7 +72,7 @@ import {
 import { computeRects, leafIds } from "@/lib/tab-group-layout"
 import { isWindowedDetail } from "@/lib/turn-window"
 import { cn, copyTextToClipboard, randomUUID } from "@/lib/utils"
-import { buildQuotedMarkdown } from "@/lib/message-quote"
+import { normalizeQuotedText } from "@/lib/message-quote"
 import { useConnectionLifecycle } from "@/hooks/use-connection-lifecycle"
 import {
   hasRetainedMessageQueue,
@@ -3355,12 +3355,13 @@ export const ConversationTabView = memo(function ConversationTabView({
     setComposerInject(null)
   }, [])
 
-  // Quote a transcript selection into the composer. A fresh object every time so
-  // quoting the same passage twice still re-fires the composer's inject effect.
+  // Quote a transcript selection as a detached Quote Tile above the editor. A
+  // fresh object every time so quoting the same passage twice still re-fires
+  // the composer's inject effect.
   const handleQuoteSelection = useCallback((selected: string) => {
-    const quoted = buildQuotedMarkdown(selected)
-    if (!quoted) return
-    setComposerInject({ text: quoted, mode: "append" })
+    const normalized = normalizeQuotedText(selected)
+    if (!normalized) return
+    setComposerInject({ quote: normalized })
   }, [])
 
   /**

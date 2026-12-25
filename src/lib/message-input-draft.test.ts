@@ -238,4 +238,31 @@ describe("per-draft-tab composer drafts", () => {
     expect(loadMessageInputDraftV2(late)).toEqual({ kind: "doc", doc: DOC })
     expect(loadMessageInputDraftV2(dead)).toBeNull()
   })
+
+  it("round-trips detached quotes, preserves them across move, and loads legacy doc-only drafts", () => {
+    saveMessageInputDraftV2("k-quotes", DOC, ["line 1\nline 2", "  "])
+    expect(loadMessageInputDraftV2("k-quotes")).toEqual({
+      kind: "doc",
+      doc: DOC,
+      quotes: ["line 1\nline 2"],
+    })
+    expect(JSON.parse(localStorage.getItem(V2("k-quotes"))!)).toEqual({
+      doc: DOC,
+      quotes: ["line 1\nline 2"],
+    })
+
+    moveMessageInputDraft("k-quotes", "k-moved")
+    expect(loadMessageInputDraftV2("k-quotes")).toBeNull()
+    expect(loadMessageInputDraftV2("k-moved")).toEqual({
+      kind: "doc",
+      doc: DOC,
+      quotes: ["line 1\nline 2"],
+    })
+
+    localStorage.setItem(V2("k-no-quotes"), JSON.stringify({ doc: DOC }))
+    expect(loadMessageInputDraftV2("k-no-quotes")).toEqual({
+      kind: "doc",
+      doc: DOC,
+    })
+  })
 })

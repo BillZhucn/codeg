@@ -225,6 +225,51 @@ describe("PlainTextWithBadges", () => {
       expect(quotes(container)).toHaveLength(0)
       expect(container.textContent).toBe("2 > 1 is true")
     })
+
+    it("collapses long multi-line and long single-line top-level quotes with toggle", () => {
+      const longMulti = "> l1\n> l2\n> l3\n> l4\n\nreply"
+      const { container } = render(
+        <PlainTextWithBadges
+          text={longMulti}
+          quoteLabels={{ showMore: "Expand", showLess: "Collapse" }}
+        />
+      )
+      const [quote] = quotes(container)
+      expect(quote).toHaveAttribute("data-quote-collapsed", "true")
+      const toggle = screen.getByTestId("user-message-quote-toggle")
+      expect(toggle).toHaveAttribute("aria-expanded", "false")
+      expect(toggle).toHaveTextContent("Expand")
+
+      fireEvent.click(toggle)
+      expect(quote).not.toHaveAttribute("data-quote-collapsed")
+      expect(toggle).toHaveAttribute("aria-expanded", "true")
+      expect(toggle).toHaveTextContent("Collapse")
+
+      const longSingle = `> ${"a".repeat(190)}`
+      const single = render(<PlainTextWithBadges text={longSingle} />)
+      expect(quotes(single.container)[0]).toHaveAttribute(
+        "data-quote-collapsed",
+        "true"
+      )
+      expect(
+        single.container.querySelectorAll(
+          "[data-testid=user-message-quote-toggle]"
+        )
+      ).toHaveLength(1)
+    })
+
+    it("keeps nested inner quotes non-collapsible", () => {
+      const { container } = render(
+        <PlainTextWithBadges text={"> > l1\n> > l2\n> > l3\n> > l4"} />
+      )
+      const found = quotes(container)
+      expect(found).toHaveLength(2)
+      expect(found[0]).toHaveAttribute("data-quote-collapsed", "true")
+      expect(found[1]).not.toHaveAttribute("data-quote-collapsed")
+      expect(
+        container.querySelectorAll("[data-testid=user-message-quote-toggle]")
+      ).toHaveLength(1)
+    })
   })
 
   describe("session reference links", () => {

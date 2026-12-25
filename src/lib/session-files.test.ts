@@ -236,6 +236,25 @@ describe("the backend's message navigator outline", () => {
     expect(groups[1].userMessage).toHaveLength(300)
     expect(groups[1].userMessage.endsWith("...")).toBe(true)
   })
+
+  it("prioritizes user reply prose over leading quote blocks and falls back on quote-only messages", () => {
+    const groups = extractSessionFilesGrouped(
+      [
+        userTurn("u1", "> very long quoted passage\n\nwhy is this slow?"),
+        userTurn(
+          "u2",
+          "> quoted snippet\n\n[Fix parser](codeg://session/42) why does this fail?"
+        ),
+        userTurn("u3", "> only quoted text\n> second line"),
+      ],
+      { includeEmpty: true }
+    )
+    expect(groups.map((g) => g.userMessage)).toEqual([
+      "why is this slow?",
+      "Fix parser why does this fail?",
+      "only quoted text second line",
+    ])
+  })
 })
 
 function editTurn(

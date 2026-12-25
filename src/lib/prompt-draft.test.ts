@@ -155,4 +155,23 @@ describe("promptDraftTitleSeed", () => {
       )
     ).toBe("Attached")
   })
+
+  it("prefers the user's question over leading quote blocks", () => {
+    expect(
+      promptDraftTitleSeed(
+        {
+          blocks: [],
+          displayText:
+            "> long quoted passage\n\n[Fix parser](codeg://session/42) why does this fail?",
+        },
+        "Attached"
+      )
+    ).toBe("Fix parser why does this fail?")
+    expect(
+      promptDraftTitleSeed(
+        { blocks: [], displayText: "> only quoted text" },
+        "Attached"
+      )
+    ).toBe("only quoted text")
+  })
 })

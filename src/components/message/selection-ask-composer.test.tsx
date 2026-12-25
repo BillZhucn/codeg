@@ -13,6 +13,7 @@ import type {
 
 import {
   askConfigOptions,
+  buildAskComposerInject,
   buildAskComposerText,
   SelectionAskComposer,
   type SelectionAskLiveSelectors,
@@ -380,5 +381,27 @@ describe("buildAskComposerText", () => {
     expect(buildAskComposerText(" \n ", mention)).toBe(
       "[Fix the parser](codeg://session/42) "
     )
+  })
+})
+
+describe("buildAskComposerInject", () => {
+  const mention = { conversationId: 42, label: "Fix the parser" }
+
+  it("attaches the selection as a quote tile and leaves only the mention in text", () => {
+    expect(buildAskComposerInject("first\nsecond  \n", mention)).toEqual({
+      text: "[Fix the parser](codeg://session/42) ",
+      mode: "replace",
+      quotes: ["first\nsecond"],
+      quoteMode: "replace",
+    })
+  })
+
+  it("omits empty selections from quotes", () => {
+    expect(buildAskComposerInject("  \n ", mention)).toEqual({
+      text: "[Fix the parser](codeg://session/42) ",
+      mode: "replace",
+      quotes: [],
+      quoteMode: "replace",
+    })
   })
 })

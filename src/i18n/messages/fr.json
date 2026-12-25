@@ -3968,7 +3968,11 @@
         "mentionGroupAssistant": "Assistants",
         "mentionManageAssistants": "Gérer les assistants…",
         "promptSuggestionHint": "Espace pour utiliser",
-        "writeWhileOffline": "Écrivez, puis envoyez une fois connecté"
+        "writeWhileOffline": "Écrivez, puis envoyez une fois connecté",
+        "removeQuote": "Supprimer la citation",
+        "expandQuote": "Déplier la citation",
+        "collapseQuote": "Replier la citation",
+        "quoteLines": "{count} lignes"
       },
       "messageQueue": {
         "addToQueue": "Mettre en file",

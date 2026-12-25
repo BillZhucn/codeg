@@ -12,7 +12,7 @@ import {
   type ComposerInjectContent,
 } from "@/components/chat/message-input"
 import { referenceToMarkdown } from "@/components/chat/composer/reference-text"
-import { buildQuotedMarkdown } from "@/lib/message-quote"
+import { buildQuotedMarkdown, normalizeQuotedText } from "@/lib/message-quote"
 import {
   getSavedModeId,
   getSavedPrefsForConnect,
@@ -56,6 +56,31 @@ export function buildAskComposerText(
     meta: null,
   })
   return quoted ? `${quoted}\n${reference} ` : `${reference} `
+}
+
+/**
+ * Build the ask composer's structured inject payload: the selected passage
+ * attaches as a detached Quote Tile above the editor, while the editor itself
+ * starts with just the conversation mention and a trailing space.
+ */
+export function buildAskComposerInject(
+  selection: string,
+  mention: SelectionAskMention
+): ComposerInjectContent {
+  const normalized = normalizeQuotedText(selection)
+  const reference = referenceToMarkdown({
+    refType: "session",
+    id: String(mention.conversationId),
+    label: mention.label,
+    uri: `codeg://session/${mention.conversationId}`,
+    meta: null,
+  })
+  return {
+    text: `${reference} `,
+    mode: "replace",
+    quotes: normalized ? [normalized] : [],
+    quoteMode: "replace",
+  }
 }
 
 /**
@@ -183,10 +208,9 @@ export function SelectionAskComposer({
 }: SelectionAskComposerProps) {
   useTabHibernationHold(true)
   const t = useTranslations("Folder.chat.messageList")
-  const [inject, setInject] = useState<ComposerInjectContent | null>(() => ({
-    text: buildAskComposerText(selection, mention),
-    mode: "replace",
-  }))
+  const [inject, setInject] = useState<ComposerInjectContent | null>(() =>
+    buildAskComposerInject(selection, mention)
+  )
   const handleInjectConsumed = useCallback(() => setInject(null), [])
   const [agentType, setAgentType] = useState<AgentType>(defaultAgentType)
   // A new conversation starts from the agent's new-conversation default, as a

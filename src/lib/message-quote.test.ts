@@ -2,8 +2,13 @@ import { describe, expect, it } from "vitest"
 
 import {
   buildQuotedMarkdown,
+  extractPrimaryUserText,
+  formatQuotedBlocksMarkdown,
+  normalizeQuotedText,
   parseQuoteBlocks,
+  prependQuotesToText,
   quoteMarkerLength,
+  splitLeadingQuoteBlocks,
 } from "./message-quote"
 
 describe("buildQuotedMarkdown", () => {
@@ -170,5 +175,69 @@ describe("parseQuoteBlocks", () => {
         children: [{ kind: "text", text: "fn main() {\n    let x = 1;\n}" }],
       },
     ])
+  })
+})
+
+describe("quote tile helpers", () => {
+  it("normalizes selections without adding quote markers", () => {
+    expect(normalizeQuotedText("\n\n  \nline 1  \n\nline 2\t\n\n")).toBe(
+      "line 1\n\nline 2"
+    )
+    expect(normalizeQuotedText("   \r\n\t ")).toBe("")
+  })
+
+  it("formats and prepends multiple quoted passages", () => {
+    expect(formatQuotedBlocksMarkdown(["first\nsecond", " ", "third"])).toBe(
+      "> first\n> second\n\n> third"
+    )
+    expect(prependQuotesToText(["a", "b"], "my question")).toBe(
+      "> a\n\n> b\n\nmy question"
+    )
+    expect(prependQuotesToText(["a"], "   ")).toBe("> a")
+    expect(prependQuotesToText([], "just prose")).toBe("just prose")
+  })
+
+  it("splits leading quote blocks while preserving mid-body quotes", () => {
+    expect(
+      splitLeadingQuoteBlocks(
+        "> first\n> line 2\n\n> second\n\nreply\n\n> tail"
+      )
+    ).toEqual({
+      quotes: ["first\nline 2", "second"],
+      body: "reply\n\n> tail",
+    })
+    expect(
+      splitLeadingQuoteBlocks("> lead quote\n\nalpha\n> beta\ngamma")
+    ).toEqual({
+      quotes: ["lead quote"],
+      body: "alpha\n> beta\ngamma",
+    })
+    expect(splitLeadingQuoteBlocks("> lead quote\n\n\nreply")).toEqual({
+      quotes: ["lead quote"],
+      body: "\nreply",
+    })
+    expect(splitLeadingQuoteBlocks("> only quoted")).toEqual({
+      quotes: ["only quoted"],
+      body: "",
+    })
+    expect(splitLeadingQuoteBlocks("lead\n\n> mid")).toEqual({
+      quotes: [],
+      body: "lead\n\n> mid",
+    })
+  })
+
+  it("extracts user prose over quotes and falls back on quote-only text", () => {
+    expect(extractPrimaryUserText("plain text")).toEqual({
+      text: "plain text",
+      hasQuote: false,
+    })
+    expect(extractPrimaryUserText("> q1\n\n> q2\n\nmy question")).toEqual({
+      text: "my question",
+      hasQuote: true,
+    })
+    expect(extractPrimaryUserText("> only quote\n> line 2")).toEqual({
+      text: "only quote\nline 2",
+      hasQuote: true,
+    })
   })
 })

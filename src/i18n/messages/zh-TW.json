@@ -3968,7 +3968,11 @@
         "mentionGroupAssistant": "助手",
         "mentionManageAssistants": "管理助手…",
         "promptSuggestionHint": "空白鍵填入",
-        "writeWhileOffline": "可以先寫，連上後再傳送"
+        "writeWhileOffline": "可以先寫，連上後再傳送",
+        "removeQuote": "移除引用",
+        "expandQuote": "展開引用",
+        "collapseQuote": "收起引用",
+        "quoteLines": "{count} 行"
       },
       "messageQueue": {
         "addToQueue": "加入佇列",

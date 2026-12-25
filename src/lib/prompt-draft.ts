@@ -4,6 +4,7 @@ import type {
   UserImageDisplay,
   UserResourceDisplay,
 } from "@/lib/adapters/ai-elements-adapter"
+import { extractPrimaryUserText } from "@/lib/message-quote"
 import { foldReferenceLinks } from "@/lib/reference-link"
 import type { PromptDraft, PromptInputBlock } from "@/lib/types"
 
@@ -259,8 +260,12 @@ export function promptDraftTitleSeed(
   attachedResourcesFallback: string,
   max = 80
 ): string {
-  const folded = foldReferenceLinks(
+  const primary = extractPrimaryUserText(
     getPromptDraftDisplayText(draft, attachedResourcesFallback)
+  )
+  const foldedRaw = foldReferenceLinks(primary.text)
+  const folded = (
+    primary.hasQuote ? foldedRaw.replace(/\s+/g, " ") : foldedRaw
   ).trim()
   // Links whose labels are blank fold to nothing; a title still says something.
   return (folded || attachedResourcesFallback).slice(0, max)

@@ -148,4 +148,15 @@ describe("formatConversationTitle", () => {
       `${prefix} a`
     )
   })
+
+  it("prefers reply prose over leading quote blocks and falls back on quote-only titles", () => {
+    expect(
+      formatConversationTitle(
+        "> long quoted snippet\n\n[Fix parser](codeg://session/42) why does this fail?"
+      )
+    ).toBe("Fix parser why does this fail?")
+    expect(formatConversationTitle("> only quoted text\n> line 2")).toBe(
+      "only quoted text line 2"
+    )
+  })
 })

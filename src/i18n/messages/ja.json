@@ -3968,7 +3968,11 @@
         "mentionGroupAssistant": "アシスタント",
         "mentionManageAssistants": "アシスタントを管理…",
         "promptSuggestionHint": "スペースで入力",
-        "writeWhileOffline": "先に入力できます。接続後に送信してください"
+        "writeWhileOffline": "先に入力できます。接続後に送信してください",
+        "removeQuote": "引用を削除",
+        "expandQuote": "引用を展開",
+        "collapseQuote": "引用を折りたたむ",
+        "quoteLines": "{count} 行"
       },
       "messageQueue": {
         "addToQueue": "キューに追加",
