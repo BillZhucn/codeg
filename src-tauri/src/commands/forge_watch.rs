@@ -114,7 +114,10 @@ pub async fn list_session_forge_watches(
 ) -> Result<Vec<ForgeWatchSummary>, AppCommandError> {
     #[cfg(feature = "tauri-runtime")]
     {
-        Ok(service.list_active_for_conversation(conversation_id).await)
+        service
+            .list_active_for_conversation(conversation_id)
+            .await
+            .map_err(AppCommandError::from)
     }
     #[cfg(not(feature = "tauri-runtime"))]
     {
@@ -133,7 +136,7 @@ pub async fn cancel_session_forge_watch(
 ) -> Result<bool, AppCommandError> {
     #[cfg(feature = "tauri-runtime")]
     {
-        Ok(service.cancel_by_watch_id(&watch_id).await)
+        service.cancel_by_watch_id(&watch_id).await.map_err(AppCommandError::from)
     }
     #[cfg(not(feature = "tauri-runtime"))]
     {
