@@ -13,12 +13,14 @@ import {
   FORK_FULL_REPO,
   GITHUB_ACTIONS_BOT_EMAIL_RE,
   GIT_SAFE_CONFIG_ARGS,
+  buildSquashCommitMessage,
   classifyPrReviewPolicy,
   detectCodexUsageLimitHit,
   evaluatePrGates,
   extractCodexFindingSeverity,
   extractLatestCodexState,
   findExistingCodexReviewTrigger,
+  findUpstreamCrossRefViolations,
   getVerifiedUpstreamExcludeRefs,
   isCodexBotLogin,
   parseGitIdent,
@@ -859,6 +861,10 @@ test("merge enforces gate.readyToMerge and passes --match-head-commit", () => {
       FORK_FULL_REPO,
       "--squash",
       "--delete-branch",
+      "--subject",
+      "Merge pull request #18",
+      "--body",
+      `Merged ${FORK_FULL_REPO} pull request 18 (fork/feat-demo -> ${FORK_BASE_BRANCH}) via fork-pr-workflow.`,
       "--match-head-commit",
       snap.headSha,
     ],
@@ -1332,7 +1338,13 @@ test("push exempts verified upstream ancestry while rejecting untrusted upstream
       }
       if (args.includes("log")) {
         seenLogArgs.push(args)
+        if (args.includes("--format=%H%x1f%B%x1e")) {
+          return `${headSha}\x1fchore(sync): flatten upstream v0.56.0\x1e`
+        }
         return `${headSha}\t53694134+BillZhucn@users.noreply.github.com\t53694134+BillZhucn@users.noreply.github.com\n`
+      }
+      if (args.includes("rev-list") && args.includes("--merges")) {
+        return ""
       }
       if (args.includes("rev-parse") && args.includes("HEAD")) {
         return `${headSha}\n`
@@ -1347,11 +1359,14 @@ test("push exempts verified upstream ancestry while rejecting untrusted upstream
   })
 
   assert.equal(status, 0)
-  assert.equal(seenLogArgs.length, 1)
-  assert.ok(seenLogArgs[0].includes(`^origin/${FORK_BASE_BRANCH}`))
-  assert.ok(seenLogArgs[0].includes("^refs/remotes/upstream/main"))
-  assert.ok(seenLogArgs[0].includes("^refs/remotes/upstream/release"))
-  assert.equal(seenLogArgs[0].includes("^refs/remotes/upstream/HEAD"), false)
+  const identLogs = seenLogArgs.filter((args) =>
+    args.includes("--format=%H%x09%ae%x09%ce")
+  )
+  assert.equal(identLogs.length, 1)
+  assert.ok(identLogs[0].includes(`^origin/${FORK_BASE_BRANCH}`))
+  assert.ok(identLogs[0].includes("^refs/remotes/upstream/main"))
+  assert.ok(identLogs[0].includes("^refs/remotes/upstream/release"))
+  assert.equal(identLogs[0].includes("^refs/remotes/upstream/HEAD"), false)
   assert.equal(spawnCalls.length, 1)
 
   const untrustedExcludes = getVerifiedUpstreamExcludeRefs("/repo", {
@@ -2681,6 +2696,170 @@ test("review enforces CI-first before spending Codex credits on standard PRs", (
     stdout: makeCaptureStream().stream,
   })
   assert.equal(forcePosted, true)
+})
+
+test("buildSquashCommitMessage and findUpstreamCrossRefViolations prevent upstream cross-references", () => {
+  assert.deepEqual(
+    buildSquashCommitMessage({
+      number: 99,
+      title: "chore(sync): 同步上游 v0.60.0\n  line 2",
+      head: { ref: "fork/sync-upstream-v0.60.0" },
+      base: { ref: FORK_BASE_BRANCH },
+    }),
+    {
+      subject: "chore(sync): 同步上游 v0.60.0 line 2 (#99)",
+      body: `Merged ${FORK_FULL_REPO} pull request 99 (fork/sync-upstream-v0.60.0 -> ${FORK_BASE_BRANCH}) via fork-pr-workflow.`,
+    }
+  )
+  assert.equal(
+    buildSquashCommitMessage({ number: 12, title: "fix: clean (#12)" }).subject,
+    "fix: clean (#12)"
+  )
+  assert.equal(
+    buildSquashCommitMessage({ number: 12, title: "   " }).subject,
+    "Merge pull request #12"
+  )
+
+  for (const bad of [
+    "See https://github.com/spacering-net/codeg/issues/1524",
+    "Port https://github.com/spacering-net/codeg/pull/1570",
+    "From spacering-net/codeg#1538",
+    "Fixes #1524",
+    "Closes: #1527",
+    "resolved #1538",
+  ]) {
+    assert.ok(
+      findUpstreamCrossRefViolations(bad).length > 0,
+      `expected violation for ${bad}`
+    )
+  }
+
+  for (const ok of [
+    "fix: quote tiles (#95)",
+    "PR #99 clean sync",
+    "bump @agentclientprotocol/codex-acp to 2.18.0",
+    "Merged BillZhucn/codeg pull request 99 (fork/sync-upstream-v0.60.0 -> fork/personal) via fork-pr-workflow.",
+  ]) {
+    assert.deepEqual(
+      findUpstreamCrossRefViolations(ok),
+      [],
+      `unexpected violation for ${ok}`
+    )
+  }
+
+  // handleMerge refuses PR whose title contains an upstream cross-reference
+  const badTitleSnap = makeBasePrSnapshot({
+    pr: { number: 77, draft: false, title: "fix: port Fixes #1524" },
+  })
+  const badTitleMock = setupMockGhHandlers({
+    pr: badTitleSnap.pr,
+    checkRuns: badTitleSnap.checkRuns,
+    workflowRuns: badTitleSnap.workflowRuns,
+    comments: badTitleSnap.comments,
+    gql: {
+      data: {
+        repository: {
+          pullRequest: {
+            isDraft: false,
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [],
+            },
+          },
+        },
+      },
+    },
+  })
+  assert.throws(
+    () =>
+      runForkPrWorkflow(["merge", "77"], {
+        repoRoot: "/repo",
+        fs: makeFakeFs(),
+        resolveToken: () => "tok-fork",
+        execFile: (bin, args, opts) =>
+          badTitleMock.execHandler(bin, args, opts),
+      }),
+    /upstream issue\/PR cross-reference/
+  )
+
+  // handlePush refuses unflattened merge commits on fork/sync-upstream-* unless --allow-upstream-history
+  const headSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  const makeSyncPushExec = (mergesOut, msgOut) => (bin, args) => {
+    if (bin !== "git") throw new Error(`Unexpected bin: ${bin}`)
+    if (args.includes("remote") && args.includes("origin")) {
+      return "https://github.com/BillZhucn/codeg.git\n"
+    }
+    if (args.includes("remote") && args.includes("upstream")) {
+      return "https://github.com/spacering-net/codeg.git\n"
+    }
+    if (args.includes("--abbrev-ref")) return "fork/sync-upstream-v0.61.0\n"
+    if (
+      args.includes("GIT_AUTHOR_IDENT") ||
+      args.includes("GIT_COMMITTER_IDENT")
+    ) {
+      return "Bill <53694134+BillZhucn@users.noreply.github.com> 1797613521 +0000\n"
+    }
+    if (args.includes("show-ref")) return ""
+    if (args.includes("for-each-ref")) return ""
+    if (args.includes("rev-list") && args.includes("--merges")) return mergesOut
+    if (args.includes("log") && args.includes("--format=%H%x09%ae%x09%ce")) {
+      return `${headSha}\t53694134+BillZhucn@users.noreply.github.com\t53694134+BillZhucn@users.noreply.github.com\n`
+    }
+    if (args.includes("log") && args.includes("--format=%H%x1f%B%x1e")) {
+      return msgOut
+    }
+    if (args.includes("rev-parse") && args.includes("HEAD")) {
+      return `${headSha}\n`
+    }
+    return ""
+  }
+
+  assert.throws(
+    () =>
+      runForkPrWorkflow(["push", "fork/sync-upstream-v0.61.0"], {
+        repoRoot: "/repo",
+        fs: makeFakeFs(),
+        resolveToken: () => "tok-fork",
+        execFile: makeSyncPushExec(
+          "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n",
+          `${headSha}\x1fchore(sync): v0.61.0\x1e`
+        ),
+      }),
+    /unflattened merge commit/
+  )
+
+  const allowedStatus = runForkPrWorkflow(
+    ["push", "--allow-upstream-history", "fork/sync-upstream-v0.61.0"],
+    {
+      repoRoot: "/repo",
+      fs: makeFakeFs(),
+      resolveToken: () => "tok-fork",
+      execFile: makeSyncPushExec(
+        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n",
+        `${headSha}\x1fchore(sync): v0.61.0\x1e`
+      ),
+      spawn: () => ({ status: 0, signal: null, error: null }),
+      stdout: makeCaptureStream().stream,
+    }
+  )
+  assert.equal(allowedStatus, 0)
+
+  // handlePush refuses local commits carrying upstream closing keywords or links
+  assert.throws(
+    () =>
+      runForkPrWorkflow(["push", "fork/sync-upstream-v0.61.0"], {
+        repoRoot: "/repo",
+        fs: makeFakeFs(),
+        resolveToken: () => "tok-fork",
+        execFile: makeSyncPushExec(
+          "",
+          `${headSha}\x1fchore(sync): v0.61.0\n\nFixes #1524\x1e`
+        ),
+      }),
+    /upstream issue\/PR cross-reference/
+  )
 })
 
 test("CLI subprocess smoke tests for --help and rejected subcommands", () => {

@@ -27,6 +27,45 @@ export const SMALL_UI_MAX_PROD_FILES = 2
 export const SMALL_UI_MAX_PROD_LINES = 100
 export const ACP_BUMP_BRANCH_RE =
   /^fork\/feat-acp-bump-(antigravity|codex|claude)-(\d+)\.(\d+)\.(\d+)$/
+export const UPSTREAM_SYNC_BRANCH_RE = /^fork\/sync-upstream-/
+const UPSTREAM_CROSS_REF_PATTERNS = [
+  /https?:\/\/github\.com\/spacering-net\/codeg\/(?:issues|pull)\/\d+/gi,
+  /\bspacering-net\/codeg#\d+\b/gi,
+  /\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)(?:\s*:\s*|\s+)#\d+\b/gi,
+]
+
+export function findUpstreamCrossRefViolations(text) {
+  if (typeof text !== "string" || text.length === 0) return []
+  const matches = new Set()
+  for (const pattern of UPSTREAM_CROSS_REF_PATTERNS) {
+    pattern.lastIndex = 0
+    for (const match of text.matchAll(pattern)) {
+      matches.add(match[0])
+    }
+  }
+  return Array.from(matches)
+}
+
+export function buildSquashCommitMessage(pr) {
+  const prNumber = pr?.number
+  const rawTitle =
+    typeof pr?.title === "string"
+      ? pr.title
+          .trim()
+          .replace(/[\r\n]+/g, " ")
+          .replace(/\s+/g, " ")
+      : ""
+  const suffix = prNumber ? ` (#${prNumber})` : ""
+  const subject = rawTitle
+    ? rawTitle.endsWith(suffix)
+      ? rawTitle
+      : `${rawTitle}${suffix}`
+    : `Merge pull request #${prNumber}`
+  const headRef = pr?.head?.ref ?? pr?.headRef ?? "unknown"
+  const baseRef = pr?.base?.ref ?? pr?.baseRef ?? FORK_BASE_BRANCH
+  const body = `Merged ${FORK_FULL_REPO} pull request ${prNumber} (${headRef} -> ${baseRef}) via fork-pr-workflow.`
+  return { subject, body }
+}
 export const ACP_BUMP_REGISTRY_FILE =
   "src-tauri/crates/codeg-core/src/acp/registry.rs"
 export const ACP_BUMP_AGENT_ALLOWED_FILES = {
@@ -352,7 +391,7 @@ export function formatUsage() {
     "  worktree-add <topic> <branch>                          Create sibling ../codeg-wt/<topic> worktree",
     "  commit (--message <msg> | --message-file <path>)",
     "         (--all-modified | --files <path...>) [--dir <dir>]",
-    "  push [--dir <dir>] [branch]                            Non-force push topic branch with noreply check",
+    "  push [--dir <dir>] [--allow-upstream-history] [branch] Non-force push topic branch with noreply & upstream-ref checks",
     "  create --title <title> --body-file <path> [--head <branch>] [--dir <dir>] [--draft]",
     "  poll <pr>                                              Fetch CI, Codex state & review threads",
     "  review <pr> [--force]                                  Comment @codex review after CI passes (exempt skipped; 2-round cap; retry-after-failed)",
@@ -360,7 +399,7 @@ export function formatUsage() {
     "  ready <pr>                                             Mark Draft PR ready to start Fork CI",
     "  draft <pr>                                             Convert PR back to Draft before fixing",
     "  rerun-failed <pr>                                      Rerun failed Fork CI jobs on head commit",
-    "  merge <pr> [--skip-review-check]                       Squash-merge after CI & review gates pass",
+    "  merge <pr> [--skip-review-check]                       Squash-merge with clean --subject/--body after gates pass",
     "  sync [--remove-worktree <topic>] [--delete-branch <branch>] [--pr <pr>]",
   ].join("\n")
 }
@@ -1579,8 +1618,7 @@ export function getVerifiedUpstreamExcludeRefs(dir, ctx) {
     .map((ref) => `^${ref}`)
 }
 
-function verifyCommitHistoryNoreply(dir, ctx) {
-  let hasOriginBase = true
+function hasOriginBaseRef(dir, ctx) {
   try {
     runGitCapture(
       dir,
@@ -1592,9 +1630,33 @@ function verifyCommitHistoryNoreply(dir, ctx) {
       ],
       ctx
     )
+    return true
   } catch {
-    hasOriginBase = false
+    return false
   }
+}
+
+function verifySyncBranchFlattened(dir, branch, ctx) {
+  if (!UPSTREAM_SYNC_BRANCH_RE.test(branch)) return
+  if (!hasOriginBaseRef(dir, ctx)) return
+  const raw = runGitCapture(
+    dir,
+    ["rev-list", "--merges", "HEAD", `^origin/${FORK_BASE_BRANCH}`],
+    ctx
+  )
+  const merges = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  if (merges.length > 0) {
+    throw new CliError(
+      `Refusing push: upstream sync branch '${branch}' contains unflattened merge commit(s) (${merges.join(", ")}), which would leak upstream commit history and trigger cross-references on spacering-net/codeg. Flatten with 'git reset --soft origin/${FORK_BASE_BRANCH}' and create a single clean sync commit, or pass --allow-upstream-history if merge ancestry is intentionally required.`
+    )
+  }
+}
+
+function verifyCommitHistoryNoreply(dir, ctx) {
+  const hasOriginBase = hasOriginBaseRef(dir, ctx)
   const upstreamExcludes = getVerifiedUpstreamExcludeRefs(dir, ctx)
   const logArgs = hasOriginBase
     ? [
@@ -1628,6 +1690,36 @@ function verifyCommitHistoryNoreply(dir, ctx) {
     if (!authorOk || !committerOk) {
       throw new CliError(
         `Refusing push: commit ${sha} has non-noreply author/committer email (${ae} / ${ce}). If syncing upstream commits, verify the 'upstream' remote points to spacering-net/codeg and run 'git fetch upstream'.`
+      )
+    }
+  }
+}
+
+function verifyCommitMessagesNoUpstreamRefs(dir, ctx) {
+  const hasOriginBase = hasOriginBaseRef(dir, ctx)
+  const upstreamExcludes = getVerifiedUpstreamExcludeRefs(dir, ctx)
+  const logArgs = hasOriginBase
+    ? [
+        "log",
+        "--format=%H%x1f%B%x1e",
+        "HEAD",
+        `^origin/${FORK_BASE_BRANCH}`,
+        ...upstreamExcludes,
+      ]
+    : ["log", "-n", "1", "--format=%H%x1f%B%x1e", "HEAD", ...upstreamExcludes]
+  const raw = runGitCapture(dir, logArgs, ctx)
+  const entries = raw.split("\x1e")
+  for (const entry of entries) {
+    const trimmed = entry.trim()
+    if (!trimmed) continue
+    const sepIdx = trimmed.indexOf("\x1f")
+    if (sepIdx < 0) continue
+    const sha = trimmed.slice(0, sepIdx).trim()
+    const message = trimmed.slice(sepIdx + 1)
+    const violations = findUpstreamCrossRefViolations(message)
+    if (violations.length > 0) {
+      throw new CliError(
+        `Refusing push: commit ${sha} message contains upstream issue/PR cross-reference(s) (${violations.join(", ")}), which notify spacering-net/codeg because ${FORK_FULL_REPO} disables issues. Remove bare closing keywords or upstream issue/PR links from the commit message.`
       )
     }
   }
@@ -2133,9 +2225,14 @@ function handleCommit(args, deps) {
 }
 
 function handlePush(args, deps) {
-  const { values, positionals } = parseFlagArgs(args, { strings: ["--dir"] })
+  const { values, positionals } = parseFlagArgs(args, {
+    strings: ["--dir"],
+    booleans: ["--allow-upstream-history"],
+  })
   if (positionals.length > 1) {
-    throw new CliError("Usage: push [--dir <dir>] [branch]")
+    throw new CliError(
+      "Usage: push [--dir <dir>] [--allow-upstream-history] [branch]"
+    )
   }
   const dir = resolveRepoDirWithDeps(values["--dir"], deps, true)
   verifyForkOriginRemote(dir, deps)
@@ -2151,7 +2248,11 @@ function handlePush(args, deps) {
     )
   }
   verifyGitIdentity(dir, deps)
+  if (!values["--allow-upstream-history"]) {
+    verifySyncBranchFlattened(dir, currentBranch, deps)
+  }
   verifyCommitHistoryNoreply(dir, deps)
+  verifyCommitMessagesNoUpstreamRefs(dir, deps)
 
   const token = deps.resolveToken(FORK_GH_USER, {
     env: deps.env,
@@ -2705,6 +2806,13 @@ function handleMerge(args, deps) {
       `Refusing to merge PR #${prNumber}:\n- ${gate.blockers.join("\n- ")}`
     )
   }
+  const { subject, body } = buildSquashCommitMessage(snapshot.pr)
+  const subjectViolations = findUpstreamCrossRefViolations(subject)
+  if (subjectViolations.length > 0) {
+    throw new CliError(
+      `Refusing to merge PR #${prNumber}: PR title contains upstream issue/PR cross-reference(s) (${subjectViolations.join(", ")}). Remove them from the PR title before merging.`
+    )
+  }
   runGhCapture(
     [
       "pr",
@@ -2714,6 +2822,10 @@ function handleMerge(args, deps) {
       FORK_FULL_REPO,
       "--squash",
       "--delete-branch",
+      "--subject",
+      subject,
+      "--body",
+      body,
       "--match-head-commit",
       snapshot.headSha,
     ],
