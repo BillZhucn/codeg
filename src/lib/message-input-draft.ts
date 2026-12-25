@@ -2,6 +2,10 @@
 
 import type { JSONContent } from "@tiptap/core"
 
+import { isRelayEmbedded } from "@/lib/relay/embedded"
+import { getActiveRemoteConnectionId, getServerBaseUrl } from "@/lib/transport"
+import { isTauriRuntime } from "@/lib/transport/detect"
+
 import { sanitizeComposerDraftDoc } from "./composer-draft-sanitize"
 
 interface PersistedDraftState {
@@ -22,6 +26,23 @@ const draftTextCache = new Map<string, string>()
 const draftDocCache = new Map<string, PersistedDraftStateV2>()
 const pendingPersistDrafts = new Map<string, string>()
 const pendingPersistDocs = new Map<string, PersistedDraftStateV2>()
+
+// Desktop windows share an origin, but their conversation ids do not.
+// Browsers and native mobile's per-computer loopback ports are already
+// isolated by origin. Embedded relay frames share an origin without a
+// stable host id. Keep their drafts only for the lifetime of this frame.
+const FRAME_PREFIX = "frame:"
+function draftScope(): string {
+  if (isRelayEmbedded()) return FRAME_PREFIX
+  if (!isTauriRuntime()) return ""
+  const id = getActiveRemoteConnectionId()
+  if (id === null) return "local:"
+  return "remote-" + id + ":" + encodeURIComponent(getServerBaseUrl()) + ":"
+}
+
+function canPersist(key: string): boolean {
+  return typeof window !== "undefined" && !key.startsWith(FRAME_PREFIX)
+}
 
 function normalizeDraftQuotes(
   quotes?: readonly string[]
@@ -92,7 +113,7 @@ function flushPendingDraftPersistence(): void {
       // (quota / permission / serialization), so the draft is not lost.
     }
     // Only retire the legacy v1 draft once the v2 document is durably written.
-    if (persisted) clearMessageInputDraft(draftKey)
+    if (persisted) clearText(draftKey)
   }
 }
 
@@ -193,7 +214,7 @@ let legacyDraftAdopted = false
  *  consuming the handover (the next empty one takes it); once there is nothing
  *  left to hand over, the whole path retires for the session. */
 export function adoptLegacyNewConversationDraft(toKey: string): void {
-  if (legacyDraftAdopted) return
+  if (draftScope() || legacyDraftAdopted) return
   if (!loadMessageInputDraftV2(LEGACY_NEW_CONVERSATION_DRAFT_KEY)) {
     legacyDraftAdopted = true
     return
@@ -221,7 +242,10 @@ export function sweepOrphanDraftKeys(
   getLiveDraftTabIds: () => Set<string>
 ): void {
   if (typeof window === "undefined") return
+  const scope = draftScope()
+  if (scope === FRAME_PREFIX) return
   const run = () => {
+    if (scope !== draftScope()) return
     const liveDraftTabIds = getLiveDraftTabIds()
     // Track both halves: the storage key to remove and the draft key whose
     // caches must go with it (they can't be derived from each other by string
@@ -232,13 +256,13 @@ export function sweepOrphanDraftKeys(
         const key = localStorage.key(i)
         if (!key) continue
         for (const prefix of [STORAGE_PREFIX, STORAGE_PREFIX_V2]) {
-          const head = `${prefix}:${NEW_CONVERSATION_DRAFT_PREFIX}`
+          const head = `${prefix}:${scope}${NEW_CONVERSATION_DRAFT_PREFIX}`
           if (!key.startsWith(head)) continue
           const tabId = key.slice(head.length)
           if (liveDraftTabIds.has(tabId)) continue
           stale.push({
             storageKey: key,
-            draftKey: buildNewConversationDraftStorageKey(tabId),
+            draftKey: scope + buildNewConversationDraftStorageKey(tabId),
           })
         }
       }
@@ -260,10 +284,14 @@ export function sweepOrphanDraftKeys(
   run()
 }
 
-export function loadMessageInputDraft(draftKey: string): string | null {
+export function loadMessageInputDraft(key: string): string | null {
+  return loadText(draftScope() + key)
+}
+
+function loadText(draftKey: string): string | null {
   const cached = draftTextCache.get(draftKey)
   if (typeof cached === "string") return cached
-  if (typeof window === "undefined") return null
+  if (!canPersist(draftKey)) return null
 
   try {
     const raw = localStorage.getItem(storageKeyForDraftKey(draftKey))
@@ -277,24 +305,29 @@ export function loadMessageInputDraft(draftKey: string): string | null {
   }
 }
 
-export function saveMessageInputDraft(draftKey: string, text: string): void {
+export function saveMessageInputDraft(key: string, text: string): void {
+  const draftKey = draftScope() + key
   if (text.length === 0) {
-    clearMessageInputDraft(draftKey)
+    clearText(draftKey)
     return
   }
 
   if (draftTextCache.get(draftKey) === text) return
   draftTextCache.set(draftKey, text)
-  if (typeof window === "undefined") return
+  if (!canPersist(draftKey)) return
 
   pendingPersistDrafts.set(draftKey, text)
   scheduleDraftPersistence()
 }
 
-export function clearMessageInputDraft(draftKey: string): void {
+export function clearMessageInputDraft(key: string): void {
+  clearText(draftScope() + key)
+}
+
+function clearText(draftKey: string): void {
   draftTextCache.delete(draftKey)
   pendingPersistDrafts.delete(draftKey)
-  if (typeof window === "undefined") return
+  if (!canPersist(draftKey)) return
 
   try {
     localStorage.removeItem(storageKeyForDraftKey(draftKey))
@@ -319,7 +352,11 @@ export type LoadedDraftV2 =
  * cleared once a v2 document is actually saved ({@link saveMessageInputDraftV2}),
  * so an unedited migration is never lost.
  */
-export function loadMessageInputDraftV2(draftKey: string): LoadedDraftV2 {
+export function loadMessageInputDraftV2(key: string): LoadedDraftV2 {
+  return loadDoc(draftScope() + key)
+}
+
+function loadDoc(draftKey: string): LoadedDraftV2 {
   const cached = draftDocCache.get(draftKey)
   if (cached) {
     return cached.quotes
@@ -327,7 +364,7 @@ export function loadMessageInputDraftV2(draftKey: string): LoadedDraftV2 {
       : { kind: "doc", doc: cached.doc }
   }
 
-  if (typeof window !== "undefined") {
+  if (canPersist(draftKey)) {
     try {
       const raw = localStorage.getItem(storageKeyForDraftKeyV2(draftKey))
       if (raw) {
@@ -353,7 +390,7 @@ export function loadMessageInputDraftV2(draftKey: string): LoadedDraftV2 {
     }
   }
 
-  const legacy = loadMessageInputDraft(draftKey)
+  const legacy = loadText(draftKey)
   if (legacy != null && legacy.length > 0) {
     return { kind: "legacyMarkdown", markdown: legacy }
   }
@@ -369,32 +406,87 @@ export function loadMessageInputDraftV2(draftKey: string): LoadedDraftV2 {
  * cannot lose the draft.
  */
 export function saveMessageInputDraftV2(
-  draftKey: string,
+  key: string,
   doc: JSONContent,
   quotes?: readonly string[]
 ): void {
+  const draftKey = draftScope() + key
   const normalizedQuotes = normalizeDraftQuotes(quotes)
   const payload: PersistedDraftStateV2 = normalizedQuotes
     ? { doc, quotes: normalizedQuotes }
     : { doc }
   draftDocCache.set(draftKey, payload)
-  if (typeof window === "undefined") return
+  if (!canPersist(draftKey)) return
 
   pendingPersistDocs.set(draftKey, payload)
   scheduleDraftPersistence()
 }
 
-export function clearMessageInputDraftV2(draftKey: string): void {
+export function clearMessageInputDraftV2(key: string): void {
+  clearDoc(draftScope() + key)
+}
+
+function clearDoc(draftKey: string): void {
   draftDocCache.delete(draftKey)
   pendingPersistDocs.delete(draftKey)
   // Also drop any legacy v1 draft so a cleared composer stays cleared.
-  clearMessageInputDraft(draftKey)
-  if (typeof window === "undefined") return
+  clearText(draftKey)
+  if (!canPersist(draftKey)) return
 
   try {
     localStorage.removeItem(storageKeyForDraftKeyV2(draftKey))
   } catch {
     /* ignore */
+  }
+}
+
+// A pre-isolation desktop draft may belong to any server. Only offer it
+// for explicit recovery, never hydrate it or sweep it automatically.
+export function legacyDraftKey(key: string): string | null {
+  if (!isTauriRuntime() || isRelayEmbedded()) return null
+  const candidates = key.startsWith(NEW_CONVERSATION_DRAFT_PREFIX)
+    ? [key, LEGACY_NEW_CONVERSATION_DRAFT_KEY]
+    : [key]
+  try {
+    return (
+      candidates.find(
+        (candidate) =>
+          localStorage.getItem(storageKeyForDraftKeyV2(candidate)) ||
+          localStorage.getItem(storageKeyForDraftKey(candidate))
+      ) ?? null
+    )
+  } catch {
+    return null
+  }
+}
+
+/** Recheck both keys at the click. Retire the old entry only after a
+ * synchronous successful copy. Quota failure leaves it available to retry. */
+export function recoverLegacyDraft(key: string, source: string): LoadedDraftV2 {
+  if (legacyDraftKey(key) !== source || loadMessageInputDraftV2(key))
+    return null
+  const loaded = loadDoc(source)
+  if (!loaded) return null
+  const target = draftScope() + key
+  try {
+    if (loaded.kind === "doc") {
+      localStorage.setItem(
+        storageKeyForDraftKeyV2(target),
+        JSON.stringify({
+          doc: loaded.doc,
+          quotes: loaded.quotes,
+        })
+      )
+    } else {
+      localStorage.setItem(
+        storageKeyForDraftKey(target),
+        JSON.stringify({ text: loaded.markdown })
+      )
+    }
+    clearDoc(source)
+    return loaded
+  } catch {
+    return null
   }
 }
 
