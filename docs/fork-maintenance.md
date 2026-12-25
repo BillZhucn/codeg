@@ -88,6 +88,12 @@
 - **发版步骤**：仅在准备发布新版本时统一执行发版变更——运行 `node scripts/bump-fork-version.mjs <X.Y.Z-N> [--upstream <U.V.W>]`（如 `node scripts/bump-fork-version.mjs 0.59.0-1`）同步三处版本文件与 `Cargo.lock` 中全部 workspace crate，并在 `FORK_CHANGELOG.md` 中补充 `## vX.Y.Z-N` 版本说明；脚本会自动调用 `node scripts/verify-fork-metadata.mjs` 校验版本规范、10 种语言包与元数据一致性。合入 `fork/personal` 后，在用户显式指示下再推送 `vX.Y.Z-N` 标签触发 `.github/workflows/fork-release.yml` 构建签名 Windows x64 NSIS 安装包与 `latest.json`（本地归档的 `dist/` 与二进制安装包不纳入 Git）。
 - **中文通俗版发版说明**：新增的 `FORK_CHANGELOG.md` 条目应以普通用户看得懂的中文分节撰写（如 `### ✨ 新增功能`、`### 🐛 问题修复`、`### ⚡ 体验与性能优化`），结合对应 PR 摘要说明对实际使用体验的影响并附带 `(#PR)` 编号，避免在发版说明中堆砌内部函数名或源码路径（技术细节保留在 PR 与 commit 中）。
 
+### 3.1 彩排与发布保护
+
+- 在个人主线运行 `fork-release.yml` 时，彩排显式传 `publish_release=false`。以包含 `scripts/fork-release-target.mjs` 的工作流为准。旧标签会执行该标签自带的旧工作流，不要在旧标签上做手动彩排。
+- 构建任务只有读取仓库内容的权限。彩排时核对日志中的 `publish=false`、安装包 artifact 和跳过的 `Publish verified Windows release`。彩排产物可沿用旧版本号，不代表已发布的同版本安装包。
+- 正式发布仍需明确授权。推送个人版标签或手动指定发布时，远端标签解引用后必须与构建提交一致，且提交属于 `fork/personal` 历史。发布前复核，遇到已有 Release 停止，不覆盖资产。手动发布不会创建缺失的标签。
+
 ## 4. Git 身份核验与多 `gh` 账号并发隔离
 
 - **提交作者/提交者核验**：执行提交、改写历史或打标签前，**必须**检查当前仓库/worktree 生效身份：
@@ -164,7 +170,13 @@
 - **会话级 PR / GitHub Actions 后台监听与自动唤醒**：`src-tauri/crates/codeg-protocol/src/acp/forge_watch.rs`、`src-tauri/crates/codeg-acp/src/acp/forge_watch.rs`、`src-tauri/src/forge_watch/`（`mod.rs`、`store.rs`、`poll.rs`、`wake.rs`）、`src-tauri/src/commands/forge_watch.rs`、`src-tauri/src/web/handlers/forge_watch.rs`、`src-tauri/apps/codeg-mcp/src/companion.rs`、`src/components/conversations/conversation-forge-watch-badge.tsx`（经 `codeg-mcp` 暴露 `watch_pull_request` / `unwatch_pull_request` / `watch_workflow_run` / `unwatch_workflow_run`，复用「设置 → 版本控制」账号与 `ETag` 304 零写入/低配额轮询，在 CI/评论/冲突/终态时自动唤醒原会话并在会话顶栏展示监听徽章与一键停止）
 - **ACP 上游版本巡检、隔离 A/B 冒烟验证与自动升级工作流**：`scripts/acp-upstream-verify.mjs`、`scripts/acp-upstream-verify.test.mjs`、`.github/workflows/fork-acp-verify.yml`、`scripts/acp-pr-autopromote.mjs`、`scripts/acp-pr-autopromote.test.mjs`、`.github/workflows/fork-acp-autopromote.yml`（每日 02:15 UTC + 手动触发；仅在 Linux + Windows 隔离临时目录 + 本地 loopback Mock 网关双双通过后创建升级 PR。由于纯 ACP 升级已归入免 Codex 审查层，配置 `FORK_ACP_BOT_TOKEN` 时 `fork-acp-verify.yml` 直接以 `--ready` 创建 PR 触发一次完整 `Fork CI`，不再调用 `@codex review`，**绝不自动合并或自动发版**，保留人工一键 Merge 拍板；未配置 `FORK_ACP_BOT_TOKEN` 时退回 `GITHUB_TOKEN` 创建 Draft 升级 PR 与补丁 artifact。`fork-acp-autopromote.yml` 仅保留手动 `workflow_dispatch` 触发，已移除噪声 `issue_comment` 监听；其与 `acp-pr-autopromote.mjs` 兼容 `gate.codexSatisfied` 门禁。`FORK_ACP_BOT_TOKEN` 权限仅开单仓 `Contents: Read and write`、`Pull requests: Read and write`、`Issues: Read and write`，**禁止授予 `Workflows` 权限**）
 
+- **草稿归属与引用**：`src/lib/message-input-draft.ts`、`src/components/chat/composer/{legacy-draft-recovery.tsx,add-to-draft.ts}`、`src/components/chat/message-input.tsx`。桌面区分本机和远端连接及地址。升级前的旧草稿没有来源信息，在对应会话的空输入框确认后才取回，写入新位置成功后再清旧键。共用来源的嵌入式中继页面只保留内存草稿，关闭前请先保存。原生手机使用每台电脑独立的回环来源。
+- **更新失败恢复**：`src-tauri/windows/installer-hooks.nsh` 与 `src-tauri/src/update/install.rs`。Windows x64 安装包先保留旧语音目录，失败或取消时恢复。服务器升级用同目录待提交备份，覆盖连续升级失败后再回滚。复测需包含旧版本 A、当前版本 B 和失败的版本 C。
+- **账号开关**：`src-tauri/src/srn/mod.rs`、`src-tauri/src/commands/srn.rs`、`src-tauri/src/web/handlers/srn_account.rs`。个人版在命令和 Web 处理层拒绝实例账号登录及在线检查，保留取消和退出。
+
 ## 9. 上游同步防回归与去重检查清单
+
+压缩合入不会保留上游合并提交。先核对 `package.json` 的 `upstreamVersion`、`FORK_UPSTREAM_BASE_VERSION` 和上次同步 PR，对照该上游标签至目标标签的增量，并检查与个人版定制重叠的路径。不要只用共同祖先推断上次同步版本。
 
 每次同步上游版本（如 `fork/sync-upstream-vX.Y.0`）并在合并冲突解决完成后，必须逐项执行以下核查：
 
