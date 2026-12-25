@@ -109,3 +109,88 @@ export function fileNameOf(displayPath: string): string {
   const lastSlash = displayPath.lastIndexOf("/")
   return lastSlash >= 0 ? displayPath.slice(lastSlash + 1) : displayPath
 }
+
+/**
+ * Build concise single-line display labels for a turn's changed files: unique
+ * basenames render as the filename alone, while colliding basenames add only
+ * the shortest distinguishing trailing parent segments (e.g. `settings/page.tsx`
+ * vs `mobile/page.tsx`). Paths must already be slash-normalized (as returned by
+ * {@link toFolderRelativePath}).
+ */
+export function buildDisambiguatedFileLabels(
+  displayPaths: readonly string[]
+): string[] {
+  const labels = displayPaths.map((p) => fileNameOf(p))
+  const byName = new Map<string, number[]>()
+  for (let i = 0; i < displayPaths.length; i++) {
+    const name = labels[i]
+    const group = byName.get(name)
+    if (group) group.push(i)
+    else byName.set(name, [i])
+  }
+
+  for (const indices of byName.values()) {
+    if (indices.length < 2) continue
+    const distinctPaths = new Set(indices.map((i) => displayPaths[i]))
+    if (distinctPaths.size < 2) continue
+
+    const segments = new Map<number, string[]>()
+    const depths = new Map<number, number>()
+    for (const i of indices) {
+      const segs = displayPaths[i].split("/").filter(Boolean)
+      segments.set(i, segs)
+      depths.set(i, Math.min(segs.length, 2))
+    }
+
+    const candidateFor = (i: number): string => {
+      const segs = segments.get(i)!
+      if (segs.length === 0) return displayPaths[i]
+      return segs.slice(-depths.get(i)!).join("/")
+    }
+
+    while (true) {
+      const buckets = new Map<string, number[]>()
+      for (const i of indices) {
+        const candidate = candidateFor(i)
+        const bucket = buckets.get(candidate)
+        if (bucket) bucket.push(i)
+        else buckets.set(candidate, [i])
+      }
+
+      let progressed = false
+      for (const bucket of buckets.values()) {
+        if (bucket.length < 2) continue
+        const bucketPaths = new Set(bucket.map((i) => displayPaths[i]))
+        if (bucketPaths.size < 2) continue
+        for (const i of bucket) {
+          const segs = segments.get(i)!
+          const current = depths.get(i)!
+          if (current < segs.length) {
+            depths.set(i, current + 1)
+            progressed = true
+          }
+        }
+      }
+      if (!progressed) break
+    }
+
+    const finalBuckets = new Map<string, number[]>()
+    for (const i of indices) {
+      const candidate = candidateFor(i)
+      const bucket = finalBuckets.get(candidate)
+      if (bucket) bucket.push(i)
+      else finalBuckets.set(candidate, [i])
+    }
+
+    for (const [candidate, bucket] of finalBuckets) {
+      const bucketPaths = new Set(bucket.map((i) => displayPaths[i]))
+      if (bucketPaths.size > 1) {
+        for (const i of bucket) labels[i] = displayPaths[i]
+      } else {
+        for (const i of bucket) labels[i] = candidate
+      }
+    }
+  }
+
+  return labels
+}
