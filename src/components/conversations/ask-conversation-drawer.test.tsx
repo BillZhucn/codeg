@@ -47,6 +47,7 @@ vi.mock("./use-attach-ask-conversation", () => ({
   useAttachAskConversation: () => vi.fn(),
 }))
 
+import { toast } from "sonner"
 import { MobileUiProvider } from "@/contexts/mobile-ui-context"
 import {
   StaticWorkspaceActionsProvider,
@@ -245,5 +246,68 @@ describe("AskConversationDrawer", () => {
       await popped
     })
     expect(useAskConversationDrawerStore.getState().target).toBeNull()
+  })
+
+  it("re-arms back dismissal on mobile when a pending first message refuses the first back", async () => {
+    const warningSpy = vi.spyOn(toast, "warning").mockImplementation(() => "")
+    try {
+      window.history.replaceState(
+        null,
+        "",
+        "/mobile?tab=conversations&v=conv&id=1"
+      )
+      render(
+        <NextIntlClientProvider locale="en" messages={enMessages}>
+          <MobileUiProvider>
+            <AskConversationDrawer />
+          </MobileUiProvider>
+        </NextIntlClientProvider>
+      )
+
+      act(() => {
+        useAskConversationDrawerStore.getState().openNew({
+          parentConversationId: 1,
+          agentType: "claude_code",
+          folderId: 3,
+          workingDir: "/repo",
+          initialSend: {
+            draft: { blocks: [], displayText: "Question" },
+            modeId: null,
+          },
+        })
+      })
+
+      await act(async () => {
+        const popped = new Promise((resolve) =>
+          window.addEventListener("popstate", resolve, { once: true })
+        )
+        window.history.back()
+        await popped
+      })
+
+      expect(useAskConversationDrawerStore.getState().target).not.toBeNull()
+      expect(useAskConversationDrawerStore.getState().discardArmed).toBe(true)
+      expect(warningSpy).toHaveBeenCalledTimes(1)
+      expect(
+        (window.history.state as Record<string, unknown> | null)
+          ?.codegBackDismissDepth
+      ).toBe(1)
+
+      await act(async () => {
+        const popped = new Promise((resolve) =>
+          window.addEventListener("popstate", resolve, { once: true })
+        )
+        window.history.back()
+        await popped
+      })
+
+      expect(useAskConversationDrawerStore.getState().target).toBeNull()
+      expect(useAskConversationDrawerStore.getState().discardArmed).toBe(false)
+      expect(`${window.location.pathname}${window.location.search}`).toBe(
+        "/mobile?tab=conversations&v=conv&id=1"
+      )
+    } finally {
+      warningSpy.mockRestore()
+    }
   })
 })

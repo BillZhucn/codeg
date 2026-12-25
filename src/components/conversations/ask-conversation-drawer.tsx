@@ -125,16 +125,20 @@ export function AskConversationDrawer() {
 
   const [expanded, setExpanded] = useState(false)
 
+  const attemptClose = useCallback((): boolean => {
+    if (close()) return true
+    toast.warning(t("pendingFirstMessage"))
+    return false
+  }, [close, t])
+
   const handleOpenChange = useCallback(
     (open: boolean) => {
-      if (!open && !close()) toast.warning(t("pendingFirstMessage"))
+      if (!open) attemptClose()
     },
-    [close, t]
+    [attemptClose]
   )
 
-  useHistoryBackDismiss(mobileUi && target != null, () =>
-    handleOpenChange(false)
-  )
+  useHistoryBackDismiss(mobileUi && target != null, attemptClose)
 
   const setAuxOpen = auxPanel?.setOpen
   useEffect(() => {
