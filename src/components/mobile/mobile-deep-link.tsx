@@ -37,6 +37,14 @@ export function MobileDeepLink() {
     return { rawFolderId: params.get("folderId"), rawConversationId }
   })
   const ranRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     if (ranRef.current || link === null) return
@@ -52,7 +60,6 @@ export function MobileDeepLink() {
       if (!screenOpen()) replace(null)
     }
 
-    let cancelled = false
     void (async () => {
       const folderId = rawFolderId ? Number(rawFolderId) : null
       const conversationId = Number(rawConversationId)
@@ -71,7 +78,7 @@ export function MobileDeepLink() {
         } catch (err) {
           console.error("[MobileDeepLink] open folder failed:", err)
         }
-        if (cancelled) return
+        if (!mountedRef.current) return
       }
       let found = useAppWorkspaceStore
         .getState()
@@ -79,7 +86,7 @@ export function MobileDeepLink() {
       if (!found) {
         try {
           const target = await personalAgentConversationTarget(conversationId)
-          if (cancelled) return
+          if (!mountedRef.current) return
           found = true
           const latestStore = useAppWorkspaceStore.getState()
           const targetFolder = latestStore.allFolders.find(
@@ -97,14 +104,14 @@ export function MobileDeepLink() {
             } catch (err) {
               console.error("[MobileDeepLink] open folder failed:", err)
             }
-            if (cancelled) return
+            if (!mountedRef.current) return
           }
         } catch {
-          if (cancelled) return
+          if (!mountedRef.current) return
           found = false
         }
       }
-      if (cancelled) return
+      if (!mountedRef.current) return
       if (!found) {
         toast.error(t("linkNotFound"))
         giveUp()
@@ -114,10 +121,6 @@ export function MobileDeepLink() {
       if (screenOpen()) push(view)
       else replace(view)
     })()
-
-    return () => {
-      cancelled = true
-    }
   }, [link, foldersHydrated, conversationsLoading, push, replace, t])
 
   return null

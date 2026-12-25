@@ -288,6 +288,66 @@ describe("MobileShell", () => {
     expect(h.toastError).not.toHaveBeenCalled()
   })
 
+  it("keeps deep-link lookup alive when opening its folder toggles conversationsLoading", async () => {
+    let resolveTarget!: (value: {
+      conversation_id: number
+      folder_id: number
+      agent_type: string
+      title: string
+    }) => void
+    const addFolderToWorkspaceById = vi.fn(async (id: number) => {
+      useAppWorkspaceStore.setState({ conversationsLoading: true })
+      await Promise.resolve()
+      useAppWorkspaceStore.setState({
+        folders: [{ id: 7 }, { id }] as never,
+        conversationsLoading: false,
+      })
+      return { id } as never
+    })
+    h.personalAgentConversationTarget.mockReturnValue(
+      new Promise((resolve) => {
+        resolveTarget = resolve
+      })
+    )
+    window.history.replaceState(
+      null,
+      "",
+      "/mobile?folderId=8&conversationId=99"
+    )
+    renderShell()
+    act(() => {
+      useAppWorkspaceStore.setState({
+        foldersHydrated: true,
+        conversationsLoading: false,
+        folders: [{ id: 7 }] as never,
+        conversations: [{ id: 1, folder_id: 7 }] as never,
+        addFolderToWorkspaceById,
+      })
+    })
+    await waitFor(() =>
+      expect(addFolderToWorkspaceById).toHaveBeenCalledWith(8)
+    )
+    await waitFor(() =>
+      expect(h.personalAgentConversationTarget).toHaveBeenCalledWith(99)
+    )
+    act(() => {
+      useAppWorkspaceStore.setState({ conversationsLoading: true })
+    })
+    await act(async () => {
+      resolveTarget({
+        conversation_id: 99,
+        folder_id: 8,
+        agent_type: "codex",
+        title: "Sub-session",
+      })
+      await Promise.resolve()
+    })
+    await waitFor(() =>
+      expect(address()).toBe("/mobile?tab=conversations&v=conv&id=99")
+    )
+    expect(h.toastError).not.toHaveBeenCalled()
+  })
+
   it("opens a Settings page in place of a Settings window, while it is here", () => {
     const { unmount } = renderShell()
     let opened = false
