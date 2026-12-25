@@ -186,4 +186,66 @@ describe("ImagePreviewDialog", () => {
     })
     expect(screen.queryByRole("dialog")).toBeNull()
   })
+
+  it("keeps the dialog above the overlay when opening and setting src together", () => {
+    const overlay = () =>
+      document.querySelector(".fixed.inset-0.bg-black\\/80")!
+    const at = (open: boolean, src: string) => (
+      <ImagePreviewDialog
+        src={src}
+        alt={src ? "Shot" : ""}
+        open={open}
+        onOpenChange={() => {}}
+      />
+    )
+    const { rerender } = render(at(false, ""))
+    rerender(at(true, "data:image/png;base64,QQ=="))
+    expect(
+      overlay().compareDocumentPosition(screen.getByRole("dialog")) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+    rerender(at(false, ""))
+    rerender(at(true, "data:image/png;base64,Qg=="))
+    expect(
+      overlay().compareDocumentPosition(screen.getByRole("dialog")) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+  })
+
+  it("resets zoom when src changes while open without disturbing overlay order", () => {
+    const overlay = () =>
+      document.querySelector(".fixed.inset-0.bg-black\\/80")!
+    const at = (src: string) => (
+      <ImagePreviewDialog src={src} alt="Shot" open onOpenChange={() => {}} />
+    )
+    const { rerender } = render(at("data:image/png;base64,QQ=="))
+    tapPicture()
+    tapPicture()
+    expect(picture().style.transform).toContain("scale(2.5)")
+    rerender(at("data:image/png;base64,Qg=="))
+    expect(picture().style.transform).toBe("")
+    expect(
+      overlay().compareDocumentPosition(screen.getByRole("dialog")) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+  })
+
+  it("ignores the trailing click of a thumbnail double-click that just opened the preview", () => {
+    render(<Preview />)
+    const dialog = screen.getByRole("dialog")
+    fireEvent.click(dialog, { detail: 2 })
+    expect(screen.getByRole("dialog")).toBeInTheDocument()
+    fireEvent.click(dialog, { detail: 1 })
+    expect(screen.queryByRole("dialog")).toBeNull()
+  })
+
+  it("zooms in and back out across rapid desktop double-clicks", () => {
+    render(<Preview />)
+    fireEvent.click(picture(), { detail: 1 })
+    fireEvent.click(picture(), { detail: 2 })
+    expect(picture().style.transform).toContain("scale(2.5)")
+    fireEvent.click(picture(), { detail: 3 })
+    fireEvent.click(picture(), { detail: 4 })
+    expect(picture().style.transform).toContain("scale(1)")
+  })
 })

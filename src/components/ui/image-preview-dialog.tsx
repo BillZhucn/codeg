@@ -1,10 +1,12 @@
 "use client"
 
 import {
+  useCallback,
   useEffect,
   useRef,
   type MouseEvent,
   type ReactNode,
+  type Ref,
   type RefObject,
 } from "react"
 import { Dialog as DialogPrimitive } from "radix-ui"
@@ -51,7 +53,7 @@ const DOUBLE_TAP_MS = 300
  * not the screen it was opened from.
  */
 function ImagePreviewDialog(props: ImagePreviewDialogProps) {
-  const { src, open, onOpenChange } = props
+  const { open, onOpenChange } = props
   useHistoryBackDismiss(open, () => onOpenChange(false))
   // The picture's own menu, open over the preview, takes the preview out of
   // reach (Radix sets `pointer-events: none` on it), so a press that puts the
@@ -70,13 +72,11 @@ function ImagePreviewDialog(props: ImagePreviewDialogProps) {
             "fixed inset-0 z-50 bg-black/80 duration-100 supports-backdrop-filter:backdrop-blur-xs"
           )}
         />
-        {/* Mounted only while open, and anew for another picture: each opens
-            whole. */}
-        <PreviewContent
-          key={src}
-          {...props}
-          pressedOverlayRef={pressedOverlayRef}
-        />
+        {/* Keep stable positional keys on direct children of DialogPortal:
+            a dynamic `key={src}` creates a fresh Presence that mounts its
+            portal before Overlay's reused Presence, putting Overlay on top.
+            Zoom and tap state reset via `src` inside PreviewContent instead. */}
+        <PreviewContent {...props} pressedOverlayRef={pressedOverlayRef} />
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>
   )
@@ -92,13 +92,40 @@ function PreviewContent({
   copyLabel,
   renderImage,
   pressedOverlayRef,
-}: ImagePreviewDialogProps & { pressedOverlayRef: RefObject<boolean> }) {
+  ref,
+}: ImagePreviewDialogProps & {
+  pressedOverlayRef: RefObject<boolean>
+  ref?: Ref<HTMLDivElement>
+}) {
   const mobileUi = useMobileUi()
   const { view, frameRef, pictureRef, frameProps, toggle, wasDragged } =
-    usePictureZoom()
+    usePictureZoom(src)
+  const setContentRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      frameRef(node)
+      if (typeof ref === "function") {
+        const cleanup = ref(node)
+        if (typeof cleanup === "function") {
+          return () => {
+            cleanup()
+            frameRef(null)
+          }
+        }
+      } else if (ref) {
+        ref.current = node
+      }
+    },
+    [frameRef, ref]
+  )
   const lastTapRef = useRef(-Infinity)
+  const sawClickRef = useRef(false)
   const closeTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined)
-  useEffect(() => () => clearTimeout(closeTimerRef.current), [])
+  useEffect(() => {
+    lastTapRef.current = -Infinity
+    sawClickRef.current = false
+    clearTimeout(closeTimerRef.current)
+    return () => clearTimeout(closeTimerRef.current)
+  }, [src])
 
   const onClick = (event: MouseEvent<HTMLDivElement>) => {
     const forMenu =
@@ -107,6 +134,10 @@ function PreviewContent({
       event.currentTarget.style.pointerEvents === "none"
     pressedOverlayRef.current = false
     if (forMenu || wasDragged()) return
+    // Ignore the trailing click of a double-click on a thumbnail that just
+    // opened this preview so it does not immediately dismiss it.
+    if (!sawClickRef.current && event.detail >= 2) return
+    sawClickRef.current = true
     if (event.target !== pictureRef.current) {
       onOpenChange(false)
       return
@@ -147,7 +178,7 @@ function PreviewContent({
             : undefined,
       }}
       className={cn(
-        "rounded-lg object-contain select-none",
+        "block rounded-lg object-contain select-none",
         view.eased &&
           "transition-transform duration-200 motion-reduce:transition-none",
         zoomed ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in",
@@ -159,7 +190,7 @@ function PreviewContent({
   ) : null
   return (
     <DialogPrimitive.Content
-      ref={frameRef}
+      ref={setContentRef}
       className={cn(
         "fixed inset-0 z-50 flex touch-none items-center justify-center overflow-hidden outline-none",
         // Above the picture, the row of buttons: 0.5rem, 2.75rem, 0.5rem.
