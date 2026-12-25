@@ -132,8 +132,16 @@ function renderThread(
   )
 }
 
-function pointerDown(element: HTMLElement, button: number) {
-  fireEvent(element, new MouseEvent("pointerdown", { bubbles: true, button }))
+function pointerDown(
+  element: HTMLElement,
+  button: number,
+  pointerType?: "mouse" | "touch" | "pen"
+) {
+  const event = new MouseEvent("pointerdown", { bubbles: true, button })
+  if (pointerType !== undefined) {
+    Object.defineProperty(event, "pointerType", { value: pointerType })
+  }
+  fireEvent(element, event)
 }
 
 function keyDown(
@@ -651,6 +659,45 @@ describe("VirtualizedMessageThread focus origin", () => {
 
     expect(viewport).not.toHaveAttribute("data-focus-origin")
     expect(document.activeElement).not.toBe(viewport)
+  })
+
+  it.each(["touch", "pen"] as const)(
+    "does not steal focus from a focused composer on %s pointerdown",
+    (pointerType) => {
+      renderThread()
+      const viewport = screen.getByTestId("viewport")
+      const composer = document.createElement("textarea")
+      document.body.appendChild(composer)
+      try {
+        composer.focus()
+        expect(document.activeElement).toBe(composer)
+
+        pointerDown(screen.getByTestId("content"), 0, pointerType)
+
+        expect(document.activeElement).toBe(composer)
+        expect(viewport).not.toHaveAttribute("data-focus-origin")
+      } finally {
+        composer.remove()
+      }
+    }
+  )
+
+  it("focuses the viewport on mouse pointerdown even when a composer is focused", () => {
+    renderThread()
+    const viewport = screen.getByTestId("viewport")
+    const composer = document.createElement("textarea")
+    document.body.appendChild(composer)
+    try {
+      composer.focus()
+      expect(document.activeElement).toBe(composer)
+
+      pointerDown(screen.getByTestId("content"), 0, "mouse")
+
+      expect(document.activeElement).toBe(viewport)
+      expect(viewport).toHaveAttribute("data-focus-origin", "pointer")
+    } finally {
+      composer.remove()
+    }
   })
 })
 

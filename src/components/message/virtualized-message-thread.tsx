@@ -1029,10 +1029,11 @@ function VirtualizedMessageThreadImpl<T>({
   // Make the scroll viewport focusable so the browser's native keyboard
   // scrolling (Arrow keys, PageUp/PageDown, Home/End, Space) works — matching
   // the sidebar conversation list, whose card <button>s are focusable and let
-  // the browser scroll their scrollable ancestor. A left-click on
+  // the browser scroll their scrollable ancestor. A mouse left-click on
   // non-interactive transcript content focuses the viewport so the keys engage,
   // without stealing focus from interactive controls (links, buttons, inputs)
-  // or breaking text selection (focus() doesn't clear a selection).
+  // or breaking text selection (focus() doesn't clear a selection). Touch and
+  // pen skip this on pointerdown so scrolling never dismisses the keyboard.
   useEffect(() => {
     const el = scrollRef.current
     if (!el) return
@@ -1043,8 +1044,16 @@ function VirtualizedMessageThreadImpl<T>({
       el.removeAttribute("data-focus-origin")
     }
     const onPointerDown = (e: PointerEvent) => {
-      // Ignore right-click and macOS ctrl-click (both open the context menu).
-      if (e.button !== 0 || e.ctrlKey) return
+      // Ignore right-click and macOS ctrl-click (both open the context menu),
+      // and touch/pen contact so starting a scroll drag never steals focus from
+      // a focused composer and dismisses the on-screen keyboard.
+      if (
+        e.button !== 0 ||
+        e.ctrlKey ||
+        e.pointerType === "touch" ||
+        e.pointerType === "pen"
+      )
+        return
       const target = e.target as HTMLElement | null
       // Don't steal focus from interactive/editable elements — they manage
       // their own focus (some do it in pointerdown). We deliberately do NOT
