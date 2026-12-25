@@ -4955,6 +4955,7 @@ impl AgentParser for AntigravityParser {
             turns,
             session_stats,
             transcript_watermark: parsed.watermark,
+            synthetic_timestamp_turn_ids: std::mem::take(&mut parsed.synthetic_timestamp_turn_ids),
         };
 
         // Store the pre-summary-overlay detail in Windows `detail_cache` so
@@ -6079,6 +6080,9 @@ pub struct SessionParse {
     pub launched_children: Vec<String>,
     /// Trimmed non-empty `response_id` values from billed steps in this session.
     pub seen_response_ids: HashSet<String>,
+    /// User turn ids emitted with a synthetic `Utc::now()` timestamp because
+    /// the underlying step carried no usable `metadata.created_at`.
+    pub synthetic_timestamp_turn_ids: Vec<String>,
 }
 
 /// One `invoke_subagent` call and the child conversation it created.
@@ -6545,10 +6549,14 @@ pub fn project_steps_in(
             if blocks.is_empty() {
                 continue;
             }
+            let id = format!("agy-{idx}-user");
+            if ts.is_none() {
+                parsed.synthetic_timestamp_turn_ids.push(id.clone());
+            }
             parsed.turns.push(MessageTurn {
                 send_id: None,
                 extension_appended: Vec::new(),
-                id: format!("agy-{idx}-user"),
+                id,
                 role: TurnRole::User,
                 blocks,
                 timestamp: ts.unwrap_or_else(Utc::now),
@@ -13507,5 +13515,41 @@ mod tests {
             .get_conversation(PARENT)
             .unwrap();
         assert_eq!(total_input_output(&detail), (710, 72));
+    }
+
+    #[test]
+    fn records_synthetic_timestamp_user_turns_only_when_created_at_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        write_steps(
+            dir.path(),
+            "s-synth",
+            &[
+                Step {
+                    metadata: None,
+                    user_input: Some(UserInput {
+                        query: "no timestamp".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                user_step(1_700_000_010, "has timestamp"),
+            ],
+        );
+        write_steps(
+            dir.path(),
+            "s-real",
+            &[user_step(1_700_000_010, "has timestamp")],
+        );
+
+        let parser = AntigravityParser::with_base_dir(dir.path().to_path_buf());
+        let synth = parser.get_conversation("s-synth").unwrap();
+        assert_eq!(synth.synthetic_timestamp_turn_ids, vec!["agy-0-user"]);
+
+        let real = parser.get_conversation("s-real").unwrap();
+        assert!(real.synthetic_timestamp_turn_ids.is_empty());
+        assert!(serde_json::to_value(&real)
+            .unwrap()
+            .get("synthetic_timestamp_turn_ids")
+            .is_none());
     }
 }

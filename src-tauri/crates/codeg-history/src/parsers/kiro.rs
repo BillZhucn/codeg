@@ -1007,6 +1007,7 @@ impl AgentParser for KiroParser {
             turns,
             session_stats,
             transcript_watermark: Some(transcript_watermark),
+            synthetic_timestamp_turn_ids: Vec::new(),
         })
     }
 }

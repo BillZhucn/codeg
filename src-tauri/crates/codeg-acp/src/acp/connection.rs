@@ -21218,6 +21218,7 @@ async fn run_conversation_loop(
                 cb_state.codex_context_readings.turn_started();
                 cb_state.codex_last_message_id = None;
                 cb_state.kiro_calls.clear();
+                cb_state.antigravity_execute_calls.clear();
                 // OpenCode's per-call names and inputs live for one turn; its
                 // sub-agent launches persist, as a background child outlives
                 // the turn that launched it.
@@ -27822,6 +27823,49 @@ async fn antigravity_launch_ack(
     }
 }
 
+/// Lift a non-zero exit code from a terminal Antigravity tool result so
+/// live frames report the same command failure state as persisted history
+/// (`parsers::antigravity::step_outcome`). Reads structured `exit_code` /
+/// `exitCode` first, falling back to the leading `Command exited with code N.`
+/// header only for execute/`run_command` calls (so `read_file` reading command
+/// logs never triggers a false exit code).
+fn antigravity_nonzero_exit_code(
+    raw_output: Option<&serde_json::Value>,
+    is_execute_tool: bool,
+) -> Option<i64> {
+    let raw = raw_output?;
+    if let Some(exit) = raw
+        .get("exit_code")
+        .filter(|v| !v.is_null())
+        .or_else(|| raw.get("exitCode").filter(|v| !v.is_null()))
+    {
+        let code = exit.as_i64().or_else(|| {
+            exit.as_f64()
+                .filter(|code| code.is_finite() && code.fract() == 0.0)
+                .map(|code| code as i64)
+        });
+        return code.filter(|c| *c != 0);
+    }
+    if !is_execute_tool {
+        return None;
+    }
+    let text = raw.get("output").and_then(serde_json::Value::as_str)?;
+    let mut cleaned = crate::parsers::antigravity::strip_tool_timing_header(text);
+    if let Some((_, tail)) = cleaned
+        .strip_prefix("Duration: ")
+        .and_then(|after| after.split_once('\n'))
+    {
+        cleaned = tail;
+    }
+    let rest = cleaned.strip_prefix("Command exited with code ")?;
+    let (code_str, tail) = rest.split_once('.')?;
+    if !tail.is_empty() && !tail.starts_with('\n') && !tail.starts_with("\r\n") {
+        return None;
+    }
+    let code = code_str.parse::<i64>().ok()?;
+    (code != 0).then_some(code)
+}
+
 /// A live Antigravity tool result in the form the history parser shows it.
 ///
 /// The harness hands an ACP client the model-facing text: every result opens
@@ -28147,6 +28191,10 @@ struct CodeBuddyLiveState {
     /// Antigravity: `run_workflow` call id → child count last emitted onto its
     /// `antigravityWorkflowAgents` meta.
     antigravity_emitted_workflow_counts: HashMap<String, usize>,
+    /// Antigravity: execute/`run_command` tool call ids currently in flight,
+    /// so a sparse completion update that omits `kind`/`name` still knows the
+    /// output header fallback may read `Command exited with code N.`.
+    antigravity_execute_calls: HashSet<String>,
 }
 
 /// What [`kiro_live_tool`] remembers about one live Kiro tool call.
@@ -34210,6 +34258,21 @@ async fn emit_conversation_update(
                 if let Some(title) = native.clone() {
                     cb_state.title_overrides.insert(tool_call_id.clone(), title);
                 }
+                let is_execute_tool = matches!(tc.kind, ToolKind::Execute)
+                    || tc.name.as_deref() == Some("run_command");
+                let terminal = matches!(
+                    tc.status,
+                    agent_client_protocol::schema::v1::ToolCallStatus::Completed
+                        | agent_client_protocol::schema::v1::ToolCallStatus::Failed
+                );
+                if is_execute_tool && !terminal {
+                    cb_state
+                        .antigravity_execute_calls
+                        .insert(tool_call_id.clone());
+                }
+                let exit_code = terminal
+                    .then(|| antigravity_nonzero_exit_code(tc.raw_output.as_ref(), is_execute_tool))
+                    .flatten();
                 antigravity_clean_live_output(agent_type, &mut tc.raw_output);
                 antigravity_launch_ack(
                     state,
@@ -34223,12 +34286,7 @@ async fn emit_conversation_update(
                     &mut tc.raw_output,
                 )
                 .await;
-                let terminal = matches!(
-                    tc.status,
-                    agent_client_protocol::schema::v1::ToolCallStatus::Completed
-                        | agent_client_protocol::schema::v1::ToolCallStatus::Failed
-                );
-                antigravity_live_stamps(
+                let mut stamps = antigravity_live_stamps(
                     agent_type,
                     state,
                     cb_state,
@@ -34236,7 +34294,13 @@ async fn emit_conversation_update(
                     native.as_deref(),
                     terminal,
                 )
-                .await
+                .await;
+                if let Some(code) = exit_code {
+                    stamps
+                        .get_or_insert_with(serde_json::Map::new)
+                        .insert(EXIT_CODE_META_KEY.to_string(), serde_json::json!(code));
+                }
+                stamps
             } else {
                 None
             };
@@ -34759,6 +34823,29 @@ async fn emit_conversation_update(
                 }) {
                     tcu.fields.raw_input = Some(input);
                 }
+                let is_execute_tool = matches!(tcu.fields.kind, Some(ToolKind::Execute))
+                    || tcu.fields.name.as_deref() == Some("run_command")
+                    || cb_state.antigravity_execute_calls.contains(&tool_call_id);
+                let terminal = matches!(
+                    tcu.fields.status,
+                    Some(
+                        agent_client_protocol::schema::v1::ToolCallStatus::Completed
+                            | agent_client_protocol::schema::v1::ToolCallStatus::Failed
+                    )
+                );
+                if is_execute_tool && !terminal {
+                    cb_state
+                        .antigravity_execute_calls
+                        .insert(tool_call_id.clone());
+                }
+                let exit_code = terminal
+                    .then(|| {
+                        antigravity_nonzero_exit_code(
+                            tcu.fields.raw_output.as_ref(),
+                            is_execute_tool,
+                        )
+                    })
+                    .flatten();
                 antigravity_clean_live_output(agent_type, &mut tcu.fields.raw_output);
                 antigravity_launch_ack(
                     state,
@@ -34772,14 +34859,7 @@ async fn emit_conversation_update(
                     &mut tcu.fields.raw_output,
                 )
                 .await;
-                let terminal = matches!(
-                    tcu.fields.status,
-                    Some(
-                        agent_client_protocol::schema::v1::ToolCallStatus::Completed
-                            | agent_client_protocol::schema::v1::ToolCallStatus::Failed
-                    )
-                );
-                antigravity_live_stamps(
+                let mut stamps = antigravity_live_stamps(
                     agent_type,
                     state,
                     cb_state,
@@ -34787,7 +34867,13 @@ async fn emit_conversation_update(
                     overridden.as_deref(),
                     terminal,
                 )
-                .await
+                .await;
+                if let Some(code) = exit_code {
+                    stamps
+                        .get_or_insert_with(serde_json::Map::new)
+                        .insert(EXIT_CODE_META_KEY.to_string(), serde_json::json!(code));
+                }
+                stamps
             } else {
                 None
             };
@@ -35247,6 +35333,7 @@ async fn emit_conversation_update(
                 cb_state.hosted_terminal_calls.remove(&tool_call_id);
                 cb_state.qoder_ask_questions.remove(&tool_call_id);
                 cb_state.kiro_calls.remove(&tool_call_id);
+                cb_state.antigravity_execute_calls.remove(&tool_call_id);
                 cb_state.opencode.call_settled(&tool_call_id);
             }
             // Symmetric with the ToolCall arm: an update may carry the terminal
@@ -53026,6 +53113,102 @@ mod tests {
             serde_json::from_str(raw_output.as_deref().unwrap()).unwrap();
         assert_eq!(output["output"], "README.md\nmain.py\n");
         assert_eq!(output["exit_code"], 0);
+    }
+
+    #[tokio::test]
+    async fn antigravity_nonzero_run_command_exit_code_reaches_meta() {
+        const SESSION: &str = "11111111-1111-4111-8111-111111111111";
+        const LAUNCH: &str = "call_launch_exit";
+        const CHILD: &str = "22222222-2222-4222-8222-222222222222";
+        let dir = tempfile::tempdir().unwrap();
+        crate::parsers::antigravity::write_test_subagent_launch(dir.path(), SESSION, LAUNCH, CHILD);
+
+        let state = Arc::new(RwLock::new(SessionState::new(
+            "conn-agy-exit".to_string(),
+            AgentType::Antigravity,
+            None,
+            "win".to_string(),
+            None,
+        )));
+        {
+            let mut s = state.write().await;
+            s.external_id = Some(SESSION.to_string());
+            s.antigravity_sessions_dir = Some(dir.path().to_path_buf());
+        }
+        let mut cache = ToolCallOutputCache::default();
+        let mut cb = CodeBuddyLiveState::default();
+
+        let cmd = serde_json::json!({"CommandLine":"rg foo","WaitMsBeforeAsync":5000});
+        let child_call = format!("{CHILD}:call_child_fail");
+        let read_input = serde_json::json!({"Path":"/tmp/log.txt"});
+        let frames = [
+            // 1. Non-zero run_command completion lifts codeg.exitCode and still cleans output.
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"call_fail","name":"run_command","status":"in_progress","kind":"execute","title":"rg foo","rawInput":cmd}),
+            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"call_fail","name":"run_command","status":"completed","kind":"execute","title":"rg foo","rawInput":cmd,
+                "rawOutput":{"output":"Created At: 2026-11-30T10:50:19+08:00\nCompleted At: 2026-11-30T10:50:20+08:00\nCommand exited with code 1.\n\nCommand output:\nrg: not found\n","exit_code":1}}),
+            // 2. Zero exit_code stamps nothing.
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"call_ok","name":"run_command","status":"in_progress","kind":"execute","title":"echo ok","rawInput":cmd}),
+            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"call_ok","name":"run_command","status":"completed","kind":"execute","title":"echo ok","rawInput":cmd,
+                "rawOutput":{"output":"ok\n","exit_code":0}}),
+            // 3. Sub-agent child run_command preserves both codeg.parentToolCallId and codeg.exitCode.
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":child_call,"name":"run_command","status":"pending","kind":"execute","title":"rg foo","rawInput":cmd}),
+            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":child_call,"name":"run_command","status":"completed","kind":"execute","title":"rg foo","rawInput":cmd,
+                "rawOutput":{"output":"boom\n","exit_code":2}}),
+            // 4. Sparse completion update omitting name/kind and exit_code falls back to header.
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"call_sparse","name":"run_command","status":"pending","kind":"execute","title":"ls missing","rawInput":cmd}),
+            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"call_sparse","status":"completed",
+                "rawOutput":{"output":"Duration: 1s\nCommand exited with code 1.\n\nNo output from the command."}}),
+            // 5. Non-execute tool (read_file) reading exit header text must NOT stamp codeg.exitCode.
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"call_read_log","name":"read_file","status":"in_progress","kind":"read","title":"Read log.txt","rawInput":read_input}),
+            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"call_read_log","name":"read_file","status":"completed","kind":"read","title":"Read log.txt","rawInput":read_input,
+                "rawOutput":{"output":"Command exited with code 1.\n"}}),
+        ];
+
+        for frame in frames {
+            let update: SessionUpdate = serde_json::from_value(frame).expect("valid update");
+            emit_conversation_update(
+                &state,
+                &EventEmitter::Noop,
+                AgentType::Antigravity,
+                update,
+                Some("/w"),
+                &mut cache,
+                &mut cb,
+            )
+            .await;
+        }
+
+        let events: Vec<AcpEvent> = state
+            .read()
+            .await
+            .recent_events_after(0)
+            .map(|events| events.iter().map(|e| e.payload.clone()).collect())
+            .unwrap_or_default();
+        let last_of = |id: &str| {
+            events
+                .iter()
+                .rev()
+                .find(|e| matches!(e, AcpEvent::ToolCallUpdate { tool_call_id, .. } if tool_call_id == id))
+                .expect("completion event")
+        };
+
+        let fail_ev = last_of("call_fail");
+        assert_eq!(event_meta(fail_ev).unwrap()["codeg.exitCode"], 1);
+        let AcpEvent::ToolCallUpdate { raw_output, .. } = fail_ev else {
+            panic!("expected ToolCallUpdate");
+        };
+        let fail_out: serde_json::Value =
+            serde_json::from_str(raw_output.as_deref().unwrap()).unwrap();
+        assert_eq!(fail_out["output"], "rg: not found\n");
+
+        assert!(event_meta(last_of("call_ok")).is_none());
+
+        let child_meta = event_meta(last_of(&child_call)).unwrap();
+        assert_eq!(child_meta["codeg.parentToolCallId"], LAUNCH);
+        assert_eq!(child_meta["codeg.exitCode"], 2);
+
+        assert_eq!(event_meta(last_of("call_sparse")).unwrap()["codeg.exitCode"], 1);
+        assert!(event_meta(last_of("call_read_log")).is_none());
     }
 
     #[test]

@@ -764,7 +764,7 @@ fn walk_links_observing(
                 Component::Normal(name) => spliced.push_back(name.to_os_string()),
             }
         }
-        spliced.extend(pending.drain(..));
+        spliced.append(&mut pending);
         pending = spliced;
     }
     Ok((current, newest))

@@ -66,4 +66,10 @@ pub struct ConversationDetail {
     /// live overlay and persisted turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_watermark: Option<u64>,
+    /// Turn ids whose `timestamp` was synthesized at parse time (e.g.
+    /// `Utc::now()` when a parser step lacked a recorded creation time).
+    /// Consumers that gate relaxed matching on timestamp recency must treat
+    /// these turns as lacking trustworthy recency evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synthetic_timestamp_turn_ids: Vec<String>,
 }

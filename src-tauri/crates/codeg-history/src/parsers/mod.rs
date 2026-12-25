@@ -2524,6 +2524,7 @@ mod route_sanitizer_tests {
                 turns: self.turns.clone(),
                 session_stats: None,
                 transcript_watermark: None,
+                synthetic_timestamp_turn_ids: Vec::new(),
             })
         }
     }

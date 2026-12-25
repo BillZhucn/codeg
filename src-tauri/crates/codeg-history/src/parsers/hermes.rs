@@ -222,6 +222,7 @@ impl HermesParser {
             turns,
             session_stats,
             transcript_watermark: None,
+            synthetic_timestamp_turn_ids: Vec::new(),
         })
     }
 
