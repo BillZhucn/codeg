@@ -195,6 +195,11 @@ import {
   type AttentionIndex,
 } from "@/lib/conversation-attention"
 import { rememberModelLabels } from "@/lib/model-label-store"
+import {
+  isModelConfigOption,
+  MODEL_CONFIG_OPTION_ID,
+  scopesModelList,
+} from "@/lib/model-config-groups"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { noteTurnFailure } from "@/lib/usage-limits/turn-failures"
 
@@ -5127,6 +5132,35 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     [setPendingConfigPicks]
   )
 
+  // The newest setter still in flight per contextKey and selector. A
+  // setter's IPC returns once its command is enqueued on the connection, and
+  // the prompt goes through the same queue — so a prompt issued after the
+  // newest pick of every selector was enqueued runs with what the composer
+  // showed (codeg#1179). Only the NEWEST per selector is waited for: waiting
+  // for a superseded one too would hold the prompt until that stale request
+  // landed. Setters are issued at once, as before; the row records whatever
+  // the session ends up running with.
+  const inflightSettersRef = useRef(
+    new Map<string, Map<string, Promise<unknown>>>()
+  )
+  const trackSetter = useCallback(
+    <T,>(contextKey: string, selector: string, p: Promise<T>): Promise<T> => {
+      let bySelector = inflightSettersRef.current.get(contextKey)
+      if (!bySelector) {
+        bySelector = new Map()
+        inflightSettersRef.current.set(contextKey, bySelector)
+      }
+      const tracked = Promise.resolve(p).finally(() => {
+        const cur = inflightSettersRef.current.get(contextKey)
+        if (cur?.get(selector) === tracked) cur.delete(selector)
+        if (cur && cur.size === 0) inflightSettersRef.current.delete(contextKey)
+      })
+      bySelector.set(selector, tracked)
+      return tracked
+    },
+    []
+  )
+
   const replayPendingConfigPicks = useCallback(
     (
       contextKey: string,
@@ -5137,17 +5171,43 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
       const staged = storeRef.current.pendingConfigPicks.get(contextKey)
       if (!staged || staged.agentType !== agentType) return
       setPendingConfigPicks(contextKey, null)
-      const entries = Object.entries(staged.values).filter(
-        ([configId, valueId]) => !skipValues || skipValues[configId] !== valueId
-      )
+      const options =
+        storeRef.current.connections.get(contextKey)?.configOptions ??
+        selectorsCache.get(agentType)?.configOptions ??
+        []
+      const modelAt = options.findIndex(isModelConfigOption)
+      const isScopeKey = (id: string) =>
+        modelAt > 0 &&
+        options.slice(0, modelAt).some((o) => o.id === id && scopesModelList(o))
+      const isModelKey = (id: string) => {
+        const advertised = options.find((o) => o.id === id)
+        return advertised
+          ? isModelConfigOption(advertised)
+          : id === MODEL_CONFIG_OPTION_ID
+      }
+      const rankOf = (id: string) =>
+        isScopeKey(id) ? 0 : isModelKey(id) ? 1 : 2
+      const allEntries = Object.entries(staged.values)
+      let entries: [string, string][]
+      if (!skipValues) {
+        entries = allEntries
+      } else {
+        const changed = allEntries.filter(
+          ([configId, valueId]) => skipValues[configId] !== valueId
+        )
+        if (changed.length === 0) return
+        const minChangedRank = Math.min(
+          ...changed.map(([configId]) => rankOf(configId))
+        )
+        entries = allEntries.filter(
+          ([configId, valueId]) =>
+            skipValues[configId] !== valueId ||
+            rankOf(configId) > minChangedRank
+        )
+      }
       if (entries.length === 0) return
-      const cachedOptions = selectorsCache.get(agentType)?.configOptions
-      const isModelKey = (id: string) =>
-        id === "model" ||
-        cachedOptions?.some((o) => o.id === id && o.category === "model") ===
-          true
-      entries.sort(([a], [b]) => Number(isModelKey(b)) - Number(isModelKey(a)))
-      void (async () => {
+      entries.sort(([a], [b]) => rankOf(a) - rankOf(b))
+      const batchPromise = (async () => {
         for (const [configId, valueId] of entries) {
           if (
             storeRef.current.connections.get(contextKey)?.connectionId !==
@@ -5168,8 +5228,9 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
           }
         }
       })()
+      void trackSetter(contextKey, "pending-config-replay", batchPromise)
     },
-    [setPendingConfigPicks]
+    [setPendingConfigPicks, trackSetter]
   )
 
   /** Publish (or retire) why the last `connect()` for a key failed — see
@@ -10110,35 +10171,6 @@ export function AcpConnectionsProvider({ children }: { children: ReactNode }) {
     setPendingConfigPicks,
     teardownAttachSubscription,
   ])
-
-  // The newest setter still in flight per contextKey and selector. A
-  // setter's IPC returns once its command is enqueued on the connection, and
-  // the prompt goes through the same queue — so a prompt issued after the
-  // newest pick of every selector was enqueued runs with what the composer
-  // showed (codeg#1179). Only the NEWEST per selector is waited for: waiting
-  // for a superseded one too would hold the prompt until that stale request
-  // landed. Setters are issued at once, as before; the row records whatever
-  // the session ends up running with.
-  const inflightSettersRef = useRef(
-    new Map<string, Map<string, Promise<unknown>>>()
-  )
-  const trackSetter = useCallback(
-    <T,>(contextKey: string, selector: string, p: Promise<T>): Promise<T> => {
-      let bySelector = inflightSettersRef.current.get(contextKey)
-      if (!bySelector) {
-        bySelector = new Map()
-        inflightSettersRef.current.set(contextKey, bySelector)
-      }
-      const tracked = Promise.resolve(p).finally(() => {
-        const cur = inflightSettersRef.current.get(contextKey)
-        if (cur?.get(selector) === tracked) cur.delete(selector)
-        if (cur && cur.size === 0) inflightSettersRef.current.delete(contextKey)
-      })
-      bySelector.set(selector, tracked)
-      return tracked
-    },
-    []
-  )
 
   const sendPrompt = useCallback(
     async (

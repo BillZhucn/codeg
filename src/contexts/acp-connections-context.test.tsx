@@ -35,7 +35,11 @@ import { subscribe } from "@/lib/platform"
 import { saveConfigPreference } from "@/lib/selector-prefs-storage"
 import { inferLiveToolName } from "@/lib/tool-call-normalization"
 import type { AttachHandlers } from "@/lib/transport/types"
-import { acpRespondPermission, acpSetConfigOption } from "@/lib/api"
+import {
+  acpPromptOutcome,
+  acpRespondPermission,
+  acpSetConfigOption,
+} from "@/lib/api"
 import { PermissionAnswerRefusedError } from "@/lib/extensions/acp-compat"
 import {
   resetAppWorkspaceStore,
@@ -208,6 +212,7 @@ vi.mock("@/lib/api", () => ({
   acpDisconnect: h.acpDisconnect,
   acpGetSessionSnapshot: h.acpGetSessionSnapshot,
   acpPrompt: vi.fn(),
+  acpPromptOutcome: vi.fn(async () => ({ kind: "admitted" })),
   acpSetMode: vi.fn(),
   acpSetConfigOption: vi.fn(),
   acpCancel: h.acpCancel,
@@ -13361,5 +13366,216 @@ describe("staged config options while connecting", () => {
     })
     expect(h.store!.getPendingConfigPicks!(TAB)).toBeUndefined()
     expect(acpSetConfigOption).not.toHaveBeenCalled()
+  })
+
+  it("replays model-scoping options before model and remaining options", async () => {
+    await mountProvider()
+    h.acpGetAgentStatus.mockResolvedValue({
+      agent_type: "goose",
+      enabled: true,
+      available: true,
+      installed_version: "1.0.0",
+      host_tools_agent_mode: false,
+      is_acp_adapter: false,
+    })
+    h.acpConnect.mockResolvedValueOnce("goose-seed")
+    await act(async () => {
+      await h.actions!.connect("seed-tab", "goose", "/tmp/x")
+    })
+    emitAcpEvent(latestAttachHandlers(), {
+      seq: 1,
+      connection_id: "goose-seed",
+      type: "session_config_options",
+      config_options: [
+        {
+          id: "provider",
+          name: "Provider",
+          category: "provider",
+          kind: {
+            type: "select",
+            current_value: "openai",
+            options: [
+              { value: "openai", name: "OpenAI" },
+              { value: "anthropic", name: "Anthropic" },
+            ],
+            groups: [],
+          },
+        },
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          kind: {
+            type: "select",
+            current_value: "m1",
+            options: [
+              { value: "m1", name: "M1" },
+              { value: "claude-sonnet", name: "Claude Sonnet" },
+            ],
+            groups: [],
+          },
+        },
+        {
+          id: "reasoning_effort",
+          name: "Reasoning Effort",
+          category: "thought_level",
+          kind: {
+            type: "select",
+            current_value: "medium",
+            options: [
+              { value: "medium", name: "Medium" },
+              { value: "high", name: "High" },
+            ],
+            groups: [],
+          },
+        },
+      ],
+    })
+
+    let resolveConnect!: (id: string) => void
+    h.acpConnect.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveConnect = resolve
+        })
+    )
+    let connectPromise!: Promise<void>
+    await act(async () => {
+      connectPromise = h.actions!.connect(TAB, "goose", "/tmp/x")
+    })
+    act(() => {
+      h.actions!.stageConfigOption!(TAB, "goose", "reasoning_effort", "high")
+      h.actions!.stageConfigOption!(TAB, "goose", "model", "claude-sonnet")
+      h.actions!.stageConfigOption!(TAB, "goose", "provider", "anthropic")
+    })
+    await act(async () => {
+      resolveConnect("goose-conn")
+      await connectPromise
+    })
+
+    expect(vi.mocked(acpSetConfigOption).mock.calls).toEqual([
+      ["goose-conn", "provider", "anthropic"],
+      ["goose-conn", "model", "claude-sonnet"],
+      ["goose-conn", "reasoning_effort", "high"],
+    ])
+  })
+
+  it("reapplies dependent picks when a newer model arrives in flight and skips model when only effort changes", async () => {
+    await mountProvider()
+
+    // Case A: effort staged before connect, model changed while connect is in flight.
+    let resolveFirst!: (id: string) => void
+    h.acpConnect.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveFirst = resolve
+        })
+    )
+    act(() => {
+      h.actions!.stageConfigOption!(TAB, "codex", "effort", "high")
+    })
+    let firstConnect!: Promise<void>
+    await act(async () => {
+      firstConnect = h.actions!.connect(TAB, "codex", "/tmp/x")
+    })
+    act(() => {
+      h.actions!.stageConfigOption!(TAB, "codex", "model", "gpt-5.4")
+    })
+    await act(async () => {
+      resolveFirst("conn-a")
+      await firstConnect
+    })
+    expect(vi.mocked(acpSetConfigOption).mock.calls).toEqual([
+      ["conn-a", "model", "gpt-5.4"],
+      ["conn-a", "effort", "high"],
+    ])
+
+    // Case B: model staged before connect, effort changed while connect is in flight.
+    vi.mocked(acpSetConfigOption).mockClear()
+    await act(async () => {
+      await h.actions!.disconnect(TAB)
+    })
+    let resolveSecond!: (id: string) => void
+    h.acpConnect.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveSecond = resolve
+        })
+    )
+    act(() => {
+      h.actions!.stageConfigOption!(TAB, "codex", "model", "gpt-5.4")
+    })
+    let secondConnect!: Promise<void>
+    await act(async () => {
+      secondConnect = h.actions!.connect(TAB, "codex", "/tmp/x")
+    })
+    act(() => {
+      h.actions!.stageConfigOption!(TAB, "codex", "effort", "high")
+    })
+    await act(async () => {
+      resolveSecond("conn-b")
+      await secondConnect
+    })
+    expect(vi.mocked(acpSetConfigOption).mock.calls).toEqual([
+      ["conn-b", "effort", "high"],
+    ])
+  })
+
+  it("blocks sendPrompt until the entire staged replay batch completes", async () => {
+    await mountProvider()
+    vi.mocked(acpPromptOutcome).mockClear()
+
+    let resolveModel!: () => void
+    let resolveEffort!: () => void
+    vi.mocked(acpSetConfigOption).mockImplementation((_conn, configId) => {
+      if (configId === "model") {
+        return new Promise<void>((resolve) => {
+          resolveModel = resolve
+        })
+      }
+      return new Promise<void>((resolve) => {
+        resolveEffort = resolve
+      })
+    })
+
+    let resolveConnect!: (id: string) => void
+    h.acpConnect.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveConnect = resolve
+        })
+    )
+    let connectPromise!: Promise<void>
+    await act(async () => {
+      connectPromise = h.actions!.connect(TAB, "codex", "/tmp/x")
+    })
+    act(() => {
+      h.actions!.stageConfigOption!(TAB, "codex", "model", "gpt-5.4")
+      h.actions!.stageConfigOption!(TAB, "codex", "effort", "high")
+    })
+    await act(async () => {
+      resolveConnect("conn-barrier")
+      await connectPromise
+    })
+
+    let sendPromise!: Promise<boolean>
+    act(() => {
+      sendPromise = h.actions!.sendPrompt(TAB, [{ type: "text", text: "hi" }])
+    })
+    await Promise.resolve()
+    expect(acpPromptOutcome).not.toHaveBeenCalled()
+
+    await act(async () => {
+      resolveModel()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(acpPromptOutcome).not.toHaveBeenCalled()
+
+    await act(async () => {
+      resolveEffort()
+      await sendPromise
+    })
+    expect(acpPromptOutcome).toHaveBeenCalledTimes(1)
   })
 })
