@@ -3968,7 +3968,11 @@
         "mentionGroupAssistant": "Assistants",
         "mentionManageAssistants": "Manage assistants…",
         "promptSuggestionHint": "Space to use",
-        "writeWhileOffline": "Write now, send once connected"
+        "writeWhileOffline": "Write now, send once connected",
+        "removeQuote": "Remove quote",
+        "expandQuote": "Expand quote",
+        "collapseQuote": "Collapse quote",
+        "quoteLines": "{count} lines"
       },
       "messageQueue": {
         "addToQueue": "Queue message",

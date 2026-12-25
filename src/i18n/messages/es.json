@@ -3968,7 +3968,11 @@
         "mentionGroupAssistant": "Asistentes",
         "mentionManageAssistants": "Gestionar asistentes…",
         "promptSuggestionHint": "Espacio para usar",
-        "writeWhileOffline": "Escribe ahora y envía al conectar"
+        "writeWhileOffline": "Escribe ahora y envía al conectar",
+        "removeQuote": "Quitar cita",
+        "expandQuote": "Expandir cita",
+        "collapseQuote": "Contraer cita",
+        "quoteLines": "{count} líneas"
       },
       "messageQueue": {
         "addToQueue": "Agregar a la cola",

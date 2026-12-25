@@ -1239,6 +1239,187 @@ describe("MessageInput injectContent", () => {
       expect.objectContaining(imageYo),
     ])
   })
+
+  it("attaches a quote as a detached Quote Tile and serializes it on send", async () => {
+    const onSend = vi.fn()
+    const onInjectConsumed = vi.fn()
+    const { view, editor } = await mount({ onSend, onInjectConsumed })
+
+    view.rerender(
+      tree({
+        onSend,
+        onInjectConsumed,
+        injectContent: { quote: "line 1\nline 2\nline 3" },
+      })
+    )
+    await waitFor(() =>
+      expect(screen.getAllByTestId("composer-quote-tile")).toHaveLength(1)
+    )
+    expect(serializeDocToText(editor.state.doc)).toBe("")
+    expect(onInjectConsumed).toHaveBeenCalled()
+
+    act(() => {
+      editor.commands.setContent("my reply")
+    })
+    pressEnter(editor)
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(onSend.mock.calls[0][0]).toEqual({
+      blocks: [
+        { type: "text", text: "> line 1\n> line 2\n> line 3\n\nmy reply" },
+      ],
+      displayText: "> line 1\n> line 2\n> line 3\n\nmy reply",
+    })
+    await waitFor(() =>
+      expect(screen.queryByTestId("composer-quote-tile")).toBeNull()
+    )
+  })
+
+  it("removes a Quote Tile without dropping drafted text and stacks multiple quotes", async () => {
+    const onSend = vi.fn()
+    const { view, editor } = await mount({ onSend })
+
+    view.rerender(tree({ onSend, injectContent: { quote: "first quote" } }))
+    await waitFor(() =>
+      expect(screen.getAllByTestId("composer-quote-tile")).toHaveLength(1)
+    )
+    view.rerender(tree({ onSend, injectContent: { quote: "second quote" } }))
+    await waitFor(() =>
+      expect(screen.getAllByTestId("composer-quote-tile")).toHaveLength(2)
+    )
+    act(() => {
+      editor.commands.setContent("follow up")
+    })
+
+    fireEvent.click(screen.getAllByTestId("composer-quote-remove")[0])
+    await waitFor(() =>
+      expect(screen.getAllByTestId("composer-quote-tile")).toHaveLength(1)
+    )
+    expect(serializeDocToText(editor.state.doc)).toBe("follow up")
+
+    pressEnter(editor)
+    expect(onSend.mock.calls[0][0].displayText).toBe(
+      "> second quote\n\nfollow up"
+    )
+  })
+
+  it("persists and restores detached Quote Tiles with v2 drafts across remount", async () => {
+    const draftStorageKey = "conv:quote-tile-persist-test"
+    localStorage.clear()
+    const { view, editor } = await mount({ draftStorageKey })
+
+    view.rerender(
+      tree({ draftStorageKey, injectContent: { quote: "saved quote" } })
+    )
+    await waitFor(() =>
+      expect(screen.getAllByTestId("composer-quote-tile")).toHaveLength(1)
+    )
+    act(() => {
+      editor.commands.setContent("saved body")
+    })
+    view.unmount()
+
+    composerHandle.current = null
+    const remount = await mount({ draftStorageKey })
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "saved quote"
+      )
+    )
+    expect(serializeDocToText(remount.editor.state.doc)).toBe("saved body")
+    localStorage.clear()
+  })
+
+  it("restores leading blockquote lines from handBack into a Quote Tile", async () => {
+    const { view, editor } = await mount({})
+    view.rerender(
+      tree({
+        injectContent: {
+          handBack: [{ type: "text", text: "> bounced quote\n\nmy note" }],
+        },
+      })
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "bounced quote"
+      )
+    )
+    expect(serializeDocToText(editor.state.doc).trim()).toBe("my note")
+  })
+
+  it("restores leading blockquote lines from queue edit into a Quote Tile", async () => {
+    const { editor } = await mount({
+      isEditingQueueItem: true,
+      editingItemId: "q-edit-1",
+      editingDraftBlocks: [
+        { type: "text", text: "> queued quote\n\nqueued question" },
+      ],
+    })
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "queued quote"
+      )
+    )
+    expect(serializeDocToText(editor.state.doc).trim()).toBe("queued question")
+  })
+
+  it("preserves the saved normal draft when quoting during queue edits", async () => {
+    const draftStorageKey = "conv:quote-tile-queue-edit-preserve-test"
+    localStorage.clear()
+
+    const { view, editor } = await mount({ draftStorageKey })
+    view.rerender(
+      tree({
+        draftStorageKey,
+        injectContent: { quote: "original draft quote" },
+      })
+    )
+    await waitFor(() =>
+      expect(screen.getAllByTestId("composer-quote-tile")).toHaveLength(1)
+    )
+    act(() => {
+      editor.commands.setContent("original draft body")
+    })
+    view.unmount()
+
+    composerHandle.current = null
+    const editingProps = {
+      draftStorageKey,
+      isEditingQueueItem: true,
+      editingItemId: "q-edit-2",
+      editingDraftBlocks: [{ type: "text" as const, text: "queued draft" }],
+    }
+    const queueEdit = await mount(editingProps)
+    await waitFor(() =>
+      expect(serializeDocToText(queueEdit.editor.state.doc)).toContain(
+        "queued draft"
+      )
+    )
+    queueEdit.view.rerender(
+      tree({
+        ...editingProps,
+        injectContent: { quote: "quoted during queue edit" },
+      })
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "quoted during queue edit"
+      )
+    )
+    queueEdit.view.unmount()
+
+    composerHandle.current = null
+    const remount = await mount({ draftStorageKey })
+    await waitFor(() =>
+      expect(screen.getAllByTestId("composer-quote-tile")).toHaveLength(1)
+    )
+    expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+      "original draft quote"
+    )
+    expect(serializeDocToText(remount.editor.state.doc)).toBe(
+      "original draft body"
+    )
+    localStorage.clear()
+  })
 })
 
 // A surface with no message queue (a canvas card) still renders this composer
@@ -3609,6 +3790,53 @@ describe("MessageInput prompt history", () => {
     expect(JSON.stringify(stored)).toContain("my draft")
     expect(JSON.stringify(stored)).not.toContain("latest")
     clearMessageInputDraftV2(draftKey)
+  })
+
+  it("stashes, swaps, and restores detached Quote Tiles across history navigation", async () => {
+    const { handle, editor } = await mountWithHistory(
+      ["plain prompt", "> old quote\n\nold prompt"],
+      { injectContent: { quote: "draft quote" } }
+    )
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "draft quote"
+      )
+    )
+    act(() => editor.commands.insertContent("my draft"))
+    act(() => editor.commands.focus("start"))
+
+    press(editor, "ArrowUp")
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "old quote"
+      )
+    )
+    expect(handle.getText()).toBe("old prompt")
+
+    act(() => editor.commands.focus("start"))
+    press(editor, "ArrowUp")
+    await waitFor(() =>
+      expect(screen.queryByTestId("composer-quote-tile")).toBeNull()
+    )
+    expect(handle.getText()).toBe("plain prompt")
+
+    act(() => editor.commands.focus("end"))
+    press(editor, "ArrowDown")
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "old quote"
+      )
+    )
+    expect(handle.getText()).toBe("old prompt")
+
+    act(() => editor.commands.focus("end"))
+    press(editor, "ArrowDown")
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-quote-tile")).toHaveTextContent(
+        "draft quote"
+      )
+    )
+    expect(handle.getText()).toBe("my draft")
   })
 
   it("editing a recalled prompt leaves history mode", async () => {

@@ -3968,7 +3968,11 @@
         "mentionGroupAssistant": "어시스턴트",
         "mentionManageAssistants": "어시스턴트 관리…",
         "promptSuggestionHint": "스페이스로 입력",
-        "writeWhileOffline": "먼저 작성하고 연결되면 보내세요"
+        "writeWhileOffline": "먼저 작성하고 연결되면 보내세요",
+        "removeQuote": "인용 제거",
+        "expandQuote": "인용 펼치기",
+        "collapseQuote": "인용 접기",
+        "quoteLines": "{count}줄"
       },
       "messageQueue": {
         "addToQueue": "대기열에 추가",

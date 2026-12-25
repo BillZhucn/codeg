@@ -3968,7 +3968,11 @@
         "mentionGroupAssistant": "Assistenten",
         "mentionManageAssistants": "Assistenten verwalten…",
         "promptSuggestionHint": "Leertaste zum Übernehmen",
-        "writeWhileOffline": "Jetzt schreiben, nach dem Verbinden senden"
+        "writeWhileOffline": "Jetzt schreiben, nach dem Verbinden senden",
+        "removeQuote": "Zitat entfernen",
+        "expandQuote": "Zitat ausklappen",
+        "collapseQuote": "Zitat einklappen",
+        "quoteLines": "{count} Zeilen"
       },
       "messageQueue": {
         "addToQueue": "Zur Warteschlange",

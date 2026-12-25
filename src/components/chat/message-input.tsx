@@ -45,7 +45,13 @@ import {
   ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu"
-import { cn, copyTextFromMenu } from "@/lib/utils"
+import { cn, copyTextFromMenu, randomUUID } from "@/lib/utils"
+import {
+  formatQuotedBlocksMarkdown,
+  normalizeQuotedText,
+  prependQuotesToText,
+  splitLeadingQuoteBlocks,
+} from "@/lib/message-quote"
 import { useWebLinkDown } from "@/hooks/use-web-link"
 import { useShortcutSettings } from "@/hooks/use-shortcut-settings"
 import { imageFilesFromClipboardApi } from "@/lib/clipboard-images"
@@ -184,8 +190,33 @@ import type {
   SlashCommandResult,
 } from "@/lib/extensions/types.gen"
 import { ComposerImageThumbnails } from "@/components/chat/composer/composer-image-thumbnails"
+import {
+  ComposerQuoteTiles,
+  type ComposerQuoteItem,
+} from "@/components/chat/composer/composer-quote-tiles"
 import { useComposerAttachments } from "@/components/chat/composer/use-composer-attachments"
 import { useComposerShortcuts } from "@/components/chat/composer/use-composer-shortcuts"
+
+function extractQuotesFromBlocks(blocks: PromptInputBlock[]): {
+  quotes: string[]
+  blocks: PromptInputBlock[]
+} {
+  const textIndex = blocks.findIndex((block) => block.type === "text")
+  if (textIndex < 0) return { quotes: [], blocks }
+  const firstText = blocks[textIndex] as Extract<
+    PromptInputBlock,
+    { type: "text" }
+  >
+  const { quotes, body } = splitLeadingQuoteBlocks(firstText.text)
+  if (quotes.length === 0) return { quotes: [], blocks }
+  const nextBlocks = blocks.slice()
+  if (body.trim().length > 0) {
+    nextBlocks[textIndex] = { ...firstText, text: body }
+  } else {
+    nextBlocks.splice(textIndex, 1)
+  }
+  return { quotes, blocks: nextBlocks }
+}
 
 /**
  * Payload pushed into the composer from outside (e.g. a quoted transcript
@@ -204,6 +235,13 @@ export type ComposerInjectContent =
        *   is about to write.
        */
       mode?: "replace" | "append"
+      /** Optional detached Quote Tiles attached above the editor. */
+      quotes?: readonly string[]
+      quoteMode?: "replace" | "append"
+    }
+  | {
+      /** Attach a single transcript selection as a detached Quote Tile. */
+      quote: string
     }
   | {
       /**
@@ -627,6 +665,7 @@ export function MessageInput({
   const historyDraftRef = useRef<{
     json: JSONContent | null
     text: string
+    quotes: ComposerQuoteItem[]
   } | null>(null)
   // True while the history itself writes the document, so the resulting
   // onChange is not mistaken for a user edit that ends navigation.
@@ -643,6 +682,25 @@ export function MessageInput({
   // The editor owns the content now; this mirror of its empty state drives the
   // send button and `hasSendableContent`.
   const [composerEmpty, setComposerEmpty] = useState(true)
+  // Detached Quote Tiles rendered above the editor (serialized to `> ...` on send).
+  const [quotedItems, setQuotedItems] = useState<ComposerQuoteItem[]>([])
+  const quotedItemsRef = useRef<ComposerQuoteItem[]>([])
+  useLayoutEffect(() => {
+    quotedItemsRef.current = quotedItems
+  }, [quotedItems])
+  const updateQuotedItems = useCallback(
+    (
+      next:
+        | ComposerQuoteItem[]
+        | ((prev: ComposerQuoteItem[]) => ComposerQuoteItem[])
+    ) => {
+      const resolved =
+        typeof next === "function" ? next(quotedItemsRef.current) : next
+      quotedItemsRef.current = resolved
+      setQuotedItems(resolved)
+    },
+    []
+  )
   // Flips true once the RichComposer's async (immediatelyRender:false) editor has
   // mounted, so the hydration effect can use the imperative handle.
   const [composerReady, setComposerReady] = useState(false)
@@ -818,16 +876,18 @@ export function MessageInput({
   /** Persist (or clear) the draft from the document as it stands right now. */
   const writeDraftNow = useCallback(() => {
     const ed = editorRef.current
-    if (!ed || !effectiveDraftStorageKey) return
-    if (ed.isEmpty()) {
+    if (!ed || !effectiveDraftStorageKey || isEditingQueueItem) return
+    const quoteTexts = quotedItemsRef.current.map((item) => item.text)
+    if (ed.isEmpty() && quoteTexts.length === 0) {
       clearMessageInputDraftV2(effectiveDraftStorageKey)
     } else {
       saveMessageInputDraftV2(
         effectiveDraftStorageKey,
-        stripEmbeddedReferences(ed.getJSON())
+        stripEmbeddedReferences(ed.getJSON()),
+        quoteTexts
       )
     }
-  }, [effectiveDraftStorageKey])
+  }, [effectiveDraftStorageKey, isEditingQueueItem])
   const scheduleDraftSave = useCallback(() => {
     if (typeof window === "undefined") return
     if (!effectiveDraftStorageKey || isEditingQueueItem) return
@@ -917,22 +977,39 @@ export function MessageInput({
       ) {
         const editor = ed.getEditor()
         if (editingDraftBlocks && editingDraftBlocks.length > 0 && editor) {
-          // Full fidelity: restore inline badges + images from the blocks.
-          hydrateFromBlocks(
-            editor,
-            editingDraftBlocks,
-            knownInvocationsRef.current,
-            { focus: false }
+          // Full fidelity: restore leading quotes as Quote Tiles, then inline
+          // badges + images from the remaining blocks.
+          const extracted = extractQuotesFromBlocks(editingDraftBlocks)
+          updateQuotedItems(
+            extracted.quotes.map((text) => ({ id: randomUUID(), text }))
           )
+          if (extracted.blocks.length > 0) {
+            hydrateFromBlocks(
+              editor,
+              extracted.blocks,
+              knownInvocationsRef.current,
+              { focus: false }
+            )
+          } else {
+            ed.clear()
+          }
         } else if (editingDraftText != null) {
-          ed.setText(editingDraftText)
+          const extracted = splitLeadingQuoteBlocks(editingDraftText)
+          updateQuotedItems(
+            extracted.quotes.map((text) => ({ id: randomUUID(), text }))
+          )
+          ed.setText(extracted.body)
         }
       } else if (effectiveDraftStorageKey) {
         const loaded = loadMessageInputDraftV2(effectiveDraftStorageKey)
         if (loaded?.kind === "doc") {
           ed.setDoc(loaded.doc)
+          updateQuotedItems(
+            (loaded.quotes ?? []).map((text) => ({ id: randomUUID(), text }))
+          )
         } else if (loaded?.kind === "legacyMarkdown") {
           ed.setText(loaded.markdown)
+          updateQuotedItems([])
         }
       }
       const editor = ed.getEditor()
@@ -947,6 +1024,7 @@ export function MessageInput({
     editingDraftBlocks,
     effectiveDraftStorageKey,
     hydrateFromBlocks,
+    updateQuotedItems,
   ])
 
   // Focus the composer the moment the editor exists and this tab is active, so
@@ -1002,14 +1080,26 @@ export function MessageInput({
         const handle = editorRef.current
         const editor = handle?.getEditor()
         if (editingDraftBlocks && editingDraftBlocks.length > 0 && editor) {
-          hydrateFromBlocks(
-            editor,
-            editingDraftBlocks,
-            knownInvocationsRef.current,
-            { focus: false }
+          const extracted = extractQuotesFromBlocks(editingDraftBlocks)
+          updateQuotedItems(
+            extracted.quotes.map((text) => ({ id: randomUUID(), text }))
           )
+          if (extracted.blocks.length > 0) {
+            hydrateFromBlocks(
+              editor,
+              extracted.blocks,
+              knownInvocationsRef.current,
+              { focus: false }
+            )
+          } else {
+            handle?.clear()
+          }
         } else if (editingDraftText != null) {
-          handle?.setText(editingDraftText)
+          const extracted = splitLeadingQuoteBlocks(editingDraftText)
+          updateQuotedItems(
+            extracted.quotes.map((text) => ({ id: randomUUID(), text }))
+          )
+          handle?.setText(extracted.body)
         }
         setComposerEmpty(editor ? isComposerEmpty(editor) : true)
         handle?.focusProgrammatic("end")
@@ -1018,8 +1108,9 @@ export function MessageInput({
         cancelAnimationFrame(raf)
         cancelFocus?.()
       }
-    } else if (!isEditingQueueItem) {
+    } else if (!isEditingQueueItem && prevEditingItemIdRef.current != null) {
       prevEditingItemIdRef.current = null
+      updateQuotedItems([])
     }
   }, [
     lazyMountComposer,
@@ -1028,6 +1119,7 @@ export function MessageInput({
     editingDraftText,
     editingDraftBlocks,
     hydrateFromBlocks,
+    updateQuotedItems,
   ])
 
   useEffect(() => {
@@ -1045,38 +1137,75 @@ export function MessageInput({
     const cancelFocus = editorRef.current?.cancelProgrammaticFocus
     const raf = requestAnimationFrame(() => {
       const handle = editorRef.current
-      if ("handBack" in payload) {
+      if ("quote" in payload) {
+        const normalized = normalizeQuotedText(payload.quote)
+        if (normalized) {
+          updateQuotedItems((prev) => [
+            ...prev,
+            { id: randomUUID(), text: normalized },
+          ])
+          writeDraftNow()
+          handle?.focusProgrammatic("end")
+        }
+      } else if ("handBack" in payload) {
         // Added after whatever the composer holds, never in its place. If the
         // editor is not ready yet, leave `injectContent` pending instead of
         // consuming and dropping the handed-back draft. Write immediately so
         // a lock/reload right after hand-back never loses it to the debounce.
         const editor = handle?.getEditor()
         if (!editor) return
-        hydrateFromBlocks(
-          editor,
-          payload.handBack,
-          knownInvocationsRef.current,
-          { append: true, focus: false }
-        )
+        const extracted = extractQuotesFromBlocks(payload.handBack)
+        if (extracted.quotes.length > 0) {
+          updateQuotedItems((prev) => [
+            ...prev,
+            ...extracted.quotes.map((text) => ({ id: randomUUID(), text })),
+          ])
+        }
+        if (extracted.blocks.length > 0) {
+          hydrateFromBlocks(
+            editor,
+            extracted.blocks,
+            knownInvocationsRef.current,
+            { append: true, focus: false }
+          )
+        }
         setComposerEmpty(isComposerEmpty(editor))
         writeDraftNow()
         handle?.focusProgrammatic("end")
       } else if (handle) {
-        if (payload.mode === "append") {
-          // Land at the end of whatever is already drafted, separated by a blank
-          // line so a Markdown block (the quote) is never glued onto the tail of
-          // the user's own sentence.
-          const editor = handle.getEditor()
-          const existing = editor ? serializeDocToText(editor.state.doc) : ""
-          handle.insertTextProgrammatic(
-            `${blankLineAfter(existing)}${payload.text}\n\n`,
-            { atEnd: true }
+        const editor = handle.getEditor()
+        const quotesProvided = payload.quotes !== undefined
+        if (quotesProvided) {
+          const nextQuotes = payload
+            .quotes!.map((q) => normalizeQuotedText(q))
+            .filter((q) => q.length > 0)
+            .map((text) => ({ id: randomUUID(), text }))
+          const quoteMode =
+            payload.quoteMode ??
+            (payload.mode === "append" ? "append" : "replace")
+          updateQuotedItems((prev) =>
+            quoteMode === "replace" ? nextQuotes : [...prev, ...nextQuotes]
           )
+        }
+        if (payload.mode === "append") {
+          if (payload.text.length > 0) {
+            // Land at the end of whatever is already drafted, separated by a blank
+            // line so a Markdown block (the quote) is never glued onto the tail of
+            // the user's own sentence.
+            const existing = editor ? serializeDocToText(editor.state.doc) : ""
+            handle.insertTextProgrammatic(
+              `${blankLineAfter(existing)}${payload.text}\n\n`,
+              { atEnd: true }
+            )
+          }
         } else {
           handle.setText(payload.text)
           handle.focusNowProgrammatic("end")
         }
-        setComposerEmpty(false)
+        setComposerEmpty(
+          editor ? isComposerEmpty(editor) : payload.text.length === 0
+        )
+        if (quotesProvided) writeDraftNow()
       }
       onInjectConsumed?.()
     })
@@ -1090,6 +1219,7 @@ export function MessageInput({
     onInjectConsumed,
     hydrateFromBlocks,
     writeDraftNow,
+    updateQuotedItems,
   ])
 
   // Drafts extensions ask for (`requestComposerDraft`, plan deltas D51): only
@@ -1155,6 +1285,7 @@ export function MessageInput({
   const [firstSend, setFirstSend] = useState<{
     doc: Editor["state"]["doc"]
     attachments: typeof attachments
+    quotedItems: typeof quotedItems
     agentType: typeof agentType
     path: typeof defaultPath
     draftKey: typeof effectiveDraftStorageKey
@@ -1168,6 +1299,7 @@ export function MessageInput({
       firstSend.draftKey !== effectiveDraftStorageKey ||
       firstSend.conversationId !== conversationId ||
       firstSend.attachments !== attachments ||
+      firstSend.quotedItems !== quotedItems ||
       injectContent ||
       isPrompting ||
       isEditingQueueItem ||
@@ -1176,6 +1308,19 @@ export function MessageInput({
   ) {
     setFirstSend(null)
   }
+  const handleRemoveQuote = useCallback(
+    (id: string) => {
+      setFirstSend((prev) => (prev ? null : prev))
+      if (historyIndexRef.current !== null) {
+        historyIndexRef.current = null
+        historyDraftRef.current = null
+      }
+      updateQuotedItems((prev) => prev.filter((item) => item.id !== id))
+      scheduleDraftSave()
+      editorRef.current?.focusProgrammatic("end")
+    },
+    [updateQuotedItems, scheduleDraftSave]
+  )
   const handleComposerChange = useCallback(() => {
     if (firstSend) setFirstSend(null)
     // The history's own writes are not edits. They must not end navigation, and
@@ -1224,6 +1369,7 @@ export function MessageInput({
         historyDraftRef.current = {
           json: editorRef.current?.getJSON() ?? null,
           text: editorRef.current?.getText() ?? "",
+          quotes: quotedItemsRef.current,
         }
         // A save the typing just before this keypress scheduled would fire
         // ~300ms from now, AFTER the recall, and persist the recalled prompt
@@ -1234,11 +1380,16 @@ export function MessageInput({
       }
       applyingHistoryRef.current = true
       if (step.action === "show") {
-        editorRef.current?.setText(step.text ?? "")
+        const extracted = splitLeadingQuoteBlocks(step.text ?? "")
+        updateQuotedItems(
+          extracted.quotes.map((text) => ({ id: randomUUID(), text }))
+        )
+        editorRef.current?.setText(extracted.body)
       } else {
         const draft = historyDraftRef.current
         if (draft?.json) editorRef.current?.setDoc(draft.json)
         else editorRef.current?.setText(draft?.text ?? "")
+        updateQuotedItems(draft?.quotes ?? [])
         historyDraftRef.current = null
       }
       // Land on the edge we travelled from, so the SAME key keeps stepping.
@@ -1249,7 +1400,7 @@ export function MessageInput({
       historyIndexRef.current = step.index
       return true
     },
-    [flushDraftSave, getSentHistory, isEditingQueueItem]
+    [flushDraftSave, getSentHistory, isEditingQueueItem, updateQuotedItems]
   )
 
   const handleComposerReady = useCallback(() => {
@@ -1296,7 +1447,8 @@ export function MessageInput({
   const folderBranchPickerAttached = hasFolderBranchPicker
   const imageAttachments = attach.imageAttachments
   const hasAttachments = attachments.length > 0
-  const hasSendableContent = !composerEmpty || hasAttachments
+  const hasQuotes = quotedItems.length > 0
+  const hasSendableContent = !composerEmpty || hasAttachments || hasQuotes
   // The committed half of the report above: what the composer holds, and
   // whether an intake is still in flight (once it settles, what it brought is
   // already in `hasSendableContent` here). `intakeRevision` re-runs this after
@@ -2090,7 +2242,7 @@ export function MessageInput({
     // uri, but the sender must still see the file they attached). For every other
     // kind of content it is byte-identical to what is sent, so the queue chip /
     // optimistic bubble can't diverge from the actual prose.
-    const displayProse = editor
+    const rawDisplayProse = editor
       ? serializeDocToDisplayText(editor.state.doc).trim()
       : ""
     // Append the real bytes-bearing block for every embedded-attachment badge
@@ -2111,6 +2263,26 @@ export function MessageInput({
         return true
       })
     }
+    const quoteTexts = quotedItemsRef.current.map((item) => item.text)
+    if (quoteTexts.length > 0) {
+      const firstTextIdx = blocks.findIndex((block) => block.type === "text")
+      if (firstTextIdx >= 0) {
+        const firstText = blocks[firstTextIdx] as Extract<
+          PromptInputBlock,
+          { type: "text" }
+        >
+        blocks[firstTextIdx] = {
+          ...firstText,
+          text: prependQuotesToText(quoteTexts, firstText.text),
+        }
+      } else {
+        blocks.unshift({
+          type: "text",
+          text: formatQuotedBlocksMarkdown(quoteTexts),
+        })
+      }
+    }
+    const displayProse = prependQuotesToText(quoteTexts, rawDisplayProse)
     if (blocks.length === 0 && attachments.length === 0) return null
 
     // `attachments` holds only images now — files live inline as badges above.
@@ -2132,15 +2304,16 @@ export function MessageInput({
     embeddedPayloadsRef,
   ])
 
-  // Clear the editor + attachments after a send / enqueue / save.
+  // Clear the editor + quotes + attachments after a send / enqueue / save.
   const resetComposer = useCallback(() => {
     editorRef.current?.clear()
     setComposerEmpty(true)
+    updateQuotedItems([])
     clearAttachments()
     closeSlashMenu()
     historyIndexRef.current = null
     historyDraftRef.current = null
-  }, [clearAttachments, closeSlashMenu])
+  }, [updateQuotedItems, clearAttachments, closeSlashMenu])
 
   // Async steering must compare against the current draft, including images
   // added or removed while delivery was awaiting confirmation.
@@ -2169,6 +2342,7 @@ export function MessageInput({
       setFirstSend({
         doc: editor.state.doc,
         attachments,
+        quotedItems,
         agentType,
         path: defaultPath,
         draftKey: effectiveDraftStorageKey,
@@ -2244,6 +2418,7 @@ export function MessageInput({
     defaultPath,
     conversationId,
     attachments,
+    quotedItems,
     hasSendableContent,
     injectContent,
   ])
@@ -2503,6 +2678,7 @@ export function MessageInput({
   // on the one line again, where it may fit now.
   const onSuggestionRefit = useCallback(() => setWideSuggestion(null), [])
   const openAnyway =
+    hasQuotes ||
     attachments.length > 0 ||
     isEditingQueueItem ||
     showDragActive ||
@@ -2520,10 +2696,10 @@ export function MessageInput({
     () =>
       composerOpenShape(
         OPEN_COLUMNS,
-        [hasImageAttachments && "ctx", "editor"],
+        [hasQuotes && "quote", hasImageAttachments && "ctx", "editor"],
         OPEN_BUTTONS
       ),
-    [hasImageAttachments]
+    [hasQuotes, hasImageAttachments]
   )
 
   // The agent's settings — its config options, or the legacy mode list for an
@@ -2903,6 +3079,15 @@ export function MessageInput({
                 expanded={shapeOpen}
                 className={COMPOSER_FRAME_PAD}
               >
+                {hasQuotes ? (
+                  <div className="min-w-0" style={{ gridArea: "quote" }}>
+                    <ComposerQuoteTiles
+                      quotes={quotedItems}
+                      onRemove={handleRemoveQuote}
+                      disabled={editingDisabled}
+                    />
+                  </div>
+                ) : null}
                 {hasImageAttachments ? (
                   // The strip keeps its own 0.5rem in (`px-2 pt-2`): out to
                   // the frame's edges, so its pictures stand where the text
