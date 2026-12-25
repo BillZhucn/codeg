@@ -116,6 +116,12 @@ describe("ComposerImageThumbnails", () => {
 
     fireEvent.click(screen.getByAltText(ATTACHMENT.name))
     const dialog = await screen.findByRole("dialog")
+    const overlay = document.querySelector(".fixed.inset-0.bg-black\\/80")
+    expect(overlay).not.toBeNull()
+    expect(
+      overlay!.compareDocumentPosition(dialog) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Copy image" }))
     await waitFor(() =>

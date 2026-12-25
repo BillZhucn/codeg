@@ -1081,6 +1081,7 @@ export function AutomationDetail({
   refetch,
   onEdit,
   onConversationOpened,
+  refreshNonce,
 }: {
   automation: Automation
   refetch: () => Promise<void>
@@ -1089,6 +1090,8 @@ export function AutomationDetail({
    *  aux panel closes its mobile drawer here, which would otherwise cover the
    *  conversation it just opened. */
   onConversationOpened?: () => void
+  /** Bumped when the host asks to reload run history (e.g. re-clicking the active aux tab). */
+  refreshNonce?: number
 }) {
   const t = useTranslations("Automations")
   const folders = useAppWorkspaceStore((s) => s.folders)
@@ -1285,6 +1288,7 @@ export function AutomationDetail({
           automation={automation}
           onChanged={refetch}
           onConversationOpened={onConversationOpened}
+          refreshNonce={refreshNonce}
         />
       </div>
     </ScrollArea>
@@ -1295,10 +1299,12 @@ function RunHistory({
   automation,
   onChanged,
   onConversationOpened,
+  refreshNonce,
 }: {
   automation: Automation
   onChanged: () => Promise<void>
   onConversationOpened?: () => void
+  refreshNonce?: number
 }) {
   const t = useTranslations("Automations")
   const { openTab } = useTabActions()
@@ -1345,6 +1351,13 @@ function RunHistory({
       offReconnect?.()
     }
   }, [load])
+
+  const prevRefreshNonceRef = useRef(refreshNonce)
+  useEffect(() => {
+    if (refreshNonce === prevRefreshNonceRef.current) return
+    prevRefreshNonceRef.current = refreshNonce
+    void load()
+  }, [refreshNonce, load])
 
   const viewConversation = (r: AutomationRun) => {
     // Worktree runs live in their own folder; shared runs in the automation's
