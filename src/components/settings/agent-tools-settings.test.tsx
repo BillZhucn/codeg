@@ -254,6 +254,13 @@ describe("AgentToolsSettingsSection", () => {
     })
     expect(mockSetSessionMessaging).not.toHaveBeenCalled()
 
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Save" })).toBeDisabled()
+    )
+    await waitFor(() =>
+      expect(handlers.get("forge-watch-settings://changed")).toBeDefined()
+    )
+
     act(() => {
       handlers.get("forge-watch-settings://changed")?.({ enabled: true })
     })

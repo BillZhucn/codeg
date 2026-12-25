@@ -302,10 +302,10 @@ pub fn digest_feedback_item(item: &FeedbackItem) -> String {
 }
 
 pub fn sha256_prefix(text: &str) -> String {
+    use std::fmt::Write;
     let digest = Sha256::digest(text.as_bytes());
     let mut out = String::with_capacity(16);
     for b in digest.iter().take(8) {
-        use std::fmt::Write;
         let _ = write!(&mut out, "{b:02x}");
     }
     out

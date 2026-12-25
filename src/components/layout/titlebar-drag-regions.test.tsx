@@ -160,6 +160,8 @@ vi.mock("@/lib/api", () => ({
   updateConversationStatus: vi.fn(async () => {}),
   updateConversationPinned: vi.fn(async () => {}),
   listConversationTags: vi.fn(async () => []),
+  listSessionForgeWatches: vi.fn(async () => []),
+  cancelSessionForgeWatch: vi.fn(async () => true),
   moveConversations: vi.fn(async () => ({ moved: [], skipped: [] })),
 }))
 vi.mock("@/components/conversations/session-details-dialog", () => ({

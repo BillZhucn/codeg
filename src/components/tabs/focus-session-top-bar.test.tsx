@@ -61,6 +61,8 @@ vi.mock("@/lib/api", () => ({
   updateConversationStatus: vi.fn(),
   updateConversationPinned: vi.fn(),
   listConversationTags: vi.fn(async () => []),
+  listSessionForgeWatches: vi.fn(async () => []),
+  cancelSessionForgeWatch: vi.fn(async () => true),
 }))
 vi.mock("@/contexts/workspace-context", () => ({
   useWorkspaceView: () => h.view,

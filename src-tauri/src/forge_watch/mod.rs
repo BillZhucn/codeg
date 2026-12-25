@@ -317,12 +317,12 @@ impl ForgeWatchAccess for ForgeWatchService {
                     Some("No background watch started because the PR is already closed.".into()),
                 );
             }
-            if let Some(sha) = snap.head_sha.as_deref() {
+            if let Some(sha) = snap.head_sha.clone() {
                 if let Ok(Some((checks, etag))) =
                     crate::forge::github::watch_head_checks_conditional(
                         &auth,
                         &owner_repo,
-                        sha,
+                        &sha,
                         None,
                     )
                     .await

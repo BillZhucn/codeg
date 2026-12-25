@@ -1193,7 +1193,7 @@ mod tests {
     use super::*;
     use crate::forge::github::ForgeWorkflowJob;
 
-    fn opts<'a>() -> PrDiffOptions<'a> {
+    fn opts() -> PrDiffOptions<'static> {
         PrDiffOptions {
             wait_for_checks: true,
             wait_for_reviews: true,
