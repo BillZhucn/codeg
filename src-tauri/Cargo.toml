@@ -561,3 +561,9 @@ temp-env = { version = "0.3", features = ["async_closure"] }
 tokio = { version = "1", features = ["test-util", "macros", "rt", "sync", "time"] }
 insta = { version = "1", features = ["json", "redactions"] }
 axum-test = { version = "17", features = ["ws"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+# `window_drag`'s tests drive the tao this crate re-exports, which is the one
+# the app ships. The desktop build has it already; the server cell, the only
+# one that runs the lib's tests on Windows, does not.
+tauri-runtime-wry = { version = "2.12", default-features = false }
