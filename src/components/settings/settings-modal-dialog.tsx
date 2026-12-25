@@ -57,6 +57,11 @@ const QuickMessagesSettings = lazy(() =>
     default: m.QuickMessagesSettings,
   }))
 )
+const VoiceSettingsPage = lazy(() =>
+  import("./voice/voice-settings").then((m) => ({
+    default: m.VoiceSettingsPage,
+  }))
+)
 const BrowserSettings = lazy(() =>
   import("./browser-settings").then((m) => ({ default: m.BrowserSettings }))
 )
@@ -100,6 +105,7 @@ const SETTINGS_MODAL_PAGES: Readonly<
   "/settings/collaboration": CollaborationSettings,
   "/settings/model-providers": ModelProviderSettings,
   "/settings/quick-messages": QuickMessagesSettings,
+  "/settings/voice": VoiceSettingsPage,
   "/settings/browser": BrowserSettings,
   "/settings/computer-use": ComputerUseSettings,
   "/settings/shortcuts": ShortcutSettings,

@@ -98,6 +98,9 @@ vi.mock("./remote-access/remote-access-settings", async () => {
     },
   }
 })
+vi.mock("./voice/voice-settings", () => ({
+  VoiceSettingsPage: () => <div>Stub: Voice</div>,
+}))
 vi.mock("./logs-settings", () => ({
   LogsSettings: () => <div>Stub: Logs</div>,
 }))
@@ -130,6 +133,7 @@ const MESSAGES = {
       browser: "Browser Use",
       computer_use: "Computer Use",
       quick_messages: "Quick Messages",
+      voice: "Voice",
       shortcuts: "Shortcuts",
       version_control: "Version Control",
       chat_channels: "Chat Channels",

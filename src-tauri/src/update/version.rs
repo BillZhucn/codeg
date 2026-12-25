@@ -26,13 +26,18 @@ pub const RELEASE_DOWNLOAD_BASE: &str =
 /// Synced upstream `spacering-net/codeg` release tag (without `v`).
 /// Comparing upstream's latest release against this base catches both upstream
 /// hotfixes (e.g. `v0.54.1`) and new minor/major versions (e.g. `v0.55.0`).
-pub const FORK_UPSTREAM_BASE_VERSION: &str = "0.59.0";
+pub const FORK_UPSTREAM_BASE_VERSION: &str = "0.60.0";
 
 pub const FORK_RELEASES_API_URL: &str =
     "https://api.github.com/repos/BillZhucn/codeg/releases/latest";
 
 pub const UPSTREAM_RELEASES_API_URL: &str =
     "https://api.github.com/repos/spacering-net/codeg/releases/latest";
+
+/// The release assets of one version, whatever the latest is by now.
+pub fn release_base(version: &str) -> String {
+    format!("https://github.com/BillZhucn/codeg/releases/download/v{version}")
+}
 
 /// Short-timeout client for the small manifest fetch. Proxy env vars are
 /// sampled at build time, so `init_proxy_from_db` must run before the first

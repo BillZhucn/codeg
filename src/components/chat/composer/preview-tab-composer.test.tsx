@@ -98,7 +98,11 @@ vi.mock("@/lib/api", async (importOriginal) => ({
 
 vi.mock("@/hooks/use-shortcut-settings", () => ({
   useShortcutSettings: () => ({
-    shortcuts: { send_message: "enter", newline_in_message: "shift+enter" },
+    shortcuts: {
+      send_message: "enter",
+      newline_in_message: "shift+enter",
+      voice_input: "mod+shift+d",
+    },
   }),
 }))
 vi.mock("@/hooks/use-agent-skills", () => ({ useAgentSkills: () => [] }))
@@ -136,9 +140,14 @@ vi.mock("@/lib/platform", () => ({
   openFileDialog: vi.fn(),
   openUrl: vi.fn(async () => {}),
 }))
+vi.mock("@/lib/voice/use-composer-voice", async () => {
+  const { fakeVoice } = await import("./voice/fake-voice")
+  const off = fakeVoice({ visible: false })
+  return { useComposerVoice: () => off }
+})
 vi.mock("@/lib/transport", () => ({
   getActiveRemoteConnectionId: () => null,
-  getShellTransport: () => ({}),
+  getShellTransport: () => ({ subscribe: () => () => {} }),
   isDesktop: () => false,
   isRemoteDesktopMode: () => false,
 }))

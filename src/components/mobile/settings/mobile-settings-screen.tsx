@@ -297,8 +297,9 @@ export function MobileSettingsScreen({
   const { unseenFailures } = useAutomationsView()
   // Kept, hidden, behind another tab or a pushed screen: the menus and
   // popovers below portal to the page's body, where hiding this tab does not
-  // reach — so they go while it is hidden (the account and the status items
-  // are mounted again, closed, when it is back), and its dialogs close.
+  // reach — so they go while it is hidden (the status items are mounted
+  // again, closed, when it is back), and its dialogs close. The account's
+  // card stays, and hides its own: mounted again, it would load again.
   const hidden = useOverlayHostHidden()
   const { setFolderDialogOpen, setCloneOpen } = quick
   useEffect(() => {
@@ -349,10 +350,12 @@ export function MobileSettingsScreen({
       <ScrollArea className="min-h-0 flex-1">
         <div className="pb-[var(--mobile-tabbar-inset,1.5rem)]">
           {/* This computer's account — hidden in the personal fork when
-              official SpaceRing sign-in / hosted relay is disabled. */}
+              official SpaceRing sign-in / hosted relay is disabled. When
+              enabled, the card stays mounted so reopening Settings does not
+              reload the account. */}
           {allowSrnRelay ? (
             <div className="min-h-[4.375rem] px-4 pt-4">
-              {hidden ? null : <MobileSrnAccountCard />}
+              <MobileSrnAccountCard />
             </div>
           ) : null}
 

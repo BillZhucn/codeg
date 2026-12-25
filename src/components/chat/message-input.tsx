@@ -144,10 +144,12 @@ import {
 import { useComposerChromeFocus } from "@/components/chat/composer/use-composer-chrome-focus"
 import { COMPOSER_EDITOR_MAX_HEIGHT } from "@/components/chat/composer/composer-sizing"
 import {
+  COMPOSER_BLOCK_INSET,
   COMPOSER_CELL_GAP,
   COMPOSER_FRAME_PAD,
   COMPOSER_PILL_ROUND,
   COMPOSER_HOVER_PILL,
+  COMPOSER_TEXT_INSET,
   COMPOSER_TEXT_LINE,
   COMPOSER_TEXT_OPEN,
   ComposerFrame,
@@ -196,6 +198,14 @@ import {
 } from "@/components/chat/composer/composer-quote-tiles"
 import { useComposerAttachments } from "@/components/chat/composer/use-composer-attachments"
 import { useComposerShortcuts } from "@/components/chat/composer/use-composer-shortcuts"
+import { addToDraft } from "@/components/chat/composer/add-to-draft"
+import { VoiceBar, VoiceButton } from "@/components/chat/composer/voice"
+import { useOverlayHostHidden } from "@/components/ui/overlay-host-hidden"
+import { isUnderWay } from "@/lib/voice/session"
+import { useVoiceShortcut } from "@/lib/voice/shortcut"
+import { useComposerVoice } from "@/lib/voice/use-composer-voice"
+import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useTabStore } from "@/stores/tab-store"
 
 function extractQuotesFromBlocks(blocks: PromptInputBlock[]): {
   quotes: string[]
@@ -419,17 +429,47 @@ const MODIFIER_ONLY_KEYS = new Set([
 ])
 
 /** The box's two shapes (see `ComposerFrame`). One line: "+", the
- *  extensions' buttons, the editor, the settings chip — its column capped at
- *  45% so the placeholder keeps room — and send. Open: the image strip (when
- *  there is one), the editor, then "+", the extensions' buttons, the chip
- *  (taking what room is left) and send. The extensions' buttons are in the
- *  same place in both, so they are on hand in either. */
+ *  extensions' buttons, the editor, the settings chip — as wide as the
+ *  values it shows, which leave the editor its room (`textRef`) — the
+ *  microphone and send. Open: the image strip (when there is one), the
+ *  editor, then "+", the extensions' buttons, the chip (taking what room is
+ *  left), the microphone and send. The extensions' buttons are in the same place in both, so they are on hand in
+ *  either. Dictating, always open: the recording's bar in the place of the
+ *  buttons, all but send. */
 const SHAPE_LINE = {
-  areas: '"plus ext editor capsule send"',
-  columns: "auto auto minmax(0,1fr) fit-content(45%) auto",
+  areas: '"plus ext editor capsule mic send"',
+  columns: "auto auto minmax(0,1fr) auto auto auto",
 }
-const OPEN_COLUMNS = "auto auto minmax(0,1fr) auto"
-const OPEN_BUTTONS = "plus ext capsule send"
+/** The same while the chip has no values to fit to the room (they are still
+ *  loading, or it reads the agent's name): its column is capped instead, at
+ *  what the "+", the microphone, send, their gaps (8rem) and the editor's
+ *  4.75rem leave. */
+const SHAPE_LINE_NO_VALUES = {
+  ...SHAPE_LINE,
+  columns:
+    "auto auto minmax(0,1fr) fit-content(calc(100% - 12.75rem)) auto auto",
+}
+const OPEN_COLUMNS = "auto auto minmax(0,1fr) auto auto"
+const OPEN_BUTTONS = "plus ext capsule mic send"
+const VOICE_BUTTONS = "voice voice voice voice send"
+
+/** Whether a new conversation's tab, or a conversation, is still there to be
+ *  opened with its draft. */
+function draftHasHome(
+  conversationId: number | null,
+  tabId: string | null
+): boolean {
+  const { rawTabs } = useTabStore.getState()
+  if (conversationId === null) {
+    return rawTabs.some((tab) => tab.id === tabId && tab.conversationId == null)
+  }
+  return (
+    rawTabs.some((tab) => tab.conversationId === conversationId) ||
+    useAppWorkspaceStore
+      .getState()
+      .conversations.some((row) => row.id === conversationId)
+  )
+}
 
 /** The "Space to use" pill after a suggested reply. */
 const SUGGESTION_PILL =
@@ -521,7 +561,8 @@ function SuggestionHint({
       // Inset as the open text is (`COMPOSER_TEXT_OPEN`).
       className={cn(
         tone,
-        "min-w-0 px-1 leading-[1.375rem] break-words whitespace-pre-wrap"
+        COMPOSER_TEXT_INSET,
+        "min-w-0 pe-1 leading-[1.375rem] break-words whitespace-pre-wrap"
       )}
     >
       {suggestion}
@@ -600,6 +641,7 @@ export function MessageInput({
   // scanning the file. Same namespace, no extra runtime cost.
   const tAttach = useTranslations("Folder.chat.messageInput")
   const editingDisabled = disabled && !allowCompose
+  const tVoice = useTranslations("Voice")
   // Skills read from disk feed the menu only for an agent that does not
   // advertise them itself: Codex under `$` (its native command set is very
   // small), Antigravity and OpenCode under `/` beside their commands (their
@@ -725,6 +767,109 @@ export function MessageInput({
     )
   }, [composerId, effectiveDraftStorageKey])
 
+  // ── Voice input ──
+  // The draft a dictation belongs to. Not `effectiveDraftStorageKey` itself:
+  // a new conversation's first message gives it another key with this box, and
+  // what is in it, still the same — a change of owner would end the recording.
+  // So it follows once nothing is being dictated.
+  const [voiceDraftKey, setVoiceDraftKey] = useState(effectiveDraftStorageKey)
+  const voiceOwner = voiceDraftKey ?? composerId
+  // Where the draft is by the time a text comes with this box gone.
+  const draftHomeRef = useRef({
+    draftKey: effectiveDraftStorageKey,
+    conversationId,
+    tabId: attachmentTabId ?? null,
+    isEditingQueueItem,
+  })
+  useLayoutEffect(() => {
+    draftHomeRef.current = {
+      draftKey: effectiveDraftStorageKey,
+      conversationId,
+      tabId: attachmentTabId ?? null,
+      isEditingQueueItem,
+    }
+  })
+  const saveVoiceToDraft = useCallback((text: string): boolean => {
+    const home = draftHomeRef.current
+    // Only the conversation view's draft is sure to be opened again.
+    if (!home.draftKey || home.conversationId === undefined) return false
+    // The box went on to a queued message: it does not read its draft again
+    // after that, and writes over it with the next thing typed.
+    if (home.isEditingQueueItem) return false
+    if (!draftHasHome(home.conversationId, home.tabId)) return false
+    addToDraft(home.draftKey, text)
+    return true
+  }, [])
+  const projectName = useAppWorkspaceStore((state) => {
+    const folder = state.allFolders.find((entry) => entry.path === defaultPath)
+    if (!folder || folder.kind === "chat") return null
+    // A worktree's own name is its branch's.
+    const root = state.allFolders.find((entry) => entry.id === folder.parent_id)
+    return (root ?? folder).name
+  })
+  // Hidden behind another tab or page. Not `isActive`: that is one of the
+  // conversations shown side by side, and the others are there to be spoken
+  // to as well.
+  const hostHidden = useOverlayHostHidden()
+  // Never `disabled`: as typing, dictating goes on while the agent connects.
+  const voice = useComposerVoice({
+    editorRef,
+    ownerKey: isEditingQueueItem
+      ? `${voiceOwner}#queued:${editingItemId ?? ""}`
+      : voiceOwner,
+    // A queued message being edited is not the draft: its text is offered to
+    // copy instead.
+    saveToDraft: isEditingQueueItem ? undefined : saveVoiceToDraft,
+    hints: projectName ? [projectName] : undefined,
+    active: !hostHidden,
+  })
+  if (voice.phase === "idle" && voiceDraftKey !== effectiveDraftStorageKey) {
+    setVoiceDraftKey(effectiveDraftStorageKey)
+  }
+  useVoiceShortcut(voice, containerRef)
+  const { interceptSend, dropSend, prewarm: prewarmVoice, sendPending } = voice
+  // Another folder or agent picked while a send waits: it was not meant for
+  // that one.
+  useLayoutEffect(() => dropSend(), [dropSend, defaultPath, agentType])
+  const voiceUp = voice.phase !== "idle"
+  // Its text is still to come: it counts as content.
+  const dictating = isUnderWay(voice.phase)
+  // Nothing is added to a message whose send waits for its text.
+  const locked = editingDisabled || sendPending
+  // Read-only, the editor lets go of the focus. It takes it back after if it
+  // had it at the press (on a phone, dictated to with the keyboard down, it
+  // did not) and the person did not go elsewhere.
+  const refocusRef = useRef(false)
+  useLayoutEffect(() => {
+    if (sendPending) {
+      const dom = editorRef.current?.getEditor()?.view.dom
+      refocusRef.current = dom?.contains(document.activeElement) === true
+      return
+    }
+    if (!refocusRef.current) return
+    refocusRef.current = false
+    // Editable again only after this commit's effects.
+    const raf = requestAnimationFrame(() => {
+      const at = document.activeElement
+      if (
+        at === null ||
+        at === document.body ||
+        containerRef.current?.contains(at)
+      ) {
+        editorRef.current?.getEditor()?.view.focus()
+      }
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [sendPending])
+  const handleEditorFocus = useCallback(
+    (source?: "user" | "programmatic") => {
+      // No pointer comes near the microphone first.
+      if (isPrimaryPointerCoarse()) prewarmVoice()
+      onFocus?.(source)
+    },
+    [onFocus, prewarmVoice]
+  )
+
   // Attachments (images → thumbnail strip, files → inline badges) and the "+"
   // menu's insertable shortcuts. Both are shared with the to-do task composers,
   // so paste/drop/pick and the skill/quick-message entries behave identically
@@ -732,7 +877,7 @@ export function MessageInput({
   const attach = useComposerAttachments({
     editorRef,
     containerRef,
-    disabled: editingDisabled,
+    disabled: locked,
     promptCapabilities,
     attachmentTabId,
     defaultPath,
@@ -775,23 +920,28 @@ export function MessageInput({
   }, [])
   const handleExtensionAttach = useCallback(
     (attachment: AttachmentResolveResult) => {
+      dropSend()
       appendTextSnapshotAttachment(attachment)
       const editor = editorRef.current?.getEditor()
       if (editor) setComposerEmpty(isComposerEmpty(editor))
     },
-    [appendTextSnapshotAttachment]
+    [appendTextSnapshotAttachment, dropSend]
   )
   const triggerUserInteraction = useCallback(() => {
     editorRef.current?.cancelProgrammaticFocus()
     onUserInteraction?.()
   }, [onUserInteraction])
-  const handleExtensionInsertText = useCallback((text: string) => {
-    const handle = editorRef.current
-    const editor = handle?.getEditor()
-    if (!handle || !editor) return
-    handle.insertTextProgrammatic(text)
-    setComposerEmpty(isComposerEmpty(editor))
-  }, [])
+  const handleExtensionInsertText = useCallback(
+    (text: string) => {
+      const handle = editorRef.current
+      const editor = handle?.getEditor()
+      if (!handle || !editor) return
+      dropSend()
+      handle.insertTextProgrammatic(text)
+      setComposerEmpty(isComposerEmpty(editor))
+    },
+    [dropSend]
+  )
   const menuShortcuts = useComposerShortcuts({
     editorRef,
     agentType: agentType ?? null,
@@ -1137,6 +1287,7 @@ export function MessageInput({
     const cancelFocus = editorRef.current?.cancelProgrammaticFocus
     const raf = requestAnimationFrame(() => {
       const handle = editorRef.current
+      dropSend()
       if ("quote" in payload) {
         const normalized = normalizeQuotedText(payload.quote)
         if (normalized) {
@@ -1220,6 +1371,7 @@ export function MessageInput({
     hydrateFromBlocks,
     writeDraftNow,
     updateQuotedItems,
+    dropSend,
   ])
 
   // Drafts extensions ask for (`requestComposerDraft`, plan deltas D51): only
@@ -1238,6 +1390,7 @@ export function MessageInput({
       const handle = editorRef.current
       const editor = handle?.getEditor()
       if (!handle || !editor) return false
+      dropSend()
       if (isComposerEmpty(editor)) {
         handle.setText(request.text)
         handle.focusNowProgrammatic("end")
@@ -1252,7 +1405,7 @@ export function MessageInput({
       setComposerEmpty(isComposerEmpty(editor))
       return true
     })
-  }, [conversationId, isActive, lazyMountComposer])
+  }, [conversationId, isActive, lazyMountComposer, dropSend])
 
   // A skill / expert badge freezes its invocation prefix (`$` for Codex, `/`
   // elsewhere) at insert time. On the welcome page users routinely click a
@@ -1448,7 +1601,8 @@ export function MessageInput({
   const imageAttachments = attach.imageAttachments
   const hasAttachments = attachments.length > 0
   const hasQuotes = quotedItems.length > 0
-  const hasSendableContent = !composerEmpty || hasAttachments || hasQuotes
+  const hasSendableContent =
+    !composerEmpty || hasAttachments || hasQuotes || dictating
   // The committed half of the report above: what the composer holds, and
   // whether an intake is still in flight (once it settles, what it brought is
   // already in `hasSendableContent` here). `intakeRevision` re-runs this after
@@ -1546,6 +1700,7 @@ export function MessageInput({
       const handle = editorRef.current
       const editor = handle?.getEditor()
       if (!handle || !editor) return
+      dropSend()
       if (result.kind === "replaceDraft") {
         handle.setText(result.text)
         handle.focusNowProgrammatic("end")
@@ -1562,7 +1717,7 @@ export function MessageInput({
       }
       setComposerEmpty(isComposerEmpty(editor))
     },
-    []
+    [dropSend]
   )
   const {
     rows: extensionSlashRows,
@@ -1876,7 +2031,7 @@ export function MessageInput({
   }, [selectionPlainText, t])
 
   const handleContextCut = useCallback(async () => {
-    if (editingDisabled) return
+    if (locked) return
     const editor = editorRef.current?.getEditor()
     if (!editor) return
     // Capture the range up front so the post-write delete targets exactly what
@@ -1895,7 +2050,7 @@ export function MessageInput({
       },
       onWriteFailed: () => toast.error(t("clipboardWriteFailed")),
     })
-  }, [editingDisabled, selectionPlainText, t])
+  }, [locked, selectionPlainText, t])
 
   const handleContextSelectAll = useCallback(() => {
     if (editingDisabled) return
@@ -1981,7 +2136,7 @@ export function MessageInput({
   // inside the menu-click / keydown user gesture, so the async Clipboard API has
   // the activation it needs.
   const pasteFromClipboard = useCallback(async () => {
-    if (editingDisabled) return
+    if (locked) return
     const editor = editorRef.current?.getEditor()
     if (!editor) return
     // The async clipboard read can be blocked at call time even though the API
@@ -2027,18 +2182,18 @@ export function MessageInput({
     if (readBlocked) {
       toast.error(t("pasteUnavailable"))
     }
-  }, [editingDisabled, attach, t])
+  }, [locked, attach, t])
   // Content is on its way from the first clipboard read on: counted as an
   // intake, so draft tidying never takes this composer for blank meanwhile.
   const handleContextPaste = useCallback(async () => {
-    if (editingDisabled) return
+    if (locked) return
     const settle = attach.beginIntake()
     try {
       await pasteFromClipboard()
     } finally {
       settle()
     }
-  }, [attach, editingDisabled, pasteFromClipboard])
+  }, [attach, locked, pasteFromClipboard])
 
   // Bridges the composer's Ctrl/⌘+Shift+V key to the plain-text paste above.
   // Returns whether the shortcut was consumed: when disabled or when the async
@@ -2048,11 +2203,11 @@ export function MessageInput({
   // still works. The read runs inside this keydown gesture, so its activation
   // is preserved.
   const handlePlainPasteShortcut = useCallback((): boolean => {
-    if (editingDisabled) return true
+    if (locked) return true
     if (!clipboardReadSupported) return false
     void handleContextPaste()
     return true
-  }, [editingDisabled, clipboardReadSupported, handleContextPaste])
+  }, [locked, clipboardReadSupported, handleContextPaste])
 
   useEffect(() => {
     if (!attachmentTabId || lazyMountComposer) return
@@ -2061,6 +2216,7 @@ export function MessageInput({
       const customEvent = event as CustomEvent<AttachFileToSessionDetail>
       if (!customEvent.detail) return
       if (customEvent.detail.tabId !== attachmentTabId) return
+      dropSend()
       const { path, range } = customEvent.detail
       // Drop the badge at the composer's current caret rather than the end, so
       // "add to chat" / "add file to chat" land where the user left off.
@@ -2075,7 +2231,7 @@ export function MessageInput({
     return () => {
       window.removeEventListener(ATTACH_FILE_TO_SESSION_EVENT, handleAttachFile)
     }
-  }, [attach, attachmentTabId, lazyMountComposer])
+  }, [attach, attachmentTabId, lazyMountComposer, dropSend])
 
   // Sidebar "add to session": drop a session mention badge — the very same
   // reference the `@` panel's Sessions group inserts — at the caret. Deduped by
@@ -2099,6 +2255,7 @@ export function MessageInput({
         editorRef.current?.focusNowProgrammatic("preserve")
         return
       }
+      dropSend()
       editor.chain().insertReference(reference).insertContent(" ").run()
       editorRef.current?.focusNowProgrammatic("preserve")
     }
@@ -2113,7 +2270,7 @@ export function MessageInput({
         handleAttachSession
       )
     }
-  }, [attachmentTabId, lazyMountComposer])
+  }, [attachmentTabId, lazyMountComposer, dropSend])
 
   // Built-in browser "send to chat": an element the person picked, a
   // screenshot, the console. The block is page content — the backend already
@@ -2135,6 +2292,7 @@ export function MessageInput({
       if (detail.tabId !== attachmentTabId) return
       const editor = editorRef.current?.getEditor()
       if (!editor) return
+      dropSend()
       if (detail.text) {
         if (promptCapabilities.embedded_context) {
           attach.insertFileReferences(
@@ -2186,6 +2344,7 @@ export function MessageInput({
     attachmentTabId,
     lazyMountComposer,
     promptCapabilities.embedded_context,
+    dropSend,
   ])
 
   useEffect(() => {
@@ -2198,6 +2357,7 @@ export function MessageInput({
       const appendText = customEvent.detail.text
       const editor = editorRef.current?.getEditor()
       if (!editor) return
+      dropSend()
       // Append at the very end, separated by a space when the document isn't
       // empty (and doesn't already end in whitespace).
       const ed = editorRef.current
@@ -2217,7 +2377,7 @@ export function MessageInput({
     return () => {
       window.removeEventListener(APPEND_TEXT_TO_SESSION_EVENT, handleAppendText)
     }
-  }, [attachmentTabId, lazyMountComposer])
+  }, [attachmentTabId, lazyMountComposer, dropSend])
 
   const buildDraft = useCallback((): PromptDraft | null => {
     const editor = editorRef.current?.getEditor()
@@ -2315,56 +2475,96 @@ export function MessageInput({
     historyDraftRef.current = null
   }, [updateQuotedItems, clearAttachments, closeSlashMenu])
 
-  // Async steering must compare against the current draft, including images
-  // added or removed while delivery was awaiting confirmation.
+  // The editor stays editable while `disabled` (the agent is busy) so the user
+  // can keep typing, but a plain send is blocked — only enqueue / queue-edit
+  // save go through. Mirrors the legacy textarea's keydown guard.
+  const canSend =
+    isEditingQueueItem ||
+    (!linkDown && (!disabled || isPrompting || firstSendState === "waiting"))
+
+  // The composer as it is now, for a send that runs later than its press: one
+  // that waited for a dictated text, whose draft is what the box holds by
+  // then, and async steering, which must compare against the current draft,
+  // including images added or removed while delivery was awaiting
+  // confirmation.
   const currentComposerRef = useRef({
     buildDraft,
     draftStorageKey: effectiveDraftStorageKey,
+    hasUploadingImage,
+    isPrompting,
+    canSend,
+    firstSendState,
+    hasSendableContent,
+    injectContent,
+    attachments,
+    quotedItems,
+    agentType,
+    defaultPath,
+    conversationId,
   })
-  // Only read after an await in the steer handler, so syncing it after commit
-  // is early enough.
+  // Only read in handlers, so syncing it after commit is early enough.
   useLayoutEffect(() => {
     currentComposerRef.current = {
       buildDraft,
       draftStorageKey: effectiveDraftStorageKey,
+      hasUploadingImage,
+      isPrompting,
+      canSend,
+      firstSendState,
+      hasSendableContent,
+      injectContent,
+      attachments,
+      quotedItems,
+      agentType,
+      defaultPath,
+      conversationId,
     }
   })
 
-  const handleSend = useCallback(() => {
-    triggerUserInteraction()
-    if (firstSendState === "waiting") {
+  // Every way to send goes through here. While dictating it ends the recording
+  // and sends once the text is in: how and where to is `send`'s, taken at the
+  // press; what is sent is read then.
+  const sendAfterDictation = useCallback(
+    (send: () => void) => {
+      const waits = interceptSend(() => {
+        if (currentComposerRef.current.canSend) send()
+        else toast.warning(tVoice("toasts.notSent"))
+      })
+      if (!waits) send()
+    },
+    [interceptSend, tVoice]
+  )
+
+  const sendDraft = useCallback(() => {
+    const now = currentComposerRef.current
+    if (now.firstSendState === "waiting") {
       const editor = editorRef.current?.getEditor()
-      if (!editor || !hasSendableContent || injectContent) return
-      if (hasUploadingImage) {
+      if (!editor || !now.hasSendableContent || now.injectContent) return
+      if (now.hasUploadingImage) {
         toast.error(tAttach("attachUploadInProgress"))
         return
       }
       setFirstSend({
         doc: editor.state.doc,
-        attachments,
-        quotedItems,
-        agentType,
-        path: defaultPath,
-        draftKey: effectiveDraftStorageKey,
-        conversationId,
+        attachments: now.attachments,
+        quotedItems: now.quotedItems,
+        agentType: now.agentType,
+        path: now.defaultPath,
+        draftKey: now.draftStorageKey,
+        conversationId: now.conversationId,
       })
       return
     }
-    // The editor stays editable while `disabled` (the agent is busy) so the user
-    // can keep typing, but a plain send is blocked — only enqueue / queue-edit
-    // save go through. Mirrors the legacy textarea's keydown guard.
-    if (disabled && !isPrompting && !isEditingQueueItem) return
-    if (linkDown && !isEditingQueueItem) return
     // An image whose web/remote upload hasn't settled has no server-side uri
     // yet — the transport would strip its base64 and the backend would have
     // nothing to hydrate. Block ALL three branches below (send / enqueue /
     // queue-edit save; a queued block is sent verbatim later) until uploads
     // finish. The draft stays intact, so this is a "wait a moment", not a loss.
-    if (hasUploadingImage) {
+    if (now.hasUploadingImage) {
       toast.error(tAttach("attachUploadInProgress"))
       return
     }
-    const draft = buildDraft()
+    const draft = now.buildDraft()
     if (!draft) return
 
     // Edit mode: save back to queue item
@@ -2386,7 +2586,7 @@ export function MessageInput({
     // only ever bounced — after this composer had cleared itself for it, which
     // is how the message used to vanish. Keep it where it is instead: like the
     // upload gate above, a "wait a moment", not a loss.
-    if (isPrompting) {
+    if (now.isPrompting && !onEnqueue) {
       toast.info(t("heldWhileResponding"), { id: HELD_WHILE_RESPONDING_TOAST })
       return
     }
@@ -2397,12 +2597,8 @@ export function MessageInput({
     }
     resetComposer()
   }, [
-    disabled,
-    linkDown,
-    hasUploadingImage,
     tAttach,
     t,
-    buildDraft,
     isEditingQueueItem,
     isPrompting,
     onSaveQueueEdit,
@@ -2412,16 +2608,11 @@ export function MessageInput({
     showModeSelector,
     effectiveDraftStorageKey,
     resetComposer,
-    triggerUserInteraction,
-    firstSendState,
-    agentType,
-    defaultPath,
-    conversationId,
-    attachments,
-    quotedItems,
-    hasSendableContent,
-    injectContent,
   ])
+  const handleSend = useCallback(() => {
+    triggerUserInteraction()
+    if (canSend) sendAfterDictation(sendDraft)
+  }, [triggerUserInteraction, canSend, sendAfterDictation, sendDraft])
 
   // Run after the parent's connection/mode refs have caught up. Recheck the
   // exact document even for programmatic edits which suppress onChange.
@@ -2459,13 +2650,14 @@ export function MessageInput({
   // uploads are gated here exactly like `handleSend` (no server-side uri to
   // hydrate from yet), since the enqueue fallback below bypasses its gate.
   const [steering, setSteering] = useState(false)
-  const handleSteerClick = useCallback(async () => {
-    if (!onSteer || steering || linkDown) return
-    if (hasUploadingImage) {
+  const steerDraft = useCallback(async () => {
+    if (!onSteer) return
+    const now = currentComposerRef.current
+    if (now.hasUploadingImage) {
       toast.error(tAttach("attachUploadInProgress"))
       return
     }
-    const draft = buildDraft()
+    const draft = now.buildDraft()
     if (!draft) return
     const sentEditor = editorRef.current?.getEditor()
     // Keep the whole edited draft: appending during delivery can retain text
@@ -2523,11 +2715,7 @@ export function MessageInput({
     }
   }, [
     onSteer,
-    steering,
-    linkDown,
-    hasUploadingImage,
     tAttach,
-    buildDraft,
     onEnqueue,
     showModeSelector,
     effectiveModeId,
@@ -2537,6 +2725,24 @@ export function MessageInput({
     t,
     tExt,
   ])
+  const turnsEndedRef = useRef(0)
+  useLayoutEffect(() => {
+    if (!isPrompting) turnsEndedRef.current += 1
+  }, [isPrompting])
+  const handleSteerClick = useCallback(() => {
+    if (steering || linkDown) return
+    const turnsEnded = turnsEndedRef.current
+    sendAfterDictation(() => {
+      if (turnsEndedRef.current === turnsEnded) {
+        void steerDraft()
+        return
+      }
+      // The turn it was for ended while the text was awaited, and another may
+      // be running: queued, as when the backend finds the turn over.
+      sendDraft()
+      toast.info(t("steerQueuedInstead"))
+    })
+  }, [steering, linkDown, sendAfterDictation, steerDraft, sendDraft, t])
 
   // Navigation/confirm/escape keys for the `/` (commands) and `$` (Codex skills)
   // runtime menu, routed from inside the editor (RichComposer.onExternalMenuKeyDown)
@@ -2649,11 +2855,11 @@ export function MessageInput({
   // has no room there, as the assistant's box (on the desktop as on a
   // phone): open (the text over its row of buttons) once the text takes a
   // second line, until it fits on one again or is gone (`useTextWrapped`),
-  // and for an attachment, a queued message being edited, or files dragged
-  // over it. The focus, a short text, a menu leave it one line. Same DOM in
-  // both shapes (see `ComposerFrame`), so the editor never remounts. No
-  // floor: opened, it is as tall as its text and its row of buttons, growing
-  // line by line from the one line.
+  // and for an attachment, a queued message being edited, files dragged over
+  // it, or a dictation. The focus, a short text, a menu leave it one line.
+  // Same DOM in both shapes (see `ComposerFrame`), so the editor never
+  // remounts. No floor: opened, it is as tall as its text and its row of
+  // buttons, growing line by line from the one line.
   //
   // A suggested reply over the empty box is drawn as its text would be: on
   // the one line while it fits there (with its "Space to use" pill), open
@@ -2682,14 +2888,29 @@ export function MessageInput({
     attachments.length > 0 ||
     isEditingQueueItem ||
     showDragActive ||
-    suggestionOpen
-  const wrapped = useTextWrapped(editorRef, effectiveComposerReady, openAnyway)
+    suggestionOpen ||
+    voiceUp
+  const isBlankNow = useCallback(() => {
+    const editor = editorRef.current?.getEditor()
+    return editor ? isComposerEmpty(editor) : true
+  }, [])
+  const wrapped = useTextWrapped(
+    editorRef,
+    effectiveComposerReady,
+    openAnyway,
+    {
+      drawn: composerEmpty,
+      now: isBlankNow,
+    }
+  )
   const open = wrapped || openAnyway
 
-  // The settings chip on the one line: the model and the effort while the
-  // box is empty, the agent's icon only once it holds text or a suggested
+  // The settings chip on the one line: the model, the effort and the mode
+  // while the box is empty, as many as leave the text's cell its room
+  // (`textCellRef`) — the agent's icon only once it holds text or a suggested
   // reply, which leaves the text the room. Whatever the focus. Open, every
   // value that fits.
+  const textCellRef = useRef<HTMLDivElement | null>(null)
   const chipIconOnly = !open && (!composerEmpty || suggestionShown)
   // Only the rows it has: an empty one would still take its gap.
   const shapeOpen = useMemo(
@@ -2697,9 +2918,9 @@ export function MessageInput({
       composerOpenShape(
         OPEN_COLUMNS,
         [hasQuotes && "quote", hasImageAttachments && "ctx", "editor"],
-        OPEN_BUTTONS
+        voiceUp ? VOICE_BUTTONS : OPEN_BUTTONS
       ),
-    [hasQuotes, hasImageAttachments]
+    [hasQuotes, hasImageAttachments, voiceUp]
   )
 
   // The agent's settings — its config options, or the legacy mode list for an
@@ -2721,6 +2942,7 @@ export function MessageInput({
       t,
     ]
   )
+  const hasSettingValues = sessionSettings.some((setting) => setting.summary)
   const handleSessionSettingChange = useCallback(
     (target: SessionSettingTarget, value: string) => {
       if (target.type === "mode") handleModeSelect(value)
@@ -2729,6 +2951,12 @@ export function MessageInput({
     [handleModeSelect, onConfigOptionChange]
   )
 
+  // Pressing send leaves the caret in the text, as the bar's buttons do.
+  const keepCaret = dictating
+    ? (event: React.MouseEvent) => event.preventDefault()
+    : undefined
+  // With the microphone there, an empty box has nothing to send and no send
+  // button, which could only be disabled: the microphone has its place.
   const actionButtons = isEditingQueueItem ? (
     <div className="flex items-center gap-1">
       <Button
@@ -2741,8 +2969,9 @@ export function MessageInput({
         <X className="size-4" />
       </Button>
       <Button
+        onMouseDown={keepCaret}
         onClick={handleSend}
-        disabled={!hasSendableContent}
+        disabled={!hasSendableContent || sendPending}
         size="icon"
         className="h-8 w-8"
         title={tQueue("saveEdit")}
@@ -2773,8 +3002,9 @@ export function MessageInput({
         </Button>
         <div className="flex items-center">
           <Button
+            onMouseDown={keepCaret}
             onClick={handleSend}
-            disabled={steering || linkDown}
+            disabled={steering || linkDown || sendPending}
             size="icon"
             className="h-8 w-8 rounded-r-none"
             title={t("queueMessage")}
@@ -2784,7 +3014,7 @@ export function MessageInput({
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
-                disabled={steering || linkDown}
+                disabled={steering || linkDown || sendPending}
                 size="icon"
                 className="h-8 w-5 rounded-l-none border-l border-primary-foreground/20"
                 aria-label={t(
@@ -2796,8 +3026,8 @@ export function MessageInput({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" side="top">
               <DropdownMenuItem
-                onSelect={() => void handleSteerClick()}
-                disabled={steering || linkDown}
+                onSelect={handleSteerClick}
+                disabled={steering || linkDown || sendPending}
               >
                 {/* Icon carries the same promise as the label: the bolt is
                     the instant insert, the clock is the note that waits —
@@ -2840,15 +3070,17 @@ export function MessageInput({
     >
       <Square className="size-4" />
     </Button>
-  ) : (
+  ) : voice.visible && !hasSendableContent ? null : (
     <div className="flex items-center gap-1">
       <Button
+        onMouseDown={keepCaret}
         onClick={handleSend}
         disabled={
           (disabled && firstSendState !== "waiting") ||
           linkDown ||
           !hasSendableContent ||
-          !!firstSend
+          !!firstSend ||
+          sendPending
         }
         size="icon"
         className="h-8 w-8"
@@ -2871,7 +3103,7 @@ export function MessageInput({
       // lets that hit-test route the drop to this session's input (see the tree
       // tab's desktop commit). Absent when there's no tab to attach to.
       data-tree-drop-composer={
-        !editingDisabled ? (attachmentTabId ?? undefined) : undefined
+        !locked ? (attachmentTabId ?? undefined) : undefined
       }
       onPointerDownCapture={triggerUserInteraction}
       onCompositionStartCapture={
@@ -3075,7 +3307,7 @@ export function MessageInput({
                   included (see `COMPOSER_FRAME_PAD`). */}
               <ComposerFrame
                 open={open}
-                line={SHAPE_LINE}
+                line={hasSettingValues ? SHAPE_LINE : SHAPE_LINE_NO_VALUES}
                 expanded={shapeOpen}
                 className={COMPOSER_FRAME_PAD}
               >
@@ -3084,16 +3316,16 @@ export function MessageInput({
                     <ComposerQuoteTiles
                       quotes={quotedItems}
                       onRemove={handleRemoveQuote}
-                      disabled={editingDisabled}
+                      disabled={locked}
                     />
                   </div>
                 ) : null}
                 {hasImageAttachments ? (
                   // The strip keeps its own 0.5rem in (`px-2 pt-2`): out to
                   // the frame's edges, so its pictures stand where the text
-                  // does.
+                  // does (`COMPOSER_BLOCK_INSET`).
                   <div
-                    className="-mx-2 -mt-2 min-w-0"
+                    className={cn("-mx-2 -mt-2 min-w-0", COMPOSER_BLOCK_INSET)}
                     style={{ gridArea: "ctx" }}
                   >
                     <ConversationContextBar
@@ -3103,6 +3335,7 @@ export function MessageInput({
                         <ComposerImageThumbnails
                           attachments={imageAttachments}
                           onRemove={attach.removeAttachment}
+                          disabled={sendPending}
                         />
                       }
                     />
@@ -3111,6 +3344,7 @@ export function MessageInput({
                 {/* The editor and a suggested reply over it share one cell
                     (`SuggestionHint`): as tall as the taller. */}
                 <div
+                  ref={textCellRef}
                   className={cn(
                     "grid min-w-0 grid-cols-[minmax(0,1fr)] *:col-start-1 *:row-start-1",
                     !open && COMPOSER_CELL_GAP
@@ -3154,6 +3388,7 @@ export function MessageInput({
                       }
                       promptSuggestion={offeredSuggestion}
                       autoFocus={autoFocus}
+                      disabled={sendPending}
                       referenceSearch={referenceSearch}
                       mentionUiLabels={mentionUiLabels}
                       tabLabels={referenceGroupLabels}
@@ -3165,11 +3400,11 @@ export function MessageInput({
                       onChange={handleComposerChange}
                       onReady={handleComposerReady}
                       onSubmit={handleSend}
-                      onFocus={onFocus}
+                      onFocus={handleEditorFocus}
                       onPasteFiles={attach.handlePasteFiles}
                       onDropFiles={attach.handleEditorDrop}
                       onPlainPaste={handlePlainPasteShortcut}
-                      plainPasteDisabled={editingDisabled}
+                      plainPasteDisabled={locked}
                       onUserNativePaste={triggerUserInteraction}
                       submitShortcut={shortcuts.send_message}
                       newlineShortcut={shortcuts.newline_in_message}
@@ -3187,60 +3422,64 @@ export function MessageInput({
                     />
                   )}
                 </div>
-                <div className="flex" style={{ gridArea: "plus" }}>
-                  <ComposerAddMenu
-                    disabled={editingDisabled}
-                    attachments={attach}
-                    // The assistant's "+", its glyph matched to the send
-                    // button's paper plane: Lucide draws the plane across 20
-                    // of its 24 units and the "+" across 14, so at the same
-                    // 16px the "+" read smaller. At 20px the two read level;
-                    // the stroke is thinned back to the plane's 1.33px.
-                    triggerClassName={cn(
-                      COMPOSER_HOVER_PILL,
-                      "[&_svg]:size-5 [&_svg]:[stroke-width:1.6]"
-                    )}
-                    shortcuts={menuShortcuts}
-                    slashCommands={slashCommands}
-                    onAddFeedback={onAddFeedback}
-                    feedbackAddDisabled={feedbackAddDisabled}
-                    extensionItems={
-                      <ExtensionAttachmentSourceItems
-                        conversationId={conversationId ?? null}
-                        folderPath={defaultPath ?? null}
-                        onAttach={handleExtensionAttach}
-                        captureContext={captureExtensionContext}
+                {voiceUp ? null : (
+                  <>
+                    <div className="flex" style={{ gridArea: "plus" }}>
+                      <ComposerAddMenu
+                        disabled={locked}
+                        attachments={attach}
+                        // The assistant's "+", its glyph matched to the send
+                        // button's paper plane: Lucide draws the plane across 20
+                        // of its 24 units and the "+" across 14, so at the same
+                        // 16px the "+" read smaller. At 20px the two read level;
+                        // the stroke is thinned back to the plane's 1.33px.
+                        triggerClassName={cn(
+                          COMPOSER_HOVER_PILL,
+                          "[&_svg]:size-5 [&_svg]:[stroke-width:1.6]"
+                        )}
+                        shortcuts={menuShortcuts}
+                        slashCommands={slashCommands}
+                        onAddFeedback={onAddFeedback}
+                        feedbackAddDisabled={feedbackAddDisabled}
+                        extensionItems={
+                          <ExtensionAttachmentSourceItems
+                            conversationId={conversationId ?? null}
+                            folderPath={defaultPath ?? null}
+                            onAttach={handleExtensionAttach}
+                            captureContext={captureExtensionContext}
+                          />
+                        }
                       />
-                    }
-                  />
-                </div>
-                {/* Extension composer buttons (plan §8.5), in both shapes;
+                    </div>
+                    {/* Extension composer buttons (plan §8.5), in both shapes;
                     nothing while extensions are off — the part then takes
                     no room (`empty:hidden`, its gap a margin). */}
-                <div
-                  className={cn(
-                    "flex min-w-0 items-center gap-1 empty:hidden",
-                    COMPOSER_CELL_GAP
-                  )}
-                  style={{ gridArea: "ext" }}
-                >
-                  <ExtensionComposerActions
-                    conversationId={conversationId ?? null}
-                    folderPath={defaultPath ?? null}
-                    disabled={editingDisabled}
-                    onInsertText={handleExtensionInsertText}
-                    // One line: one button, so the text keeps its room in a
-                    // narrow box (a canvas card).
-                    collapsed={!open}
-                  />
-                </div>
-                {(hasAnySelector || agentPicker) && (
+                    <div
+                      className={cn(
+                        "flex min-w-0 items-center gap-1 empty:hidden",
+                        COMPOSER_CELL_GAP
+                      )}
+                      style={{ gridArea: "ext" }}
+                    >
+                      <ExtensionComposerActions
+                        conversationId={conversationId ?? null}
+                        folderPath={defaultPath ?? null}
+                        disabled={locked}
+                        onInsertText={handleExtensionInsertText}
+                        // One line: one button, so the text keeps its room in a
+                        // narrow box (a canvas card).
+                        collapsed={!open}
+                      />
+                    </div>
+                  </>
+                )}
+                {!voiceUp && (hasAnySelector || agentPicker) && (
                   // Beside send, fitted to its room: values drop by
                   // priority (model, then mode, then effort) rather than all
-                  // squeezing. On one line its column is capped at 45% of the
-                  // row so the placeholder keeps some (see SHAPE_LINE), and it
-                  // reads the model and the effort only — the agent's icon
-                  // only while the box is written in (`chipIconOnly`).
+                  // squeezing. On one line it reads the model, the effort and
+                  // the mode, as many as leave the text its room, the mode
+                  // dropped first — the agent's icon only while the box is
+                  // written in (`chipIconOnly`).
                   <SessionSettingsPicker
                     agentType={agentType ?? null}
                     settings={sessionSettings}
@@ -3261,17 +3500,44 @@ export function MessageInput({
                     onOpen={onFocus}
                     fit
                     brief={!open}
+                    textRef={open ? undefined : textCellRef}
                     iconOnly={chipIconOnly}
                     slotClassName={COMPOSER_CELL_GAP}
                     slotStyle={{ gridArea: "capsule" }}
                   />
                 )}
-                <div
-                  className={cn("flex", COMPOSER_CELL_GAP)}
-                  style={{ gridArea: "send" }}
-                >
-                  {actionButtons}
-                </div>
+                {voiceUp ? (
+                  <div className="min-w-0" style={{ gridArea: "voice" }}>
+                    <VoiceBar voice={voice} textInset={COMPOSER_TEXT_INSET} />
+                  </div>
+                ) : voice.visible ? (
+                  <div
+                    className={cn("flex", COMPOSER_CELL_GAP)}
+                    style={{ gridArea: "mic" }}
+                  >
+                    <VoiceButton
+                      voice={voice}
+                      // Its glyph matched to the send button's paper plane, as
+                      // the "+" is: Lucide draws the microphone across 14 of
+                      // its 24 units and the plane across 20. The stroke is
+                      // thinned back to the plane's 1.33px.
+                      className="[&_svg]:size-4.5 [&_svg]:[stroke-width:1.78]"
+                    />
+                  </div>
+                ) : null}
+                {actionButtons && (
+                  <div
+                    className={cn(
+                      "flex",
+                      COMPOSER_CELL_GAP,
+                      // Beside the bar's buttons, under its live text.
+                      voiceUp && "self-end"
+                    )}
+                    style={{ gridArea: "send" }}
+                  >
+                    {actionButtons}
+                  </div>
+                )}
               </ComposerFrame>
               {showDragActive && (
                 <div className="pointer-events-none absolute inset-1 z-20 flex items-center justify-center rounded-md border border-dashed border-primary/50 bg-background/80 text-xs text-muted-foreground">
@@ -3288,7 +3554,7 @@ export function MessageInput({
               </>
             )}
             <ContextMenuItem
-              disabled={editingDisabled || !contextSelectionActive}
+              disabled={locked || !contextSelectionActive}
               onSelect={() => void handleContextCut()}
             >
               <Scissors className="size-4" />
@@ -3302,7 +3568,7 @@ export function MessageInput({
               {t("copy")}
             </ContextMenuItem>
             <ContextMenuItem
-              disabled={editingDisabled}
+              disabled={locked}
               onSelect={() => {
                 void handleContextPaste()
               }}
@@ -3319,7 +3585,7 @@ export function MessageInput({
             </ContextMenuItem>
             <ContextMenuSeparator />
             <ContextMenuSub>
-              <ContextMenuSubTrigger disabled={editingDisabled}>
+              <ContextMenuSubTrigger disabled={locked}>
                 <MessageSquareText className="size-4" />
                 {t("quickMessages")}
               </ContextMenuSubTrigger>
