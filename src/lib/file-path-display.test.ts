@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest"
 import {
+  buildDisambiguatedFileLabels,
   fileNameOf,
   isAbsoluteFilePath,
   isAddedFileDiff,
@@ -140,5 +141,53 @@ describe("toFolderRelativePath / fileNameOf", () => {
     const rel = toFolderRelativePath("/other/x.ts", "/repo")
     expect(rel).toBe("/other/x.ts")
     expect(isAbsoluteFilePath(rel)).toBe(true)
+  })
+})
+
+describe("buildDisambiguatedFileLabels", () => {
+  it("returns basenames only when every filename is unique", () => {
+    expect(
+      buildDisambiguatedFileLabels(["src/a.ts", "docs/guide.md", "README.md"])
+    ).toEqual(["a.ts", "guide.md", "README.md"])
+  })
+
+  it("adds the shortest distinguishing parent suffix for duplicate basenames", () => {
+    expect(
+      buildDisambiguatedFileLabels([
+        "src/components/settings/page.tsx",
+        "src/components/mobile/page.tsx",
+        "src/lib/util.ts",
+      ])
+    ).toEqual(["settings/page.tsx", "mobile/page.tsx", "util.ts"])
+  })
+
+  it("expands only colliding entries when trailing parent folders also match", () => {
+    expect(
+      buildDisambiguatedFileLabels([
+        "a/x/index.ts",
+        "b/x/index.ts",
+        "c/index.ts",
+      ])
+    ).toEqual(["a/x/index.ts", "b/x/index.ts", "c/index.ts"])
+  })
+
+  it("disambiguates a root file colliding with a nested file", () => {
+    expect(buildDisambiguatedFileLabels(["page.tsx", "src/page.tsx"])).toEqual([
+      "page.tsx",
+      "src/page.tsx",
+    ])
+  })
+
+  it("disambiguates colliding outside-workspace absolute paths", () => {
+    expect(
+      buildDisambiguatedFileLabels(["/tmp/a/notes.md", "/var/a/notes.md"])
+    ).toEqual(["tmp/a/notes.md", "var/a/notes.md"])
+  })
+
+  it("falls back to the full display path when segment suffixes stay identical", () => {
+    expect(buildDisambiguatedFileLabels(["/a.ts", "a.ts"])).toEqual([
+      "/a.ts",
+      "a.ts",
+    ])
   })
 })

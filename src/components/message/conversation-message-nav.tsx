@@ -12,7 +12,6 @@ import {
   useState,
   type MouseEvent,
   type ReactElement,
-  type ReactNode,
   type RefObject,
 } from "react"
 import {
@@ -48,6 +47,7 @@ import type { DiffViewMode } from "@/lib/diff-view-mode-prefs"
 import { formatTimeAgo } from "@/lib/relative-time"
 import { formatRelative } from "@/components/conversations/sidebar-conversation-grouping"
 import {
+  buildDisambiguatedFileLabels,
   fileNameOf,
   isAddedFileDiff,
   isRemovedFileDiff,
@@ -56,7 +56,6 @@ import {
 } from "@/lib/file-path-display"
 import {
   useSessionDetailsDiffView,
-  useSessionDetailsMessageNavFilesOpen,
   type MessageNavOrder,
 } from "@/lib/session-details-prefs"
 import type { FileChangeStat } from "@/lib/session-files"
@@ -176,7 +175,6 @@ export const MessageNavList = memo(function MessageNavList({
   const { activeFolder: folder } = useActiveFolder()
   const openFileTarget = useOpenFileTarget()
   const [view, setView] = useSessionDetailsDiffView()
-  const [filesOpen, setFilesOpen] = useSessionDetailsMessageNavFilesOpen()
   const scrollElement = useContext(MessageNavScrollContext)
 
   // The message showing its changed files: the one last clicked, or —
@@ -257,12 +255,10 @@ export const MessageNavList = memo(function MessageNavList({
         folderPath={folder?.path}
         openDiffs={open ? openDiffs : NO_OPEN_DIFFS}
         view={view}
-        filesOpen={filesOpen}
         showAllFiles={expandedFileLists[entry.turnId] ?? false}
         onSelect={select}
         onToggleOpen={toggleOpen}
         onToggleDiff={toggleDiff}
-        onFilesOpenChange={setFilesOpen}
         onToggleShowAllFiles={toggleShowAllFiles}
         onOpenFile={openFile}
         onOpenDiffInTab={openDiffInTab}
@@ -703,15 +699,18 @@ function DiffStats({
   additions,
   deletions,
   className,
+  testId,
 }: {
   additions: number
   deletions: number
   className?: string
+  testId?: string
 }) {
   if (additions === 0 && deletions === 0) return null
   return (
     <span
       dir="ltr"
+      data-testid={testId}
       className={cn(
         "flex shrink-0 gap-1 font-mono text-2xs tabular-nums",
         className
@@ -720,85 +719,6 @@ function DiffStats({
       {additions > 0 && <span className="text-tone-success">+{additions}</span>}
       {deletions > 0 && <span className="text-tone-danger">−{deletions}</span>}
     </span>
-  )
-}
-
-/**
- * One kind of thing an open message's round did — its sub-agents, its files —
- * under a hairline: a heading with the kind's icon in the number column and
- * its count beside it (and, for files, their line counts where each file's
- * own end), then a line each.
- */
-function NavGroup({
-  icon,
-  label,
-  aside,
-  open = true,
-  onToggle,
-  toggleTestId,
-  toggleTitle,
-  children,
-}: {
-  icon: ReactElement
-  label: string
-  aside?: ReactElement | null
-  open?: boolean
-  onToggle?: () => void
-  toggleTestId?: string
-  toggleTitle?: string
-  children: ReactNode
-}) {
-  const headerContent = (
-    <>
-      <span aria-hidden="true" className="flex w-5 shrink-0 justify-center">
-        {icon}
-      </span>
-      <span className="min-w-0 truncate font-medium">{label}</span>
-      {/* Ends where a file line's counts do, before its chevron
-          (`gap-2` + `size-5`). */}
-      {aside ? (
-        <span className={cn("ms-auto flex shrink-0", !onToggle && "me-7")}>
-          {aside}
-        </span>
-      ) : null}
-      {onToggle ? (
-        <span
-          aria-hidden="true"
-          className={cn(
-            "flex size-5 shrink-0 items-center justify-end text-muted-foreground transition-colors group-hover/navgroup:text-foreground",
-            !aside && "ms-auto"
-          )}
-        >
-          <ChevronDown
-            className={cn(
-              "size-3.5 motion-safe:transition-transform",
-              !open && "-rotate-90 rtl:rotate-90"
-            )}
-          />
-        </span>
-      ) : null}
-    </>
-  )
-  return (
-    <div className="mt-1 border-t border-border/50 pt-1">
-      {onToggle ? (
-        <button
-          type="button"
-          data-testid={toggleTestId}
-          aria-expanded={open}
-          title={toggleTitle}
-          onClick={onToggle}
-          className="group/navgroup flex h-6 w-full min-w-0 items-center gap-2 rounded-md text-start text-2xs text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
-        >
-          {headerContent}
-        </button>
-      ) : (
-        <div className="flex h-6 min-w-0 items-center gap-2 text-2xs text-muted-foreground">
-          {headerContent}
-        </div>
-      )}
-      {open && children}
-    </div>
   )
 }
 
@@ -811,12 +731,10 @@ const MessageNavRow = memo(function MessageNavRow({
   folderPath,
   openDiffs,
   view,
-  filesOpen,
   showAllFiles,
   onSelect,
   onToggleOpen,
   onToggleDiff,
-  onFilesOpenChange,
   onToggleShowAllFiles,
   onOpenFile,
   onOpenDiffInTab,
@@ -831,12 +749,10 @@ const MessageNavRow = memo(function MessageNavRow({
   folderPath: string | undefined
   openDiffs: Readonly<Record<string, boolean>>
   view: DiffViewMode
-  filesOpen: boolean
   showAllFiles: boolean
   onSelect: (entry: MessageNavEntry) => void
   onToggleOpen: (entry: MessageNavEntry, open: boolean) => void
   onToggleDiff: (fileId: string) => void
-  onFilesOpenChange: (open: boolean) => void
   onToggleShowAllFiles: (turnId: string) => void
   onOpenFile: (path: string) => void
   onOpenDiffInTab: (file: FileChangeStat, groupLabel: string) => void
@@ -850,6 +766,18 @@ const MessageNavRow = memo(function MessageNavRow({
     hasCollapsedFiles && !showAllFiles
       ? entry.files.slice(0, DEFAULT_VISIBLE_FILES)
       : entry.files
+  // Compute disambiguated labels across ALL files in the turn so expanding
+  // "Show all files" never changes the labels of the first 5 rows.
+  const { displayPaths, displayLabels } = useMemo(() => {
+    const paths = entry.files.map((file) =>
+      toFolderRelativePath(file.path, folderPath)
+    )
+    return {
+      displayPaths: paths,
+      displayLabels: buildDisambiguatedFileLabels(paths),
+    }
+  }, [entry.files, folderPath])
+  const hasDiffStats = entry.additions > 0 || entry.deletions > 0
   const expandable = fileCount > 0
   const hasSummaryCounts = agentCount > 0 || fileCount > 0
 
@@ -902,12 +830,21 @@ const MessageNavRow = memo(function MessageNavRow({
           >
             {entry.label}
           </span>
-          {open && sentAt != null && (
-            <span
-              data-testid="nav-row-time"
-              className="mt-0.5 block text-2xs leading-4 text-muted-foreground"
-            >
-              <SentAgo at={sentAt} />
+          {open && (sentAt != null || hasDiffStats) && (
+            <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-2xs leading-4 text-muted-foreground">
+              {sentAt != null && (
+                <span data-testid="nav-row-time">
+                  <SentAgo at={sentAt} />
+                </span>
+              )}
+              {sentAt != null && hasDiffStats && (
+                <span aria-hidden="true">·</span>
+              )}
+              <DiffStats
+                additions={entry.additions}
+                deletions={entry.deletions}
+                testId="nav-row-diff-stats"
+              />
             </span>
           )}
         </span>
@@ -965,64 +902,48 @@ const MessageNavRow = memo(function MessageNavRow({
     // so the head doesn't move as the row opens.
     <div className="pb-px text-start">
       {head}
-      {/* Its round, straight on the panel like the rest of it: a group per
-          kind of thing it did, every icon in the number column and every
-          text on the message's; a hairline closes the round off from the
-          messages after it. Fading in, so what opens reads as unfolding. */}
-      <div className="mb-1 border-b border-border/50 pb-1.5 motion-safe:animate-in motion-safe:fade-in-0 motion-safe:duration-200">
-        {fileCount > 0 && (
-          <NavGroup
-            icon={<FileTextIcon className="size-3.5" />}
-            label={t("fileCount", { count: fileCount })}
-            aside={
-              <DiffStats
-                additions={entry.additions}
-                deletions={entry.deletions}
-              />
-            }
-            open={filesOpen}
-            onToggle={() => onFilesOpenChange(!filesOpen)}
-            toggleTestId="nav-files-toggle"
-            toggleTitle={filesOpen ? t("collapse") : t("expand")}
+      {/* Its changed files, straight on the panel under a hairline (no
+          redundant nested group header): every icon in the number column and
+          every label aligned with the message's; a hairline closes the round
+          off from the messages after it. */}
+      <div className="mt-1 mb-1 border-t border-b border-border/50 pt-1 pb-1.5 motion-safe:animate-in motion-safe:fade-in-0 motion-safe:duration-200">
+        {visibleFiles.map((file, index) => (
+          <NavFile
+            key={file.id}
+            file={file}
+            displayPath={displayPaths[index]}
+            displayLabel={displayLabels[index]}
+            diffOpen={openDiffs[file.id] ?? false}
+            view={view}
+            groupLabel={entry.turnId}
+            onToggleDiff={onToggleDiff}
+            onOpenFile={onOpenFile}
+            onOpenDiffInTab={onOpenDiffInTab}
+            onSwitchView={onSwitchView}
+          />
+        ))}
+        {hasCollapsedFiles && (
+          <button
+            type="button"
+            data-testid="nav-files-show-all-toggle"
+            onClick={() => onToggleShowAllFiles(entry.turnId)}
+            className="mt-0.5 flex h-6 w-full min-w-0 items-center gap-2 rounded-md text-start text-2xs font-medium text-muted-foreground outline-none transition-colors hover:text-primary focus-visible:ring-[3px] focus-visible:ring-ring/50"
           >
-            {visibleFiles.map((file) => (
-              <NavFile
-                key={file.id}
-                file={file}
-                diffOpen={openDiffs[file.id] ?? false}
-                view={view}
-                folderPath={folderPath}
-                groupLabel={entry.turnId}
-                onToggleDiff={onToggleDiff}
-                onOpenFile={onOpenFile}
-                onOpenDiffInTab={onOpenDiffInTab}
-                onSwitchView={onSwitchView}
+            <span className="flex w-5 shrink-0 justify-center">
+              <ChevronDown
+                aria-hidden="true"
+                className={cn(
+                  "size-3.5 motion-safe:transition-transform",
+                  showAllFiles && "rotate-180"
+                )}
               />
-            ))}
-            {hasCollapsedFiles && (
-              <button
-                type="button"
-                data-testid="nav-files-show-all-toggle"
-                onClick={() => onToggleShowAllFiles(entry.turnId)}
-                className="mt-0.5 flex h-6 w-full min-w-0 items-center gap-2 rounded-md text-start text-2xs font-medium text-muted-foreground outline-none transition-colors hover:text-primary focus-visible:ring-[3px] focus-visible:ring-ring/50"
-              >
-                <span className="flex w-5 shrink-0 justify-center">
-                  <ChevronDown
-                    aria-hidden="true"
-                    className={cn(
-                      "size-3.5 motion-safe:transition-transform",
-                      showAllFiles && "rotate-180"
-                    )}
-                  />
-                </span>
-                <span className="min-w-0 truncate">
-                  {showAllFiles
-                    ? t("showFewerFiles", { count: DEFAULT_VISIBLE_FILES })
-                    : t("showAllFiles", { count: fileCount })}
-                </span>
-              </button>
-            )}
-          </NavGroup>
+            </span>
+            <span className="min-w-0 truncate">
+              {showAllFiles
+                ? t("showFewerFiles", { count: DEFAULT_VISIBLE_FILES })
+                : t("showAllFiles", { count: fileCount })}
+            </span>
+          </button>
         )}
       </div>
     </div>
@@ -1256,9 +1177,10 @@ function PathLabel({ name, dir }: { name: string; dir: string }) {
  */
 const NavFile = memo(function NavFile({
   file,
+  displayPath,
+  displayLabel,
   diffOpen,
   view,
-  folderPath,
   groupLabel,
   onToggleDiff,
   onOpenFile,
@@ -1266,9 +1188,10 @@ const NavFile = memo(function NavFile({
   onSwitchView,
 }: {
   file: FileChangeStat
+  displayPath: string
+  displayLabel: string
   diffOpen: boolean
   view: DiffViewMode
-  folderPath: string | undefined
   /** Keys the diff's file tab to the message, so the same file changed by
    *  two messages opens as two tabs. */
   groupLabel: string
@@ -1280,12 +1203,16 @@ const NavFile = memo(function NavFile({
   const t = useTranslations("Folder.chat.messageNav")
   const tDiff = useTranslations("Folder.diffPreview")
   const tCommon = useTranslations("Folder.common")
-  const displayPath = toFolderRelativePath(file.path, folderPath)
   const name = fileNameOf(displayPath)
   const dir =
     displayPath.length > name.length
       ? displayPath.slice(0, displayPath.length - name.length - 1)
       : ""
+  const disambigPrefix =
+    displayLabel.length > name.length && displayLabel.endsWith(name)
+      ? displayLabel.slice(0, displayLabel.length - name.length)
+      : ""
+  const labelName = disambigPrefix ? name : displayLabel
   const mode: FileMode = isRemovedFileDiff(file.diff)
     ? "deleted"
     : isAddedFileDiff(file.diff)
@@ -1316,38 +1243,38 @@ const NavFile = memo(function NavFile({
             )}
           />
         </span>
-        {/* The name keeps its width; the folder takes what is left and is
-            the first to go, from its start, so its nearest folders stay. */}
-        <span className="flex min-w-0 flex-1 items-baseline gap-1.5 ltr:[&>[data-folder]]:text-left">
+        {/* Single-line filename (with shortest disambiguating parent prefix
+            only when basenames collide in the same turn). Shrink-to-fit so
+            clicking empty space to its right toggles the diff. */}
+        <span className="flex min-w-0 flex-1 items-center">
           {mode === "deleted" ? (
             <span
               title={displayPath}
-              className="min-w-0 truncate text-xs text-muted-foreground line-through decoration-muted-foreground/50"
+              className="min-w-0 max-w-full truncate text-xs text-muted-foreground line-through decoration-muted-foreground/50"
             >
-              {name}
+              {disambigPrefix && (
+                <span className="text-muted-foreground/80">
+                  {disambigPrefix}
+                </span>
+              )}
+              {labelName}
             </span>
           ) : (
             <button
               type="button"
+              aria-label={disambigPrefix ? displayLabel : undefined}
               title={t("openFile", { filePath: displayPath })}
               onClick={(event) => {
                 stop(event)
                 onOpenFile(file.path)
               }}
-              className="min-w-0 truncate rounded-sm text-xs text-foreground underline-offset-2 outline-none transition-colors group-hover/file:text-primary hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
+              className="min-w-0 max-w-full truncate rounded-sm text-xs text-foreground underline-offset-2 outline-none transition-colors group-hover/file:text-primary hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
             >
-              {name}
+              {disambigPrefix && (
+                <span className="text-muted-foreground">{disambigPrefix}</span>
+              )}
+              {labelName}
             </button>
-          )}
-          {dir && (
-            <span
-              data-folder=""
-              dir="rtl"
-              title={displayPath}
-              className="min-w-0 flex-1 basis-0 truncate text-2xs text-muted-foreground/80"
-            >
-              {"\u200e" + dir + "\u200e"}
-            </span>
           )}
         </span>
         <DiffStats additions={file.additions} deletions={file.deletions} />
