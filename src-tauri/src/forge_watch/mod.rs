@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use tokio::sync::Mutex;
 use url::Url;
 
 use crate::acp::forge_watch::{
@@ -43,6 +44,9 @@ pub struct ForgeWatchService {
     pub data_dir: PathBuf,
     pub config: ForgeWatchRuntimeConfig,
     pub store: SharedWatchStore,
+    /// Serializes in-process store mutations before acquiring the cross-process
+    /// advisory lock file.
+    pub write_gate: Arc<Mutex<()>>,
 }
 
 impl ForgeWatchService {
@@ -60,6 +64,7 @@ impl ForgeWatchService {
             data_dir,
             config,
             store: new_shared_store(),
+            write_gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -88,31 +93,32 @@ impl ForgeWatchService {
         &self,
         conversation_id: i32,
     ) -> Vec<ForgeWatchSummary> {
-        store::ensure_loaded(&self.db.conn, &self.store).await;
+        store::refresh_from_db(&self.db.conn, &self.store).await;
         let guard = self.store.lock().await;
         guard.active_summaries_for(conversation_id)
     }
 
     pub async fn cancel_by_watch_id(&self, watch_id: &str) -> bool {
-        store::ensure_loaded(&self.db.conn, &self.store).await;
-        let conv_id = {
-            let mut guard = self.store.lock().await;
-            let Some(w) = guard
-                .watches
-                .iter_mut()
-                .find(|w| w.watch_id == watch_id && w.state == ForgeWatchState::Watching)
-            else {
-                return false;
-            };
-            w.state = ForgeWatchState::Ended;
-            w.ended_reason = Some("cancelled".to_string());
-            w.updated_at = Utc::now();
-            w.next_poll_at = None;
-            w.pending_wake_messages.clear();
-            Some(w.conversation_id)
-        };
+        let conv_id = store::mutate_and_persist(
+            &self.db.conn,
+            &self.data_dir,
+            &self.write_gate,
+            &self.store,
+            |guard| {
+                let w = guard
+                    .watches
+                    .iter_mut()
+                    .find(|w| w.watch_id == watch_id && w.state == ForgeWatchState::Watching)?;
+                w.state = ForgeWatchState::Ended;
+                w.ended_reason = Some("cancelled".to_string());
+                w.updated_at = Utc::now();
+                w.next_poll_at = None;
+                w.pending_wake_messages.clear();
+                Some(w.conversation_id)
+            },
+        )
+        .await;
         if let Some(cid) = conv_id {
-            store::persist_if_dirty(&self.db.conn, &self.store).await;
             self.emit_changed(cid).await;
             true
         } else {
@@ -318,40 +324,38 @@ impl ForgeWatchAccess for ForgeWatchService {
                 );
             }
             if let Some(sha) = snap.head_sha.clone() {
-                if let Ok(Some((checks, etag))) =
-                    crate::forge::github::watch_head_checks_conditional(
-                        &auth,
-                        &owner_repo,
-                        &sha,
-                        None,
-                    )
-                    .await
+                if let Ok(res) = crate::forge::github::watch_head_checks_conditional(
+                    &auth,
+                    &owner_repo,
+                    &sha,
+                    None,
+                    None,
+                )
+                .await
                 {
-                    snap.etag_checks = etag;
-                    poll::apply_checks_to_snapshot(&mut snap, &checks);
-                    if snap.checks_phase == "checks_passed" && snap.total_checks > 0 {
-                        // Seed already-passed baseline to avoid immediate false-positive wake.
-                        snap.notified_head_checks_key = Some(format!("passed@{sha}"));
+                    if let Some(checks) = poll::combine_github_checks(&mut snap, res) {
+                        poll::apply_checks_to_snapshot(&mut snap, &checks);
+                        if snap.checks_phase == "checks_passed" && snap.total_checks > 0 {
+                            // Seed already-passed baseline to avoid immediate false-positive wake.
+                            snap.notified_head_checks_key = Some(format!("passed@{sha}"));
+                        }
                     }
                 }
             }
+            let empty_pages = crate::forge::github::WatchFeedbackPageState::default();
             for collection in ["issue_comments", "reviews", "line_comments"] {
-                if let Ok(Some((items, etag))) =
-                    crate::forge::github::watch_feedback_collection_conditional(
-                        &auth,
-                        &owner_repo,
-                        number,
-                        collection,
-                        None,
-                    )
-                    .await
+                if let Ok(res) = crate::forge::github::watch_feedback_collection_conditional(
+                    &auth,
+                    &owner_repo,
+                    number,
+                    collection,
+                    &empty_pages,
+                )
+                .await
                 {
-                    snap.feedback_digests.extend(poll::seed_feedback_digests(&items));
-                    match collection {
-                        "issue_comments" => snap.etag_issue_comments = etag,
-                        "reviews" => snap.etag_reviews = etag,
-                        _ => snap.etag_line_comments = etag,
-                    }
+                    snap.feedback_digests
+                        .extend(poll::seed_feedback_digests(&res.items));
+                    snap.set_feedback_page_state(collection, res.state);
                 }
             }
         } else {
@@ -399,86 +403,94 @@ impl ForgeWatchAccess for ForgeWatchService {
         let note = normalize_note(input.note);
         let now = Utc::now();
 
-        store::ensure_loaded(&self.db.conn, &self.store).await;
-        let summary = {
-            let mut guard = self.store.lock().await;
-            if let Some(existing) = guard.watches.iter_mut().find(|w| {
-                w.state == ForgeWatchState::Watching
-                    && w.matches_identity(
+        let summary = match store::mutate_and_persist(
+            &self.db.conn,
+            &self.data_dir,
+            &self.write_gate,
+            &self.store,
+            |guard| {
+                if let Some(existing) = guard.watches.iter_mut().find(|w| {
+                    w.state == ForgeWatchState::Watching
+                        && w.matches_identity(
+                            conversation_id,
+                            ForgeWatchKind::PullRequest,
+                            provider,
+                            &server_host,
+                            &owner_repo,
+                            number,
+                        )
+                }) {
+                    existing.include_bot_comments = include_bot_comments;
+                    existing.wait_for_checks = wait_for_checks;
+                    existing.wait_for_reviews = wait_for_reviews;
+                    if note.is_some() {
+                        existing.note = note;
+                    }
+                    existing.title = title.or_else(|| existing.title.clone());
+                    existing.url = Some(url);
+                    existing.pr_snapshot = Some(snap.clone());
+                    existing.updated_at = now;
+                    existing.last_checked_at = Some(now);
+                    existing.next_poll_at = Some(now + chrono::Duration::seconds(45));
+                    existing.last_error = None;
+                    existing.failures = 0;
+                    existing.not_found_streak = 0;
+                    existing.auth_error_notified = false;
+                    Ok(existing.to_summary())
+                } else {
+                    if guard.active_count_for(conversation_id) >= MAX_ACTIVE_WATCHES_PER_SESSION {
+                        return Err(WatchPullRequestOutcome::refused(
+                            "limit_exceeded",
+                            format!(
+                                "This session already has {MAX_ACTIVE_WATCHES_PER_SESSION} active watches. Unwatch one first."
+                            ),
+                        ));
+                    }
+                    let record = StoredForgeWatch {
+                        watch_id: new_watch_id(),
                         conversation_id,
-                        ForgeWatchKind::PullRequest,
+                        folder_id: conv.folder_id,
+                        kind: ForgeWatchKind::PullRequest,
                         provider,
-                        &server_host,
-                        &owner_repo,
-                        number,
-                    )
-            }) {
-                existing.include_bot_comments = include_bot_comments;
-                existing.wait_for_checks = wait_for_checks;
-                existing.wait_for_reviews = wait_for_reviews;
-                if note.is_some() {
-                    existing.note = note;
+                        server_host,
+                        api_base: auth.api_base,
+                        account_id: auth.account_id,
+                        account_username: auth.username,
+                        owner_repo: owner_repo.clone(),
+                        number_or_run_id: number,
+                        url: Some(url),
+                        title,
+                        include_bot_comments,
+                        wait_for_checks,
+                        wait_for_reviews,
+                        note,
+                        state: ForgeWatchState::Watching,
+                        ended_reason: None,
+                        created_at: now,
+                        updated_at: now,
+                        last_change_at: now,
+                        last_error: None,
+                        failures: 0,
+                        not_found_streak: 0,
+                        auth_error_notified: false,
+                        pr_snapshot: Some(snap.clone()),
+                        run_snapshot: None,
+                        pending_wake_messages: Vec::new(),
+                        next_poll_at: Some(now + chrono::Duration::seconds(45)),
+                        last_checked_at: Some(now),
+                    };
+                    let summary = record.to_summary();
+                    guard.watches.push(record);
+                    Ok(summary)
                 }
-                existing.title = title.or_else(|| existing.title.clone());
-                existing.url = Some(url);
-                existing.pr_snapshot = Some(snap.clone());
-                existing.updated_at = now;
-                existing.last_checked_at = Some(now);
-                existing.next_poll_at = Some(now + chrono::Duration::seconds(45));
-                existing.last_error = None;
-                existing.failures = 0;
-                existing.not_found_streak = 0;
-                existing.auth_error_notified = false;
-                existing.to_summary()
-            } else {
-                if guard.active_count_for(conversation_id) >= MAX_ACTIVE_WATCHES_PER_SESSION {
-                    return WatchPullRequestOutcome::refused(
-                        "limit_exceeded",
-                        format!(
-                            "This session already has {MAX_ACTIVE_WATCHES_PER_SESSION} active watches. Unwatch one first."
-                        ),
-                    );
-                }
-                let record = StoredForgeWatch {
-                    watch_id: new_watch_id(),
-                    conversation_id,
-                    folder_id: conv.folder_id,
-                    kind: ForgeWatchKind::PullRequest,
-                    provider,
-                    server_host,
-                    api_base: auth.api_base,
-                    account_id: auth.account_id,
-                    account_username: auth.username,
-                    owner_repo: owner_repo.clone(),
-                    number_or_run_id: number,
-                    url: Some(url),
-                    title,
-                    include_bot_comments,
-                    wait_for_checks,
-                    wait_for_reviews,
-                    note,
-                    state: ForgeWatchState::Watching,
-                    ended_reason: None,
-                    created_at: now,
-                    updated_at: now,
-                    last_change_at: now,
-                    last_error: None,
-                    failures: 0,
-                    not_found_streak: 0,
-                    auth_error_notified: false,
-                    pr_snapshot: Some(snap.clone()),
-                    run_snapshot: None,
-                    pending_wake_messages: Vec::new(),
-                    next_poll_at: Some(now + chrono::Duration::seconds(45)),
-                    last_checked_at: Some(now),
-                };
-                let summary = record.to_summary();
-                guard.watches.push(record);
-                summary
-            }
+            },
+        )
+        .await
+        {
+            Ok(summary) => summary,
+            Err(outcome) => return outcome,
         };
 
-        store::persist_if_dirty(&self.db.conn, &self.store).await;
         self.emit_changed(conversation_id).await;
 
         let checks_phrase = snap
@@ -617,83 +629,91 @@ impl ForgeWatchAccess for ForgeWatchService {
             etag: run.etag,
         };
 
-        store::ensure_loaded(&self.db.conn, &self.store).await;
-        let summary = {
-            let mut guard = self.store.lock().await;
-            if let Some(existing) = guard.watches.iter_mut().find(|w| {
-                w.state == ForgeWatchState::Watching
-                    && w.matches_identity(
+        let summary = match store::mutate_and_persist(
+            &self.db.conn,
+            &self.data_dir,
+            &self.write_gate,
+            &self.store,
+            |guard| {
+                if let Some(existing) = guard.watches.iter_mut().find(|w| {
+                    w.state == ForgeWatchState::Watching
+                        && w.matches_identity(
+                            conversation_id,
+                            ForgeWatchKind::WorkflowRun,
+                            provider,
+                            &server_host,
+                            &owner_repo,
+                            run_id,
+                        )
+                }) {
+                    if note.is_some() {
+                        existing.note = note;
+                    }
+                    existing.title = Some(run.name);
+                    existing.url = url;
+                    existing.run_snapshot = Some(snap);
+                    existing.updated_at = now;
+                    existing.last_checked_at = Some(now);
+                    existing.next_poll_at = Some(now + chrono::Duration::seconds(30));
+                    existing.last_error = None;
+                    existing.failures = 0;
+                    existing.not_found_streak = 0;
+                    existing.auth_error_notified = false;
+                    Ok(existing.to_summary())
+                } else {
+                    if guard.active_count_for(conversation_id) >= MAX_ACTIVE_WATCHES_PER_SESSION {
+                        return Err(WatchWorkflowRunOutcome::refused(
+                            "limit_exceeded",
+                            format!(
+                                "This session already has {MAX_ACTIVE_WATCHES_PER_SESSION} active watches. Unwatch one first."
+                            ),
+                        ));
+                    }
+                    let record = StoredForgeWatch {
+                        watch_id: new_watch_id(),
                         conversation_id,
-                        ForgeWatchKind::WorkflowRun,
+                        folder_id: conv.folder_id,
+                        kind: ForgeWatchKind::WorkflowRun,
                         provider,
-                        &server_host,
-                        &owner_repo,
-                        run_id,
-                    )
-            }) {
-                if note.is_some() {
-                    existing.note = note;
+                        server_host,
+                        api_base: auth.api_base,
+                        account_id: auth.account_id,
+                        account_username: auth.username,
+                        owner_repo: owner_repo.clone(),
+                        number_or_run_id: run_id,
+                        url,
+                        title: Some(run.name),
+                        include_bot_comments: false,
+                        wait_for_checks: false,
+                        wait_for_reviews: false,
+                        note,
+                        state: ForgeWatchState::Watching,
+                        ended_reason: None,
+                        created_at: now,
+                        updated_at: now,
+                        last_change_at: now,
+                        last_error: None,
+                        failures: 0,
+                        not_found_streak: 0,
+                        auth_error_notified: false,
+                        pr_snapshot: None,
+                        run_snapshot: Some(snap),
+                        pending_wake_messages: Vec::new(),
+                        next_poll_at: Some(now + chrono::Duration::seconds(30)),
+                        last_checked_at: Some(now),
+                    };
+                    let summary = record.to_summary();
+                    guard.watches.push(record);
+                    Ok(summary)
                 }
-                existing.title = Some(run.name);
-                existing.url = url;
-                existing.run_snapshot = Some(snap);
-                existing.updated_at = now;
-                existing.last_checked_at = Some(now);
-                existing.next_poll_at = Some(now + chrono::Duration::seconds(30));
-                existing.last_error = None;
-                existing.failures = 0;
-                existing.not_found_streak = 0;
-                existing.auth_error_notified = false;
-                existing.to_summary()
-            } else {
-                if guard.active_count_for(conversation_id) >= MAX_ACTIVE_WATCHES_PER_SESSION {
-                    return WatchWorkflowRunOutcome::refused(
-                        "limit_exceeded",
-                        format!(
-                            "This session already has {MAX_ACTIVE_WATCHES_PER_SESSION} active watches. Unwatch one first."
-                        ),
-                    );
-                }
-                let record = StoredForgeWatch {
-                    watch_id: new_watch_id(),
-                    conversation_id,
-                    folder_id: conv.folder_id,
-                    kind: ForgeWatchKind::WorkflowRun,
-                    provider,
-                    server_host,
-                    api_base: auth.api_base,
-                    account_id: auth.account_id,
-                    account_username: auth.username,
-                    owner_repo: owner_repo.clone(),
-                    number_or_run_id: run_id,
-                    url,
-                    title: Some(run.name),
-                    include_bot_comments: false,
-                    wait_for_checks: false,
-                    wait_for_reviews: false,
-                    note,
-                    state: ForgeWatchState::Watching,
-                    ended_reason: None,
-                    created_at: now,
-                    updated_at: now,
-                    last_change_at: now,
-                    last_error: None,
-                    failures: 0,
-                    not_found_streak: 0,
-                    auth_error_notified: false,
-                    pr_snapshot: None,
-                    run_snapshot: Some(snap),
-                    pending_wake_messages: Vec::new(),
-                    next_poll_at: Some(now + chrono::Duration::seconds(30)),
-                    last_checked_at: Some(now),
-                };
-                let summary = record.to_summary();
-                guard.watches.push(record);
-                summary
-            }
+            },
+        )
+        .await
+        {
+            Ok(summary) => summary,
+            Err(outcome) => return outcome,
         };
 
-        store::persist_if_dirty(&self.db.conn, &self.store).await;
         self.emit_changed(conversation_id).await;
 
         WatchWorkflowRunOutcome::watching(summary, Some(snap_summary), None)
@@ -733,46 +753,51 @@ impl ForgeWatchAccess for ForgeWatchService {
             .number_or_run_id
             .or_else(|| parsed_url.as_ref().map(|p| p.number));
 
-        store::ensure_loaded(&self.db.conn, &self.store).await;
         let now = Utc::now();
-        let (removed_ids, remaining) = {
-            let mut guard = self.store.lock().await;
-            let mut removed = Vec::new();
-            for w in guard.watches.iter_mut() {
-                if w.conversation_id != conversation_id || w.state != ForgeWatchState::Watching {
-                    continue;
+        let (removed_ids, remaining) = store::mutate_and_persist(
+            &self.db.conn,
+            &self.data_dir,
+            &self.write_gate,
+            &self.store,
+            |guard| {
+                let mut removed = Vec::new();
+                for w in guard.watches.iter_mut() {
+                    if w.conversation_id != conversation_id || w.state != ForgeWatchState::Watching
+                    {
+                        continue;
+                    }
+                    let matches = if let Some(ref wid) = input.watch_id {
+                        w.watch_id == *wid
+                    } else if input.all {
+                        input.kind.is_none_or(|k| w.kind == k)
+                    } else if let Some(num) = target_num {
+                        let kind_ok = input.kind.is_none_or(|k| w.kind == k);
+                        let repo_ok = target_repo
+                            .as_deref()
+                            .is_none_or(|r| w.owner_repo.eq_ignore_ascii_case(r));
+                        let host_ok = target_host
+                            .as_deref()
+                            .is_none_or(|h| w.server_host.eq_ignore_ascii_case(h));
+                        kind_ok && repo_ok && host_ok && w.number_or_run_id == num
+                    } else {
+                        false
+                    };
+                    if matches {
+                        w.state = ForgeWatchState::Ended;
+                        w.ended_reason = Some("unwatched".to_string());
+                        w.updated_at = now;
+                        w.next_poll_at = None;
+                        w.pending_wake_messages.clear();
+                        removed.push(w.watch_id.clone());
+                    }
                 }
-                let matches = if let Some(ref wid) = input.watch_id {
-                    w.watch_id == *wid
-                } else if input.all {
-                    input.kind.is_none_or(|k| w.kind == k)
-                } else if let Some(num) = target_num {
-                    let kind_ok = input.kind.is_none_or(|k| w.kind == k);
-                    let repo_ok = target_repo
-                        .as_deref()
-                        .is_none_or(|r| w.owner_repo.eq_ignore_ascii_case(r));
-                    let host_ok = target_host
-                        .as_deref()
-                        .is_none_or(|h| w.server_host.eq_ignore_ascii_case(h));
-                    kind_ok && repo_ok && host_ok && w.number_or_run_id == num
-                } else {
-                    false
-                };
-                if matches {
-                    w.state = ForgeWatchState::Ended;
-                    w.ended_reason = Some("unwatched".to_string());
-                    w.updated_at = now;
-                    w.next_poll_at = None;
-                    w.pending_wake_messages.clear();
-                    removed.push(w.watch_id.clone());
-                }
-            }
-            let remaining = guard.active_summaries_for(conversation_id);
-            (removed, remaining)
-        };
+                let remaining = guard.active_summaries_for(conversation_id);
+                (removed, remaining)
+            },
+        )
+        .await;
 
         if !removed_ids.is_empty() {
-            store::persist_if_dirty(&self.db.conn, &self.store).await;
             self.emit_changed(conversation_id).await;
         }
         UnwatchForgeOutcome::ok(removed_ids, remaining, None)

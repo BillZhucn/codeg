@@ -12,8 +12,10 @@ use tokio::time::MissedTickBehavior;
 
 use crate::acp::forge_watch::{ForgeWatchKind, ForgeWatchState, FORGE_WATCH_WAKE_HEADER_PREFIX};
 use crate::forge::feedback::{FeedbackItem, FeedbackKind, ReviewVerdict};
-use crate::forge::github::ForgeWorkflowRunDetail;
-use crate::forge::{DeliveryTarget, ForgeCheckList, ForgeCheckState, ForgeError, ForgeProvider};
+use crate::forge::github::{ForgeWorkflowRunDetail, WatchHeadChecksResult};
+use crate::forge::{
+    DeliveryTarget, ForgeCheck, ForgeCheckList, ForgeCheckState, ForgeError, ForgeProvider,
+};
 
 use super::store::{digest_feedback_item, PrWatchSnapshot, StoredForgeWatch, WorkflowRunWatchSnapshot};
 use super::wake::{self, WakeOutcome};
@@ -80,7 +82,10 @@ pub fn acquire_watch_lock(data_dir: &Path) -> Option<std::fs::File> {
 
 /// Long-running poller driver spawned once per lock-owning process.
 pub async fn run_poller(service: Arc<ForgeWatchService>, _lock_guard: std::fs::File) {
-    super::store::ensure_loaded(&service.db.conn, &service.store).await;
+    let changed = super::store::refresh_from_db(&service.db.conn, &service.store).await;
+    for cid in changed {
+        service.emit_changed(cid).await;
+    }
     let mut tick = tokio::time::interval(StdDuration::from_secs(TICK_INTERVAL_SECS));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -94,6 +99,13 @@ pub async fn run_poller(service: Arc<ForgeWatchService>, _lock_guard: std::fs::F
 }
 
 async fn poller_tick(service: &ForgeWatchService) {
+    // 0. Pick up watches registered, updated, or cancelled by another process
+    // sharing this data directory (single indexed read, zero disk write).
+    let ext_changed = super::store::refresh_from_db(&service.db.conn, &service.store).await;
+    for cid in ext_changed {
+        service.emit_changed(cid).await;
+    }
+
     let now = Utc::now();
 
     // 1. Retry delivering any queued wake messages first.
@@ -119,34 +131,46 @@ async fn poller_tick(service: &ForgeWatchService) {
         .await;
         match outcome {
             WakeOutcome::Delivered => {
-                let mut guard = service.store.lock().await;
-                if let Some(w) = guard.watches.iter_mut().find(|w| w.watch_id == watch_id) {
-                    let sent = messages.len().min(w.pending_wake_messages.len());
-                    w.pending_wake_messages.drain(..sent);
-                    w.updated_at = Utc::now();
-                }
-                drop(guard);
-                super::store::persist_if_dirty(&service.db.conn, &service.store).await;
+                super::store::mutate_and_persist(
+                    &service.db.conn,
+                    &service.data_dir,
+                    &service.write_gate,
+                    &service.store,
+                    |guard| {
+                        if let Some(w) = guard.watches.iter_mut().find(|w| w.watch_id == watch_id) {
+                            let sent = messages.len().min(w.pending_wake_messages.len());
+                            w.pending_wake_messages.drain(..sent);
+                            w.updated_at = Utc::now();
+                        }
+                    },
+                )
+                .await;
             }
             WakeOutcome::ConversationDeleted => {
-                let mut ended_ids = false;
-                {
-                    let mut guard = service.store.lock().await;
-                    for w in guard
-                        .watches
-                        .iter_mut()
-                        .filter(|w| w.conversation_id == conversation_id)
-                    {
-                        if w.state == ForgeWatchState::Watching {
-                            w.state = ForgeWatchState::Ended;
-                            w.ended_reason = Some("conversation_deleted".to_string());
-                            ended_ids = true;
+                let ended_ids = super::store::mutate_and_persist(
+                    &service.db.conn,
+                    &service.data_dir,
+                    &service.write_gate,
+                    &service.store,
+                    |guard| {
+                        let mut ended = false;
+                        for w in guard
+                            .watches
+                            .iter_mut()
+                            .filter(|w| w.conversation_id == conversation_id)
+                        {
+                            if w.state == ForgeWatchState::Watching {
+                                w.state = ForgeWatchState::Ended;
+                                w.ended_reason = Some("conversation_deleted".to_string());
+                                ended = true;
+                            }
+                            w.pending_wake_messages.clear();
+                            w.updated_at = Utc::now();
                         }
-                        w.pending_wake_messages.clear();
-                        w.updated_at = Utc::now();
-                    }
-                }
-                super::store::persist_if_dirty(&service.db.conn, &service.store).await;
+                        ended
+                    },
+                )
+                .await;
                 if ended_ids {
                     service.emit_changed(conversation_id).await;
                 }
@@ -262,7 +286,26 @@ async fn poll_workflow_run(
                 }
             }
             if cleared_error {
-                super::store::persist_if_dirty(&service.db.conn, &service.store).await;
+                super::store::mutate_and_persist(
+                    &service.db.conn,
+                    &service.data_dir,
+                    &service.write_gate,
+                    &service.store,
+                    |guard| {
+                        if let Some(w) = guard
+                            .watches
+                            .iter_mut()
+                            .find(|w| w.watch_id == watch.watch_id)
+                        {
+                            if w.state == ForgeWatchState::Watching {
+                                w.last_error = None;
+                                w.failures = 0;
+                                w.not_found_streak = 0;
+                            }
+                        }
+                    },
+                )
+                .await;
                 service.emit_changed(watch.conversation_id).await;
             }
             return;
@@ -284,13 +327,23 @@ async fn poll_workflow_run(
     };
 
     let diff = diff_workflow_run(&prev, &run, watch.note.as_deref(), &watch.target_label());
-    let mut changed_ui = false;
-    {
-        let mut guard = service.store.lock().await;
-        if let Some(w) = guard.watches.iter_mut().find(|w| w.watch_id == watch.watch_id) {
+    let (changed_ui, should_wake) = super::store::mutate_and_persist(
+        &service.db.conn,
+        &service.data_dir,
+        &service.write_gate,
+        &service.store,
+        |guard| {
+            let Some(w) = guard
+                .watches
+                .iter_mut()
+                .find(|w| w.watch_id == watch.watch_id)
+            else {
+                return (false, false);
+            };
             if w.state != ForgeWatchState::Watching {
-                return;
+                return (false, false);
             }
+            let mut changed_ui = false;
             w.last_checked_at = Some(now);
             w.failures = 0;
             w.not_found_streak = 0;
@@ -326,13 +379,14 @@ async fn poll_workflow_run(
             } else {
                 w.next_poll_at = Some(now + Duration::seconds(RUN_POLL_SECS));
             }
-        }
-    }
-    super::store::persist_if_dirty(&service.db.conn, &service.store).await;
+            (changed_ui, diff.completed)
+        },
+    )
+    .await;
     if changed_ui {
         service.emit_changed(watch.conversation_id).await;
     }
-    if diff.completed {
+    if should_wake {
         try_flush_wake_now(service, &watch.watch_id).await;
     }
 }
@@ -349,6 +403,7 @@ async fn poll_pull_request(
     let mut url_update: Option<String> = None;
     let mut checks_list_for_diff: Option<ForgeCheckList> = None;
     let mut feedback_items_for_diff: Vec<FeedbackItem> = Vec::new();
+    let mut feedback_was_modified = false;
     let mut pr_was_modified = false;
 
     if watch.provider == ForgeProvider::GitHub {
@@ -375,17 +430,22 @@ async fn poll_pull_request(
                 let head_changed = next.head_sha != payload.head_sha;
                 next.head_sha = payload.head_sha;
                 if head_changed {
-                    // Reset commit-scoped check ETag/notification on new push.
+                    // Reset commit-scoped check ETags/caches/notification on new push.
                     next.etag_checks = None;
+                    next.etag_status = None;
+                    next.cached_check_runs.clear();
+                    next.cached_check_runs_partial = false;
+                    next.cached_statuses.clear();
+                    next.cached_statuses_partial = false;
                     next.notified_head_checks_key = None;
                     next.failed_check_keys.clear();
                     prev.etag_checks = None;
+                    prev.etag_status = None;
                 }
             }
             Ok(Ok(None)) => {
-                // PR body/head unchanged; still check checks if pending or no
-                // terminal state yet, using conditional ETag so unchanged checks
-                // cost zero primary rate-limit quota.
+                // PR body/head unchanged; still check checks and statuses
+                // independently using conditional ETags.
             }
             Ok(Err(e)) => {
                 handle_poll_error(service, &watch, e, now).await;
@@ -405,21 +465,21 @@ async fn poll_pull_request(
 
         let is_open = next.pr_state == "open";
         if is_open && watch.wait_for_checks {
-            if let Some(sha) = next.head_sha.as_deref() {
+            if let Some(sha) = next.head_sha.clone() {
                 match tokio::time::timeout(
                     StdDuration::from_secs(READ_TIMEOUT_SECS),
                     crate::forge::github::watch_head_checks_conditional(
                         auth,
                         &watch.owner_repo,
-                        sha,
+                        &sha,
                         prev.etag_checks.as_deref(),
+                        prev.etag_status.as_deref(),
                     ),
                 )
                 .await
                 {
-                    Ok(Ok(Some((checks, next_etag)))) => {
-                        next.etag_checks = next_etag;
-                        checks_list_for_diff = Some(checks);
+                    Ok(Ok(res)) => {
+                        checks_list_for_diff = combine_github_checks(&mut next, res);
                     }
                     Ok(Err(
                         err @ (ForgeError::RateLimited { .. }
@@ -429,18 +489,14 @@ async fn poll_pull_request(
                         handle_poll_error(service, &watch, err, now).await;
                         return;
                     }
-                    Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {}
+                    Ok(Err(_)) | Err(_) => {}
                 }
             }
         }
 
         if is_open && watch.wait_for_reviews {
             for collection in ["issue_comments", "reviews", "line_comments"] {
-                let prev_etag = match collection {
-                    "issue_comments" => prev.etag_issue_comments.as_deref(),
-                    "reviews" => prev.etag_reviews.as_deref(),
-                    _ => prev.etag_line_comments.as_deref(),
-                };
+                let prev_pages = prev.feedback_page_state(collection);
                 match tokio::time::timeout(
                     StdDuration::from_secs(READ_TIMEOUT_SECS),
                     crate::forge::github::watch_feedback_collection_conditional(
@@ -448,18 +504,17 @@ async fn poll_pull_request(
                         &watch.owner_repo,
                         watch.number_or_run_id,
                         collection,
-                        prev_etag,
+                        &prev_pages,
                     ),
                 )
                 .await
                 {
-                    Ok(Ok(Some((items, next_etag)))) => {
-                        match collection {
-                            "issue_comments" => next.etag_issue_comments = next_etag,
-                            "reviews" => next.etag_reviews = next_etag,
-                            _ => next.etag_line_comments = next_etag,
+                    Ok(Ok(res)) => {
+                        if res.modified {
+                            feedback_was_modified = true;
                         }
-                        feedback_items_for_diff.extend(items);
+                        next.set_feedback_page_state(collection, res.state);
+                        feedback_items_for_diff.extend(res.items);
                     }
                     Ok(Err(
                         err @ (ForgeError::RateLimited { .. }
@@ -469,7 +524,7 @@ async fn poll_pull_request(
                         handle_poll_error(service, &watch, err, now).await;
                         return;
                     }
-                    Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {}
+                    Ok(Err(_)) | Err(_) => {}
                 }
             }
         }
@@ -530,6 +585,9 @@ async fn poll_pull_request(
             )
             .await
             {
+                if !fb.items.is_empty() {
+                    feedback_was_modified = true;
+                }
                 feedback_items_for_diff = fb.items;
             }
         }
@@ -541,10 +599,7 @@ async fn poll_pull_request(
 
     // Fast zero-write path when nothing changed across all conditional GETs
     // (persist + emit only if clearing a stale displayed error).
-    if !pr_was_modified
-        && checks_list_for_diff.is_none()
-        && feedback_items_for_diff.is_empty()
-    {
+    if !pr_was_modified && checks_list_for_diff.is_none() && !feedback_was_modified {
         let delay = pr_poll_interval(&next, watch.last_change_at, now);
         let mut cleared_error = false;
         {
@@ -560,7 +615,26 @@ async fn poll_pull_request(
             }
         }
         if cleared_error {
-            super::store::persist_if_dirty(&service.db.conn, &service.store).await;
+            super::store::mutate_and_persist(
+                &service.db.conn,
+                &service.data_dir,
+                &service.write_gate,
+                &service.store,
+                |guard| {
+                    if let Some(w) = guard
+                        .watches
+                        .iter_mut()
+                        .find(|w| w.watch_id == watch.watch_id)
+                    {
+                        if w.state == ForgeWatchState::Watching {
+                            w.last_error = None;
+                            w.failures = 0;
+                            w.not_found_streak = 0;
+                        }
+                    }
+                },
+            )
+            .await;
             service.emit_changed(watch.conversation_id).await;
         }
         return;
@@ -580,13 +654,24 @@ async fn poll_pull_request(
         },
     );
 
-    let mut changed_ui = false;
-    {
-        let mut guard = service.store.lock().await;
-        if let Some(w) = guard.watches.iter_mut().find(|w| w.watch_id == watch.watch_id) {
+    let has_wake = diff.wake_message.is_some();
+    let (changed_ui, should_wake) = super::store::mutate_and_persist(
+        &service.db.conn,
+        &service.data_dir,
+        &service.write_gate,
+        &service.store,
+        |guard| {
+            let Some(w) = guard
+                .watches
+                .iter_mut()
+                .find(|w| w.watch_id == watch.watch_id)
+            else {
+                return (false, false);
+            };
             if w.state != ForgeWatchState::Watching {
-                return;
+                return (false, false);
             }
+            let mut changed_ui = false;
             w.last_checked_at = Some(now);
             w.failures = 0;
             w.not_found_streak = 0;
@@ -605,7 +690,9 @@ async fn poll_pull_request(
                 }
             }
             let meaningful_change = diff.wake_message.is_some()
-                || w.pr_snapshot.as_ref().map(|s| (&s.head_sha, &s.checks_phase, &s.pr_state))
+                || w.pr_snapshot
+                    .as_ref()
+                    .map(|s| (&s.head_sha, &s.checks_phase, &s.pr_state))
                     != Some((
                         &diff.next_snapshot.head_sha,
                         &diff.next_snapshot.checks_phase,
@@ -630,13 +717,14 @@ async fn poll_pull_request(
             if let Some(msg) = diff.wake_message.clone() {
                 w.enqueue_wake(msg);
             }
-        }
-    }
-    super::store::persist_if_dirty(&service.db.conn, &service.store).await;
+            (changed_ui, has_wake)
+        },
+    )
+    .await;
     if changed_ui {
         service.emit_changed(watch.conversation_id).await;
     }
-    if diff.wake_message.is_some() {
+    if should_wake {
         try_flush_wake_now(service, &watch.watch_id).await;
     }
 }
@@ -647,73 +735,86 @@ async fn handle_poll_error(
     err: ForgeError,
     now: DateTime<Utc>,
 ) {
-    let mut wake_now = false;
-    let mut changed_ui = false;
-    {
-        let mut guard = service.store.lock().await;
-        let mut cooldown_until: Option<DateTime<Utc>> = None;
-        if let Some(w) = guard.watches.iter_mut().find(|w| w.watch_id == watch.watch_id) {
-            w.last_checked_at = Some(now);
-            w.failures = w.failures.saturating_add(1);
-            match &err {
-                ForgeError::RateLimited { retry_after } => {
-                    let secs = retry_after
-                        .unwrap_or_else(|| (60u64 << w.failures.min(6)).min(3600))
-                        .clamp(60, 3600) as i64;
-                    let until = now + Duration::seconds(secs);
-                    cooldown_until = Some(until);
-                    w.next_poll_at = Some(until);
-                    w.last_error = Some(format!("rate limited until {}", until.to_rfc3339()));
-                    changed_ui = true;
+    let (changed_ui, wake_now) = super::store::mutate_and_persist(
+        &service.db.conn,
+        &service.data_dir,
+        &service.write_gate,
+        &service.store,
+        |guard| {
+            let mut changed_ui = false;
+            let mut wake_now = false;
+            let mut cooldown_until: Option<DateTime<Utc>> = None;
+            if let Some(w) = guard
+                .watches
+                .iter_mut()
+                .find(|w| w.watch_id == watch.watch_id)
+            {
+                if w.state != ForgeWatchState::Watching {
+                    return (false, false);
                 }
-                ForgeError::NotFound => {
-                    w.not_found_streak = w.not_found_streak.saturating_add(1);
-                    w.last_error = Some("resource not found".to_string());
-                    changed_ui = true;
-                    if w.not_found_streak >= NOT_FOUND_LIMIT {
-                        w.state = ForgeWatchState::Ended;
-                        w.ended_reason = Some("not_found".to_string());
-                        w.updated_at = now;
-                        w.next_poll_at = None;
-                        w.enqueue_wake(format!(
-                            "{FORGE_WATCH_WAKE_HEADER_PREFIX} · {}]\nStopped watching after {} consecutive 404 responses (PR or run no longer accessible).{}",
-                            w.target_label(),
-                            NOT_FOUND_LIMIT,
-                            format_note_suffix(w.note.as_deref())
-                        ));
-                        wake_now = true;
-                    } else {
-                        w.next_poll_at = Some(now + Duration::seconds(60));
+                w.last_checked_at = Some(now);
+                w.failures = w.failures.saturating_add(1);
+                match &err {
+                    ForgeError::RateLimited { retry_after } => {
+                        let secs = retry_after
+                            .unwrap_or_else(|| (60u64 << w.failures.min(6)).min(3600))
+                            .clamp(60, 3600) as i64;
+                        let until = now + Duration::seconds(secs);
+                        cooldown_until = Some(until);
+                        w.next_poll_at = Some(until);
+                        w.last_error = Some(format!("rate limited until {}", until.to_rfc3339()));
+                        changed_ui = true;
                     }
-                }
-                ForgeError::Auth(_) | ForgeError::NoAccount { .. } => {
-                    w.last_error = Some(err.to_string());
-                    w.next_poll_at = Some(now + Duration::seconds(AUTH_BACKOFF_SECS));
-                    changed_ui = true;
-                    if !w.auth_error_notified {
-                        w.auth_error_notified = true;
-                        w.enqueue_wake(format!(
-                            "{FORGE_WATCH_WAKE_HEADER_PREFIX} · {}]\nAuthentication error while polling ({err}). Check Settings → Version Control to verify the account token for {}. Backing off for 30 minutes.{}",
-                            w.target_label(),
-                            w.server_host,
-                            format_note_suffix(w.note.as_deref())
-                        ));
-                        wake_now = true;
+                    ForgeError::NotFound => {
+                        w.not_found_streak = w.not_found_streak.saturating_add(1);
+                        w.last_error = Some("resource not found".to_string());
+                        changed_ui = true;
+                        if w.not_found_streak >= NOT_FOUND_LIMIT {
+                            w.state = ForgeWatchState::Ended;
+                            w.ended_reason = Some("not_found".to_string());
+                            w.updated_at = now;
+                            w.next_poll_at = None;
+                            w.enqueue_wake(format!(
+                                "{FORGE_WATCH_WAKE_HEADER_PREFIX} · {}]\nStopped watching after {} consecutive 404 responses (PR or run no longer accessible).{}",
+                                w.target_label(),
+                                NOT_FOUND_LIMIT,
+                                format_note_suffix(w.note.as_deref())
+                            ));
+                            wake_now = true;
+                        } else {
+                            w.next_poll_at = Some(now + Duration::seconds(60));
+                        }
                     }
-                }
-                _ => {
-                    let secs = (60u64 << w.failures.saturating_sub(1).min(5)).min(1800) as i64;
-                    w.last_error = Some(err.to_string());
-                    w.next_poll_at = Some(now + Duration::seconds(secs));
-                    changed_ui = true;
+                    ForgeError::Auth(_) | ForgeError::NoAccount { .. } => {
+                        w.last_error = Some(err.to_string());
+                        w.next_poll_at = Some(now + Duration::seconds(AUTH_BACKOFF_SECS));
+                        changed_ui = true;
+                        if !w.auth_error_notified {
+                            w.auth_error_notified = true;
+                            w.enqueue_wake(format!(
+                                "{FORGE_WATCH_WAKE_HEADER_PREFIX} · {}]\nAuthentication error while polling ({err}). Check Settings → Version Control to verify the account token for {}. Backing off for 30 minutes.{}",
+                                w.target_label(),
+                                w.server_host,
+                                format_note_suffix(w.note.as_deref())
+                            ));
+                            wake_now = true;
+                        }
+                    }
+                    _ => {
+                        let secs = (60u64 << w.failures.saturating_sub(1).min(5)).min(1800) as i64;
+                        w.last_error = Some(err.to_string());
+                        w.next_poll_at = Some(now + Duration::seconds(secs));
+                        changed_ui = true;
+                    }
                 }
             }
-        }
-        if let Some(until) = cooldown_until {
-            guard.account_cooldowns.insert(watch.account_key(), until);
-        }
-    }
-    super::store::persist_if_dirty(&service.db.conn, &service.store).await;
+            if let Some(until) = cooldown_until {
+                guard.account_cooldowns.insert(watch.account_key(), until);
+            }
+            (changed_ui, wake_now)
+        },
+    )
+    .await;
     if changed_ui {
         service.emit_changed(watch.conversation_id).await;
     }
@@ -729,21 +830,30 @@ async fn finalize_and_wake(
     wake_msg: Option<String>,
     now: DateTime<Utc>,
 ) {
-    let conv_id = {
-        let mut guard = service.store.lock().await;
-        let Some(w) = guard.watches.iter_mut().find(|w| w.watch_id == watch_id) else {
-            return;
-        };
-        w.state = ForgeWatchState::Ended;
-        w.ended_reason = Some(reason.to_string());
-        w.updated_at = now;
-        w.next_poll_at = None;
-        if let Some(msg) = wake_msg.clone() {
-            w.enqueue_wake(msg);
-        }
-        w.conversation_id
+    let conv_id = super::store::mutate_and_persist(
+        &service.db.conn,
+        &service.data_dir,
+        &service.write_gate,
+        &service.store,
+        |guard| {
+            let w = guard.watches.iter_mut().find(|w| w.watch_id == watch_id)?;
+            if w.state != ForgeWatchState::Watching {
+                return None;
+            }
+            w.state = ForgeWatchState::Ended;
+            w.ended_reason = Some(reason.to_string());
+            w.updated_at = now;
+            w.next_poll_at = None;
+            if let Some(msg) = wake_msg.clone() {
+                w.enqueue_wake(msg);
+            }
+            Some(w.conversation_id)
+        },
+    )
+    .await;
+    let Some(conv_id) = conv_id else {
+        return;
     };
-    super::store::persist_if_dirty(&service.db.conn, &service.store).await;
     service.emit_changed(conv_id).await;
     if wake_msg.is_some() {
         try_flush_wake_now(service, watch_id).await;
@@ -773,34 +883,85 @@ async fn try_flush_wake_now(service: &ForgeWatchService, watch_id: &str) {
     .await
     {
         WakeOutcome::Delivered => {
-            let mut guard = service.store.lock().await;
-            if let Some(w) = guard.watches.iter_mut().find(|w| w.watch_id == watch_id) {
-                let sent = messages.len().min(w.pending_wake_messages.len());
-                w.pending_wake_messages.drain(..sent);
-                w.updated_at = Utc::now();
-            }
-            drop(guard);
-            super::store::persist_if_dirty(&service.db.conn, &service.store).await;
+            super::store::mutate_and_persist(
+                &service.db.conn,
+                &service.data_dir,
+                &service.write_gate,
+                &service.store,
+                |guard| {
+                    if let Some(w) = guard.watches.iter_mut().find(|w| w.watch_id == watch_id) {
+                        let sent = messages.len().min(w.pending_wake_messages.len());
+                        w.pending_wake_messages.drain(..sent);
+                        w.updated_at = Utc::now();
+                    }
+                },
+            )
+            .await;
         }
         WakeOutcome::ConversationDeleted => {
-            let mut guard = service.store.lock().await;
-            for w in guard
-                .watches
-                .iter_mut()
-                .filter(|w| w.conversation_id == conv_id)
-            {
-                if w.state == ForgeWatchState::Watching {
-                    w.state = ForgeWatchState::Ended;
-                    w.ended_reason = Some("conversation_deleted".to_string());
-                }
-                w.pending_wake_messages.clear();
-            }
-            drop(guard);
-            super::store::persist_if_dirty(&service.db.conn, &service.store).await;
+            super::store::mutate_and_persist(
+                &service.db.conn,
+                &service.data_dir,
+                &service.write_gate,
+                &service.store,
+                |guard| {
+                    for w in guard
+                        .watches
+                        .iter_mut()
+                        .filter(|w| w.conversation_id == conv_id)
+                    {
+                        if w.state == ForgeWatchState::Watching {
+                            w.state = ForgeWatchState::Ended;
+                            w.ended_reason = Some("conversation_deleted".to_string());
+                        }
+                        w.pending_wake_messages.clear();
+                    }
+                },
+            )
+            .await;
             service.emit_changed(conv_id).await;
         }
         WakeOutcome::Deferred => {}
     }
+}
+
+/// Merge independent `/check-runs` and `/status` conditional fetch results into
+/// `snap`. Returns `None` when both endpoints returned `304 Not Modified`.
+pub fn combine_github_checks(
+    snap: &mut PrWatchSnapshot,
+    res: WatchHeadChecksResult,
+) -> Option<ForgeCheckList> {
+    if !res.available {
+        return Some(ForgeCheckList::unavailable());
+    }
+    let mut updated = false;
+    if let Some((checks, partial, etag)) = res.check_runs {
+        snap.cached_check_runs = checks;
+        snap.cached_check_runs_partial = partial;
+        snap.etag_checks = etag;
+        updated = true;
+    }
+    if let Some((statuses, partial, etag)) = res.statuses {
+        snap.cached_statuses = statuses;
+        snap.cached_statuses_partial = partial;
+        snap.etag_status = etag;
+        updated = true;
+    }
+    if !updated {
+        return None;
+    }
+    let mut combined: Vec<ForgeCheck> = snap.cached_check_runs.clone();
+    for status in &snap.cached_statuses {
+        if !combined.iter().any(|c| c.name == status.name) {
+            combined.push(status.clone());
+        }
+    }
+    let partial = snap.cached_check_runs_partial || snap.cached_statuses_partial;
+    Some(if partial {
+        ForgeCheckList::partial(combined)
+    } else {
+        ForgeCheckList::available(combined)
+    })
 }
 
 fn pr_poll_interval(
@@ -1412,5 +1573,92 @@ mod tests {
         assert!(msg.contains("Rust checks (Linux)"));
         assert!(msg.contains("cargo clippy"));
         assert!(msg.contains("Reminder note: merge if green"));
+    }
+
+    #[test]
+    fn combine_github_checks_updates_statuses_independently_of_check_runs_304() {
+        let mut snap = PrWatchSnapshot {
+            pr_state: "open".into(),
+            head_sha: Some("abcdef123456".into()),
+            ..Default::default()
+        };
+        let initial = combine_github_checks(
+            &mut snap,
+            WatchHeadChecksResult {
+                available: true,
+                check_runs: Some((
+                    vec![ForgeCheck {
+                        id: "run-1".into(),
+                        name: "build".into(),
+                        state: ForgeCheckState::Success,
+                        summary: None,
+                        url: None,
+                        allow_failure: false,
+                    }],
+                    false,
+                    Some("\"cr-1\"".into()),
+                )),
+                statuses: Some((
+                    vec![ForgeCheck {
+                        id: "status-1".into(),
+                        name: "ci/external".into(),
+                        state: ForgeCheckState::Running,
+                        summary: None,
+                        url: None,
+                        allow_failure: false,
+                    }],
+                    false,
+                    Some("\"st-1\"".into()),
+                )),
+            },
+        )
+        .expect("initial checks should be available");
+        apply_checks_to_snapshot(&mut snap, &initial);
+        assert_eq!(snap.checks_phase, "waiting_checks");
+
+        // Both endpoints 304 -> None (zero-write fast path).
+        assert!(combine_github_checks(
+            &mut snap,
+            WatchHeadChecksResult {
+                available: true,
+                check_runs: None,
+                statuses: None,
+            },
+        )
+        .is_none());
+
+        // /check-runs 304, /status transitions to failure -> wakes cleanly.
+        let updated = combine_github_checks(
+            &mut snap,
+            WatchHeadChecksResult {
+                available: true,
+                check_runs: None,
+                statuses: Some((
+                    vec![ForgeCheck {
+                        id: "status-2".into(),
+                        name: "ci/external".into(),
+                        state: ForgeCheckState::Failure,
+                        summary: Some("failed".into()),
+                        url: None,
+                        allow_failure: false,
+                    }],
+                    false,
+                    Some("\"st-2\"".into()),
+                )),
+            },
+        )
+        .expect("status-only update should produce combined list");
+        let mut next = snap.clone();
+        apply_checks_to_snapshot(&mut next, &updated);
+        assert_eq!(next.total_checks, 2);
+        assert_eq!(next.passed_checks, 1);
+        assert_eq!(next.failed_checks, 1);
+        assert_eq!(next.etag_checks.as_deref(), Some("\"cr-1\""));
+        assert_eq!(next.etag_status.as_deref(), Some("\"st-2\""));
+        let diff = diff_pr_snapshot(&snap, next, &[], opts());
+        assert!(diff
+            .wake_message
+            .expect("status failure should wake")
+            .contains("ci/external"));
     }
 }

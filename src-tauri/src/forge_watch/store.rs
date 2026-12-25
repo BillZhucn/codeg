@@ -5,7 +5,8 @@
 //! migration-order conflicts). Unchanged polls (e.g. HTTP `304 Not Modified`)
 //! skip SQLite writes completely via serialized-payload comparison.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -17,7 +18,8 @@ use tokio::sync::Mutex;
 use crate::acp::forge_watch::{ForgeWatchKind, ForgeWatchState, ForgeWatchSummary};
 use crate::db::service::app_metadata_service;
 use crate::forge::feedback::FeedbackItem;
-use crate::forge::ForgeProvider;
+use crate::forge::github::WatchFeedbackPageState;
+use crate::forge::{ForgeCheck, ForgeProvider};
 
 pub const KEY_FORGE_WATCHES: &str = "forge_watch.watches.v1";
 
@@ -61,14 +63,57 @@ pub struct PrWatchSnapshot {
     #[serde(default)]
     pub etag_checks: Option<String>,
     #[serde(default)]
-    pub etag_issue_comments: Option<String>,
+    pub etag_status: Option<String>,
     #[serde(default)]
-    pub etag_reviews: Option<String>,
+    pub cached_check_runs: Vec<ForgeCheck>,
     #[serde(default)]
-    pub etag_line_comments: Option<String>,
+    pub cached_check_runs_partial: bool,
+    #[serde(default)]
+    pub cached_statuses: Vec<ForgeCheck>,
+    #[serde(default)]
+    pub cached_statuses_partial: bool,
+    #[serde(default)]
+    pub feedback_page_etags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub feedback_full_pages: BTreeSet<String>,
 }
 
 impl PrWatchSnapshot {
+    pub fn feedback_page_state(&self, collection: &str) -> WatchFeedbackPageState {
+        let prefix = format!("{collection}:p");
+        let mut state = WatchFeedbackPageState::default();
+        for (k, v) in &self.feedback_page_etags {
+            if let Some(rest) = k.strip_prefix(&prefix) {
+                if let Ok(page) = rest.parse::<u32>() {
+                    state.etags.insert(page, v.clone());
+                }
+            }
+        }
+        for k in &self.feedback_full_pages {
+            if let Some(rest) = k.strip_prefix(&prefix) {
+                if let Ok(page) = rest.parse::<u32>() {
+                    state.full_pages.insert(page);
+                }
+            }
+        }
+        state
+    }
+
+    pub fn set_feedback_page_state(&mut self, collection: &str, state: WatchFeedbackPageState) {
+        let prefix = format!("{collection}:p");
+        self.feedback_page_etags
+            .retain(|k, _| !k.starts_with(&prefix));
+        self.feedback_full_pages
+            .retain(|k| !k.starts_with(&prefix));
+        for (page, etag) in state.etags {
+            self.feedback_page_etags
+                .insert(format!("{prefix}{page}"), etag);
+        }
+        for page in state.full_pages {
+            self.feedback_full_pages.insert(format!("{prefix}{page}"));
+        }
+    }
+
     pub fn checks_summary_phrase(&self) -> Option<String> {
         if self.checks_phase == "unavailable" {
             return Some("checks unavailable".to_string());
@@ -326,28 +371,86 @@ pub struct WatchStore {
 }
 
 impl WatchStore {
-    pub fn ensure_loaded_from_raw(&mut self, raw: Option<String>) {
-        if self.loaded {
-            return;
+    pub fn sync_from_db_raw(&mut self, raw: Option<String>, now: DateTime<Utc>) -> Vec<i32> {
+        if self.loaded && raw == self.last_persisted_json {
+            return Vec::new();
         }
-        self.loaded = true;
-        if let Some(json) = raw {
-            match serde_json::from_str::<Vec<StoredForgeWatch>>(&json) {
-                Ok(mut items) => {
-                    let now = Utc::now();
-                    for item in &mut items {
-                        if item.state == ForgeWatchState::Watching {
-                            item.next_poll_at = Some(now);
-                        }
-                    }
-                    self.watches = items;
-                    self.last_persisted_json = Some(json);
-                }
-                Err(e) => {
-                    tracing::warn!("[forge_watch] failed to parse persisted watches: {e}");
+        let prev_active_by_conv: HashMap<i32, Vec<ForgeWatchSummary>> = {
+            let mut map: HashMap<i32, Vec<ForgeWatchSummary>> = HashMap::new();
+            for w in &self.watches {
+                if w.state == ForgeWatchState::Watching {
+                    map.entry(w.conversation_id)
+                        .or_default()
+                        .push(w.to_summary());
                 }
             }
+            map
+        };
+        let prev_clocks: HashMap<
+            String,
+            (Option<DateTime<Utc>>, Option<DateTime<Utc>>, DateTime<Utc>),
+        > = self
+            .watches
+            .iter()
+            .map(|w| {
+                (
+                    w.watch_id.clone(),
+                    (w.next_poll_at, w.last_checked_at, w.updated_at),
+                )
+            })
+            .collect();
+
+        let mut next_watches = match raw.as_deref() {
+            Some(json) => match serde_json::from_str::<Vec<StoredForgeWatch>>(json) {
+                Ok(items) => items,
+                Err(e) => {
+                    tracing::warn!("[forge_watch] failed to parse persisted watches: {e}");
+                    self.loaded = true;
+                    return Vec::new();
+                }
+            },
+            None => Vec::new(),
+        };
+
+        for item in &mut next_watches {
+            if let Some((prev_next, prev_checked, prev_updated)) =
+                prev_clocks.get(&item.watch_id)
+            {
+                if *prev_updated == item.updated_at {
+                    item.next_poll_at = *prev_next;
+                    item.last_checked_at = *prev_checked;
+                    continue;
+                }
+            }
+            if item.state == ForgeWatchState::Watching {
+                item.next_poll_at = Some(now);
+            }
         }
+
+        let next_active_by_conv: HashMap<i32, Vec<ForgeWatchSummary>> = {
+            let mut map: HashMap<i32, Vec<ForgeWatchSummary>> = HashMap::new();
+            for w in &next_watches {
+                if w.state == ForgeWatchState::Watching {
+                    map.entry(w.conversation_id)
+                        .or_default()
+                        .push(w.to_summary());
+                }
+            }
+            map
+        };
+
+        let mut conv_ids: HashSet<i32> = prev_active_by_conv.keys().copied().collect();
+        conv_ids.extend(next_active_by_conv.keys().copied());
+        let mut changed_convs: Vec<i32> = conv_ids
+            .into_iter()
+            .filter(|cid| prev_active_by_conv.get(cid) != next_active_by_conv.get(cid))
+            .collect();
+        changed_convs.sort_unstable();
+
+        self.watches = next_watches;
+        self.loaded = true;
+        self.last_persisted_json = raw;
+        changed_convs
     }
 
     pub fn active_summaries_for(&self, conversation_id: i32) -> Vec<ForgeWatchSummary> {
@@ -396,38 +499,175 @@ pub fn new_shared_store() -> SharedWatchStore {
     Arc::new(Mutex::new(WatchStore::default()))
 }
 
-pub async fn ensure_loaded(conn: &DatabaseConnection, store: &SharedWatchStore) {
-    let needs_load = {
-        let guard = store.lock().await;
-        !guard.loaded
-    };
-    if !needs_load {
-        return;
+/// Exclusive advisory lock file serializing read-modify-write store mutations
+/// across desktop and server processes sharing the same `data_dir`.
+async fn acquire_store_lock(data_dir: &Path) -> Option<std::fs::File> {
+    let lock_path = data_dir.join(format!(
+        "{}.forge-watch-store.lock",
+        crate::db::database_file_name()
+    ));
+    match tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        file.lock()?;
+        Ok(file)
+    })
+    .await
+    {
+        Ok(Ok(file)) => Some(file),
+        Ok(Err(e)) => {
+            tracing::warn!("[forge_watch] store lock failed: {e}");
+            None
+        }
+        Err(e) => {
+            tracing::warn!("[forge_watch] store lock task join failed: {e}");
+            None
+        }
     }
+}
+
+/// Refresh in-memory watches from SQLite (single indexed primary-key read,
+/// zero disk write). Returns `conversation_id`s whose active watch summaries
+/// changed relative to the previous in-memory view.
+pub async fn refresh_from_db(conn: &DatabaseConnection, store: &SharedWatchStore) -> Vec<i32> {
     let raw = app_metadata_service::get_value(conn, KEY_FORGE_WATCHES)
         .await
         .ok()
         .flatten();
     let mut guard = store.lock().await;
-    guard.ensure_loaded_from_raw(raw);
+    guard.sync_from_db_raw(raw, Utc::now())
 }
 
-/// Persist the store only when its serialized JSON actually changed.
-pub async fn persist_if_dirty(conn: &DatabaseConnection, store: &SharedWatchStore) {
-    let payload = {
+/// Atomically reload the latest DB blob under an inter-process advisory lock,
+/// apply `mutate`, and persist back only if the serialized JSON changed.
+pub async fn mutate_and_persist<F, R>(
+    conn: &DatabaseConnection,
+    data_dir: &Path,
+    write_gate: &Mutex<()>,
+    store: &SharedWatchStore,
+    mutate: F,
+) -> R
+where
+    F: FnOnce(&mut WatchStore) -> R,
+{
+    let _gate = write_gate.lock().await;
+    let _file_lock = acquire_store_lock(data_dir).await;
+    let raw = app_metadata_service::get_value(conn, KEY_FORGE_WATCHES)
+        .await
+        .ok()
+        .flatten();
+    let now = Utc::now();
+    let (result, payload) = {
         let mut guard = store.lock().await;
-        guard.take_dirty_json(Utc::now())
+        guard.sync_from_db_raw(raw, now);
+        let result = mutate(&mut guard);
+        let payload = guard.take_dirty_json(now);
+        (result, payload)
     };
-    let Some(json) = payload else {
-        return;
-    };
-    match app_metadata_service::upsert_value(conn, KEY_FORGE_WATCHES, &json).await {
-        Ok(()) => {
-            let mut guard = store.lock().await;
-            guard.mark_persisted(json);
+    if let Some(json) = payload {
+        match app_metadata_service::upsert_value(conn, KEY_FORGE_WATCHES, &json).await {
+            Ok(()) => {
+                let mut guard = store.lock().await;
+                guard.mark_persisted(json);
+            }
+            Err(e) => {
+                tracing::warn!("[forge_watch] failed to persist watches: {e}");
+            }
         }
-        Err(e) => {
-            tracing::warn!("[forge_watch] failed to persist watches: {e}");
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_watch(watch_id: &str, conv_id: i32, updated_at: DateTime<Utc>) -> StoredForgeWatch {
+        StoredForgeWatch {
+            watch_id: watch_id.into(),
+            conversation_id: conv_id,
+            folder_id: 1,
+            kind: ForgeWatchKind::PullRequest,
+            provider: ForgeProvider::GitHub,
+            server_host: "github.com".into(),
+            api_base: "https://api.github.com".into(),
+            account_id: "acc1".into(),
+            account_username: "user".into(),
+            owner_repo: "owner/repo".into(),
+            number_or_run_id: 80,
+            url: Some("https://github.com/owner/repo/pull/80".into()),
+            title: Some("PR".into()),
+            include_bot_comments: true,
+            wait_for_checks: true,
+            wait_for_reviews: true,
+            note: None,
+            state: ForgeWatchState::Watching,
+            ended_reason: None,
+            created_at: updated_at,
+            updated_at,
+            last_change_at: updated_at,
+            last_error: None,
+            failures: 0,
+            not_found_streak: 0,
+            auth_error_notified: false,
+            pr_snapshot: Some(PrWatchSnapshot::default()),
+            run_snapshot: None,
+            pending_wake_messages: Vec::new(),
+            next_poll_at: None,
+            last_checked_at: None,
         }
+    }
+
+    #[test]
+    fn sync_from_db_picks_up_external_add_and_cancel_while_keeping_unchanged_clocks() {
+        let t0 = Utc::now() - Duration::seconds(120);
+        let t1 = t0 + Duration::seconds(60);
+        let future_poll = t0 + Duration::seconds(300);
+
+        let mut store = WatchStore::default();
+        let mut w1 = sample_watch("fw_1", 10, t0);
+        w1.next_poll_at = Some(future_poll);
+        w1.last_checked_at = Some(t0);
+        let raw_initial = serde_json::to_string(&vec![w1.clone()]).unwrap();
+        let changed = store.sync_from_db_raw(Some(raw_initial.clone()), t1);
+        assert_eq!(changed, vec![10]);
+
+        // Unchanged raw JSON is a strict no-op and preserves poll clock.
+        store.watches[0].next_poll_at = Some(future_poll);
+        assert!(store.sync_from_db_raw(Some(raw_initial), t1).is_empty());
+        assert_eq!(store.watches[0].next_poll_at, Some(future_poll));
+
+        // External process registers fw_2 on conv 20 and cancels fw_1 on conv 10.
+        let mut w1_cancelled = w1;
+        w1_cancelled.state = ForgeWatchState::Ended;
+        w1_cancelled.ended_reason = Some("cancelled".into());
+        w1_cancelled.updated_at = t1;
+        let w2 = sample_watch("fw_2", 20, t1);
+        let raw_next = serde_json::to_string(&vec![w1_cancelled, w2]).unwrap();
+        let changed = store.sync_from_db_raw(Some(raw_next), t1);
+        assert_eq!(changed, vec![10, 20]);
+        assert_eq!(store.watches[0].state, ForgeWatchState::Ended);
+        assert_eq!(store.watches[1].next_poll_at, Some(t1));
+    }
+
+    #[test]
+    fn feedback_page_state_round_trips_and_prunes_stale_pages() {
+        let mut snap = PrWatchSnapshot::default();
+        let mut state = WatchFeedbackPageState::default();
+        state.etags.insert(1, "\"e1\"".into());
+        state.etags.insert(2, "\"e2\"".into());
+        state.full_pages.insert(1);
+        snap.set_feedback_page_state("reviews", state.clone());
+        assert_eq!(snap.feedback_page_state("reviews"), state);
+
+        let mut shrunk = WatchFeedbackPageState::default();
+        shrunk.etags.insert(1, "\"e1b\"".into());
+        snap.set_feedback_page_state("reviews", shrunk.clone());
+        assert_eq!(snap.feedback_page_state("reviews"), shrunk);
+        assert!(!snap.feedback_page_etags.contains_key("reviews:p2"));
+        assert!(!snap.feedback_full_pages.contains("reviews:p1"));
     }
 }

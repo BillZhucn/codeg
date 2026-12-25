@@ -24,7 +24,7 @@
 //! surfaced. Silently dropping the last few qualifiers would instead show a
 //! list that quietly ignores part of what the user asked for.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, RwLock};
 
 use serde::Deserialize;
@@ -2972,98 +2972,128 @@ pub async fn watch_pull_conditional(
     }))
 }
 
-/// Conditional read of a commit's GitHub check runs + commit statuses.
-/// Returns `Ok(None)` when `/check-runs` returned `304 Not Modified` (keeping
-/// prior checks unchanged without spending quota).
+/// Conditional read result for a commit's GitHub check runs and commit
+/// statuses. Each endpoint carries its own ETag so a `304` on `/check-runs`
+/// never masks transitions reported on `/status`.
+#[derive(Debug, Clone)]
+pub struct WatchHeadChecksResult {
+    pub available: bool,
+    /// `Some((checks, partial, next_etag))` on 200 OK; `None` on 304 Not Modified.
+    pub check_runs: Option<(Vec<ForgeCheck>, bool, Option<String>)>,
+    /// `Some((checks, partial, next_etag))` on 200 OK; `None` on 304 Not Modified.
+    pub statuses: Option<(Vec<ForgeCheck>, bool, Option<String>)>,
+}
+
+/// Conditional read of a commit's GitHub check runs and commit statuses with
+/// independent ETags.
 #[codeg_macros::boxed_async]
 pub async fn watch_head_checks_conditional(
     auth: &ResolvedAuth,
     owner_repo: &str,
     sha: &str,
-    etag: Option<&str>,
-) -> Result<Option<(ForgeCheckList, Option<String>)>, ForgeError> {
+    check_runs_etag: Option<&str>,
+    status_etag: Option<&str>,
+) -> Result<WatchHeadChecksResult, ForgeError> {
     let repo = super::normalize_repo(owner_repo)
         .ok_or_else(|| ForgeError::Invalid(format!("bad repository path: {owner_repo}")))?;
     if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Ok(Some((ForgeCheckList::unavailable(), None)));
+        return Ok(WatchHeadChecksResult {
+            available: false,
+            check_runs: None,
+            statuses: None,
+        });
     }
     let url = format!(
         "{}/repos/{repo}/commits/{sha}/check-runs?per_page={LABEL_PAGE_SIZE}",
         auth.api_base
     );
-    let (response, next_etag) = match api_get_conditional(auth, &url, etag).await? {
-        ConditionalResponse::NotModified => return Ok(None),
-        ConditionalResponse::Ok { response, etag } => (response, etag),
+    let check_runs = match api_get_conditional(auth, &url, check_runs_etag).await? {
+        ConditionalResponse::NotModified => None,
+        ConditionalResponse::Ok {
+            response,
+            etag: next_etag,
+        } => {
+            let page: RawCheckRunPage = response
+                .json()
+                .await
+                .map_err(|e| ForgeError::Network(format!("bad check-runs payload: {e}")))?;
+            let more = page.total_count.is_some_and(|n| n > page.check_runs.len());
+            let actions_suites = github_actions_suite_ids(&page.check_runs);
+            let superseded_suites = if actions_suites.len() >= 2 {
+                fetch_superseded_actions_suites(auth, &repo, sha, &actions_suites).await
+            } else {
+                HashSet::new()
+            };
+            let checks: Vec<ForgeCheck> = page
+                .check_runs
+                .into_iter()
+                .filter(|run| {
+                    !(is_github_actions_run(run)
+                        && run
+                            .check_suite
+                            .as_ref()
+                            .and_then(|suite| suite.id)
+                            .is_some_and(|id| superseded_suites.contains(&id)))
+                })
+                .map(|run| ForgeCheck {
+                    id: format!("run-{}", run.id),
+                    state: check_run_state(&run.status, run.conclusion.as_deref()),
+                    summary: run
+                        .output
+                        .and_then(|o| o.title)
+                        .filter(|title| !title.trim().is_empty()),
+                    url: run.html_url.as_deref().and_then(sanitize_web_url),
+                    name: run.name,
+                    allow_failure: false,
+                })
+                .collect();
+            Some((checks, more, next_etag))
+        }
     };
-    let page: RawCheckRunPage = response
-        .json()
-        .await
-        .map_err(|e| ForgeError::Network(format!("bad check-runs payload: {e}")))?;
-    let mut more = page.total_count.is_some_and(|n| n > page.check_runs.len());
-    let actions_suites = github_actions_suite_ids(&page.check_runs);
-    let superseded_suites = if actions_suites.len() >= 2 {
-        fetch_superseded_actions_suites(auth, &repo, sha, &actions_suites).await
-    } else {
-        HashSet::new()
-    };
-    let mut checks: Vec<ForgeCheck> = page
-        .check_runs
-        .into_iter()
-        .filter(|run| {
-            !(is_github_actions_run(run)
-                && run
-                    .check_suite
-                    .as_ref()
-                    .and_then(|suite| suite.id)
-                    .is_some_and(|id| superseded_suites.contains(&id)))
-        })
-        .map(|run| ForgeCheck {
-            id: format!("run-{}", run.id),
-            state: check_run_state(&run.status, run.conclusion.as_deref()),
-            summary: run
-                .output
-                .and_then(|o| o.title)
-                .filter(|title| !title.trim().is_empty()),
-            url: run.html_url.as_deref().and_then(sanitize_web_url),
-            name: run.name,
-            allow_failure: false,
-        })
-        .collect();
 
     let status_url = format!(
         "{}/repos/{repo}/commits/{sha}/status?per_page={LABEL_PAGE_SIZE}",
         auth.api_base
     );
-    if let Ok(resp) = api_get(auth, &status_url).await {
-        if let Ok(combined) = resp.json::<RawCombinedStatus>().await {
-            if combined
-                .total_count
-                .is_some_and(|n| n > combined.statuses.len())
-            {
-                more = true;
-            }
-            for status in combined.statuses {
-                let name = status.context;
-                if !checks.iter().any(|c| c.name == name) {
-                    checks.push(ForgeCheck {
+    let statuses = match api_get_conditional(auth, &status_url, status_etag).await {
+        Ok(ConditionalResponse::NotModified) => None,
+        Ok(ConditionalResponse::Ok {
+            response,
+            etag: next_etag,
+        }) => match response.json::<RawCombinedStatus>().await {
+            Ok(combined) => {
+                let more = combined
+                    .total_count
+                    .is_some_and(|n| n > combined.statuses.len());
+                let checks = combined
+                    .statuses
+                    .into_iter()
+                    .map(|status| ForgeCheck {
                         id: format!("status-{}", status.id),
                         state: commit_status_state(&status.state),
                         summary: status.description.filter(|d| !d.trim().is_empty()),
                         url: status.target_url.as_deref().and_then(sanitize_web_url),
-                        name,
+                        name: status.context,
                         allow_failure: false,
-                    });
-                }
+                    })
+                    .collect();
+                Some((checks, more, next_etag))
             }
-        }
-    }
-
-    let list = if more {
-        ForgeCheckList::partial(checks)
-    } else {
-        ForgeCheckList::available(checks)
+            Err(_) => None,
+        },
+        Err(
+            err @ (ForgeError::RateLimited { .. }
+            | ForgeError::Auth(_)
+            | ForgeError::NoAccount { .. }),
+        ) => return Err(err),
+        Err(_) => None,
     };
-    Ok(Some((list, next_etag)))
+
+    Ok(WatchHeadChecksResult {
+        available: true,
+        check_runs,
+        statuses,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -3118,21 +3148,38 @@ struct RawWatchComment {
     html_url: Option<String>,
 }
 
-/// Conditional read of a single GitHub PR feedback collection
-/// (`issue_comments`, `reviews`, or `line_comments`). Returns `Ok(None)` on
-/// `304 Not Modified`.
+const WATCH_FEEDBACK_MAX_PAGES: u32 = 10;
+
+/// Per-page conditional ETag state for one GitHub PR feedback collection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WatchFeedbackPageState {
+    pub etags: BTreeMap<u32, String>,
+    pub full_pages: BTreeSet<u32>,
+}
+
+/// Paginated conditional read result for one GitHub PR feedback collection.
+#[derive(Debug, Clone)]
+pub struct WatchFeedbackCollectionResult {
+    pub modified: bool,
+    pub items: Vec<super::feedback::FeedbackItem>,
+    pub state: WatchFeedbackPageState,
+}
+
+/// Conditional paginated read of a single GitHub PR feedback collection
+/// (`issue_comments`, `reviews`, or `line_comments`). Follows pages while prior
+/// or freshly fetched pages are full (`100` items) so item 101+ is never lost.
 #[codeg_macros::boxed_async]
 pub async fn watch_feedback_collection_conditional(
     auth: &ResolvedAuth,
     owner_repo: &str,
     number: i64,
     collection: &str,
-    etag: Option<&str>,
-) -> Result<Option<(Vec<super::feedback::FeedbackItem>, Option<String>)>, ForgeError> {
+    prev_state: &WatchFeedbackPageState,
+) -> Result<WatchFeedbackCollectionResult, ForgeError> {
     use super::feedback::{FeedbackItem, FeedbackKind, ReviewVerdict, FEEDBACK_BODY_CAP};
     let repo = super::normalize_repo(owner_repo)
         .ok_or_else(|| ForgeError::Invalid(format!("bad repository path: {owner_repo}")))?;
-    let url = match collection {
+    let base_url = match collection {
         "issue_comments" => format!(
             "{}/repos/{repo}/issues/{number}/comments?per_page=100",
             auth.api_base
@@ -3145,83 +3192,125 @@ pub async fn watch_feedback_collection_conditional(
             "{}/repos/{repo}/pulls/{number}/comments?sort=created&direction=desc&per_page=100",
             auth.api_base
         ),
-        other => return Err(ForgeError::Invalid(format!("unknown feedback collection: {other}"))),
+        other => {
+            return Err(ForgeError::Invalid(format!(
+                "unknown feedback collection: {other}"
+            )))
+        }
     };
-    let (response, next_etag) = match api_get_conditional(auth, &url, etag).await? {
-        ConditionalResponse::NotModified => return Ok(None),
-        ConditionalResponse::Ok { response, etag } => (response, etag),
-    };
-    let items = if collection == "reviews" {
-        let rows: Vec<RawWatchReview> = response
-            .json()
-            .await
-            .map_err(|e| ForgeError::Network(format!("bad reviews payload: {e}")))?;
-        rows.into_iter()
-            .filter_map(|r| {
-                let verdict = match r.state.as_str() {
-                    "APPROVED" => ReviewVerdict::Approved,
-                    "CHANGES_REQUESTED" => ReviewVerdict::ChangesRequested,
-                    "COMMENTED" => ReviewVerdict::Commented,
-                    "DISMISSED" => ReviewVerdict::Dismissed,
-                    _ => return None,
+
+    let mut next_state = prev_state.clone();
+    let mut items = Vec::new();
+    let mut modified = false;
+
+    for page in 1..=WATCH_FEEDBACK_MAX_PAGES {
+        let url = format!("{base_url}&page={page}");
+        let prev_etag = prev_state.etags.get(&page).map(String::as_str);
+        match api_get_conditional(auth, &url, prev_etag).await? {
+            ConditionalResponse::NotModified => {
+                if prev_state.full_pages.contains(&page) {
+                    continue;
+                }
+                break;
+            }
+            ConditionalResponse::Ok {
+                response,
+                etag: next_etag,
+            } => {
+                modified = true;
+                if let Some(etag) = next_etag {
+                    next_state.etags.insert(page, etag);
+                } else {
+                    next_state.etags.remove(&page);
+                }
+                let is_full = if collection == "reviews" {
+                    let rows: Vec<RawWatchReview> = response
+                        .json()
+                        .await
+                        .map_err(|e| ForgeError::Network(format!("bad reviews payload: {e}")))?;
+                    let full = rows.len() >= 100;
+                    items.extend(rows.into_iter().filter_map(|r| {
+                        let verdict = match r.state.as_str() {
+                            "APPROVED" => ReviewVerdict::Approved,
+                            "CHANGES_REQUESTED" => ReviewVerdict::ChangesRequested,
+                            "COMMENTED" => ReviewVerdict::Commented,
+                            "DISMISSED" => ReviewVerdict::Dismissed,
+                            _ => return None,
+                        };
+                        Some(FeedbackItem {
+                            id: format!("review:{}", r.id),
+                            kind: FeedbackKind::Review,
+                            bot: r.user.as_ref().is_some_and(RawWatchUser::is_bot),
+                            author: r.user.map(|u| u.login).filter(|l| !l.is_empty()),
+                            author_id: None,
+                            association: None,
+                            verdict: Some(verdict),
+                            body: truncate_chars(
+                                r.body.as_deref().unwrap_or_default().trim(),
+                                FEEDBACK_BODY_CAP,
+                            ),
+                            path: None,
+                            line: None,
+                            at: r.submitted_at,
+                            updated_at: None,
+                            url: r.html_url,
+                        })
+                    }));
+                    full
+                } else {
+                    let kind = if collection == "line_comments" {
+                        FeedbackKind::Line
+                    } else {
+                        FeedbackKind::Comment
+                    };
+                    let prefix = if kind == FeedbackKind::Line {
+                        "line"
+                    } else {
+                        "comment"
+                    };
+                    let rows: Vec<RawWatchComment> = response
+                        .json()
+                        .await
+                        .map_err(|e| ForgeError::Network(format!("bad comments payload: {e}")))?;
+                    let full = rows.len() >= 100;
+                    items.extend(rows.into_iter().map(|c| FeedbackItem {
+                        id: format!("{prefix}:{}", c.id),
+                        kind,
+                        bot: c.user.as_ref().is_some_and(RawWatchUser::is_bot),
+                        author: c.user.map(|u| u.login).filter(|l| !l.is_empty()),
+                        author_id: None,
+                        association: None,
+                        verdict: None,
+                        body: truncate_chars(
+                            c.body.as_deref().unwrap_or_default().trim(),
+                            FEEDBACK_BODY_CAP,
+                        ),
+                        path: c.path,
+                        line: c.line.or(c.original_line),
+                        at: c.created_at,
+                        updated_at: c.updated_at,
+                        url: c.html_url,
+                    }));
+                    full
                 };
-                Some(FeedbackItem {
-                    id: format!("review:{}", r.id),
-                    kind: FeedbackKind::Review,
-                    bot: r.user.as_ref().is_some_and(RawWatchUser::is_bot),
-                    author: r.user.map(|u| u.login).filter(|l| !l.is_empty()),
-                    author_id: None,
-                    association: None,
-                    verdict: Some(verdict),
-                    body: truncate_chars(
-                        r.body.as_deref().unwrap_or_default().trim(),
-                        FEEDBACK_BODY_CAP,
-                    ),
-                    path: None,
-                    line: None,
-                    at: r.submitted_at,
-                    updated_at: None,
-                    url: r.html_url,
-                })
-            })
-            .collect()
-    } else {
-        let kind = if collection == "line_comments" {
-            FeedbackKind::Line
-        } else {
-            FeedbackKind::Comment
-        };
-        let prefix = if kind == FeedbackKind::Line {
-            "line"
-        } else {
-            "comment"
-        };
-        let rows: Vec<RawWatchComment> = response
-            .json()
-            .await
-            .map_err(|e| ForgeError::Network(format!("bad comments payload: {e}")))?;
-        rows.into_iter()
-            .map(|c| FeedbackItem {
-                id: format!("{prefix}:{}", c.id),
-                kind,
-                bot: c.user.as_ref().is_some_and(RawWatchUser::is_bot),
-                author: c.user.map(|u| u.login).filter(|l| !l.is_empty()),
-                author_id: None,
-                association: None,
-                verdict: None,
-                body: truncate_chars(
-                    c.body.as_deref().unwrap_or_default().trim(),
-                    FEEDBACK_BODY_CAP,
-                ),
-                path: c.path,
-                line: c.line.or(c.original_line),
-                at: c.created_at,
-                updated_at: c.updated_at,
-                url: c.html_url,
-            })
-            .collect()
-    };
-    Ok(Some((items, next_etag)))
+
+                if is_full {
+                    next_state.full_pages.insert(page);
+                } else {
+                    next_state.full_pages.remove(&page);
+                    next_state.etags.retain(|&p, _| p <= page);
+                    next_state.full_pages.retain(|&p| p < page);
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(WatchFeedbackCollectionResult {
+        modified,
+        items,
+        state: next_state,
+    })
 }
 
 /// Authenticated GET with the standard GitHub headers; non-2xx classified into
