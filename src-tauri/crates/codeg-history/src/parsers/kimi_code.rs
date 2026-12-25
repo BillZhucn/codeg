@@ -381,19 +381,39 @@ pub fn newest_turn_was_cut_off(
         .rev()
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok());
     let is = |record: &Value, kind: &str| record.get("type").and_then(Value::as_str) == Some(kind);
-    let end = records.find(|record| {
-        is(record, "turn.ended") && event_millis(record).is_some_and(|at| at >= since)
-    })?;
+    // One ACP request can span several turns when steered. Stop at the
+    // newest evidence of a turn, even if its end has not reached disk yet.
+    let is_turn_record = |record: &Value| {
+        is(record, "turn.ended")
+            || is(record, "turn.prompt")
+            || is(record, "context.append_loop_event")
+    };
+    let end = records.find(is_turn_record)?;
+    if !is(&end, "turn.ended")
+        || event_millis(&end)? < since
+        || end.get("continuation").and_then(Value::as_str) == Some("turn")
+    {
+        return None;
+    }
     if !turn_ran_to_its_end(&end) {
         return Some(false);
     }
-    let last_step = records
-        .find(|record| is(record, "context.append_loop_event") || is(record, "turn.prompt"))?;
-    Some(
-        last_step
-            .get("event")
-            .is_some_and(|event| is(event, "step.end") && step_was_cut_off(event)),
-    )
+    let last = records.find(is_turn_record)?;
+    let Some(step) = last.get("event").filter(|event| is(event, "step.end")) else {
+        return Some(false);
+    };
+    // Kimi logs numeric turn ids on turn.ended and strings on step.end.
+    let turn_id = |record: &Value| {
+        let id = record.get("turnId")?;
+        id.as_u64().or_else(|| id.as_str()?.parse::<u64>().ok())
+    };
+    if turn_id(&end)
+        .zip(turn_id(step))
+        .is_some_and(|(ended, stepped)| ended != stepped)
+    {
+        return None;
+    }
+    Some(step_was_cut_off(step))
 }
 
 /// Parse a `wire.jsonl` event stream into a flat, chronologically-ordered list of
@@ -3136,6 +3156,38 @@ mod tests {
         // A turn that ran no step.
         assert_eq!(ask(&[prompt(4_000), ended(4_001)], 3_900), Some(false));
         std::fs::remove_dir_all(root.parent().unwrap_or(&root)).ok();
+    }
+
+    #[test]
+    fn steering_waits_for_the_last_turn_of_the_same_acp_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let mut wire = Vec::new();
+        let mut append = |record: Value| {
+            wire.push(record);
+            write_session(&root, "wd_app_0f0f", "sess", &json!({}), &wire);
+            newest_turn_was_cut_off(&root, "sess", DateTime::from_timestamp_millis(900).unwrap())
+        };
+        let step = |id: &str, reason: &str| {
+            json!({"type":"context.append_loop_event",
+                   "event":{"type":"step.end","turnId":id,"finishReason":reason}})
+        };
+        let end = |id: u64, continuation: &str| {
+            json!({"type":"turn.ended","turnId":id,"reason":"completed",
+                   "continuation":continuation,"time":1000 + id})
+        };
+        assert_eq!(append(step("0", "end_turn")), None);
+        assert_eq!(append(end(0, "turn")), None);
+        assert_eq!(append(json!({"type":"turn.prompt","turnId":1})), None);
+        assert_eq!(append(step("1", "max_tokens")), None);
+        assert_eq!(append(end(1, "none")), Some(true));
+
+        // Even without a continuation hint, new work supersedes the old end.
+        assert_eq!(append(json!({"type":"turn.prompt","turnId":2})), None);
+        assert_eq!(append(step("2", "end_turn")), None);
+        assert_eq!(append(end(2, "none")), Some(false));
+        assert_eq!(append(step("3", "max_tokens")), None);
+        assert_eq!(append(end(4, "none")), None);
     }
 
     /// Kimi 2.11.0 ends a turn whose reply the output token limit cut off as a
