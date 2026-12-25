@@ -1249,13 +1249,15 @@ export const ConversationTabView = memo(function ConversationTabView({
   // selected agent's real state: "disconnected" when it isn't installed (the
   // agent settings say why), otherwise "connecting" (the switch is in
   // flight). Only ever differs from connStatus during those transient windows.
-  const composerConnStatus = connIsForOtherAgent
-    ? selectedAgentNotInstalled
-      ? "disconnected"
-      : "connecting"
-    : connStatus === "connected" && !connectionReady
-      ? "connecting"
-      : connStatus
+  const composerConnStatus = retargeting
+    ? "connecting"
+    : connIsForOtherAgent
+      ? selectedAgentNotInstalled
+        ? "disconnected"
+        : "connecting"
+      : connStatus === "connected" && !connectionReady
+        ? "connecting"
+        : connStatus
   const connectionModes = useMemo(
     () => effectiveModes?.available_modes ?? [],
     [effectiveModes]
@@ -4244,6 +4246,12 @@ export const ConversationTabView = memo(function ConversationTabView({
     ]
   )
 
+  // Desktop places the welcome composer inline beneath the hero; the phone
+  // UI keeps it in the shell's bottom dock (and omits the desktop-oriented
+  // tips) so the input stays pinned above the keyboard and never remounts on
+  // the first send.
+  const inlineWelcomeComposer = isWelcomeMode && !mobileUi
+
   return (
     <ConversationShell
       // A phone has no width to drag: no handles, nor the gutter kept for
@@ -4295,10 +4303,12 @@ export const ConversationTabView = memo(function ConversationTabView({
       connectionId={conn.connectionId}
       availableCommands={connectionCommands}
       // The previous agent's prediction is no use to the one just picked.
-      promptSuggestion={connIsForOtherAgent ? null : conn.promptSuggestion}
+      promptSuggestion={
+        isWelcomeMode || connIsForOtherAgent ? null : conn.promptSuggestion
+      }
       attachmentTabId={tabId}
       draftStorageKey={draftStorageKey}
-      hideInput={isWelcomeMode || Boolean(acpLoadError)}
+      hideInput={inlineWelcomeComposer || Boolean(acpLoadError)}
       injectContent={composerInject}
       onInjectConsumed={handleComposerInjectConsumed}
       conversationId={dbConversationId}
@@ -4363,52 +4373,56 @@ export const ConversationTabView = memo(function ConversationTabView({
               )}
             >
               <WelcomeHero />
-              <ChatInput
-                firstSendState={firstSendState}
-                status={retargeting ? "connecting" : composerConnStatus}
-                promptCapabilities={effectivePromptCapabilities}
-                defaultPath={workingDirForConnection}
-                agentName={getAgentLabel(selectedAgent)}
-                onFocus={handleFocus}
-                onUserInteraction={handleUserInteraction}
-                onSend={handleSend}
-                onCancel={handleCancel}
-                admitting={admitting}
-                modes={connectionModes}
-                configOptions={connectionConfigOptions}
-                modeLoading={modeLoading}
-                configOptionsLoading={configOptionsLoading}
-                selectorsLoading={selectorsLoading}
-                selectedModeId={selectedModeId}
-                onModeChange={handleModeChange}
-                onConfigOptionChange={handleConfigOptionChange}
-                agentType={selectedAgent}
-                agentPicker={agentPicker}
-                availableCommands={connectionCommands}
-                attachmentTabId={tabId}
-                draftStorageKey={draftStorageKey}
-                isActive={isActive}
-                showActiveFlow={showActiveFlow}
-                onAddFeedback={
-                  feedback.featureEnabled ? feedback.openDialog : undefined
-                }
-                feedbackAddDisabled={!feedback.canSubmit}
-                injectContent={composerInject}
-                onInjectConsumed={handleComposerInjectConsumed}
-                conversationId={dbConversationId}
-                flush
-                lazyMountComposer={!shouldMountComposer}
-              />
+              {!mobileUi && (
+                <ChatInput
+                  firstSendState={firstSendState}
+                  status={composerConnStatus}
+                  promptCapabilities={effectivePromptCapabilities}
+                  defaultPath={workingDirForConnection}
+                  agentName={getAgentLabel(selectedAgent)}
+                  onFocus={handleFocus}
+                  onUserInteraction={handleUserInteraction}
+                  onSend={handleSend}
+                  onCancel={handleCancel}
+                  admitting={admitting}
+                  modes={connectionModes}
+                  configOptions={connectionConfigOptions}
+                  modeLoading={modeLoading}
+                  configOptionsLoading={configOptionsLoading}
+                  selectorsLoading={selectorsLoading}
+                  selectedModeId={selectedModeId}
+                  onModeChange={handleModeChange}
+                  onConfigOptionChange={handleConfigOptionChange}
+                  agentType={selectedAgent}
+                  agentPicker={agentPicker}
+                  availableCommands={connectionCommands}
+                  attachmentTabId={tabId}
+                  draftStorageKey={draftStorageKey}
+                  isActive={isActive}
+                  showActiveFlow={showActiveFlow}
+                  onAddFeedback={
+                    feedback.featureEnabled ? feedback.openDialog : undefined
+                  }
+                  feedbackAddDisabled={!feedback.canSubmit}
+                  injectContent={composerInject}
+                  onInjectConsumed={handleComposerInjectConsumed}
+                  conversationId={dbConversationId}
+                  flush
+                  lazyMountComposer={!shouldMountComposer}
+                />
+              )}
             </div>
             <div className="flex-1" />
-            <div
-              className={cn(
-                "mx-auto w-full chat-content-w shrink-0 pb-6",
-                CHAT_DOCK_PX
-              )}
-            >
-              <WelcomeTip />
-            </div>
+            {!mobileUi && (
+              <div
+                className={cn(
+                  "mx-auto w-full chat-content-w shrink-0 pb-6",
+                  CHAT_DOCK_PX
+                )}
+              >
+                <WelcomeTip />
+              </div>
+            )}
           </div>
         </ScrollArea>
       ) : (

@@ -12,6 +12,8 @@ import { createContext, useContext, type ReactNode } from "react"
  *   needs a second line; its placeholder is a short one.
  * - A conversation's column runs to the page's own margins: no gutter kept
  *   for the width handles a phone has no use for.
+ * - A new conversation keeps its input box in the bottom dock (rather than
+ *   inline under the greeting) and omits the desktop-oriented welcome tip.
  *
  * The desktop's are unchanged.
  */

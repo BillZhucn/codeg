@@ -29,7 +29,13 @@ const messageListViewSource = readNormalized(
 describe("ConversationDetailPanel new conversation layout", () => {
   it("keeps the new-conversation input in the welcome panel with the original scroll layout", () => {
     expect(source).toContain(
-      "hideInput={isWelcomeMode || Boolean(acpLoadError)}"
+      "const inlineWelcomeComposer = isWelcomeMode && !mobileUi"
+    )
+    expect(source).toContain(
+      "hideInput={inlineWelcomeComposer || Boolean(acpLoadError)}"
+    )
+    expect(source).toMatch(
+      /const composerConnStatus = retargeting\s*\?\s*"connecting"/
     )
 
     const welcomeBranchStart = source.indexOf("{isWelcomeMode ? (")
@@ -43,6 +49,10 @@ describe("ConversationDetailPanel new conversation layout", () => {
 
     const welcomeBranch = source.slice(welcomeBranchStart, nextBranchStart)
     expect(welcomeBranch).toContain("<ChatInput")
+    expect(welcomeBranch).toMatch(/\{!mobileUi && \(\s*<ChatInput/)
+    expect(welcomeBranch).toMatch(
+      /\{!mobileUi && \(\s*<div[\s\S]*?<WelcomeTip \/>/
+    )
     // The welcome page scrolls with the app's shared overlay scrollbar (the
     // sidebar's os-theme-codeg bar), not the platform's native one. `min-h-full`
     // on the inner column preserves the spacer layout the old
@@ -636,7 +646,7 @@ describe("ConversationDetailPanel session-load failure surface", () => {
   it("docks the load error at the composer with the recovery actions", () => {
     // The composer input stays hidden (a send can't reach the dead session)…
     expect(source).toContain(
-      "hideInput={isWelcomeMode || Boolean(acpLoadError)}"
+      "hideInput={inlineWelcomeComposer || Boolean(acpLoadError)}"
     )
     // …and the banner takes its place, explaining why and offering recovery.
     expect(source).toContain("composerBanner={acpLoadErrorBanner}")
