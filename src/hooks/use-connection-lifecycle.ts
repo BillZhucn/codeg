@@ -221,7 +221,8 @@ export function useConnectionLifecycle({
   isTransientUnmount,
 }: UseConnectionLifecycleOptions): UseConnectionLifecycleReturn {
   const t = useTranslations("Folder.chat.connectionLifecycle")
-  const { setActiveKey, releaseActiveKey, touchActivity } = useAcpActions()
+  const { setActiveKey, releaseActiveKey, touchActivity, stageConfigOption } =
+    useAcpActions()
   const { addTask, updateTask, removeTask } = useTaskContext()
   const conn = useConnection(contextKey)
   const hasLoadError = Boolean(conn.loadError)
@@ -877,18 +878,27 @@ export function useConnectionLifecycle({
   const handleSetConfigOption = useCallback(
     (configId: string, valueId: string, opts?: { saveAsDefault?: boolean }) => {
       // The connection here still belongs to another agent (a draft mid-switch,
-      // or one whose new pick could not connect), so the options on screen are
-      // the selected agent's cached ones. Applying the edit would hand the
-      // other agent a value from a list that isn't its own, and file it under
-      // that agent's saved preferences. Dropped, as an edit is when there is
-      // no connection here at all.
-      if (connAgentType != null && connAgentType !== agentType) return
+      // or one whose new pick could not connect), or hasn't finished spawning
+      // yet. Stage the edit against the selected agent so it is applied once
+      // that agent connects instead of leaking onto the wrong connection or
+      // being silently dropped.
+      if (connAgentType !== agentType) {
+        stageConfigOption?.(contextKey, agentType, configId, valueId, opts)
+        return
+      }
       touchActivity(contextKey)
       connSetConfigOption(configId, valueId, opts).catch((e: unknown) =>
         console.error("[ConnLifecycle] setConfigOption:", e)
       )
     },
-    [agentType, connAgentType, connSetConfigOption, contextKey, touchActivity]
+    [
+      agentType,
+      connAgentType,
+      connSetConfigOption,
+      contextKey,
+      stageConfigOption,
+      touchActivity,
+    ]
   )
 
   // Handed back, so the card can hold the request in flight and show a

@@ -2,14 +2,15 @@
 
 /**
  * The NEW-CONVERSATION DEFAULT (non-mode config option selections such as
- * model / effort) per agentType, in localStorage (codeg#1179). Written only by
- * an explicit pick in a draft (the surfaces decide at pick time); read by new
- * drafts, and once by a legacy conversation that never recorded a selection of
- * its own. Every existing conversation keeps its own selection on its row
- * (`conversation.selector_state`, written by the backend), which the backend
- * replays on connect instead of this default — so picking in one
- * conversation never changes another, and changing the default never changes
- * an existing conversation.
+ * model / effort) per agentType, plus the last explicitly selected agent, in
+ * localStorage (codeg#1179). Written by explicit picks in both drafts and
+ * existing conversations (the surfaces decide at pick time; automatic
+ * fallbacks never write); read by new drafts, and once by a legacy
+ * conversation that never recorded a selection of its own. Every existing
+ * conversation keeps its own selection on its row (`conversation.selector_state`,
+ * written by the backend), which the backend replays on connect instead of
+ * this default — so picking in one conversation never changes another's
+ * stored selection, while updating the default for the next new conversation.
  *
  * Session mode is intentionally NOT persisted here: every brand-new session
  * starts from the backend's default auto mode unless explicitly overridden
@@ -29,10 +30,128 @@
  * incoming event and overwrite locally" path.
  */
 
-import type { SessionModeStateInfo } from "@/lib/types"
+import {
+  ALL_AGENT_TYPES,
+  customAgentId,
+  type AgentType,
+  type SessionConfigOptionInfo,
+  type SessionModeStateInfo,
+} from "@/lib/types"
 
 const STORAGE_KEY = "codeg:selector-prefs"
+const LAST_AGENT_STORAGE_KEY = "codeg:last-selected-agent"
 const MODE_CONFIG_OPTION_ID = "mode"
+
+const VALID_BUILTIN_AGENT_TYPES = new Set<string>(ALL_AGENT_TYPES)
+const RETIRED_AGENT_REPLACEMENTS = new Map<string, AgentType>([
+  ["custom:kiro-cli", "kiro"],
+])
+
+function isValidAgentType(value: string): value is AgentType {
+  if (VALID_BUILTIN_AGENT_TYPES.has(value)) return true
+  const custom = customAgentId(value as AgentType)
+  return custom !== null && custom.trim().length > 0
+}
+
+let selectorPrefsVersion = 0
+const selectorPrefsListeners = new Set<() => void>()
+
+function notifySelectorPrefsListeners() {
+  selectorPrefsVersion += 1
+  for (const listener of selectorPrefsListeners) {
+    listener()
+  }
+}
+
+export function subscribeSelectorPrefs(listener: () => void): () => void {
+  selectorPrefsListeners.add(listener)
+  return () => {
+    selectorPrefsListeners.delete(listener)
+  }
+}
+
+export function getSelectorPrefsVersion(): number {
+  return selectorPrefsVersion
+}
+
+export function getSavedLastAgent(): AgentType | null {
+  if (typeof window === "undefined") return null
+  try {
+    const raw = localStorage.getItem(LAST_AGENT_STORAGE_KEY)
+    if (!raw) return null
+    const migrated = RETIRED_AGENT_REPLACEMENTS.get(raw) ?? raw
+    return isValidAgentType(migrated) ? migrated : null
+  } catch {
+    return null
+  }
+}
+
+export function saveLastSelectedAgent(agentType: AgentType): void {
+  if (typeof window === "undefined") return
+  if (!isValidAgentType(agentType)) return
+  try {
+    localStorage.setItem(LAST_AGENT_STORAGE_KEY, agentType)
+  } catch {
+    /* ignore */
+  }
+}
+
+export function clearLastSelectedAgent(): void {
+  if (typeof window === "undefined") return
+  try {
+    localStorage.removeItem(LAST_AGENT_STORAGE_KEY)
+  } catch {
+    /* ignore */
+  }
+}
+
+function optionOffersValue(
+  option: SessionConfigOptionInfo,
+  value: string
+): boolean {
+  if (option.kind.type === "boolean") {
+    return value === "true" || value === "false"
+  }
+  return (
+    option.kind.options.some((o) => o.value === value) ||
+    option.kind.groups.some((g) => g.options.some((o) => o.value === value))
+  )
+}
+
+/**
+ * Overlay saved/pending config values onto a cached option list without
+ * mutating or cloning when nothing changes. Values no longer offered by an
+ * option are skipped.
+ */
+export function applyConfigValuesToOptions(
+  options: SessionConfigOptionInfo[],
+  values: Record<string, string> | null | undefined
+): SessionConfigOptionInfo[] {
+  if (!values || options.length === 0) return options
+  let next: SessionConfigOptionInfo[] | null = null
+  for (let i = 0; i < options.length; i++) {
+    const option = options[i]
+    const value = values[option.id]
+    if (value == null || !optionOffersValue(option, value)) continue
+    const current =
+      option.kind.type === "boolean"
+        ? String(option.kind.current_value)
+        : option.kind.current_value
+    if (value === current) continue
+    next ??= [...options]
+    next[i] =
+      option.kind.type === "boolean"
+        ? {
+            ...option,
+            kind: { ...option.kind, current_value: value === "true" },
+          }
+        : {
+            ...option,
+            kind: { ...option.kind, current_value: value },
+          }
+  }
+  return next ?? options
+}
 
 interface SelectorPrefs {
   modeId?: string
@@ -55,6 +174,7 @@ function writeAll(all: AllPrefs) {
   if (typeof window === "undefined") return
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(all))
+    notifySelectorPrefsListeners()
   } catch {
     /* ignore */
   }

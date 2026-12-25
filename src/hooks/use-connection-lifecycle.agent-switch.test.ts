@@ -15,14 +15,16 @@ vi.mock("next-intl", () => ({
   useTranslations: () => (key: string) => key,
 }))
 
-vi.mock("@/contexts/acp-connections-context", () => {
-  const actions = {
-    setActiveKey: vi.fn(),
-    releaseActiveKey: vi.fn(),
-    touchActivity: vi.fn(),
-  }
-  return { useAcpActions: () => actions }
-})
+const actions = vi.hoisted(() => ({
+  setActiveKey: vi.fn(),
+  releaseActiveKey: vi.fn(),
+  touchActivity: vi.fn(),
+  stageConfigOption: vi.fn(),
+}))
+
+vi.mock("@/contexts/acp-connections-context", () => ({
+  useAcpActions: () => actions,
+}))
 
 vi.mock("@/contexts/task-context", () => {
   const context = { addTask: vi.fn(), updateTask: vi.fn(), removeTask: vi.fn() }
@@ -77,15 +79,43 @@ describe("useConnectionLifecycle config edits across an agent switch", () => {
   beforeEach(() => {
     conn.agentType = null
     conn.setConfigOption.mockClear()
+    actions.stageConfigOption.mockClear()
   })
 
-  it("keeps an edit off a connection that belongs to the previous agent", () => {
+  it("stages an edit instead of calling a connection that belongs to the previous agent", () => {
     conn.agentType = "claude_code"
     const { result } = renderDraft()
 
-    result.current.handleSetConfigOption("model", "gpt-5.4")
+    result.current.handleSetConfigOption("model", "gpt-5.4", {
+      saveAsDefault: true,
+    })
 
     expect(conn.setConfigOption).not.toHaveBeenCalled()
+    expect(actions.stageConfigOption).toHaveBeenCalledWith(
+      "draft-tab",
+      "codex",
+      "model",
+      "gpt-5.4",
+      { saveAsDefault: true }
+    )
+  })
+
+  it("stages an edit while no connection exists yet", () => {
+    conn.agentType = null
+    const { result } = renderDraft()
+
+    result.current.handleSetConfigOption("effort", "high", {
+      saveAsDefault: true,
+    })
+
+    expect(conn.setConfigOption).not.toHaveBeenCalled()
+    expect(actions.stageConfigOption).toHaveBeenCalledWith(
+      "draft-tab",
+      "codex",
+      "effort",
+      "high",
+      { saveAsDefault: true }
+    )
   })
 
   it("applies the edit once the connection is the selected agent's", () => {
@@ -94,6 +124,7 @@ describe("useConnectionLifecycle config edits across an agent switch", () => {
 
     result.current.handleSetConfigOption("model", "gpt-5.4")
 
+    expect(actions.stageConfigOption).not.toHaveBeenCalled()
     expect(conn.setConfigOption).toHaveBeenCalledWith(
       "model",
       "gpt-5.4",

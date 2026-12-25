@@ -9,10 +9,12 @@ import {
   type ClaudeApiRetryState,
   type ConnectErrorInfo,
   type ConnectionState,
+  type PendingConfigPicks,
   type PendingPermission,
   type PendingUserMessage,
   type PendingQuestion,
 } from "@/contexts/acp-connections-context"
+import { applyConfigValuesToOptions } from "@/lib/selector-prefs-storage"
 import type {
   AgentType,
   AvailableCommandInfo,
@@ -88,6 +90,8 @@ export interface UseConnectionReturn {
   /** True while a draft's first send is being admitted: selectors disabled. */
   selectorsLocked: boolean
   hasCachedSelectors: boolean
+  hasLiveConfigOptions: boolean
+  pendingConfigPicks: PendingConfigPicks | null
   sessionId: string | null
   /** The working directory the live connection was established with (null when
    *  not connected). Lets callers detect a connection that is mid-reconnect to a
@@ -344,6 +348,16 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       getConnectErrorSnapshot,
       getConnectErrorSnapshot
     ) ?? null
+  const getPendingConfigPicksSnapshot = useCallback(
+    () => store.getPendingConfigPicks?.(contextKey),
+    [store, contextKey]
+  )
+  const pendingConfigPicks =
+    useSyncExternalStore(
+      subscribe,
+      getPendingConfigPicksSnapshot,
+      getPendingConfigPicksSnapshot
+    ) ?? null
   const cachedAgentType =
     connection?.agentType ?? connectPending?.agentType ?? null
   const cached = cachedAgentType ? getCachedSelectors(cachedAgentType) : null
@@ -360,10 +374,29 @@ export function useConnection(contextKey: string): UseConnectionReturn {
   const selectorsLocked = connection?.selectorsLocked ?? false
   const sessionId = connection?.sessionId ?? null
   const hasCachedSelectors = cached !== null
+  const hasLiveConfigOptions = connection?.configOptions != null
   const connectedWorkingDir = connection?.workingDir ?? null
   const modes = connection?.modes ?? cached?.modes ?? null
-  const configOptions =
-    connection?.configOptions ?? cached?.configOptions ?? null
+  const rawCachedConfigOptions = cached?.configOptions ?? null
+  const configOptions = useMemo(() => {
+    if (connection?.configOptions != null) return connection.configOptions
+    if (!rawCachedConfigOptions) return null
+    if (
+      cachedAgentType != null &&
+      pendingConfigPicks?.agentType === cachedAgentType
+    ) {
+      return applyConfigValuesToOptions(
+        rawCachedConfigOptions,
+        pendingConfigPicks.values
+      )
+    }
+    return rawCachedConfigOptions
+  }, [
+    connection?.configOptions,
+    rawCachedConfigOptions,
+    cachedAgentType,
+    pendingConfigPicks,
+  ])
   const availableCommands = connection?.availableCommands ?? null
   const promptSuggestion = connection?.promptSuggestion ?? null
   const remoteControl = connection?.remoteControl ?? null
@@ -511,6 +544,8 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       composerModeId,
       selectorsLocked,
       hasCachedSelectors,
+      hasLiveConfigOptions,
+      pendingConfigPicks,
       sessionId,
       connectedWorkingDir,
       modes,
@@ -570,6 +605,8 @@ export function useConnection(contextKey: string): UseConnectionReturn {
       composerModeId,
       selectorsLocked,
       hasCachedSelectors,
+      hasLiveConfigOptions,
+      pendingConfigPicks,
       sessionId,
       connectedWorkingDir,
       modes,
