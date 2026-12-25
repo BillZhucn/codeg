@@ -88,6 +88,26 @@ jobs:
           node --test scripts/acp-upstream-verify.test.mjs
           node --test scripts/acp-pr-autopromote.test.mjs
 
+      - name: Verify boxed_async boundaries
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          node --test scripts/verify-boxed-async.test.mjs
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${BASE_REF}" ]]; then
+            git fetch --no-tags origin "${BASE_REF}"
+            if [[ "${HEAD_REF}" == fork/sync-upstream-* ]]; then
+              node scripts/verify-boxed-async.mjs --base "origin/${BASE_REF}" --warn-only
+            else
+              node scripts/verify-boxed-async.mjs --base "origin/${BASE_REF}"
+            fi
+          else
+            node scripts/verify-boxed-async.mjs --no-diff
+          fi
+
       - name: Install frontend dependencies
         if: steps.scope.outputs.run_frontend == 'true'
         run: pnpm install --frozen-lockfile

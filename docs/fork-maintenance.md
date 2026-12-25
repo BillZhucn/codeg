@@ -128,6 +128,8 @@
     - `node scripts/verify-fork-metadata.mjs`
     - `node scripts/verify-disk-io-guardrails.mjs`
     - `node --test scripts/verify-disk-io-guardrails.test.mjs`
+    - `node scripts/verify-boxed-async.mjs`
+    - `node --test scripts/verify-boxed-async.test.mjs`
     - `node --test scripts/bump-fork-version.test.mjs`
     - `node --test scripts/generate-fork-updater-manifest.test.mjs`
     - `node --test scripts/with-fork-gh.test.mjs`
@@ -140,6 +142,7 @@
   - **Rust 纯静态脚本检查（零编译）**：
     - `bash src-tauri/scripts/check-crate-boundaries.sh`
     - `python3 src-tauri/scripts/check_tracing_targets.py`
+    - `node scripts/verify-boxed-async.mjs --base origin/fork/personal`
     - Web handler 路由检查
     - `bash scripts/test-superpowers-skill-layouts.sh`
 - **重型编译与全矩阵测试统一交由远程 CI**：完整前端静态导出构建（`pnpm build`）、全量前端单测，以及 `AGENTS.md`「代码检查与测试」中列出的 Linux + Windows 6 单元 Rust `desktop` / `server` / `crates` 编译、测试与 `clippy`，统一交由 GitHub Actions（`.github/workflows/fork-test.yml`）在 PR 转为 Ready 后执行，**不得**在本地整套复跑。
@@ -154,5 +157,5 @@
 - **外部会话自动同步与 Codex 被动事件防虚高/自愈**：`src-tauri/src/auto_sync.rs`、`src-tauri/crates/codeg-core/src/db/service/import_service.rs`、`src-tauri/crates/codeg-core/src/db/service/conversation_service.rs`、`src-tauri/crates/codeg-core/src/git_credential.rs`、`src-tauri/crates/codeg-history/src/parsers/codex.rs`、`antigravity.rs`、`cursor.rs`、`sqlite_ro.rs`、`summary_cache.rs`
 - **会话详情「子智能体」与「委派会话」分离、Antigravity `run_workflow` 适配**：`src/lib/session-subagents.ts`（仅含 ACP 原生子智能体）、`src/components/layout/session-details-insights.tsx`、`src/stores/delegated-conversation-status-store.ts`、`src/hooks/use-open-conversation-tab.ts`、`src-tauri/crates/codeg-history/src/parsers/antigravity.rs`
 - **文件工作区按会话分组快关 & 左侧文件夹最近 5 条折叠预览**：`src/components/files/file-workspace-tab-bar.tsx`、`src/components/files/file-workspace-panel.tsx`、`src/components/conversations/sidebar-conversation-list.tsx`、`src/components/conversations/sidebar-conversation-grouping.ts`
-- **双源 GitHub 更新提醒、发版校验、PR 工作流封装与磁盘 I/O 守卫脚本**：`src-tauri/src/update/`、`scripts/verify-fork-metadata.mjs`、`scripts/verify-disk-io-guardrails.mjs`、`scripts/extract-fork-release-notes.mjs`、`scripts/with-fork-gh.mjs`、`scripts/fork-pr-workflow.mjs`、`scripts/fork-pr-workflow.test.mjs`、`FORK_CHANGELOG.md`
-- **ACP 上游版本巡检、隔离 A/B 冒烟验证与自动升级工作流**：`scripts/acp-upstream-verify.mjs`、`scripts/acp-upstream-verify.test.mjs`、`.github/workflows/fork-acp-verify.yml`、`scripts/acp-pr-autopromote.mjs`、`scripts/acp-pr-autopromote.test.mjs`、`.github/workflows/fork-acp-autopromote.yml`（每日 02:15 UTC + 手动触发；仅在 Linux + Windows 隔离临时目录 + 本地 loopback Mock 网关双双通过后创建升级 PR。由于纯 ACP 升级已归入免 Codex 审查层，配置 `FORK_ACP_BOT_TOKEN` 时 `fork-acp-verify.yml` 直接以 `--ready` 创建 PR 触发一次完整 `Fork CI`，不再调用 `@codex review`，**绝不自动合并或自动发版**，保留人工一键 Merge 拍板；未配置 `FORK_ACP_BOT_TOKEN` 时退回 `GITHUB_TOKEN` 创建 Draft 升级 PR 与补丁 artifact。`fork-acp-autopromote.yml` 与 `acp-pr-autopromote.mjs` 兼容 `gate.codexSatisfied` 门禁。`FORK_ACP_BOT_TOKEN` 权限仅开单仓 `Contents: Read and write`、`Pull requests: Read and write`、`Issues: Read and write`，**禁止授予 `Workflows` 权限**）
+- **双源 GitHub 更新提醒、发版校验、PR 工作流封装与磁盘 I/O / `boxed_async` 守卫脚本**：`src-tauri/src/update/`、`scripts/verify-fork-metadata.mjs`、`scripts/verify-disk-io-guardrails.mjs`、`scripts/verify-boxed-async.mjs`、`scripts/verify-boxed-async.test.mjs`、`scripts/extract-fork-release-notes.mjs`、`scripts/with-fork-gh.mjs`、`scripts/fork-pr-workflow.mjs`、`scripts/fork-pr-workflow.test.mjs`、`FORK_CHANGELOG.md`
+- **ACP 上游版本巡检、隔离 A/B 冒烟验证与自动升级工作流**：`scripts/acp-upstream-verify.mjs`、`scripts/acp-upstream-verify.test.mjs`、`.github/workflows/fork-acp-verify.yml`、`scripts/acp-pr-autopromote.mjs`、`scripts/acp-pr-autopromote.test.mjs`、`.github/workflows/fork-acp-autopromote.yml`（每日 02:15 UTC + 手动触发；仅在 Linux + Windows 隔离临时目录 + 本地 loopback Mock 网关双双通过后创建升级 PR。由于纯 ACP 升级已归入免 Codex 审查层，配置 `FORK_ACP_BOT_TOKEN` 时 `fork-acp-verify.yml` 直接以 `--ready` 创建 PR 触发一次完整 `Fork CI`，不再调用 `@codex review`，**绝不自动合并或自动发版**，保留人工一键 Merge 拍板；未配置 `FORK_ACP_BOT_TOKEN` 时退回 `GITHUB_TOKEN` 创建 Draft 升级 PR 与补丁 artifact。`fork-acp-autopromote.yml` 仅保留手动 `workflow_dispatch` 触发，已移除噪声 `issue_comment` 监听；其与 `acp-pr-autopromote.mjs` 兼容 `gate.codexSatisfied` 门禁。`FORK_ACP_BOT_TOKEN` 权限仅开单仓 `Contents: Read and write`、`Pull requests: Read and write`、`Issues: Read and write`，**禁止授予 `Workflows` 权限**）
