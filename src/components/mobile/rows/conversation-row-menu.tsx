@@ -9,9 +9,15 @@ import {
   PinOff,
   RotateCcw,
   Trash2,
+  Unlink,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
+
+import {
+  useDetachAskConversation,
+  useDetachDelegatedConversation,
+} from "@/components/conversations/use-detach-ask-conversation"
 
 import {
   AlertDialog,
@@ -57,6 +63,9 @@ export function ConversationRowMenu({
 }) {
   const t = useTranslations("Mobile")
   const tCard = useTranslations("Folder.conversationCard")
+  const tAsk = useTranslations("Folder.askConversations")
+  const detachAsk = useDetachAskConversation()
+  const detachDelegate = useDetachDelegatedConversation()
   const { push } = useMobileNavActions()
   const updateConversationLocal = useAppWorkspaceStore(
     (s) => s.updateConversationLocal
@@ -115,6 +124,7 @@ export function ConversationRowMenu({
   // the entry the sheet held: the next back closes it, not the page.
   useHistoryBackDismiss(deleting !== null, () => setDeleting(null))
 
+  const isSubsession = shown != null && shown.parentId != null
   const actions: MobileAction[] = shown
     ? [
         {
@@ -123,7 +133,27 @@ export function ConversationRowMenu({
           icon: ExternalLink,
           onSelect: () => push({ v: "conv", id: shown.id }),
         },
-        ...(shown.unread && shown.turnEndedAt != null
+        ...(isSubsession && shown.kind === "delegate"
+          ? [
+              {
+                key: "detach",
+                label: tAsk("convertToRegular"),
+                icon: Unlink,
+                onSelect: () => detachDelegate(shown.id),
+              },
+            ]
+          : []),
+        ...(isSubsession && (shown.kind === "ask" || shown.kind === "check")
+          ? [
+              {
+                key: "detach",
+                label: tAsk("convertToRegular"),
+                icon: Unlink,
+                onSelect: () => detachAsk(shown.id),
+              },
+            ]
+          : []),
+        ...(!isSubsession && shown.unread && shown.turnEndedAt != null
           ? [
               {
                 key: "read",
@@ -133,18 +163,27 @@ export function ConversationRowMenu({
               },
             ]
           : []),
-        {
-          key: "pin",
-          label: shown.pinned ? t("conversation.unpin") : t("conversation.pin"),
-          icon: shown.pinned ? PinOff : Pin,
-          onSelect: () => togglePin(shown),
-        },
-        {
-          key: "completed",
-          label: shown.completed ? tCard("reopen") : tCard("markCompleted"),
-          icon: shown.completed ? RotateCcw : CircleCheckBig,
-          onSelect: () => setConversationCompleted(shown.id, !shown.completed),
-        },
+        ...(!isSubsession
+          ? [
+              {
+                key: "pin",
+                label: shown.pinned
+                  ? t("conversation.unpin")
+                  : t("conversation.pin"),
+                icon: shown.pinned ? PinOff : Pin,
+                onSelect: () => togglePin(shown),
+              },
+              {
+                key: "completed",
+                label: shown.completed
+                  ? tCard("reopen")
+                  : tCard("markCompleted"),
+                icon: shown.completed ? RotateCcw : CircleCheckBig,
+                onSelect: () =>
+                  setConversationCompleted(shown.id, !shown.completed),
+              },
+            ]
+          : []),
         {
           key: "delete",
           label: t("conversations.delete"),

@@ -111,6 +111,11 @@ export function MobileConversationTopBar({
   const tConv = useTranslations("Folder.conversation")
   const tCard = useTranslations("Folder.conversationCard")
   const runtimeId = tab.runtimeConversationId ?? id
+  const runtimeTitle = useConversationRuntimeStore((s) =>
+    runtimeId != null
+      ? s.byConversationId.get(runtimeId)?.detail?.summary.title
+      : undefined
+  )
   const { exportMarkdown, exportHtml, exportImage } = useConversationExport(
     id,
     runtimeId
@@ -124,6 +129,11 @@ export function MobileConversationTopBar({
   )
 
   const [sheetOpen, setSheetOpen] = useState(false)
+  const [renamedTitle, setRenamedTitle] = useState<{
+    id: number
+    from: string | undefined
+    value: string
+  } | null>(null)
   // Mounted from the first time it is asked for: until then nothing here
   // reads the panel or the terminals.
   const [filesMounted, setFilesMounted] = useState(false)
@@ -137,7 +147,11 @@ export function MobileConversationTopBar({
     tabId: string
   } | null>(null)
 
-  const rawTitle = summary?.title ?? tab.title
+  const baseTitle = summary?.title ?? runtimeTitle ?? tab.title
+  const rawTitle =
+    (id != null && renamedTitle?.id === id && baseTitle === renamedTitle.from
+      ? renamedTitle.value
+      : undefined) ?? baseTitle
   const title =
     id == null
       ? t("newTitle")
@@ -153,12 +167,19 @@ export function MobileConversationTopBar({
             key: "new",
             label: t("newConversation"),
             icon: SquarePen,
-            onSelect: () =>
+            onSelect: () => {
+              const isChatFolder =
+                tab.isChat ||
+                useAppWorkspaceStore
+                  .getState()
+                  .allFolders.find((f) => f.id === tab.folderId)?.kind ===
+                  "chat"
               nav.push(
-                tab.isChat
+                isChatFolder
                   ? { v: "new", folderId: null, chat: true }
                   : { v: "new", folderId: tab.folderId, chat: false }
-              ),
+              )
+            },
           },
           {
             key: "rename",
@@ -234,6 +255,7 @@ export function MobileConversationTopBar({
     if (!next || next === rawTitle) return
     try {
       await updateConversationTitle(target.id, next)
+      setRenamedTitle({ id: target.id, from: baseTitle, value: next })
       void refreshConversations()
     } catch (err) {
       console.error("[MobileConversation] rename:", err)

@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
+import { personalAgentConversationTarget } from "@/lib/api"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 
 import { parseMobileLocation } from "./mobile-location"
@@ -36,6 +37,14 @@ export function MobileDeepLink() {
     return { rawFolderId: params.get("folderId"), rawConversationId }
   })
   const ranRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     if (ranRef.current || link === null) return
@@ -69,10 +78,40 @@ export function MobileDeepLink() {
         } catch (err) {
           console.error("[MobileDeepLink] open folder failed:", err)
         }
+        if (!mountedRef.current) return
       }
-      const found = useAppWorkspaceStore
+      let found = useAppWorkspaceStore
         .getState()
         .conversations.some((c) => c.id === conversationId)
+      if (!found) {
+        try {
+          const target = await personalAgentConversationTarget(conversationId)
+          if (!mountedRef.current) return
+          found = true
+          const latestStore = useAppWorkspaceStore.getState()
+          const targetFolder = latestStore.allFolders.find(
+            (f) => f.id === target.folder_id
+          )
+          const isRegularFolder =
+            targetFolder == null || targetFolder.kind === "regular"
+          if (
+            isRegularFolder &&
+            target.folder_id !== folderId &&
+            !latestStore.folders.some((f) => f.id === target.folder_id)
+          ) {
+            try {
+              await latestStore.addFolderToWorkspaceById(target.folder_id)
+            } catch (err) {
+              console.error("[MobileDeepLink] open folder failed:", err)
+            }
+            if (!mountedRef.current) return
+          }
+        } catch {
+          if (!mountedRef.current) return
+          found = false
+        }
+      }
+      if (!mountedRef.current) return
       if (!found) {
         toast.error(t("linkNotFound"))
         giveUp()

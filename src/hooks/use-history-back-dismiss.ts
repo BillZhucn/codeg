@@ -82,10 +82,12 @@ export function backDismissLayerOpen(): boolean {
  * this hook existed.
  *
  * `onDismiss` is read through a ref, so callers can pass an inline callback.
+ * Returning `false` means the dismissal was refused and re-arms the history
+ * entry so a subsequent back gesture calls `onDismiss` again.
  */
 export function useHistoryBackDismiss(
   active: boolean,
-  onDismiss: () => void
+  onDismiss: () => boolean | void
 ): void {
   const onDismissRef = useRef(onDismiss)
   useEffect(() => {
@@ -94,41 +96,49 @@ export function useHistoryBackDismiss(
 
   useEffect(() => {
     if (!active) return
-    const top = currentDepth()
-    let depth: number
-    if (top > 0 && !heldDepths.has(top)) {
-      // A leftover on top — this layer's own across a StrictMode remount,
-      // another layer's that closed in the same commit this one opened, or
-      // one an earlier close or a reload left behind. Take it over.
-      depth = top
-    } else {
-      depth = top + 1
-      const prev: unknown = window.history.state
-      window.history.pushState(
-        {
-          ...(prev && typeof prev === "object" ? prev : {}),
-          [DEPTH_KEY]: depth,
-        },
-        ""
-      )
+    let depth = 0
+    let held = false
+    let disposed = false
+    const arm = () => {
+      const top = currentDepth()
+      if (top > 0 && !heldDepths.has(top)) {
+        // A leftover on top — this layer's own across a StrictMode remount,
+        // another layer's that closed in the same commit this one opened, or
+        // one an earlier close or a reload left behind. Take it over.
+        depth = top
+      } else {
+        depth = top + 1
+        const prev: unknown = window.history.state
+        window.history.pushState(
+          {
+            ...(prev && typeof prev === "object" ? prev : {}),
+            [DEPTH_KEY]: depth,
+          },
+          ""
+        )
+      }
+      heldDepths.add(depth)
+      held = true
     }
-    heldDepths.add(depth)
-    let held = true
     const release = () => {
       if (!held) return
       held = false
       heldDepths.delete(depth)
     }
+    arm()
     const handlePopState = () => {
       if (!held) return
       // At or above this layer's entry: the traversal went elsewhere — a back
       // that closed a layer stacked above, or a forward onto an entry above.
       if (currentDepth() >= depth) return
       release()
-      onDismissRef.current()
+      if (onDismissRef.current() === false && !disposed) {
+        arm()
+      }
     }
     window.addEventListener("popstate", handlePopState)
     return () => {
+      disposed = true
       window.removeEventListener("popstate", handlePopState)
       release()
     }

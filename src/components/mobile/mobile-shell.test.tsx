@@ -4,8 +4,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const h = vi.hoisted(() => ({
   toastError: vi.fn(),
+  personalAgentConversationTarget: vi.fn(),
   viewerOpen: false,
   hostMounts: 0,
+}))
+vi.mock("@/lib/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/api")>()),
+  personalAgentConversationTarget: h.personalAgentConversationTarget,
+}))
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/platform")>()),
+  subscribe: vi.fn().mockResolvedValue(() => {}),
+  onTransportReconnect: vi.fn(() => () => {}),
+}))
+vi.mock("@/lib/transport/web-connection-store", () => ({
+  getWebConnectionSnapshot: () => "connected",
+  subscribeWebConnection: () => () => {},
 }))
 vi.mock("sonner", () => ({ toast: { error: h.toastError } }))
 // The conversations list's own tests cover its sync; here it would only reach a backend.
@@ -137,6 +151,8 @@ const viewport = (() => {
 
 beforeEach(() => {
   h.toastError.mockReset()
+  h.personalAgentConversationTarget.mockReset()
+  h.personalAgentConversationTarget.mockRejectedValue(new Error("not found"))
   h.viewerOpen = false
   h.hostMounts = 0
   localStorage.removeItem("codeg:mobile-list-hidden")
@@ -219,7 +235,7 @@ describe("MobileShell", () => {
     )
   })
 
-  it("opens a draft above the tab shown, which stays selected under it", () => {
+  it("opens a draft above the tab shown, which stays selected under it", async () => {
     useAppWorkspaceStore.setState({
       allFolders: [{ id: 7, kind: "regular" }] as never,
       activeFolderId: 7,
@@ -229,7 +245,13 @@ describe("MobileShell", () => {
     fireEvent.click(screen.getByRole("button", { name: M.newConversation }))
     expect(address()).toBe("/mobile?tab=tasks&v=new&folderId=7")
     expect(screen.queryByRole("navigation", { name: M.tabBar })).toBeNull()
-    act(() => window.history.back())
+    await act(async () => {
+      const popped = new Promise((resolve) =>
+        window.addEventListener("popstate", resolve, { once: true })
+      )
+      window.history.back()
+      await popped
+    })
   })
 
   it("says so when the linked conversation is gone", async () => {
@@ -241,7 +263,89 @@ describe("MobileShell", () => {
     renderShell()
     hydrate([1])
     await waitFor(() => expect(h.toastError).toHaveBeenCalled())
+    expect(h.personalAgentConversationTarget).toHaveBeenCalledWith(42)
     expect(address()).toBe("/mobile?tab=conversations")
+  })
+
+  it("opens a deep link to a sub-session missing from root conversations", async () => {
+    h.personalAgentConversationTarget.mockResolvedValue({
+      conversation_id: 99,
+      folder_id: 7,
+      agent_type: "codex",
+      title: "Sub-session",
+    })
+    window.history.replaceState(
+      null,
+      "",
+      "/mobile?folderId=7&conversationId=99"
+    )
+    renderShell()
+    hydrate([1])
+    await waitFor(() =>
+      expect(address()).toBe("/mobile?tab=conversations&v=conv&id=99")
+    )
+    expect(h.personalAgentConversationTarget).toHaveBeenCalledWith(99)
+    expect(h.toastError).not.toHaveBeenCalled()
+  })
+
+  it("keeps deep-link lookup alive when opening its folder toggles conversationsLoading", async () => {
+    let resolveTarget!: (value: {
+      conversation_id: number
+      folder_id: number
+      agent_type: string
+      title: string
+    }) => void
+    const addFolderToWorkspaceById = vi.fn(async (id: number) => {
+      useAppWorkspaceStore.setState({ conversationsLoading: true })
+      await Promise.resolve()
+      useAppWorkspaceStore.setState({
+        folders: [{ id: 7 }, { id }] as never,
+        conversationsLoading: false,
+      })
+      return { id } as never
+    })
+    h.personalAgentConversationTarget.mockReturnValue(
+      new Promise((resolve) => {
+        resolveTarget = resolve
+      })
+    )
+    window.history.replaceState(
+      null,
+      "",
+      "/mobile?folderId=8&conversationId=99"
+    )
+    renderShell()
+    act(() => {
+      useAppWorkspaceStore.setState({
+        foldersHydrated: true,
+        conversationsLoading: false,
+        folders: [{ id: 7 }] as never,
+        conversations: [{ id: 1, folder_id: 7 }] as never,
+        addFolderToWorkspaceById,
+      })
+    })
+    await waitFor(() =>
+      expect(addFolderToWorkspaceById).toHaveBeenCalledWith(8)
+    )
+    await waitFor(() =>
+      expect(h.personalAgentConversationTarget).toHaveBeenCalledWith(99)
+    )
+    act(() => {
+      useAppWorkspaceStore.setState({ conversationsLoading: true })
+    })
+    await act(async () => {
+      resolveTarget({
+        conversation_id: 99,
+        folder_id: 8,
+        agent_type: "codex",
+        title: "Sub-session",
+      })
+      await Promise.resolve()
+    })
+    await waitFor(() =>
+      expect(address()).toBe("/mobile?tab=conversations&v=conv&id=99")
+    )
+    expect(h.toastError).not.toHaveBeenCalled()
   })
 
   it("opens a Settings page in place of a Settings window, while it is here", () => {
