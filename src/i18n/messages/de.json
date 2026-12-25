@@ -2618,7 +2618,20 @@
         "toolError": "Fehler",
         "turnFailed": "Runde fehlgeschlagen"
       },
-      "moreActions": "Weitere Aktionen"
+      "moreActions": "Weitere Aktionen",
+      "forgeWatch": {
+        "watchingPr": "PR #{number}",
+        "watchingAction": "Run #{id}",
+        "watchingCount": "{count} Überwachungen",
+        "popoverTitle": "Aktive Überwachungen dieser Sitzung",
+        "pullRequest": "Pull Request",
+        "workflowRun": "Workflow-Lauf",
+        "stopWatching": "Überwachung von {target} beenden",
+        "stopFailed": "Überwachung konnte nicht beendet werden: {detail}",
+        "notePrefix": "Notiz: {note}",
+        "errorPrefix": "Fehler: {error}",
+        "openExternal": "Im Browser öffnen"
+      }
     },
     "sessionDetails": {
       "menuLabel": "Sitzungsdetails",
@@ -6735,6 +6748,11 @@
       "label": "To-do-Aufgaben erstellen",
       "short": "Erstellt und verwaltet Arbeitsaufgaben.",
       "hint": "Stellt aus der Unterhaltung heraus eine Karte auf das To-do-Board. Standardmäßig aus – schreibt App-Zustand."
+    },
+    "forgeWatch": {
+      "label": "PRs und Actions überwachen",
+      "short": "Pull Requests und Workflow-Läufe überwachen und die Sitzung automatisch wecken.",
+      "hint": "Erlaubt Agenten, Hintergrund-Überwachungen für GitHub/GitLab/Gitea Pull/Merge Requests und GitHub Actions Workflows mit den Konten aus Einstellungen → Versionskontrolle anzulegen. Statt in einer Schleife zu pollen, beendet der Agent seinen Zug und Codeg weckt die Sitzung automatisch bei CI-Ergebnissen, neuen oder bearbeiteten Reviews/Kommentaren (standardmäßig inkl. Bot-Updates), Konflikten oder Abschluss. Das Deaktivieren wirkt sofort."
     }
   },
   "DesktopNotificationSettings": {

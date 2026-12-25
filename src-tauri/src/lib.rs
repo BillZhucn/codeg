@@ -47,6 +47,7 @@ pub mod deep_link;
 pub mod extensions;
 pub use codeg_core::folder_links;
 pub use codeg_work::forge;
+pub mod forge_watch;
 pub use codeg_core::git_credential;
 pub use codeg_core::git_repo;
 /// The SpaceRing Harness catalog: the one client, cache and set of rules
@@ -1322,6 +1323,7 @@ mod tauri_app {
                         question_config,
                         session_info_config,
                         session_messaging_config,
+                        forge_watch_config,
                         chat_authoring_config,
                         browser_tools_config,
                         computer_tools_config,
@@ -1339,6 +1341,18 @@ mod tauri_app {
                     app.manage(question_config.clone());
                     app.manage(session_info_config.clone());
                     app.manage(session_messaging_config.clone());
+                    app.manage(forge_watch_config.clone());
+                    let forge_watch_service =
+                        std::sync::Arc::new(crate::forge_watch::ForgeWatchService::new(
+                            std::sync::Arc::new(db::AppDatabase {
+                                conn: db_conn.clone(),
+                            }),
+                            std::sync::Arc::new(cm_state.clone_ref()),
+                            crate::web::event_bridge::EventEmitter::from_app(app.handle()),
+                            effective_data_dir.clone(),
+                            forge_watch_config.clone(),
+                        ));
+                    app.manage(forge_watch_service.clone());
                     app.manage(chat_authoring_config.clone());
                     app.manage(browser_tools_config.clone());
                     // The desktop app always serves computer use (its service
@@ -1358,6 +1372,7 @@ mod tauri_app {
                     let question_for_init = question_config.clone();
                     let session_info_for_init = session_info_config.clone();
                     let session_messaging_for_init = session_messaging_config.clone();
+                    let forge_watch_for_init = forge_watch_config.clone();
                     let chat_authoring_for_init = chat_authoring_config.clone();
                     let browser_tools_for_init = browser_tools_config.clone();
                     let computer_tools_for_init = computer_tools_config.clone();
@@ -1385,6 +1400,11 @@ mod tauri_app {
                         crate::commands::session_messaging::apply_persisted_session_messaging_config(
                             &db_for_init,
                             &session_messaging_for_init,
+                        )
+                        .await;
+                        crate::commands::forge_watch::apply_persisted_forge_watch_config(
+                            &db_for_init,
+                            &forge_watch_for_init,
                         )
                         .await;
                         crate::commands::chat_authoring::apply_persisted_chat_authoring_config(
@@ -1497,7 +1517,8 @@ mod tauri_app {
                             session_messaging_config.clone(),
                             effective_data_dir.clone(),
                         ),
-                    ));
+                    ))
+                    .with_forge_watch(forge_watch_service);
                     // Bind through the service handle rather than a bare
                     // `listener.run` spawn: it keeps the bind error and the
                     // accept-loop handle around, which is what lets the
@@ -1653,6 +1674,19 @@ mod tauri_app {
                     effective_data_dir.clone(),
                 ) {
                     tauri::async_runtime::spawn(crate::automation::run_automation_engine(engine));
+                }
+
+                // Session-scoped PR / GitHub Actions watch poller (one per data dir).
+                if let Some(lock_guard) =
+                    crate::forge_watch::poll::acquire_watch_lock(&effective_data_dir)
+                {
+                    let fw_service = app
+                        .state::<std::sync::Arc<crate::forge_watch::ForgeWatchService>>()
+                        .inner()
+                        .clone();
+                    tauri::async_runtime::spawn(crate::forge_watch::poll::run_poller(
+                        fw_service, lock_guard,
+                    ));
                 }
 
                 // Work-task engine: drives the todo→…→done pipeline, settles

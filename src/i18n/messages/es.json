@@ -2618,7 +2618,20 @@
         "toolError": "Error",
         "turnFailed": "Turno fallido"
       },
-      "moreActions": "Más acciones"
+      "moreActions": "Más acciones",
+      "forgeWatch": {
+        "watchingPr": "PR #{number}",
+        "watchingAction": "Run #{id}",
+        "watchingCount": "{count} vigilancias",
+        "popoverTitle": "Vigilancias activas de esta sesión",
+        "pullRequest": "Pull request",
+        "workflowRun": "Ejecución de flujo",
+        "stopWatching": "Dejar de vigilar {target}",
+        "stopFailed": "No se pudo detener la vigilancia: {detail}",
+        "notePrefix": "Nota: {note}",
+        "errorPrefix": "Error: {error}",
+        "openExternal": "Abrir en el navegador"
+      }
     },
     "sessionDetails": {
       "menuLabel": "Detalles de la sesión",
@@ -6735,6 +6748,11 @@
       "label": "Crear tareas pendientes",
       "short": "Crea y gestiona tareas de trabajo.",
       "hint": "Añade una tarjeta al tablero de pendientes desde la conversación. Desactivado por defecto: escribe estado de la aplicación."
+    },
+    "forgeWatch": {
+      "label": "Vigilar PRs y Actions",
+      "short": "Supervisa pull requests y flujos de trabajo y reactiva la sesión automáticamente.",
+      "hint": "Permite a los agentes registrar vigilancias en segundo plano para pull/merge requests de GitHub/GitLab/Gitea y ejecuciones de GitHub Actions usando las cuentas de Configuración → Control de versiones. En lugar de hacer polling en bucle, el agente termina su turno y Codeg reactiva la sesión cuando el CI finaliza o falla, llegan o se editan revisiones/comentarios (incluidos bots por defecto), aparecen conflictos o el PR/ejecución termina. Desactivarlo surte efecto de inmediato."
     }
   },
   "DesktopNotificationSettings": {

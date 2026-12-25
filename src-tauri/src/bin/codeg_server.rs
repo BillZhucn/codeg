@@ -427,6 +427,7 @@ async fn async_main(
         question_config,
         session_info_config,
         session_messaging_config,
+        forge_watch_config,
         chat_authoring_config,
         browser_tools_config,
         computer_tools_config,
@@ -438,6 +439,15 @@ async fn async_main(
             data_dir.clone(),
         )
     };
+    let forge_watch_service = Arc::new(codeg_lib::forge_watch::ForgeWatchService::new(
+        Arc::new(codeg_lib::db::AppDatabase {
+            conn: db.conn.clone(),
+        }),
+        Arc::new(connection_manager.clone_ref()),
+        emitter.clone(),
+        data_dir.clone(),
+        forge_watch_config.clone(),
+    ));
     let state = Arc::new(AppState {
         db,
         connection_manager,
@@ -459,6 +469,8 @@ async fn async_main(
         question_config: question_config.clone(),
         session_info_config: session_info_config.clone(),
         session_messaging_config: session_messaging_config.clone(),
+        forge_watch_config: forge_watch_config.clone(),
+        forge_watch_service,
         chat_authoring_config: chat_authoring_config.clone(),
         browser_tools_config: browser_tools_config.clone(),
         computer_tools_config: computer_tools_config.clone(),
@@ -516,6 +528,11 @@ async fn async_main(
     codeg_lib::commands::session_messaging::apply_persisted_session_messaging_config(
         &state.db.conn,
         &session_messaging_config,
+    )
+    .await;
+    codeg_lib::commands::forge_watch::apply_persisted_forge_watch_config(
+        &state.db.conn,
+        &forge_watch_config,
     )
     .await;
     // Same for the chat-authoring flags, so the first companion launch knows
@@ -663,7 +680,8 @@ async fn async_main(
                 session_messaging_config.clone(),
                 state.data_dir.clone(),
             ),
-        ));
+        ))
+        .with_forge_watch(state.forge_watch_service.clone());
         // Bind through the service handle rather than a bare `listener.run`
         // spawn: it keeps the bind error and the accept-loop handle around, so
         // the workspace status indicator can report why the broker socket is
@@ -771,6 +789,14 @@ async fn async_main(
         state.data_dir.clone(),
     ) {
         tokio::spawn(codeg_lib::automation::run_automation_engine(engine));
+    }
+
+    // Session-scoped PR / GitHub Actions watch poller (mirrors lib.rs setup).
+    if let Some(lock_guard) = codeg_lib::forge_watch::poll::acquire_watch_lock(&state.data_dir) {
+        tokio::spawn(codeg_lib::forge_watch::poll::run_poller(
+            state.forge_watch_service.clone(),
+            lock_guard,
+        ));
     }
 
     // Headless `codeg-cli` runs (mirrors lib.rs setup): the policy backstop

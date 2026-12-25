@@ -2,6 +2,7 @@ import {
   Bubbles,
   CalendarClock,
   Code2,
+  GitPullRequest,
   Globe,
   HelpCircle,
   ListTodo,
@@ -42,6 +43,7 @@ type AgentToolCopy =
   | "ask"
   | "sessions"
   | "sessionMessaging"
+  | "forgeWatch"
   | "browser"
   | "browserEval"
   | "computer"
@@ -103,6 +105,12 @@ export const AGENT_TOOL_GROUPS: Record<
     short: "sessionMessaging.short",
     hint: "sessionMessaging.hint",
     icon: MessagesSquare,
+  },
+  forge_watch: {
+    label: "forgeWatch.label",
+    short: "forgeWatch.short",
+    hint: "forgeWatch.hint",
+    icon: GitPullRequest,
   },
   browser: {
     label: "browser.label",

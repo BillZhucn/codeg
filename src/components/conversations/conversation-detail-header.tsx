@@ -66,6 +66,7 @@ import {
 } from "./active-session-details"
 import { SessionDetailsDialog } from "./session-details-dialog"
 import { ConversationHeaderTags } from "./conversation-tag-picker"
+import { ConversationForgeWatchBadge } from "./conversation-forge-watch-badge"
 import { useIsMobile } from "@/hooks/use-mobile"
 import {
   ExtensionSessionHeaderActions,
@@ -368,6 +369,7 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
           folderId={folderId}
           onOpenConversation={handleFocusTab}
         />
+        <ConversationForgeWatchBadge conversationId={conversationId} />
         {beforeMenuActions}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
