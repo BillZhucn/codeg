@@ -282,10 +282,186 @@ jobs:
           cargo clippy -p codeg -p codeg-core -p codeg-acp -p codeg-history --lib --bins -- -D warnings
           cargo clippy -p codeg --no-default-features --features server-bin --lib --bins -- -D warnings
 
+  build-speech:
+    if: github.repository != 'spacering-net/codeg'
+    name: Build speech engine (Windows x64)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      MODEL_URL: https://huggingface.co/handy-computer/SenseVoiceSmall-gguf/resolve/ff8f085a8fa2e5ccae0e849ef19ebc6dc18e608b/SenseVoiceSmall-Q8_0.gguf
+      MODEL_SHA256: 6c759ee4c9748c9b3f7a5a60ca74f0f7e685fb9d45d1378fce7cfd62f59adf29
+      VAD_URL: https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/resolve/a9b2d61c20ae4ddf3644edb34969e8185a485448/silero-vad-v6.2-F32.gguf
+      VAD_SHA256: 0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: key
+        name: Hash the engine's sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="$(node src-tauri/scripts/build-speech.mjs --cache-key)"
+          test -n "$key"
+          echo "key=${key}" | tee -a "$GITHUB_OUTPUT"
+
+      - id: built
+        name: Restore cached speech engine
+        uses: actions/cache/restore@v4
+        with:
+          path: dist/codeg-speech
+          key: fork-codeg-speech-x86_64-pc-windows-msvc-${{ steps.key.outputs.key }}
+
+      - name: Install Rust stable
+        if: steps.built.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install the Vulkan SDK (Windows x64)
+        if: steps.built.outputs.cache-hit != 'true'
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.309.0
+          cache: true
+
+      - name: Install SPIRV-Headers (Windows x64)
+        if: steps.built.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          vcpkg install spirv-headers:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install spirv-headers failed" }
+          $prefix = "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows" -replace '\\','/'
+          Add-Content $env:GITHUB_ENV "CMAKE_PREFIX_PATH=$prefix"
+
+      - name: Enable long paths (Windows)
+        if: steps.built.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
+
+      - name: Build speech engine
+        if: steps.built.outputs.cache-hit != 'true'
+        shell: bash
+        run: node src-tauri/scripts/build-speech.mjs --target x86_64-pc-windows-msvc --out dist/codeg-speech
+
+      - name: Check what it links
+        if: steps.built.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/codeg-speech
+          ls -la
+          bad=0
+          for file in *.exe *.dll; do
+            [ -f "$file" ] || continue
+            dlls="$(llvm-objdump -p "$file" | tr -d '\r' | sed -n 's/^ *DLL Name: *//p' | tr 'A-Z' 'a-z')"
+            test -n "$dlls"
+            for dll in $dlls; do
+              case "$dll" in
+                vcruntime*|msvcp*|vcomp*|concrt*|libomp*)
+                  if [ -z "$(find . -iname "$dll")" ]; then
+                    echo "FATAL: $file needs $dll, which is not packed"
+                    bad=1
+                  fi
+                  ;;
+              esac
+            done
+          done
+          exit "$bad"
+
+      - id: models
+        name: Restore test models
+        if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: models
+          key: codeg-speech-test-models-${{ env.MODEL_SHA256 }}-${{ env.VAD_SHA256 }}
+          enableCrossOsArchive: true
+
+      - name: Download test models
+        if: steps.built.outputs.cache-hit != 'true' && steps.models.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p models
+          curl -fL --retry 5 --retry-all-errors -o models/asr.gguf "$MODEL_URL"
+          curl -fL --retry 5 --retry-all-errors -o models/vad.gguf "$VAD_URL"
+
+      - name: Check test models
+        if: steps.built.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sum() { openssl dgst -sha256 "$1" | tr -d '\r' | awk '{print $NF}'; }
+          test "$(sum models/asr.gguf)" = "$MODEL_SHA256"
+          test "$(sum models/vad.gguf)" = "$VAD_SHA256"
+
+      - name: Keep test models
+        if: steps.built.outputs.cache-hit != 'true' && steps.models.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: models
+          key: codeg-speech-test-models-${{ env.MODEL_SHA256 }}-${{ env.VAD_SHA256 }}
+          enableCrossOsArchive: true
+
+      - name: Recognise a sentence (CPU)
+        if: steps.built.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          time dist/codeg-speech/codeg-speech --self-test --cpu \
+            --model models/asr.gguf --vad models/vad.gguf \
+            --wav src-tauri/apps/codeg-speech/testdata/self-test.wav | tee out.txt
+          grep -iE '^text: .*(warning|backend)' out.txt
+
+      - name: Recognise a sentence (whatever backend it picks)
+        if: steps.built.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          time dist/codeg-speech/codeg-speech --self-test \
+            --model models/asr.gguf --vad models/vad.gguf \
+            --wav src-tauri/apps/codeg-speech/testdata/self-test.wav | tee out.txt
+          grep -iE '^text: .*(warning|backend)' out.txt
+
+      - name: Recognise a sentence from a Chinese path (Windows)
+        if: steps.built.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "语音 引擎"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item -Recurse dist/codeg-speech (Join-Path $dir "程序")
+          Copy-Item models/asr.gguf (Join-Path $dir "模型.gguf")
+          Copy-Item models/vad.gguf (Join-Path $dir "断句.gguf")
+          Copy-Item src-tauri/apps/codeg-speech/testdata/self-test.wav (Join-Path $dir "录音.wav")
+          $out = & (Join-Path $dir "程序/codeg-speech.exe") --self-test `
+            --model (Join-Path $dir "模型.gguf") --vad (Join-Path $dir "断句.gguf") `
+            --wav (Join-Path $dir "录音.wav") | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "the self-test failed with $LASTEXITCODE" }
+          if ($out -notmatch "(?im)^text: .*(warning|backend)") { throw "not the sentence that was spoken" }
+
+      - name: Save cached speech engine
+        if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: dist/codeg-speech
+          key: fork-codeg-speech-x86_64-pc-windows-msvc-${{ steps.key.outputs.key }}
+
+      - name: Upload speech engine artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: codeg-speech-x86_64-pc-windows-msvc
+          path: dist/codeg-speech
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
   build-and-publish-windows:
-    if: always() && github.repository != 'spacering-net/codeg' && needs.prepare-and-frontend.result == 'success' && (needs.check-rust.result == 'success' || needs.check-rust.result == 'skipped')
+    if: always() && github.repository != 'spacering-net/codeg' && needs.prepare-and-frontend.result == 'success' && (needs.check-rust.result == 'success' || needs.check-rust.result == 'skipped') && needs.build-speech.result == 'success'
     name: Build & publish Windows x64 NSIS
-    needs: [prepare-and-frontend, check-rust]
+    needs: [prepare-and-frontend, check-rust, build-speech]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -325,6 +501,12 @@ jobs:
           name: codeg-fork-release-notes
           path: .release-meta
 
+      - name: Download speech engine (Windows x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: codeg-speech-x86_64-pc-windows-msvc
+          path: artifacts/codeg-speech
+
       - name: Verify prebuilt frontend dist
         shell: bash
         run: |
@@ -338,11 +520,12 @@ jobs:
 
       - name: Stage sidecars for Tauri bundle
         shell: bash
-        run: node src-tauri/scripts/prepare-sidecars.mjs --target x86_64-pc-windows-msvc
+        run: node src-tauri/scripts/prepare-sidecars.mjs --target x86_64-pc-windows-msvc --speech-from artifacts/codeg-speech
 
       - name: Verify sidecars landed
         shell: bash
         run: |
+          set -euo pipefail
           for bin in codeg-mcp codeg-computer-helper codeg-cli; do
             file="src-tauri/binaries/${bin}-x86_64-pc-windows-msvc.exe"
             if [ ! -s "$file" ]; then
@@ -350,6 +533,24 @@ jobs:
               exit 1
             fi
           done
+          speech_dir="src-tauri/binaries/codeg-speech"
+          if [ ! -s "${speech_dir}/codeg-speech.exe" ]; then
+            echo "FATAL: ${speech_dir}/codeg-speech.exe missing or empty after prepare-sidecars"
+            exit 1
+          fi
+          for dll in transcribe ggml ggml-base ggml-vulkan; do
+            if [ ! -s "${speech_dir}/${dll}.dll" ]; then
+              echo "FATAL: ${speech_dir}/${dll}.dll missing or empty after prepare-sidecars"
+              exit 1
+            fi
+          done
+          shopt -s nullglob
+          cpu_dlls=("${speech_dir}"/ggml-cpu*.dll)
+          if [ "${#cpu_dlls[@]}" -eq 0 ]; then
+            echo "FATAL: ${speech_dir}/ggml-cpu*.dll missing after prepare-sidecars"
+            exit 1
+          fi
+          ls -la "${speech_dir}"
 
       - id: signing
         name: Check Tauri signing configuration

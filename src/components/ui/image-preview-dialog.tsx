@@ -82,7 +82,16 @@ function ImagePreviewDialog(props: ImagePreviewDialogProps) {
   )
 }
 
-function PreviewContent({
+type PreviewContentProps = ImagePreviewDialogProps & {
+  pressedOverlayRef: RefObject<boolean>
+}
+
+/** Mounted only while open, and anew for another picture: each opens whole. */
+function PreviewContent(props: PreviewContentProps) {
+  return <PicturePreview key={props.src} {...props} />
+}
+
+function PicturePreview({
   src,
   alt,
   onOpenChange,
