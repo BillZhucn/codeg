@@ -79,6 +79,21 @@ const NON_CALL_KEYWORDS = new Set([
   "Err",
 ])
 
+const DECL_PREFIX_KEYWORDS = new Set([
+  "fn",
+  "struct",
+  "enum",
+  "trait",
+  "type",
+  "mod",
+  "macro_rules",
+  "impl",
+  "use",
+  "const",
+  "static",
+  "extern",
+])
+
 function isIdentBoundaryBefore(source, index) {
   if (index <= 0) return true
   return !/[\p{ID_Continue}_]/u.test(source[index - 1])
@@ -1365,7 +1380,7 @@ function parseRootFile(rawSource, relPath, appStateFields) {
     if (paren === -1) continue
     const before = scanCode.slice(Math.max(0, bm.index - 24), bm.index)
     const prevWordMatch = before.match(/([A-Za-z_][A-Za-z0-9_]*)\s*$/)
-    if (prevWordMatch && NON_CALL_KEYWORDS.has(prevWordMatch[1])) continue
+    if (prevWordMatch && DECL_PREFIX_KEYWORDS.has(prevWordMatch[1])) continue
     // Also skip `::ident` handled by qualifiedCalls (negative lookbehind covers `:`).
     if (importedByLocal.has(ident) || useInfo.wildcardPaths.length > 0) {
       bareCalls.add(ident)

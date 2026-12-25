@@ -232,15 +232,17 @@ test("root call index resolves qualified, aliased, imported, AppState fields, an
       "fn handler() { tauri::generate_handler![crate::commands::acp::fat_cmd] }",
     "src-tauri/src/web/handlers/demo.rs": [
       "use crate::commands::folders as fld;",
-      "use crate::commands::extra::explicit_fn;",
+      "use crate::commands::extra::{explicit_fn, returned_fn, matched_fn};",
       "pub async fn same_name_handler() {",
       "    same_name_handler_core().await;",
       "    folders::direct_fn().await;",
       "    fld::aliased_fn().await;",
       "    explicit_fn().await;",
+      "    match matched_fn().await { _ => {} }",
       "    crate::scratch_sweep_task().await;",
       "    state.delegation_broker.detach_child(1).await;",
       "    obj.set_keep_pages_alive(true).await;",
+      "    return returned_fn().await;",
       "}",
     ].join("\n"),
   }
@@ -277,6 +279,26 @@ test("root call index resolves qualified, aliased, imported, AppState fields, an
         moduleName: "extra",
         modulePath: ["commands", "extra"],
         name: "explicit_fn",
+      }),
+      index
+    ).length > 0
+  )
+  assert.ok(
+    findRootCallSites(
+      makeCand({
+        moduleName: "extra",
+        modulePath: ["commands", "extra"],
+        name: "returned_fn",
+      }),
+      index
+    ).length > 0
+  )
+  assert.ok(
+    findRootCallSites(
+      makeCand({
+        moduleName: "extra",
+        modulePath: ["commands", "extra"],
+        name: "matched_fn",
       }),
       index
     ).length > 0
