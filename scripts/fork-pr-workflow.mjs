@@ -1049,7 +1049,17 @@ export function findExistingCodexReviewTrigger(
     }
   }
 
-  const matched = latestMatchingTagged ?? latestUntaggedTrigger
+  let matched = latestMatchingTagged
+  if (!matched) {
+    matched = latestUntaggedTrigger
+  } else if (
+    latestUntaggedTrigger &&
+    Number.isFinite(latestMatchingTaggedMs) &&
+    Number.isFinite(latestUntaggedTriggerMs) &&
+    latestUntaggedTriggerMs > latestMatchingTaggedMs
+  ) {
+    matched = latestUntaggedTrigger
+  }
   if (matched) {
     if (
       normalizedHeadSha &&
