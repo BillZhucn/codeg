@@ -2618,7 +2618,20 @@
         "toolError": "Erro",
         "turnFailed": "Turno com falha"
       },
-      "moreActions": "Mais ações"
+      "moreActions": "Mais ações",
+      "forgeWatch": {
+        "watchingPr": "PR #{number}",
+        "watchingAction": "Run #{id}",
+        "watchingCount": "{count} monitoramentos",
+        "popoverTitle": "Monitoramentos ativos desta sessão",
+        "pullRequest": "Pull request",
+        "workflowRun": "Execução de workflow",
+        "stopWatching": "Parar de monitorar {target}",
+        "stopFailed": "Falha ao parar monitoramento: {detail}",
+        "notePrefix": "Nota: {note}",
+        "errorPrefix": "Erro: {error}",
+        "openExternal": "Abrir no navegador"
+      }
     },
     "sessionDetails": {
       "menuLabel": "Detalhes da sessão",
@@ -6735,6 +6748,11 @@
       "label": "Criar tarefas a fazer",
       "short": "Cria e gere tarefas de trabalho.",
       "hint": "Coloca um cartão no quadro de tarefas a partir da conversa. Desativado por padrão — grava o estado do app."
+    },
+    "forgeWatch": {
+      "label": "Monitorar PRs e Actions",
+      "short": "Monitora pull requests e workflows e reativa a sessão automaticamente.",
+      "hint": "Permite que agentes registrem monitoramentos em segundo plano para pull/merge requests do GitHub/GitLab/Gitea e execuções do GitHub Actions usando as contas configuradas em Configurações → Controle de versão. Em vez de fazer polling em loop, o agente encerra o turno e o Codeg reativa a sessão quando o CI conclui ou falha, chegam ou são editadas revisões/comentários (incluindo bots por padrão), surgem conflitos ou o PR/execução termina. Desativar tem efeito imediato."
     }
   },
   "DesktopNotificationSettings": {

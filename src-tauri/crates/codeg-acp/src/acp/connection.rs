@@ -11576,6 +11576,10 @@ pub struct DelegationInjection {
     /// injection time alongside the others (withheld when `host_tools` is
     /// `agent` or for the personal agent) and re-checked on every call.
     pub session_messaging: crate::acp::session_messaging::SessionMessagingRuntimeConfig,
+    /// Hot-swappable "is session forge watching enabled?" flag. Read at
+    /// injection time (excluded only for the personal agent) and re-checked on
+    /// every call.
+    pub forge_watch: crate::acp::forge_watch::ForgeWatchRuntimeConfig,
     /// Hot-swappable chat-authoring flags (`create_automation` /
     /// `create_work_task`). Read at injection time like the others so the
     /// companion's `--features` lists `automations` / `taskboard`. Unlike the
@@ -11697,6 +11701,7 @@ struct CompanionFeatureFlags {
     ask: bool,
     sessions: bool,
     session_messaging: bool,
+    forge_watch: bool,
     /// Per-spawn (task-engine launches only), not a settings toggle — on its own
     /// it still injects the companion so a task session always has its reporting
     /// tools.
@@ -11750,6 +11755,9 @@ fn companion_features_arg(flags: CompanionFeatureFlags) -> Option<String> {
     }
     if flags.session_messaging {
         features.push("session_messaging");
+    }
+    if flags.forge_watch {
+        features.push("forge_watch");
     }
     if flags.tasks {
         features.push("tasks");
@@ -11926,6 +11934,7 @@ where
     let session_messaging_enabled = injection.session_messaging.is_enabled().await
         && host_tools.hosts_channels()
         && !groups.personal_agent;
+    let forge_watch_enabled = injection.forge_watch.is_enabled().await && !groups.personal_agent;
     let disabled = if delegation_enabled {
         injection.agent_availability.disabled_agent_wire_slugs().await
     } else {
@@ -11940,6 +11949,7 @@ where
         ask: injection.ask.is_enabled().await,
         sessions: injection.sessions.is_enabled().await,
         session_messaging: session_messaging_enabled,
+        forge_watch: forge_watch_enabled,
         tasks: groups.tasks,
         result: groups.result,
         automations: authoring.automations_enabled && !groups.personal_agent,
@@ -60125,6 +60135,7 @@ mod tests {
             sessions: crate::acp::session_info::SessionInfoRuntimeConfig::new(),
             session_messaging:
                 crate::acp::session_messaging::SessionMessagingRuntimeConfig::new(),
+            forge_watch: crate::acp::forge_watch::ForgeWatchRuntimeConfig::new(),
             authoring: crate::acp::chat_authoring::ChatAuthoringRuntimeConfig::new(),
             browser: crate::acp::browser_tools::BrowserToolsRuntimeConfig::new(),
             computer: crate::acp::computer_tools::ComputerToolsRuntimeConfig::new(),
@@ -60417,6 +60428,11 @@ mod tests {
             only(|f| f.session_messaging = true),
             Some("session_messaging".to_string())
         );
+        // Forge watch only — likewise injects the companion on its own.
+        assert_eq!(
+            only(|f| f.forge_watch = true),
+            Some("forge_watch".to_string())
+        );
         // Per-spawn tasks group: injects alone.
         assert_eq!(only(|f| f.tasks = true), Some("tasks".to_string()));
         // So does the per-spawn result group of a `codeg-cli` run's root.
@@ -60439,6 +60455,7 @@ mod tests {
                 ask: true,
                 sessions: true,
                 session_messaging: true,
+                forge_watch: true,
                 tasks: true,
                 result: true,
                 automations: true,
@@ -60451,7 +60468,7 @@ mod tests {
                 computer_clipboard: true,
             }),
             Some(
-                "delegation,feedback,ask,sessions,session_messaging,tasks,result,automations,taskboard,\
+                "delegation,feedback,ask,sessions,session_messaging,forge_watch,tasks,result,automations,taskboard,\
                  personal_agent,browser,browser_eval,computer,computer_launch,computer_clipboard"
                     .to_string()
             )

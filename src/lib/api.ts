@@ -7869,6 +7869,40 @@ export async function setSessionMessagingSettings(
   return getTransport().call("set_session_messaging_settings", { settings })
 }
 
+// ─── Forge watch settings & session watches ────────────────────────────────
+
+export type {
+  ForgeWatchChangedPayload,
+  ForgeWatchKind,
+  ForgeWatchSettings,
+  ForgeWatchState,
+  ForgeWatchSummary,
+} from "./types"
+
+export async function getForgeWatchSettings(): Promise<
+  import("./types").ForgeWatchSettings
+> {
+  return getTransport().call("get_forge_watch_settings")
+}
+
+export async function setForgeWatchSettings(
+  settings: import("./types").ForgeWatchSettings
+): Promise<import("./types").ForgeWatchSettings> {
+  return getTransport().call("set_forge_watch_settings", { settings })
+}
+
+export async function listSessionForgeWatches(
+  conversationId: number
+): Promise<import("./types").ForgeWatchSummary[]> {
+  return getTransport().call("list_session_forge_watches", { conversationId })
+}
+
+export async function cancelSessionForgeWatch(
+  watchId: string
+): Promise<boolean> {
+  return getTransport().call("cancel_session_forge_watch", { watchId })
+}
+
 // ─── Built-in browser tools settings ───────────────────────────────────────
 
 /** Mirror of Rust `BrowserToolsSettings` (default OFF). Whether agents get

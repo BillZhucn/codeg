@@ -30,6 +30,7 @@ pub mod folder_commands;
 pub mod folder_links;
 pub mod folders;
 pub mod forge;
+pub mod forge_watch;
 pub mod generative_ui;
 pub mod git;
 pub mod harness;

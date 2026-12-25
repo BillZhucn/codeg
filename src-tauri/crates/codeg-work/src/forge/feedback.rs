@@ -87,6 +87,9 @@ pub struct FeedbackItem {
     /// When it was written (a review: submitted), as the forge spells it.
     #[serde(default)]
     pub at: Option<String>,
+    /// When it was last edited, if the forge reports one.
+    #[serde(default)]
+    pub updated_at: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
 }
@@ -310,6 +313,8 @@ struct GhComment {
     #[serde(default)]
     created_at: Option<String>,
     #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
     html_url: Option<String>,
     #[serde(default)]
     author_association: Option<String>,
@@ -400,6 +405,7 @@ async fn github(
             path: None,
             line: None,
             at: r.submitted_at,
+            updated_at: None,
             url: r.html_url,
         });
     }
@@ -428,6 +434,7 @@ async fn github(
                 path: c.path,
                 line: c.line.or(c.original_line),
                 at: c.created_at,
+                updated_at: c.updated_at,
                 url: c.html_url,
             });
         }
@@ -536,6 +543,7 @@ async fn gitlab(
                     path: None,
                     line: None,
                     at: None,
+                    updated_at: None,
                     url: None,
                 });
             }
@@ -594,6 +602,7 @@ async fn gitlab(
                 path,
                 line: at_line,
                 at: n.created_at,
+                updated_at: n.updated_at,
                 url: Some(format!(
                     "{origin}/{repo}/-/merge_requests/{iid}#note_{}",
                     n.id
@@ -654,6 +663,8 @@ struct GtComment {
     original_position: Option<i64>,
     #[serde(default)]
     created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
     #[serde(default)]
     html_url: Option<String>,
 }
@@ -729,6 +740,7 @@ async fn gitea(
                             path: c.path,
                             line: c.position.or(c.original_position),
                             at: c.created_at,
+                            updated_at: c.updated_at,
                             url: c.html_url,
                         });
                     }
@@ -751,6 +763,7 @@ async fn gitea(
             path: None,
             line: None,
             at: r.submitted_at,
+            updated_at: None,
             url: r.html_url,
         });
     }
@@ -777,6 +790,7 @@ async fn gitea(
                     path: None,
                     line: None,
                     at: c.created_at,
+                    updated_at: c.updated_at,
                     url: c.html_url,
                 });
             }

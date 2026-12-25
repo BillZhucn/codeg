@@ -318,6 +318,69 @@
     }
   },
   {
+    "name": "watch_pull_request",
+    "description": "Watch a PR/MR (GitHub/GitLab/Gitea) for this session, then end your turn; wakes on CI, reviews/comments (incl. bots by default), conflicts, merge/close.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": { "type": "string" },
+        "repository": { "type": "string" },
+        "number": { "type": "integer", "minimum": 1 },
+        "host": { "type": "string" },
+        "include_bot_comments": { "type": "boolean" },
+        "wait_for_checks": { "type": "boolean" },
+        "wait_for_reviews": { "type": "boolean" },
+        "note": { "type": "string", "maxLength": 500 }
+      }
+    }
+  },
+  {
+    "name": "unwatch_pull_request",
+    "description": "Stop PR/MR watch(es) for this session.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "watch_id": { "type": "string" },
+        "url": { "type": "string" },
+        "repository": { "type": "string" },
+        "number": { "type": "integer", "minimum": 1 },
+        "host": { "type": "string" },
+        "all": { "type": "boolean" }
+      }
+    }
+  },
+  {
+    "name": "watch_workflow_run",
+    "description": "Watch a GitHub Actions run for this session; returns now if done, else end your turn and wake with job results.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": { "type": "string" },
+        "repository": { "type": "string" },
+        "run_id": { "type": "integer", "minimum": 1 },
+        "branch": { "type": "string" },
+        "workflow": { "type": "string" },
+        "host": { "type": "string" },
+        "note": { "type": "string", "maxLength": 500 }
+      }
+    }
+  },
+  {
+    "name": "unwatch_workflow_run",
+    "description": "Stop workflow-run watch(es) for this session.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "watch_id": { "type": "string" },
+        "url": { "type": "string" },
+        "repository": { "type": "string" },
+        "run_id": { "type": "integer", "minimum": 1 },
+        "host": { "type": "string" },
+        "all": { "type": "boolean" }
+      }
+    }
+  },
+  {
     "name": "create_automation",
     "description": "Save a scheduled or manual codeg automation. Does not run immediately; returns id and next fire time.",
     "inputSchema": {

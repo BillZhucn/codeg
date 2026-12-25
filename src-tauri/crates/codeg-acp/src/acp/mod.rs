@@ -44,6 +44,7 @@ pub mod ext_permission;
 pub mod ext_tools;
 pub use codeg_core::acp::feedback;
 pub mod file_system_runtime;
+pub mod forge_watch;
 pub mod fork;
 pub use codeg_core::acp::generation_paths;
 pub mod host_tools_policy;

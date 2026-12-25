@@ -278,6 +278,21 @@ pub const SESSION_INFO_SETTINGS_CHANGED_EVENT: &str = "session-info-settings://c
 /// Payload: `SessionMessagingSettings` (`{ "enabled": bool }`).
 pub const SESSION_MESSAGING_SETTINGS_CHANGED_EVENT: &str = "session-messaging-settings://changed";
 
+/// Global side-channel announcing a forge-watch enable/disable.
+/// Payload: `ForgeWatchSettings` (`{ "enabled": bool }`).
+pub const FORGE_WATCH_SETTINGS_CHANGED_EVENT: &str = "forge-watch-settings://changed";
+
+/// Global side-channel announcing changes to a conversation's active PR or
+/// workflow-run watches. Payload: [`ForgeWatchChangedPayload`].
+pub const FORGE_WATCH_CHANGED_EVENT: &str = "forge-watch://changed";
+
+/// Payload for [`FORGE_WATCH_CHANGED_EVENT`].
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ForgeWatchChangedPayload {
+    pub conversation_id: i32,
+    pub watches: Vec<codeg_protocol::acp::forge_watch::ForgeWatchSummary>,
+}
+
 /// Global side-channel announcing a browser-tools enable/disable
 /// (`browser_list_tabs` / `browser_snapshot`). Same cross-window rationale as
 /// [`SESSION_INFO_SETTINGS_CHANGED_EVENT`]. Payload: `BrowserToolsSettings`

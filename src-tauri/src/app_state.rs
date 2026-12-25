@@ -63,6 +63,10 @@ pub struct AppState {
     /// `send_session_message`) enable flag. Shared with `DelegationInjection`
     /// and re-checked on every tool call.
     pub session_messaging_config: crate::acp::session_messaging::SessionMessagingRuntimeConfig,
+    /// Hot-swappable session forge-watch enable flag.
+    pub forge_watch_config: crate::acp::forge_watch::ForgeWatchRuntimeConfig,
+    /// Session-scoped PR and GitHub Actions workflow-run watch service.
+    pub forge_watch_service: Arc<crate::forge_watch::ForgeWatchService>,
     /// Hot-swappable chat-authoring flags (`create_automation` /
     /// `create_work_task`). Shared with the `DelegationInjection` so MCP
     /// injection reads it, re-read by the authoring write path at call time, and
@@ -174,6 +178,7 @@ pub fn build_delegation_stack(
     crate::acp::question::QuestionRuntimeConfig,
     crate::acp::session_info::SessionInfoRuntimeConfig,
     crate::acp::session_messaging::SessionMessagingRuntimeConfig,
+    crate::acp::forge_watch::ForgeWatchRuntimeConfig,
     crate::acp::chat_authoring::ChatAuthoringRuntimeConfig,
     crate::acp::browser_tools::BrowserToolsRuntimeConfig,
     crate::acp::computer_tools::ComputerToolsRuntimeConfig,
@@ -234,6 +239,7 @@ pub fn build_delegation_stack(
     let ask = crate::acp::question::QuestionRuntimeConfig::new();
     let sessions = crate::acp::session_info::SessionInfoRuntimeConfig::new();
     let session_messaging = crate::acp::session_messaging::SessionMessagingRuntimeConfig::new();
+    let forge_watch = crate::acp::forge_watch::ForgeWatchRuntimeConfig::new();
     let authoring = crate::acp::chat_authoring::ChatAuthoringRuntimeConfig::new();
     let browser = crate::acp::browser_tools::BrowserToolsRuntimeConfig::new();
     let computer = crate::acp::computer_tools::ComputerToolsRuntimeConfig::new();
@@ -249,6 +255,7 @@ pub fn build_delegation_stack(
         ask: ask.clone(),
         sessions: sessions.clone(),
         session_messaging: session_messaging.clone(),
+        forge_watch: forge_watch.clone(),
         authoring: authoring.clone(),
         browser: browser.clone(),
         computer: computer.clone(),
@@ -272,6 +279,7 @@ pub fn build_delegation_stack(
         ask,
         sessions,
         session_messaging,
+        forge_watch,
         authoring,
         browser,
         computer,
@@ -330,10 +338,20 @@ impl AppState {
             question_config,
             session_info_config,
             session_messaging_config,
+            forge_watch_config,
             chat_authoring_config,
             browser_tools_config,
             computer_tools_config,
         ) = build_delegation_stack(&connection_manager, db.conn.clone(), data_dir.clone());
+        let forge_watch_service = Arc::new(crate::forge_watch::ForgeWatchService::new(
+            Arc::new(AppDatabase {
+                conn: db.conn.clone(),
+            }),
+            Arc::new(connection_manager.clone_ref()),
+            emitter.clone(),
+            data_dir.clone(),
+            forge_watch_config.clone(),
+        ));
 
         Self {
             db,
@@ -358,6 +376,8 @@ impl AppState {
             question_config,
             session_info_config,
             session_messaging_config,
+            forge_watch_config,
+            forge_watch_service,
             chat_authoring_config,
             browser_tools_config,
             computer_tools_config,

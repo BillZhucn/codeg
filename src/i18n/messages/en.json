@@ -2618,7 +2618,20 @@
         "toolError": "Error",
         "turnFailed": "Turn failed"
       },
-      "moreActions": "More actions"
+      "moreActions": "More actions",
+      "forgeWatch": {
+        "watchingPr": "PR #{number}",
+        "watchingAction": "Run #{id}",
+        "watchingCount": "{count} watches",
+        "popoverTitle": "Active watches for this session",
+        "pullRequest": "Pull request",
+        "workflowRun": "Workflow run",
+        "stopWatching": "Stop watching {target}",
+        "stopFailed": "Failed to stop watch: {detail}",
+        "notePrefix": "Note: {note}",
+        "errorPrefix": "Error: {error}",
+        "openExternal": "Open in browser"
+      }
     },
     "sessionDetails": {
       "menuLabel": "Session Details",
@@ -6735,6 +6748,11 @@
       "label": "Create to-do tasks",
       "short": "Create and manage work tasks.",
       "hint": "Queue a card on the to-do board from the conversation. Off by default — it writes app state."
+    },
+    "forgeWatch": {
+      "label": "Watch PRs and Actions",
+      "short": "Monitor pull requests and workflow runs and wake the session automatically.",
+      "hint": "Lets agents register background watches on GitHub/GitLab/Gitea pull or merge requests and GitHub Actions workflow runs using the accounts configured in Settings → Version Control. Instead of polling in a loop, the agent ends its turn and Codeg wakes the session automatically when CI checks settle or fail, new or edited reviews/comments (including bot review updates by default) arrive, conflicts appear, or a PR/run completes. Turning this off takes effect immediately."
     }
   },
   "DesktopNotificationSettings": {

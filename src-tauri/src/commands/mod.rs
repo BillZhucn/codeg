@@ -123,6 +123,7 @@ pub mod remote_workspace;
 pub use codeg_harness::commands::science;
 pub mod session_info;
 pub mod session_messaging;
+pub mod forge_watch;
 /// The desktop's SRN account (`srn_*`). Desktop-only by design: the account
 /// belongs to this app, and no Web route exposes it.
 #[cfg(feature = "tauri-runtime")]

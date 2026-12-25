@@ -568,6 +568,10 @@ mod group_12 {
         crate::commands::session_info::set_session_info_settings,
         crate::commands::session_messaging::get_session_messaging_settings,
         crate::commands::session_messaging::set_session_messaging_settings,
+        crate::commands::forge_watch::get_forge_watch_settings,
+        crate::commands::forge_watch::set_forge_watch_settings,
+        crate::commands::forge_watch::list_session_forge_watches,
+        crate::commands::forge_watch::cancel_session_forge_watch,
     }
 }
 

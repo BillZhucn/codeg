@@ -2618,7 +2618,20 @@
         "toolError": "エラー",
         "turnFailed": "ターン失敗"
       },
-      "moreActions": "その他の操作"
+      "moreActions": "その他の操作",
+      "forgeWatch": {
+        "watchingPr": "PR #{number}",
+        "watchingAction": "Run #{id}",
+        "watchingCount": "{count} 件監視中",
+        "popoverTitle": "このセッションで監視中",
+        "pullRequest": "プルリクエスト",
+        "workflowRun": "ワークフロー実行",
+        "stopWatching": "{target} の監視を停止",
+        "stopFailed": "監視の停止に失敗しました: {detail}",
+        "notePrefix": "メモ: {note}",
+        "errorPrefix": "エラー: {error}",
+        "openExternal": "ブラウザで開く"
+      }
     },
     "sessionDetails": {
       "menuLabel": "セッション詳細",
@@ -6735,6 +6748,11 @@
       "label": "ToDo タスクを作成",
       "short": "作業タスクを作成・管理します。",
       "hint": "会話から ToDo ボードにカードを追加します。既定はオフ — アプリの状態を書き換えます。"
+    },
+    "forgeWatch": {
+      "label": "PR と Actions を監視",
+      "short": "PR/MR とワークフロー実行を監視し、変化時にセッションを自動再開します。",
+      "hint": "「設定 → バージョン管理」で設定したアカウントを使用し、GitHub/GitLab/Gitea の PR/MR や GitHub Actions ワークフロー実行のバックグラウンド監視をエージェントに登録させます。ループでポーリングする代わりにターンを終了でき、CI の完了・失敗、新規または編集されたレビュー/コメント（既定で Bot 更新を含む）、競合発生、PR/実行完了時に Codeg が自動でセッションを起こします。オフにすると即座に反映されます。"
     }
   },
   "DesktopNotificationSettings": {

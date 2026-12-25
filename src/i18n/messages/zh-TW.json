@@ -2618,7 +2618,20 @@
         "toolError": "錯誤",
         "turnFailed": "本輪失敗"
       },
-      "moreActions": "更多操作"
+      "moreActions": "更多操作",
+      "forgeWatch": {
+        "watchingPr": "PR #{number}",
+        "watchingAction": "Action #{id}",
+        "watchingCount": "{count} 項監聽",
+        "popoverTitle": "目前工作階段正在監聽",
+        "pullRequest": "拉取請求",
+        "workflowRun": "工作流程執行",
+        "stopWatching": "停止監聽 {target}",
+        "stopFailed": "停止監聽失敗：{detail}",
+        "notePrefix": "備註：{note}",
+        "errorPrefix": "錯誤：{error}",
+        "openExternal": "在瀏覽器中開啟"
+      }
     },
     "sessionDetails": {
       "menuLabel": "對話詳情",
@@ -6735,6 +6748,11 @@
       "label": "建立待辦任務",
       "short": "建立和管理工作任務。",
       "hint": "從對話中往待辦看板排一張任務卡。預設關閉——它會寫入應用程式狀態。"
+    },
+    "forgeWatch": {
+      "label": "監聽 PR 與 Actions",
+      "short": "背景監控 PR/MR 與工作流程執行並在變化時自動喚醒工作階段。",
+      "hint": "允許代理使用「設定 → 版本控制」中設定的帳號為 GitHub/GitLab/Gitea 的 PR/MR 以及 GitHub Actions 工作流程註冊背景監聽。代理無需迴圈輪詢，只需結束目前回合；當 CI 通過或失敗、出現新評論或原地編輯（預設包含 Bot 審查更新）、發生衝突或 PR/工作流程結束時，Codeg 會自動喚醒原工作階段。關閉後會立即生效。"
     }
   },
   "DesktopNotificationSettings": {

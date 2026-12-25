@@ -240,6 +240,22 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             post(handlers::session_messaging::set_session_messaging_settings),
         )
         .route(
+            "/get_forge_watch_settings",
+            post(handlers::forge_watch::get_forge_watch_settings),
+        )
+        .route(
+            "/set_forge_watch_settings",
+            post(handlers::forge_watch::set_forge_watch_settings),
+        )
+        .route(
+            "/list_session_forge_watches",
+            post(handlers::forge_watch::list_session_forge_watches),
+        )
+        .route(
+            "/cancel_session_forge_watch",
+            post(handlers::forge_watch::cancel_session_forge_watch),
+        )
+        .route(
             "/get_browser_tools_settings",
             post(handlers::browser_tools::get_browser_tools_settings),
         )

@@ -2618,7 +2618,20 @@
         "toolError": "오류",
         "turnFailed": "턴 실패"
       },
-      "moreActions": "추가 작업"
+      "moreActions": "추가 작업",
+      "forgeWatch": {
+        "watchingPr": "PR #{number}",
+        "watchingAction": "Run #{id}",
+        "watchingCount": "감시 {count}개",
+        "popoverTitle": "이 세션의 활성 감시",
+        "pullRequest": "풀 리퀘스트",
+        "workflowRun": "워크플로 실행",
+        "stopWatching": "{target} 감시 중지",
+        "stopFailed": "감시 중지 실패: {detail}",
+        "notePrefix": "메모: {note}",
+        "errorPrefix": "오류: {error}",
+        "openExternal": "브라우저에서 열기"
+      }
     },
     "sessionDetails": {
       "menuLabel": "세션 세부 정보",
@@ -6735,6 +6748,11 @@
       "label": "할 일 작업 만들기",
       "short": "작업 태스크를 만들고 관리합니다.",
       "hint": "대화에서 할 일 보드에 카드를 추가합니다. 기본값은 꺼짐 — 앱 상태를 기록합니다."
+    },
+    "forgeWatch": {
+      "label": "PR 및 Actions 감시",
+      "short": "PR/MR 및 워크플로 실행을 감시하고 변경 시 세션을 자동으로 깨웁니다.",
+      "hint": "설정 → 버전 관리에 구성된 계정을 사용하여 GitHub/GitLab/Gitea PR/MR 및 GitHub Actions 워크플로 실행에 대한 백그라운드 감시를 에이전트가 등록할 수 있게 합니다. 반복 폴링 대신 턴을 종료하면 CI 완료/실패, 새 또는 수정된 리뷰/댓글(기본적으로 봇 업데이트 포함), 충돌 발생, PR/실행 종료 시 Codeg가 세션을 자동으로 깨웁니다. 끄면 즉시 적용됩니다."
     }
   },
   "DesktopNotificationSettings": {

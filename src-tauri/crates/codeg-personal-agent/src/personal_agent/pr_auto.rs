@@ -2496,6 +2496,7 @@ mod tests {
             path: None,
             line: None,
             at: Some("2026-11-14T10:00:00Z".into()),
+            updated_at: None,
             url: None,
         }
     }

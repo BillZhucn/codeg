@@ -28,6 +28,8 @@ vi.mock("@/lib/api", () => ({
   deleteConversation: h.deleteConversation,
   updateConversationStatus: h.updateConversationStatus,
   updateConversationPinned: h.updateConversationPinned,
+  listSessionForgeWatches: vi.fn(async () => []),
+  cancelSessionForgeWatch: vi.fn(async () => true),
 }))
 vi.mock("@/contexts/tab-context", () => ({
   useTabActions: () => ({

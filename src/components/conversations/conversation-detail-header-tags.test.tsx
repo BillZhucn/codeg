@@ -28,6 +28,8 @@ vi.mock("@/lib/api", () => ({
   updateConversationPinned: vi.fn(),
   createConversationTag: h.createConversationTag,
   listConversationTags: vi.fn(async () => []),
+  listSessionForgeWatches: vi.fn(async () => []),
+  cancelSessionForgeWatch: vi.fn(async () => true),
 }))
 vi.mock("@/lib/conversation-tag-assignment", () => ({
   changeConversationTags: h.changeConversationTags,

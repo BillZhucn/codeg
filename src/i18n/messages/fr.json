@@ -2618,7 +2618,20 @@
         "toolError": "Erreur",
         "turnFailed": "Échec du tour"
       },
-      "moreActions": "Plus d’actions"
+      "moreActions": "Plus d’actions",
+      "forgeWatch": {
+        "watchingPr": "PR #{number}",
+        "watchingAction": "Run #{id}",
+        "watchingCount": "{count} suivis",
+        "popoverTitle": "Suivis actifs pour cette session",
+        "pullRequest": "Pull request",
+        "workflowRun": "Exécution de workflow",
+        "stopWatching": "Arrêter le suivi de {target}",
+        "stopFailed": "Impossible d'arrêter le suivi : {detail}",
+        "notePrefix": "Note : {note}",
+        "errorPrefix": "Erreur : {error}",
+        "openExternal": "Ouvrir dans le navigateur"
+      }
     },
     "sessionDetails": {
       "menuLabel": "Détails de la session",
@@ -6735,6 +6748,11 @@
       "label": "Créer des tâches à faire",
       "short": "Crée et gère des tâches de travail.",
       "hint": "Ajoute une carte au tableau des tâches depuis la conversation. Désactivé par défaut : écrit l'état de l'application."
+    },
+    "forgeWatch": {
+      "label": "Surveiller PR et Actions",
+      "short": "Surveille les pull requests et workflows et réveille automatiquement la session.",
+      "hint": "Permet aux agents de surveiller en arrière-plan les pull/merge requests GitHub/GitLab/Gitea et les workflows GitHub Actions avec les comptes configurés dans Paramètres → Gestion de versions. Au lieu de sonder en boucle, l'agent termine son tour et Codeg réveille la session quand la CI se termine ou échoue, lors de nouveaux ou modifications d'avis/commentaires (bots inclus par défaut), de conflits ou de fin du PR/workflow. La désactivation est immédiate."
     }
   },
   "DesktopNotificationSettings": {

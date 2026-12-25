@@ -214,6 +214,14 @@ fn desktop_app_state(app: &tauri::AppHandle) -> AppState {
             .state::<crate::acp::session_messaging::SessionMessagingRuntimeConfig>()
             .inner()
             .clone(),
+        forge_watch_config: app
+            .state::<crate::acp::forge_watch::ForgeWatchRuntimeConfig>()
+            .inner()
+            .clone(),
+        forge_watch_service: app
+            .state::<Arc<crate::forge_watch::ForgeWatchService>>()
+            .inner()
+            .clone(),
         // Reuse the same chat-authoring config handle desktop MCP injection and
         // the authoring write path read, so HTTP-side saves target the same flags.
         chat_authoring_config: app

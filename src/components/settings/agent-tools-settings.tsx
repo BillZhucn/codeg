@@ -47,7 +47,9 @@ import { subscribe } from "@/lib/platform"
 import {
   BROWSER_TOOLS_SETTINGS_CHANGED_EVENT,
   CHAT_AUTHORING_SETTINGS_CHANGED_EVENT,
+  FORGE_WATCH_SETTINGS_CHANGED_EVENT,
   SESSION_MESSAGING_SETTINGS_CHANGED_EVENT,
+  type ForgeWatchSettings,
 } from "@/lib/types"
 import {
   getComputerToolsSettings,
@@ -61,12 +63,14 @@ import {
   getBrowserToolsSettings,
   getChatAuthoringSettings,
   getFeedbackSettings,
+  getForgeWatchSettings,
   getQuestionSettings,
   getSessionInfoSettings,
   getSessionMessagingSettings,
   setBrowserToolsSettings,
   setChatAuthoringSettings,
   setFeedbackSettings,
+  setForgeWatchSettings,
   setQuestionSettings,
   setSessionInfoSettings,
   setSessionMessagingSettings,
@@ -83,6 +87,7 @@ interface AgentToolValues {
   question: boolean
   sessionInfo: boolean
   sessionMessaging: boolean
+  forgeWatch: boolean
   browserTools: boolean
   browserEval: boolean
   computer: boolean
@@ -101,6 +106,7 @@ const DEFAULTS: AgentToolValues = {
   question: true,
   sessionInfo: true,
   sessionMessaging: true,
+  forgeWatch: true,
   browserTools: false,
   browserEval: false,
   computer: false,
@@ -125,6 +131,11 @@ const TOOL_ROWS = [
     key: "sessionMessaging",
     slug: "session_messaging",
     id: "agent-tools-session-messaging",
+  },
+  {
+    key: "forgeWatch",
+    slug: "forge_watch",
+    id: "agent-tools-forge-watch",
   },
   { key: "browserTools", slug: "browser", id: "agent-tools-browser" },
   { key: "browserEval", slug: "browser_eval", id: "agent-tools-browser-eval" },
@@ -171,6 +182,7 @@ export function AgentToolsSettingsSection() {
     browser: 0,
     computer: 0,
     sessionMessaging: 0,
+    forgeWatch: 0,
   })
 
   useEffect(() => {
@@ -182,6 +194,7 @@ export function AgentToolsSettingsSection() {
         question,
         sessionInfo,
         sessionMessaging,
+        forgeWatch,
         browserTools,
         computer,
         chat,
@@ -190,6 +203,7 @@ export function AgentToolsSettingsSection() {
         getQuestionSettings(),
         getSessionInfoSettings(),
         getSessionMessagingSettings(),
+        getForgeWatchSettings(),
         getBrowserToolsSettings(),
         getComputerToolsSettings(),
         getChatAuthoringSettings(),
@@ -212,6 +226,9 @@ export function AgentToolsSettingsSection() {
       if (sessionMessaging.status === "fulfilled")
         next.sessionMessaging = sessionMessaging.value.enabled
       else failures.push(toErrorMessage(sessionMessaging.reason))
+      if (forgeWatch.status === "fulfilled")
+        next.forgeWatch = forgeWatch.value.enabled
+      else failures.push(toErrorMessage(forgeWatch.reason))
       if (browserTools.status === "fulfilled") {
         next.browserTools = browserTools.value.enabled
         next.browserEval = browserTools.value.eval
@@ -240,6 +257,9 @@ export function AgentToolsSettingsSection() {
         ...(moved.computer !== gen.computer ? { computer: prev.computer } : {}),
         ...(moved.sessionMessaging !== gen.sessionMessaging
           ? { sessionMessaging: prev.sessionMessaging }
+          : {}),
+        ...(moved.forgeWatch !== gen.forgeWatch
+          ? { forgeWatch: prev.forgeWatch }
           : {}),
       })
       setValues(keepBroadcast)
@@ -406,11 +426,40 @@ export function AgentToolsSettingsSection() {
     }
   }, [])
 
+  useEffect(() => {
+    let disposed = false
+    let unsubscribe: (() => void) | undefined
+    void subscribe<ForgeWatchSettings>(
+      FORGE_WATCH_SETTINGS_CHANGED_EVENT,
+      (remote) => {
+        remoteGenRef.current.forgeWatch += 1
+        const current = valuesRef.current
+        const base = baselineRef.current
+        setValues((prev) =>
+          current.forgeWatch === base.forgeWatch
+            ? { ...prev, forgeWatch: remote.enabled }
+            : prev
+        )
+        setBaseline((prev) => ({ ...prev, forgeWatch: remote.enabled }))
+      }
+    )
+      .then((fn) => {
+        if (disposed) fn()
+        else unsubscribe = fn
+      })
+      .catch(() => {})
+    return () => {
+      disposed = true
+      unsubscribe?.()
+    }
+  }, [])
+
   const dirty =
     values.feedback !== baseline.feedback ||
     values.question !== baseline.question ||
     values.sessionInfo !== baseline.sessionInfo ||
     values.sessionMessaging !== baseline.sessionMessaging ||
+    values.forgeWatch !== baseline.forgeWatch ||
     values.browserTools !== baseline.browserTools ||
     values.browserEval !== baseline.browserEval ||
     values.computer !== baseline.computer ||
@@ -451,6 +500,13 @@ export function AgentToolsSettingsSection() {
           setSessionMessagingSettings({
             enabled: values.sessionMessaging,
           }).then((applied) => ({ sessionMessaging: applied.enabled }))
+        )
+      }
+      if (values.forgeWatch !== baseline.forgeWatch) {
+        writes.push(
+          setForgeWatchSettings({
+            enabled: values.forgeWatch,
+          }).then((applied) => ({ forgeWatch: applied.enabled }))
         )
       }
       if (
