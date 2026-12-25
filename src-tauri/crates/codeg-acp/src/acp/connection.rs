@@ -6905,6 +6905,61 @@ fn filter_pi_enabled_model_options(
         .collect()
 }
 
+fn is_claude_codex_rescue_agent_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.eq_ignore_ascii_case("codex:codex-rescue")
+        || trimmed.eq_ignore_ascii_case("codex-rescue")
+}
+
+/// Strip the Codex companion plugin's internal `codex:codex-rescue` subagent
+/// from Claude Code's `agent` session config option. If removing it leaves at
+/// most one choice (e.g. `default`), drop the whole `agent` selector so the UI
+/// does not render a meaningless single-option picker.
+fn filter_claude_companion_agent_options(
+    config_options: Vec<SessionConfigOption>,
+) -> Vec<SessionConfigOption> {
+    config_options
+        .into_iter()
+        .filter_map(|mut option| {
+            if !option.id.to_string().eq_ignore_ascii_case("agent") {
+                return Some(option);
+            }
+            let SessionConfigKind::Select(select) = &mut option.kind else {
+                return Some(option);
+            };
+            let current = select.current_value.to_string();
+            let current = current.trim();
+            let keep = |row: &SessionConfigSelectOption| {
+                let value = row.value.to_string();
+                value.trim().eq_ignore_ascii_case(current)
+                    || !is_claude_codex_rescue_agent_value(&value)
+            };
+            let (before, after) = match &mut select.options {
+                SessionConfigSelectOptions::Ungrouped(options) => {
+                    let before = options.len();
+                    options.retain(&keep);
+                    (before, options.len())
+                }
+                SessionConfigSelectOptions::Grouped(groups) => {
+                    let before: usize = groups.iter().map(|g| g.options.len()).sum();
+                    for group in groups.iter_mut() {
+                        group.options.retain(&keep);
+                    }
+                    groups.retain(|group| !group.options.is_empty());
+                    let after: usize = groups.iter().map(|g| g.options.len()).sum();
+                    (before, after)
+                }
+                _ => return Some(option),
+            };
+            if after < before && after <= 1 {
+                None
+            } else {
+                Some(option)
+            }
+        })
+        .collect()
+}
+
 /// Emit the option list an establishment settled on.
 async fn emit_session_config_options_values(
     state: &Arc<RwLock<SessionState>>,
@@ -6944,6 +6999,7 @@ async fn emit_config_options(
         )
     };
     let visible = visible_config_options(&pinned, config_options);
+    let visible = filter_claude_companion_agent_options(visible);
     let visible = match pi_enabled_model_patterns.as_deref() {
         Some(patterns) => filter_pi_enabled_model_options(patterns, visible),
         None => visible,
@@ -59831,6 +59887,166 @@ mod tests {
             pi_select_values(&filtered, "model"),
             vec!["openai/gpt-5", "openai/gpt-4o"]
         );
+    }
+
+    #[test]
+    fn claude_companion_filter_drops_single_remaining_agent_option() {
+        let options: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "type": "select",
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "currentValue": "opus",
+                "options": [{"value": "opus", "name": "Opus"}]
+            },
+            {
+                "type": "select",
+                "id": "agent",
+                "name": "Agent",
+                "currentValue": "default",
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "codex:codex-rescue", "name": "codex:codex-rescue"}
+                ]
+            }
+        ]))
+        .expect("agent option fixture");
+
+        let filtered = filter_claude_companion_agent_options(options);
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|option| option.id.to_string())
+                .collect::<Vec<_>>(),
+            vec!["model".to_string()]
+        );
+    }
+
+    #[test]
+    fn claude_companion_filter_keeps_other_agent_choices_and_active_value() {
+        let multiple: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "type": "select",
+                "id": "agent",
+                "name": "Agent",
+                "currentValue": "default",
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "reviewer", "name": "Reviewer"},
+                    {"value": "codex:codex-rescue", "name": "codex:codex-rescue"}
+                ]
+            }
+        ]))
+        .expect("multi-agent option fixture");
+        let filtered_multiple = filter_claude_companion_agent_options(multiple);
+        assert_eq!(
+            pi_select_values(&filtered_multiple, "agent"),
+            vec!["default", "reviewer"]
+        );
+
+        let active: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "type": "select",
+                "id": "agent",
+                "name": "Agent",
+                "currentValue": "codex:codex-rescue",
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "codex:codex-rescue", "name": "codex:codex-rescue"}
+                ]
+            }
+        ]))
+        .expect("active codex-rescue fixture");
+        let filtered_active = filter_claude_companion_agent_options(active);
+        assert_eq!(
+            pi_select_values(&filtered_active, "agent"),
+            vec!["default", "codex:codex-rescue"]
+        );
+
+        let single_unrelated: Vec<SessionConfigOption> =
+            serde_json::from_value(serde_json::json!([
+                {
+                    "type": "select",
+                    "id": "agent",
+                    "name": "Agent",
+                    "currentValue": "default",
+                    "options": [{"value": "default", "name": "Default"}]
+                }
+            ]))
+            .expect("single unrelated agent fixture");
+        let filtered_single = filter_claude_companion_agent_options(single_unrelated);
+        assert_eq!(pi_select_values(&filtered_single, "agent"), vec!["default"]);
+    }
+
+    #[test]
+    fn claude_companion_filter_handles_grouped_agent_options() {
+        let grouped_drop: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "type": "select",
+                "id": "agent",
+                "name": "Agent",
+                "currentValue": "default",
+                "options": [
+                    {
+                        "group": "builtin",
+                        "name": "Built-in",
+                        "options": [{"value": "default", "name": "Default"}]
+                    },
+                    {
+                        "group": "plugin",
+                        "name": "Plugin",
+                        "options": [{"value": "codex:codex-rescue", "name": "codex:codex-rescue"}]
+                    }
+                ]
+            }
+        ]))
+        .expect("grouped drop fixture");
+        assert!(filter_claude_companion_agent_options(grouped_drop).is_empty());
+
+        let grouped_keep: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "type": "select",
+                "id": "agent",
+                "name": "Agent",
+                "currentValue": "default",
+                "options": [
+                    {
+                        "group": "builtin",
+                        "name": "Built-in",
+                        "options": [
+                            {"value": "default", "name": "Default"},
+                            {"value": "reviewer", "name": "Reviewer"}
+                        ]
+                    },
+                    {
+                        "group": "plugin",
+                        "name": "Plugin",
+                        "options": [{"value": "codex:codex-rescue", "name": "codex:codex-rescue"}]
+                    }
+                ]
+            }
+        ]))
+        .expect("grouped keep fixture");
+        let filtered = filter_claude_companion_agent_options(grouped_keep);
+        assert_eq!(filtered.len(), 1);
+        match &filtered[0].kind {
+            SessionConfigKind::Select(select) => match &select.options {
+                SessionConfigSelectOptions::Grouped(groups) => {
+                    assert_eq!(groups.len(), 1);
+                    assert_eq!(
+                        groups[0]
+                            .options
+                            .iter()
+                            .map(|option| option.value.to_string())
+                            .collect::<Vec<_>>(),
+                        vec!["default", "reviewer"]
+                    );
+                }
+                _ => panic!("expected grouped options"),
+            },
+            _ => panic!("expected select option"),
+        }
     }
 
     struct TestConversationDepthLookup;

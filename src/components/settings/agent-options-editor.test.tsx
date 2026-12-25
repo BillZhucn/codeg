@@ -3,6 +3,7 @@ import { NextIntlClientProvider } from "next-intl"
 import { afterEach, describe, expect, it } from "vitest"
 
 import enMessages from "@/i18n/messages/en.json"
+import type { SessionConfigOptionInfo } from "@/lib/types"
 
 import {
   buildOptionRows,
@@ -166,5 +167,76 @@ describe("the rows of a snapshot", () => {
         )
       ).map((row) => row.id)
     ).toEqual(["provider"])
+  })
+
+  it("drops Claude codex:codex-rescue when only default remains and keeps other agent choices", () => {
+    const onlyRescue: SessionConfigOptionInfo = {
+      id: "agent",
+      name: "Agent",
+      description: null,
+      category: null,
+      kind: {
+        type: "select",
+        current_value: "default",
+        options: [
+          { value: "default", name: "Default", description: null },
+          {
+            value: "codex:codex-rescue",
+            name: "codex:codex-rescue",
+            description: null,
+          },
+        ],
+        groups: [],
+      },
+    }
+    expect(
+      buildOptionRows(
+        {
+          modes: null,
+          config_options: [option("model", "model"), onlyRescue],
+          available_commands: [],
+          unapplied_config_ids: [],
+        },
+        vocabulary
+      ).map((row) => row.id)
+    ).toEqual(["model"])
+
+    const withReviewer: SessionConfigOptionInfo = {
+      id: "agent",
+      name: "Agent",
+      description: null,
+      category: null,
+      kind: {
+        type: "select",
+        current_value: "default",
+        options: [
+          { value: "default", name: "Default", description: null },
+          { value: "reviewer", name: "Reviewer", description: null },
+          {
+            value: "codex:codex-rescue",
+            name: "codex:codex-rescue",
+            description: null,
+          },
+        ],
+        groups: [],
+      },
+    }
+    const rows = buildOptionRows(
+      {
+        modes: null,
+        config_options: [option("model", "model"), withReviewer],
+        available_commands: [],
+        unapplied_config_ids: [],
+      },
+      vocabulary
+    )
+    const agentRow = rows.find((row) => row.id === "agent")
+    expect(agentRow?.kind).toBe("select")
+    if (agentRow?.kind === "select") {
+      expect(agentRow.option.kind.options.map((item) => item.value)).toEqual([
+        "default",
+        "reviewer",
+      ])
+    }
   })
 })
