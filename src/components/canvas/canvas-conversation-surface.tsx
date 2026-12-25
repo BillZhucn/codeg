@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react"
 import { AlertCircle, Check, Copy, Loader2, RefreshCw } from "lucide-react"
 import { useTranslations } from "next-intl"
@@ -72,7 +73,14 @@ import {
   getPromptDraftWireProjection,
   promptDraftTitleSeed,
 } from "@/lib/prompt-draft"
-import { getSavedModeId } from "@/lib/selector-prefs-storage"
+import {
+  applyConfigValuesToOptions,
+  getSavedModeId,
+  getSavedPrefsForConnect,
+  getSelectorPrefsVersion,
+  saveLastSelectedAgent,
+  subscribeSelectorPrefs,
+} from "@/lib/selector-prefs-storage"
 import type {
   AgentType,
   ContentBlock,
@@ -591,19 +599,52 @@ export function CanvasConversationSurface({
       ? "disconnected"
       : "connecting"
     : connStatus
+  const selectorPrefsVersion = useSyncExternalStore(
+    subscribeSelectorPrefs ?? (() => () => {}),
+    getSelectorPrefsVersion ?? (() => 0),
+    getSelectorPrefsVersion ?? (() => 0)
+  )
   const effectiveModes = connIsForOtherAgent
     ? (getCachedSelectors(agentType)?.modes ?? null)
     : conn.modes
-  const effectiveConfigOptions = connIsForOtherAgent
+  const baseConfigOptions = connIsForOtherAgent
     ? (getCachedSelectors(agentType)?.configOptions ?? null)
     : conn.configOptions
+  const usingCachedConfigOptions =
+    connIsForOtherAgent || conn.hasLiveConfigOptions === false
+  const pendingPicksForSelected =
+    conn.pendingConfigPicks?.agentType === agentType
+      ? conn.pendingConfigPicks.values
+      : null
+  const isDraft = dbConversationId == null
+  const effectiveConfigOptions = useMemo(() => {
+    void selectorPrefsVersion
+    if (!usingCachedConfigOptions || !baseConfigOptions) {
+      return baseConfigOptions
+    }
+    const saved = isDraft
+      ? getSavedPrefsForConnect(agentType, contextKey).configValues
+      : null
+    const overlay =
+      saved && pendingPicksForSelected
+        ? { ...saved, ...pendingPicksForSelected }
+        : (pendingPicksForSelected ?? saved)
+    return applyConfigValuesToOptions(baseConfigOptions, overlay)
+  }, [
+    selectorPrefsVersion,
+    usingCachedConfigOptions,
+    baseConfigOptions,
+    isDraft,
+    agentType,
+    contextKey,
+    pendingPicksForSelected,
+  ])
   const effectivePromptCapabilities =
     connIsForOtherAgent || !conn.connectionId
       ? (getCachedSelectors(agentType)?.promptCapabilities ??
         conn.promptCapabilities)
       : conn.promptCapabilities
   const connectionCommands = connIsForOtherAgent ? null : conn.availableCommands
-  const isDraft = dbConversationId == null
   const surfaceAcpLoadError =
     !isDraft && !connIsForOtherAgent ? (conn.loadError ?? null) : null
   const recoveryCommand =
@@ -923,10 +964,10 @@ export function CanvasConversationSurface({
     (configId: string, valueId: string) => {
       if (connRef.current.selectorsLocked) return
       handleSetConfigOption(configId, valueId, {
-        saveAsDefault: isDraftForDefaults(),
+        saveAsDefault: true,
       })
     },
-    [handleSetConfigOption, isDraftForDefaults]
+    [handleSetConfigOption]
   )
 
   const handleModeChange = useCallback(
@@ -1684,7 +1725,10 @@ export function CanvasConversationSurface({
     : (agentBlockedMessage ?? autoConnectError)
   const agentPicker = useMemo<ComposerAgentPicker>(
     () => ({
-      onSelect: (next) => onAgentTypeChange?.(next),
+      onSelect: (next) => {
+        if (canSwitchAgent) saveLastSelectedAgent(next)
+        onAgentTypeChange?.(next)
+      },
       locked: !canSwitchAgent,
       error: agentPickerError,
       noneEnabled: noAgentEnabled,

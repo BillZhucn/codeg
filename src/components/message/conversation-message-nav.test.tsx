@@ -617,13 +617,10 @@ describe("MessageNavList", () => {
     it("lists a message's files with their line counts, a zero left out", () => {
       renderList()
       fireEvent.click(messageButton("edit something"))
-      // The group's heading, not the row's counts read out at its end.
-      const heading = screen
-        .getAllByText("2 files")
-        .find((el) => !el.classList.contains("sr-only"))!
-      const card = heading.parentElement as HTMLElement
-      expect(card).toHaveTextContent("+5")
-      expect(card).not.toHaveTextContent("−")
+      const stats = screen.getByTestId("nav-row-diff-stats")
+      expect(stats).toHaveTextContent("+5")
+      expect(stats).not.toHaveTextContent("−")
+      expect(screen.queryByTestId("nav-files-toggle")).not.toBeInTheDocument()
       expect(fileBox("a.ts")).toHaveTextContent("+2")
       expect(fileBox("b.ts")).toHaveTextContent("+3")
     })
@@ -646,10 +643,9 @@ describe("MessageNavList", () => {
       })
       expect(chevron).toHaveAttribute("aria-expanded", "false")
 
-      // Anywhere on the row but the name: its folder.
-      const folder = box.querySelector("[data-folder]") as HTMLElement
-      expect(folder).toHaveTextContent("src")
-      fireEvent.click(folder)
+      // Anywhere on the row but the name toggles the diff without opening the file.
+      const line = box.querySelector("[data-testid=nav-file]") as HTMLElement
+      fireEvent.click(line)
       expect(chevron).toHaveAttribute("aria-expanded", "true")
       expect(chevron).toHaveAccessibleName("Hide the changes to src/b.ts")
       const rows = Array.from(box.querySelectorAll("[data-diff-row]"))
@@ -798,38 +794,75 @@ describe("MessageNavList", () => {
       expect(screen.getByTitle("Modified")).toBeInTheDocument()
     })
 
-    it("collapses and expands a turn's changed-file list with persistence", () => {
+    it("omits inline folder labels for unique filenames while keeping full path tooltips and diff bar", () => {
       renderList()
-      const toggle = screen.getByTestId("nav-files-toggle")
-      expect(toggle).toHaveAttribute("aria-expanded", "true")
-      expect(screen.getByText("old.ts")).toBeInTheDocument()
-
-      fireEvent.click(toggle)
-      expect(screen.getByTestId("nav-files-toggle")).toHaveAttribute(
-        "aria-expanded",
-        "false"
-      )
-      expect(screen.queryByText("old.ts")).not.toBeInTheDocument()
-      expect(screen.getByTestId("nav-files-toggle")).toHaveTextContent("−4")
-      expect(
-        localStorage.getItem("workspace:session-details:message-nav-files-open")
-      ).toBe("closed")
-
-      // Switching to another turn keeps its file list collapsed too.
       fireEvent.click(messageButton("edit something"))
-      expect(screen.getByTestId("nav-files-toggle")).toHaveAttribute(
-        "aria-expanded",
-        "false"
+      const box = fileBox("b.ts")
+      expect(box.querySelector("[data-folder]")).toBeNull()
+      expect(within(box).getByRole("button", { name: "b.ts" })).toHaveAttribute(
+        "title",
+        "Open src/b.ts"
       )
-      expect(screen.queryByText("a.ts")).not.toBeInTheDocument()
+      fireEvent.click(
+        within(box).getByRole("button", {
+          name: "Show the changes to src/b.ts",
+        })
+      )
+      const bar = within(box).getByTestId("nav-file-diff")
+        .firstElementChild as HTMLElement
+      expect(bar.textContent?.replace(/\u200e/g, "")).toContain("src/b.ts")
+    })
 
-      fireEvent.click(screen.getByTestId("nav-files-toggle"))
-      expect(screen.getByTestId("nav-files-toggle")).toHaveAttribute(
-        "aria-expanded",
-        "true"
-      )
-      expect(screen.getByText("a.ts")).toBeInTheDocument()
-      expect(screen.getByText("b.ts")).toBeInTheDocument()
+    it("disambiguates duplicate basenames across all files in the turn", () => {
+      const collidingEntry: MessageNavEntry = {
+        threadIndex: 0,
+        turnIndex: null,
+        turnId: "colliding-files",
+        ordinal: 1,
+        label: "touch duplicate basenames",
+        additions: 6,
+        deletions: 0,
+        files: [
+          {
+            id: "cf-1",
+            path: "/repo/src/settings/page.tsx",
+            additions: 1,
+            deletions: 0,
+            diff: ADDED_DIFF,
+          },
+          ...Array.from({ length: 4 }, (_, idx) => ({
+            id: `cf-mid-${idx}`,
+            path: `/repo/src/unique-${idx}.ts`,
+            additions: 1,
+            deletions: 0,
+            diff: ADDED_DIFF,
+          })),
+          {
+            id: "cf-6",
+            path: "/repo/src/mobile/page.tsx",
+            additions: 1,
+            deletions: 0,
+            diff: ADDED_DIFF,
+          },
+        ],
+        subAgents: [],
+        hasChanges: true,
+      }
+      renderList({ entries: [collidingEntry] })
+
+      // Colliding twin sits past the 5-file cap, yet the visible row already
+      // shows its shortest disambiguating prefix so expanding won't shift it.
+      expect(
+        screen.getByRole("button", { name: "settings/page.tsx" })
+      ).toHaveAttribute("title", "Open src/settings/page.tsx")
+      expect(
+        screen.getByRole("button", { name: "unique-0.ts" })
+      ).toBeInTheDocument()
+
+      fireEvent.click(screen.getByTestId("nav-files-show-all-toggle"))
+      expect(
+        screen.getByRole("button", { name: "mobile/page.tsx" })
+      ).toHaveAttribute("title", "Open src/mobile/page.tsx")
     })
 
     it("caps long changed-file lists and toggles all files on demand", () => {
@@ -867,12 +900,6 @@ describe("MessageNavList", () => {
 
       fireEvent.click(showAllToggle)
       expect(screen.getAllByTestId("nav-file")).toHaveLength(5)
-
-      fireEvent.click(screen.getByTestId("nav-files-toggle"))
-      expect(screen.queryAllByTestId("nav-file")).toHaveLength(0)
-      expect(
-        screen.queryByTestId("nav-files-show-all-toggle")
-      ).not.toBeInTheDocument()
     })
   })
 

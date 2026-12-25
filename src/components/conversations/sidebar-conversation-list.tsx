@@ -4891,15 +4891,12 @@ export function SidebarConversationList({
           selectedConversation?.id === conv.id
         }
         isOpenInTab={openTabKeys.has(`${conv.agent_type}:${conv.id}`)}
-        // The stamp the row is ordered by, so the label explains its position:
-        // Recent's and Chat's own rows read their last activity even while the
-        // rest of the sidebar is sorted by creation time, and sub-sessions
-        // their creation time even while it is sorted by activity.
-        relativeTimeAt={conversationRowTimestamp(
-          row,
-          sortMode,
-          childrenByParent
-        )}
+        // Root rows display their own timestamp (never a child's
+        // `tree_updated_at`, which still drives sorting and date grouping):
+        // Recent's, Activity's, and Chat's own rows read `updated_at` even
+        // while the rest of the sidebar is sorted by creation time, and
+        // sub-sessions read their creation time even while sorted by activity.
+        relativeTimeAt={conversationRowTimestamp(row, sortMode)}
         relativeTimeClock={relativeClock}
         onSelect={row.recent ? handleSelectRecent : handleSelect}
         onDoubleClick={handleDoubleClick}

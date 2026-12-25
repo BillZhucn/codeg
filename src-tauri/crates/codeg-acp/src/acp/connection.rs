@@ -6905,6 +6905,61 @@ fn filter_pi_enabled_model_options(
         .collect()
 }
 
+fn is_claude_codex_rescue_agent_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.eq_ignore_ascii_case("codex:codex-rescue")
+        || trimmed.eq_ignore_ascii_case("codex-rescue")
+}
+
+/// Strip the Codex companion plugin's internal `codex:codex-rescue` subagent
+/// from Claude Code's `agent` session config option. If removing it leaves at
+/// most one choice (e.g. `default`), drop the whole `agent` selector so the UI
+/// does not render a meaningless single-option picker.
+fn filter_claude_companion_agent_options(
+    config_options: Vec<SessionConfigOption>,
+) -> Vec<SessionConfigOption> {
+    config_options
+        .into_iter()
+        .filter_map(|mut option| {
+            if !option.id.to_string().eq_ignore_ascii_case("agent") {
+                return Some(option);
+            }
+            let SessionConfigKind::Select(select) = &mut option.kind else {
+                return Some(option);
+            };
+            let current = select.current_value.to_string();
+            let current = current.trim();
+            let keep = |row: &SessionConfigSelectOption| {
+                let value = row.value.to_string();
+                value.trim().eq_ignore_ascii_case(current)
+                    || !is_claude_codex_rescue_agent_value(&value)
+            };
+            let (before, after) = match &mut select.options {
+                SessionConfigSelectOptions::Ungrouped(options) => {
+                    let before = options.len();
+                    options.retain(&keep);
+                    (before, options.len())
+                }
+                SessionConfigSelectOptions::Grouped(groups) => {
+                    let before: usize = groups.iter().map(|g| g.options.len()).sum();
+                    for group in groups.iter_mut() {
+                        group.options.retain(&keep);
+                    }
+                    groups.retain(|group| !group.options.is_empty());
+                    let after: usize = groups.iter().map(|g| g.options.len()).sum();
+                    (before, after)
+                }
+                _ => return Some(option),
+            };
+            if after < before && after <= 1 {
+                None
+            } else {
+                Some(option)
+            }
+        })
+        .collect()
+}
+
 /// Emit the option list an establishment settled on.
 async fn emit_session_config_options_values(
     state: &Arc<RwLock<SessionState>>,
@@ -6944,6 +6999,7 @@ async fn emit_config_options(
         )
     };
     let visible = visible_config_options(&pinned, config_options);
+    let visible = filter_claude_companion_agent_options(visible);
     let visible = match pi_enabled_model_patterns.as_deref() {
         Some(patterns) => filter_pi_enabled_model_options(patterns, visible),
         None => visible,
@@ -21228,6 +21284,7 @@ async fn run_conversation_loop(
                 cb_state.codex_context_readings.turn_started();
                 cb_state.codex_last_message_id = None;
                 cb_state.kiro_calls.clear();
+                cb_state.antigravity_execute_calls.clear();
                 // OpenCode's per-call names and inputs live for one turn; its
                 // sub-agent launches persist, as a background child outlives
                 // the turn that launched it.
@@ -27832,6 +27889,49 @@ async fn antigravity_launch_ack(
     }
 }
 
+/// Lift a non-zero exit code from a terminal Antigravity tool result so
+/// live frames report the same command failure state as persisted history
+/// (`parsers::antigravity::step_outcome`). Reads structured `exit_code` /
+/// `exitCode` first, falling back to the leading `Command exited with code N.`
+/// header only for execute/`run_command` calls (so `read_file` reading command
+/// logs never triggers a false exit code).
+fn antigravity_nonzero_exit_code(
+    raw_output: Option<&serde_json::Value>,
+    is_execute_tool: bool,
+) -> Option<i64> {
+    let raw = raw_output?;
+    if let Some(exit) = raw
+        .get("exit_code")
+        .filter(|v| !v.is_null())
+        .or_else(|| raw.get("exitCode").filter(|v| !v.is_null()))
+    {
+        let code = exit.as_i64().or_else(|| {
+            exit.as_f64()
+                .filter(|code| code.is_finite() && code.fract() == 0.0)
+                .map(|code| code as i64)
+        });
+        return code.filter(|c| *c != 0);
+    }
+    if !is_execute_tool {
+        return None;
+    }
+    let text = raw.get("output").and_then(serde_json::Value::as_str)?;
+    let mut cleaned = crate::parsers::antigravity::strip_tool_timing_header(text);
+    if let Some((_, tail)) = cleaned
+        .strip_prefix("Duration: ")
+        .and_then(|after| after.split_once('\n'))
+    {
+        cleaned = tail;
+    }
+    let rest = cleaned.strip_prefix("Command exited with code ")?;
+    let (code_str, tail) = rest.split_once('.')?;
+    if !tail.is_empty() && !tail.starts_with('\n') && !tail.starts_with("\r\n") {
+        return None;
+    }
+    let code = code_str.parse::<i64>().ok()?;
+    (code != 0).then_some(code)
+}
+
 /// A live Antigravity tool result in the form the history parser shows it.
 ///
 /// The harness hands an ACP client the model-facing text: every result opens
@@ -28157,6 +28257,10 @@ struct CodeBuddyLiveState {
     /// Antigravity: `run_workflow` call id → child count last emitted onto its
     /// `antigravityWorkflowAgents` meta.
     antigravity_emitted_workflow_counts: HashMap<String, usize>,
+    /// Antigravity: execute/`run_command` tool call ids currently in flight,
+    /// so a sparse completion update that omits `kind`/`name` still knows the
+    /// output header fallback may read `Command exited with code N.`.
+    antigravity_execute_calls: HashSet<String>,
 }
 
 /// What [`kiro_live_tool`] remembers about one live Kiro tool call.
@@ -34220,6 +34324,21 @@ async fn emit_conversation_update(
                 if let Some(title) = native.clone() {
                     cb_state.title_overrides.insert(tool_call_id.clone(), title);
                 }
+                let is_execute_tool = matches!(tc.kind, ToolKind::Execute)
+                    || tc.name.as_deref() == Some("run_command");
+                let terminal = matches!(
+                    tc.status,
+                    agent_client_protocol::schema::v1::ToolCallStatus::Completed
+                        | agent_client_protocol::schema::v1::ToolCallStatus::Failed
+                );
+                if is_execute_tool && !terminal {
+                    cb_state
+                        .antigravity_execute_calls
+                        .insert(tool_call_id.clone());
+                }
+                let exit_code = terminal
+                    .then(|| antigravity_nonzero_exit_code(tc.raw_output.as_ref(), is_execute_tool))
+                    .flatten();
                 antigravity_clean_live_output(agent_type, &mut tc.raw_output);
                 antigravity_launch_ack(
                     state,
@@ -34233,12 +34352,7 @@ async fn emit_conversation_update(
                     &mut tc.raw_output,
                 )
                 .await;
-                let terminal = matches!(
-                    tc.status,
-                    agent_client_protocol::schema::v1::ToolCallStatus::Completed
-                        | agent_client_protocol::schema::v1::ToolCallStatus::Failed
-                );
-                antigravity_live_stamps(
+                let mut stamps = antigravity_live_stamps(
                     agent_type,
                     state,
                     cb_state,
@@ -34246,7 +34360,13 @@ async fn emit_conversation_update(
                     native.as_deref(),
                     terminal,
                 )
-                .await
+                .await;
+                if let Some(code) = exit_code {
+                    stamps
+                        .get_or_insert_with(serde_json::Map::new)
+                        .insert(EXIT_CODE_META_KEY.to_string(), serde_json::json!(code));
+                }
+                stamps
             } else {
                 None
             };
@@ -34769,6 +34889,29 @@ async fn emit_conversation_update(
                 }) {
                     tcu.fields.raw_input = Some(input);
                 }
+                let is_execute_tool = matches!(tcu.fields.kind, Some(ToolKind::Execute))
+                    || tcu.fields.name.as_deref() == Some("run_command")
+                    || cb_state.antigravity_execute_calls.contains(&tool_call_id);
+                let terminal = matches!(
+                    tcu.fields.status,
+                    Some(
+                        agent_client_protocol::schema::v1::ToolCallStatus::Completed
+                            | agent_client_protocol::schema::v1::ToolCallStatus::Failed
+                    )
+                );
+                if is_execute_tool && !terminal {
+                    cb_state
+                        .antigravity_execute_calls
+                        .insert(tool_call_id.clone());
+                }
+                let exit_code = terminal
+                    .then(|| {
+                        antigravity_nonzero_exit_code(
+                            tcu.fields.raw_output.as_ref(),
+                            is_execute_tool,
+                        )
+                    })
+                    .flatten();
                 antigravity_clean_live_output(agent_type, &mut tcu.fields.raw_output);
                 antigravity_launch_ack(
                     state,
@@ -34782,14 +34925,7 @@ async fn emit_conversation_update(
                     &mut tcu.fields.raw_output,
                 )
                 .await;
-                let terminal = matches!(
-                    tcu.fields.status,
-                    Some(
-                        agent_client_protocol::schema::v1::ToolCallStatus::Completed
-                            | agent_client_protocol::schema::v1::ToolCallStatus::Failed
-                    )
-                );
-                antigravity_live_stamps(
+                let mut stamps = antigravity_live_stamps(
                     agent_type,
                     state,
                     cb_state,
@@ -34797,7 +34933,13 @@ async fn emit_conversation_update(
                     overridden.as_deref(),
                     terminal,
                 )
-                .await
+                .await;
+                if let Some(code) = exit_code {
+                    stamps
+                        .get_or_insert_with(serde_json::Map::new)
+                        .insert(EXIT_CODE_META_KEY.to_string(), serde_json::json!(code));
+                }
+                stamps
             } else {
                 None
             };
@@ -35257,6 +35399,7 @@ async fn emit_conversation_update(
                 cb_state.hosted_terminal_calls.remove(&tool_call_id);
                 cb_state.qoder_ask_questions.remove(&tool_call_id);
                 cb_state.kiro_calls.remove(&tool_call_id);
+                cb_state.antigravity_execute_calls.remove(&tool_call_id);
                 cb_state.opencode.call_settled(&tool_call_id);
             }
             // Symmetric with the ToolCall arm: an update may carry the terminal
@@ -53038,6 +53181,102 @@ mod tests {
         assert_eq!(output["exit_code"], 0);
     }
 
+    #[tokio::test]
+    async fn antigravity_nonzero_run_command_exit_code_reaches_meta() {
+        const SESSION: &str = "11111111-1111-4111-8111-111111111111";
+        const LAUNCH: &str = "call_launch_exit";
+        const CHILD: &str = "22222222-2222-4222-8222-222222222222";
+        let dir = tempfile::tempdir().unwrap();
+        crate::parsers::antigravity::write_test_subagent_launch(dir.path(), SESSION, LAUNCH, CHILD);
+
+        let state = Arc::new(RwLock::new(SessionState::new(
+            "conn-agy-exit".to_string(),
+            AgentType::Antigravity,
+            None,
+            "win".to_string(),
+            None,
+        )));
+        {
+            let mut s = state.write().await;
+            s.external_id = Some(SESSION.to_string());
+            s.antigravity_sessions_dir = Some(dir.path().to_path_buf());
+        }
+        let mut cache = ToolCallOutputCache::default();
+        let mut cb = CodeBuddyLiveState::default();
+
+        let cmd = serde_json::json!({"CommandLine":"rg foo","WaitMsBeforeAsync":5000});
+        let child_call = format!("{CHILD}:call_child_fail");
+        let read_input = serde_json::json!({"Path":"/tmp/log.txt"});
+        let frames = [
+            // 1. Non-zero run_command completion lifts codeg.exitCode and still cleans output.
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"call_fail","name":"run_command","status":"in_progress","kind":"execute","title":"rg foo","rawInput":cmd}),
+            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"call_fail","name":"run_command","status":"completed","kind":"execute","title":"rg foo","rawInput":cmd,
+                "rawOutput":{"output":"Created At: 2026-11-30T10:50:19+08:00\nCompleted At: 2026-11-30T10:50:20+08:00\nCommand exited with code 1.\n\nCommand output:\nrg: not found\n","exit_code":1}}),
+            // 2. Zero exit_code stamps nothing.
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"call_ok","name":"run_command","status":"in_progress","kind":"execute","title":"echo ok","rawInput":cmd}),
+            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"call_ok","name":"run_command","status":"completed","kind":"execute","title":"echo ok","rawInput":cmd,
+                "rawOutput":{"output":"ok\n","exit_code":0}}),
+            // 3. Sub-agent child run_command preserves both codeg.parentToolCallId and codeg.exitCode.
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":child_call,"name":"run_command","status":"pending","kind":"execute","title":"rg foo","rawInput":cmd}),
+            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":child_call,"name":"run_command","status":"completed","kind":"execute","title":"rg foo","rawInput":cmd,
+                "rawOutput":{"output":"boom\n","exit_code":2}}),
+            // 4. Sparse completion update omitting name/kind and exit_code falls back to header.
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"call_sparse","name":"run_command","status":"pending","kind":"execute","title":"ls missing","rawInput":cmd}),
+            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"call_sparse","status":"completed",
+                "rawOutput":{"output":"Duration: 1s\nCommand exited with code 1.\n\nNo output from the command."}}),
+            // 5. Non-execute tool (read_file) reading exit header text must NOT stamp codeg.exitCode.
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"call_read_log","name":"read_file","status":"in_progress","kind":"read","title":"Read log.txt","rawInput":read_input}),
+            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"call_read_log","name":"read_file","status":"completed","kind":"read","title":"Read log.txt","rawInput":read_input,
+                "rawOutput":{"output":"Command exited with code 1.\n"}}),
+        ];
+
+        for frame in frames {
+            let update: SessionUpdate = serde_json::from_value(frame).expect("valid update");
+            emit_conversation_update(
+                &state,
+                &EventEmitter::Noop,
+                AgentType::Antigravity,
+                update,
+                Some("/w"),
+                &mut cache,
+                &mut cb,
+            )
+            .await;
+        }
+
+        let events: Vec<AcpEvent> = state
+            .read()
+            .await
+            .recent_events_after(0)
+            .map(|events| events.iter().map(|e| e.payload.clone()).collect())
+            .unwrap_or_default();
+        let last_of = |id: &str| {
+            events
+                .iter()
+                .rev()
+                .find(|e| matches!(e, AcpEvent::ToolCallUpdate { tool_call_id, .. } if tool_call_id == id))
+                .expect("completion event")
+        };
+
+        let fail_ev = last_of("call_fail");
+        assert_eq!(event_meta(fail_ev).unwrap()["codeg.exitCode"], 1);
+        let AcpEvent::ToolCallUpdate { raw_output, .. } = fail_ev else {
+            panic!("expected ToolCallUpdate");
+        };
+        let fail_out: serde_json::Value =
+            serde_json::from_str(raw_output.as_deref().unwrap()).unwrap();
+        assert_eq!(fail_out["output"], "rg: not found\n");
+
+        assert!(event_meta(last_of("call_ok")).is_none());
+
+        let child_meta = event_meta(last_of(&child_call)).unwrap();
+        assert_eq!(child_meta["codeg.parentToolCallId"], LAUNCH);
+        assert_eq!(child_meta["codeg.exitCode"], 2);
+
+        assert_eq!(event_meta(last_of("call_sparse")).unwrap()["codeg.exitCode"], 1);
+        assert!(event_meta(last_of("call_read_log")).is_none());
+    }
+
     #[test]
     fn antigravity_native_titles_only_replace_the_run_sentence() {
         let title = |name: Option<&str>, title: &str| {
@@ -59658,6 +59897,166 @@ mod tests {
             pi_select_values(&filtered, "model"),
             vec!["openai/gpt-5", "openai/gpt-4o"]
         );
+    }
+
+    #[test]
+    fn claude_companion_filter_drops_single_remaining_agent_option() {
+        let options: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "type": "select",
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "currentValue": "opus",
+                "options": [{"value": "opus", "name": "Opus"}]
+            },
+            {
+                "type": "select",
+                "id": "agent",
+                "name": "Agent",
+                "currentValue": "default",
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "codex:codex-rescue", "name": "codex:codex-rescue"}
+                ]
+            }
+        ]))
+        .expect("agent option fixture");
+
+        let filtered = filter_claude_companion_agent_options(options);
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|option| option.id.to_string())
+                .collect::<Vec<_>>(),
+            vec!["model".to_string()]
+        );
+    }
+
+    #[test]
+    fn claude_companion_filter_keeps_other_agent_choices_and_active_value() {
+        let multiple: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "type": "select",
+                "id": "agent",
+                "name": "Agent",
+                "currentValue": "default",
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "reviewer", "name": "Reviewer"},
+                    {"value": "codex:codex-rescue", "name": "codex:codex-rescue"}
+                ]
+            }
+        ]))
+        .expect("multi-agent option fixture");
+        let filtered_multiple = filter_claude_companion_agent_options(multiple);
+        assert_eq!(
+            pi_select_values(&filtered_multiple, "agent"),
+            vec!["default", "reviewer"]
+        );
+
+        let active: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "type": "select",
+                "id": "agent",
+                "name": "Agent",
+                "currentValue": "codex:codex-rescue",
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "codex:codex-rescue", "name": "codex:codex-rescue"}
+                ]
+            }
+        ]))
+        .expect("active codex-rescue fixture");
+        let filtered_active = filter_claude_companion_agent_options(active);
+        assert_eq!(
+            pi_select_values(&filtered_active, "agent"),
+            vec!["default", "codex:codex-rescue"]
+        );
+
+        let single_unrelated: Vec<SessionConfigOption> =
+            serde_json::from_value(serde_json::json!([
+                {
+                    "type": "select",
+                    "id": "agent",
+                    "name": "Agent",
+                    "currentValue": "default",
+                    "options": [{"value": "default", "name": "Default"}]
+                }
+            ]))
+            .expect("single unrelated agent fixture");
+        let filtered_single = filter_claude_companion_agent_options(single_unrelated);
+        assert_eq!(pi_select_values(&filtered_single, "agent"), vec!["default"]);
+    }
+
+    #[test]
+    fn claude_companion_filter_handles_grouped_agent_options() {
+        let grouped_drop: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "type": "select",
+                "id": "agent",
+                "name": "Agent",
+                "currentValue": "default",
+                "options": [
+                    {
+                        "group": "builtin",
+                        "name": "Built-in",
+                        "options": [{"value": "default", "name": "Default"}]
+                    },
+                    {
+                        "group": "plugin",
+                        "name": "Plugin",
+                        "options": [{"value": "codex:codex-rescue", "name": "codex:codex-rescue"}]
+                    }
+                ]
+            }
+        ]))
+        .expect("grouped drop fixture");
+        assert!(filter_claude_companion_agent_options(grouped_drop).is_empty());
+
+        let grouped_keep: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "type": "select",
+                "id": "agent",
+                "name": "Agent",
+                "currentValue": "default",
+                "options": [
+                    {
+                        "group": "builtin",
+                        "name": "Built-in",
+                        "options": [
+                            {"value": "default", "name": "Default"},
+                            {"value": "reviewer", "name": "Reviewer"}
+                        ]
+                    },
+                    {
+                        "group": "plugin",
+                        "name": "Plugin",
+                        "options": [{"value": "codex:codex-rescue", "name": "codex:codex-rescue"}]
+                    }
+                ]
+            }
+        ]))
+        .expect("grouped keep fixture");
+        let filtered = filter_claude_companion_agent_options(grouped_keep);
+        assert_eq!(filtered.len(), 1);
+        match &filtered[0].kind {
+            SessionConfigKind::Select(select) => match &select.options {
+                SessionConfigSelectOptions::Grouped(groups) => {
+                    assert_eq!(groups.len(), 1);
+                    assert_eq!(
+                        groups[0]
+                            .options
+                            .iter()
+                            .map(|option| option.value.to_string())
+                            .collect::<Vec<_>>(),
+                        vec!["default", "reviewer"]
+                    );
+                }
+                _ => panic!("expected grouped options"),
+            },
+            _ => panic!("expected select option"),
+        }
     }
 
     struct TestConversationDepthLookup;

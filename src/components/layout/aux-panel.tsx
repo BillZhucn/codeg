@@ -25,6 +25,11 @@ import {
   type AuxPanelTab,
   type AuxTabKey,
 } from "@/contexts/aux-panel-context"
+import {
+  AuxPanelRefreshProvider,
+  createAuxTabRefreshBus,
+  useAuxTabRefresh,
+} from "@/contexts/aux-panel-refresh-context"
 import { useActiveFolder } from "@/contexts/active-folder-context"
 import { useActiveProjectFolderId } from "@/hooks/use-active-project-folder"
 import { useAuxTabActive } from "@/hooks/use-aux-tab-active"
@@ -183,7 +188,11 @@ export interface AuxPanelExtraTab {
   content: ReactNode
   selected: boolean
   onSelectedChange: (selected: boolean) => void
+  /** Optional handler invoked when the already-selected extra tab is clicked/tapped again. */
+  onReselect?: () => void
 }
+
+const NOOP = () => {}
 
 interface AuxPanelProps {
   /** The phone layout whatever the window's width (the phone UI's drawer,
@@ -210,7 +219,7 @@ export function AuxPanel({
   const tAutomations = useTranslations("Automations")
   const tTasks = useTranslations("Tasks")
   const tForge = useTranslations("Forge")
-  const { isOpen, activeTab, setActiveTab, setOpen } = useAuxPanelContext()
+  const { isOpen, activeTab, setActiveTab } = useAuxPanelContext()
   const { activeFolderId, activeFolder } = useActiveFolder()
   const isChatMode = useIsActiveChatMode()
   // In chat mode only the conversation's own hidden chat folder counts: an
@@ -290,9 +299,12 @@ export function AuxPanel({
     [setActiveTab, extraTab, onTabPicked]
   )
 
-  // Clicking the tab that is already showing hides the panel, on the desktop
+  // Clicking the tab that is already showing refreshes that tab, on the desktop
   // rail and in the mobile drawer alike.
-  const closePanel = useCallback(() => setOpen(false), [setOpen])
+  const [refreshBus] = useState(createAuxTabRefreshBus)
+  const refreshCurrentTab = useCallback(() => {
+    refreshBus.emit(effectiveTab)
+  }, [refreshBus, effectiveTab])
 
   // The window-chrome overlay (terminal / aux / settings, plus the native
   // caption buttons on desktop Windows/Linux) floats over the top strip's
@@ -484,123 +496,128 @@ export function AuxPanel({
         isMobile ? "bg-sidebar [&_.ws-surface]:bg-sidebar!" : ""
       )}
     >
-      <Tabs
-        value={shownValue}
-        onValueChange={handleTabValueChange}
-        // The desktop switcher is a vertical rail, so ↑/↓ walk it; the mobile
-        // row stays horizontal.
-        orientation={isMobile ? "horizontal" : "vertical"}
-        className="flex h-full min-h-0 flex-col gap-0"
-      >
-        {isMobile ? (
-          <>
-            {renderHeader?.(
-              shownExtra ? shownExtra.label : tabLabel(effectiveTab)
-            )}
-            {/* Mobile (Drawer): full-width underline tabs + a divider, in the
+      <AuxPanelRefreshProvider bus={refreshBus}>
+        <Tabs
+          value={shownValue}
+          onValueChange={handleTabValueChange}
+          // The desktop switcher is a vertical rail, so ↑/↓ walk it; the mobile
+          // row stays horizontal.
+          orientation={isMobile ? "horizontal" : "vertical"}
+          className="flex h-full min-h-0 flex-col gap-0"
+        >
+          {isMobile ? (
+            <>
+              {renderHeader?.(
+                shownExtra ? shownExtra.label : tabLabel(effectiveTab)
+              )}
+              {/* Mobile (Drawer): full-width underline tabs + a divider, in the
                 stored order. Not draggable — a sideways drag in the row would
                 fight the drawer's own swipe-to-close. */}
-            <TabsList
-              // The phone UI's drawer: a segmented control, its two ends on
-              // the content's (the details' 1rem gutter), the tabs sharing
-              // its width evenly. Elsewhere, underline tabs over a divider.
-              variant={phoneLayout ? "default" : "line"}
-              // A scrolling row keeps its swipes: in a right-to-left layout
-              // it starts at the very edge Base UI dismisses the drawer from,
-              // which would take the swipe that reveals the hidden tabs.
-              // Swipes that start elsewhere still close the drawer.
-              data-base-ui-swipe-ignore={rowScrolls ? "" : undefined}
-              className={cn(
-                "shrink-0 justify-start",
-                phoneLayout
-                  ? "mx-4 mb-2 h-9 w-auto self-stretch group-data-horizontal/tabs:h-9"
-                  : "h-10 w-full border-b border-border px-3 ws-chrome-border group-data-horizontal/tabs:h-10",
-                // Extension tabs can outgrow the drawer's width: then the row
-                // scrolls sideways, so every tab stays reachable. Without
-                // them, unchanged.
-                rowScrolls &&
-                  "overflow-x-auto overflow-y-hidden overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-              )}
-            >
-              {shownTabs.map((tab) => (
-                <MobileAuxTabTrigger
-                  key={tab}
-                  tab={tab}
-                  label={tabLabel(tab)}
-                  icon={tabIcon(tab, phoneLayout ? "size-4" : "h-3.5 w-3.5")}
-                  selected={tab === shownValue}
-                  disabledReason={disabledTabs.get(tab)}
-                  onReselect={closePanel}
-                  inScrollingRow={rowScrolls}
-                  segment={phoneLayout}
-                />
-              ))}
-              {extraTab ? (
-                <MobileAuxTabTrigger
-                  tab={extraTab.key}
-                  label={extraTab.label}
-                  icon={extraTab.icon}
-                  selected={extraShown}
-                  onReselect={closePanel}
-                  inScrollingRow={rowScrolls}
-                  segment={phoneLayout}
-                />
-              ) : null}
-              {/* Trailing drag region lets the empty part of the tab row move
+              <TabsList
+                // The phone UI's drawer: a segmented control, its two ends on
+                // the content's (the details' 1rem gutter), the tabs sharing
+                // its width evenly. Elsewhere, underline tabs over a divider.
+                variant={phoneLayout ? "default" : "line"}
+                // A scrolling row keeps its swipes: in a right-to-left layout
+                // it starts at the very edge Base UI dismisses the drawer from,
+                // which would take the swipe that reveals the hidden tabs.
+                // Swipes that start elsewhere still close the drawer.
+                data-base-ui-swipe-ignore={rowScrolls ? "" : undefined}
+                className={cn(
+                  "shrink-0 justify-start",
+                  phoneLayout
+                    ? "mx-4 mb-2 h-9 w-auto self-stretch group-data-horizontal/tabs:h-9"
+                    : "h-10 w-full border-b border-border px-3 ws-chrome-border group-data-horizontal/tabs:h-10",
+                  // Extension tabs can outgrow the drawer's width: then the row
+                  // scrolls sideways, so every tab stays reachable. Without
+                  // them, unchanged.
+                  rowScrolls &&
+                    "overflow-x-auto overflow-y-hidden overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                )}
+              >
+                {shownTabs.map((tab) => (
+                  <MobileAuxTabTrigger
+                    key={tab}
+                    tab={tab}
+                    label={tabLabel(tab)}
+                    icon={tabIcon(tab, phoneLayout ? "size-4" : "h-3.5 w-3.5")}
+                    selected={tab === shownValue}
+                    disabledReason={disabledTabs.get(tab)}
+                    onReselect={refreshCurrentTab}
+                    inScrollingRow={rowScrolls}
+                    segment={phoneLayout}
+                  />
+                ))}
+                {extraTab ? (
+                  <MobileAuxTabTrigger
+                    tab={extraTab.key}
+                    label={extraTab.label}
+                    icon={extraTab.icon}
+                    selected={extraShown}
+                    onReselect={extraTab.onReselect ?? NOOP}
+                    inScrollingRow={rowScrolls}
+                    segment={phoneLayout}
+                  />
+                ) : null}
+                {/* Trailing drag region lets the empty part of the tab row move
                   the window. None in the phone UI's drawer: there is no
                   window to move, and it would take a share of the row. */}
-              {phoneLayout ? null : (
-                <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
-              )}
-            </TabsList>
-            {panels}
-          </>
-        ) : (
-          <>
-            {/* Desktop top strip, on the canvas: the open tab's name as a tab
+                {phoneLayout ? null : (
+                  <div
+                    data-tauri-drag-region
+                    className="h-full min-w-0 flex-1"
+                  />
+                )}
+              </TabsList>
+              {panels}
+            </>
+          ) : (
+            <>
+              {/* Desktop top strip, on the canvas: the open tab's name as a tab
                 seated on the island below, like the conversation tabs beside
                 it. It shares this h-10 row with the fixed top-right
                 window-chrome overlay, which floats over the reserved slot at
                 its end; the rest is a window-drag region, the row being the
                 window's top edge. */}
-            <div
-              data-tauri-drag-region="deep"
-              className="island-strip flex h-10 shrink-0 items-stretch"
-            >
-              <IslandTabStrip className="shrink">
-                <IslandTab>
-                  {tabIcon(effectiveTab, "size-3.5 shrink-0")}
-                  <span className="min-w-0 truncate">
-                    {tabLabel(effectiveTab)}
-                  </span>
-                </IslandTab>
-              </IslandTabStrip>
-              <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
-              <ChromeReserve width={rightReserve} />
-            </div>
-            {/* One island: the tabs, each opening on its own toolbar, and the
+              <div
+                data-tauri-drag-region="deep"
+                className="island-strip flex h-10 shrink-0 items-stretch"
+              >
+                <IslandTabStrip className="shrink">
+                  <IslandTab>
+                    {tabIcon(effectiveTab, "size-3.5 shrink-0")}
+                    <span className="min-w-0 truncate">
+                      {tabLabel(effectiveTab)}
+                    </span>
+                  </IslandTab>
+                </IslandTabStrip>
+                <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
+                <ChromeReserve width={rightReserve} />
+              </div>
+              {/* One island: the tabs, each opening on its own toolbar, and the
                 rail down its end edge — they show and hide together. */}
-            <Island className="flex-1 flex-row">
-              <div className="flex min-w-0 flex-1 flex-col">{panels}</div>
-              <AuxPanelTabRail
-                tabs={shownTabs}
-                visible={showFolderTabs || showChatTabs}
-                iconOf={tabIcon}
-                labelOf={tabLabel}
-                activeTab={effectiveTab}
-                disabledTabs={disabledTabs}
-                onReselect={closePanel}
-              />
-            </Island>
-          </>
-        )}
-      </Tabs>
+              <Island className="flex-1 flex-row">
+                <div className="flex min-w-0 flex-1 flex-col">{panels}</div>
+                <AuxPanelTabRail
+                  tabs={shownTabs}
+                  visible={showFolderTabs || showChatTabs}
+                  iconOf={tabIcon}
+                  labelOf={tabLabel}
+                  activeTab={effectiveTab}
+                  disabledTabs={disabledTabs}
+                  onReselect={refreshCurrentTab}
+                />
+              </Island>
+            </>
+          )}
+        </Tabs>
+      </AuxPanelRefreshProvider>
     </aside>
   )
 }
 
 /** One tab of the mobile drawer's row. A tap on the tab already showing
- *  closes the drawer, as a click does on the desktop rail. */
+ *  refreshes it, as a click does on the desktop rail. */
 function MobileAuxTabTrigger({
   tab,
   label,
@@ -666,6 +683,10 @@ function ExtensionAuxTabContent({
   // context, a tab being hidden never takes the chat's.
   const { context, chatMode } = useExtensionWindowPlace()
   const shown = useAuxTabActive(tab.key) && selected && !chatMode
+  const [reloadNonce, setReloadNonce] = useState(0)
+  useAuxTabRefresh(tab.key, () => {
+    if (mounted) setReloadNonce((n) => n + 1)
+  })
   return (
     <TabsContent
       value={tab.key}
@@ -675,6 +696,7 @@ function ExtensionAuxTabContent({
       {mounted ? (
         <ExtensionPanelShownProvider shown={shown}>
           <ExtensionPanelHost
+            key={reloadNonce}
             panelKey={tab.key}
             placement="workspace"
             context={context}

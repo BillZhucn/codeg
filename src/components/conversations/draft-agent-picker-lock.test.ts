@@ -21,7 +21,7 @@ describe("ConversationTabView agent picker", () => {
       "src/components/conversations/conversation-detail-panel.tsx"
     ),
     "utf8"
-  )
+  ).replace(/\r\n/g, "\n")
 
   it("locks the picker on the conversation alone", () => {
     expect(panel).toMatch(
@@ -43,6 +43,13 @@ describe("ConversationTabView agent picker", () => {
   it("records a click on the agent already shown as a pick", () => {
     expect(panel).toMatch(
       /if \(nextAgentType === selectedAgentRef\.current\) \{(?:\s*\/\/[^\n]*)*\s+confirmDraftAgent\(tabId, nextAgentType\)\s+return\s+\}/
+    )
+  })
+
+  it("shows the popover agent rail only on mobile welcome drafts and restores desktop AgentSelector", () => {
+    expect(panel).toContain("showRail: mobileUi && isWelcomeMode,")
+    expect(panel).toMatch(
+      /\{!mobileUi \? \([\s\S]*?<AgentSelector[\s\S]*?align="center"[\s\S]*?defaultAgentType=\{selectedAgent\}[\s\S]*?onSelect=\{handleAgentSelect\}[\s\S]*?onFallback=\{handleAgentFallback\}[\s\S]*?onOpenAgentsSettings=\{handleOpenAgentsSettings\}[\s\S]*?disabled=\{dbConversationId != null\}/
     )
   })
 })

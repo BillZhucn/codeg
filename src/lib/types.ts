@@ -409,6 +409,13 @@ export interface ConversationDetail {
    * `BackgroundOverlayEntry` in the conversation runtime store.
    */
   transcript_watermark?: number | null
+  /**
+   * Turn ids whose `timestamp` was synthesized at parse time (e.g.
+   * `Utc::now()` when a parser step lacked a recorded creation time).
+   * Consumers that gate relaxed matching on timestamp recency must treat
+   * these turns as lacking trustworthy recency evidence.
+   */
+  synthetic_timestamp_turn_ids?: string[]
 }
 
 export interface FolderInfo {
@@ -1141,6 +1148,9 @@ export interface DbConversationDetail {
   /** See `ConversationDetail.transcript_watermark` (threaded through the DB
    *  fetch path from the same parser detail). */
   transcript_watermark?: number | null
+  /** See `ConversationDetail.synthetic_timestamp_turn_ids` (threaded through
+   *  the DB fetch path from the same parser detail). */
+  synthetic_timestamp_turn_ids?: string[]
   /**
    * Id of the persisted user turn the backend identified as the in-flight prompt
    * (present only while a turn is running on this conversation's connection). The

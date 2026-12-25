@@ -512,7 +512,15 @@ pub async fn get_folder_conversation_with_text(
         .await
         .map_err(AppCommandError::from)?;
 
-    let (mut turns, session_stats, resolved_ext_id, parsed_title, parsed_model, transcript_watermark) =
+    let (
+        mut turns,
+        session_stats,
+        resolved_ext_id,
+        parsed_title,
+        parsed_model,
+        transcript_watermark,
+        synthetic_timestamp_turn_ids,
+    ) =
         if let Some(ref ext_id) = summary.external_id {
         let at = summary.agent_type;
         let eid = ext_id.clone();
@@ -549,6 +557,7 @@ pub async fn get_folder_conversation_with_text(
                         d.summary.title,
                         d.summary.model,
                         d.transcript_watermark,
+                        d.synthetic_timestamp_turn_ids,
                     ))
                 }
                 Err(crate::parsers::ParseError::ConversationNotFound(_)) => {
@@ -590,12 +599,13 @@ pub async fn get_folder_conversation_with_text(
                                         d.summary.title,
                                         d.summary.model,
                                         d.transcript_watermark,
+                                        d.synthetic_timestamp_turn_ids,
                                     ));
                                 }
                             }
                         }
                     }
-                    Ok((vec![], None, None, None, None, None))
+                    Ok((vec![], None, None, None, None, None, Vec::new()))
                 }
                 Err(e) => Err(parse_error_to_app_error(e)),
             }
@@ -608,7 +618,7 @@ pub async fn get_folder_conversation_with_text(
             .with_detail(e.to_string())
         })??
     } else {
-        (vec![], None, None, None, None, None)
+        (vec![], None, None, None, None, None, Vec::new())
     };
 
     // If we resolved a different external_id (e.g. ACP UUID → parser branch ID,
@@ -706,6 +716,7 @@ pub async fn get_folder_conversation_with_text(
             turns,
             session_stats,
             transcript_watermark,
+            synthetic_timestamp_turn_ids,
             in_flight_user_turn_id: None,
             turns_offset: None,
             turns_total: None,

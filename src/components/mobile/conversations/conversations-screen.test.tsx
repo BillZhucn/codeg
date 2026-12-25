@@ -6,6 +6,9 @@ const h = vi.hoisted(() => ({
   markConversationRead: vi.fn(),
   deleteConversation: vi.fn(),
   getInboxSummary: vi.fn(),
+  listChildConversations: vi.fn(),
+  detachDelegatedConversation: vi.fn(),
+  detachAskConversation: vi.fn(),
   updateConversationPinned: vi.fn(),
   updateConversationStatus: vi.fn(),
   toastError: vi.fn(),
@@ -15,8 +18,20 @@ vi.mock("@/lib/api", async (importOriginal) => ({
   markConversationRead: h.markConversationRead,
   deleteConversation: h.deleteConversation,
   getInboxSummary: h.getInboxSummary,
+  listChildConversations: h.listChildConversations,
+  detachDelegatedConversation: h.detachDelegatedConversation,
+  detachAskConversation: h.detachAskConversation,
   updateConversationPinned: h.updateConversationPinned,
   updateConversationStatus: h.updateConversationStatus,
+}))
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/platform")>()),
+  subscribe: vi.fn().mockResolvedValue(() => {}),
+  onTransportReconnect: vi.fn(() => () => {}),
+}))
+vi.mock("@/lib/transport/web-connection-store", () => ({
+  getWebConnectionSnapshot: () => "connected",
+  subscribeWebConnection: () => () => {},
 }))
 vi.mock("sonner", () => ({ toast: { error: h.toastError } }))
 
@@ -125,6 +140,12 @@ beforeEach(() => {
   h.markConversationRead.mockReset()
   h.deleteConversation.mockReset()
   h.getInboxSummary.mockReset()
+  h.listChildConversations.mockReset()
+  h.listChildConversations.mockResolvedValue([])
+  h.detachDelegatedConversation.mockReset()
+  h.detachDelegatedConversation.mockResolvedValue(undefined)
+  h.detachAskConversation.mockReset()
+  h.detachAskConversation.mockResolvedValue(undefined)
   h.updateConversationPinned.mockReset()
   h.updateConversationStatus.mockReset()
   h.toastError.mockReset()
@@ -419,5 +440,122 @@ describe("ConversationsScreen", () => {
     expect(onOpenChange).toHaveBeenCalledWith(false)
     expect(window.location.search).toBe("?tab=conversations")
     unmount()
+  })
+
+  it("expands nested sub-sessions, propagates waiting state, and opens a child", async () => {
+    const child = conv(101, {
+      title: "Delegated child",
+      kind: "delegate",
+      parent_id: 1,
+      child_count: 1,
+      status: "in_progress",
+    })
+    const grandchild = conv(102, {
+      title: "Grandchild ask",
+      kind: "ask",
+      parent_id: 101,
+      child_count: 0,
+      status: "pending_review",
+    })
+    let resolveParent!: (rows: DbConversationSummary[]) => void
+    h.listChildConversations.mockImplementation((id: number) => {
+      if (id === 1) {
+        return new Promise<DbConversationSummary[]>((resolve) => {
+          resolveParent = resolve
+        })
+      }
+      if (id === 101) return Promise.resolve([grandchild])
+      return Promise.resolve([])
+    })
+
+    act(() =>
+      useAppWorkspaceStore.setState({
+        conversations: [conv(1, { child_count: 1 })],
+      })
+    )
+    renderConversations()
+    publish([
+      item(1, {
+        bucket: "needs_you",
+        child_count: 1,
+        blocking: {
+          kind: "permission",
+          preview: "rm -rf build",
+          since: "2026-12-16T00:00:00Z",
+          child_conversation_id: 101,
+        },
+      }),
+    ])
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Expand 1 sub-conversation" })
+    )
+    expect(
+      screen.getByText(enMessages.Folder.sidebar.loadingSubsessions)
+    ).toBeTruthy()
+
+    await act(async () => {
+      resolveParent([child])
+    })
+
+    const childButton = await screen.findByRole("button", {
+      name: /Delegated child/,
+    })
+    expect(within(childButton).getByText(M.row.needs.permission)).toBeTruthy()
+
+    // Expand grandchild and tap to open it.
+    fireEvent.click(
+      document.querySelector<HTMLButtonElement>(
+        '[data-subsession-toggle="101"]'
+      )!
+    )
+    const grandchildButton = await screen.findByRole("button", {
+      name: /Grandchild ask/,
+    })
+    fireEvent.click(grandchildButton)
+    expect(window.location.search).toBe("?tab=conversations&v=conv&id=102")
+  })
+
+  it("shows detach instead of pin/completed in a sub-session context menu", async () => {
+    const child = conv(201, {
+      title: "Worker session",
+      kind: "delegate",
+      parent_id: 1,
+      child_count: 0,
+    })
+    h.listChildConversations.mockResolvedValue([child])
+    act(() =>
+      useAppWorkspaceStore.setState({
+        conversations: [conv(1, { child_count: 1 })],
+      })
+    )
+    renderConversations()
+    publish([])
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Expand 1 sub-conversation" })
+    )
+    const childButton = await screen.findByRole("button", {
+      name: /Worker session/,
+    })
+    fireEvent.contextMenu(childButton)
+
+    const detachButton = await screen.findByRole("button", {
+      name: enMessages.Folder.askConversations.convertToRegular,
+    })
+    expect(
+      screen.queryByRole("button", { name: M.conversation.pin })
+    ).toBeNull()
+    expect(
+      screen.queryByRole("button", {
+        name: enMessages.Folder.conversationCard.markCompleted,
+      })
+    ).toBeNull()
+    expect(screen.getByRole("button", { name: I.delete })).toBeTruthy()
+
+    await act(async () => {
+      fireEvent.click(detachButton)
+    })
+    expect(h.detachDelegatedConversation).toHaveBeenCalledWith(201)
   })
 })

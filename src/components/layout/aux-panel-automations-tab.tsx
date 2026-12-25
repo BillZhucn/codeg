@@ -17,6 +17,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { useAuxPanelContext } from "@/contexts/aux-panel-context"
+import { useAuxTabRefresh } from "@/contexts/aux-panel-refresh-context"
 import { useAutomationsView } from "@/contexts/automations-view-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useActiveProjectFolderId } from "@/hooks/use-active-project-folder"
@@ -122,6 +123,16 @@ export function AutomationsAuxTab() {
     return () => window.clearInterval(id)
   }, [active])
 
+  const [detailRefreshNonce, setDetailRefreshNonce] = useState(0)
+  useAuxTabRefresh("automations", () => {
+    if (projectFolderId == null) return
+    setNow(Date.now())
+    void refetch()
+    if (selected != null) {
+      setDetailRefreshNonce((n) => n + 1)
+    }
+  })
+
   const runAction = useCallback(
     async (fn: () => Promise<unknown>) => {
       try {
@@ -201,6 +212,7 @@ export function AutomationsAuxTab() {
             // On a phone the panel is a drawer over the conversation it just
             // opened — get it out of the way.
             onConversationOpened={isMobile ? () => setOpen(false) : undefined}
+            refreshNonce={detailRefreshNonce}
           />
         </div>
       </div>

@@ -104,6 +104,7 @@ import {
   hasRetainedSessionFeedback,
   useSessionFeedback,
 } from "@/hooks/use-session-feedback"
+import { AgentSelector } from "@/components/chat/agent-selector"
 import type { ComposerAgentPicker } from "@/components/chat/settings-agent-rail"
 import { ChatInput } from "@/components/chat/chat-input"
 import { WelcomeHero, WelcomeTip } from "@/components/chat/welcome-hero"
@@ -238,7 +239,13 @@ import {
 import { userPromptHistory } from "@/lib/composer-history"
 import { contentBlocksFromUserMessage } from "@/lib/user-message-blocks"
 import { getAgentLabel } from "@/lib/custom-agents"
-import { getSavedModeId } from "@/lib/selector-prefs-storage"
+import {
+  applyConfigValuesToOptions,
+  getSavedModeId,
+  getSavedPrefsForConnect,
+  getSelectorPrefsVersion,
+  subscribeSelectorPrefs,
+} from "@/lib/selector-prefs-storage"
 import {
   adoptLegacyNewConversationDraft,
   buildConversationDraftStorageKey,
@@ -533,6 +540,7 @@ export const ConversationTabView = memo(function ConversationTabView({
   // (same keys the composer's own mid-turn send reports).
   const tCmp = useTranslations("Folder.chat.messageInput")
   const tWelcome = useTranslations("Folder.chat.welcomeInputPanel")
+  const tDiag = useTranslations("DiagnosticsSettings")
   const sharedT = useTranslations("Folder.chat.shared")
   const tMessageList = useTranslations("Folder.chat.messageList")
   const tAsyncTasks = useTranslations("Folder.chat.asyncTasks")
@@ -1209,14 +1217,47 @@ export const ConversationTabView = memo(function ConversationTabView({
   // (worse) let a send reach the wrong agent. Reconcile everything the composer
   // reads against `selectedAgent`, falling back to that agent's own cached
   // selectors (empty until it connects).
+  const selectorPrefsVersion = useSyncExternalStore(
+    subscribeSelectorPrefs,
+    getSelectorPrefsVersion,
+    getSelectorPrefsVersion
+  )
   const connIsForOtherAgent =
     conn.agentType != null && conn.agentType !== selectedAgent
   const effectiveModes = connIsForOtherAgent
     ? (getCachedSelectors(selectedAgent)?.modes ?? null)
     : conn.modes
-  const effectiveConfigOptions = connIsForOtherAgent
+  const baseConfigOptions = connIsForOtherAgent
     ? (getCachedSelectors(selectedAgent)?.configOptions ?? null)
     : conn.configOptions
+  const usingCachedConfigOptions =
+    connIsForOtherAgent || conn.hasLiveConfigOptions === false
+  const pendingPicksForSelected =
+    conn.pendingConfigPicks?.agentType === selectedAgent
+      ? conn.pendingConfigPicks.values
+      : null
+  const effectiveConfigOptions = useMemo(() => {
+    void selectorPrefsVersion
+    if (!usingCachedConfigOptions || !baseConfigOptions) {
+      return baseConfigOptions
+    }
+    const saved = !hasPersistedConversation
+      ? getSavedPrefsForConnect(selectedAgent, tabId).configValues
+      : null
+    const overlay =
+      saved && pendingPicksForSelected
+        ? { ...saved, ...pendingPicksForSelected }
+        : (pendingPicksForSelected ?? saved)
+    return applyConfigValuesToOptions(baseConfigOptions, overlay)
+  }, [
+    selectorPrefsVersion,
+    usingCachedConfigOptions,
+    baseConfigOptions,
+    hasPersistedConversation,
+    selectedAgent,
+    tabId,
+    pendingPicksForSelected,
+  ])
   const effectivePromptCapabilities =
     connIsForOtherAgent || !conn.connectionId
       ? (getCachedSelectors(selectedAgent)?.promptCapabilities ??
@@ -1249,13 +1290,15 @@ export const ConversationTabView = memo(function ConversationTabView({
   // selected agent's real state: "disconnected" when it isn't installed (the
   // agent settings say why), otherwise "connecting" (the switch is in
   // flight). Only ever differs from connStatus during those transient windows.
-  const composerConnStatus = connIsForOtherAgent
-    ? selectedAgentNotInstalled
-      ? "disconnected"
-      : "connecting"
-    : connStatus === "connected" && !connectionReady
-      ? "connecting"
-      : connStatus
+  const composerConnStatus = retargeting
+    ? "connecting"
+    : connIsForOtherAgent
+      ? selectedAgentNotInstalled
+        ? "disconnected"
+        : "connecting"
+      : connStatus === "connected" && !connectionReady
+        ? "connecting"
+        : connStatus
   const connectionModes = useMemo(
     () => effectiveModes?.available_modes ?? [],
     [effectiveModes]
@@ -1313,10 +1356,10 @@ export const ConversationTabView = memo(function ConversationTabView({
       // showing at submit.
       if (connRef.current.selectorsLocked) return
       handleSetConfigOption(configId, valueId, {
-        saveAsDefault: isDraftForDefaults(),
+        saveAsDefault: true,
       })
     },
-    [handleSetConfigOption, isDraftForDefaults]
+    [handleSetConfigOption]
   )
   // Read by the queue auto-flush for items that were queued before this tab knew
   // its modes (it runs from a timer, so it must not close over a stale value).
@@ -3289,6 +3332,7 @@ export const ConversationTabView = memo(function ConversationTabView({
     () => ({
       onSelect: handleAgentSelect,
       locked: !isWelcomeMode,
+      showRail: mobileUi && isWelcomeMode,
       error: agentPickerError,
       noneEnabled: noAgentEnabled,
       onOpenAgentsSettings: handleOpenAgentsSettings,
@@ -3297,6 +3341,7 @@ export const ConversationTabView = memo(function ConversationTabView({
     [
       handleAgentSelect,
       isWelcomeMode,
+      mobileUi,
       agentPickerError,
       noAgentEnabled,
       handleOpenAgentsSettings,
@@ -4244,6 +4289,12 @@ export const ConversationTabView = memo(function ConversationTabView({
     ]
   )
 
+  // Desktop places the welcome composer inline beneath the hero; the phone
+  // UI keeps it in the shell's bottom dock (and omits the desktop-oriented
+  // tips) so the input stays pinned above the keyboard and never remounts on
+  // the first send.
+  const inlineWelcomeComposer = isWelcomeMode && !mobileUi
+
   return (
     <ConversationShell
       // A phone has no width to drag: no handles, nor the gutter kept for
@@ -4295,10 +4346,12 @@ export const ConversationTabView = memo(function ConversationTabView({
       connectionId={conn.connectionId}
       availableCommands={connectionCommands}
       // The previous agent's prediction is no use to the one just picked.
-      promptSuggestion={connIsForOtherAgent ? null : conn.promptSuggestion}
+      promptSuggestion={
+        isWelcomeMode || connIsForOtherAgent ? null : conn.promptSuggestion
+      }
       attachmentTabId={tabId}
       draftStorageKey={draftStorageKey}
-      hideInput={isWelcomeMode || Boolean(acpLoadError)}
+      hideInput={inlineWelcomeComposer || Boolean(acpLoadError)}
       injectContent={composerInject}
       onInjectConsumed={handleComposerInjectConsumed}
       conversationId={dbConversationId}
@@ -4363,52 +4416,96 @@ export const ConversationTabView = memo(function ConversationTabView({
               )}
             >
               <WelcomeHero />
-              <ChatInput
-                firstSendState={firstSendState}
-                status={retargeting ? "connecting" : composerConnStatus}
-                promptCapabilities={effectivePromptCapabilities}
-                defaultPath={workingDirForConnection}
-                agentName={getAgentLabel(selectedAgent)}
-                onFocus={handleFocus}
-                onUserInteraction={handleUserInteraction}
-                onSend={handleSend}
-                onCancel={handleCancel}
-                admitting={admitting}
-                modes={connectionModes}
-                configOptions={connectionConfigOptions}
-                modeLoading={modeLoading}
-                configOptionsLoading={configOptionsLoading}
-                selectorsLoading={selectorsLoading}
-                selectedModeId={selectedModeId}
-                onModeChange={handleModeChange}
-                onConfigOptionChange={handleConfigOptionChange}
-                agentType={selectedAgent}
-                agentPicker={agentPicker}
-                availableCommands={connectionCommands}
-                attachmentTabId={tabId}
-                draftStorageKey={draftStorageKey}
-                isActive={isActive}
-                showActiveFlow={showActiveFlow}
-                onAddFeedback={
-                  feedback.featureEnabled ? feedback.openDialog : undefined
-                }
-                feedbackAddDisabled={!feedback.canSubmit}
-                injectContent={composerInject}
-                onInjectConsumed={handleComposerInjectConsumed}
-                conversationId={dbConversationId}
-                flush
-                lazyMountComposer={!shouldMountComposer}
-              />
+              {!mobileUi ? (
+                <>
+                  <div className="flex justify-center">
+                    <AgentSelector
+                      // The selector spans the row it is given (it has to measure
+                      // how much room it has), so the centring lives inside it now
+                      // — the `justify-center` above only centres a full-width box.
+                      align="center"
+                      defaultAgentType={selectedAgent}
+                      onSelect={handleAgentSelect}
+                      onFallback={handleAgentFallback}
+                      onOpenAgentsSettings={handleOpenAgentsSettings}
+                      // Drafts remain switchable while connecting; saved
+                      // conversations retain the agent they were created with.
+                      disabled={dbConversationId != null}
+                    />
+                  </div>
+                  {composerBlockedMessage && !noAgentEnabled ? (
+                    <div className="flex w-full items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                      <button
+                        type="button"
+                        onClick={handleOpenAgentsSettings}
+                        title={composerBlockedMessage}
+                        className="min-w-0 flex-1 cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap text-left transition-colors hover:text-destructive/80"
+                      >
+                        {composerBlockedMessage}
+                      </button>
+                      {selectedAgentNotInstalled ? (
+                        <button
+                          type="button"
+                          onClick={openDiagnostics}
+                          className="shrink-0 rounded border border-destructive/40 px-2 py-0.5 font-medium transition-colors hover:bg-destructive/10"
+                        >
+                          {tDiag("button")}
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
+              {!mobileUi && (
+                <ChatInput
+                  firstSendState={firstSendState}
+                  status={composerConnStatus}
+                  promptCapabilities={effectivePromptCapabilities}
+                  defaultPath={workingDirForConnection}
+                  agentName={getAgentLabel(selectedAgent)}
+                  onFocus={handleFocus}
+                  onUserInteraction={handleUserInteraction}
+                  onSend={handleSend}
+                  onCancel={handleCancel}
+                  admitting={admitting}
+                  modes={connectionModes}
+                  configOptions={connectionConfigOptions}
+                  modeLoading={modeLoading}
+                  configOptionsLoading={configOptionsLoading}
+                  selectorsLoading={selectorsLoading}
+                  selectedModeId={selectedModeId}
+                  onModeChange={handleModeChange}
+                  onConfigOptionChange={handleConfigOptionChange}
+                  agentType={selectedAgent}
+                  agentPicker={agentPicker}
+                  availableCommands={connectionCommands}
+                  attachmentTabId={tabId}
+                  draftStorageKey={draftStorageKey}
+                  isActive={isActive}
+                  showActiveFlow={showActiveFlow}
+                  onAddFeedback={
+                    feedback.featureEnabled ? feedback.openDialog : undefined
+                  }
+                  feedbackAddDisabled={!feedback.canSubmit}
+                  injectContent={composerInject}
+                  onInjectConsumed={handleComposerInjectConsumed}
+                  conversationId={dbConversationId}
+                  flush
+                  lazyMountComposer={!shouldMountComposer}
+                />
+              )}
             </div>
             <div className="flex-1" />
-            <div
-              className={cn(
-                "mx-auto w-full chat-content-w shrink-0 pb-6",
-                CHAT_DOCK_PX
-              )}
-            >
-              <WelcomeTip />
-            </div>
+            {!mobileUi && (
+              <div
+                className={cn(
+                  "mx-auto w-full chat-content-w shrink-0 pb-6",
+                  CHAT_DOCK_PX
+                )}
+              >
+                <WelcomeTip />
+              </div>
+            )}
           </div>
         </ScrollArea>
       ) : (
