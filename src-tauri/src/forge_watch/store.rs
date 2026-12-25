@@ -386,16 +386,22 @@ impl WatchStore {
             }
             map
         };
-        let prev_clocks: HashMap<
-            String,
-            (Option<DateTime<Utc>>, Option<DateTime<Utc>>, DateTime<Utc>),
-        > = self
+        struct PollClock {
+            next_poll_at: Option<DateTime<Utc>>,
+            last_checked_at: Option<DateTime<Utc>>,
+            updated_at: DateTime<Utc>,
+        }
+        let prev_clocks: HashMap<String, PollClock> = self
             .watches
             .iter()
             .map(|w| {
                 (
                     w.watch_id.clone(),
-                    (w.next_poll_at, w.last_checked_at, w.updated_at),
+                    PollClock {
+                        next_poll_at: w.next_poll_at,
+                        last_checked_at: w.last_checked_at,
+                        updated_at: w.updated_at,
+                    },
                 )
             })
             .collect();
@@ -413,12 +419,10 @@ impl WatchStore {
         };
 
         for item in &mut next_watches {
-            if let Some((prev_next, prev_checked, prev_updated)) =
-                prev_clocks.get(&item.watch_id)
-            {
-                if *prev_updated == item.updated_at {
-                    item.next_poll_at = *prev_next;
-                    item.last_checked_at = *prev_checked;
+            if let Some(prev) = prev_clocks.get(&item.watch_id) {
+                if prev.updated_at == item.updated_at {
+                    item.next_poll_at = prev.next_poll_at;
+                    item.last_checked_at = prev.last_checked_at;
                     continue;
                 }
             }

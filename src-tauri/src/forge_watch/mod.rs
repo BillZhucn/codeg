@@ -403,7 +403,7 @@ impl ForgeWatchAccess for ForgeWatchService {
         let note = normalize_note(input.note);
         let now = Utc::now();
 
-        let summary = match store::mutate_and_persist(
+        let Some(summary) = store::mutate_and_persist(
             &self.db.conn,
             &self.data_dir,
             &self.write_gate,
@@ -436,15 +436,10 @@ impl ForgeWatchAccess for ForgeWatchService {
                     existing.failures = 0;
                     existing.not_found_streak = 0;
                     existing.auth_error_notified = false;
-                    Ok(existing.to_summary())
+                    Some(existing.to_summary())
                 } else {
                     if guard.active_count_for(conversation_id) >= MAX_ACTIVE_WATCHES_PER_SESSION {
-                        return Err(WatchPullRequestOutcome::refused(
-                            "limit_exceeded",
-                            format!(
-                                "This session already has {MAX_ACTIVE_WATCHES_PER_SESSION} active watches. Unwatch one first."
-                            ),
-                        ));
+                        return None;
                     }
                     let record = StoredForgeWatch {
                         watch_id: new_watch_id(),
@@ -481,14 +476,18 @@ impl ForgeWatchAccess for ForgeWatchService {
                     };
                     let summary = record.to_summary();
                     guard.watches.push(record);
-                    Ok(summary)
+                    Some(summary)
                 }
             },
         )
         .await
-        {
-            Ok(summary) => summary,
-            Err(outcome) => return outcome,
+        else {
+            return WatchPullRequestOutcome::refused(
+                "limit_exceeded",
+                format!(
+                    "This session already has {MAX_ACTIVE_WATCHES_PER_SESSION} active watches. Unwatch one first."
+                ),
+            );
         };
 
         self.emit_changed(conversation_id).await;
@@ -629,7 +628,7 @@ impl ForgeWatchAccess for ForgeWatchService {
             etag: run.etag,
         };
 
-        let summary = match store::mutate_and_persist(
+        let Some(summary) = store::mutate_and_persist(
             &self.db.conn,
             &self.data_dir,
             &self.write_gate,
@@ -659,15 +658,10 @@ impl ForgeWatchAccess for ForgeWatchService {
                     existing.failures = 0;
                     existing.not_found_streak = 0;
                     existing.auth_error_notified = false;
-                    Ok(existing.to_summary())
+                    Some(existing.to_summary())
                 } else {
                     if guard.active_count_for(conversation_id) >= MAX_ACTIVE_WATCHES_PER_SESSION {
-                        return Err(WatchWorkflowRunOutcome::refused(
-                            "limit_exceeded",
-                            format!(
-                                "This session already has {MAX_ACTIVE_WATCHES_PER_SESSION} active watches. Unwatch one first."
-                            ),
-                        ));
+                        return None;
                     }
                     let record = StoredForgeWatch {
                         watch_id: new_watch_id(),
@@ -704,14 +698,18 @@ impl ForgeWatchAccess for ForgeWatchService {
                     };
                     let summary = record.to_summary();
                     guard.watches.push(record);
-                    Ok(summary)
+                    Some(summary)
                 }
             },
         )
         .await
-        {
-            Ok(summary) => summary,
-            Err(outcome) => return outcome,
+        else {
+            return WatchWorkflowRunOutcome::refused(
+                "limit_exceeded",
+                format!(
+                    "This session already has {MAX_ACTIVE_WATCHES_PER_SESSION} active watches. Unwatch one first."
+                ),
+            );
         };
 
         self.emit_changed(conversation_id).await;
