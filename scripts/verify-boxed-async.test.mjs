@@ -11,6 +11,7 @@ import {
   collectTestOnlyModuleFiles,
   findRootCallSites,
   isTestOnlyCfgExpr,
+  isWholeFileTestOnly,
   parseAppStateFieldTypes,
   parseMiddleLayerFile,
   runBoxedAsyncCheck,
@@ -75,11 +76,31 @@ test("test-only cfg stripping and sibling mod exclusions work", () => {
   assert.ok(stripped.includes("prod_fn"))
 
   const wholeTestFile = "#![cfg(test)]\npub async fn nope() {}\n"
+  assert.equal(isWholeFileTestOnly(wholeTestFile), true)
   assert.equal(
     parseMiddleLayerFile(wholeTestFile, "src-tauri/crates/codeg-core/src/t.rs")
       .isTestOnly,
     true
   )
+
+  const inlineInnerCfg = [
+    "pub async fn production() {}",
+    "mod tests {",
+    "    #![cfg(test)]",
+    "    pub async fn test_helper() {}",
+    "}",
+    "pub async fn after_tests() {}",
+  ].join("\n")
+  assert.equal(isWholeFileTestOnly(inlineInnerCfg), false)
+  const inlineParsed = parseMiddleLayerFile(
+    inlineInnerCfg,
+    "src-tauri/crates/codeg-core/src/mixed.rs"
+  )
+  assert.equal(inlineParsed.isTestOnly, false)
+  assert.deepEqual(inlineParsed.functions.map((f) => f.name).sort(), [
+    "after_tests",
+    "production",
+  ])
 
   const files = [
     "src-tauri/src/commands/mod.rs",
@@ -259,6 +280,7 @@ test("root call index resolves qualified, aliased, imported, AppState fields, an
     modulePath: ["commands", "folders"],
     moduleName: "folders",
     ancestorMods: ["commands"],
+    modChain: [],
     kind: "fn",
     ownerType: null,
     name: "direct_fn",
@@ -309,6 +331,7 @@ test("root call index resolves qualified, aliased, imported, AppState fields, an
         crate: "codeg-acp",
         crateIdent: "codeg_acp",
         moduleName: "acp",
+        modulePath: ["commands", "acp"],
         name: "fat_cmd",
         hasTauriCommand: true,
         isThinTauriWrapper: false,
@@ -354,10 +377,152 @@ test("root call index resolves qualified, aliased, imported, AppState fields, an
         crateIdent: "codeg_harness",
         moduleName: "transition",
         ancestorMods: ["harness", "extensions"],
+        modulePath: ["harness", "extensions", "transition"],
         kind: "fn",
         name: "set_keep_pages_alive",
       }),
       index
+    ).length,
+    0
+  )
+})
+
+test("inline inner cfg(test) in root callers and precise module-path/re-export matching", () => {
+  const files = {
+    "src-tauri/crates/codeg-core/src/lib.rs": "pub use beta::get;\n",
+    "src-tauri/crates/codeg-acp/src/acp/mod.rs":
+      "pub use idle_sweep::idle_sweep_task;\n",
+    "src-tauri/src/caller_with_inline_tests.rs": [
+      "use codeg_core::beta::get;",
+      "use codeg_acp::alpha::cross_get;",
+      "use crate::web::handlers::folders as h;",
+      "pub async fn caller() {",
+      "    folders::direct_fn().await;",
+      "    get().await;",
+      "    codeg_core::beta::get().await;",
+      "    codeg_core::get().await;",
+      "    cross_get().await;",
+      "    h::handler_only().await;",
+      "    crate::acp::idle_sweep_task().await;",
+      "    crate::acp::other::idle_sweep_task().await;",
+      "}",
+      "mod tests {",
+      "    #![cfg(test)]",
+      "    fn t() {}",
+      "}",
+    ].join("\n"),
+  }
+  const index = buildRootCallIndex(
+    "/repo",
+    makeFakeReader(files),
+    Object.keys(files)
+  )
+
+  const makeCand = (overrides) => ({
+    crate: "codeg-core",
+    crateIdent: "codeg_core",
+    relPath: "src-tauri/crates/codeg-core/src/alpha.rs",
+    modulePath: ["alpha"],
+    moduleName: "alpha",
+    ancestorMods: [],
+    modChain: [],
+    kind: "fn",
+    ownerType: null,
+    name: "get",
+    hasTauriCommand: false,
+    isThinTauriWrapper: false,
+    ...overrides,
+  })
+
+  // Root file with inline mod tests { #![cfg(test)] } is still parsed
+  assert.ok(
+    findRootCallSites(
+      makeCand({
+        relPath: "src-tauri/crates/codeg-core/src/commands/folders.rs",
+        modulePath: ["commands", "folders"],
+        moduleName: "folders",
+        ancestorMods: ["commands"],
+        name: "direct_fn",
+      }),
+      index
+    ).length > 0
+  )
+
+  // Importing codeg_core::beta::get or calling codeg_core::get (re-exporting beta::get)
+  // must NOT match unrelated codeg_core::alpha::get
+  assert.equal(findRootCallSites(makeCand({}), index).length, 0)
+  assert.ok(
+    findRootCallSites(
+      makeCand({
+        relPath: "src-tauri/crates/codeg-core/src/beta.rs",
+        modulePath: ["beta"],
+        moduleName: "beta",
+      }),
+      index
+    ).length > 0
+  )
+
+  // Cross-crate import codeg_acp::alpha::cross_get must not match codeg_core::alpha::cross_get
+  assert.equal(
+    findRootCallSites(makeCand({ name: "cross_get" }), index).length,
+    0
+  )
+
+  // Alias expanding to crate::web::handlers::folders must be rejected
+  assert.equal(
+    findRootCallSites(
+      makeCand({
+        relPath: "src-tauri/crates/codeg-core/src/commands/folders.rs",
+        modulePath: ["commands", "folders"],
+        moduleName: "folders",
+        ancestorMods: ["commands"],
+        name: "handler_only",
+      }),
+      index
+    ).length,
+    0
+  )
+
+  // Verified ancestor re-export matches crate::acp::idle_sweep_task
+  assert.ok(
+    findRootCallSites(
+      makeCand({
+        crate: "codeg-acp",
+        crateIdent: "codeg_acp",
+        relPath: "src-tauri/crates/codeg-acp/src/acp/idle_sweep.rs",
+        modulePath: ["acp", "idle_sweep"],
+        moduleName: "idle_sweep",
+        ancestorMods: ["acp"],
+        name: "idle_sweep_task",
+      }),
+      index
+    ).length > 0
+  )
+
+  // Unrelated sibling module call crate::acp::other::idle_sweep_task does NOT match
+  const onlyOtherFiles = {
+    "src-tauri/crates/codeg-acp/src/acp/mod.rs":
+      "pub use idle_sweep::idle_sweep_task;\n",
+    "src-tauri/src/other_caller.rs":
+      "pub async fn go() { crate::acp::other::idle_sweep_task().await; }\n",
+  }
+  const otherIndex = buildRootCallIndex(
+    "/repo",
+    makeFakeReader(onlyOtherFiles),
+    Object.keys(onlyOtherFiles)
+  )
+  assert.equal(
+    findRootCallSites(
+      makeCand({
+        crate: "codeg-acp",
+        crateIdent: "codeg_acp",
+        relPath: "src-tauri/crates/codeg-acp/src/acp/idle_sweep.rs",
+        modulePath: ["acp", "idle_sweep"],
+        moduleName: "idle_sweep",
+        ancestorMods: ["acp"],
+        name: "idle_sweep_task",
+      }),
+      otherIndex
     ).length,
     0
   )
