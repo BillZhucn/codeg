@@ -1,29 +1,32 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { Activity, Coins } from "lucide-react"
 import { useLocale, useTranslations } from "next-intl"
 
 import { AgentIcon } from "@/components/agent-icon"
 import { SegmentedFilter } from "@/components/token-usage/token-usage-filters"
-import { Button } from "@/components/ui/button"
 import { useElementWidth } from "@/hooks/use-element-width"
 import { usageLimitsHistory } from "@/lib/api"
 import type {
   UsageLimitsHistorySnapshot,
   UsageReport,
   UsageReportHistory,
+  UsageWindow,
 } from "@/lib/types"
-import { formatMoney, maskAccount } from "@/lib/usage-limits/format"
+import { figuresOf, formatMoney, maskAccount } from "@/lib/usage-limits/format"
+import { formatPaceRate, formatPaceSpan } from "@/lib/usage-limits/pacing"
 import {
   buildCreditsTrendModel,
+  buildNonCollidingAxisTicks,
+  buildQuotaBarModel,
   buildQuotaTrendModel,
-  findReportsWithCredits,
-  FIVE_HOUR_COLOR,
-  PRE_FIVE_HOUR_COLOR,
   reportHasCredits,
+  resolveQuotaYDomain,
+  TARGET_PACE_COLOR,
   TREND_RANGE_HOURS,
   type CreditsSeries,
+  type QuotaBarBucket,
   type QuotaSeries,
   type TrendRange,
 } from "@/lib/usage-limits/trends"
@@ -34,8 +37,10 @@ import { reportIconAgent, useReportTitle } from "./usage-limit-card"
 const CHART_HEIGHT = 188
 const PAD_LEFT = 36
 const PAD_RIGHT = 12
-const PAD_TOP = 16
+const PAD_TOP = 14
+const BAR_PAD_TOP = 20
 const PAD_BOTTOM = 24
+const FIVE_HOUR_CAP_COLOR = "#38bdf8"
 const RECORD_SEP = "\u001e"
 const FIELD_SEP = "\u001f"
 
@@ -71,19 +76,22 @@ function parseRefreshKey(key: string): Map<string, string> {
   return map
 }
 
+function formatClock(ms: number, locale: string): string {
+  return new Intl.DateTimeFormat(locale, {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(ms))
+}
+
 function formatAxisTime(ms: number, range: TrendRange, locale: string): string {
-  const date = new Date(ms)
   if (range === "5h" || range === "24h") {
-    return new Intl.DateTimeFormat(locale, {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(date)
+    return formatClock(ms, locale)
   }
   return new Intl.DateTimeFormat(locale, {
     month: "short",
     day: "numeric",
-  }).format(date)
+  }).format(new Date(ms))
 }
 
 function formatTooltipTime(ms: number, locale: string): string {
@@ -94,6 +102,40 @@ function formatTooltipTime(ms: number, locale: string): string {
     minute: "2-digit",
     hour12: false,
   }).format(new Date(ms))
+}
+
+function formatBucketRange(
+  bucket: QuotaBarBucket,
+  range: "7d" | "30d",
+  locale: string
+): string {
+  const day = new Intl.DateTimeFormat(locale, {
+    month: "short",
+    day: "numeric",
+  }).format(new Date(bucket.startMs))
+  if (range === "30d") return day
+  return `${day} ${formatClock(bucket.startMs, locale)}–${formatClock(bucket.endMs, locale)}`
+}
+
+function roundedTopBarPath(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): string {
+  const rr = Math.max(0, Math.min(r, w / 2, h))
+  const x2 = x + w
+  const y2 = y + h
+  return [
+    `M${x.toFixed(1)},${y2.toFixed(1)}`,
+    `L${x.toFixed(1)},${(y + rr).toFixed(1)}`,
+    `Q${x.toFixed(1)},${y.toFixed(1)} ${(x + rr).toFixed(1)},${y.toFixed(1)}`,
+    `L${(x2 - rr).toFixed(1)},${y.toFixed(1)}`,
+    `Q${x2.toFixed(1)},${y.toFixed(1)} ${x2.toFixed(1)},${(y + rr).toFixed(1)}`,
+    `L${x2.toFixed(1)},${y2.toFixed(1)}`,
+    "Z",
+  ].join(" ")
 }
 
 function formatCreditsValue(
@@ -135,24 +177,33 @@ function findNearestTimestamp(
   return best
 }
 
+function toLinePath(
+  points: ReadonlyArray<{ ms: number; value: number }>,
+  xOf: (ms: number) => number,
+  yOf: (value: number) => number
+): string {
+  return points
+    .map((pt, idx) => `${idx === 0 ? "M" : "L"}${xOf(pt.ms)},${yOf(pt.value)}`)
+    .join(" ")
+}
+
 function useWindowLabel() {
   const t = useTranslations("UsageLimits")
   return useCallback(
-    (id: string, kind: QuotaSeries["kind"]) => {
-      if (id === "five_hour") return t("trends.windowFiveHour")
-      if (id === "weekly") return t("window.weekly")
-      if (id === "monthly") return t("window.monthly")
-      if (id === "monthly_spend") return t("window.monthlySpend")
-      if (id.startsWith("weekly_model:")) {
-        return `${t("window.weekly")} · ${id.slice("weekly_model:".length)}`
-      }
-      if (id.startsWith("weekly_surface:")) {
-        return `${t("window.weekly")} · ${id.slice("weekly_surface:".length)}`
-      }
-      if (kind === "session") return t("window.session")
-      if (kind === "weekly") return t("window.weekly")
-      if (kind === "monthly") return t("window.monthly")
-      return id
+    (
+      id: string,
+      kind: QuotaSeries["kind"],
+      scopeLabel?: string | null,
+      hideScope = false
+    ) => {
+      let base: string
+      if (id === "five_hour") base = t("trends.windowFiveHour")
+      else if (id === "monthly_spend") base = t("window.monthlySpend")
+      else if (kind === "session") base = t("window.session")
+      else if (kind === "weekly") base = t("window.weekly")
+      else if (kind === "monthly") base = t("window.monthly")
+      else base = id
+      return scopeLabel && !hideScope ? `${base} · ${scopeLabel}` : base
     },
     [t]
   )
@@ -245,37 +296,52 @@ export function UsageLimitsTrendsSection({
     return { reports: filtered }
   }, [historyState, reportMap, reportTokens])
 
-  const selectableReports = useMemo(() => {
-    if (reports.length > 0) return reports
-    return []
-  }, [reports])
+  const selectableReports = useMemo(
+    () => (reports.length > 0 ? reports : []),
+    [reports]
+  )
 
   const activeId = useMemo(() => {
     if (selectedId && reportMap.has(selectedId)) return selectedId
     const withFiveHour = selectableReports.find((r) => {
       const h = history?.reports.find((item) => item.report_id === r.id)
-      return h?.points.some((p) => p.windows.some((w) => w.id === "five_hour"))
+      return h?.points.some((p) =>
+        p.windows.some((w) => w.id === "five_hour" || w.duration_mins === 300)
+      )
     })
     return withFiveHour?.id ?? selectableReports[0]?.id ?? null
   }, [selectedId, reportMap, selectableReports, history])
+
+  const activeReport = activeId ? (reportMap.get(activeId) ?? null) : null
+  const liveWindows: UsageWindow[] = useMemo(() => {
+    if (!activeReport) return []
+    return figuresOf(activeReport.state)?.windows ?? []
+  }, [activeReport])
 
   const activeHistory: UsageReportHistory | null = useMemo(
     () => history?.reports.find((r) => r.report_id === activeId) ?? null,
     [history, activeId]
   )
 
-  const creditAlternatives = useMemo(
+  const baseQuotaModel = useMemo(
     () =>
-      findReportsWithCredits(history).filter(
-        (r) => r.report_id !== activeId && reportMap.has(r.report_id)
-      ),
-    [history, activeId, reportMap]
+      buildQuotaTrendModel(activeHistory, range, now, readout, {
+        liveWindows,
+      }),
+    [activeHistory, range, now, readout, liveWindows]
   )
 
-  const quotaModel = useMemo(
-    () => buildQuotaTrendModel(activeHistory, range, now, readout),
-    [activeHistory, range, now, readout]
-  )
+  const quotaModels = useMemo(() => {
+    if (baseQuotaModel.scopes.length > 1) {
+      return baseQuotaModel.scopes.map((scope) =>
+        buildQuotaTrendModel(activeHistory, range, now, readout, {
+          liveWindows,
+          scopeFilter: scope,
+        })
+      )
+    }
+    return [baseQuotaModel]
+  }, [baseQuotaModel, activeHistory, range, now, readout, liveWindows])
 
   const creditsModel = useMemo(
     () => buildCreditsTrendModel(activeHistory, range, now),
@@ -283,6 +349,10 @@ export function UsageLimitsTrendsSection({
   )
 
   const activeHasCredits = reportHasCredits(activeHistory)
+  const hasQuotaData = quotaModels.some((m) => m.series.length > 0)
+  const hasCreditsData = creditsModel.series.length > 0 || activeHasCredits
+  const showQuotaCards = loading || hasQuotaData || !hasCreditsData
+  const showCreditsCard = hasCreditsData
 
   if (selectableReports.length === 0) {
     return null
@@ -295,27 +365,7 @@ export function UsageLimitsTrendsSection({
       aria-label={t("trends.title")}
     >
       <div className="flex flex-wrap items-center gap-2">
-        <div className="flex items-center gap-2">
-          <h2 className="text-[0.8125rem] font-semibold">
-            {t("trends.title")}
-          </h2>
-          {quotaModel.hasFiveHour ? (
-            <span
-              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[0.6875rem] font-medium"
-              style={{
-                backgroundColor: "rgba(14, 165, 233, 0.12)",
-                color: FIVE_HOUR_COLOR,
-              }}
-            >
-              <span
-                className="size-1.5 rounded-full"
-                style={{ backgroundColor: FIVE_HOUR_COLOR }}
-                aria-hidden="true"
-              />
-              {t("trends.fiveHourRangeBadge")}
-            </span>
-          ) : null}
-        </div>
+        <h2 className="text-[0.8125rem] font-semibold">{t("trends.title")}</h2>
         <div className="ms-auto">
           <SegmentedFilter
             ariaLabel={t("trends.rangeLabel")}
@@ -377,21 +427,25 @@ export function UsageLimitsTrendsSection({
       ) : null}
 
       <div className="grid gap-3 lg:grid-cols-2">
-        <QuotaTrendCard
-          model={quotaModel}
-          range={range}
-          readout={readout}
-          loading={loading}
-        />
-        <CreditsTrendCard
-          model={creditsModel}
-          range={range}
-          loading={loading}
-          activeHasCredits={activeHasCredits}
-          alternatives={creditAlternatives}
-          reportMap={reportMap}
-          onSelectReport={setSelectedId}
-        />
+        {showQuotaCards
+          ? quotaModels.map((model) => (
+              <QuotaTrendCard
+                key={model.activeScope ?? "default"}
+                model={model}
+                range={range}
+                readout={readout}
+                loading={loading}
+              />
+            ))
+          : null}
+        {showCreditsCard ? (
+          <CreditsTrendCard
+            model={creditsModel}
+            range={range}
+            loading={loading}
+            activeHasCredits={activeHasCredits}
+          />
+        ) : null}
       </div>
     </section>
   )
@@ -411,12 +465,71 @@ function QuotaTrendCard({
   const t = useTranslations("UsageLimits")
   const locale = useLocale()
   const windowLabel = useWindowLabel()
+  const clipId = useId()
+  const hatchId = useId()
   const [ref, width] = useElementWidth<HTMLDivElement>()
   const [hoverMs, setHoverMs] = useState<number | null>(null)
+  const [hoverBucketKey, setHoverBucketKey] = useState<string | null>(null)
+  const [selectedBarSeriesKey, setSelectedBarSeriesKey] = useState<
+    string | null
+  >(null)
+  const [showPlan, setShowPlan] = useState(true)
+  const [showForecast, setShowForecast] = useState(true)
   const svgRef = useRef<SVGSVGElement | null>(null)
 
+  const isLongRange = range === "7d" || range === "30d"
+  const plotTop = isLongRange ? BAR_PAD_TOP : PAD_TOP
   const plotWidth = Math.max(0, width - PAD_LEFT - PAD_RIGHT)
-  const plotHeight = CHART_HEIGHT - PAD_TOP - PAD_BOTTOM
+  const plotHeight = CHART_HEIGHT - plotTop - PAD_BOTTOM
+  const hideSeriesScope = model.activeScope !== null && model.scopes.length > 1
+
+  const tzOffsetMs = useMemo(
+    () => new Date(model.nowMs).getTimezoneOffset() * 60_000,
+    [model.nowMs]
+  )
+
+  const barModel = useMemo(
+    () =>
+      isLongRange
+        ? buildQuotaBarModel(model, range, readout, {
+            seriesKey: selectedBarSeriesKey,
+            tzOffsetMs,
+            includeForecast: showForecast,
+          })
+        : null,
+    [
+      isLongRange,
+      model,
+      range,
+      readout,
+      selectedBarSeriesKey,
+      tzOffsetMs,
+      showForecast,
+    ]
+  )
+
+  const activeBarSeries = useMemo(
+    () =>
+      barModel
+        ? (model.series.find((s) => s.key === barModel.seriesKey) ?? null)
+        : null,
+    [barModel, model.series]
+  )
+
+  const guide = isLongRange ? (barModel?.guide ?? null) : model.primaryGuide
+
+  const yDomain = useMemo(
+    () =>
+      isLongRange
+        ? { min: 0, max: 100, ticks: [0, 50, 100] as const, isZoomed: false }
+        : resolveQuotaYDomain(model.series, guide, readout, showPlan),
+    [isLongRange, model.series, guide, readout, showPlan]
+  )
+  const { min: yMin, max: yMax, ticks: yTicks, isZoomed } = yDomain
+  const ySpan = Math.max(1, yMax - yMin)
+
+  const domainStartMs = barModel ? barModel.domainStartMs : model.domainStartMs
+  const domainEndMs = barModel ? barModel.domainEndMs : model.domainEndMs
 
   const allTimestamps = useMemo(() => {
     const seen = new Set<number>()
@@ -426,109 +539,445 @@ function QuotaTrendCard({
     return Array.from(seen).sort((a, b) => a - b)
   }, [model.series])
 
-  const yPos = (value: number) =>
-    PAD_TOP + (1 - Math.max(0, Math.min(100, value)) / 100) * plotHeight
+  const yPos = useCallback(
+    (value: number) => plotTop + (1 - (value - yMin) / ySpan) * plotHeight,
+    [plotHeight, plotTop, yMin, ySpan]
+  )
+
+  const xOf = useCallback(
+    (ms: number) => xScale(ms, domainStartMs, domainEndMs, plotWidth),
+    [domainStartMs, domainEndMs, plotWidth]
+  )
 
   const handleMove = (event: React.MouseEvent<SVGSVGElement>) => {
-    if (!svgRef.current || plotWidth <= 0 || allTimestamps.length === 0) return
+    if (!svgRef.current || plotWidth <= 0) return
     const rect = svgRef.current.getBoundingClientRect()
     const x = event.clientX - rect.left - PAD_LEFT
     const ratio = Math.max(0, Math.min(1, x / plotWidth))
-    const targetMs =
-      model.domainStartMs + ratio * (model.domainEndMs - model.domainStartMs)
+    const targetMs = domainStartMs + ratio * (domainEndMs - domainStartMs)
+
+    if (barModel) {
+      let best: QuotaBarBucket | null = null
+      let bestDiff = barModel.bucketMs * 0.75
+      for (const bucket of barModel.buckets) {
+        const diff = Math.abs(bucket.centerMs - targetMs)
+        if (diff <= bestDiff) {
+          best = bucket
+          bestDiff = diff
+        }
+      }
+      setHoverBucketKey(best ? best.key : null)
+      return
+    }
+
+    if (allTimestamps.length === 0) return
     setHoverMs(findNearestTimestamp(allTimestamps, targetMs))
   }
 
-  const hasPreFiveHour = useMemo(
-    () =>
-      model.series.some(
-        (s) => s.isFiveHour && s.segments.some((seg) => !seg.inFiveHour)
-      ),
-    [model.series]
-  )
+  const cycleBands = useMemo(() => {
+    if (isLongRange || plotWidth <= 0 || model.fiveHourCycles.length === 0) {
+      return []
+    }
+    return model.fiveHourCycles
+      .map((cycle) => {
+        const startX = xOf(cycle.startMs)
+        const endX = xOf(cycle.endMs)
+        const minBandPx = cycle.isActiveNow ? 5 : 14
+        if (endX - startX < minBandPx) return null
+        return {
+          ...cycle,
+          x: startX,
+          width: endX - startX,
+        }
+      })
+      .filter((b): b is NonNullable<typeof b> => b !== null)
+  }, [isLongRange, model.fiveHourCycles, plotWidth, xOf])
 
-  const bandRect = useMemo(() => {
-    if (!model.fiveHourSpan || plotWidth <= 0) return null
-    const startX = xScale(
-      model.fiveHourSpan.startMs,
+  const barResetMarkers = useMemo(() => {
+    if (!barModel || plotWidth <= 0) return []
+    let lastLabelX = -Infinity
+    return barModel.resets.map((rm) => {
+      const rx = xOf(rm.ms)
+      const showLabel =
+        rx - lastLabelX >= 36 &&
+        rx >= PAD_LEFT + 12 &&
+        rx <= PAD_LEFT + plotWidth - 16
+      if (showLabel) lastLabelX = rx
+      return { ...rm, x: rx, showLabel }
+    })
+  }, [barModel, plotWidth, xOf])
+
+  const axisTicks = useMemo(() => {
+    if (barModel) {
+      const nowCenterMs =
+        (barModel.nowBucketStartMs + barModel.nowBucketEndMs) / 2
+      return buildNonCollidingAxisTicks(
+        barModel.domainStartMs,
+        barModel.domainEndMs,
+        nowCenterMs,
+        true,
+        range,
+        plotWidth,
+        54
+      )
+    }
+    return buildNonCollidingAxisTicks(
       model.domainStartMs,
       model.domainEndMs,
-      plotWidth
+      model.nowMs,
+      model.hasFutureHorizon,
+      range,
+      plotWidth,
+      52
     )
-    const endX = xScale(
-      model.fiveHourSpan.endMs,
-      model.domainStartMs,
-      model.domainEndMs,
-      plotWidth
-    )
-    if (endX <= startX) return null
-    return { x: startX, width: endX - startX }
-  }, [model.fiveHourSpan, model.domainStartMs, model.domainEndMs, plotWidth])
+  }, [
+    barModel,
+    model.domainStartMs,
+    model.domainEndMs,
+    model.nowMs,
+    model.hasFutureHorizon,
+    range,
+    plotWidth,
+  ])
+
+  const hoveredBucket = useMemo(() => {
+    if (!barModel || hoverBucketKey === null) return null
+    return barModel.buckets.find((b) => b.key === hoverBucketKey) ?? null
+  }, [barModel, hoverBucketKey])
 
   const hoverRows = useMemo(() => {
+    if (barModel) {
+      if (!hoveredBucket || !activeBarSeries) return []
+      const rows: {
+        key: string
+        label: string
+        color: string
+        value: number
+      }[] = [
+        {
+          key: activeBarSeries.key,
+          label: activeBarSeries.isFiveHour
+            ? readout === "left"
+              ? t("trends.fiveHourPeakLeft")
+              : t("trends.fiveHourPeakUsed")
+            : windowLabel(
+                activeBarSeries.id,
+                activeBarSeries.kind,
+                activeBarSeries.scopeLabel,
+                hideSeriesScope
+              ),
+          color: activeBarSeries.color,
+          value: hoveredBucket.value,
+        },
+      ]
+      for (const extra of hoveredBucket.extras) {
+        const s = model.series.find((item) => item.key === extra.seriesKey)
+        if (!s) continue
+        rows.push({
+          key: s.key,
+          label: extra.isPeak
+            ? readout === "left"
+              ? t("trends.fiveHourPeakLeft")
+              : t("trends.fiveHourPeakUsed")
+            : windowLabel(s.id, s.kind, s.scopeLabel, hideSeriesScope),
+          color: extra.isPeak ? FIVE_HOUR_CAP_COLOR : s.color,
+          value: extra.value,
+        })
+      }
+      return rows
+    }
+
     if (hoverMs === null) return []
     return model.series
       .map((s) => {
         const pt = s.points.find((p) => p.ms === hoverMs)
         if (!pt) return null
-        const inside =
-          s.isFiveHour &&
-          model.fiveHourSpan !== null &&
-          pt.ms >= model.fiveHourSpan.startMs &&
-          pt.ms <= model.fiveHourSpan.endMs
+        const activeCycle = s.isFiveHour
+          ? s.fiveHourCycles.find((c) => pt.ms >= c.startMs && pt.ms <= c.endMs)
+          : undefined
+        if (s.isFiveHour && !activeCycle) return null
+        const baseLabel = windowLabel(
+          s.id,
+          s.kind,
+          s.scopeLabel,
+          hideSeriesScope
+        )
+        const label = activeCycle
+          ? `${baseLabel} (${formatClock(activeCycle.startMs, locale)}–${formatClock(activeCycle.endMs, locale)})`
+          : baseLabel
         return {
           key: s.key,
-          label: windowLabel(s.id, s.kind),
-          color: s.isFiveHour && !inside ? PRE_FIVE_HOUR_COLOR : s.color,
+          label,
+          color: s.color,
           value: pt.value,
-          inside,
         }
       })
       .filter((row): row is NonNullable<typeof row> => row !== null)
-  }, [hoverMs, model.series, model.fiveHourSpan, windowLabel])
+  }, [
+    barModel,
+    hoveredBucket,
+    activeBarSeries,
+    hoverMs,
+    model.series,
+    readout,
+    t,
+    windowLabel,
+    hideSeriesScope,
+    locale,
+  ])
 
-  const hoverX =
-    hoverMs !== null && plotWidth > 0
-      ? xScale(hoverMs, model.domainStartMs, model.domainEndMs, plotWidth)
-      : null
+  const hoverX = useMemo(() => {
+    if (plotWidth <= 0) return null
+    if (barModel) {
+      return hoveredBucket ? xOf(hoveredBucket.centerMs) : null
+    }
+    return hoverMs !== null ? xOf(hoverMs) : null
+  }, [barModel, hoveredBucket, hoverMs, plotWidth, xOf])
+
+  const nowX = useMemo(() => {
+    if (plotWidth <= 0) return null
+    if (barModel) {
+      return barModel.domainEndMs > barModel.nowBucketEndMs + 60_000
+        ? xOf(barModel.nowBucketEndMs)
+        : null
+    }
+    return model.hasFutureHorizon ? xOf(model.nowMs) : null
+  }, [barModel, model.hasFutureHorizon, model.nowMs, plotWidth, xOf])
+
+  const shortfallText = (() => {
+    const shortfallMs =
+      guide?.pacing.projectedExhaustion?.shortfallMs ??
+      (guide?.exhaustAtMs !== null && guide?.exhaustAtMs !== undefined
+        ? Math.max(0, guide.cycleEndMs - guide.exhaustAtMs)
+        : null)
+    if (shortfallMs === null || shortfallMs <= 0) return null
+    const span = formatPaceSpan(shortfallMs)
+    if (span.kind === "days") return t("pacing.spanDays", { count: span.days })
+    if (span.kind === "hours") {
+      return t("pacing.spanHours", { count: span.hours })
+    }
+    return t("pacing.spanMinutes", { count: span.minutes })
+  })()
+
+  const summaryNote = (() => {
+    if (!guide || (!showPlan && !showForecast)) return null
+    const parts: string[] = []
+    if (
+      guide.pacing.burnRatePerUnit !== null &&
+      guide.pacing.status !== "exhausted"
+    ) {
+      parts.push(
+        t(
+          guide.pacing.unit === "day"
+            ? "pacing.burnRateDay"
+            : "pacing.burnRateHour",
+          { rate: formatPaceRate(guide.pacing.burnRatePerUnit, locale) }
+        )
+      )
+    }
+    if (showForecast && shortfallText) {
+      parts.push(t("pacing.projectedEarly", { span: shortfallText }))
+    } else if (
+      showForecast &&
+      guide.projectedLeftAtReset !== null &&
+      guide.projectedUsedAtReset !== null
+    ) {
+      parts.push(
+        readout === "left"
+          ? t("trends.projectedAtResetLeft", {
+              pct: Math.round(guide.projectedLeftAtReset),
+            })
+          : t("trends.projectedAtResetUsed", {
+              pct: Math.round(guide.projectedUsedAtReset),
+            })
+      )
+    } else if (showPlan) {
+      if (guide.pacing.remainingBudget.kind === "per_day") {
+        parts.push(
+          t("pacing.budgetPerDay", {
+            rate: formatPaceRate(guide.pacing.remainingBudget.rate, locale),
+          })
+        )
+      } else if (guide.pacing.remainingBudget.kind === "per_hour") {
+        parts.push(
+          t("pacing.budgetPerHour", {
+            rate: formatPaceRate(guide.pacing.remainingBudget.rate, locale),
+          })
+        )
+      }
+    }
+    return parts.length > 0 ? parts.join(" · ") : null
+  })()
+
+  const forecastStroke =
+    guide?.exhaustAtMs !== null
+      ? "var(--destructive)"
+      : guide?.pacing.status === "fast"
+        ? "#f59e0b"
+        : (guide?.color ?? TARGET_PACE_COLOR)
+
+  const showRiskWedge =
+    !isLongRange &&
+    showPlan &&
+    showForecast &&
+    guide?.forecastSegment !== null &&
+    guide?.forecastSegment !== undefined &&
+    guide.planAtAnchor !== null &&
+    guide.planAtForecastEnd !== null &&
+    guide.pacing.status === "too_fast"
+
+  const cardTitle = model.activeScope
+    ? `${t("trends.quotaTitle")} · ${model.activeScope}`
+    : t("trends.quotaTitle")
 
   return (
     <div
       className="flex flex-col rounded-xl border border-border bg-card p-3"
       data-testid="usage-quota-trend-card"
     >
-      <div className="mb-2 flex flex-wrap items-center gap-2">
-        <Activity
-          className="size-3.5 text-muted-foreground"
-          aria-hidden="true"
-        />
-        <h3 className="text-xs font-semibold">{t("trends.quotaTitle")}</h3>
-        <span className="ms-auto text-[0.6875rem] text-muted-foreground">
-          {readout === "left" ? t("readoutLeft") : t("readoutUsed")}
-        </span>
+      <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+        <div className="flex items-center gap-1.5">
+          <Activity
+            className="size-3.5 text-muted-foreground"
+            aria-hidden="true"
+          />
+          <h3 className="text-xs font-semibold">{cardTitle}</h3>
+        </div>
+
+        <div className="ms-auto flex items-center gap-1.5 text-[0.6875rem] text-muted-foreground tabular-nums">
+          {summaryNote ? (
+            <span
+              data-testid="quota-guide-summary"
+              className={cn(
+                shortfallText
+                  ? guide?.pacing.status === "too_fast"
+                    ? "font-medium text-destructive"
+                    : "font-medium text-amber-600 dark:text-amber-400"
+                  : "text-muted-foreground"
+              )}
+            >
+              {summaryNote}
+            </span>
+          ) : null}
+          {summaryNote ? <span aria-hidden="true">·</span> : null}
+          <span>
+            {readout === "left" ? t("readoutLeft") : t("readoutUsed")}
+          </span>
+        </div>
       </div>
 
       {model.series.length > 0 ? (
         <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.6875rem] text-muted-foreground">
-          {model.series.map((s) => (
-            <span key={s.key} className="inline-flex items-center gap-1.5">
-              <span
-                className="inline-block h-0.5 w-3 rounded-full"
-                style={{ backgroundColor: s.color }}
-                aria-hidden="true"
-              />
-              <span>{windowLabel(s.id, s.kind)}</span>
-            </span>
-          ))}
-          {hasPreFiveHour ? (
-            <span className="inline-flex items-center gap-1.5">
-              <span
-                className="inline-block h-0 w-3 border-t-2 border-dashed"
-                style={{ borderColor: PRE_FIVE_HOUR_COLOR }}
-                aria-hidden="true"
-              />
-              <span>{t("trends.preFiveHour")}</span>
-            </span>
+          {model.series.map((s) => {
+            if (!barModel) {
+              return (
+                <span key={s.key} className="inline-flex items-center gap-1.5">
+                  <span
+                    className="inline-block h-0.5 w-3 rounded-full"
+                    style={{ backgroundColor: s.color }}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {windowLabel(s.id, s.kind, s.scopeLabel, hideSeriesScope)}
+                  </span>
+                </span>
+              )
+            }
+            const isBar = s.key === barModel.seriesKey
+            const isOverlay = barModel.overlaySeriesKeys.includes(s.key)
+            const isFiveHourCap = s.isFiveHour && !isBar
+            const label = isFiveHourCap
+              ? readout === "left"
+                ? t("trends.fiveHourPeakLeft")
+                : t("trends.fiveHourPeakUsed")
+              : windowLabel(s.id, s.kind, s.scopeLabel, hideSeriesScope)
+            return (
+              <button
+                key={s.key}
+                type="button"
+                aria-pressed={isBar}
+                onClick={() => setSelectedBarSeriesKey(s.key)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 transition-colors hover:text-foreground",
+                  isBar && "font-medium text-foreground"
+                )}
+              >
+                {isBar ? (
+                  <span
+                    className="inline-block size-2 rounded-[2px]"
+                    style={{ backgroundColor: s.color }}
+                    aria-hidden="true"
+                  />
+                ) : isFiveHourCap ? (
+                  <span
+                    className="inline-block h-[3px] w-2.5 rounded-full"
+                    style={{ backgroundColor: FIVE_HOUR_CAP_COLOR }}
+                    aria-hidden="true"
+                  />
+                ) : isOverlay ? (
+                  <span
+                    className="inline-block h-0.5 w-3 rounded-full"
+                    style={{ backgroundColor: s.color }}
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <span
+                    className="inline-block size-2 rounded-[2px] opacity-35"
+                    style={{ backgroundColor: s.color }}
+                    aria-hidden="true"
+                  />
+                )}
+                <span>{label}</span>
+              </button>
+            )
+          })}
+          {guide ? (
+            <>
+              <button
+                type="button"
+                aria-pressed={showPlan}
+                onClick={() => setShowPlan((v) => !v)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 transition-opacity hover:text-foreground",
+                  !showPlan && "opacity-40"
+                )}
+              >
+                <span
+                  className="inline-block h-0 w-3 border-t border-dashed"
+                  style={{ borderColor: TARGET_PACE_COLOR }}
+                  aria-hidden="true"
+                />
+                <span>{t("trends.planToggle")}</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={showForecast}
+                onClick={() => setShowForecast((v) => !v)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 transition-opacity hover:text-foreground",
+                  !showForecast && "opacity-40"
+                )}
+              >
+                {barModel ? (
+                  <span
+                    className="inline-block size-2 rounded-[2px] border border-dashed"
+                    style={{
+                      borderColor: forecastStroke,
+                      backgroundColor:
+                        "color-mix(in srgb, currentColor 12%, transparent)",
+                    }}
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <span
+                    className="inline-block h-0 w-3 border-t-[1.5px] border-dashed"
+                    style={{ borderColor: forecastStroke }}
+                    aria-hidden="true"
+                  />
+                )}
+                <span>{t("trends.forecastToggle")}</span>
+              </button>
+            </>
           ) : null}
         </div>
       ) : null}
@@ -549,44 +998,74 @@ function QuotaTrendCard({
               width={width}
               height={CHART_HEIGHT}
               role="img"
-              aria-label={t("trends.quotaTitle")}
+              aria-label={cardTitle}
               className="block overflow-visible"
               onMouseMove={handleMove}
-              onMouseLeave={() => setHoverMs(null)}
+              onMouseLeave={() => {
+                setHoverMs(null)
+                setHoverBucketKey(null)
+              }}
             >
-              {bandRect ? (
-                <g data-testid="five-hour-range-band">
+              <defs>
+                <clipPath id={clipId}>
                   <rect
-                    x={bandRect.x}
-                    y={PAD_TOP}
-                    width={bandRect.width}
-                    height={plotHeight}
-                    fill="rgba(14, 165, 233, 0.08)"
-                    rx={3}
+                    x={PAD_LEFT - 1}
+                    y={plotTop - 3}
+                    width={plotWidth + 2}
+                    height={plotHeight + 6}
                   />
-                  <line
-                    x1={bandRect.x}
-                    y1={PAD_TOP}
-                    x2={bandRect.x}
-                    y2={PAD_TOP + plotHeight}
-                    stroke="rgba(14, 165, 233, 0.45)"
-                    strokeWidth={1}
-                    strokeDasharray="3 3"
-                  />
-                  <text
-                    x={Math.min(bandRect.x + 6, width - PAD_RIGHT - 20)}
-                    y={PAD_TOP + 11}
-                    fill={FIVE_HOUR_COLOR}
-                    fontSize={10}
-                    fontWeight={600}
+                </clipPath>
+                {barModel ? (
+                  <pattern
+                    id={hatchId}
+                    width={6}
+                    height={6}
+                    patternUnits="userSpaceOnUse"
+                    patternTransform="rotate(45)"
                   >
-                    5h
-                  </text>
-                </g>
+                    <line
+                      x1={0}
+                      y1={0}
+                      x2={0}
+                      y2={6}
+                      stroke="currentColor"
+                      strokeOpacity={0.07}
+                      strokeWidth={1.5}
+                    />
+                  </pattern>
+                ) : null}
+              </defs>
+
+              {barModel && nowX !== null && PAD_LEFT + plotWidth - nowX > 2 ? (
+                <rect
+                  x={nowX}
+                  y={plotTop}
+                  width={PAD_LEFT + plotWidth - nowX}
+                  height={plotHeight}
+                  rx={2}
+                  fill={`url(#${hatchId})`}
+                />
               ) : null}
 
-              {[0, 25, 50, 75, 100].map((tick) => {
+              {cycleBands.map((band) => (
+                <rect
+                  key={band.key}
+                  data-testid="five-hour-range-band"
+                  data-cycle-active={band.isActiveNow ? "true" : "false"}
+                  x={band.x}
+                  y={plotTop}
+                  width={band.width}
+                  height={plotHeight}
+                  rx={4}
+                  fill={band.color}
+                  fillOpacity={band.isActiveNow ? 0.075 : 0.04}
+                />
+              ))}
+
+              {yTicks.map((tick, idx) => {
                 const y = yPos(tick)
+                const isBaseline = idx === 0
+                const dashedFloor = isBaseline && isZoomed && readout === "left"
                 return (
                   <g key={tick}>
                     <line
@@ -595,15 +1074,16 @@ function QuotaTrendCard({
                       x2={PAD_LEFT + plotWidth}
                       y2={y}
                       stroke="currentColor"
-                      strokeOpacity={tick === 0 ? 0.18 : 0.08}
+                      strokeOpacity={isBaseline ? 0.16 : 0.06}
                       strokeWidth={1}
+                      strokeDasharray={dashedFloor ? "3 3" : undefined}
                     />
                     <text
                       x={PAD_LEFT - 6}
                       y={y + 3}
                       textAnchor="end"
                       fill="currentColor"
-                      fillOpacity={0.55}
+                      fillOpacity={0.5}
                       fontSize={10}
                       className="tabular-nums"
                     >
@@ -613,122 +1093,379 @@ function QuotaTrendCard({
                 )
               })}
 
-              {model.series.map((s) => (
-                <g key={s.key}>
-                  {s.segments.map((seg, idx) => {
-                    const stroke =
-                      s.isFiveHour && !seg.inFiveHour
-                        ? PRE_FIVE_HOUR_COLOR
-                        : s.color
-                    const dashed = s.isFiveHour && !seg.inFiveHour
-                    return (
-                      <line
-                        key={`${s.key}-seg-${idx}`}
-                        x1={xScale(
-                          seg.x1Ms,
-                          model.domainStartMs,
-                          model.domainEndMs,
-                          plotWidth
-                        )}
-                        y1={yPos(seg.y1)}
-                        x2={xScale(
-                          seg.x2Ms,
-                          model.domainStartMs,
-                          model.domainEndMs,
-                          plotWidth
-                        )}
-                        y2={yPos(seg.y2)}
-                        stroke={stroke}
-                        strokeWidth={s.isFiveHour && seg.inFiveHour ? 2.5 : 1.8}
-                        strokeDasharray={dashed ? "4 3" : undefined}
-                        strokeLinecap="round"
-                        data-five-hour-segment={
-                          s.isFiveHour
-                            ? seg.inFiveHour
-                              ? "inside"
-                              : "outside"
-                            : undefined
-                        }
-                      />
-                    )
-                  })}
-                  {s.points.map((pt, idx) => {
-                    const inside =
-                      s.isFiveHour &&
-                      model.fiveHourSpan !== null &&
-                      pt.ms >= model.fiveHourSpan.startMs &&
-                      pt.ms <= model.fiveHourSpan.endMs
-                    const fill =
-                      s.isFiveHour && !inside ? PRE_FIVE_HOUR_COLOR : s.color
-                    return (
-                      <circle
-                        key={`${s.key}-pt-${idx}`}
-                        cx={xScale(
-                          pt.ms,
-                          model.domainStartMs,
-                          model.domainEndMs,
-                          plotWidth
-                        )}
-                        cy={yPos(pt.value)}
-                        r={
-                          hoverMs === pt.ms
-                            ? 4
-                            : s.isFiveHour && inside
-                              ? 3
-                              : 2.25
-                        }
-                        fill={fill}
-                      />
-                    )
-                  })}
+              {barResetMarkers.map((rm) => (
+                <g key={rm.key} data-testid="quota-bar-reset-marker">
+                  <line
+                    x1={rm.x}
+                    y1={plotTop - 4}
+                    x2={rm.x}
+                    y2={plotTop + plotHeight}
+                    stroke="currentColor"
+                    strokeOpacity={0.24}
+                    strokeWidth={1}
+                    strokeDasharray="2.5 2.5"
+                  />
+                  {rm.showLabel ? (
+                    <text
+                      x={rm.x}
+                      y={plotTop - 8}
+                      textAnchor="middle"
+                      fill="currentColor"
+                      fillOpacity={0.62}
+                      fontSize={9}
+                    >
+                      {t("trends.resetMarker")}
+                    </text>
+                  ) : null}
                 </g>
               ))}
 
-              <text
-                x={PAD_LEFT}
-                y={CHART_HEIGHT - 6}
-                fill="currentColor"
-                fillOpacity={0.55}
-                fontSize={10}
-              >
-                {formatAxisTime(model.domainStartMs, range, locale)}
-              </text>
-              <text
-                x={PAD_LEFT + plotWidth}
-                y={CHART_HEIGHT - 6}
-                textAnchor="end"
-                fill="currentColor"
-                fillOpacity={0.55}
-                fontSize={10}
-              >
-                {formatAxisTime(model.domainEndMs, range, locale)}
-              </text>
-
-              {hoverX !== null ? (
+              {nowX !== null ? (
                 <line
-                  x1={hoverX}
-                  y1={PAD_TOP}
-                  x2={hoverX}
-                  y2={PAD_TOP + plotHeight}
+                  data-testid="quota-now-marker"
+                  x1={nowX}
+                  y1={plotTop}
+                  x2={nowX}
+                  y2={plotTop + plotHeight}
                   stroke="currentColor"
-                  strokeOpacity={0.3}
+                  strokeOpacity={0.2}
+                  strokeWidth={1}
                   strokeDasharray="2 2"
                 />
               ) : null}
+
+              <g clipPath={`url(#${clipId})`}>
+                {barModel ? (
+                  <>
+                    {hoveredBucket ? (
+                      <rect
+                        x={xOf(hoveredBucket.startMs)}
+                        y={plotTop}
+                        width={Math.max(
+                          2,
+                          xOf(hoveredBucket.endMs) - xOf(hoveredBucket.startMs)
+                        )}
+                        height={plotHeight}
+                        rx={2}
+                        fill="currentColor"
+                        fillOpacity={0.05}
+                      />
+                    ) : null}
+
+                    {barModel.buckets.map((bucket) => {
+                      const sx1 = xOf(bucket.startMs)
+                      const sx2 = xOf(bucket.endMs)
+                      const slotW = sx2 - sx1
+                      const gap = Math.max(1.6, Math.min(3.4, slotW * 0.28))
+                      const barW = Math.max(2.2, slotW - gap)
+                      const barX = sx1 + gap / 2
+                      const rawH = (bucket.value / 100) * plotHeight
+                      const barH = bucket.value > 0 ? Math.max(2, rawH) : 2
+                      const barY = plotTop + plotHeight - barH
+                      const r = Math.min(2.8, barW / 2, barH)
+                      const d = roundedTopBarPath(barX, barY, barW, barH, r)
+                      const isHovered = bucket.key === hoverBucketKey
+                      const color = activeBarSeries?.color ?? "#8b5cf6"
+
+                      if (bucket.isForecast) {
+                        return (
+                          <path
+                            key={bucket.key}
+                            data-testid="quota-bar-column"
+                            data-bar-forecast="true"
+                            d={d}
+                            fill={forecastStroke}
+                            fillOpacity={isHovered ? 0.32 : 0.18}
+                            stroke={forecastStroke}
+                            strokeOpacity={isHovered ? 0.95 : 0.7}
+                            strokeWidth={1.1}
+                            strokeDasharray="2.5 2"
+                          />
+                        )
+                      }
+
+                      const baseOpacity = activeBarSeries?.isFiveHour
+                        ? bucket.isCurrentCycle
+                          ? 0.88
+                          : 0.18
+                        : bucket.isCurrentCycle
+                          ? 0.84
+                          : 0.36
+                      return (
+                        <path
+                          key={bucket.key}
+                          data-testid="quota-bar-column"
+                          data-bar-forecast="false"
+                          d={d}
+                          fill={color}
+                          fillOpacity={isHovered ? 1 : baseOpacity}
+                        />
+                      )
+                    })}
+
+                    {showPlan && guide?.planSegment ? (
+                      <line
+                        data-testid="quota-plan-line"
+                        x1={xOf(guide.planSegment.x1Ms)}
+                        y1={yPos(guide.planSegment.y1)}
+                        x2={xOf(guide.planSegment.x2Ms)}
+                        y2={yPos(guide.planSegment.y2)}
+                        stroke={TARGET_PACE_COLOR}
+                        strokeOpacity={0.7}
+                        strokeWidth={1.25}
+                        strokeDasharray="2 3"
+                      />
+                    ) : null}
+
+                    {barModel.overlaySeriesKeys.map((oKey) => {
+                      const os = model.series.find((s) => s.key === oKey)
+                      if (!os) return null
+                      return (
+                        <g key={os.key}>
+                          {os.cycleEpisodes.map((pts, epIdx) =>
+                            pts.length > 1 ? (
+                              <path
+                                key={`${os.key}:ov:${epIdx}`}
+                                d={toLinePath(pts, xOf, yPos)}
+                                fill="none"
+                                stroke={os.color}
+                                strokeWidth={1.65}
+                                strokeOpacity={0.9}
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              />
+                            ) : null
+                          )}
+                        </g>
+                      )
+                    })}
+
+                    {!activeBarSeries?.isFiveHour
+                      ? barModel.buckets.map((bucket) => {
+                          if (bucket.isForecast) return null
+                          const peak5h = bucket.extras.find((e) => e.isPeak)
+                          if (!peak5h) return null
+                          const sx1 = xOf(bucket.startMs)
+                          const sx2 = xOf(bucket.endMs)
+                          const slotW = sx2 - sx1
+                          const gap = Math.max(1.6, Math.min(3.4, slotW * 0.28))
+                          const barW = Math.max(2.2, slotW - gap)
+                          const capX = sx1 + gap / 2
+                          const capY = yPos(peak5h.value) - 1.3
+                          return (
+                            <rect
+                              key={`${bucket.key}:5h`}
+                              data-testid="quota-bar-five-hour-cap"
+                              x={capX}
+                              y={capY}
+                              width={barW}
+                              height={2.6}
+                              rx={1.3}
+                              fill={FIVE_HOUR_CAP_COLOR}
+                              stroke="var(--card)"
+                              strokeWidth={0.9}
+                            />
+                          )
+                        })
+                      : null}
+                  </>
+                ) : (
+                  <>
+                    {showRiskWedge && guide?.forecastSegment ? (
+                      <polygon
+                        points={[
+                          `${xOf(guide.forecastSegment.x1Ms)},${yPos(guide.forecastSegment.y1)}`,
+                          `${xOf(guide.forecastSegment.x2Ms)},${yPos(guide.forecastSegment.y2)}`,
+                          `${xOf(guide.forecastSegment.x2Ms)},${yPos(guide.planAtForecastEnd!)}`,
+                          `${xOf(guide.forecastSegment.x1Ms)},${yPos(guide.planAtAnchor!)}`,
+                        ].join(" ")}
+                        fill="#ef4444"
+                        fillOpacity={0.08}
+                      />
+                    ) : null}
+
+                    {showPlan && guide?.planSegment ? (
+                      <line
+                        data-testid="quota-plan-line"
+                        x1={xOf(guide.planSegment.x1Ms)}
+                        y1={yPos(guide.planSegment.y1)}
+                        x2={xOf(guide.planSegment.x2Ms)}
+                        y2={yPos(guide.planSegment.y2)}
+                        stroke={TARGET_PACE_COLOR}
+                        strokeOpacity={0.65}
+                        strokeWidth={1.25}
+                        strokeDasharray="2 3"
+                      />
+                    ) : null}
+
+                    {hoverX !== null ? (
+                      <line
+                        x1={hoverX}
+                        y1={plotTop}
+                        x2={hoverX}
+                        y2={plotTop + plotHeight}
+                        stroke="currentColor"
+                        strokeOpacity={0.28}
+                        strokeDasharray="2 2"
+                      />
+                    ) : null}
+
+                    {model.series.map((s) => {
+                      const hoveredPt =
+                        hoverMs !== null
+                          ? s.points.find(
+                              (pt) =>
+                                pt.ms === hoverMs &&
+                                (!s.isFiveHour ||
+                                  s.fiveHourCycles.some(
+                                    (c) =>
+                                      pt.ms >= c.startMs && pt.ms <= c.endMs
+                                  ))
+                            )
+                          : undefined
+                      const singlePt =
+                        !s.isFiveHour && s.points.length === 1
+                          ? s.points[0]
+                          : s.isFiveHour &&
+                              s.fiveHourEpisodes.length === 1 &&
+                              s.fiveHourEpisodes[0].points.length === 1
+                            ? s.fiveHourEpisodes[0].points[0]
+                            : undefined
+                      const markerPt = hoveredPt ?? singlePt
+                      const hasIdleSegments =
+                        s.isFiveHour &&
+                        s.segments.some((seg) => !seg.inFiveHour)
+
+                      return (
+                        <g key={s.key}>
+                          {s.isFiveHour ? (
+                            <>
+                              {hasIdleSegments ? (
+                                <path
+                                  data-five-hour-segment="outside"
+                                  d=""
+                                  fill="none"
+                                />
+                              ) : null}
+                              {s.fiveHourEpisodes.map((ep) =>
+                                ep.points.length > 1 ? (
+                                  <path
+                                    key={ep.key}
+                                    data-five-hour-segment="inside"
+                                    d={toLinePath(ep.points, xOf, yPos)}
+                                    fill="none"
+                                    stroke={s.color}
+                                    strokeWidth={2}
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                ) : null
+                              )}
+                            </>
+                          ) : (
+                            s.cycleEpisodes.map((pts, epIdx) =>
+                              pts.length > 1 ? (
+                                <path
+                                  key={`${s.key}:ep:${epIdx}`}
+                                  d={toLinePath(pts, xOf, yPos)}
+                                  fill="none"
+                                  stroke={s.color}
+                                  strokeWidth={1.85}
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                />
+                              ) : null
+                            )
+                          )}
+                          {markerPt ? (
+                            <circle
+                              cx={xOf(markerPt.ms)}
+                              cy={yPos(markerPt.value)}
+                              r={hoveredPt ? 3.5 : 2.5}
+                              fill={s.color}
+                              stroke="var(--card)"
+                              strokeWidth={1.5}
+                            />
+                          ) : null}
+                        </g>
+                      )
+                    })}
+
+                    {showForecast && guide?.forecastSegment ? (
+                      <g data-testid="quota-forecast-line">
+                        <line
+                          x1={xOf(guide.forecastSegment.x1Ms)}
+                          y1={yPos(guide.forecastSegment.y1)}
+                          x2={xOf(guide.forecastSegment.x2Ms)}
+                          y2={yPos(guide.forecastSegment.y2)}
+                          stroke={forecastStroke}
+                          strokeWidth={1.75}
+                          strokeOpacity={0.9}
+                          strokeDasharray="4 3"
+                          strokeLinecap="round"
+                        />
+                        <circle
+                          cx={xOf(guide.forecastSegment.x2Ms)}
+                          cy={yPos(guide.forecastSegment.y2)}
+                          r={2.5}
+                          fill="var(--card)"
+                          stroke={forecastStroke}
+                          strokeWidth={1.5}
+                        />
+                      </g>
+                    ) : null}
+                  </>
+                )}
+              </g>
+
+              {axisTicks.map((tick) => {
+                const tx = xOf(tick.ms)
+                const anchor =
+                  tick.kind === "start"
+                    ? "start"
+                    : tick.kind === "end"
+                      ? "end"
+                      : "middle"
+                const label =
+                  tick.kind === "now"
+                    ? t("trends.nowMarker")
+                    : formatAxisTime(tick.ms, range, locale)
+                return (
+                  <text
+                    key={`${tick.kind}-${tick.ms}`}
+                    x={tx}
+                    y={CHART_HEIGHT - 6}
+                    textAnchor={anchor}
+                    fill="currentColor"
+                    fillOpacity={tick.kind === "now" ? 0.8 : 0.48}
+                    fontSize={10}
+                    fontWeight={tick.kind === "now" ? 600 : 400}
+                    className="tabular-nums"
+                  >
+                    {label}
+                  </text>
+                )
+              })}
             </svg>
 
-            {hoverMs !== null && hoverRows.length > 0 && hoverX !== null ? (
+            {hoverRows.length > 0 && hoverX !== null ? (
               <div
                 className="pointer-events-none absolute top-2 z-10 min-w-36 rounded-lg border border-border bg-popover/95 px-2.5 py-2 text-[0.6875rem] shadow-md backdrop-blur-xs"
                 style={{
                   left:
-                    hoverX > width * 0.58
-                      ? Math.max(8, hoverX - 156)
-                      : Math.min(width - 156, hoverX + 10),
+                    hoverX > width * 0.56
+                      ? Math.max(8, hoverX - 188)
+                      : Math.min(width - 188, hoverX + 10),
                 }}
               >
                 <div className="mb-1 font-medium text-foreground">
-                  {formatTooltipTime(hoverMs, locale)}
+                  {hoveredBucket && isLongRange
+                    ? hoveredBucket.isForecast
+                      ? `${t("trends.projectedBucketPrefix")} · ${formatBucketRange(hoveredBucket, range, locale)}`
+                      : formatBucketRange(hoveredBucket, range, locale)
+                    : hoverMs !== null
+                      ? formatTooltipTime(hoverMs, locale)
+                      : null}
                 </div>
                 <div className="space-y-0.5">
                   {hoverRows.map((row) => (
@@ -763,32 +1500,21 @@ function CreditsTrendCard({
   range,
   loading,
   activeHasCredits,
-  alternatives,
-  reportMap,
-  onSelectReport,
 }: {
   model: ReturnType<typeof buildCreditsTrendModel>
   range: TrendRange
   loading: boolean
   activeHasCredits: boolean
-  alternatives: UsageReportHistory[]
-  reportMap: Map<string, UsageReport>
-  onSelectReport: (id: string) => void
 }) {
   const t = useTranslations("UsageLimits")
   const locale = useLocale()
-  const reportTitle = useReportTitle()
   const [ref, width] = useElementWidth<HTMLDivElement>()
   const [hoverMs, setHoverMs] = useState<number | null>(null)
   const svgRef = useRef<SVGSVGElement | null>(null)
 
   const plotWidth = Math.max(0, width - PAD_LEFT - PAD_RIGHT)
   const plotHeight = CHART_HEIGHT - PAD_TOP - PAD_BOTTOM
-
-  const maxVal = useMemo(() => {
-    const raw = model.series.reduce((m, s) => Math.max(m, s.maxValue), 0)
-    return raw <= 0 ? 1 : raw * 1.15
-  }, [model.series])
+  const { min: minVal, max: maxVal, ticks: yTicks, isZoomed } = model.yDomain
 
   const allTimestamps = useMemo(() => {
     const seen = new Set<number>()
@@ -798,8 +1524,27 @@ function CreditsTrendCard({
     return Array.from(seen).sort((a, b) => a - b)
   }, [model.series])
 
-  const yPos = (value: number) =>
-    PAD_TOP + (1 - Math.max(0, Math.min(maxVal, value)) / maxVal) * plotHeight
+  const yPos = (value: number) => {
+    const span = Math.max(1e-6, maxVal - minVal)
+    return (
+      PAD_TOP +
+      (1 - Math.max(0, Math.min(1, (value - minVal) / span))) * plotHeight
+    )
+  }
+
+  const axisTicks = useMemo(
+    () =>
+      buildNonCollidingAxisTicks(
+        model.domainStartMs,
+        model.domainEndMs,
+        model.domainEndMs,
+        false,
+        range,
+        plotWidth,
+        52
+      ),
+    [model.domainStartMs, model.domainEndMs, range, plotWidth]
+  )
 
   const handleMove = (event: React.MouseEvent<SVGSVGElement>) => {
     if (!svgRef.current || plotWidth <= 0 || allTimestamps.length === 0) return
@@ -874,34 +1619,12 @@ function CreditsTrendCard({
             {t("trends.loading")}
           </div>
         ) : model.series.length === 0 ? (
-          <div className="flex h-[188px] flex-col items-center justify-center gap-2 px-4 text-center text-xs text-muted-foreground">
+          <div className="flex h-[188px] items-center justify-center px-4 text-center text-xs text-muted-foreground">
             <span>
               {activeHasCredits
                 ? t("trends.noCreditsInRange")
                 : t("trends.noCreditsData")}
             </span>
-            {alternatives.length > 0 ? (
-              <div className="flex flex-wrap items-center justify-center gap-1.5">
-                {alternatives.map((alt) => {
-                  const report = reportMap.get(alt.report_id)
-                  if (!report) return null
-                  return (
-                    <Button
-                      key={alt.report_id}
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="h-6 rounded-full px-2.5 text-[0.6875rem]"
-                      onClick={() => onSelectReport(alt.report_id)}
-                    >
-                      {t("trends.switchToAccount", {
-                        name: reportTitle(report),
-                      })}
-                    </Button>
-                  )
-                })}
-              </div>
-            ) : null}
           </div>
         ) : width > 0 ? (
           <>
@@ -915,102 +1638,38 @@ function CreditsTrendCard({
               onMouseMove={handleMove}
               onMouseLeave={() => setHoverMs(null)}
             >
-              {[0, 0.5, 1].map((frac) => {
-                const val = maxVal * frac
+              {yTicks.map((val, idx) => {
                 const y = yPos(val)
+                const isBase = idx === 0
+                const dashedFloor = isBase && isZoomed
                 return (
-                  <g key={frac}>
+                  <g key={val}>
                     <line
                       x1={PAD_LEFT}
                       y1={y}
                       x2={PAD_LEFT + plotWidth}
                       y2={y}
                       stroke="currentColor"
-                      strokeOpacity={frac === 0 ? 0.18 : 0.08}
+                      strokeOpacity={isBase ? 0.16 : 0.06}
                       strokeWidth={1}
+                      strokeDasharray={dashedFloor ? "3 3" : undefined}
                     />
                     <text
                       x={PAD_LEFT - 6}
                       y={y + 3}
                       textAnchor="end"
                       fill="currentColor"
-                      fillOpacity={0.55}
+                      fillOpacity={0.5}
                       fontSize={10}
                       className="tabular-nums"
                     >
-                      {val >= 100
+                      {val >= 100 || Number.isInteger(val)
                         ? Math.round(val)
-                        : Number.isInteger(val)
-                          ? val
-                          : val.toFixed(1)}
+                        : val.toFixed(1)}
                     </text>
                   </g>
                 )
               })}
-
-              {model.series.map((s) => (
-                <g key={s.key}>
-                  {s.points.slice(1).map((pt, idx) => {
-                    const prev = s.points[idx]
-                    return (
-                      <line
-                        key={`${s.key}-seg-${idx}`}
-                        x1={xScale(
-                          prev.ms,
-                          model.domainStartMs,
-                          model.domainEndMs,
-                          plotWidth
-                        )}
-                        y1={yPos(prev.value)}
-                        x2={xScale(
-                          pt.ms,
-                          model.domainStartMs,
-                          model.domainEndMs,
-                          plotWidth
-                        )}
-                        y2={yPos(pt.value)}
-                        stroke={s.color}
-                        strokeWidth={2}
-                        strokeLinecap="round"
-                      />
-                    )
-                  })}
-                  {s.points.map((pt, idx) => (
-                    <circle
-                      key={`${s.key}-pt-${idx}`}
-                      cx={xScale(
-                        pt.ms,
-                        model.domainStartMs,
-                        model.domainEndMs,
-                        plotWidth
-                      )}
-                      cy={yPos(pt.value)}
-                      r={hoverMs === pt.ms ? 4 : 2.5}
-                      fill={s.color}
-                    />
-                  ))}
-                </g>
-              ))}
-
-              <text
-                x={PAD_LEFT}
-                y={CHART_HEIGHT - 6}
-                fill="currentColor"
-                fillOpacity={0.55}
-                fontSize={10}
-              >
-                {formatAxisTime(model.domainStartMs, range, locale)}
-              </text>
-              <text
-                x={PAD_LEFT + plotWidth}
-                y={CHART_HEIGHT - 6}
-                textAnchor="end"
-                fill="currentColor"
-                fillOpacity={0.55}
-                fontSize={10}
-              >
-                {formatAxisTime(model.domainEndMs, range, locale)}
-              </text>
 
               {hoverX !== null ? (
                 <line
@@ -1019,10 +1678,74 @@ function CreditsTrendCard({
                   x2={hoverX}
                   y2={PAD_TOP + plotHeight}
                   stroke="currentColor"
-                  strokeOpacity={0.3}
+                  strokeOpacity={0.28}
                   strokeDasharray="2 2"
                 />
               ) : null}
+
+              {model.series.map((s) => {
+                const xPos = (ms: number) =>
+                  xScale(ms, model.domainStartMs, model.domainEndMs, plotWidth)
+                const markerPt =
+                  s.points.length === 1
+                    ? s.points[0]
+                    : hoverMs !== null
+                      ? s.points.find((pt) => pt.ms === hoverMs)
+                      : undefined
+                return (
+                  <g key={s.key}>
+                    {s.points.length > 1 ? (
+                      <path
+                        d={toLinePath(s.points, xPos, yPos)}
+                        fill="none"
+                        stroke={s.color}
+                        strokeWidth={2}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    ) : null}
+                    {markerPt ? (
+                      <circle
+                        cx={xPos(markerPt.ms)}
+                        cy={yPos(markerPt.value)}
+                        r={hoverMs === markerPt.ms ? 3.5 : 2.5}
+                        fill={s.color}
+                        stroke="var(--card)"
+                        strokeWidth={1.5}
+                      />
+                    ) : null}
+                  </g>
+                )
+              })}
+
+              {axisTicks.map((tick) => {
+                const tx = xScale(
+                  tick.ms,
+                  model.domainStartMs,
+                  model.domainEndMs,
+                  plotWidth
+                )
+                const anchor =
+                  tick.kind === "start"
+                    ? "start"
+                    : tick.kind === "end"
+                      ? "end"
+                      : "middle"
+                return (
+                  <text
+                    key={`${tick.kind}-${tick.ms}`}
+                    x={tx}
+                    y={CHART_HEIGHT - 6}
+                    textAnchor={anchor}
+                    fill="currentColor"
+                    fillOpacity={0.48}
+                    fontSize={10}
+                    className="tabular-nums"
+                  >
+                    {formatAxisTime(tick.ms, range, locale)}
+                  </text>
+                )
+              })}
             </svg>
 
             {hoverMs !== null && hoverRows.length > 0 && hoverX !== null ? (
