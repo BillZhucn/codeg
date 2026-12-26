@@ -2917,6 +2917,7 @@ describe("SidebarConversationList — folder session preview & expand", () => {
     useAppWorkspaceStore.setState({
       folders,
       allFolders: folders,
+      folderGroups: [],
       conversations: Array.from({ length: 7 }, (_, i) => conv(101 + i, 1)),
     })
   })
@@ -2940,6 +2941,124 @@ describe("SidebarConversationList — folder session preview & expand", () => {
     fireEvent.click(screen.getByTestId("folder-more-1"))
     expect(visibleCards()).toHaveLength(5)
     expect(screen.getByTestId("folder-more-1")).toHaveTextContent(
+      "Show more (2)"
+    )
+  })
+
+  it("resets Show more back to the 5-session preview when the folder or its parent group collapses", () => {
+    const visibleCards = () =>
+      document.querySelectorAll("[data-conversation-id]")
+    const groupedFolder = {
+      ...folder(1, "Folder 1"),
+      group_id: 10,
+      sort_order: 1,
+    } as unknown as FolderDetail
+    useAppWorkspaceStore.setState({
+      folders: [groupedFolder],
+      allFolders: [groupedFolder],
+      folderGroups: [
+        {
+          id: 10,
+          name: "Dev Tools",
+          color: "inherit",
+          sort_order: 1,
+          created_at: "",
+        },
+      ],
+      conversations: Array.from({ length: 7 }, (_, i) => conv(101 + i, 1)),
+    })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList showCompleted showRecent={false} />
+      </NextIntlClientProvider>
+    )
+    expect(visibleCards()).toHaveLength(5)
+
+    // Expand all 7, then collapse and re-open the folder header itself.
+    fireEvent.click(screen.getByTestId("folder-more-1"))
+    expect(visibleCards()).toHaveLength(7)
+
+    const folderHeader = () =>
+      document.querySelector('[data-folder-id="1"]') as HTMLElement
+    fireEvent.click(folderHeader())
+    expect(visibleCards()).toHaveLength(0)
+    fireEvent.click(folderHeader())
+    expect(visibleCards()).toHaveLength(5)
+    expect(screen.getByTestId("folder-more-1")).toHaveTextContent(
+      "Show more (2)"
+    )
+
+    // Expand all 7 again, then collapse and re-open the enclosing folder group.
+    fireEvent.click(screen.getByTestId("folder-more-1"))
+    expect(visibleCards()).toHaveLength(7)
+
+    const groupHeader = () =>
+      document.querySelector('[data-folder-group-id="10"]') as HTMLElement
+    fireEvent.click(groupHeader())
+    expect(visibleCards()).toHaveLength(0)
+    fireEvent.click(groupHeader())
+    expect(visibleCards()).toHaveLength(5)
+    expect(screen.getByTestId("folder-more-1")).toHaveTextContent(
+      "Show more (2)"
+    )
+  })
+
+  it("resets Show more on root and worktree sub-groups when collapsed directly or via their container repo", () => {
+    const visibleCards = () =>
+      document.querySelectorAll("[data-conversation-id]")
+    const wt = {
+      ...folder(2, "wt-1", 1),
+      git_branch: "feat/wt-1",
+      sort_order: 1,
+    } as unknown as FolderDetail
+    const folders = [folder(1, "Repo"), wt]
+    useAppWorkspaceStore.setState({
+      folders,
+      allFolders: folders,
+      folderGroups: [],
+      conversations: [
+        ...Array.from({ length: 7 }, (_, i) => conv(101 + i, 1)),
+        ...Array.from({ length: 7 }, (_, i) => conv(201 + i, 2)),
+      ],
+    })
+
+    render(
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        <SidebarConversationList
+          showCompleted
+          showRecent={false}
+          showWorktrees
+        />
+      </NextIntlClientProvider>
+    )
+    expect(visibleCards()).toHaveLength(10)
+
+    fireEvent.click(screen.getByTestId("folder-more-1"))
+    fireEvent.click(screen.getByTestId("folder-more-2"))
+    expect(visibleCards()).toHaveLength(14)
+
+    // Under Show worktrees, `[data-folder-id="1"]` appears twice: outer container first, root sub-group second.
+    const repoHeaders = () =>
+      document.querySelectorAll<HTMLElement>('[data-folder-id="1"]')
+    fireEvent.click(repoHeaders()[1]!)
+    expect(visibleCards()).toHaveLength(7)
+    fireEvent.click(repoHeaders()[1]!)
+    expect(visibleCards()).toHaveLength(12)
+    expect(screen.getByTestId("folder-more-1")).toHaveTextContent(
+      "Show more (2)"
+    )
+    expect(screen.getByTestId("folder-more-2")).toHaveTextContent("Show less")
+
+    // Collapsing the outer container repo resets both root and worktree Show more states.
+    fireEvent.click(repoHeaders()[0]!)
+    expect(visibleCards()).toHaveLength(0)
+    fireEvent.click(repoHeaders()[0]!)
+    expect(visibleCards()).toHaveLength(10)
+    expect(screen.getByTestId("folder-more-1")).toHaveTextContent(
+      "Show more (2)"
+    )
+    expect(screen.getByTestId("folder-more-2")).toHaveTextContent(
       "Show more (2)"
     )
   })

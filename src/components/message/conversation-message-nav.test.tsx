@@ -901,6 +901,75 @@ describe("MessageNavList", () => {
       fireEvent.click(showAllToggle)
       expect(screen.getAllByTestId("nav-file")).toHaveLength(5)
     })
+
+    it("resets an expanded file list back to the default preview when its message collapses or another opens", () => {
+      const firstMany: MessageNavEntry = {
+        threadIndex: 0,
+        turnIndex: null,
+        turnId: "many-1",
+        ordinal: 1,
+        label: "first many files",
+        additions: 7,
+        deletions: 0,
+        files: Array.from({ length: 7 }, (_, idx) => ({
+          id: `m1-${idx + 1}`,
+          path: `/repo/src/first-${idx + 1}.ts`,
+          additions: 1,
+          deletions: 0,
+          diff: ADDED_DIFF,
+        })),
+        subAgents: [],
+        hasChanges: true,
+      }
+      const secondTurn: MessageNavEntry = {
+        threadIndex: 1,
+        turnIndex: null,
+        turnId: "second-2",
+        ordinal: 2,
+        label: "second message",
+        additions: 1,
+        deletions: 0,
+        files: [
+          {
+            id: "s2-1",
+            path: "/repo/src/second.ts",
+            additions: 1,
+            deletions: 0,
+            diff: ADDED_DIFF,
+          },
+        ],
+        subAgents: [],
+        hasChanges: true,
+      }
+      renderList({ entries: [firstMany, secondTurn] })
+
+      fireEvent.click(messageButton("first many files"))
+      expect(screen.getAllByTestId("nav-file")).toHaveLength(5)
+
+      fireEvent.click(screen.getByTestId("nav-files-show-all-toggle"))
+      expect(screen.getAllByTestId("nav-file")).toHaveLength(7)
+
+      // Re-clicking the already-open message jumps again without collapsing files.
+      fireEvent.click(messageButton("first many files"))
+      expect(screen.getAllByTestId("nav-file")).toHaveLength(7)
+
+      // Collapsing the message from its header chevron resets the 7-file expansion.
+      fireEvent.click(toggleOf("first many files")!)
+      expect(screen.queryAllByTestId("nav-file")).toHaveLength(0)
+      fireEvent.click(toggleOf("first many files")!)
+      expect(screen.getAllByTestId("nav-file")).toHaveLength(5)
+      expect(screen.getByTestId("nav-files-show-all-toggle")).toHaveTextContent(
+        "Show all 7 files"
+      )
+
+      // Switching to another message also resets the previous message's expansion.
+      fireEvent.click(screen.getByTestId("nav-files-show-all-toggle"))
+      expect(screen.getAllByTestId("nav-file")).toHaveLength(7)
+      fireEvent.click(messageButton("second message"))
+      expect(screen.getAllByTestId("nav-file")).toHaveLength(1)
+      fireEvent.click(messageButton("first many files"))
+      expect(screen.getAllByTestId("nav-file")).toHaveLength(5)
+    })
   })
 
   describe("sub-agents", () => {
