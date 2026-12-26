@@ -322,37 +322,12 @@ function parseFeedbackHeaderMeta(rawMeta: string): {
 
 type FeedbackHeaderDraft = Omit<ForgeWatchFeedbackEntry, "body">
 
-const FENCE_LINE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/
-
-function updateFenceState(
-  inFence: { char: string; len: number } | null,
-  line: string
-): { char: string; len: number } | null {
-  const match = FENCE_LINE_RE.exec(line)
-  if (!match) return inFence
-  const marker = match[1]
-  const rest = match[2]
-  if (!inFence) {
-    if (marker[0] === "`" && rest.includes("`")) return null
-    return { char: marker[0], len: marker.length }
-  }
-  if (
-    marker[0] === inFence.char &&
-    marker.length >= inFence.len &&
-    rest.trim() === ""
-  ) {
-    return null
-  }
-  return inFence
-}
-
 function parseFeedbackItems(rawContent: string): ForgeWatchFeedbackEntry[] {
   const lines = rawContent.split("\n")
   const entries: ForgeWatchFeedbackEntry[] = []
 
   let currentHeader: FeedbackHeaderDraft | null = null
   let bodyLines: string[] = []
-  let inFence: { char: string; len: number } | null = null
 
   const flush = () => {
     if (!currentHeader) return
@@ -362,15 +337,17 @@ function parseFeedbackItems(rawContent: string): ForgeWatchFeedbackEntry[] {
     })
     currentHeader = null
     bodyLines = []
-    inFence = null
   }
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]
+    // `poll.rs` backslash-escapes any body line starting with `[comment`,
+    // `[line comment`, or `[review` (including inside code blocks), so an
+    // unescaped header after a blank line is always a genuine entry boundary —
+    // even when the preceding comment left an unclosed or truncated code fence.
     const canStartItem: boolean =
-      inFence === null &&
-      (currentHeader === null ||
-        (bodyLines.length > 0 && bodyLines[bodyLines.length - 1].trim() === ""))
+      currentHeader === null ||
+      (bodyLines.length > 0 && bodyLines[bodyLines.length - 1].trim() === "")
     const match: RegExpExecArray | null = canStartItem
       ? FEEDBACK_HEADER_RE.exec(line)
       : null
@@ -400,7 +377,6 @@ function parseFeedbackItems(rawContent: string): ForgeWatchFeedbackEntry[] {
       }
     }
     bodyLines.push(line)
-    inFence = updateFenceState(inFence, line)
   }
 
   flush()
