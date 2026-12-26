@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 const h = vi.hoisted(() => ({
   view: { mode: "conversation", activePane: "conversation" },
   activateConversationPane: vi.fn(),
+  panelRenders: 0,
 }))
 
 vi.mock("@/contexts/workspace-context", () => ({
@@ -19,7 +20,10 @@ vi.mock("@/components/files/file-workspace-header", () => ({
   FileWorkspaceHeader: () => <div data-testid="file-header" />,
 }))
 vi.mock("@/components/files/file-workspace-panel", () => ({
-  FileWorkspacePanel: () => <div data-testid="file-panel" />,
+  FileWorkspacePanel: () => {
+    h.panelRenders += 1
+    return <div data-testid="file-panel" />
+  },
 }))
 
 import enMessages from "@/i18n/messages/en.json"
@@ -45,7 +49,11 @@ const wrapper = ({ children }: { children: ReactNode }) => (
 
 beforeEach(() => {
   h.view = { mode: "conversation", activePane: "conversation" }
+  h.panelRenders = 0
   h.activateConversationPane.mockReset()
+  h.activateConversationPane.mockImplementation(() => {
+    h.view = { ...h.view, activePane: "conversation" }
+  })
   window.history.replaceState(null, "", "/mobile?tab=conversations&v=conv&id=5")
 })
 
@@ -80,11 +88,34 @@ describe("MobileFileViewer", () => {
     expect(window.location.search).toBe("?tab=conversations&v=conv&id=5")
   })
 
-  it("goes when another place is shown with it up", () => {
+  it("goes when another place is shown with it up, without flashing on the transition frame", () => {
     h.view = { mode: "fusion", activePane: "files" }
     const { rerender } = render(<Viewer enabled />, { wrapper })
     expect(h.activateConversationPane).not.toHaveBeenCalled()
+    h.panelRenders = 0
     rerender(<Viewer enabled place="/mobile?tab=assistant&v=bot" />)
+    expect(h.panelRenders).toBe(0)
+    expect(screen.queryByTestId("file-panel")).toBeNull()
     expect(h.activateConversationPane).toHaveBeenCalledTimes(1)
+  })
+
+  it("disarms a background file pane on a tab root and never flashes it when entering a screen", () => {
+    const { rerender } = render(
+      <Viewer enabled={false} place="/mobile?tab=conversations" />,
+      { wrapper }
+    )
+    h.view = { mode: "fusion", activePane: "files" }
+    rerender(<Viewer enabled={false} place="/mobile?tab=conversations" />)
+    expect(h.panelRenders).toBe(0)
+    expect(screen.queryByTestId("file-panel")).toBeNull()
+    expect(h.activateConversationPane).toHaveBeenCalledTimes(1)
+
+    // Even if activePane flipped to "files" in the same commit as entering a
+    // conversation screen, the transition frame never paints the file viewer.
+    h.view = { mode: "fusion", activePane: "files" }
+    rerender(<Viewer enabled place="/mobile?tab=conversations&v=conv&id=5" />)
+    expect(h.panelRenders).toBe(0)
+    expect(screen.queryByTestId("file-panel")).toBeNull()
+    expect(h.activateConversationPane).toHaveBeenCalledTimes(2)
   })
 })

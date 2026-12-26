@@ -12,6 +12,7 @@ import {
   type ReactNode,
 } from "react"
 
+import { useOptionalWorkspaceActions } from "@/contexts/workspace-context"
 import {
   backDismissLayerOpen,
   entryBackDismissDepth,
@@ -243,6 +244,9 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
       lastViews.current.set(ownerTabOf(view), view)
   }, [location])
 
+  const activateConversationPane =
+    useOptionalWorkspaceActions()?.activateConversationPane
+
   // When `replace` (e.g. a draft binding into `v=conv&id=N`) runs while one or
   // more `useHistoryBackDismiss` entries sit above the screen's own base
   // entry, rewriting only the top entry leaves the base entry below with the
@@ -385,8 +389,12 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
     (view: MobileView) => {
       const now = effectiveCurrentLocation()
       const next = { tab: now.tab, view }
-      // The row of what is shown, tapped again: no entry that shows the same.
-      if (sameMobileLocation(next, now)) return
+      // The row of what is shown, tapped again: no entry that shows the same,
+      // but a file viewer covering that screen gives way to what was tapped.
+      if (sameMobileLocation(next, now)) {
+        activateConversationPane?.()
+        return
+      }
       // A draft is a singleton screen: asking for "new conversation" while
       // already on a draft (e.g. after switching folders in the composer)
       // updates it in place rather than stacking a second `v=new` entry.
@@ -405,6 +413,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
       pushEntry(next)
     },
     [
+      activateConversationPane,
       activeFollowUpQueue,
       cancelUnwindTimer,
       effectiveCurrentLocation,
@@ -485,7 +494,10 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
       if (step.kind === "push") {
         const now = currentLocation()
         const next = { tab: now.tab, view: step.view }
-        if (sameMobileLocation(next, now)) continue
+        if (sameMobileLocation(next, now)) {
+          activateConversationPane?.()
+          continue
+        }
         if (now.view?.v === "new" && step.view.v === "new") {
           replaceImmediate(next)
         } else {
@@ -497,7 +509,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
         backImmediate()
       }
     }
-  }, [backImmediate, replaceImmediate])
+  }, [activateConversationPane, backImmediate, replaceImmediate])
 
   useLayoutEffect(() => {
     const readSnapshot = () => ({
@@ -523,12 +535,12 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
         if (nextStep.kind === "push") {
           const now = currentLocation()
           const next = { tab: now.tab, view: nextStep.view }
-          if (!sameMobileLocation(next, now)) {
-            if (now.view?.v === "new" && nextStep.view.v === "new") {
-              replaceImmediate(next)
-            } else {
-              pushEntry(next)
-            }
+          if (sameMobileLocation(next, now)) {
+            activateConversationPane?.()
+          } else if (now.view?.v === "new" && nextStep.view.v === "new") {
+            replaceImmediate(next)
+          } else {
+            pushEntry(next)
           }
         } else {
           replaceImmediate(nextStep.location)
@@ -649,6 +661,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
       offDismiss()
     }
   }, [
+    activateConversationPane,
     back,
     cancelUnwindTimer,
     drainFollowUps,
