@@ -66,6 +66,7 @@ vi.mock("@/components/chat/plan-approval-card", async () => {
 })
 
 import { ConversationShell } from "./conversation-shell"
+import { useSelectionActionDock } from "@/components/message/selection-action-dock-context"
 
 type ShellProps = ComponentProps<typeof ConversationShell>
 
@@ -268,6 +269,71 @@ describe("ConversationShell cards below the transcript", () => {
       "chat-content-w",
       "px-4",
       "pb-3"
+    )
+  })
+})
+
+describe("ConversationShell selection dock slot", () => {
+  function DockProbe() {
+    const dock = useSelectionActionDock()
+    return (
+      <div
+        data-testid="dock-probe"
+        data-has-dock={String(dock !== null)}
+        data-matches-slot={String(
+          dock?.hasAttribute("data-selection-dock-slot") ?? false
+        )}
+      />
+    )
+  }
+
+  function renderWithProbe(extra: Partial<ShellProps> = {}) {
+    const noop = () => {}
+    const props = {
+      status: null,
+      promptCapabilities: {},
+      claudeApiRetry: null,
+      pendingPermission: null,
+      pendingQuestion: null,
+      pendingAskQuestion: null,
+      pendingPlanApproval: null,
+      onFocus: noop,
+      onSend: noop,
+      onCancel: noop,
+      onRespondPermission: noop,
+      onAnswerQuestion: noop,
+      onAnswerAskQuestion: noop,
+      onAnswerPlanApproval: noop,
+      ...extra,
+    } as unknown as ShellProps
+    return render(
+      <ConversationShell {...props}>
+        <DockProbe />
+      </ConversationShell>
+    )
+  }
+
+  it("exposes an in-tree overlay slot over the composer when input is shown", () => {
+    const { container } = renderWithProbe()
+    expect(
+      container.querySelector("[data-selection-dock-slot]")
+    ).toBeInTheDocument()
+    expect(screen.getByTestId("dock-probe")).toHaveAttribute(
+      "data-has-dock",
+      "true"
+    )
+    expect(screen.getByTestId("dock-probe")).toHaveAttribute(
+      "data-matches-slot",
+      "true"
+    )
+  })
+
+  it("omits the composer dock slot when hideInput is true", () => {
+    const { container } = renderWithProbe({ hideInput: true })
+    expect(container.querySelector("[data-selection-dock-slot]")).toBeNull()
+    expect(screen.getByTestId("dock-probe")).toHaveAttribute(
+      "data-has-dock",
+      "false"
     )
   })
 })

@@ -1,5 +1,5 @@
 import type { ConversationFolderPickerOverride } from "@/components/chat/conversation-context-bar"
-import { memo, type ReactNode } from "react"
+import { memo, useState, type ReactNode } from "react"
 import type {
   AgentType,
   ConnectionStatus,
@@ -41,6 +41,7 @@ import { QuestionDialog } from "@/components/chat/question-dialog"
 import { AskQuestionCard } from "@/components/chat/ask-question-card"
 import { PlanApprovalCard } from "@/components/chat/plan-approval-card"
 import { MarkdownImageProvider } from "@/components/ai-elements/markdown-local-image"
+import { SelectionActionDockProvider } from "@/components/message/selection-action-dock-context"
 
 interface ConversationShellProps {
   status: ConnectionStatus | null
@@ -272,6 +273,10 @@ export const ConversationShell = memo(function ConversationShell({
   lazyMountComposer = false,
   webReconnecting = false,
 }: ConversationShellProps) {
+  const [selectionDockEl, setSelectionDockEl] = useState<HTMLDivElement | null>(
+    null
+  )
+
   const hasBlockingPrompt = Boolean(
     pendingPermission ||
     pendingQuestion ||
@@ -280,188 +285,206 @@ export const ConversationShell = memo(function ConversationShell({
   )
 
   return (
-    // The gutter keeps the chat column (transcript and composer alike) off
-    // the window edge, so its width handles stay grabbable at any width. It
-    // comes with the `chat-shell` container: a narrow one drops the column's
-    // own padding for the gutter (`CHAT_DOCK_PX`, `THREAD_ROW`), which without
-    // a gutter (the phone UI, a canvas card) would leave no margin at all.
-    <div
-      className={cn(
-        "relative flex h-full min-h-0 flex-col",
-        resizableWidth && "@container/chat-shell"
-      )}
-      style={resizableWidth ? chatGutterStyle : undefined}
-    >
-      {topBanner}
+    <SelectionActionDockProvider value={selectionDockEl}>
+      {/* The gutter keeps the chat column (transcript and composer alike) off
+          the window edge, so its width handles stay grabbable at any width. It
+          comes with the `chat-shell` container: a narrow one drops the column's
+          own padding for the gutter (`CHAT_DOCK_PX`, `THREAD_ROW`), which without
+          a gutter (the phone UI, a canvas card) would leave no margin at all. */}
+      <div
+        className={cn(
+          "relative flex h-full min-h-0 flex-col",
+          resizableWidth && "@container/chat-shell"
+        )}
+        style={resizableWidth ? chatGutterStyle : undefined}
+      >
+        {topBanner}
 
-      {/* Above the transcript, not down in the composer dock: Remote Control
+        {/* Above the transcript, not down in the composer dock: Remote Control
           is the session's standing state, and pinning it here keeps it still
           while the messages scroll under it. The dock below is for things that
           come and go with the turn or the connection
           (`ComposerStatusStrips`). Work running past a turn — background
           tasks, sub-agents, delegations — is the transcript's live activity
           row's "N running" (`MessageListView`'s `liveRuns`). */}
-      {remoteControl && (
-        <RemoteControlStrip
-          remoteControl={remoteControl}
-          onTurnOff={onRemoteControlOff}
-          canTurnOff={status === "connected"}
-        />
-      )}
-
-      <div
-        className={cn(
-          "flex-1 min-h-0 overflow-hidden",
-          resizableWidth && "relative"
+        {remoteControl && (
+          <RemoteControlStrip
+            remoteControl={remoteControl}
+            onTurnOff={onRemoteControlOff}
+            canTurnOff={status === "connected"}
+          />
         )}
-      >
-        {children}
-        {resizableWidth && <ChatWidthHandles />}
-      </div>
 
-      {/* Composer dock. Blocking prompt cards (permission, question,
+        <div
+          className={cn(
+            "flex-1 min-h-0 overflow-hidden",
+            resizableWidth && "relative"
+          )}
+        >
+          {children}
+          {resizableWidth && <ChatWidthHandles />}
+        </div>
+
+        {/* Composer dock. Blocking prompt cards (permission, question,
           ask-question, plan-approval) sit in normal flow just above the
           feedback list and input so they shrink the message list instead of
           covering it, while staying aligned to the chat column width. When the
           mobile keyboard shrinks the shell, the prompt region scrolls instead
           of clipping focused inputs or pushing the composer off screen. */}
-      <div className="flex min-h-0 flex-col">
-        {hasBlockingPrompt && (
-          <BlockingPromptScrollArea>
-            {pendingPermission && (
-              <div className="mx-auto w-full chat-content-w px-4 pb-3">
-                {/* Below the transcript, so outside its image scope: a request or a
+        <div className="flex min-h-0 flex-col">
+          {hasBlockingPrompt && (
+            <BlockingPromptScrollArea>
+              {pendingPermission && (
+                <div className="mx-auto w-full chat-content-w px-4 pb-3">
+                  {/* Below the transcript, so outside its image scope: a request or a
                     plan names local images the way a reply does, against the same
                     folder. */}
-                <MarkdownImageProvider rootPath={defaultPath ?? null}>
-                  <PermissionDialog
-                    permission={pendingPermission}
-                    onRespond={onRespondPermission}
-                    onRejectWithNote={onRejectPermissionWithNote}
-                    agentType={agentType}
-                    connectionId={connectionId}
-                    workspacePath={defaultPath ?? null}
+                  <MarkdownImageProvider rootPath={defaultPath ?? null}>
+                    <PermissionDialog
+                      permission={pendingPermission}
+                      onRespond={onRespondPermission}
+                      onRejectWithNote={onRejectPermissionWithNote}
+                      agentType={agentType}
+                      connectionId={connectionId}
+                      workspacePath={defaultPath ?? null}
+                    />
+                  </MarkdownImageProvider>
+                </div>
+              )}
+              {pendingQuestion && (
+                <div className="mx-auto w-full chat-content-w px-4 pb-3">
+                  <QuestionDialog
+                    question={pendingQuestion}
+                    onAnswer={onAnswerQuestion}
                   />
-                </MarkdownImageProvider>
-              </div>
-            )}
-            {pendingQuestion && (
-              <div className="mx-auto w-full chat-content-w px-4 pb-3">
-                <QuestionDialog
-                  question={pendingQuestion}
-                  onAnswer={onAnswerQuestion}
-                />
-              </div>
-            )}
-            {pendingAskQuestion && pendingAskQuestion.questions.length > 0 && (
-              <div
-                className={cn("mx-auto w-full chat-content-w", CHAT_DOCK_PX)}
-              >
-                <AskQuestionCard
-                  question={pendingAskQuestion}
-                  onAnswer={onAnswerAskQuestion}
-                />
-              </div>
-            )}
-            {pendingPlanApproval && (
-              <div
-                className={cn("mx-auto w-full chat-content-w", CHAT_DOCK_PX)}
-              >
-                {/* key on approval_id so the card always remounts (fresh in-flight /
+                </div>
+              )}
+              {pendingAskQuestion &&
+                pendingAskQuestion.questions.length > 0 && (
+                  <div
+                    className={cn(
+                      "mx-auto w-full chat-content-w",
+                      CHAT_DOCK_PX
+                    )}
+                  >
+                    <AskQuestionCard
+                      question={pendingAskQuestion}
+                      onAnswer={onAnswerAskQuestion}
+                    />
+                  </div>
+                )}
+              {pendingPlanApproval && (
+                <div
+                  className={cn("mx-auto w-full chat-content-w", CHAT_DOCK_PX)}
+                >
+                  {/* key on approval_id so the card always remounts (fresh in-flight /
                     feedback state) if the slot is ever reused for a new approval. */}
-                <MarkdownImageProvider rootPath={defaultPath ?? null}>
-                  <PlanApprovalCard
-                    key={pendingPlanApproval.approval_id}
-                    approval={pendingPlanApproval}
-                    onAnswer={onAnswerPlanApproval}
-                  />
-                </MarkdownImageProvider>
+                  <MarkdownImageProvider rootPath={defaultPath ?? null}>
+                    <PlanApprovalCard
+                      key={pendingPlanApproval.approval_id}
+                      approval={pendingPlanApproval}
+                      onAnswer={onAnswerPlanApproval}
+                    />
+                  </MarkdownImageProvider>
+                </div>
+              )}
+            </BlockingPromptScrollArea>
+          )}
+
+          <div className="shrink-0">
+            {composerBanner && (
+              <div
+                className={cn(
+                  "mx-auto w-full chat-content-w pb-2",
+                  CHAT_DOCK_PX
+                )}
+              >
+                {composerBanner}
               </div>
             )}
-          </BlockingPromptScrollArea>
-        )}
 
-        <div className="shrink-0">
-          {composerBanner && (
-            <div
-              className={cn("mx-auto w-full chat-content-w pb-2", CHAT_DOCK_PX)}
-            >
-              {composerBanner}
-            </div>
-          )}
+            {!hideInput && feedbackList && (
+              <div
+                className={cn("mx-auto w-full chat-content-w", CHAT_DOCK_PX)}
+              >
+                {feedbackList}
+              </div>
+            )}
 
-          {!hideInput && feedbackList && (
-            <div className={cn("mx-auto w-full chat-content-w", CHAT_DOCK_PX)}>
-              {feedbackList}
-            </div>
-          )}
-
-          {!hideInput && (
-            <div className="mx-auto w-full chat-content-w">
-              <ChatInput
-                status={status}
-                firstSendState={firstSendState}
-                promptCapabilities={promptCapabilities}
-                defaultPath={defaultPath}
-                agentName={agentName}
-                onFocus={onFocus}
-                onUserInteraction={onUserInteraction}
-                onSend={onSend}
-                onCancel={onCancel}
-                admitting={admitting}
-                modes={modes}
-                configOptions={configOptions}
-                modeLoading={modeLoading}
-                configOptionsLoading={configOptionsLoading}
-                selectorsLoading={selectorsLoading}
-                selectedModeId={selectedModeId}
-                onModeChange={onModeChange}
-                onConfigOptionChange={onConfigOptionChange}
-                agentType={agentType}
-                agentPicker={agentPicker}
-                availableCommands={availableCommands}
-                promptSuggestion={promptSuggestion}
-                attachmentTabId={attachmentTabId}
-                folderPickerOverride={folderPickerOverride}
-                draftStorageKey={draftStorageKey}
-                getSentHistory={getSentHistory}
-                isActive={isActive}
-                showActiveFlow={showActiveFlow}
-                queue={queue}
-                onEnqueue={onEnqueue}
-                onQueueReorder={onQueueReorder}
-                onQueueEdit={onQueueEdit}
-                onQueueDelete={onQueueDelete}
-                onQueueSteer={onQueueSteer}
-                editingItemId={editingItemId}
-                editingDraftText={editingDraftText}
-                editingDraftBlocks={editingDraftBlocks}
-                isEditingQueueItem={isEditingQueueItem}
-                onSaveQueueEdit={onSaveQueueEdit}
-                onCancelQueueEdit={onCancelQueueEdit}
-                onSteer={onSteer}
-                steerChannel={steerChannel}
-                onAddFeedback={onAddFeedback}
-                feedbackAddDisabled={feedbackAddDisabled}
-                injectContent={injectContent}
-                onInjectConsumed={onInjectConsumed}
-                quoteComments={quoteComments}
-                conversationId={conversationId}
-                lazyMountComposer={lazyMountComposer}
-              />
-            </div>
-          )}
+            {!hideInput && (
+              <div className="mx-auto w-full chat-content-w">
+                <div className="relative">
+                  <ChatInput
+                    status={status}
+                    firstSendState={firstSendState}
+                    promptCapabilities={promptCapabilities}
+                    defaultPath={defaultPath}
+                    agentName={agentName}
+                    onFocus={onFocus}
+                    onUserInteraction={onUserInteraction}
+                    onSend={onSend}
+                    onCancel={onCancel}
+                    admitting={admitting}
+                    modes={modes}
+                    configOptions={configOptions}
+                    modeLoading={modeLoading}
+                    configOptionsLoading={configOptionsLoading}
+                    selectorsLoading={selectorsLoading}
+                    selectedModeId={selectedModeId}
+                    onModeChange={onModeChange}
+                    onConfigOptionChange={onConfigOptionChange}
+                    agentType={agentType}
+                    agentPicker={agentPicker}
+                    availableCommands={availableCommands}
+                    promptSuggestion={promptSuggestion}
+                    attachmentTabId={attachmentTabId}
+                    folderPickerOverride={folderPickerOverride}
+                    draftStorageKey={draftStorageKey}
+                    getSentHistory={getSentHistory}
+                    isActive={isActive}
+                    showActiveFlow={showActiveFlow}
+                    queue={queue}
+                    onEnqueue={onEnqueue}
+                    onQueueReorder={onQueueReorder}
+                    onQueueEdit={onQueueEdit}
+                    onQueueDelete={onQueueDelete}
+                    onQueueSteer={onQueueSteer}
+                    editingItemId={editingItemId}
+                    editingDraftText={editingDraftText}
+                    editingDraftBlocks={editingDraftBlocks}
+                    isEditingQueueItem={isEditingQueueItem}
+                    onSaveQueueEdit={onSaveQueueEdit}
+                    onCancelQueueEdit={onCancelQueueEdit}
+                    onSteer={onSteer}
+                    steerChannel={steerChannel}
+                    onAddFeedback={onAddFeedback}
+                    feedbackAddDisabled={feedbackAddDisabled}
+                    injectContent={injectContent}
+                    onInjectConsumed={onInjectConsumed}
+                    quoteComments={quoteComments}
+                    conversationId={conversationId}
+                    lazyMountComposer={lazyMountComposer}
+                  />
+                  <div
+                    ref={setSelectionDockEl}
+                    data-selection-dock-slot=""
+                    className="pointer-events-none absolute inset-0 z-30 flex items-center"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
         </div>
-      </div>
 
-      <ComposerStatusStrips
-        status={status}
-        claudeApiRetry={claudeApiRetry}
-        sessionFailures={sessionFailures}
-        onSessionFailureDismiss={onSessionFailureDismiss}
-        webReconnecting={webReconnecting}
-      />
-    </div>
+        <ComposerStatusStrips
+          status={status}
+          claudeApiRetry={claudeApiRetry}
+          sessionFailures={sessionFailures}
+          onSessionFailureDismiss={onSessionFailureDismiss}
+          webReconnecting={webReconnecting}
+        />
+      </div>
+    </SelectionActionDockProvider>
   )
 })
 

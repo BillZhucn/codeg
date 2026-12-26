@@ -6,9 +6,13 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
 } from "react"
+import { createPortal } from "react-dom"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 import {
@@ -17,9 +21,14 @@ import {
   ShieldCheck,
   StickyNote,
   TextQuote,
+  X,
 } from "lucide-react"
 
+import { useSelectionActionDock } from "@/components/message/selection-action-dock-context"
 import { Button } from "@/components/ui/button"
+import { useMobileUi } from "@/contexts/mobile-ui-context"
+import { useIsCoarsePointer } from "@/hooks/use-is-coarse-pointer"
+import { CHAT_DOCK_PX } from "@/lib/chat-content-width"
 import {
   captureQuoteSelectionAnchor,
   type QuoteSelectionAnchor,
@@ -31,6 +40,12 @@ import { cn, copyTextToClipboard } from "@/lib/utils"
 const GAP = 8
 /** Minimum distance the bubble keeps from the container's left/right edges. */
 const EDGE = 8
+/** Vertical margin from the transcript bottom when touch mode falls back to
+ *  docking inside the transcript container (no composer dock slot available). */
+const DOCK_EDGE = 12
+/** Fallback delay to release `pressedInsideRef` after pointer/touch release if
+ *  no `click` follows (e.g. a finger press inside the toolbar that slid off). */
+const PRESS_INSIDE_RELEASE_MS = 120
 /** No room for the bubble above the selection within this many px of the
  *  container top — it flips underneath instead. */
 const FLIP_BELOW_WITHIN = 40
@@ -124,6 +139,42 @@ function elementOf(node: Node | null | undefined): Element | null {
   return node instanceof Element ? node : node.parentElement
 }
 
+/**
+ * Bounding rect of `range`, falling back to the union of its non-empty client
+ * rects when WebKit returns an all-zero bounding rect for a valid multi-node
+ * or element-boundary range.
+ */
+function selectionRectOf(range: Range): DOMRect {
+  const rect = range.getBoundingClientRect()
+  if (rect.width > 0 || rect.height > 0) return rect
+  if (typeof range.getClientRects !== "function") return rect
+  const rects = Array.from(range.getClientRects()).filter(
+    (r) => r.width > 0 || r.height > 0
+  )
+  if (rects.length === 0) return rect
+  let left = Infinity
+  let top = Infinity
+  let right = -Infinity
+  let bottom = -Infinity
+  for (const r of rects) {
+    if (r.left < left) left = r.left
+    if (r.top < top) top = r.top
+    if (r.right > right) right = r.right
+    if (r.bottom > bottom) bottom = r.bottom
+  }
+  return {
+    left,
+    top,
+    right,
+    bottom,
+    width: right - left,
+    height: bottom - top,
+    x: left,
+    y: top,
+    toJSON: () => ({}),
+  } as DOMRect
+}
+
 interface SelectionActionBubbleProps {
   /**
    * The element whose text selections arm the bubble. It also owns positioning:
@@ -205,6 +256,13 @@ export function SelectionActionBubble({
 }: SelectionActionBubbleProps) {
   const t = useTranslations("Folder.chat.messageList")
   const tCheck = useTranslations("MessageCheck")
+  const mobileUi = useMobileUi()
+  const isCoarsePointer = useIsCoarsePointer()
+  const selectionDock = useSelectionActionDock()
+  const [lastPointerTouch, setLastPointerTouch] = useState(false)
+  const lastPointerTouchRef = useRef(false)
+  const useDockedBar = mobileUi || isCoarsePointer || lastPointerTouch
+  const useDockedBarRef = useRef(useDockedBar)
   const [state, setState] = useState<SelectionState>(NO_SELECTION)
   const stateRef = useRef<SelectionState>(NO_SELECTION)
   const bubbleRef = useRef<HTMLDivElement | null>(null)
@@ -223,15 +281,38 @@ export function SelectionActionBubble({
   // and the frame loop read.
   const [asking, setAsking] = useState(false)
   const askingRef = useRef(false)
-  // A pointer is down somewhere: the user is (probably) dragging out a
-  // selection, so hold the bubble back until they let go.
+  // A mouse/pen pointer is down somewhere: the user is (probably) dragging out
+  // a selection, so hold the bubble back until they let go. Never armed for
+  // touch, where dragging scrolls and iOS UIKit frequently swallows pointerup /
+  // pointercancel when taking over a long-press or handle drag.
   const draggingRef = useRef(false)
   // A press has landed on the bubble and its `click` hasn't been dispatched yet.
   // On touch there is no `mousedown` to preventDefault, so the tap CLEARS the
   // selection — and tearing the bubble down on that `selectionchange` would
-  // unmount the button before its click ever lands. Frozen until the next press
+  // unmount the button before its click ever lands. Frozen until `click`,
+  // `pointercancel`, a short post-release recovery timeout, or the next press
   // outside the bubble.
   const pressedInsideRef = useRef(false)
+  const pressReleaseTimerRef = useRef<number | null>(null)
+
+  const setTouchMode = useCallback((touch: boolean) => {
+    if (touch) useDockedBarRef.current = true
+    if (lastPointerTouchRef.current === touch) return
+    lastPointerTouchRef.current = touch
+    setLastPointerTouch(touch)
+  }, [])
+
+  const clearPressReleaseTimer = useCallback(() => {
+    if (pressReleaseTimerRef.current !== null) {
+      window.clearTimeout(pressReleaseTimerRef.current)
+      pressReleaseTimerRef.current = null
+    }
+  }, [])
+
+  const releasePressInside = useCallback(() => {
+    clearPressReleaseTimer()
+    pressedInsideRef.current = false
+  }, [clearPressReleaseTimer])
 
   const apply = useCallback((next: SelectionState) => {
     if (sameState(stateRef.current, next)) return
@@ -267,7 +348,7 @@ export function SelectionActionBubble({
     const checkable = checkFromRef.current !== null
     quoteAnchorRef.current = captureQuoteSelectionAnchor(range, container)
 
-    const rect = range.getBoundingClientRect()
+    const rect = selectionRectOf(range)
     const box = container.getBoundingClientRect()
     if (rect.width === 0 && rect.height === 0)
       return { kind: "offscreen", text }
@@ -276,6 +357,13 @@ export function SelectionActionBubble({
       rect.top > box.bottom - OUT_OF_VIEW_SLACK
     ) {
       return { kind: "offscreen", text }
+    }
+
+    // Touch / mobile renders a docked bottom bar instead of chasing the
+    // selection rect (where iOS / Android draw their OS-level Edit Menu), so
+    // constant coordinates avoid unnecessary re-renders on scroll.
+    if (useDockedBarRef.current) {
+      return { kind: "visible", text, x: 0, y: 0, below: false, checkable }
     }
 
     // Clamp the toolbar's BOX inside the container, not just its anchor point:
@@ -312,15 +400,71 @@ export function SelectionActionBubble({
     return { kind: "visible", text, x, y, below, checkable }
   }, [containerRef])
 
+  useLayoutEffect(() => {
+    useDockedBarRef.current = useDockedBar
+    if (stateRef.current.kind !== "none" && !askingRef.current) {
+      apply(measure())
+    }
+  }, [apply, measure, useDockedBar])
+
   useEffect(() => {
     const insideBubble = (target: EventTarget | null) =>
       target instanceof Node && bubbleRef.current?.contains(target) === true
 
+    let pendingMeasureTimer: number | null = null
+    let pendingMeasureFollowUp = false
+    let pendingMeasureRaf = 0
+
+    const schedulePressInsideRelease = () => {
+      clearPressReleaseTimer()
+      pressReleaseTimerRef.current = window.setTimeout(() => {
+        pressReleaseTimerRef.current = null
+        if (!pressedInsideRef.current) return
+        pressedInsideRef.current = false
+        if (!draggingRef.current && !askingRef.current) {
+          apply(measure())
+        }
+      }, PRESS_INSIDE_RELEASE_MS)
+    }
+
+    const scheduleMeasure = (withTouchFollowUp: boolean) => {
+      if (withTouchFollowUp) pendingMeasureFollowUp = true
+      if (pendingMeasureTimer !== null) return
+      const run = () => {
+        if (
+          draggingRef.current ||
+          pressedInsideRef.current ||
+          askingRef.current
+        ) {
+          return undefined
+        }
+        const next = measure()
+        apply(next)
+        return next
+      }
+      // The browser finalises the selection after dispatching pointerup /
+      // touchend (a double/triple tap or click in particular), so read it on
+      // the next task. On iOS WKWebView, long-press / double-tap selection
+      // ranges can finish settling one frame later without another event.
+      pendingMeasureTimer = window.setTimeout(() => {
+        pendingMeasureTimer = null
+        const followUp = pendingMeasureFollowUp
+        pendingMeasureFollowUp = false
+        const next = run()
+        if (followUp && next?.kind !== "visible" && pendingMeasureRaf === 0) {
+          pendingMeasureRaf = requestAnimationFrame(() => {
+            pendingMeasureRaf = 0
+            run()
+          })
+        }
+      }, 0)
+    }
+
     const handleSelectionChange = () => {
-      // Mid-drag the selection is still growing and the bubble would chase the
-      // cursor; `pointerup` takes the final reading. While the ask composer is
-      // open the toolbar is frozen — and the very act of focusing its input
-      // fires this with an empty selection.
+      // Mid-drag (mouse/pen) the selection is still growing and the bubble
+      // would chase the cursor; `pointerup` takes the final reading. While the
+      // ask composer is open the toolbar is frozen — and the very act of
+      // focusing its input fires this with an empty selection.
       if (
         draggingRef.current ||
         pressedInsideRef.current ||
@@ -331,19 +475,24 @@ export function SelectionActionBubble({
       apply(measure())
     }
     const handlePointerDown = (event: PointerEvent) => {
-      // Pressing our own buttons must not tear the bubble down before `click`.
+      // Pressing our own buttons must not tear the bubble down (or flip
+      // between floating and composer-docked portals) before `click` lands.
       // Only the PRIMARY button is armed: a right-click inside the bubble is
       // followed by `contextmenu`, never by `click`, so arming there would
       // freeze the bubble with nothing left to release it. `button` is read
       // with the DOM's own default (0 = primary) because jsdom has no
       // `PointerEvent` and synthesizes these without the property.
       if (insideBubble(event.target)) {
-        if ((event.button ?? 0) === 0) pressedInsideRef.current = true
+        if ((event.button ?? 0) === 0) {
+          clearPressReleaseTimer()
+          pressedInsideRef.current = true
+        }
         return
       }
       // The composer's own overlays — its `@` panel, the mode menu, a tooltip —
       // are portalled to `<body>`, outside the bubble: a press in one of them
-      // is still the user working in the composer, never a dismissal.
+      // is still the user working in the composer, never a dismissal or mode
+      // flip.
       if (
         askingRef.current &&
         event.target instanceof Node &&
@@ -351,7 +500,24 @@ export function SelectionActionBubble({
       ) {
         return
       }
-      pressedInsideRef.current = false
+      const isTouch = event.pointerType === "touch"
+      if (isTouch) setTouchMode(true)
+      else if (event.pointerType === "mouse") setTouchMode(false)
+      releasePressInside()
+      if (isTouch) {
+        // On touch, dragging scrolls rather than rubber-band selecting text,
+        // and iOS UIKit frequently swallows `pointerup`/`pointercancel` when
+        // claiming a long-press or selection handle drag. Leaving `draggingRef`
+        // armed would drop every subsequent `selectionchange` until the user
+        // tapped the screen again. Let `selectionchange` / `touchend` drive
+        // visibility instead, while still dismissing an open ask composer.
+        draggingRef.current = false
+        if (askingRef.current) {
+          closeAsk()
+          apply(NO_SELECTION)
+        }
+        return
+      }
       draggingRef.current = true
       // A press anywhere else in the page is the dismissal gesture for the ask
       // composer too — it abandons the question, same as pressing Escape.
@@ -360,27 +526,60 @@ export function SelectionActionBubble({
     }
     const handlePointerUp = (event: PointerEvent) => {
       draggingRef.current = false
-      if (insideBubble(event.target)) return
-      // The browser finalises the selection after dispatching pointerup (a
-      // double/triple click in particular), so read it on the next task.
-      window.setTimeout(() => {
-        if (draggingRef.current || askingRef.current) return
-        apply(measure())
-      }, 0)
+      if (insideBubble(event.target) || pressedInsideRef.current) {
+        // If a touch pressed a button and slid off before lifting, no `click`
+        // follows — recover the guard after a brief window instead of leaving
+        // `selectionchange` muted until the next tap outside.
+        if (pressedInsideRef.current) schedulePressInsideRelease()
+        return
+      }
+      scheduleMeasure(event.pointerType === "touch")
     }
     // A cancelled press (scroll takeover, palm rejection) is never followed by a
     // `click`, so the guard below would stay armed forever and strand the
     // bubble. Release it here — this is the cancel path's whole job.
     const handlePointerCancel = (event: PointerEvent) => {
-      pressedInsideRef.current = false
-      handlePointerUp(event)
+      releasePressInside()
+      draggingRef.current = false
+      if (insideBubble(event.target)) return
+      scheduleMeasure(event.pointerType === "touch")
+    }
+    const handleTouchStart = (event: TouchEvent) => {
+      if (insideBubble(event.target)) return
+      if (
+        askingRef.current &&
+        event.target instanceof Node &&
+        bodyChildOf(event.target) !== bodyChildOf(containerRef.current)
+      ) {
+        return
+      }
+      setTouchMode(true)
+      draggingRef.current = false
+    }
+    const handleTouchEnd = (event: TouchEvent) => {
+      draggingRef.current = false
+      if (insideBubble(event.target) || pressedInsideRef.current) {
+        if (pressedInsideRef.current) schedulePressInsideRelease()
+        return
+      }
+      scheduleMeasure(true)
     }
     // The press-inside freeze ends the moment its `click` is dispatched — that
     // is the whole window it exists to bridge. Leaving it armed would strand the
     // bubble: the position tracker below honours the same flag, so after a copy
     // it would stop following the text it points at.
     const handleClick = () => {
-      pressedInsideRef.current = false
+      releasePressInside()
+    }
+    const handleWindowBlur = () => {
+      draggingRef.current = false
+      releasePressInside()
+    }
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        draggingRef.current = false
+        releasePressInside()
+      }
     }
 
     // Capture phase throughout: a handler deeper in the tree may stop
@@ -390,15 +589,45 @@ export function SelectionActionBubble({
     document.addEventListener("pointerdown", handlePointerDown, true)
     document.addEventListener("pointerup", handlePointerUp, true)
     document.addEventListener("pointercancel", handlePointerCancel, true)
+    document.addEventListener("touchstart", handleTouchStart, {
+      capture: true,
+      passive: true,
+    })
+    document.addEventListener("touchend", handleTouchEnd, {
+      capture: true,
+      passive: true,
+    })
+    document.addEventListener("touchcancel", handleTouchEnd, {
+      capture: true,
+      passive: true,
+    })
     document.addEventListener("click", handleClick, true)
+    window.addEventListener("blur", handleWindowBlur)
+    document.addEventListener("visibilitychange", handleVisibilityChange)
     return () => {
+      if (pendingMeasureTimer !== null) window.clearTimeout(pendingMeasureTimer)
+      if (pendingMeasureRaf !== 0) cancelAnimationFrame(pendingMeasureRaf)
+      clearPressReleaseTimer()
       document.removeEventListener("selectionchange", handleSelectionChange)
       document.removeEventListener("pointerdown", handlePointerDown, true)
       document.removeEventListener("pointerup", handlePointerUp, true)
       document.removeEventListener("pointercancel", handlePointerCancel, true)
+      document.removeEventListener("touchstart", handleTouchStart, true)
+      document.removeEventListener("touchend", handleTouchEnd, true)
+      document.removeEventListener("touchcancel", handleTouchEnd, true)
       document.removeEventListener("click", handleClick, true)
+      window.removeEventListener("blur", handleWindowBlur)
+      document.removeEventListener("visibilitychange", handleVisibilityChange)
     }
-  }, [apply, closeAsk, containerRef, measure])
+  }, [
+    apply,
+    clearPressReleaseTimer,
+    closeAsk,
+    containerRef,
+    measure,
+    releasePressInside,
+    setTouchMode,
+  ])
 
   // Keep the bubble glued to the selection while anything moves it: thread
   // scrolling, the window resizing, a sidebar animating, font loading, or new
@@ -557,11 +786,11 @@ export function SelectionActionBubble({
    * back otherwise.
    */
   const dismiss = useCallback(() => {
-    pressedInsideRef.current = false
+    releasePressInside()
     closeAsk()
     window.getSelection()?.removeAllRanges()
     apply(NO_SELECTION)
-  }, [apply, closeAsk])
+  }, [apply, closeAsk, releasePressInside])
 
   const handleCopy = useCallback(() => {
     const current = stateRef.current
@@ -614,10 +843,10 @@ export function SelectionActionBubble({
    */
   const handleAskOpen = useCallback(() => {
     if (stateRef.current.kind !== "visible" || !renderAskComposer) return
-    pressedInsideRef.current = false
+    releasePressInside()
     askingRef.current = true
     setAsking(true)
-  }, [renderAskComposer])
+  }, [releasePressInside, renderAskComposer])
 
   // Re-clamp for the composer's (much larger) box. This is the last
   // measurement the toolbar takes before it freezes, so getting it wrong here
@@ -631,12 +860,217 @@ export function SelectionActionBubble({
   // opened the composer has already dropped the selection — applying that would
   // unmount the composer the user is about to type into.
   useLayoutEffect(() => {
-    if (!asking) return
+    if (!asking || useDockedBarRef.current) return
     const next = measure()
     if (next.kind === "visible") apply(next)
   }, [apply, asking, measure])
 
   if (state.kind !== "visible") return null
+
+  const touchButtonClass = useDockedBar
+    ? "h-8 gap-1.5 px-2.5 text-xs [&_svg:not([class*='size-'])]:size-3.5"
+    : undefined
+
+  const actionButtons = (
+    <>
+      <Button
+        type="button"
+        variant="ghost"
+        size={useDockedBar ? "sm" : "xs"}
+        className={touchButtonClass}
+        onClick={handleCopy}
+        aria-label={t("selectionCopy")}
+      >
+        <CopyIcon />
+        {t("selectionCopy")}
+      </Button>
+      {onQuote && (
+        <Button
+          type="button"
+          variant="ghost"
+          size={useDockedBar ? "sm" : "xs"}
+          className={touchButtonClass}
+          onClick={handleQuote}
+          aria-label={t("selectionQuote")}
+        >
+          <TextQuote />
+          {t("selectionQuote")}
+        </Button>
+      )}
+      {onSaveAsNote && (
+        <Button
+          type="button"
+          variant="ghost"
+          size={useDockedBar ? "sm" : "xs"}
+          className={touchButtonClass}
+          onClick={handleSaveAsNote}
+          aria-label={t("selectionSaveAsNote")}
+        >
+          <StickyNote />
+          {t("selectionSaveAsNote")}
+        </Button>
+      )}
+      {renderAskComposer && (
+        <Button
+          type="button"
+          variant="ghost"
+          size={useDockedBar ? "sm" : "xs"}
+          className={touchButtonClass}
+          onClick={handleAskOpen}
+          aria-label={t("selectionAsk")}
+        >
+          <MessageCircleQuestionMark />
+          {t("selectionAsk")}
+        </Button>
+      )}
+      {onCheck && state.checkable && (
+        <Button
+          type="button"
+          variant="ghost"
+          size={useDockedBar ? "sm" : "xs"}
+          className={touchButtonClass}
+          onClick={handleCheck}
+          aria-label={tCheck("selection")}
+          data-check-selection
+        >
+          <ShieldCheck />
+          {tCheck("selection")}
+        </Button>
+      )}
+    </>
+  )
+
+  const sharedEventHandlers = {
+    // Keep the selection (and the page's focus) intact while a button is
+    // pressed. Without this the press collapses the selection, the resulting
+    // `selectionchange` tears the toolbar down, and the button unmounts before
+    // its `click` is ever dispatched — the action would simply never run.
+    //
+    // The ask composer is the exception: it NEEDS the default (focus, caret
+    // placement, drag-selecting what you typed), and by then the toolbar is
+    // frozen and no longer cares about the page selection.
+    onMouseDown: (event: ReactMouseEvent<HTMLDivElement>) => {
+      if (asking) return
+      event.preventDefault()
+    },
+    // Escape abandons the question — unless something inside the composer
+    // (its `@` or `/` panel) already took it for itself. Swallowed either
+    // way while asking: the conversation pane and any surrounding overlay
+    // treat Escape as their own dismissal.
+    onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (!asking || event.key !== "Escape") return
+      event.stopPropagation()
+      if (event.defaultPrevented || event.nativeEvent.isComposing) return
+      event.preventDefault()
+      dismiss()
+    },
+    // Touch/pen presses arm the conversation panel's long-press context menu.
+    // Stop them here so a slow tap on a bubble button doesn't pop that menu.
+    onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.pointerType !== "mouse") event.stopPropagation()
+    },
+    onContextMenu: (event: ReactMouseEvent<HTMLDivElement>) =>
+      event.stopPropagation(),
+  }
+
+  // Option C on touch / mobile: temporarily take over the composer dock so
+  // the action bar never collides with the iOS / Android native Edit Menu,
+  // never covers transcript text or selection handles, and stays fixed in the
+  // thumb zone. Portals into the shell's own in-tree slot (not `document.body`)
+  // so hidden keep-alive tabs still hide it automatically.
+  if (useDockedBar && !asking && selectionDock) {
+    return createPortal(
+      <div
+        ref={bubbleRef}
+        role="toolbar"
+        aria-label={t("selectionActions")}
+        data-selection-docked="composer"
+        className={cn(
+          "pointer-events-auto flex h-full w-full items-center bg-background/95 backdrop-blur-sm select-none",
+          CHAT_DOCK_PX,
+          "pb-1"
+        )}
+        onClick={(event) => event.stopPropagation()}
+        {...sharedEventHandlers}
+      >
+        <div className="flex w-full items-center gap-1 rounded-2xl border border-border bg-popover p-1.5 shadow-md">
+          <div className="flex min-w-0 flex-1 items-center justify-around gap-0.5 overflow-x-auto">
+            {actionButtons}
+          </div>
+          <div aria-hidden="true" className="h-4 w-px shrink-0 bg-border/60" />
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={dismiss}
+            aria-label={t("selectionAskClose")}
+            title={t("selectionAskClose")}
+            className="shrink-0 text-muted-foreground"
+          >
+            <X className="size-4" />
+          </Button>
+        </div>
+      </div>,
+      selectionDock
+    )
+  }
+
+  // Touch / mobile fallback (read-only transcript / `hideInput` without a
+  // composer dock) or mobile ask-composer dialog: anchored at the bottom
+  // centre of the transcript container, away from the native selection menu
+  // and safe above the soft keyboard.
+  if (useDockedBar) {
+    return (
+      <div
+        ref={bubbleRef}
+        role={asking ? "dialog" : "toolbar"}
+        aria-label={asking ? t("selectionAsk") : t("selectionActions")}
+        data-selection-docked="container"
+        className={cn(
+          "absolute z-30 max-w-[calc(100%-1rem)] border border-border bg-popover shadow-lg",
+          asking
+            ? "max-h-[calc(100%-1rem)] overflow-y-auto rounded-2xl p-1.5"
+            : "flex items-center gap-1 rounded-2xl p-1.5 select-none"
+        )}
+        style={{
+          left: "50%",
+          bottom: asking ? EDGE : DOCK_EDGE,
+          transform: "translateX(-50%)",
+          width: asking ? `${ASK_WIDTH_REM}rem` : undefined,
+        }}
+        {...sharedEventHandlers}
+      >
+        {asking && renderAskComposer ? (
+          <AskComposerSlot
+            renderAskComposer={renderAskComposer}
+            selection={state.text}
+            onClose={dismiss}
+          />
+        ) : (
+          <>
+            <div className="flex min-w-0 items-center gap-0.5 overflow-x-auto">
+              {actionButtons}
+            </div>
+            <div
+              aria-hidden="true"
+              className="h-4 w-px shrink-0 bg-border/60"
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              onClick={dismiss}
+              aria-label={t("selectionAskClose")}
+              title={t("selectionAskClose")}
+              className="shrink-0 text-muted-foreground"
+            >
+              <X className="size-4" />
+            </Button>
+          </>
+        )}
+      </div>
+    )
+  }
 
   return (
     <div
@@ -659,35 +1093,7 @@ export function SelectionActionBubble({
         transform: `translate(-50%, ${state.below ? "0" : "-100%"})`,
         width: asking ? `${ASK_WIDTH_REM}rem` : undefined,
       }}
-      // Keep the selection (and the page's focus) intact while a button is
-      // pressed. Without this the press collapses the selection, the resulting
-      // `selectionchange` tears the toolbar down, and the button unmounts before
-      // its `click` is ever dispatched — the action would simply never run.
-      //
-      // The ask composer is the exception: it NEEDS the default (focus, caret
-      // placement, drag-selecting what you typed), and by then the toolbar is
-      // frozen and no longer cares about the page selection.
-      onMouseDown={(event) => {
-        if (asking) return
-        event.preventDefault()
-      }}
-      // Escape abandons the question — unless something inside the composer
-      // (its `@` or `/` panel) already took it for itself. Swallowed either
-      // way while asking: the conversation pane and any surrounding overlay
-      // treat Escape as their own dismissal.
-      onKeyDown={(event) => {
-        if (!asking || event.key !== "Escape") return
-        event.stopPropagation()
-        if (event.defaultPrevented || event.nativeEvent.isComposing) return
-        event.preventDefault()
-        dismiss()
-      }}
-      // Touch/pen presses arm the conversation panel's long-press context menu.
-      // Stop them here so a slow tap on a bubble button doesn't pop that menu.
-      onPointerDown={(event) => {
-        if (event.pointerType !== "mouse") event.stopPropagation()
-      }}
-      onContextMenu={(event) => event.stopPropagation()}
+      {...sharedEventHandlers}
     >
       {asking && renderAskComposer ? (
         <AskComposerSlot
@@ -696,67 +1102,7 @@ export function SelectionActionBubble({
           onClose={dismiss}
         />
       ) : (
-        <>
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={handleCopy}
-            aria-label={t("selectionCopy")}
-          >
-            <CopyIcon />
-            {t("selectionCopy")}
-          </Button>
-          {onQuote && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={handleQuote}
-              aria-label={t("selectionQuote")}
-            >
-              <TextQuote />
-              {t("selectionQuote")}
-            </Button>
-          )}
-          {onSaveAsNote && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={handleSaveAsNote}
-              aria-label={t("selectionSaveAsNote")}
-            >
-              <StickyNote />
-              {t("selectionSaveAsNote")}
-            </Button>
-          )}
-          {renderAskComposer && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={handleAskOpen}
-              aria-label={t("selectionAsk")}
-            >
-              <MessageCircleQuestionMark />
-              {t("selectionAsk")}
-            </Button>
-          )}
-          {onCheck && state.checkable && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={handleCheck}
-              aria-label={tCheck("selection")}
-              data-check-selection
-            >
-              <ShieldCheck />
-              {tCheck("selection")}
-            </Button>
-          )}
-        </>
+        actionButtons
       )}
     </div>
   )

@@ -22,6 +22,8 @@ vi.mock("sonner", () => ({
 }))
 
 import { SelectionActionBubble } from "./selection-action-bubble"
+import { SelectionActionDockProvider } from "./selection-action-dock-context"
+import { MobileUiProvider } from "@/contexts/mobile-ui-context"
 import enMessages from "@/i18n/messages/en.json"
 
 // The container's box. jsdom does no layout, so every rect the component reads
@@ -1123,5 +1125,282 @@ describe("checking a selected sentence (10.3)", () => {
         exact: "this fork",
       })
     )
+  })
+})
+
+describe("mobile & touch docked selection bar and iOS selection recovery", () => {
+  function fireTouchPointer(
+    type: "pointerdown" | "pointerup" | "pointercancel",
+    target: Element,
+    pointerType: "touch" | "mouse" = "touch"
+  ) {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(event, "pointerType", { value: pointerType })
+    act(() => {
+      target.dispatchEvent(event)
+    })
+  }
+
+  function MobileDockHarness({
+    mobile = true,
+    withComposerDock = true,
+    onQuote,
+    onAsk,
+  }: {
+    mobile?: boolean
+    withComposerDock?: boolean
+    onQuote?: (text: string) => void
+    onAsk?: (selection: string, question: string) => void
+  }) {
+    const boxRef = useRef<HTMLDivElement>(null)
+    const [dockEl, setDockEl] = useState<HTMLDivElement | null>(null)
+    const renderAskComposer = onAsk
+      ? (selection: string, close: () => void) => (
+          <StubAskComposer selection={selection} close={close} onAsk={onAsk} />
+        )
+      : undefined
+    const content = (
+      <SelectionActionDockProvider value={withComposerDock ? dockEl : null}>
+        <div ref={boxRef} data-testid="box">
+          <p data-testid="para">hello mobile selection</p>
+          <SelectionActionBubble
+            containerRef={boxRef}
+            onQuote={onQuote}
+            renderAskComposer={renderAskComposer}
+          />
+        </div>
+        {withComposerDock && (
+          <div data-testid="composer-host">
+            <div data-testid="composer-input">composer</div>
+            <div ref={setDockEl} data-testid="composer-dock-slot" />
+          </div>
+        )}
+      </SelectionActionDockProvider>
+    )
+    return (
+      <NextIntlClientProvider locale="en" messages={enMessages}>
+        {mobile ? <MobileUiProvider>{content}</MobileUiProvider> : content}
+      </NextIntlClientProvider>
+    )
+  }
+
+  it("portals into the composer dock overlay on mobile and dismisses cleanly via Close", () => {
+    const onQuote = vi.fn()
+    render(<MobileDockHarness onQuote={onQuote} />)
+    mockSelection(screen.getByTestId("para"), "hello mobile")
+    selectionChanged()
+
+    const toolbar = screen.getByRole("toolbar")
+    expect(toolbar).toHaveAttribute("data-selection-docked", "composer")
+    expect(screen.getByTestId("composer-dock-slot")).toContainElement(toolbar)
+    expect(screen.getByTestId("box")).not.toContainElement(toolbar)
+
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Close" }))
+    })
+    expect(removeAllRanges).toHaveBeenCalled()
+    expect(screen.queryByRole("toolbar")).toBeNull()
+  })
+
+  it("falls back to bottom-docking inside the transcript container when no composer dock exists", () => {
+    render(<MobileDockHarness withComposerDock={false} onQuote={vi.fn()} />)
+    mockSelection(screen.getByTestId("para"), "hello mobile")
+    selectionChanged()
+
+    const toolbar = screen.getByRole("toolbar")
+    expect(toolbar).toHaveAttribute("data-selection-docked", "container")
+    expect(screen.getByTestId("box")).toContainElement(toolbar)
+    expect(toolbar.style.bottom).toBe("12px")
+    expect(toolbar.style.left).toBe("50%")
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy()
+  })
+
+  it("opens the Ask composer docked inside the transcript container rather than inside the composer slot", () => {
+    const onAsk = vi.fn()
+    render(<MobileDockHarness onAsk={onAsk} />)
+    mockSelection(screen.getByTestId("para"), "hello mobile")
+    selectionChanged()
+
+    const askButton = screen.getByRole("button", { name: "Ask" })
+    fireTouchPointer("pointerdown", askButton, "touch")
+    // Touch tap clears selection before click lands.
+    mockSelection(null, "")
+    selectionChanged()
+    act(() => {
+      fireTouchPointer("pointerup", askButton, "touch")
+      fireEvent.click(askButton)
+    })
+
+    const dialog = screen.getByRole("dialog", { name: "Ask" })
+    expect(dialog).toHaveAttribute("data-selection-docked", "container")
+    expect(screen.getByTestId("box")).toContainElement(dialog)
+    expect(screen.getByTestId("composer-dock-slot")).not.toContainElement(
+      dialog
+    )
+    expect(dialog.style.bottom).toBe("8px")
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Question" }), {
+      target: { value: "explain?" },
+    })
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Send question" }))
+    })
+    expect(onAsk).toHaveBeenCalledWith("hello mobile", "explain?")
+  })
+
+  it("shows immediately on iOS long-press selection even when WKWebView swallows pointerup and pointercancel", () => {
+    render(<MobileDockHarness onQuote={vi.fn()} />)
+    const para = screen.getByTestId("para")
+
+    // Long-press starts with touch pointerdown; iOS UIKit then claims the
+    // gesture for native text selection and omits pointerup/pointercancel.
+    fireTouchPointer("pointerdown", para, "touch")
+    mockSelection(para, "hello mobile")
+    selectionChanged()
+
+    const toolbar = screen.getByRole("toolbar")
+    expect(toolbar).toHaveAttribute("data-selection-docked", "composer")
+
+    // Grabbing a native selection handle can dispatch another touch pointerdown
+    // without pointerup; the bar must stay up and track the updated selection.
+    fireTouchPointer("pointerdown", para, "touch")
+    mockSelection(para, "hello mobile selection")
+    selectionChanged()
+
+    const quote = screen.getByRole("button", { name: "Quote" })
+    expect(quote).toBeTruthy()
+  })
+
+  it("recovers if a touch press starts inside the toolbar and lifts without a click", () => {
+    vi.useFakeTimers()
+    try {
+      render(<MobileDockHarness onQuote={vi.fn()} />)
+      const para = screen.getByTestId("para")
+      mockSelection(para, "hello")
+      selectionChanged()
+
+      const quote = screen.getByRole("button", { name: "Quote" })
+      fireTouchPointer("pointerdown", quote, "touch")
+      // Finger slides off and lifts without dispatching `click`.
+      fireTouchPointer("pointerup", para, "touch")
+
+      act(() => {
+        vi.advanceTimersByTime(150)
+      })
+
+      mockSelection(para, "")
+      selectionChanged()
+      expect(screen.queryByRole("toolbar")).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("falls back to getClientRects when WebKit reports an all-zero bounding rect", () => {
+    render(<MobileDockHarness onQuote={vi.fn()} />)
+    const para = screen.getByTestId("para")
+    const zeroRect = {
+      top: 0,
+      bottom: 0,
+      left: 0,
+      right: 0,
+      width: 0,
+      height: 0,
+      x: 0,
+      y: 0,
+    } as DOMRect
+    const range = {
+      commonAncestorContainer: para,
+      getBoundingClientRect: () => zeroRect,
+      getClientRects: () => [SELECTION_RECT],
+      cloneRange: () => range,
+    }
+    const selection = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => range,
+      toString: () => "hello",
+      removeAllRanges,
+    } as unknown as Selection
+    vi.spyOn(window, "getSelection").mockReturnValue(selection)
+
+    selectionChanged()
+    expect(screen.getByRole("toolbar")).toBeTruthy()
+  })
+
+  it("switches to docked bar on touch input and back to floating bubble on mouse input", () => {
+    render(<MobileDockHarness mobile={false} onQuote={vi.fn()} />)
+    const para = screen.getByTestId("para")
+
+    // Touch input switches to composer-docked mode.
+    fireTouchPointer("pointerdown", para, "touch")
+    mockSelection(para, "hello")
+    selectionChanged()
+    expect(screen.getByRole("toolbar")).toHaveAttribute(
+      "data-selection-docked",
+      "composer"
+    )
+
+    // Subsequent mouse drag-select returns to desktop floating bubble.
+    vi.useFakeTimers()
+    try {
+      fireTouchPointer("pointerdown", para, "mouse")
+      mockSelection(para, "hello")
+      fireTouchPointer("pointerup", para, "mouse")
+      act(() => {
+        vi.runAllTimers()
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+    const toolbar = screen.getByRole("toolbar")
+    expect(toolbar).not.toHaveAttribute("data-selection-docked")
+    expect(toolbar.style.top).toBe("92px")
+  })
+
+  it("preserves toolbar mode across hybrid mouse-select/touch-tap and touch-select/mouse-click presses", () => {
+    const onQuote = vi.fn()
+    render(<MobileDockHarness mobile={false} onQuote={onQuote} />)
+    const para = screen.getByTestId("para")
+
+    // 1) Select with mouse (floating toolbar), then tap Quote with touch:
+    //    must NOT remount into the composer dock before click lands.
+    mockSelection(para, "mouse picked")
+    selectionChanged()
+    const floatingToolbar = screen.getByRole("toolbar")
+    expect(floatingToolbar).not.toHaveAttribute("data-selection-docked")
+    const floatingQuote = screen.getByRole("button", { name: "Quote" })
+
+    act(() => {
+      floatingQuote.dispatchEvent(new Event("touchstart", { bubbles: true }))
+    })
+    fireTouchPointer("pointerdown", floatingQuote, "touch")
+    expect(screen.getByRole("toolbar")).toBe(floatingToolbar)
+    expect(floatingQuote.isConnected).toBe(true)
+
+    fireTouchPointer("pointerup", floatingQuote, "touch")
+    act(() => {
+      fireEvent.click(floatingQuote)
+    })
+    expect(onQuote).toHaveBeenLastCalledWith("mouse picked")
+
+    // 2) Select with touch (composer-docked toolbar), then click Quote with mouse:
+    //    must NOT switch back to floating bubble before click lands.
+    fireTouchPointer("pointerdown", para, "touch")
+    mockSelection(para, "touch picked")
+    selectionChanged()
+    const dockedToolbar = screen.getByRole("toolbar")
+    expect(dockedToolbar).toHaveAttribute("data-selection-docked", "composer")
+    const dockedQuote = screen.getByRole("button", { name: "Quote" })
+
+    fireTouchPointer("pointerdown", dockedQuote, "mouse")
+    expect(screen.getByRole("toolbar")).toBe(dockedToolbar)
+    expect(dockedQuote.isConnected).toBe(true)
+
+    fireTouchPointer("pointerup", dockedQuote, "mouse")
+    act(() => {
+      fireEvent.click(dockedQuote)
+    })
+    expect(onQuote).toHaveBeenLastCalledWith("touch picked")
   })
 })
