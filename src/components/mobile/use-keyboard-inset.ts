@@ -2,6 +2,8 @@
 
 import { useEffect } from "react"
 
+import { isEditableElement } from "@/lib/blur-focused-element"
+
 /**
  * Keeps `--kb-inset` on the document root at the on-screen keyboard's height,
  * in CSS pixels, so a screen's bottom edge can stay above it
@@ -28,6 +30,7 @@ export function useKeyboardInset(): void {
   useEffect(() => {
     const root = document.documentElement
     let frame = 0
+    let focusOutFrame = 0
     let last = -1
     const write = () => {
       frame = 0
@@ -39,18 +42,35 @@ export function useKeyboardInset(): void {
     const schedule = () => {
       if (frame === 0) frame = requestAnimationFrame(write)
     }
+    const onFocusOut = () => {
+      if (focusOutFrame !== 0) cancelAnimationFrame(focusOutFrame)
+      focusOutFrame = requestAnimationFrame(() => {
+        focusOutFrame = 0
+        if (isEditableElement(document.activeElement)) return
+        // If iOS WebKit panned the root viewport while an input was focused,
+        // snap it back once editing ends so fixed layers and `--kb-inset`
+        // never stay offset.
+        if (window.scrollX !== 0 || window.scrollY !== 0) {
+          window.scrollTo(0, 0)
+        }
+        write()
+      })
+    }
     write()
     const vv = window.visualViewport
     vv?.addEventListener("resize", schedule)
     vv?.addEventListener("scroll", schedule)
     window.addEventListener("resize", schedule)
     window.addEventListener("codeg:shell-keyboard", schedule)
+    document.addEventListener("focusout", onFocusOut)
     return () => {
       if (frame !== 0) cancelAnimationFrame(frame)
+      if (focusOutFrame !== 0) cancelAnimationFrame(focusOutFrame)
       vv?.removeEventListener("resize", schedule)
       vv?.removeEventListener("scroll", schedule)
       window.removeEventListener("resize", schedule)
       window.removeEventListener("codeg:shell-keyboard", schedule)
+      document.removeEventListener("focusout", onFocusOut)
       root.style.removeProperty("--kb-inset")
     }
   }, [])

@@ -25,6 +25,7 @@ import { ChevronDown, ChevronUp } from "lucide-react"
 import { useTranslations } from "next-intl"
 
 import { Button } from "@/components/ui/button"
+import { blurFocusedDescendant } from "@/lib/blur-focused-element"
 import { cn } from "@/lib/utils"
 
 export interface BlockingCardCollapse {
@@ -100,7 +101,12 @@ export function BlockingCardCollapseButton({
       aria-expanded={!collapsed}
       aria-controls={bodyId}
       disabled={locked}
-      onClick={toggle}
+      onClick={() => {
+        if (!collapsed && typeof document !== "undefined") {
+          blurFocusedDescendant(document.getElementById(bodyId))
+        }
+        toggle()
+      }}
     >
       {collapsed ? (
         <ChevronUp className="size-3.5" />

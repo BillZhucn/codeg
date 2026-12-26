@@ -42,7 +42,9 @@ vi.mock("./conversation/mobile-conversation-host", async () => {
         <div
           data-testid="conversation-host"
           data-shown={String(shown && !covered)}
-        />
+        >
+          <input aria-label="mock-conv-input" />
+        </div>
       )
     },
   }
@@ -380,6 +382,24 @@ describe("MobileShell", () => {
     expect(document.documentElement.style.getPropertyValue("--kb-inset")).toBe(
       "0px"
     )
+  })
+
+  it("blurs a focused input before hiding a kept-alive layer", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/mobile?tab=conversations&v=conv&id=42"
+    )
+    renderShell()
+    const input = screen.getByLabelText("mock-conv-input") as HTMLInputElement
+    input.focus()
+    expect(document.activeElement).toBe(input)
+
+    act(() => {
+      window.dispatchEvent(new Event("codeg:native-back", { cancelable: true }))
+    })
+    await waitFor(() => expect(address()).toBe("/mobile?tab=conversations"))
+    expect(document.activeElement).not.toBe(input)
   })
 })
 

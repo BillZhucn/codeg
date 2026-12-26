@@ -16,6 +16,7 @@ import {
   backDismissLayerOpen,
   leftoverBackDismissEntries,
 } from "@/hooks/use-history-back-dismiss"
+import { blurActiveElement } from "@/lib/blur-focused-element"
 import { isConversationDeleted } from "@/stores/app-workspace-store"
 
 import { effectiveTabOf, ownerTabOf, useMobileLayout } from "./mobile-layout"
@@ -61,10 +62,17 @@ function currentDepth(): number {
 }
 
 function subscribe(onChange: () => void): () => void {
-  window.addEventListener("popstate", onChange)
+  const onPopState = () => {
+    // Release any focused input before React hides the kept-alive screen:
+    // hiding a focused field via `display: none` / `visibility: hidden`
+    // orphans iOS WKWebView's native `^ v ✓` form accessory bar.
+    blurActiveElement()
+    onChange()
+  }
+  window.addEventListener("popstate", onPopState)
   window.addEventListener(NAV_EVENT, onChange)
   return () => {
-    window.removeEventListener("popstate", onChange)
+    window.removeEventListener("popstate", onPopState)
     window.removeEventListener(NAV_EVENT, onChange)
   }
 }
@@ -77,6 +85,9 @@ function currentLocation(): MobileLocation {
 }
 
 function go(location: MobileLocation, mode: "push" | "replace") {
+  if (!sameMobileLocation(location, currentLocation())) {
+    blurActiveElement()
+  }
   const href = mobileHref(location)
   if (mode === "push") {
     // A fresh state, not the current one spread: a layer's back-dismiss
@@ -172,6 +183,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
     go({ tab: currentLocation().tab, view }, "replace")
   }, [])
   const back = useCallback(() => {
+    blurActiveElement()
     if (currentDepth() > 0) {
       // Over the entries closed layers left (a drawer closed with its ✕, not
       // with a back): a back onto one shows nothing, so this one tap would
@@ -194,6 +206,7 @@ export function MobileNavigatorProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const onNativeBack = (event: Event) => {
       event.preventDefault()
+      blurActiveElement()
       if (backDismissLayerOpen()) window.history.back()
       else if (currentLocation().view !== null) back()
     }

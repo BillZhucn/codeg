@@ -175,6 +175,45 @@ describe("ConversationShell Remote Control strip", () => {
 })
 
 describe("ConversationShell cards below the transcript", () => {
+  it("clips the transcript slot when squeezed", () => {
+    renderShell({
+      pendingPermission: { request_id: "p1" } as never,
+    })
+    const transcriptHost = screen.getByTestId("transcript").parentElement!
+    expect(transcriptHost).toHaveClass("overflow-hidden")
+  })
+
+  it("wraps pending cards in a scrollable area and omits it when idle", () => {
+    const { container, rerender } = renderShell()
+    expect(container.querySelector("[data-blocking-prompt-scroll]")).toBeNull()
+
+    rerender(
+      <ConversationShell
+        {...({
+          status: null,
+          promptCapabilities: {},
+          claudeApiRetry: null,
+          pendingPermission: { request_id: "p1" },
+          pendingQuestion: null,
+          pendingAskQuestion: null,
+          pendingPlanApproval: null,
+          onFocus: () => {},
+          onSend: () => {},
+          onCancel: () => {},
+          onRespondPermission: () => {},
+          onAnswerQuestion: () => {},
+          onAnswerAskQuestion: () => {},
+          onAnswerPlanApproval: () => {},
+        } as unknown as ShellProps)}
+      >
+        <div data-testid="transcript" />
+      </ConversationShell>
+    )
+    const scroller = container.querySelector("[data-blocking-prompt-scroll]")
+    expect(scroller).toHaveClass("min-h-0", "overflow-y-auto")
+    expect(scroller).toContainElement(screen.getByTestId("permission"))
+  })
+
   it("resolve local images against the conversation's folder", () => {
     // Outside the transcript's own image scope, but the same agent wrote
     // them: a plan or a permission request names images as a reply does.

@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect } from "react"
+import { useEffect, useLayoutEffect, useRef } from "react"
 
 import {
   ExtensionPages,
@@ -8,6 +8,7 @@ import {
 } from "@/components/extensions/extension-page"
 import { OverlayHostHiddenProvider } from "@/components/ui/overlay-host-hidden"
 import { WorkbenchRoutePage } from "@/components/workbench/workbench-content"
+import { blurFocusedDescendant } from "@/lib/blur-focused-element"
 import { cn } from "@/lib/utils"
 import { useExtensionsStore } from "@/stores/extensions-store"
 
@@ -44,10 +45,15 @@ export function MobileExtensionHost({
     (state) => ext === null || state.pageTarget === ext
   )
   const extensionPages = useExtensionPages(shown && onTarget)
+  const ref = useRef<HTMLElement>(null)
+  useLayoutEffect(() => {
+    if (!shown) blurFocusedDescendant(ref.current)
+  }, [shown])
   if (!shown && extensionPages.pages.length === 0) return null
   return (
     // `invisible`, not `hidden`: a kept page keeps its size.
     <section
+      ref={ref}
       className={cn(
         "absolute inset-0 flex flex-col",
         !shown && "invisible",

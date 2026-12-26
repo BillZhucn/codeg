@@ -4,7 +4,9 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type CSSProperties,
   type ReactNode,
@@ -17,6 +19,7 @@ import { useActiveFolder } from "@/contexts/active-folder-context"
 import { usePrimaryAgent } from "@/contexts/personal-agent-context"
 import { useShortcutSettings } from "@/hooks/use-shortcut-settings"
 import { matchShortcutEvent } from "@/lib/keyboard-shortcuts"
+import { blurFocusedDescendant } from "@/lib/blur-focused-element"
 import { DESKTOP_UI_PATH } from "@/lib/mobile-ui"
 import { setMobileSettingsOpener } from "@/lib/mobile-settings-opener"
 import { isDesktop } from "@/lib/platform"
@@ -391,9 +394,15 @@ function Layer({
   className?: string
   children: ReactNode
 }) {
+  const ref = useRef<HTMLElement>(null)
+  useLayoutEffect(() => {
+    if (!shown) blurFocusedDescendant(ref.current)
+  }, [shown])
   return (
     <section
+      ref={ref}
       hidden={!shown}
+      inert={!shown || undefined}
       className={cn("absolute inset-0 flex flex-col", className)}
     >
       <OverlayHostHiddenProvider hidden={!shown}>

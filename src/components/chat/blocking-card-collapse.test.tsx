@@ -396,4 +396,22 @@ describe("PlanApprovalCard expand / collapse", () => {
       screen.getByRole("button", { name: MSG.planApproval.approve })
     ).toBeVisible()
   })
+
+  it("blurs a focused textarea inside the card before hiding its body on collapse", () => {
+    render(
+      withIntl(
+        <PlanApprovalCard approval={approval("a1")} onAnswer={vi.fn()} />
+      )
+    )
+    fireEvent.click(
+      screen.getByRole("button", { name: MSG.planApproval.requestChanges })
+    )
+    const textarea = screen.getByPlaceholderText(
+      MSG.planApproval.feedbackPlaceholder
+    ) as HTMLTextAreaElement
+    textarea.focus()
+    const blurSpy = vi.spyOn(textarea, "blur")
+    fireEvent.click(screen.getByRole("button", { name: COLLAPSE }))
+    expect(blurSpy).toHaveBeenCalled()
+  })
 })

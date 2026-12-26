@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import {
   AlertTriangle,
@@ -57,6 +57,8 @@ import {
   useBlockingCardCollapse,
   useBlockingCardResponse,
 } from "@/components/chat/blocking-card-collapse"
+import { revealElementInNearestScroller } from "@/components/chat/blocking-prompt-scroll-area"
+import { blurFocusedDescendant } from "@/lib/blur-focused-element"
 import { PermissionAnswerRefusedError } from "@/lib/extensions/acp-compat"
 import { cn, copyTextToClipboard } from "@/lib/utils"
 import {
@@ -356,6 +358,9 @@ export function PermissionDialog({
     string | null
   >(null)
   const copyTimerRef = useRef<number>(0)
+  const cardRef = useRef<HTMLDivElement | null>(null)
+  const ruleDrawerRef = useRef<HTMLDivElement | null>(null)
+  const rejectDrawerRef = useRef<HTMLDivElement | null>(null)
   const latestRequestIdRef = useRef<string | null>(
     permission?.request_id ?? null
   )
@@ -425,6 +430,22 @@ export function PermissionDialog({
   const collapse = useBlockingCardCollapse(requestId, {
     locked: sending || savingRule || submittingRejectNote,
   })
+  const effectRuleOpen = Boolean(
+    effectRequestId && effectIsCurrentRule && ruleState.open
+  )
+  const effectRejectOpen = Boolean(
+    effectRequestId &&
+    rejectNoteState.requestId === effectRequestId &&
+    rejectNoteState.open
+  )
+  useLayoutEffect(() => {
+    if (!effectRuleOpen) return
+    revealElementInNearestScroller(ruleDrawerRef.current)
+  }, [effectRuleOpen])
+  useLayoutEffect(() => {
+    if (!effectRejectOpen) return
+    revealElementInNearestScroller(rejectDrawerRef.current)
+  }, [effectRejectOpen])
 
   if (!permission) return null
 
@@ -447,6 +468,7 @@ export function PermissionDialog({
 
   const respond = (optionId: string) => {
     if (sending) return
+    blurFocusedDescendant(cardRef.current)
     const id = permission.request_id
     const result = onRespond(id, optionId)
     if (!isPromiseLike(result)) return
@@ -599,6 +621,7 @@ export function PermissionDialog({
     if (!trimmed || savingRule) return
     if (targetScope === "session" && !connectionId) return
     if (targetScope === "project" && !workspacePath) return
+    blurFocusedDescendant(ruleDrawerRef.current)
     setSavingRule(true)
     try {
       const res =
@@ -651,6 +674,7 @@ export function PermissionDialog({
       headerLabel: t("rejectWithNoteQuoteHeader"),
     })
     if (!message) return
+    blurFocusedDescendant(rejectDrawerRef.current)
     rejectNoteInFlightRef.current = true
     setSubmittingRejectNote(true)
     try {
@@ -738,6 +762,7 @@ export function PermissionDialog({
 
   return (
     <div
+      ref={cardRef}
       role="group"
       aria-label={displayedTitle}
       className="w-full min-w-0 rounded-xl border border-border/70 bg-card/95 p-3 shadow-sm"
@@ -830,7 +855,14 @@ export function PermissionDialog({
           No option is offered on the folded line — a one-line strip is too
           easy to hit by accident. */}
       <div id={collapse.bodyId} hidden={collapse.collapsed}>
-        <div className="mt-3 max-h-[min(42vh,22rem)] space-y-2 overflow-y-auto pr-1">
+        <div
+          className={cn(
+            "mt-3 space-y-2 overflow-y-auto pr-1",
+            ruleDrawerOpen || rejectDrawerOpen
+              ? "max-h-[min(calc((100dvh-var(--kb-inset,0px))*0.26),14rem)]"
+              : "max-h-[min(calc((100dvh-var(--kb-inset,0px))*0.42),22rem)]"
+          )}
+        >
           {networkHost && (
             <div className="flex items-center gap-2 rounded-md border border-border/60 bg-muted/20 p-2 text-xs">
               <GlobeLock className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
@@ -1129,7 +1161,10 @@ export function PermissionDialog({
         </div>
 
         {canSaveAntigravityRule && ruleDrawerOpen && (
-          <div className="mt-3 space-y-2 rounded-lg border border-border/70 bg-muted/30 p-2.5">
+          <div
+            ref={ruleDrawerRef}
+            className="mt-3 space-y-2 rounded-lg border border-border/70 bg-muted/30 p-2.5"
+          >
             {suggestions.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-2xs text-muted-foreground">
@@ -1276,13 +1311,14 @@ export function PermissionDialog({
                   </SelectItem>
                 </SelectContent>
               </Select>
-              <div className="relative min-w-44 flex-1">
+              <div className="relative min-w-44 flex-1 max-sm:basis-full">
                 <Input
                   aria-autocomplete="list"
                   aria-expanded={autocompleteOpen && completions.length > 0}
                   aria-label={t("saveRulePlaceholder")}
-                  className="h-7 w-full font-mono text-xs"
+                  className="h-7 w-full font-mono text-xs max-sm:h-9 max-sm:text-base"
                   disabled={savingRule}
+                  enterKeyHint="done"
                   onBlur={() => setAutocompleteOpenRequestId(null)}
                   onChange={(e) => {
                     setRuleState({
@@ -1298,7 +1334,17 @@ export function PermissionDialog({
                   }}
                   onFocus={() => setAutocompleteOpenRequestId(currentRequestId)}
                   onKeyDown={(e) => {
-                    if (!autocompleteOpen || completions.length === 0) return
+                    if (!autocompleteOpen || completions.length === 0) {
+                      if (
+                        e.key === "Enter" &&
+                        !e.nativeEvent.isComposing &&
+                        e.nativeEvent.keyCode !== 229
+                      ) {
+                        e.preventDefault()
+                        e.currentTarget.blur()
+                      }
+                      return
+                    }
                     if (e.key === "ArrowDown") {
                       e.preventDefault()
                       setAutocompleteIndex((prev) =>
@@ -1459,7 +1505,10 @@ export function PermissionDialog({
         )}
 
         {canRejectWithNote && rejectDrawerOpen && (
-          <div className="mt-3 space-y-2 rounded-lg border border-border/70 bg-muted/30 p-2.5">
+          <div
+            ref={rejectDrawerRef}
+            className="mt-3 space-y-2 rounded-lg border border-border/70 bg-muted/30 p-2.5"
+          >
             <div className="flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
               <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
                 <input
@@ -1489,7 +1538,7 @@ export function PermissionDialog({
             </div>
             <Textarea
               autoFocus
-              className="min-h-16 text-xs"
+              className="min-h-16 text-xs max-sm:text-base"
               disabled={submittingRejectNote}
               onChange={(e) =>
                 setRejectNoteState({
@@ -1502,6 +1551,7 @@ export function PermissionDialog({
               onKeyDown={(e) => {
                 if (e.key === "Escape") {
                   e.preventDefault()
+                  blurFocusedDescendant(rejectDrawerRef.current)
                   setRejectNoteState({
                     requestId: currentRequestId,
                     open: false,
@@ -1534,14 +1584,15 @@ export function PermissionDialog({
                 <Button
                   className="h-7 px-2.5 text-xs"
                   disabled={submittingRejectNote}
-                  onClick={() =>
+                  onClick={() => {
+                    blurFocusedDescendant(rejectDrawerRef.current)
                     setRejectNoteState({
                       requestId: currentRequestId,
                       open: false,
                       draft: rejectDraft,
                       includeContext: rejectIncludeContext,
                     })
-                  }
+                  }}
                   size="sm"
                   type="button"
                   variant="ghost"
@@ -1676,6 +1727,11 @@ export function PermissionDialog({
               disabled={controlsBusy}
               onClick={() => {
                 const nextOpen = !rejectDrawerOpen
+                if (!nextOpen) {
+                  blurFocusedDescendant(rejectDrawerRef.current)
+                } else if (ruleDrawerOpen) {
+                  blurFocusedDescendant(ruleDrawerRef.current)
+                }
                 setRejectNoteState({
                   requestId: currentRequestId,
                   open: nextOpen,
@@ -1749,6 +1805,11 @@ export function PermissionDialog({
               disabled={controlsBusy}
               onClick={() => {
                 const nextOpen = !ruleDrawerOpen
+                if (!nextOpen) {
+                  blurFocusedDescendant(ruleDrawerRef.current)
+                } else if (rejectDrawerOpen) {
+                  blurFocusedDescendant(rejectDrawerRef.current)
+                }
                 setRuleState({
                   requestId: currentRequestId,
                   open: nextOpen,
