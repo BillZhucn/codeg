@@ -3986,7 +3986,8 @@
         "commentPlaceholder": "Adicionar comentário opcional...",
         "saveQuoteComment": "Salvar",
         "quotePinLabel": "Comentário {index}",
-        "moreQuotes": "mais {count}"
+        "moreQuotes": "mais {count}",
+        "handoffToAnotherAgent": "Transferir…"
       },
       "messageQueue": {
         "addToQueue": "Adicionar à fila",
@@ -4381,7 +4382,10 @@
         "jumpToPreviousUserMessage": "Ir para a mensagem do usuário",
         "showMore": "Mostrar mais",
         "showLess": "Mostrar menos",
-        "resizeWidth": "Arraste para ajustar a largura do chat · clique duas vezes para redefinir"
+        "resizeWidth": "Arraste para ajustar a largura do chat · clique duas vezes para redefinir",
+        "handoffFromSession": "Transferido de",
+        "showHandoffContext": "Mostrar contexto da transferência",
+        "hideHandoffContext": "Ocultar contexto da transferência"
       },
       "liveTurnStats": {
         "elapsedHours": "{value} h",
@@ -5098,6 +5102,34 @@
     },
     "toasts": {
       "cloneFailed": "Falha ao clonar o repositório"
+    },
+    "portableHandoff": {
+      "menuLabel": "Transferir para outro agente…",
+      "dialogTitle": "Transferir para outro agente",
+      "dialogDescription": "Cria uma sessão de continuação vinculada no mesmo espaço de trabalho com resumo compacto (~16k tokens), removendo rastros de raciocínio e logs extensos.",
+      "sourceLabel": "De",
+      "targetAgentLabel": "Agente de destino",
+      "noEnabledAgents": "Nenhum agente ativado e instalado disponível.",
+      "loadingPreview": "Preparando resumo da transferência…",
+      "contextSummaryHeading": "Resumo da transferência",
+      "turnsBadge": "{included}/{total} turnos",
+      "filesBadge": "{count} arquivos",
+      "tokensBadge": "~{tokens} tokens",
+      "showPreview": "Visualizar pacote",
+      "hidePreview": "Ocultar visualização",
+      "truncatedNotice": "Turnos mais antigos foram ajustados ao orçamento de ~16k tokens, mantendo o pedido original e o progresso recente.",
+      "sourceBusyWarning": "Esta sessão está gerando uma resposta. Aguarde concluir ou interrompa antes de transferir.",
+      "emptyConversationWarning": "Esta sessão ainda não possui mensagens salvas para transferir.",
+      "instructionLabel": "Instrução de continuação (opcional)",
+      "defaultPrompt": "Continue esta tarefa com base no contexto transferido acima. Inspecione os arquivos modificados no espaço de trabalho antes de editar.",
+      "cancel": "Cancelar",
+      "startHandoff": "Iniciar transferência",
+      "starting": "Iniciando…",
+      "handoffFailed": "Falha ao transferir conversa: {error}",
+      "handedOffTo": "Transferido para",
+      "handedOffFrom": "Transferido de",
+      "lineageHeading": "Transferências entre agentes",
+      "untitled": "Conversa sem título"
     }
   },
   "ProjectBoot": {

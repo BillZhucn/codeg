@@ -3986,7 +3986,8 @@
         "commentPlaceholder": "إضافة تعليق اختياري...",
         "saveQuoteComment": "حفظ",
         "quotePinLabel": "تعليق {index}",
-        "moreQuotes": "{count} أخرى"
+        "moreQuotes": "{count} أخرى",
+        "handoffToAnotherAgent": "تسليم…"
       },
       "messageQueue": {
         "addToQueue": "إضافة للقائمة",
@@ -4381,7 +4382,10 @@
         "jumpToPreviousUserMessage": "الانتقال إلى رسالة المستخدم",
         "showMore": "عرض المزيد",
         "showLess": "طي",
-        "resizeWidth": "اسحب لتغيير عرض المحادثة · انقر مرتين للإعادة"
+        "resizeWidth": "اسحب لتغيير عرض المحادثة · انقر مرتين للإعادة",
+        "handoffFromSession": "مُسلَّم من الجلسة",
+        "showHandoffContext": "عرض سياق التسليم",
+        "hideHandoffContext": "إخفاء سياق التسليم"
       },
       "liveTurnStats": {
         "elapsedHours": "{value}س",
@@ -5098,6 +5102,34 @@
     },
     "toasts": {
       "cloneFailed": "فشل استنساخ المستودع"
+    },
+    "portableHandoff": {
+      "menuLabel": "تسليم إلى وكيل آخر…",
+      "dialogTitle": "تسليم إلى وكيل آخر",
+      "dialogDescription": "ينشئ جلسة متابعة مرتبطة في نفس مساحة العمل مع ملخص مضغوط (~16 ألف رمز) بدون مسارات الاستدلال أو سجلات الأدوات المطوّلة.",
+      "sourceLabel": "من",
+      "targetAgentLabel": "الوكيل المستهدف",
+      "noEnabledAgents": "لا يوجد وكلاء مفعّلون ومثبّتون متاحون حالياً.",
+      "loadingPreview": "جارٍ إعداد ملخص التسليم…",
+      "contextSummaryHeading": "ملخص التسليم",
+      "turnsBadge": "{included}/{total} أدوار",
+      "filesBadge": "{count} ملفات",
+      "tokensBadge": "~{tokens} رمز",
+      "showPreview": "معاينة الحزمة",
+      "hidePreview": "إخفاء المعاينة",
+      "truncatedNotice": "تم تقليص الأدوار الأقدم لتناسب ميزانية ~16 ألف رمز مع الاحتفاظ بالطلب الأصلي والتقدم الأخير.",
+      "sourceBusyWarning": "هذه الجلسة تولّد رداً حالياً. انتظر انتهاء الدور أو أوقفه قبل التسليم.",
+      "emptyConversationWarning": "لا توجد رسائل محفوظة في هذه الجلسة لتسليمها بعد.",
+      "instructionLabel": "تعليمات المتابعة (اختياري)",
+      "defaultPrompt": "واصل العمل على هذه المهمة استناداً إلى سياق التسليم أعلاه. افحص الملفات المعدّلة في مساحة العمل قبل إجراء التعديلات.",
+      "cancel": "إلغاء",
+      "startHandoff": "بدء التسليم",
+      "starting": "جارٍ البدء…",
+      "handoffFailed": "تعذّر تسليم المحادثة: {error}",
+      "handedOffTo": "تم التسليم إلى",
+      "handedOffFrom": "مُسلَّم من",
+      "lineageHeading": "تسليمات الوكلاء",
+      "untitled": "محادثة بدون عنوان"
     }
   },
   "ProjectBoot": {

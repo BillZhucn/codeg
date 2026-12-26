@@ -3986,7 +3986,8 @@
         "commentPlaceholder": "선택 사항 댓글 추가...",
         "saveQuoteComment": "저장",
         "quotePinLabel": "댓글 {index}",
-        "moreQuotes": "{count}개 더보기"
+        "moreQuotes": "{count}개 더보기",
+        "handoffToAnotherAgent": "인계…"
       },
       "messageQueue": {
         "addToQueue": "대기열에 추가",
@@ -4381,7 +4382,10 @@
         "jumpToPreviousUserMessage": "이전 사용자 메시지로 이동",
         "showMore": "더보기",
         "showLess": "접기",
-        "resizeWidth": "드래그하여 채팅 너비 조정 · 더블 클릭하여 초기화"
+        "resizeWidth": "드래그하여 채팅 너비 조정 · 더블 클릭하여 초기화",
+        "handoffFromSession": "인계 원본 세션",
+        "showHandoffContext": "인계 컨텍스트 보기",
+        "hideHandoffContext": "인계 컨텍스트 숨기기"
       },
       "liveTurnStats": {
         "elapsedHours": "{value}시간",
@@ -5098,6 +5102,34 @@
     },
     "toasts": {
       "cloneFailed": "저장소 클론에 실패했습니다"
+    },
+    "portableHandoff": {
+      "menuLabel": "다른 에이전트에게 인계…",
+      "dialogTitle": "다른 에이전트에게 인계",
+      "dialogDescription": "동일한 워크스페이스에서 추론 트레이스와 장황한 도구 로그를 제외한 약 16k 토큰 예산의 요약본으로 연결된 후속 대화를 시작합니다.",
+      "sourceLabel": "원본 세션",
+      "targetAgentLabel": "대상 에이전트",
+      "noEnabledAgents": "활성화되어 설치된 에이전트가 없습니다.",
+      "loadingPreview": "인계 요약을 준비하는 중…",
+      "contextSummaryHeading": "인계 요약",
+      "turnsBadge": "{included}/{total} 턴",
+      "filesBadge": "파일 {count}개",
+      "tokensBadge": "약 {tokens} 토큰",
+      "showPreview": "패킷 미리보기",
+      "hidePreview": "미리보기 숨기기",
+      "truncatedNotice": "약 16k 토큰 예산에 맞추기 위해 이전 턴 일부를 줄이고 원래 요청과 최근 진행 상황을 유지했습니다.",
+      "sourceBusyWarning": "현재 세션이 응답을 생성 중입니다. 턴이 끝나거나 중지한 후 인계해 주세요.",
+      "emptyConversationWarning": "아직 인계할 저장된 메시지가 없습니다.",
+      "instructionLabel": "후속 지시사항 (선택)",
+      "defaultPrompt": "위의 인계 컨텍스트를 바탕으로 작업을 이어서 진행해 주세요. 수정하기 전에 워크스페이스의 변경된 파일을 먼저 확인하세요.",
+      "cancel": "취소",
+      "startHandoff": "인계 시작",
+      "starting": "시작 중…",
+      "handoffFailed": "대화 인계 실패: {error}",
+      "handedOffTo": "인계 대상",
+      "handedOffFrom": "인계 원본",
+      "lineageHeading": "에이전트 인계",
+      "untitled": "제목 없는 대화"
     }
   },
   "ProjectBoot": {

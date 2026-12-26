@@ -506,7 +506,7 @@ let recoveryRan = false
 // the module-level app-workspace subscription recomputes only when it changes.
 let lastConversations = useAppWorkspaceStore.getState().conversations
 
-function makeConversationTabId(
+export function makeConversationTabId(
   folderId: number,
   agentType: AgentType,
   conversationId: number

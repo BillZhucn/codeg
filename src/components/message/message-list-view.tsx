@@ -31,6 +31,11 @@ import {
   extractForgeWatchWakeDisplayText,
   parseForgeWatchWakeEnvelope,
 } from "@/lib/forge-watch-wake-envelope"
+import {
+  extractPortableHandoffDisplayText,
+  parsePortableHandoffEnvelope,
+  replacePortableHandoffContinuation,
+} from "@/lib/portable-handoff-envelope"
 import { parseSessionMessageEnvelope } from "@/lib/session-message-envelope"
 import { CompletedTurnContent } from "./completed-turn-content"
 import { ContextCompactionCard } from "./context-compaction-card"
@@ -1225,12 +1230,16 @@ const UserMessageCopyButton = memo(function UserMessageCopyButton({
     // the user sees. Assistant copies (TurnStats below) keep the raw Markdown.
     const raw = extractTextFromParts(parts)
     const envelope = parseSessionMessageEnvelope(raw)
-    const watchEnvelope = envelope ? null : parseForgeWatchWakeEnvelope(raw)
+    const handoffEnvelope = envelope ? null : parsePortableHandoffEnvelope(raw)
+    const watchEnvelope =
+      envelope || handoffEnvelope ? null : parseForgeWatchWakeEnvelope(raw)
     const text = envelope
       ? envelope.body
-      : watchEnvelope
-        ? extractForgeWatchWakeDisplayText(raw)
-        : unescapeComposerText(raw)
+      : handoffEnvelope
+        ? extractPortableHandoffDisplayText(raw)
+        : watchEnvelope
+          ? extractForgeWatchWakeDisplayText(raw)
+          : unescapeComposerText(raw)
     if (!text) return
     const ok = await copyTextToClipboard(text)
     if (!ok) return
@@ -1267,6 +1276,9 @@ const UserMessageTaskButton = memo(function UserMessageTaskButton({
     const raw = extractTextFromParts(parts)
     const envelope = parseSessionMessageEnvelope(raw)
     if (envelope) return envelope.body
+    if (parsePortableHandoffEnvelope(raw)) {
+      return extractPortableHandoffDisplayText(raw)
+    }
     if (parseForgeWatchWakeEnvelope(raw)) {
       return extractForgeWatchWakeDisplayText(raw)
     }
@@ -1656,14 +1668,22 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
         ) : null}
         {group.role === "user" && editing && editTurn && onEditUserTurn ? (
           <UserMessageEditor
-            initialText={unescapeComposerText(
-              extractTextFromParts(group.parts)
-            )}
+            initialText={(() => {
+              const raw = extractTextFromParts(group.parts)
+              return parsePortableHandoffEnvelope(raw)
+                ? extractPortableHandoffDisplayText(raw)
+                : unescapeComposerText(raw)
+            })()}
             disabled={editDisabled}
             editMode={editMode}
             onCancel={() => setEditing(false)}
             onSubmit={async (text) => {
-              if (await onEditUserTurn(editTurn.id, text)) setEditing(false)
+              const raw = extractTextFromParts(group.parts)
+              const submitted = parsePortableHandoffEnvelope(raw)
+                ? replacePortableHandoffContinuation(raw, text)
+                : text
+              if (await onEditUserTurn(editTurn.id, submitted))
+                setEditing(false)
             }}
           />
         ) : group.role === "user" ? (

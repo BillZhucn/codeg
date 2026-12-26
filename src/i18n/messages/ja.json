@@ -3986,7 +3986,8 @@
         "commentPlaceholder": "任意のコメントを追加...",
         "saveQuoteComment": "保存",
         "quotePinLabel": "コメント {index}",
-        "moreQuotes": "他 {count} 件"
+        "moreQuotes": "他 {count} 件",
+        "handoffToAnotherAgent": "引き継ぎ…"
       },
       "messageQueue": {
         "addToQueue": "キューに追加",
@@ -4381,7 +4382,10 @@
         "jumpToPreviousUserMessage": "前のユーザーメッセージへ",
         "showMore": "もっと見る",
         "showLess": "折りたたむ",
-        "resizeWidth": "ドラッグでチャット幅を調整 · ダブルクリックで元に戻す"
+        "resizeWidth": "ドラッグでチャット幅を調整 · ダブルクリックで元に戻す",
+        "handoffFromSession": "引き継ぎ元",
+        "showHandoffContext": "引き継ぎコンテキストを表示",
+        "hideHandoffContext": "引き継ぎコンテキストを隠す"
       },
       "liveTurnStats": {
         "elapsedHours": "{value}時間",
@@ -5098,6 +5102,34 @@
     },
     "toasts": {
       "cloneFailed": "リポジトリのクローンに失敗しました"
+    },
+    "portableHandoff": {
+      "menuLabel": "別のエージェントに引き継ぐ…",
+      "dialogTitle": "別のエージェントに引き継ぐ",
+      "dialogDescription": "同じワークスペースにリンクされた継続セッションを作成し、推論トレースや冗長なツールログを除いた約 16k トークン予算の要約を引き継ぎます。",
+      "sourceLabel": "引き継ぎ元",
+      "targetAgentLabel": "引き継ぎ先エージェント",
+      "noEnabledAgents": "有効かつインストール済みのエージェントがありません。",
+      "loadingPreview": "引き継ぎサマリーを作成中…",
+      "contextSummaryHeading": "引き継ぎサマリー",
+      "turnsBadge": "{included}/{total} ターン",
+      "filesBadge": "{count} ファイル",
+      "tokensBadge": "約 {tokens} トークン",
+      "showPreview": "プレビューを表示",
+      "hidePreview": "プレビューを隠す",
+      "truncatedNotice": "約 16k トークンの予算に収めるため古いターンは省略され、元の依頼と直近の進捗が保持されています。",
+      "sourceBusyWarning": "このセッションは応答を生成中です。完了を待つか停止してから引き継いでください。",
+      "emptyConversationWarning": "このセッションには引き継げる保存済みメッセージがまだありません。",
+      "instructionLabel": "継続の指示（任意）",
+      "defaultPrompt": "上記の引き継ぎコンテキストに基づいて作業を続けてください。編集する前にワークスペース内の変更済みファイルを確認してください。",
+      "cancel": "キャンセル",
+      "startHandoff": "引き継ぎを開始",
+      "starting": "開始中…",
+      "handoffFailed": "引き継ぎに失敗しました: {error}",
+      "handedOffTo": "引き継ぎ先",
+      "handedOffFrom": "引き継ぎ元",
+      "lineageHeading": "エージェント引き継ぎ",
+      "untitled": "無題の会話"
     }
   },
   "ProjectBoot": {

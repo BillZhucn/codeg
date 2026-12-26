@@ -15,6 +15,7 @@ import { buildActivity } from "@/lib/activity/build-activity"
 import type { ActivityModel } from "@/lib/activity/types"
 import { contextCompactionSummary } from "@/lib/context-compaction"
 import { parseForgeWatchWakeEnvelope } from "@/lib/forge-watch-wake-envelope"
+import { parsePortableHandoffEnvelope } from "@/lib/portable-handoff-envelope"
 import { parseSessionMessageEnvelope } from "@/lib/session-message-envelope"
 import {
   findHtmlFileMentions,
@@ -36,6 +37,7 @@ import { ForgeWatchWakeBubble } from "./forge-watch-wake-bubble"
 import { HtmlFilePreviews } from "./html-file-previews"
 import { PlainTextWithBadges } from "./plain-text-with-badges"
 import { PlanMarkdownCard } from "./plan-mode-card"
+import { PortableHandoffBubble } from "./portable-handoff-bubble"
 import { SessionMessageBubble } from "./session-message-bubble"
 import { TurnErrorPart } from "./turn-error-part"
 
@@ -68,10 +70,17 @@ const TextPart = memo(function TextPart({
     () => (isUser ? parseSessionMessageEnvelope(text) : null),
     [isUser, text]
   )
+  const portableHandoffEnvelope = useMemo(
+    () =>
+      isUser && !sessionEnvelope ? parsePortableHandoffEnvelope(text) : null,
+    [isUser, sessionEnvelope, text]
+  )
   const forgeWatchEnvelope = useMemo(
     () =>
-      isUser && !sessionEnvelope ? parseForgeWatchWakeEnvelope(text) : null,
-    [isUser, sessionEnvelope, text]
+      isUser && !sessionEnvelope && !portableHandoffEnvelope
+        ? parseForgeWatchWakeEnvelope(text)
+        : null,
+    [isUser, portableHandoffEnvelope, sessionEnvelope, text]
   )
   const quoteLabels = useMemo(
     () => ({ showMore: tList("showMore"), showLess: tList("showLess") }),
@@ -80,6 +89,9 @@ const TextPart = memo(function TextPart({
   if (isUser) {
     if (sessionEnvelope) {
       return <SessionMessageBubble envelope={sessionEnvelope} />
+    }
+    if (portableHandoffEnvelope) {
+      return <PortableHandoffBubble envelope={portableHandoffEnvelope} />
     }
     if (forgeWatchEnvelope) {
       return <ForgeWatchWakeBubble envelope={forgeWatchEnvelope} />

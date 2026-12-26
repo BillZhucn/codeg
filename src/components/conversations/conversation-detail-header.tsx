@@ -2,6 +2,7 @@
 
 import { memo, useCallback, useState, type ReactNode } from "react"
 import {
+  ArrowRightLeft,
   ChevronRight,
   Circle,
   EllipsisVertical,
@@ -28,7 +29,8 @@ import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { useConversationUncheckedStore } from "@/stores/conversation-unchecked-store"
 import { useTabActions } from "@/contexts/tab-context"
 import { getRuntimeSession } from "@/stores/conversation-runtime-store"
-import type { ConversationStatus } from "@/lib/types"
+import { useTabStore } from "@/stores/tab-store"
+import type { AgentType, ConversationStatus } from "@/lib/types"
 import { STATUS_ORDER } from "@/lib/types"
 import { ConversationStatusDot } from "@/components/conversations/conversation-status-dot"
 import {
@@ -65,6 +67,7 @@ import {
   type ActiveSessionDetails,
 } from "./active-session-details"
 import { SessionDetailsDialog } from "./session-details-dialog"
+import { PortableHandoffDialog } from "./portable-handoff-dialog"
 import { ConversationHeaderTags } from "./conversation-tag-picker"
 import { ConversationForgeWatchBadge } from "./conversation-forge-watch-badge"
 import { useIsMobile } from "@/hooks/use-mobile"
@@ -129,6 +132,7 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
   const tConv = useTranslations("Folder.conversation")
   const tStatus = useTranslations("Folder.statusLabels")
   const tDetails = useTranslations("Folder.sessionDetails")
+  const tHandoff = useTranslations("Folder.portableHandoff")
   const { closeTab, openNewConversationTab, switchTab } = useTabActions()
   const updateConversationLocal = useAppWorkspaceStore(
     (s) => s.updateConversationLocal
@@ -195,10 +199,34 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
     tabId: string
     title: string
   } | null>(null)
+  const [handoffTarget, setHandoffTarget] = useState<{
+    id: number
+    agentType: AgentType
+    title: string
+    workingDir: string | null
+  } | null>(null)
 
   const persisted = conversationId != null
   const displayTitle =
     formatConversationTitle(title) || t("untitledConversation")
+
+  const handleHandoffOpen = useCallback(() => {
+    if (conversationId == null) return
+    const tabAgent = useTabStore
+      .getState()
+      .rawTabs.find((tab) => tab.id === tabId)?.agentType
+    const rowAgent = useAppWorkspaceStore
+      .getState()
+      .conversations.find((c) => c.id === conversationId)?.agent_type
+    const resolvedAgent = tabAgent ?? rowAgent
+    if (!resolvedAgent) return
+    setHandoffTarget({
+      id: conversationId,
+      agentType: resolvedAgent,
+      title: displayTitle,
+      workingDir: folderPath ?? null,
+    })
+  }, [conversationId, displayTitle, folderPath, tabId])
 
   const handleTogglePin = useCallback(() => {
     if (conversationId == null) return
@@ -390,6 +418,13 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
               <SquarePen className="h-4 w-4" />
               {t("newConversation")}
             </DropdownMenuItem>
+            <DropdownMenuItem
+              disabled={!persisted}
+              onSelect={handleHandoffOpen}
+            >
+              <ArrowRightLeft className="h-4 w-4" />
+              {tHandoff("menuLabel")}
+            </DropdownMenuItem>
             {onToggleSessionViewMode ? (
               <DropdownMenuItem onSelect={onToggleSessionViewMode}>
                 <PanelTop className="h-4 w-4" />
@@ -519,6 +554,19 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
           summary={details.summary}
           stats={details.stats}
           model={details.model}
+        />
+      )}
+
+      {handoffTarget && (
+        <PortableHandoffDialog
+          open
+          onOpenChange={(o) => {
+            if (!o) setHandoffTarget(null)
+          }}
+          sourceConversationId={handoffTarget.id}
+          sourceAgentType={handoffTarget.agentType}
+          sourceTitle={handoffTarget.title}
+          workingDir={handoffTarget.workingDir}
         />
       )}
     </div>

@@ -110,6 +110,7 @@ pub use codeg_personal_agent::commands::personal_agent;
 #[cfg(feature = "tauri-runtime")]
 pub use codeg_core::commands::notification;
 pub mod pet;
+pub mod portable_handoff;
 pub mod project_boot;
 pub mod question;
 pub mod quick_messages;
