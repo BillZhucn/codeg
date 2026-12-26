@@ -1,6 +1,13 @@
 "use client"
 
-import { memo, useCallback, useState, type ReactNode } from "react"
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useState,
+  type ReactNode,
+} from "react"
 import {
   ArrowRightLeft,
   ChevronRight,
@@ -66,8 +73,13 @@ import {
   type ActiveSessionDetails,
 } from "./active-session-details"
 import { SessionDetailsDialog } from "./session-details-dialog"
-import { PortableHandoffDialog } from "./portable-handoff-dialog"
 import { ConversationHeaderTags } from "./conversation-tag-picker"
+
+const LazyPortableHandoffDialog = lazy(() =>
+  import("./portable-handoff-dialog").then((m) => ({
+    default: m.PortableHandoffDialog,
+  }))
+)
 import { ConversationForgeWatchBadge } from "./conversation-forge-watch-badge"
 import { useIsMobile } from "@/hooks/use-mobile"
 import {
@@ -558,16 +570,18 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
       )}
 
       {handoffTarget && (
-        <PortableHandoffDialog
-          open
-          onOpenChange={(o) => {
-            if (!o) setHandoffTarget(null)
-          }}
-          sourceConversationId={handoffTarget.id}
-          sourceAgentType={handoffTarget.agentType}
-          sourceTitle={handoffTarget.title}
-          workingDir={handoffTarget.workingDir}
-        />
+        <Suspense fallback={null}>
+          <LazyPortableHandoffDialog
+            open
+            onOpenChange={(o) => {
+              if (!o) setHandoffTarget(null)
+            }}
+            sourceConversationId={handoffTarget.id}
+            sourceAgentType={handoffTarget.agentType}
+            sourceTitle={handoffTarget.title}
+            workingDir={handoffTarget.workingDir}
+          />
+        </Suspense>
       )}
     </div>
   )

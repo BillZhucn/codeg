@@ -77,9 +77,14 @@ export function useConversationHandoffTrail(
       }
     })()
 
-    const offReconnect = onTransportReconnect(() => {
-      if (!cancelled) load()
-    })
+    let offReconnect: (() => void) | null | undefined
+    try {
+      offReconnect = onTransportReconnect(() => {
+        if (!cancelled) load()
+      })
+    } catch {
+      /* ignore when transport is uninitialized in standalone unit tests */
+    }
 
     return () => {
       cancelled = true

@@ -13,7 +13,6 @@ import { useTranslations } from "next-intl"
 import { toast } from "sonner"
 
 import { AgentIcon } from "@/components/agent-icon"
-import { MessageResponse } from "@/components/ai-elements/message"
 import { AgentConfigSection } from "@/components/automations/agent-config-section"
 import { useAgentOptions } from "@/components/automations/use-agent-options"
 import { askConfigOptions } from "@/components/message/selection-ask-composer"
@@ -443,13 +442,9 @@ function PortableHandoffDialogBody({
                   data-testid="handoff-preview-markdown"
                   className="max-h-56 overflow-y-auto rounded border border-border/50 bg-background/70 p-2.5 text-xs"
                 >
-                  <MessageResponse
-                    className="size-auto text-xs"
-                    mode="static"
-                    parseIncompleteMarkdown={false}
-                  >
+                  <pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-foreground/90">
                     {preview.contextMarkdown}
-                  </MessageResponse>
+                  </pre>
                 </div>
               ) : null}
             </>
