@@ -6997,4 +6997,72 @@ describe("WorkspaceProvider files-follow-session", () => {
     expect(ws().fileTabs.map((t) => t.path)).toEqual(["/repo/report.docx"])
     expect(ws().activeFileTab?.path).toBe("/repo/report.docx")
   })
+
+  it("reloads a stale session image tab in the background on session entry without stealing conversation pane focus", async () => {
+    vi.mocked(api.readFileBase64)
+      .mockResolvedValueOnce("v1")
+      .mockResolvedValueOnce("v2")
+
+    const tabA: TabItem = {
+      id: "conv-img-a",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 301,
+      agentType: "codex",
+      title: "Session A",
+      isPinned: true,
+    }
+    const tabB: TabItem = {
+      id: "conv-img-b",
+      kind: "conversation",
+      folderId: 1,
+      conversationId: 302,
+      agentType: "claude_code",
+      title: "Session B",
+      isPinned: true,
+    }
+    act(() => {
+      useTabStore.setState({
+        rawTabs: [tabA, tabB],
+        tabs: [tabA, tabB],
+        activeTabId: tabA.id,
+      })
+    })
+    const ws = () => scopedWorkspace
+
+    // User opens an image in Session A, then backs out to the conversation pane.
+    await act(async () => {
+      await ws().openFilePreview("/repo/shot_1b_loading.png")
+    })
+    expect(ws().activePane).toBe("files")
+    expect(ws().activeFileTab?.content).toBe("data:image/png;base64,v1")
+
+    act(() => {
+      ws().activateConversationPane()
+    })
+    expect(ws().activePane).toBe("conversation")
+
+    // User switches away to Session B; a reconnect/watcher resync marks A's image stale.
+    act(() => {
+      useTabStore.setState({ activeTabId: tabB.id })
+    })
+    await act(async () => {
+      workspaceStoreMock.emitRoot("/repo", [], "resync_hint")
+    })
+    expect(
+      ws().allFileTabs?.find((t) => t.path === "/repo/shot_1b_loading.png")
+        ?.stale
+    ).toBe(true)
+
+    // User taps back into Session A from outside (conversation list / push notification):
+    // the stale image must refresh silently without flipping activePane back to "files".
+    await act(async () => {
+      useTabStore.setState({ activeTabId: tabA.id })
+    })
+
+    expect(ws().activePane).toBe("conversation")
+    expect(ws().activeFileTab?.path).toBe("/repo/shot_1b_loading.png")
+    expect(ws().activeFileTab?.stale).toBe(false)
+    expect(ws().activeFileTab?.content).toBe("data:image/png;base64,v2")
+  })
 })

@@ -168,10 +168,6 @@ export interface UseOpenFileTabsWatchParams {
   // (and path changes) re-key subscriptions.
   allFolders: ReadonlyArray<{ id: number; path: string }>
   // Provider actions (stable identities).
-  openFilePreview: (
-    path: string,
-    options?: { line?: number; reload?: boolean; folderId?: number }
-  ) => Promise<string | null>
   reloadOpenFileBackground: (path: string) => Promise<void>
   applyExternalReload: (path: string, fetched: FileEditContent) => Promise<void>
   markTabsStale: (path: string) => void
@@ -188,7 +184,6 @@ export function useOpenFileTabsWatch({
   activeFileTabIdRef,
   activeFileTab,
   allFolders,
-  openFilePreview,
   reloadOpenFileBackground,
   applyExternalReload,
   markTabsStale,
@@ -416,7 +411,7 @@ export function useOpenFileTabsWatch({
 
   // Activation pass — one effect, three exclusive branches, no double
   // reads:
-  //   ① stale + clean  → reload via openFilePreview's decideLoad promotion.
+  //   ① stale + clean  → in-place background reload (never steals pane focus).
   //   ② stale + dirty  → conflict detection via the resolver.
   //   ③ unwatched fresh-check: a text tab OUTSIDE every registered folder
   //     has no live stream, so verify it against disk once per activation
@@ -434,8 +429,13 @@ export function useOpenFileTabsWatch({
 
     if (tab.stale && !tab.loading) {
       if (!tab.isDirty) {
-        // Clean stale — decideLoad promotes this reopen to a reload.
-        void openFilePreview(tab.path, { reload: true })
+        // Clean stale — refresh bytes in place without activating the file
+        // pane. Switching conversations (`filesFollowSession`) or folders
+        // (`tabsFollowFolder`) changes `activeFileTab` while the user is
+        // entering a conversation; calling `openFilePreview` here would hijack
+        // `activePane` to `"files"` and cover the conversation with the file
+        // viewer on mobile.
+        void reloadOpenFileBackground(tab.path)
         return
       }
       const io = splitAbsPath(tab.path)
@@ -503,7 +503,7 @@ export function useOpenFileTabsWatch({
     activeFileTab,
     fileTabsRef,
     allFolders,
-    openFilePreview,
+    reloadOpenFileBackground,
     applyExternalReload,
     enqueueExternalConflict,
     markTabsStale,

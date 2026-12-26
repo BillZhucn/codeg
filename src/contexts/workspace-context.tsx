@@ -2826,11 +2826,36 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
       if (inFlightLoadsRef.current.has(tabId)) return
 
       const binary = binaryPreviewKind(absPath)
+      const office = !binary && isOfficePreviewable(absPath)
 
-      markTabRefreshing(tabId)
+      if (existing.saveState === "error") {
+        markErrorRetry(tabId, existing.kind)
+      } else {
+        markTabRefreshing(tabId)
+      }
       const gen = beginFetchGeneration(tabId)
 
       try {
+        if (office) {
+          if (!settleFetch(tabId, gen)) return
+          setFileTabs((prev) =>
+            prev.map((tab) =>
+              tab.id === tabId
+                ? {
+                    ...tab,
+                    content: "",
+                    readonly: true,
+                    loading: false,
+                    saveState: "idle",
+                    saveError: null,
+                    stale: false,
+                  }
+                : tab
+            )
+          )
+          return
+        }
+
         if (binary) {
           const dataUrl = await withTimeout(
             readBinaryPreview(absPath, binary),
@@ -2894,6 +2919,7 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     [
       beginFetchGeneration,
       fetchGitBase,
+      markErrorRetry,
       markTabRefreshing,
       rejectTab,
       settleFetch,
@@ -5061,7 +5087,6 @@ export function WorkspaceProvider({ children }: WorkspaceProviderProps) {
     activeFileTabIdRef,
     activeFileTab,
     allFolders,
-    openFilePreview,
     reloadOpenFileBackground,
     applyExternalReload,
     markTabsStale,
