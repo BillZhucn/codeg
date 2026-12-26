@@ -192,6 +192,10 @@ beforeEach(() => {
   mocks.isLocalDesktop.mockReturnValue(false)
   mocks.isRemoteDesktopWindow.mockReset()
   mocks.isRemoteDesktopWindow.mockReturnValue(false)
+  mocks.openLocalFile.mockReset()
+  mocks.openLocalFile.mockResolvedValue(undefined)
+  mocks.openPath.mockReset()
+  mocks.openPath.mockResolvedValue(undefined)
   mocks.downloadWorkspaceFile.mockReset()
   mocks.downloadWorkspaceFile.mockResolvedValue({ status: "started" })
   mocks.isWorkspaceFileApiAvailable.mockReset()
@@ -247,8 +251,15 @@ describe("FileWorkspaceHeader", () => {
 })
 
 describe("FileWorkspaceHeader — the more menu", () => {
-  it("opens an HTML file in the system browser, by that name", async () => {
-    mocks.activeFileTab = htmlTab()
+  it("opens an HTML file in the system browser via openLocalFile, including paths outside $HOME", async () => {
+    mocks.isLocalDesktop.mockReturnValue(true)
+    mocks.activeFileTab = fileTab({
+      id: "file:D:/PT/demo.html",
+      title: "demo.html",
+      description: "D:/PT/demo.html",
+      path: "D:/PT/demo.html",
+      language: "html",
+    })
     renderHeader()
     // It is a menu row, not a button on the row: it leaves the app, which is
     // not something to sit one stray click away from the preview toggle.
@@ -259,7 +270,33 @@ describe("FileWorkspaceHeader — the more menu", () => {
     await act(async () => {
       screen.getByRole("menuitem", { name: "Open in system browser" }).click()
     })
-    expect(mocks.openPath).toHaveBeenCalledWith("/repo/index.html")
+    expect(mocks.openLocalFile).toHaveBeenCalledWith("D:/PT/demo.html")
+    expect(mocks.openPath).not.toHaveBeenCalled()
+  })
+
+  it("shows an error toast when opening an HTML file in the system browser fails", async () => {
+    mocks.isLocalDesktop.mockReturnValue(true)
+    mocks.openLocalFile.mockRejectedValue(new Error("no handler"))
+    mocks.activeFileTab = htmlTab()
+    renderHeader()
+    await openMoreMenu()
+    await act(async () => {
+      screen.getByRole("menuitem", { name: "Open in system browser" }).click()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(mocks.toastError).toHaveBeenCalledWith("Failed to open", {
+      description: "no handler",
+    })
+  })
+
+  it("hides Open in system browser outside local desktop mode", async () => {
+    mocks.isLocalDesktop.mockReturnValue(false)
+    mocks.activeFileTab = htmlTab()
+    renderHeader()
+    await openMoreMenu()
+    expect(
+      screen.queryByRole("menuitem", { name: "Open in system browser" })
+    ).toBeNull()
   })
 
   it("offers nothing to open for a file the system browser can't show", async () => {
