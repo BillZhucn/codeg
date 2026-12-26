@@ -71,7 +71,7 @@ export function AuxHead({
     <header
       data-pa-aux-head
       data-pa-face-host
-      className="relative flex shrink-0 flex-col items-center gap-3 px-4 pt-7 pb-3"
+      className="relative flex shrink-0 flex-col items-center gap-3 border-b border-border px-4 pt-7"
     >
       {agent ? (
         <>

@@ -1522,6 +1522,9 @@ describe("ForgeIssueDetailSheet tabs", () => {
     mount(row({ is_pr: false }))
     await screen.findByText("No comments yet")
     expect(screen.queryByRole("tab")).not.toBeInTheDocument()
+    expect(
+      document.querySelector("[data-slot='drawer-header']")?.className
+    ).toMatch(/\bborder-b\b/)
     cleanup()
 
     forgeChangeDetail.mockResolvedValue(change())
@@ -1530,6 +1533,10 @@ describe("ForgeIssueDetailSheet tabs", () => {
       await screen.findByRole("tab", { name: "Conversation" })
     ).toBeInTheDocument()
     expect(screen.getAllByRole("tab")).toHaveLength(3)
+    expect(screen.getByRole("tablist")).toHaveAttribute("data-variant", "line")
+    expect(
+      document.querySelector("[data-slot='drawer-header']")?.className
+    ).not.toMatch(/\bborder-b\b/)
   })
 
   /** The pane that is not on show is out of the tree, not merely painted over

@@ -412,6 +412,8 @@ describe("the panel", () => {
     // The tabs under it, a row of words: no icon rail down its edge.
     const list = within(head).getByRole("tablist", { name: "Assistant panel" })
     expect(list.getAttribute("aria-orientation")).toBe("horizontal")
+    expect(list.getAttribute("data-variant")).toBe("line")
+    expect(head.className).toMatch(/\bborder-b\b/)
     const tabs = within(list).getAllByRole("tab")
     expect(tabs.map((tab) => tab.textContent)).toEqual([
       "Activity",
