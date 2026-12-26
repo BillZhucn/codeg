@@ -1,6 +1,15 @@
 "use client"
 
-import { useEffect, useMemo, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react"
+import { ChevronDown, ChevronUp, Search, X } from "lucide-react"
+import { useTranslations } from "next-intl"
 import type { Nodes } from "mdast"
 import remarkGfm from "remark-gfm"
 import remarkParse from "remark-parse"
@@ -12,6 +21,7 @@ import {
   type Components,
 } from "streamdown"
 import { readFileBase64 } from "@/lib/api"
+import { usePublishFileTabFind } from "@/components/files/file-panel-controls"
 import { normalizeMathDelimiters } from "@/components/ai-elements/message"
 import { scrollportComponents } from "@/components/ai-elements/markdown-scrollport"
 import { mermaidComponents } from "@/components/ai-elements/mermaid-block"
@@ -440,6 +450,75 @@ const previewRehypePlugins = [
  * mermaid) lazy: `useStreamdownPlugins` is called here, so the engines load
  * only when a document is actually being previewed.
  */
+const MAX_MARKDOWN_FIND_MATCHES = 500
+const MD_HIGHLIGHT_ALL = "codeg-md-find"
+const MD_HIGHLIGHT_ACTIVE = "codeg-md-find-active"
+
+type CssHighlightsRegistry = {
+  set: (name: string, highlight: unknown) => void
+  delete: (name: string) => void
+}
+
+type HighlightCtor = new (...ranges: Range[]) => unknown
+
+function getCssHighlights(): {
+  registry: CssHighlightsRegistry
+  HighlightClass: HighlightCtor
+} | null {
+  if (typeof window === "undefined" || typeof CSS === "undefined") return null
+  const cssAny = CSS as unknown as { highlights?: CssHighlightsRegistry }
+  const winAny = window as unknown as { Highlight?: HighlightCtor }
+  if (!cssAny.highlights || typeof winAny.Highlight !== "function") return null
+  return { registry: cssAny.highlights, HighlightClass: winAny.Highlight }
+}
+
+function clearMarkdownFindHighlights(): void {
+  const api = getCssHighlights()
+  if (!api) return
+  api.registry.delete(MD_HIGHLIGHT_ALL)
+  api.registry.delete(MD_HIGHLIGHT_ACTIVE)
+}
+
+function escapeFindRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function collectMarkdownMatchRanges(root: HTMLElement, query: string): Range[] {
+  if (!query) return []
+  const pattern = new RegExp(escapeFindRegExp(query), "gi")
+  const ranges: Range[] = []
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  let node = walker.nextNode()
+  while (node && ranges.length < MAX_MARKDOWN_FIND_MATCHES) {
+    const parent = node.parentElement
+    if (
+      parent &&
+      !parent.closest("[data-md-find-bar]") &&
+      parent.tagName !== "SCRIPT" &&
+      parent.tagName !== "STYLE"
+    ) {
+      const text = node.nodeValue ?? ""
+      pattern.lastIndex = 0
+      let match = pattern.exec(text)
+      while (match && ranges.length < MAX_MARKDOWN_FIND_MATCHES) {
+        const start = match.index
+        const end = start + match[0].length
+        if (end > start && end <= text.length) {
+          const range = document.createRange()
+          range.setStart(node, start)
+          range.setEnd(node, end)
+          ranges.push(range)
+        } else {
+          pattern.lastIndex += 1
+        }
+        match = pattern.exec(text)
+      }
+    }
+    node = walker.nextNode()
+  }
+  return ranges
+}
+
 export function MarkdownDocumentPreview({
   content,
   /** The document's own ABSOLUTE directory, or null when unknown. */
@@ -448,14 +527,149 @@ export function MarkdownDocumentPreview({
    *  owning workspace folder, else the document's directory. */
   previewRoot,
   openFilePreview,
+  /** Optional tab id to wire the header's find button to this preview's find bar. */
+  tabId = null,
   className,
 }: {
   content: string
   fileDir: string | null
   previewRoot: string | null
   openFilePreview: (path: string) => void
+  tabId?: string | null
   className?: string
 }) {
+  const t = useTranslations("Folder.fileWorkspacePanel")
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState("")
+  const [matchCursor, setMatchCursor] = useState<{
+    key: string
+    index: number
+  }>({ key: "", index: 0 })
+  const [matchTotal, setMatchTotal] = useState(0)
+  const articleRef = useRef<HTMLDivElement | null>(null)
+  const findInputRef = useRef<HTMLInputElement | null>(null)
+  const rangesRef = useRef<Range[]>([])
+  const shouldScrollRef = useRef(false)
+
+  const cursorKey = `${content}\0${findQuery}`
+  const rawIndex = matchCursor.key === cursorKey ? matchCursor.index : 0
+  const activeMatchIndex =
+    matchTotal > 0 ? ((rawIndex % matchTotal) + matchTotal) % matchTotal : 0
+
+  const focusFindInput = useCallback(() => {
+    requestAnimationFrame(() => {
+      findInputRef.current?.focus()
+      findInputRef.current?.select()
+    })
+  }, [])
+
+  const openOrToggleFind = useCallback(() => {
+    setFindOpen((wasOpen) => {
+      if (!wasOpen) {
+        focusFindInput()
+        return true
+      }
+      if (document.activeElement !== findInputRef.current) {
+        focusFindInput()
+        return true
+      }
+      return false
+    })
+  }, [focusFindInput])
+
+  const findControl = useMemo(
+    () => ({
+      active: findOpen,
+      trigger: openOrToggleFind,
+    }),
+    [findOpen, openOrToggleFind]
+  )
+  usePublishFileTabFind(tabId, tabId ? findControl : null)
+
+  useEffect(() => {
+    if (!findOpen || !findQuery) {
+      rangesRef.current = []
+      clearMarkdownFindHighlights()
+      const frame = requestAnimationFrame(() => setMatchTotal(0))
+      return () => cancelAnimationFrame(frame)
+    }
+
+    const root = articleRef.current
+    if (!root) return
+
+    const syncMatches = () => {
+      const ranges = collectMarkdownMatchRanges(root, findQuery)
+      rangesRef.current = ranges
+      setMatchTotal(ranges.length)
+      const api = getCssHighlights()
+      if (ranges.length === 0) {
+        clearMarkdownFindHighlights()
+        return
+      }
+      const clamped =
+        ((activeMatchIndex % ranges.length) + ranges.length) % ranges.length
+      const activeRange = ranges[clamped]
+      if (api) {
+        api.registry.set(MD_HIGHLIGHT_ALL, new api.HighlightClass(...ranges))
+        if (activeRange) {
+          api.registry.set(
+            MD_HIGHLIGHT_ACTIVE,
+            new api.HighlightClass(activeRange)
+          )
+        }
+      }
+      if (shouldScrollRef.current && activeRange) {
+        shouldScrollRef.current = false
+        activeRange.startContainer.parentElement?.scrollIntoView?.({
+          block: "center",
+        })
+      }
+    }
+
+    const frame = requestAnimationFrame(syncMatches)
+    const observer = new MutationObserver(() => {
+      syncMatches()
+    })
+    observer.observe(root, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    })
+
+    return () => {
+      cancelAnimationFrame(frame)
+      observer.disconnect()
+      clearMarkdownFindHighlights()
+    }
+  }, [activeMatchIndex, content, findOpen, findQuery])
+
+  const stepMatch = useCallback(
+    (delta: number) => {
+      if (matchTotal <= 0) return
+      shouldScrollRef.current = true
+      setMatchCursor((prev) => {
+        const base = prev.key === cursorKey ? prev.index : 0
+        const next = (((base + delta) % matchTotal) + matchTotal) % matchTotal
+        return { key: cursorKey, index: next }
+      })
+    },
+    [cursorKey, matchTotal]
+  )
+
+  const handleContainerKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
+        event.preventDefault()
+        event.stopPropagation()
+        setFindOpen(true)
+        focusFindInput()
+      } else if (event.key === "Escape" && findOpen) {
+        event.preventDefault()
+        setFindOpen(false)
+      }
+    },
+    [findOpen, focusFindInput]
+  )
   // A UNC-hosted document (//server/share/…) cannot have its local
   // sub-resources resolved: the "./x" → rehype-harden → "/x" round trip
   // drops the //server/share authority, and a collapsed single-slash
@@ -589,23 +803,96 @@ export function MarkdownDocumentPreview({
 
   return (
     <div
-      className={cn(
-        "h-full overflow-auto p-6 [&_a_img]:inline [&_ol]:list-decimal [&_ul]:list-disc [&_ol]:pl-6 [&_ul]:pl-6",
-        className
-      )}
+      tabIndex={-1}
+      onKeyDown={handleContainerKeyDown}
+      className="relative h-full min-h-0 outline-none"
     >
-      <Streamdown
-        plugins={plugins}
-        remarkPlugins={previewRemarkPlugins}
-        mode="static"
-        parseIncompleteMarkdown={false}
-        // Tables grow to their full height: no inner vertical scroll.
-        tableMaxHeight={0}
-        rehypePlugins={previewRehypePlugins}
-        components={components}
-      >
-        {preprocessed}
-      </Streamdown>
+      {findOpen && (
+        <div
+          data-md-find-bar=""
+          className="absolute top-3 right-12 z-20 flex h-8 items-center gap-1.5 rounded-full border border-border/80 bg-popover/95 px-2.5 text-xs shadow-lg backdrop-blur-md"
+        >
+          <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <input
+            ref={findInputRef}
+            type="text"
+            value={findQuery}
+            placeholder={t("pdfFind")}
+            aria-label={t("pdfFind")}
+            onChange={(event) => {
+              shouldScrollRef.current = true
+              setFindQuery(event.target.value)
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault()
+                stepMatch(event.shiftKey ? -1 : 1)
+              } else if (event.key === "Escape") {
+                event.preventDefault()
+                event.stopPropagation()
+                setFindOpen(false)
+              }
+            }}
+            className="w-36 bg-transparent text-xs text-foreground placeholder:text-muted-foreground focus:outline-none sm:w-44"
+          />
+          <span className="min-w-10 text-right font-mono text-2xs text-muted-foreground tabular-nums">
+            {!findQuery
+              ? ""
+              : matchTotal > 0
+                ? `${activeMatchIndex + 1} / ${matchTotal}`
+                : t("pdfFindNoMatches")}
+          </span>
+          <div className="mx-0.5 h-3.5 w-px bg-border/70" />
+          <button
+            type="button"
+            onClick={() => stepMatch(-1)}
+            disabled={matchTotal === 0}
+            aria-label={t("pdfFindPrevious")}
+            title={t("pdfFindPrevious")}
+            className="inline-flex h-5 w-5 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-35"
+          >
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => stepMatch(1)}
+            disabled={matchTotal === 0}
+            aria-label={t("pdfFindNext")}
+            title={t("pdfFindNext")}
+            className="inline-flex h-5 w-5 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-35"
+          >
+            <ChevronDown className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setFindOpen(false)}
+            aria-label={t("closeFind")}
+            title={t("closeFind")}
+            className="inline-flex h-5 w-5 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+      <div className={cn("h-full overflow-auto", className)}>
+        <div
+          ref={articleRef}
+          className="mx-auto w-full max-w-3xl px-6 py-7 leading-7 sm:px-9 [&_a_img]:inline [&_h1]:tracking-tight [&_h2]:mt-7 [&_h3]:mt-5 [&_ol]:list-decimal [&_ol]:pl-6 [&_ul]:list-disc [&_ul]:pl-6 [&_:not(pre)>code]:rounded-md [&_:not(pre)>code]:border [&_:not(pre)>code]:border-border/65 [&_:not(pre)>code]:bg-muted/65 [&_:not(pre)>code]:px-1.5 [&_:not(pre)>code]:py-0.5 [&_:not(pre)>code]:text-[0.875em]"
+        >
+          <Streamdown
+            plugins={plugins}
+            remarkPlugins={previewRemarkPlugins}
+            mode="static"
+            parseIncompleteMarkdown={false}
+            // Tables grow to their full height: no inner vertical scroll.
+            tableMaxHeight={0}
+            rehypePlugins={previewRehypePlugins}
+            components={components}
+          >
+            {preprocessed}
+          </Streamdown>
+        </div>
+      </div>
     </div>
   )
 }

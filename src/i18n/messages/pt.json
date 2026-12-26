@@ -3014,7 +3014,24 @@
       "switchToSession": "Alternar para esta sessão",
       "keepCurrentSessionFiles": "Manter apenas a sessão atual",
       "closeSessionFilesMenu": "Fechar arquivos da sessão ({count})",
-      "closeOtherSessionFilesMenu": "Fechar arquivos de outras sessões ({count})"
+      "closeOtherSessionFilesMenu": "Fechar arquivos de outras sessões ({count})",
+      "showChanges": "Mostrar alterações",
+      "hideChanges": "Ocultar alterações",
+      "noChanges": "Sem alterações não confirmadas",
+      "uncommittedChangesStat": "Alterações não confirmadas: +{additions} -{deletions}",
+      "viewSource": "Ver código-fonte",
+      "renderedPreview": "Pré-visualização",
+      "viewModeMenu": "Opções de visualização",
+      "wordWrap": "Quebra automática de linha",
+      "findInFile": "Localizar no arquivo",
+      "open": "Abrir",
+      "openWithApp": "Abrir no {app}",
+      "defaultApp": "Aplicativo padrão",
+      "builtinTerminal": "Terminal integrado",
+      "revealInFolder": "Mostrar na pasta",
+      "copyRelativePath": "Copiar caminho relativo",
+      "toggleFileTree": "Árvore de arquivos",
+      "openExternalFailed": "Falha ao abrir"
     },
     "terminal": {
       "rename": "Renomear",
@@ -3174,7 +3191,12 @@
       "officeWatchFailed": "Não foi possível iniciar a visualização ao vivo",
       "officeWatchRetry": "Tentar novamente",
       "officeServerInstallHint": "O OfficeCLI precisa estar instalado no host do servidor. Execute este comando lá e tente novamente:",
-      "officeRemoteDesktopUnsupported": "A pré-visualização ao vivo não está disponível em uma janela de área de trabalho remota. Abra este espaço de trabalho na interface web do servidor para visualizar arquivos do Office."
+      "officeRemoteDesktopUnsupported": "A pré-visualização ao vivo não está disponível em uma janela de área de trabalho remota. Abra este espaço de trabalho na interface web do servidor para visualizar arquivos do Office.",
+      "copyFileContent": "Copiar conteúdo do arquivo",
+      "copiedFileContent": "Conteúdo copiado",
+      "diffSplit": "Dividido",
+      "diffInline": "Em linha",
+      "closeFind": "Fechar busca"
     },
     "fileViewer": {
       "title": "Pré-visualização do ficheiro",

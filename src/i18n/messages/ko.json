@@ -3014,7 +3014,24 @@
       "switchToSession": "이 세션으로 전환",
       "keepCurrentSessionFiles": "현재 세션만 유지",
       "closeSessionFilesMenu": "이 세션의 파일 닫기 ({count})",
-      "closeOtherSessionFilesMenu": "다른 세션의 파일 닫기 ({count})"
+      "closeOtherSessionFilesMenu": "다른 세션의 파일 닫기 ({count})",
+      "showChanges": "변경 사항 표시",
+      "hideChanges": "변경 사항 숨기기",
+      "noChanges": "커밋되지 않은 변경 사항 없음",
+      "uncommittedChangesStat": "미커밋 변경: +{additions} -{deletions}",
+      "viewSource": "소스 보기",
+      "renderedPreview": "렌더링 미리보기",
+      "viewModeMenu": "보기 옵션",
+      "wordWrap": "자동 줄 바꿈",
+      "findInFile": "파일에서 찾기",
+      "open": "열기",
+      "openWithApp": "{app}에서 열기",
+      "defaultApp": "기본 앱",
+      "builtinTerminal": "내장 터미널",
+      "revealInFolder": "폴더에서 표시",
+      "copyRelativePath": "상대 경로 복사",
+      "toggleFileTree": "파일 트리",
+      "openExternalFailed": "열기 실패"
     },
     "terminal": {
       "rename": "이름 변경",
@@ -3174,7 +3191,12 @@
       "officeWatchFailed": "실시간 미리보기를 시작할 수 없습니다",
       "officeWatchRetry": "다시 시도",
       "officeServerInstallHint": "OfficeCLI는 서버 호스트에 설치해야 합니다. 서버에서 다음 명령을 실행한 후 다시 시도하세요:",
-      "officeRemoteDesktopUnsupported": "원격 데스크톱 창에서는 실시간 미리보기를 사용할 수 없습니다. Office 파일을 미리 보려면 서버의 웹 UI에서 이 작업 공간을 여세요."
+      "officeRemoteDesktopUnsupported": "원격 데스크톱 창에서는 실시간 미리보기를 사용할 수 없습니다. Office 파일을 미리 보려면 서버의 웹 UI에서 이 작업 공간을 여세요.",
+      "copyFileContent": "파일 내용 복사",
+      "copiedFileContent": "파일 내용 복사됨",
+      "diffSplit": "분할",
+      "diffInline": "인라인",
+      "closeFind": "찾기 닫기"
     },
     "fileViewer": {
       "title": "파일 미리보기",

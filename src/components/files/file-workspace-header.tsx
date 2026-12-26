@@ -1,35 +1,63 @@
 "use client"
 
-import { useMemo } from "react"
+import { useCallback, useMemo } from "react"
 import {
   AppWindow,
+  Check,
+  ChevronDown,
   Code,
   Copy,
   Download,
   EllipsisVertical,
   ExternalLink,
   Eye,
+  FileDiff,
+  FileSearch,
+  Folder,
+  FolderOpen,
   Frame,
   RotateCw,
   ShieldCheck,
   ShieldOff,
+  SquareTerminal,
+  WrapText,
 } from "lucide-react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import { openPath } from "@/lib/platform"
+import {
+  isLocalDesktop,
+  isRemoteDesktopWindow,
+  openLocalFile,
+  openPath,
+  revealItemInDir,
+} from "@/lib/platform"
 import { isHtmlPreviewable } from "@/lib/language-detect"
 import {
   downloadWorkspaceFile,
   isWorkspaceFileApiAvailable,
+  openInExternalApp,
   WORKSPACE_DOWNLOAD_CANCELLED,
 } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { findOwningFolder, splitAbsPath } from "@/lib/file-open-target"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
+import { useOptionalAuxPanelContext } from "@/contexts/aux-panel-context"
+import { useMobileUi } from "@/contexts/mobile-ui-context"
+import { useOptionalTerminalContext } from "@/contexts/terminal-context"
 import {
   useWorkspaceActions,
   useWorkspaceFileTabs,
 } from "@/contexts/workspace-context"
+import {
+  DEFAULT_APP_TARGET_ID,
+  ExternalAppIcon,
+  setPreferredExternalOpenAppId,
+  useExternalOpenApps,
+} from "@/components/files/external-open-apps"
+import {
+  setInPlaceDiffActive,
+  useFilePanelControls,
+} from "@/components/files/file-panel-controls"
 import { FilePathBreadcrumb } from "@/components/files/file-path-breadcrumb"
 import { useHtmlPreviewControls } from "@/components/files/html-preview-controls"
 import {
@@ -45,71 +73,199 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { cn, copyTextFromMenu } from "@/lib/utils"
 
+interface PrimaryOpenTarget {
+  id: string
+  label: string
+  supportsLine: boolean
+}
+
+const pillBtn =
+  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border border-border/75 bg-muted/45 px-2.5 text-xs font-medium text-foreground/85 transition-colors hover:border-border hover:bg-muted/85 hover:text-foreground disabled:pointer-events-none disabled:opacity-45"
+
+const pillBtnActive =
+  "border-primary/45 bg-primary/12 text-primary hover:border-primary/60 hover:bg-primary/18 hover:text-primary"
+
+const iconPillBtn =
+  "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border/75 bg-muted/45 text-foreground/80 transition-colors hover:border-border hover:bg-muted/85 hover:text-foreground disabled:pointer-events-none disabled:opacity-45"
+
 /**
- * Desktop file-detail header: the active file's name on the left, its file-type
- * actions on the right — the markdown/html preview⇄source toggle, the HTML
- * preview's own controls (see below), a download button where the file lives on
- * a machine this window cannot reach into, and a "more" menu for everything
- * that does not earn a permanent button (open in the system browser, copy path,
- * reload, switch renderer). Self-hides for a browser tab, whose toolbar is its
- * own header (see below). Maximize/restore lives in the file tab strip
- * (`FileWorkspaceTabBar`, embedded) instead, flush right of the tabs.
+ * Codex-inspired file-detail header: the active file's clickable breadcrumb
+ * (plus uncommitted `+N -M` diff stats) on the left, and a tactile pill action
+ * cluster on the right — in-place Git changes toggle, view-mode split pill
+ * (`查看源代码 ⌄` / `预览 ⌄`), in-file find (`📄🔍`), external app split launcher
+ * (`[ <IDE> 打开 | ⌄ ]` with auto-detected local editors, terminals, reveal in
+ * folder, and path copy), and quick file-tree reveal (`📁`).
  *
- * An HTML preview rendered in this column draws NO header strip of its own
- * (`chrome="hoisted"`); it publishes its controls and they are shown here, so
- * the document sits under one row of chrome instead of two. Its scripts switch
- * stays a visible button — it is the one security decision on this row, and a
- * toggle whose state you cannot see without opening a menu is not a toggle.
- * The other surfaces that render the same preview (the transcript's file
- * viewer drawer, the canvas file card) have no such header and keep the
- * preview's own strip.
- *
- * Rendered in two places (`app/workspace/layout.tsx`): under the desktop file
- * column's tab strip, and as the mobile file view's ONLY header — there is no
- * tab strip there, so a mobile browser tab ends up with no header at all. That
- * is intended: on mobile a browser tab is a `BrowserBridgeView`, which carries
- * the address and its own buttons in a row of the same shape.
- *
- * Sits above every `FileWorkspacePanel` render branch (editor / preview /
- * diff / image / PDF / office), so it wraps them all uniformly.
+ * Self-hides for browser and ask tabs. Preserves hoisted HTML preview security
+ * controls and remote-workspace file download tickets.
  */
 export function FileWorkspaceHeader() {
   const t = useTranslations("Folder.fileWorkspace")
-  // Copying a path is the file tree's own menu row, word for word — same
-  // action, same wording, no second set of strings to keep in step.
   const tFileTree = useTranslations("Folder.fileTreeTab")
+  const mobileUi = useMobileUi()
+  const auxPanel = useOptionalAuxPanelContext()
+  const terminalCtx = useOptionalTerminalContext()
   const { activeFileTab, activeFileTabId, previewFileTabIds } =
     useWorkspaceFileTabs()
   const { toggleFileTabPreview } = useWorkspaceActions()
-  // Present only while an HTML preview is on screen in this column — its
-  // renderer publishes them and takes them away when it unmounts.
   const preview = useHtmlPreviewControls(activeFileTabId)
-  // Where the download button's ticket is rooted (see below). Inside a
-  // registered folder: that folder, with the path relative to it — the request
-  // the file tree's own download row makes. In no registered folder: the
-  // file's own directory and its name, which is the root the editor reads it
-  // through (`readFileForEdit(dir, name)`), so every file this column can show
-  // can also be downloaded. Resolved before the early return below — hooks are
-  // unconditional.
+  const panelControls = useFilePanelControls(activeFileTabId)
+
   const allFolders = useAppWorkspaceStore((s) => s.allFolders)
   const activeAbsPath = activeFileTab?.path ?? null
+  const owningFolder = useMemo(
+    () => (activeAbsPath ? findOwningFolder(activeAbsPath, allFolders) : null),
+    [activeAbsPath, allFolders]
+  )
+  const fileIo = useMemo(
+    () => (activeAbsPath ? splitAbsPath(activeAbsPath) : null),
+    [activeAbsPath]
+  )
   const downloadTarget = useMemo(() => {
     if (!activeAbsPath) return null
-    const owning = findOwningFolder(activeAbsPath, allFolders)
-    if (owning) return { rootPath: owning.rootPath, path: owning.relPath }
-    const io = splitAbsPath(activeAbsPath)
-    return io ? { rootPath: io.rootPath, path: io.ioPath } : null
-  }, [activeAbsPath, allFolders])
-  // Extension file viewers (plan §8.5) matching this tab: none while
-  // extensions are off or nothing matches, and then the row is unchanged.
+    if (owningFolder) {
+      return { rootPath: owningFolder.rootPath, path: owningFolder.relPath }
+    }
+    return fileIo ? { rootPath: fileIo.rootPath, path: fileIo.ioPath } : null
+  }, [activeAbsPath, fileIo, owningFolder])
+
   const fileViewers = useFileTabViewers(activeFileTab)
 
-  // A browser tab has no title row: its own toolbar (address bar and page
-  // controls) becomes the top row of the column instead. Two rows of chrome
-  // above a web page is one too many, and neither said anything the other
-  // did not — the page title is already on the tab (in full on hover), and
-  // the address bar names the page better than a repeated title. None of the
-  // actions below apply to a browser tab either; they are all `kind: "file"`.
+  const remoteDesktop =
+    typeof isRemoteDesktopWindow === "function"
+      ? isRemoteDesktopWindow()
+      : false
+  const localDesktop =
+    typeof isLocalDesktop === "function" ? isLocalDesktop() : false
+  const canLaunchHostApps =
+    Boolean(activeAbsPath) && !mobileUi && !remoteDesktop
+
+  const { apps: detectedApps, preferredAppId } =
+    useExternalOpenApps(canLaunchHostApps)
+
+  const detectedEditors = useMemo(
+    () => detectedApps.filter((app) => app.kind === "editor"),
+    [detectedApps]
+  )
+  const detectedTerminals = useMemo(
+    () => detectedApps.filter((app) => app.kind === "terminal"),
+    [detectedApps]
+  )
+
+  const canOpenDefaultApp =
+    localDesktop && activeFileTab?.kind === "file" && Boolean(activeAbsPath)
+
+  const primaryOpenTarget = useMemo<PrimaryOpenTarget | null>(() => {
+    if (!canLaunchHostApps) return null
+    if (preferredAppId) {
+      const matchedEditor = detectedEditors.find(
+        (app) => app.id === preferredAppId
+      )
+      if (matchedEditor) {
+        return {
+          id: matchedEditor.id,
+          label: matchedEditor.label,
+          supportsLine: matchedEditor.supportsLine,
+        }
+      }
+      if (preferredAppId === DEFAULT_APP_TARGET_ID && canOpenDefaultApp) {
+        return {
+          id: DEFAULT_APP_TARGET_ID,
+          label: t("defaultApp"),
+          supportsLine: false,
+        }
+      }
+    }
+    if (detectedEditors.length > 0) {
+      const first = detectedEditors[0]
+      return {
+        id: first.id,
+        label: first.label,
+        supportsLine: first.supportsLine,
+      }
+    }
+    if (canOpenDefaultApp) {
+      return {
+        id: DEFAULT_APP_TARGET_ID,
+        label: t("defaultApp"),
+        supportsLine: false,
+      }
+    }
+    return null
+  }, [canLaunchHostApps, canOpenDefaultApp, detectedEditors, preferredAppId, t])
+
+  const cursorLine = panelControls?.cursorLine ?? null
+
+  const handleLaunchExternalTarget = useCallback(
+    (targetId: string, rememberPreference: boolean) => {
+      if (!activeAbsPath) return
+      if (rememberPreference) {
+        setPreferredExternalOpenAppId(targetId)
+      }
+      if (targetId === DEFAULT_APP_TARGET_ID) {
+        void openLocalFile(activeAbsPath).catch((error) => {
+          toast.error(t("openExternalFailed"), {
+            description: toErrorMessage(error),
+          })
+        })
+        return
+      }
+      const appMeta = detectedApps.find((app) => app.id === targetId)
+      const lineArg =
+        appMeta?.supportsLine && cursorLine && cursorLine > 1
+          ? cursorLine
+          : undefined
+      void openInExternalApp(targetId, activeAbsPath, lineArg).catch(
+        (error) => {
+          toast.error(t("openExternalFailed"), {
+            description: toErrorMessage(error),
+          })
+        }
+      )
+    },
+    [activeAbsPath, cursorLine, detectedApps, t]
+  )
+
+  const workingDirectoryForTerminal =
+    fileIo?.rootPath ?? owningFolder?.rootPath ?? null
+
+  const handleOpenBuiltinTerminal = useCallback(() => {
+    if (!terminalCtx || !workingDirectoryForTerminal) return
+    const label = activeFileTab?.title ?? ""
+    void terminalCtx
+      .createTerminalInDirectory(
+        workingDirectoryForTerminal,
+        label || undefined
+      )
+      .then((id) => {
+        if (!id) {
+          toast.error(tFileTree("toasts.openBuiltinTerminalFailed"))
+        }
+      })
+  }, [
+    activeFileTab?.title,
+    tFileTree,
+    terminalCtx,
+    workingDirectoryForTerminal,
+  ])
+
+  const handleToggleOrRevealFileTree = useCallback(() => {
+    if (!auxPanel) return
+    if (auxPanel.isOpen && auxPanel.activeTab === "file_tree") {
+      auxPanel.setOpen(false)
+      return
+    }
+    if (owningFolder) {
+      const rel = owningFolder.relPath.replace(/\\/g, "/")
+      const lastSlash = rel.lastIndexOf("/")
+      if (lastSlash > 0) {
+        auxPanel.revealInFileTree(rel.slice(0, lastSlash))
+        return
+      }
+    }
+    auxPanel.openTab("file_tree")
+  }, [auxPanel, owningFolder])
+
   if (
     !activeFileTab ||
     activeFileTab.kind === "browser" ||
@@ -119,37 +275,42 @@ export function FileWorkspaceHeader() {
   }
 
   const displayTitle = activeFileTab.title
-
   const isDiff =
     activeFileTab.kind === "diff" || activeFileTab.kind === "rich-diff"
   const isDirty =
     activeFileTab.kind === "file" && Boolean(activeFileTab.isDirty)
-  // Mirror the gating the file tab strip used (file-workspace-tab-bar.tsx):
-  // preview toggle for markdown/html, browser-open for html.
   const canPreview =
     activeFileTab.kind === "file" &&
     (activeFileTab.language === "markdown" ||
       isHtmlPreviewable(activeFileTab.path))
   const canOpenInBrowser =
-    activeFileTab.kind === "file" && isHtmlPreviewable(activeFileTab.path)
+    activeFileTab.kind === "file" &&
+    isHtmlPreviewable(activeFileTab.path) &&
+    !remoteDesktop
   const isPreviewActive =
     canPreview && activeFileTabId
       ? previewFileTabIds.has(activeFileTabId)
       : false
+  const isInPlaceDiff = Boolean(panelControls?.changesToggle?.active && !isDiff)
+  const effectivePreviewShown = isPreviewActive && !isInPlaceDiff
+
   const path = activeFileTab.path
-  // The menu is worth a button only if it has something in it: a diff tab has
-  // no path to copy and nothing to open.
-  const hasMenu = Boolean(
-    path || preview?.reload || preview?.switchEngine || canOpenInBrowser
+  const canOpenBuiltinTerminal = Boolean(
+    terminalCtx && workingDirectoryForTerminal
   )
-  // Downloading is for the windows whose workspace lives on ANOTHER machine —
-  // the server-hosted build, or a remote-desktop window: there the bytes have
-  // to be brought to the user, and a download ticket is how they travel (the
-  // same route the file tree's own download row takes, and the same gate:
-  // `isWorkspaceFileApiAvailable`). A local desktop window already has the
-  // file on disk, where the button would be dead weight. Only a file tab: a
-  // diff shows two versions of a file, and even the one that carries the
-  // file's absolute path (the external-conflict compare) is not the file.
+  const canRevealInFolder = localDesktop && Boolean(path)
+
+  const hasMenu = Boolean(
+    path ||
+    preview?.reload ||
+    preview?.switchEngine ||
+    canOpenInBrowser ||
+    detectedEditors.length > 0 ||
+    detectedTerminals.length > 0 ||
+    canOpenDefaultApp ||
+    canOpenBuiltinTerminal
+  )
+
   const canDownload =
     activeFileTab.kind === "file" &&
     downloadTarget !== null &&
@@ -165,10 +326,6 @@ export function FileWorkspaceHeader() {
           downloadTarget.path,
           name
         )
-        // Web hands the transfer to the browser's own download manager
-        // ("started"), which reports its progress itself — a toast there would
-        // be noise. Only the remote-desktop save dialog has an outcome worth
-        // reporting.
         if (result.status === "started") return
         if (result.status === WORKSPACE_DOWNLOAD_CANCELLED) return
         if (result.savedPath) {
@@ -184,27 +341,33 @@ export function FileWorkspaceHeader() {
     })()
   }
 
-  const actionBtn =
-    "flex h-7 w-7 shrink-0 items-center justify-center rounded-4xl hover:bg-primary/8 transition-colors"
+  const switchToPreviewMode = (wantPreview: boolean) => {
+    if (!activeFileTabId) return
+    if (isInPlaceDiff) {
+      setInPlaceDiffActive(activeFileTabId, false)
+    }
+    if (isPreviewActive !== wantPreview) {
+      toggleFileTabPreview(activeFileTabId)
+    }
+  }
+
+  const handlePrimaryViewToggle = () => {
+    if (!activeFileTabId) return
+    if (isInPlaceDiff) {
+      setInPlaceDiffActive(activeFileTabId, false)
+      return
+    }
+    toggleFileTabPreview(activeFileTabId)
+  }
+
+  const fileTreeActive = Boolean(
+    auxPanel?.isOpen && auxPanel.activeTab === "file_tree"
+  )
+  const showFileTreePill = Boolean(auxPanel && !mobileUi)
 
   return (
-    // Transparent like the conversation detail header
-    // (conversation-detail-header.tsx): the title header merges with the canvas
-    // below it (editor / preview) instead of being a frosted band. With a
-    // workspace background image on, the tab strip above it is transparent too,
-    // so the whole top of the column reveals the canvas.
     <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border/50 px-3">
-      {/* No leading file-type icon — the folder name leads the breadcrumb, and
-          the text matches the conversation detail header's `text-sm` title.
-          `grow shrink basis-32` rather than `flex-1`: a zero basis makes this
-          the first thing flex takes width from, so in a narrow column the file
-          name vanished while a passive note next to it kept its full width.
-          With a basis it gives way in proportion, like everything else on the
-          row. (Longhands on purpose — `flex-1` is a shorthand and would fight
-          `basis-*` on generated-CSS order rather than on class order.) */}
-      <div className="flex min-w-0 shrink grow basis-32 items-center gap-1.5 text-sm">
-        {/* Diff tabs have no single navigable path — keep them as a plain
-            title. Plain files render a clickable path breadcrumb. */}
+      <div className="flex min-w-0 shrink grow basis-32 items-center gap-2 text-sm">
         {isDiff || !activeFileTab.path ? (
           <span
             className="truncate text-foreground/90"
@@ -220,24 +383,34 @@ export function FileWorkspaceHeader() {
             isDirty={isDirty}
           />
         )}
-      </div>
-      {/* What gives way in a narrow column, in order: the breadcrumb (it is
-          `flex-1` on a zero basis, so it holds no width of its own), then the
-          note, then the scripts label down to its bare icon. The icon buttons
-          are `shrink-0` and stay whole — a row that squeezes its last button
-          out of the container has lost an action, not saved space. */}
-      <div className="flex min-w-0 shrink items-center gap-0.5">
-        {preview?.note && (
-          // Capped at 10rem: a remark about the document must not push the
-          // file's own name off its header. Past the cap it ellipsizes and the
-          // tooltip carries the sentence.
+        {!isDiff && panelControls?.gitDiffStats && (
           <span
-            className="mr-1 max-w-40 truncate text-2xs text-muted-foreground"
+            className="hidden shrink-0 items-center gap-1 rounded-full bg-muted/60 px-2 py-0.5 font-mono text-2xs tabular-nums sm:inline-flex"
+            title={t("uncommittedChangesStat", {
+              additions: panelControls.gitDiffStats.additions,
+              deletions: panelControls.gitDiffStats.deletions,
+            })}
+          >
+            <span className="text-emerald-600 dark:text-emerald-400">
+              +{panelControls.gitDiffStats.additions}
+            </span>
+            <span className="text-red-600 dark:text-red-400">
+              -{panelControls.gitDiffStats.deletions}
+            </span>
+          </span>
+        )}
+      </div>
+
+      <div className="flex min-w-0 shrink items-center gap-1.5">
+        {preview?.note && (
+          <span
+            className="mr-0.5 max-w-40 truncate text-2xs text-muted-foreground"
             title={preview.note}
           >
             {preview.note}
           </span>
         )}
+
         {preview && (
           <button
             type="button"
@@ -246,10 +419,10 @@ export function FileWorkspaceHeader() {
             disabled={preview.scripts.disabled}
             title={preview.scripts.hint}
             className={cn(
-              "inline-flex h-7 min-w-0 items-center gap-1.5 rounded-4xl px-2.5 text-xs transition-colors disabled:opacity-50",
+              pillBtn,
               preview.scripts.on
-                ? "text-amber-600 hover:bg-amber-500/10 dark:text-amber-500"
-                : "text-muted-foreground hover:bg-primary/8"
+                ? "border-amber-500/40 bg-amber-500/10 text-amber-600 hover:bg-amber-500/16 dark:text-amber-400"
+                : "text-muted-foreground"
             )}
           >
             {preview.scripts.on ? (
@@ -260,37 +433,177 @@ export function FileWorkspaceHeader() {
             <span className="truncate">{preview.scripts.label}</span>
           </button>
         )}
+
+        {/* Pill 1: [ ± 显示更改 ] / [ ± 隐藏更改 ] */}
+        {panelControls?.changesToggle && (
+          <button
+            type="button"
+            onClick={panelControls.changesToggle.toggle}
+            aria-pressed={panelControls.changesToggle.active}
+            disabled={
+              !panelControls.changesToggle.available &&
+              !panelControls.changesToggle.active
+            }
+            aria-label={
+              panelControls.changesToggle.active
+                ? t("hideChanges")
+                : t("showChanges")
+            }
+            title={
+              !panelControls.changesToggle.available &&
+              !panelControls.changesToggle.active
+                ? t("noChanges")
+                : panelControls.changesToggle.active
+                  ? t("hideChanges")
+                  : t("showChanges")
+            }
+            className={cn(
+              pillBtn,
+              mobileUi && "w-7 justify-center px-0",
+              panelControls.changesToggle.active && pillBtnActive
+            )}
+          >
+            <FileDiff className="h-3.5 w-3.5 shrink-0" />
+            {!mobileUi && (
+              <span>
+                {panelControls.changesToggle.active
+                  ? t("hideChanges")
+                  : t("showChanges")}
+              </span>
+            )}
+          </button>
+        )}
+
         {activeFileTabId && (
           <ExtensionFileViewerSwitch
             tabId={activeFileTabId}
             viewers={fileViewers}
-            className={actionBtn}
+            className={iconPillBtn}
           />
         )}
+
+        {/* Pill 2: [ 查看源代码 | ⌄ ] / [ 预览 | ⌄ ] Split Pill */}
         {canPreview && activeFileTabId && !fileViewers.chosen && (
+          <>
+            <button
+              type="button"
+              onClick={handlePrimaryViewToggle}
+              aria-label={
+                effectivePreviewShown ? t("editSource") : t("preview")
+              }
+              title={effectivePreviewShown ? t("editSource") : t("preview")}
+              className={cn(
+                pillBtn,
+                !mobileUi && "rounded-r-none border-r-0 pr-2"
+              )}
+            >
+              {effectivePreviewShown ? (
+                <Code className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <Eye className="h-3.5 w-3.5 shrink-0" />
+              )}
+              {!mobileUi && (
+                <span>
+                  {effectivePreviewShown ? t("viewSource") : t("preview")}
+                </span>
+              )}
+            </button>
+            {!mobileUi && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label={t("viewModeMenu")}
+                    title={t("viewModeMenu")}
+                    className="-ml-1.5 inline-flex h-7 shrink-0 items-center justify-center rounded-r-full border border-border/75 border-l-border/55 bg-muted/45 px-1.5 text-muted-foreground transition-colors hover:border-border hover:bg-muted/85 hover:text-foreground"
+                  >
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  align="end"
+                  className="min-w-44 rounded-2xl p-1.5"
+                >
+                  <DropdownMenuItem onSelect={() => switchToPreviewMode(true)}>
+                    <Eye className="h-4 w-4" />
+                    <span>{t("renderedPreview")}</span>
+                    {effectivePreviewShown && (
+                      <Check className="ml-auto h-3.5 w-3.5 text-primary" />
+                    )}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => switchToPreviewMode(false)}>
+                    <Code className="h-4 w-4" />
+                    <span>{t("viewSource")}</span>
+                    {!isPreviewActive && !isInPlaceDiff && (
+                      <Check className="ml-auto h-3.5 w-3.5 text-primary" />
+                    )}
+                  </DropdownMenuItem>
+                  {panelControls?.wordWrap && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        onSelect={panelControls.wordWrap.toggle}
+                      >
+                        <WrapText className="h-4 w-4" />
+                        <span>{t("wordWrap")}</span>
+                        {panelControls.wordWrap.on && (
+                          <Check className="ml-auto h-3.5 w-3.5 text-primary" />
+                        )}
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+          </>
+        )}
+
+        {/* Pill 3: [ 📄🔍 ] In-File Find */}
+        {panelControls?.find && (
           <button
             type="button"
-            onClick={() => toggleFileTabPreview(activeFileTabId)}
-            className={cn(actionBtn, isPreviewActive && "text-primary")}
-            aria-label={isPreviewActive ? t("editSource") : t("preview")}
-            title={isPreviewActive ? t("editSource") : t("preview")}
-          >
-            {isPreviewActive ? (
-              <Code className="h-4 w-4" />
-            ) : (
-              <Eye className="h-4 w-4" />
+            onClick={panelControls.find.trigger}
+            aria-pressed={panelControls.find.active}
+            aria-label={t("findInFile")}
+            title={t("findInFile")}
+            className={cn(
+              iconPillBtn,
+              panelControls.find.active && pillBtnActive
             )}
+          >
+            <FileSearch className="h-3.5 w-3.5" />
           </button>
         )}
+
+        {/* Remote / Server Download Ticket Button */}
         {canDownload && (
           <button
             type="button"
             onClick={handleDownload}
-            className={actionBtn}
+            className={iconPillBtn}
             aria-label={tFileTree("download")}
             title={tFileTree("download")}
           >
-            <Download className="h-4 w-4" />
+            <Download className="h-3.5 w-3.5" />
+          </button>
+        )}
+
+        {/* Pill 4: [ <AppIcon> 打开 | ⌄ ] Split Pill (or standalone menu button) */}
+        {primaryOpenTarget && hasMenu && (
+          <button
+            type="button"
+            onClick={() =>
+              handleLaunchExternalTarget(primaryOpenTarget.id, false)
+            }
+            aria-label={t("openWithApp", { app: primaryOpenTarget.label })}
+            title={t("openWithApp", { app: primaryOpenTarget.label })}
+            className={cn(pillBtn, "rounded-r-none border-r-0 pr-2")}
+          >
+            <ExternalAppIcon
+              appId={primaryOpenTarget.id}
+              className="h-3.5 w-3.5"
+            />
+            <span>{t("open")}</span>
           </button>
         )}
         {hasMenu && (
@@ -298,24 +611,81 @@ export function FileWorkspaceHeader() {
             <DropdownMenuTrigger asChild>
               <button
                 type="button"
-                className={actionBtn}
                 aria-label={t("more")}
                 title={t("more")}
+                className={
+                  primaryOpenTarget
+                    ? "-ml-1.5 inline-flex h-7 shrink-0 items-center justify-center rounded-r-full border border-border/75 border-l-border/55 bg-muted/45 px-1.5 text-muted-foreground transition-colors hover:border-border hover:bg-muted/85 hover:text-foreground"
+                    : iconPillBtn
+                }
               >
-                <EllipsisVertical className="h-4 w-4" />
+                {primaryOpenTarget ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <EllipsisVertical className="h-3.5 w-3.5" />
+                )}
               </button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-auto min-w-48">
+            <DropdownMenuContent
+              align="end"
+              className="w-auto min-w-52 rounded-2xl p-1.5"
+            >
+              {canLaunchHostApps &&
+                detectedEditors.map((app) => (
+                  <DropdownMenuItem
+                    key={app.id}
+                    onSelect={() => handleLaunchExternalTarget(app.id, true)}
+                  >
+                    <ExternalAppIcon appId={app.id} />
+                    <span>{app.label}</span>
+                    {primaryOpenTarget?.id === app.id && (
+                      <Check className="ml-auto h-3.5 w-3.5 text-primary" />
+                    )}
+                  </DropdownMenuItem>
+                ))}
+
+              {canOpenDefaultApp && (
+                <DropdownMenuItem
+                  onSelect={() =>
+                    handleLaunchExternalTarget(DEFAULT_APP_TARGET_ID, true)
+                  }
+                >
+                  <AppWindow className="h-4 w-4" />
+                  <span>{t("defaultApp")}</span>
+                  {primaryOpenTarget?.id === DEFAULT_APP_TARGET_ID && (
+                    <Check className="ml-auto h-3.5 w-3.5 text-primary" />
+                  )}
+                </DropdownMenuItem>
+              )}
+
+              {canLaunchHostApps &&
+                detectedTerminals.map((term) => (
+                  <DropdownMenuItem
+                    key={term.id}
+                    onSelect={() => handleLaunchExternalTarget(term.id, false)}
+                  >
+                    <ExternalAppIcon appId={term.id} />
+                    <span>{term.label}</span>
+                  </DropdownMenuItem>
+                ))}
+
+              {canOpenBuiltinTerminal && (
+                <DropdownMenuItem onSelect={handleOpenBuiltinTerminal}>
+                  <SquareTerminal className="h-4 w-4" />
+                  <span>{t("builtinTerminal")}</span>
+                </DropdownMenuItem>
+              )}
+
               {preview?.reload && (
                 <DropdownMenuItem onSelect={preview.reload.run}>
                   <RotateCw />
                   {preview.reload.label}
                 </DropdownMenuItem>
               )}
+
               {canOpenInBrowser && path && (
                 <DropdownMenuItem
                   onSelect={() => {
-                    // File tab paths are absolute — hand it straight to the OS.
                     openPath(path).catch(() => {})
                   }}
                 >
@@ -323,6 +693,7 @@ export function FileWorkspaceHeader() {
                   {t("openInSystemBrowser")}
                 </DropdownMenuItem>
               )}
+
               {preview?.switchEngine && (
                 <DropdownMenuItem onSelect={preview.switchEngine.run}>
                   {preview.switchEngine.to === "guest" ? (
@@ -333,14 +704,32 @@ export function FileWorkspaceHeader() {
                   {preview.switchEngine.label}
                 </DropdownMenuItem>
               )}
+
               {path && (
                 <>
-                  {(preview?.reload || preview?.switchEngine) && (
-                    <DropdownMenuSeparator />
+                  {(detectedEditors.length > 0 ||
+                    detectedTerminals.length > 0 ||
+                    canOpenDefaultApp ||
+                    canOpenBuiltinTerminal ||
+                    preview?.reload ||
+                    preview?.switchEngine ||
+                    canOpenInBrowser) && <DropdownMenuSeparator />}
+
+                  {canRevealInFolder && (
+                    <DropdownMenuItem
+                      onSelect={() => {
+                        void revealItemInDir(path).catch((error) => {
+                          toast.error(t("openExternalFailed"), {
+                            description: toErrorMessage(error),
+                          })
+                        })
+                      }}
+                    >
+                      <FolderOpen className="h-4 w-4" />
+                      <span>{t("revealInFolder")}</span>
+                    </DropdownMenuItem>
                   )}
-                  {/* Deferred: a menu item that copies while the menu is still
-                      open loses the selection to Radix's focus scope in the
-                      web build's execCommand fallback. */}
+
                   <DropdownMenuItem
                     onSelect={() => {
                       void copyTextFromMenu(path).then((ok) => {
@@ -355,10 +744,45 @@ export function FileWorkspaceHeader() {
                     <Copy />
                     {tFileTree("copyPath")}
                   </DropdownMenuItem>
+
+                  {owningFolder && (
+                    <DropdownMenuItem
+                      onSelect={() => {
+                        void copyTextFromMenu(owningFolder.relPath).then(
+                          (ok) => {
+                            toast[ok ? "success" : "error"](
+                              tFileTree(
+                                ok
+                                  ? "toasts.pathCopied"
+                                  : "toasts.copyPathFailed"
+                              )
+                            )
+                          }
+                        )
+                      }}
+                    >
+                      <Copy />
+                      {t("copyRelativePath")}
+                    </DropdownMenuItem>
+                  )}
                 </>
               )}
             </DropdownMenuContent>
           </DropdownMenu>
+        )}
+
+        {/* Pill 5: [ 📁 ] Toggle / Reveal in File Tree */}
+        {showFileTreePill && (
+          <button
+            type="button"
+            onClick={handleToggleOrRevealFileTree}
+            aria-pressed={fileTreeActive}
+            aria-label={t("toggleFileTree")}
+            title={t("toggleFileTree")}
+            className={cn(iconPillBtn, fileTreeActive && pillBtnActive)}
+          >
+            <Folder className="h-3.5 w-3.5" />
+          </button>
         )}
       </div>
     </div>

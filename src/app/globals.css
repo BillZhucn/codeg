@@ -6584,3 +6584,14 @@ button.pa-choice:enabled:not(.pa-choice-chosen):hover {
 :root[data-pa-roster-menu-open] [data-pa-roster-hovercard] {
   display: none;
 }
+
+/* Markdown document preview in-page search highlights (CSS Custom Highlight API). */
+::highlight(codeg-md-find) {
+  background-color: rgba(245, 158, 11, 0.24);
+  color: inherit;
+}
+
+::highlight(codeg-md-find-active) {
+  background-color: rgba(245, 158, 11, 0.52);
+  color: inherit;
+}

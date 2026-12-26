@@ -3014,7 +3014,24 @@
       "switchToSession": "このセッションに切り替え",
       "keepCurrentSessionFiles": "現在のセッションのみ残す",
       "closeSessionFilesMenu": "このセッションのファイルを閉じる（{count}）",
-      "closeOtherSessionFilesMenu": "他のセッションのファイルを閉じる（{count}）"
+      "closeOtherSessionFilesMenu": "他のセッションのファイルを閉じる（{count}）",
+      "showChanges": "変更を表示",
+      "hideChanges": "変更を非表示",
+      "noChanges": "未コミットの変更はありません",
+      "uncommittedChangesStat": "未コミットの変更: +{additions} -{deletions}",
+      "viewSource": "ソースを表示",
+      "renderedPreview": "プレビュー表示",
+      "viewModeMenu": "表示オプション",
+      "wordWrap": "右端で折り返す",
+      "findInFile": "ファイル内を検索",
+      "open": "開く",
+      "openWithApp": "{app} で開く",
+      "defaultApp": "既定のアプリ",
+      "builtinTerminal": "内蔵ターミナル",
+      "revealInFolder": "フォルダーで表示",
+      "copyRelativePath": "相対パスをコピー",
+      "toggleFileTree": "ファイルツリー",
+      "openExternalFailed": "開けませんでした"
     },
     "terminal": {
       "rename": "名前を変更",
@@ -3174,7 +3191,12 @@
       "officeWatchFailed": "ライブプレビューを開始できませんでした",
       "officeWatchRetry": "再試行",
       "officeServerInstallHint": "OfficeCLI はサーバーホストにインストールする必要があります。サーバーで次のコマンドを実行してから再試行してください：",
-      "officeRemoteDesktopUnsupported": "リモートデスクトップウィンドウではライブプレビューを利用できません。Office ファイルをプレビューするには、サーバーの Web UI でこのワークスペースを開いてください。"
+      "officeRemoteDesktopUnsupported": "リモートデスクトップウィンドウではライブプレビューを利用できません。Office ファイルをプレビューするには、サーバーの Web UI でこのワークスペースを開いてください。",
+      "copyFileContent": "ファイル内容をコピー",
+      "copiedFileContent": "コピーしました",
+      "diffSplit": "分割",
+      "diffInline": "インライン",
+      "closeFind": "検索を閉じる"
     },
     "fileViewer": {
       "title": "ファイルプレビュー",
