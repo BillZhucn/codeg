@@ -42,6 +42,7 @@ import {
   useConnectionStore,
   type ConnectionState,
 } from "@/contexts/acp-connections-context"
+import { BlockingPromptScrollArea } from "@/components/chat/blocking-prompt-scroll-area"
 import { ConnectionBlockingPrompts } from "@/components/chat/connection-blocking-prompts"
 import { ActivityLiveProvider } from "@/components/message/activity/activity-live-context"
 import { EMPTY_TOOL_APPROVALS } from "@/lib/activity/approval"
@@ -327,12 +328,14 @@ export function LiveTranscriptView({
     // its header (h-full here would overflow by the header's height).
     <div className="flex min-h-0 flex-1 flex-col">
       {connectionId && prompts && (
-        <ConnectionBlockingPrompts
-          connectionId={connectionId}
-          prompts={prompts}
-          agentType={agentType}
-          itemClassName="border-b border-border px-4 py-3"
-        />
+        <BlockingPromptScrollArea>
+          <ConnectionBlockingPrompts
+            connectionId={connectionId}
+            prompts={prompts}
+            agentType={agentType}
+            itemClassName="border-b border-border px-4 py-3"
+          />
+        </BlockingPromptScrollArea>
       )}
       {/* No padding of its own. `MessageListView` insets its own content —
           every virtualized row is wrapped in `mx-auto chat-row-w px-4` and the
@@ -340,7 +343,7 @@ export function LiveTranscriptView({
           padded wrapper here doubled it, and in a panel this narrow the two
           layers cost the transcript a visible chunk of its width. This is
           exactly how the main conversation panel mounts the same component. */}
-      <div className="min-h-0 flex-1">
+      <div className="min-h-0 flex-1 overflow-hidden">
         <ActivityLiveProvider value={activityLive}>
           <MessageListView
             conversationId={conversationId}
