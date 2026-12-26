@@ -1,4 +1,12 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { useEffect } from "react"
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -97,6 +105,8 @@ vi.mock("@/components/conversations/use-conversation-export", () => ({
 }))
 
 import enMessages from "@/i18n/messages/en.json"
+import { WorkbenchRouteProvider } from "@/contexts/workbench-route-context"
+import { useHistoryBackDismiss } from "@/hooks/use-history-back-dismiss"
 import {
   __resetTabQueuedWorkForTests,
   reportTabQueuedWork,
@@ -116,14 +126,23 @@ import {
   MobileNavigatorProvider,
   useMobileNavigator,
 } from "../mobile-navigator"
+import { MobileRouteBridge } from "../mobile-route-bridge"
 import {
   MOBILE_KEPT_CONVERSATIONS,
   MobileConversationHost,
 } from "./mobile-conversation-host"
 
+const navProbe: { current: ReturnType<typeof useMobileNavigator> | null } = {
+  current: null,
+}
+
 /** The host as the shell mounts it: fed the navigator's view. */
 function Host() {
-  const { view } = useMobileNavigator().location
+  const nav = useMobileNavigator()
+  useEffect(() => {
+    navProbe.current = nav
+  })
+  const { view } = nav.location
   const shown = view?.v === "conv" || view?.v === "new"
   return <MobileConversationHost view={view} shown={shown} />
 }
@@ -134,6 +153,21 @@ function renderHost(layout: MobileLayout = "compact") {
       <MobileLayoutProvider layout={layout}>
         <MobileNavigatorProvider>
           <Host />
+        </MobileNavigatorProvider>
+      </MobileLayoutProvider>
+    </NextIntlClientProvider>
+  )
+}
+
+function renderHostWithBridge(layout: MobileLayout = "compact") {
+  return render(
+    <NextIntlClientProvider locale="en" messages={enMessages}>
+      <MobileLayoutProvider layout={layout}>
+        <MobileNavigatorProvider>
+          <WorkbenchRouteProvider>
+            <MobileRouteBridge />
+            <Host />
+          </WorkbenchRouteProvider>
         </MobileNavigatorProvider>
       </MobileLayoutProvider>
     </NextIntlClientProvider>
@@ -264,6 +298,68 @@ describe("MobileConversationHost", () => {
     )
     expect(window.location.search).toBe("?tab=conversations&v=conv&id=9")
     expect(useTabStore.getState().tabs).toHaveLength(1)
+  })
+
+  it("returns directly to the initial page (not v=new) after pushing a new session, switching folder, opening a drawer and sending", async () => {
+    useAppWorkspaceStore.setState({
+      folders: [
+        { id: 1, name: "repo", path: "/repo" },
+        { id: 2, name: "other", path: "/other" },
+      ] as never,
+      allFolders: [
+        { id: 1, name: "repo", path: "/repo" },
+        { id: 2, name: "other", path: "/other" },
+      ] as never,
+    })
+    window.history.replaceState(null, "", "/mobile?tab=tasks")
+    renderHostWithBridge()
+
+    // User taps "+" from the initial Tasks screen.
+    act(() => navProbe.current!.push({ v: "new", folderId: null, chat: true }))
+    await flush()
+    expect(window.location.search).toBe("?tab=tasks&v=new&chat=1")
+
+    const draft = useTabStore
+      .getState()
+      .tabs.find((tab) => tab.conversationId === null)!
+    expect(draft).toBeTruthy()
+
+    // User switches project folder in the composer, opens & closes a drawer,
+    // and sends the first message.
+    act(() => {
+      useTabStore
+        .getState()
+        .openNewConversationTab(2, "/other", { retargetTabId: draft.id })
+      useTabStore.getState().consumeDraftRetargets()
+    })
+    const drawer = renderHook(
+      ({ open }: { open: boolean }) => useHistoryBackDismiss(open, () => {}),
+      { initialProps: { open: true } }
+    )
+    drawer.rerender({ open: false })
+
+    act(() =>
+      useTabStore
+        .getState()
+        .bindConversationTab(draft.id, 99, "codex", "Created", undefined, 2)
+    )
+    await flush()
+    expect(window.location.search).toBe("?tab=tasks&v=conv&id=99")
+
+    // Flush background unwind and perform native/browser back.
+    await act(async () => {
+      for (let i = 0; i < 4; i++) {
+        await new Promise((resolve) => window.setTimeout(resolve, 0))
+      }
+    })
+    await act(async () => {
+      window.history.back()
+      for (let i = 0; i < 4; i++) {
+        await new Promise((resolve) => window.setTimeout(resolve, 0))
+      }
+    })
+    expect(window.location.search).toBe("?tab=tasks")
+    drawer.unmount()
   })
 
   it("does not close one with a turn running until it ends", async () => {

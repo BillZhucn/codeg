@@ -19,6 +19,22 @@ const DEPTH_KEY = "codegBackDismissDepth"
 // Depths whose entry an open layer holds right now. An entry carrying a depth
 // that is not in here is a leftover nobody owns.
 const heldDepths = new Set<number>()
+const changeListeners = new Set<() => void>()
+let lastConsumedPopState: Event | null = null
+let idleNotifyScheduled = false
+
+function notifyChange() {
+  for (const listener of [...changeListeners]) listener()
+}
+
+function scheduleIdleCheck() {
+  if (idleNotifyScheduled) return
+  idleNotifyScheduled = true
+  queueMicrotask(() => {
+    idleNotifyScheduled = false
+    if (heldDepths.size === 0) notifyChange()
+  })
+}
 
 function currentDepth(): number {
   const state: unknown = window.history.state
@@ -29,6 +45,26 @@ function currentDepth(): number {
     }
   }
   return 0
+}
+
+/** The `codegBackDismissDepth` marker on the current history entry, whether
+ *  an open layer holds it or a closed one left it behind (`0` if none). */
+export function entryBackDismissDepth(): number {
+  return currentDepth()
+}
+
+/** Whether `event` was a `popstate` that just dismissed an open layer. */
+export function wasPopStateConsumedByBackDismiss(event: Event): boolean {
+  return lastConsumedPopState === event
+}
+
+/** Subscribe to changes in held back-dismiss layers (push/takeover and
+ *  settled release after the commit's microtask). */
+export function subscribeBackDismissChanges(listener: () => void): () => void {
+  changeListeners.add(listener)
+  return () => {
+    changeListeners.delete(listener)
+  }
 }
 
 /**
@@ -119,19 +155,24 @@ export function useHistoryBackDismiss(
       }
       heldDepths.add(depth)
       held = true
+      notifyChange()
     }
-    const release = () => {
+    const release = (fromPopState = false) => {
       if (!held) return
       held = false
       heldDepths.delete(depth)
+      if (!fromPopState && heldDepths.size === 0) {
+        scheduleIdleCheck()
+      }
     }
     arm()
-    const handlePopState = () => {
+    const handlePopState = (event: PopStateEvent) => {
       if (!held) return
       // At or above this layer's entry: the traversal went elsewhere — a back
       // that closed a layer stacked above, or a forward onto an entry above.
       if (currentDepth() >= depth) return
-      release()
+      lastConsumedPopState = event
+      release(true)
       if (onDismissRef.current() === false && !disposed) {
         arm()
       }
@@ -140,7 +181,7 @@ export function useHistoryBackDismiss(
     return () => {
       disposed = true
       window.removeEventListener("popstate", handlePopState)
-      release()
+      release(false)
     }
   }, [active])
 }

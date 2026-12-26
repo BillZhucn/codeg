@@ -10,7 +10,12 @@ import {
   type MockInstance,
 } from "vitest"
 
-import { useHistoryBackDismiss } from "./use-history-back-dismiss"
+import {
+  entryBackDismissDepth,
+  subscribeBackDismissChanges,
+  useHistoryBackDismiss,
+  wasPopStateConsumedByBackDismiss,
+} from "./use-history-back-dismiss"
 
 const DEPTH_KEY = "codegBackDismissDepth"
 
@@ -233,5 +238,72 @@ describe("useHistoryBackDismiss", () => {
     await goBack()
     expect(onDismiss).toHaveBeenCalledTimes(2)
     expect(depthOf(window.history.state)).toBeUndefined()
+  })
+
+  it("reports entry depth and marks only popstate events that consumed an open layer", async () => {
+    const events: PopStateEvent[] = []
+    const record = (e: PopStateEvent) => events.push(e)
+    window.addEventListener("popstate", record)
+    try {
+      expect(entryBackDismissDepth()).toBe(0)
+      const onDismiss = vi.fn()
+      const { rerender } = renderHook(
+        ({ active }: { active: boolean }) =>
+          useHistoryBackDismiss(active, onDismiss),
+        { initialProps: { active: true } }
+      )
+      expect(entryBackDismissDepth()).toBe(1)
+
+      await goBack()
+      expect(events).toHaveLength(1)
+      expect(wasPopStateConsumedByBackDismiss(events[0]!)).toBe(true)
+      expect(entryBackDismissDepth()).toBe(0)
+
+      // Reset `active` after the back dismissed it, then re-open and close via
+      // prop (non-back), leaving an unheld entry.
+      rerender({ active: false })
+      rerender({ active: true })
+      expect(entryBackDismissDepth()).toBe(1)
+      rerender({ active: false })
+      expect(entryBackDismissDepth()).toBe(1)
+
+      await goBack()
+      expect(events).toHaveLength(2)
+      expect(wasPopStateConsumedByBackDismiss(events[1]!)).toBe(false)
+      expect(entryBackDismissDepth()).toBe(0)
+    } finally {
+      window.removeEventListener("popstate", record)
+    }
+  })
+
+  it("notifies change subscribers on arm and settled non-popstate idle release", async () => {
+    const onChange = vi.fn()
+    const off = subscribeBackDismissChanges(onChange)
+    try {
+      const { rerender } = renderHook(
+        ({ a, b }: { a: boolean; b: boolean }) => {
+          useHistoryBackDismiss(a, () => {})
+          useHistoryBackDismiss(b, () => {})
+        },
+        { initialProps: { a: true, b: false } }
+      )
+      expect(onChange).toHaveBeenCalledTimes(1)
+
+      // Layer handoff in the same commit: `b` arms synchronously before the
+      // idle microtask runs, so only `b`'s arm notifies.
+      onChange.mockClear()
+      rerender({ a: false, b: true })
+      await Promise.resolve()
+      expect(onChange).toHaveBeenCalledTimes(1)
+
+      // Closing the last open layer without back notifies once the microtask settles.
+      onChange.mockClear()
+      rerender({ a: false, b: false })
+      expect(onChange).not.toHaveBeenCalled()
+      await Promise.resolve()
+      expect(onChange).toHaveBeenCalledTimes(1)
+    } finally {
+      off()
+    }
   })
 })

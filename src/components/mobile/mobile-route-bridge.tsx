@@ -7,6 +7,11 @@ import {
   useOptionalWorkbenchRoute,
   type WorkbenchRouteId,
 } from "@/contexts/workbench-route-context"
+import {
+  buildNewConversationDraftStorageKey,
+  hasLiveComposerContent,
+  loadMessageInputDraftV2,
+} from "@/lib/message-input-draft"
 import { useExtensionsStore } from "@/stores/extensions-store"
 import { usePersonalAgentUi } from "@/stores/personal-agent-ui-store"
 import {
@@ -59,6 +64,12 @@ function showsTab(
   return view?.v === "conv" && view.id === tab.conversationId
 }
 
+/** Whether a draft tab holds no saved or live composer input. */
+function isBlankDraftTab(tabId: string): boolean {
+  const key = buildNewConversationDraftStorageKey(tabId)
+  return loadMessageInputDraftV2(key) == null && !hasLiveComposerContent(key)
+}
+
 /**
  * The workbench route on the phone. The desktop's pages and components move
  * between "the conversations" and a full page through the route
@@ -99,7 +110,7 @@ export function MobileRouteBridge() {
     }
   }, [setRoute, routeId, want])
 
-  const { push, switchTab } = nav
+  const { push, replace, switchTab } = nav
   useEffect(
     () =>
       subscribeWorkbenchRouteRequests((id) => {
@@ -166,14 +177,24 @@ export function MobileRouteBridge() {
             !tabs.some((x) => x.conversationId === now.id)
           )
             return
-          push(
+          const next: MobileView =
             tab.conversationId != null
               ? { v: "conv", id: tab.conversationId }
               : draftViewOf(tab)
-          )
+          // An empty "new session" screen has nothing to return to: opening a
+          // conversation over it replaces that draft entry instead of leaving
+          // `v=new` below the conversation in history.
+          if (
+            now?.v === "new" &&
+            tabs.every((x) => x.conversationId != null || isBlankDraftTab(x.id))
+          ) {
+            replace(next)
+            return
+          }
+          push(next)
         })
       }),
-    [push]
+    [push, replace]
   )
 
   return null

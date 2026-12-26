@@ -7,6 +7,11 @@ import {
   WorkbenchRouteProvider,
 } from "@/contexts/workbench-route-context"
 import {
+  buildNewConversationDraftStorageKey,
+  clearMessageInputDraftV2,
+  saveMessageInputDraft,
+} from "@/lib/message-input-draft"
+import {
   resetAppWorkspaceStore,
   useAppWorkspaceStore,
 } from "@/stores/app-workspace-store"
@@ -18,20 +23,27 @@ import {
   useTabStore,
 } from "@/stores/tab-store"
 
-import { MobileNavigatorProvider } from "./mobile-navigator"
+import { MobileNavigatorProvider, useMobileNavigator } from "./mobile-navigator"
 import { MobileRouteBridge } from "./mobile-route-bridge"
 
-const probe: { route: ReturnType<typeof useWorkbenchRoute> | null } = {
+const probe: {
+  route: ReturnType<typeof useWorkbenchRoute> | null
+  nav: ReturnType<typeof useMobileNavigator> | null
+} = {
   route: null,
+  nav: null,
 }
 function Probe() {
   const value = useWorkbenchRoute()
+  const nav = useMobileNavigator()
   useEffect(() => {
     probe.route = value
+    probe.nav = nav
   })
   return null
 }
 const route = () => probe.route!
+const nav = () => probe.nav!
 
 function renderBridge() {
   return render(
@@ -197,5 +209,58 @@ describe("MobileRouteBridge", () => {
     })
     await flush()
     expect(search()).toBe("?tab=settings&v=conv&id=5")
+  })
+
+  it("replaces an empty new-session view when a conversation is activated, so back returns to the initial page", async () => {
+    renderBridge()
+    act(() => {
+      nav().push({ v: "new", folderId: 1, chat: false })
+      useTabStore.getState().openNewConversationTab(1, "/repo")
+    })
+    await flush()
+    expect(search()).toBe("?tab=settings&v=new&folderId=1")
+
+    act(() => openConversation(9))
+    await flush()
+    expect(search()).toBe("?tab=settings&v=conv&id=9")
+
+    await act(async () => {
+      const popped = new Promise((resolve) =>
+        window.addEventListener("popstate", resolve, { once: true })
+      )
+      window.history.back()
+      await popped
+    })
+    expect(search()).toBe("?tab=settings")
+  })
+
+  it("pushes over a new-session view that holds unsent draft text so back preserves the draft", async () => {
+    renderBridge()
+    let draftId = ""
+    act(() => {
+      nav().push({ v: "new", folderId: 1, chat: false })
+      draftId = useTabStore.getState().openNewConversationTab(1, "/repo").tabId
+      saveMessageInputDraft(
+        buildNewConversationDraftStorageKey(draftId),
+        "unsent prompt"
+      )
+    })
+    await flush()
+    try {
+      act(() => openConversation(9))
+      await flush()
+      expect(search()).toBe("?tab=settings&v=conv&id=9")
+
+      await act(async () => {
+        const popped = new Promise((resolve) =>
+          window.addEventListener("popstate", resolve, { once: true })
+        )
+        window.history.back()
+        await popped
+      })
+      expect(search()).toBe("?tab=settings&v=new&folderId=1")
+    } finally {
+      clearMessageInputDraftV2(buildNewConversationDraftStorageKey(draftId))
+    }
   })
 })
