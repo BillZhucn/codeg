@@ -3982,7 +3982,11 @@
         "removeQuote": "인용 제거",
         "expandQuote": "인용 펼치기",
         "collapseQuote": "인용 접기",
-        "quoteLines": "{count}줄"
+        "quoteLines": "{count}줄",
+        "commentPlaceholder": "선택 사항 댓글 추가...",
+        "saveQuoteComment": "저장",
+        "quotePinLabel": "댓글 {index}",
+        "moreQuotes": "{count}개 더보기"
       },
       "messageQueue": {
         "addToQueue": "대기열에 추가",
