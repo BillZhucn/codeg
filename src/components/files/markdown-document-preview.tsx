@@ -479,9 +479,13 @@ function clearMarkdownFindHighlights(): void {
   api.registry.delete(MD_HIGHLIGHT_ACTIVE)
 }
 
+function escapeFindRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
 function collectMarkdownMatchRanges(root: HTMLElement, query: string): Range[] {
-  const needle = query.toLowerCase()
-  if (!needle) return []
+  if (!query) return []
+  const pattern = new RegExp(escapeFindRegExp(query), "gi")
   const ranges: Range[] = []
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
   let node = walker.nextNode()
@@ -494,16 +498,20 @@ function collectMarkdownMatchRanges(root: HTMLElement, query: string): Range[] {
       parent.tagName !== "STYLE"
     ) {
       const text = node.nodeValue ?? ""
-      const lower = text.toLowerCase()
-      let from = 0
-      while (ranges.length < MAX_MARKDOWN_FIND_MATCHES) {
-        const idx = lower.indexOf(needle, from)
-        if (idx < 0) break
-        const range = document.createRange()
-        range.setStart(node, idx)
-        range.setEnd(node, idx + needle.length)
-        ranges.push(range)
-        from = idx + Math.max(1, needle.length)
+      pattern.lastIndex = 0
+      let match = pattern.exec(text)
+      while (match && ranges.length < MAX_MARKDOWN_FIND_MATCHES) {
+        const start = match.index
+        const end = start + match[0].length
+        if (end > start && end <= text.length) {
+          const range = document.createRange()
+          range.setStart(node, start)
+          range.setEnd(node, end)
+          ranges.push(range)
+        } else {
+          pattern.lastIndex += 1
+        }
+        match = pattern.exec(text)
       }
     }
     node = walker.nextNode()

@@ -620,4 +620,17 @@ describe("MarkdownDocumentPreview in-page search", () => {
     fireEvent.keyDown(input, { key: "Escape" })
     expect(screen.queryByPlaceholderText("Find in document")).toBeNull()
   })
+
+  it("preserves exact text-node offsets even after characters whose lowercase length differs", async () => {
+    const { container } = renderDocument("İİİ target")
+    const root = container.firstElementChild as HTMLElement
+    fireEvent.keyDown(root, { key: "f", ctrlKey: true })
+
+    const input = await screen.findByPlaceholderText("Find in document")
+    fireEvent.change(input, { target: { value: "target" } })
+
+    await waitFor(() => {
+      expect(screen.getByText("1 / 1")).toBeInTheDocument()
+    })
+  })
 })

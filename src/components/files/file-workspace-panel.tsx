@@ -1367,10 +1367,19 @@ function FileWorkspacePanelBody({
     return computeGitGutterLineMarkers(gitBaseContent, renderedContent)
   }, [gitBaseContent, hasGitBaseSnapshot, renderedContent])
 
-  const gitDiffStats = useMemo(() => {
-    if (!hasGitBaseSnapshot) return null
-    return computeGitDiffStats(gitBaseContent, renderedContent)
+  const hasUncommittedChanges = useMemo(() => {
+    if (!hasGitBaseSnapshot) return false
+    if (gitBaseContent === renderedContent) return false
+    return (
+      normalizeLineEndings(gitBaseContent) !==
+      normalizeLineEndings(renderedContent)
+    )
   }, [gitBaseContent, hasGitBaseSnapshot, renderedContent])
+
+  const gitDiffStats = useMemo(() => {
+    if (!hasUncommittedChanges) return null
+    return computeGitDiffStats(gitBaseContent, renderedContent)
+  }, [gitBaseContent, hasUncommittedChanges, renderedContent])
 
   const isTextFileTab =
     Boolean(isFileTab && activeFileTab) &&
@@ -1424,15 +1433,12 @@ function FileWorkspacePanelBody({
   const panelControls = useMemo<FilePanelControls | null>(() => {
     if (!activeFileTab) return null
     const tabId = activeFileTab.id
-    const hasChanges = Boolean(
-      gitDiffStats && (gitDiffStats.additions > 0 || gitDiffStats.deletions > 0)
-    )
 
     let changesToggle: FilePanelControls["changesToggle"] = null
     if (isTextFileTab && hasGitBaseSnapshot) {
       changesToggle = {
         active: isShowingInPlaceDiff,
-        available: hasChanges || isShowingInPlaceDiff,
+        available: hasUncommittedChanges || isShowingInPlaceDiff,
         toggle: () => toggleInPlaceDiffActive(tabId),
       }
     } else if (activeFileTab.kind === "rich-diff") {
@@ -1470,6 +1476,7 @@ function FileWorkspacePanelBody({
     editorWordWrap,
     gitDiffStats,
     hasGitBaseSnapshot,
+    hasUncommittedChanges,
     isMonacoRendered,
     isShowingInPlaceDiff,
     isTextFileTab,
