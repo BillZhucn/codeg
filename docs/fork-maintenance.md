@@ -173,6 +173,7 @@
 - **草稿归属与引用**：`src/lib/message-input-draft.ts`、`src/components/chat/composer/{legacy-draft-recovery.tsx,add-to-draft.ts}`、`src/components/chat/message-input.tsx`。桌面区分本机和远端连接及地址。升级前的旧草稿没有来源信息，在对应会话的空输入框确认后才取回，写入新位置成功后再清旧键。共用来源的嵌入式中继页面只保留内存草稿，关闭前请先保存。原生手机使用每台电脑独立的回环来源。
 - **更新失败恢复**：`src-tauri/windows/installer-hooks.nsh` 与 `src-tauri/src/update/install.rs`。Windows x64 安装包先保留旧语音目录，失败或取消时恢复。服务器升级用同目录待提交备份，覆盖连续升级失败后再回滚。复测需包含旧版本 A、当前版本 B 和失败的版本 C。
 - **账号开关**：`src-tauri/src/srn/mod.rs`、`src-tauri/src/commands/srn.rs`、`src-tauri/src/web/handlers/srn_account.rs`。个人版在命令和 Web 处理层拒绝实例账号登录及在线检查，保留取消和退出。
+- **右键菜单惰性挂载、非模态隔离与响应性能优化**：`src/components/ui/context-menu.tsx`、`src/hooks/use-nested-layer-dismiss-guard.ts`、`src/components/ui/image-preview-dialog.tsx`、`src/components/conversations/conversation-detail-panel.tsx`、`src/components/chat/message-input.tsx`、`src/components/chat/composer/use-composer-shortcuts.ts`、`src/components/personal-agent/roster.tsx`、`src/app/globals.css`、`src/app/pet/_components/{PetWindow,PetMenu}.tsx`、`src-tauri/src/commands/windows.rs`（`ContextMenu` 关闭态不挂载 Radix `Menu` 树与全局 `keydown` 监听器，默认非模态 `modal=false` + 单层 `fixed inset-0` 遮罩避免 `body` 继承 `pointer-events` 全文档重排、`RemoveScroll` 样式注入与 WebView2 无障碍树重建；隔离会话主面板与输入框右键状态及快捷消息按需刷新；消除 `body:has(...)` 与桌宠右键查库阻塞）。
 
 ## 9. 上游同步防回归与去重检查清单
 

@@ -202,9 +202,15 @@ export interface PetMenuLabels {
 export async function showPetContextMenu(
   labels: PetMenuLabels,
   x: number,
-  y: number
+  y: number,
+  currentScale?: number
 ): Promise<void> {
-  return getTransport().call("pet_show_context_menu", { labels, x, y })
+  return getTransport().call("pet_show_context_menu", {
+    labels,
+    x,
+    y,
+    ...(currentScale !== undefined ? { currentScale } : {}),
+  })
 }
 
 // Slug a free-form display name into a pet id. Mirrors the backend's
