@@ -38,6 +38,7 @@ pub mod terminal;
 pub mod usage_limits;
 pub use codeg_core::web;
 pub use codeg_core::workspace_transfer;
+pub use codeg_core::worktree_checkpoint;
 
 pub use codeg_history::acp_transcript;
 pub use codeg_base::appimage_env;

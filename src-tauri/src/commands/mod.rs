@@ -152,3 +152,4 @@ pub mod workspace_windows;
 /// What a removed worktree does to the workspace — shared by the branch
 /// selector's delete and the to-do task engine's cleanup.
 pub use codeg_core::commands::worktree_convergence;
+pub mod worktree_checkpoints;

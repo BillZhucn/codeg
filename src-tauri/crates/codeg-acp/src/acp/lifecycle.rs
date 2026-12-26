@@ -399,6 +399,19 @@ pub async fn handle_event(
                 let preserved =
                     conversation_service::bind_external_id(db_conn, cid, session_id, &continues)
                         .await?;
+                if let Err(e) =
+                    crate::db::service::conversation_checkpoint_service::bind_pending_external_id(
+                        db_conn, cid, session_id,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        target: "codeg_lib::acp::lifecycle",
+                        conversation_id = cid,
+                        error = %e,
+                        "failed to bind pending worktree checkpoint external_id"
+                    );
+                }
                 // The external_id just landed on the row. The create-time
                 // sidebar upsert carried `external_id: null` (no session yet),
                 // so re-broadcast the full summary on `conversation://changed`
@@ -457,7 +470,7 @@ pub async fn handle_event(
             else {
                 return Ok(());
             };
-            let (conversation_id, last_text, turn_error, claimed) = {
+            let (conversation_id, external_id, working_dir, last_text, turn_error, claimed) = {
                 let mut snap = state_arc.write().await;
                 // Re-entrant for this worker: a retry of this same envelope
                 // claims again and goes on. Only a CLI run's fallback that
@@ -465,6 +478,8 @@ pub async fn handle_event(
                 let claimed = snap.claim_turn_status(envelope.seq, TurnStatusWriter::Lifecycle);
                 (
                     snap.conversation_id,
+                    snap.external_id.clone(),
+                    snap.working_dir.clone(),
                     snap.last_assistant_text.clone(),
                     snap.last_turn_error.clone(),
                     claimed,
@@ -485,6 +500,36 @@ pub async fn handle_event(
             }
             if claimed {
                 write_turn_status(db_conn, &state_arc, &emitter, cid, stop_reason).await?;
+            }
+
+            let post_turn_wt = if *origin == TurnCompletionOrigin::Prompt {
+                manager
+                    .resolve_conversation_worktree_context(
+                        db_conn,
+                        Some(&envelope.connection_id),
+                        cid,
+                        working_dir.as_deref(),
+                    )
+                    .await
+            } else {
+                None
+            };
+            if let Some((_, wt_path, false)) = post_turn_wt {
+                if let Err(e) = crate::worktree_checkpoint::capture_post_turn_checkpoint(
+                    db_conn,
+                    cid,
+                    external_id.as_deref(),
+                    &wt_path,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        target: "codeg_lib::acp::lifecycle",
+                        conversation_id = cid,
+                        error = %e,
+                        "[lifecycle] post-turn worktree checkpoint capture failed"
+                    );
+                }
             }
 
             // If this conversation was spawned by a delegation, resolve the

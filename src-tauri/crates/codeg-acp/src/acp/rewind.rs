@@ -57,6 +57,9 @@ pub struct RewindTarget {
     pub agent_message_id: String,
     /// The message's text as the user saw it, checked against the parse.
     pub text: String,
+    /// Restore the exclusive worktree's pre-turn file checkpoint before resending.
+    #[serde(default)]
+    pub restore_files: bool,
 }
 
 /// A safety net only: the hold is released by the edited prompt itself a

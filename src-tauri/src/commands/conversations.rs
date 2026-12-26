@@ -2584,6 +2584,14 @@ pub async fn delete_conversation_with_cleanup_core(
         .await
         .ok();
     let folder_id = pre.as_ref().map(|c| c.folder_id);
+    let folder_path = match folder_id {
+        Some(fid) => folder_service::get_folder_by_id(conn, fid)
+            .await
+            .ok()
+            .flatten()
+            .map(|f| f.path),
+        None => None,
+    };
     let parent_id = pre.as_ref().and_then(|c| c.parent_id);
     delete_conversation_core(conn, conversation_id).await?;
     // Deleting is the explicit stop. Closing the conversation's tabs (the
@@ -2591,6 +2599,12 @@ pub async fn delete_conversation_with_cleanup_core(
     // that still has work in flight, so without this a background task or a
     // Remote Control session would run on for a conversation nobody can open.
     manager.disconnect_by_conversation_id(conversation_id).await;
+    crate::worktree_checkpoint::cleanup_conversation_checkpoints(
+        conn,
+        conversation_id,
+        folder_path.as_deref(),
+    )
+    .await;
     emit_conversation_deleted(emitter, conversation_id);
     // A removed delegation child drops its parent's child_count (→ 0 hides the
     // chevron). Re-emit the parent from the authoritative aggregate so every

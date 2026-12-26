@@ -187,6 +187,11 @@ import { useChatAnimationsEnabled } from "@/hooks/use-appearance"
 import { usePageHandoffName } from "@/lib/browser/use-page-handoff-name"
 import { unescapeComposerText } from "@/lib/composer-copy-text"
 import { extractKatexSelectionText } from "@/lib/selection-text"
+import {
+  previewWorktreeCheckpointRestore,
+  type PreviewWorktreeCheckpointRestoreInput,
+  type WorktreeCheckpointRestorePreview,
+} from "@/lib/worktree-checkpoints-api"
 import { useStickToBottomContext } from "use-stick-to-bottom"
 import { useAppWorkspaceStore } from "@/stores/app-workspace-store"
 import { MarkdownImageProvider } from "@/components/ai-elements/markdown-local-image"
@@ -319,7 +324,11 @@ interface MessageListViewProps {
    *
    * Like fork, a turn in flight greys the button out rather than hiding it.
    */
-  onEditUserTurn?: (turnId: string, text: string) => Promise<boolean>
+  onEditUserTurn?: (
+    turnId: string,
+    text: string,
+    options?: { restoreFiles?: boolean }
+  ) => Promise<boolean>
   /** How message edits are executed (`"branch"` vs `"rewind"`). */
   editMode?: "branch" | "rewind" | null
   /** Branch version switchers (`< 1 / 2 >`) along the active branch path. */
@@ -1464,19 +1473,33 @@ export function UserMessageEditor({
   initialText,
   disabled,
   editMode,
+  checkpointQuery = null,
   onCancel,
   onSubmit,
 }: {
   initialText: string
   disabled: boolean
   editMode?: "branch" | "rewind" | null
+  checkpointQuery?: PreviewWorktreeCheckpointRestoreInput | null
   onCancel: () => void
-  onSubmit: (text: string) => Promise<void>
+  onSubmit: (
+    text: string,
+    options?: { restoreFiles?: boolean }
+  ) => Promise<void>
 }) {
   useTabHibernationHold(true)
   const t = useTranslations("Folder.chat.messageList")
+  const radioGroupId = useId()
   const [text, setText] = useState(initialText)
   const [pending, setPending] = useState(false)
+  const [restoreFiles, setRestoreFiles] = useState(false)
+  const queryKey = checkpointQuery
+    ? `${checkpointQuery.conversationId}:${checkpointQuery.turnId ?? ""}:${checkpointQuery.agentMessageId ?? ""}:${checkpointQuery.userIndex ?? ""}`
+    : null
+  const [checkpointState, setCheckpointState] = useState<{
+    key: string
+    preview: WorktreeCheckpointRestorePreview
+  } | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   useEffect(() => {
     const el = textareaRef.current
@@ -1484,6 +1507,28 @@ export function UserMessageEditor({
     el.focus()
     el.setSelectionRange(el.value.length, el.value.length)
   }, [])
+  useEffect(() => {
+    if (!checkpointQuery || !queryKey || !editMode) return
+    let cancelled = false
+    previewWorktreeCheckpointRestore(checkpointQuery)
+      .then((preview) => {
+        if (cancelled) return
+        setCheckpointState({ key: queryKey, preview })
+      })
+      .catch(() => {
+        // Standalone views or uninitialized transport omit the checkpoint radio group.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [checkpointQuery, queryKey, editMode])
+  const activePreview =
+    queryKey && checkpointState?.key === queryKey
+      ? checkpointState.preview
+      : null
+  const showCheckpointChoice = Boolean(
+    activePreview?.eligible && activePreview.available
+  )
   // As in the composer: written now, sent once the link is back.
   const linkDown = useWebLinkDown()
   const canSend = !disabled && !linkDown && !pending && text.trim().length > 0
@@ -1491,7 +1536,11 @@ export function UserMessageEditor({
     if (!canSend) return
     setPending(true)
     try {
-      await onSubmit(text)
+      if (showCheckpointChoice && restoreFiles) {
+        await onSubmit(text, { restoreFiles: true })
+      } else {
+        await onSubmit(text)
+      }
     } finally {
       setPending(false)
     }
@@ -1510,6 +1559,67 @@ export function UserMessageEditor({
         onChange={(e) => setText(e.target.value)}
         {...keys}
       />
+      {showCheckpointChoice && activePreview ? (
+        <div
+          role="radiogroup"
+          aria-label={t("checkpointRestoreModeLabel")}
+          className="rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs"
+        >
+          <label className="flex cursor-pointer items-center gap-2 py-1 text-foreground">
+            <input
+              type="radio"
+              name={radioGroupId}
+              checked={!restoreFiles}
+              disabled={pending}
+              onChange={() => setRestoreFiles(false)}
+              className="accent-primary"
+            />
+            <span>
+              {t(
+                editMode === "branch"
+                  ? "checkpointModeKeepFiles"
+                  : "checkpointModeKeepFilesRewind"
+              )}
+            </span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 py-1 text-foreground">
+            <input
+              type="radio"
+              name={radioGroupId}
+              checked={restoreFiles}
+              disabled={pending}
+              onChange={() => setRestoreFiles(true)}
+              className="accent-primary"
+            />
+            <span className="font-medium">
+              {t(
+                editMode === "branch"
+                  ? "checkpointModeRestoreFiles"
+                  : "checkpointModeRestoreFilesRewind"
+              )}
+            </span>
+            <span
+              title={
+                activePreview.sampleChangedPaths.length > 0
+                  ? activePreview.sampleChangedPaths.join("\n")
+                  : undefined
+              }
+              className="ml-auto rounded-full border border-border bg-background/80 px-2 py-0.5 text-[11px] text-muted-foreground"
+            >
+              {activePreview.changedFilesCount > 0
+                ? t("checkpointChangedFiles", {
+                    count: activePreview.changedFilesCount,
+                  })
+                : t("checkpointFilesUnchanged")}
+            </span>
+          </label>
+          {restoreFiles && activePreview.hasExternalChangesSinceLastTurn ? (
+            <p className="mt-1.5 rounded bg-amber-500/10 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-300">
+              {t("checkpointSafetyBackupHint")}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
       <div className="flex items-center justify-end gap-2">
         <span className="mr-auto text-xs text-muted-foreground">
           {t(
@@ -1579,6 +1689,8 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   editable = false,
   editDisabled = false,
   editMode = null,
+  persistedConversationId = null,
+  editUserIndex = null,
   branchSwitcher,
   onSwitchBranch,
   branchSwitchDisabled = false,
@@ -1605,12 +1717,18 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
    *  sentence of it (10.3). */
   checkKey?: string
   /** See `MessageListViewProps.onEditUserTurn`. */
-  onEditUserTurn?: (turnId: string, text: string) => Promise<boolean>
+  onEditUserTurn?: (
+    turnId: string,
+    text: string,
+    options?: { restoreFiles?: boolean }
+  ) => Promise<boolean>
   /** Whether this user message can be edited (`isEditableUserTurn`). */
   editable?: boolean
   /** A turn is in flight: the edit button greys out. */
   editDisabled?: boolean
   editMode?: "branch" | "rewind" | null
+  persistedConversationId?: number | null
+  editUserIndex?: number | null
   branchSwitcher?: BranchSwitcherInfo
   onSwitchBranch?: (branchId: string) => void | Promise<void>
   branchSwitchDisabled?: boolean
@@ -1622,6 +1740,25 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
   const [risesIn] = useState(dimmed && group.role === "user")
   const [editing, setEditing] = useState(false)
   const checks = useMessageChecks()
+  // A user group is one turn; it is what "edit" names.
+  const editTurn =
+    group.role === "user" && sourceTurns?.length ? sourceTurns[0] : null
+  const checkpointQuery = useMemo<PreviewWorktreeCheckpointRestoreInput | null>(
+    () =>
+      editing &&
+      editTurn &&
+      persistedConversationId != null &&
+      persistedConversationId > 0
+        ? {
+            conversationId: persistedConversationId,
+            turnId: editTurn.source_turn_id ?? editTurn.id,
+            agentMessageId: editTurn.agent_message_id ?? null,
+            userIndex: editUserIndex,
+            text: extractTextFromParts(group.parts),
+          }
+        : null,
+    [editing, editTurn, persistedConversationId, editUserIndex, group.parts]
+  )
   if (group.role === "system") {
     // A failed turn's line is the agent's account of the failure, not a
     // message the system sent: it closes the round in place, unboxed.
@@ -1643,9 +1780,6 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
       : ""
   const askedOf = () =>
     previousUserGroup ? askedTextOf(previousUserGroup) : null
-  // A user group is one turn; it is what "edit" names.
-  const editTurn =
-    group.role === "user" && sourceTurns?.length ? sourceTurns[0] : null
   const canEdit = !!onEditUserTurn && editable && !dimmed && editTurn !== null
 
   return (
@@ -1676,14 +1810,17 @@ const HistoricalMessageGroup = memo(function HistoricalMessageGroup({
             })()}
             disabled={editDisabled}
             editMode={editMode}
+            checkpointQuery={checkpointQuery}
             onCancel={() => setEditing(false)}
-            onSubmit={async (text) => {
+            onSubmit={async (text, options) => {
               const raw = extractTextFromParts(group.parts)
               const submitted = parsePortableHandoffEnvelope(raw)
                 ? replacePortableHandoffContinuation(raw, text)
                 : text
-              if (await onEditUserTurn(editTurn.id, submitted))
-                setEditing(false)
+              const ok = options?.restoreFiles
+                ? await onEditUserTurn(editTurn.id, submitted, options)
+                : await onEditUserTurn(editTurn.id, submitted)
+              if (ok) setEditing(false)
             }}
           />
         ) : group.role === "user" ? (
@@ -2372,6 +2509,7 @@ export const MessageListView = memo(function MessageListView({
       string,
       {
         timelineIndex: number
+        userIndex: number | null
         isFirstUserTurn: boolean
         branchSwitcher?: BranchSwitcherInfo
       }
@@ -2389,6 +2527,7 @@ export const MessageListView = memo(function MessageListView({
       )
       map.set(entry.turn.id, {
         timelineIndex: i,
+        userIndex: turnsOffset === 0 ? userIndex : null,
         isFirstUserTurn,
         branchSwitcher,
       })
@@ -2457,6 +2596,8 @@ export const MessageListView = memo(function MessageListView({
                 editable={editable}
                 editDisabled={forkBusy}
                 editMode={editMode}
+                persistedConversationId={turnAgent.conversationId}
+                editUserIndex={userMeta?.userIndex ?? null}
                 branchSwitcher={userMeta?.branchSwitcher}
                 onSwitchBranch={onSwitchBranch}
                 branchSwitchDisabled={branchSwitchDisabled}
@@ -2508,6 +2649,7 @@ export const MessageListView = memo(function MessageListView({
       agentType,
       firstUserTurnId,
       userTurnMetaById,
+      turnAgent.conversationId,
       onSwitchBranch,
       branchSwitchDisabled,
       switchingBranchId,
