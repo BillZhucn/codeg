@@ -460,6 +460,18 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
             "/move_conversations",
             post(handlers::conversations::move_conversations),
         )
+        .route(
+            "/preview_conversation_handoff",
+            post(handlers::conversations::preview_conversation_handoff),
+        )
+        .route(
+            "/create_conversation_handoff",
+            post(handlers::conversations::create_conversation_handoff),
+        )
+        .route(
+            "/get_conversation_handoffs",
+            post(handlers::conversations::get_conversation_handoffs),
+        )
         // ─── Folders ───
         .route(
             "/load_folder_history",

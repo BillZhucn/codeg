@@ -5112,6 +5112,17 @@ export async function createConversation(
   })
 }
 
+export {
+  createConversationHandoff,
+  getConversationHandoffs,
+  previewConversationHandoff,
+  type ConversationHandoffLinkInfo,
+  type ConversationHandoffTrail,
+  type CreateConversationHandoffInput,
+  type CreateConversationHandoffResult,
+  type PortableHandoffPreview,
+} from "@/lib/portable-handoff-api"
+
 /** What {@link createAskConversation} created, and where. */
 export interface CreateAskConversationResult {
   conversationId: number

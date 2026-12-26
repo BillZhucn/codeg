@@ -4008,7 +4008,8 @@
         "commentPlaceholder": "Optionalen Kommentar hinzufügen...",
         "saveQuoteComment": "Speichern",
         "quotePinLabel": "Kommentar {index}",
-        "moreQuotes": "{count} weitere"
+        "moreQuotes": "{count} weitere",
+        "handoffToAnotherAgent": "Übergeben…"
       },
       "messageQueue": {
         "addToQueue": "Zur Warteschlange",
@@ -4403,7 +4404,10 @@
         "jumpToPreviousUserMessage": "Zur Benutzernachricht springen",
         "showMore": "Mehr anzeigen",
         "showLess": "Weniger anzeigen",
-        "resizeWidth": "Ziehen, um die Chat-Breite zu ändern · Doppelklick zum Zurücksetzen"
+        "resizeWidth": "Ziehen, um die Chat-Breite zu ändern · Doppelklick zum Zurücksetzen",
+        "handoffFromSession": "Übergeben von",
+        "showHandoffContext": "Übergabekontext anzeigen",
+        "hideHandoffContext": "Übergabekontext ausblenden"
       },
       "liveTurnStats": {
         "elapsedHours": "{value} Std",
@@ -5120,6 +5124,34 @@
     },
     "toasts": {
       "cloneFailed": "Repository konnte nicht geklont werden"
+    },
+    "portableHandoff": {
+      "menuLabel": "An anderen Agenten übergeben…",
+      "dialogTitle": "An anderen Agenten übergeben",
+      "dialogDescription": "Erstellt im selben Arbeitsbereich eine verknüpfte Fortsetzungssitzung mit kompakter Zusammenfassung (~16k Token-Budget) ohne Reasoning-Spuren und lange Tool-Logs.",
+      "sourceLabel": "Von",
+      "targetAgentLabel": "Ziel-Agent",
+      "noEnabledAgents": "Keine aktivierten und installierten Agenten verfügbar.",
+      "loadingPreview": "Übergabezusammenfassung wird erstellt…",
+      "contextSummaryHeading": "Übergabezusammenfassung",
+      "turnsBadge": "{included}/{total} Runden",
+      "filesBadge": "{count} Dateien",
+      "tokensBadge": "~{tokens} Token",
+      "showPreview": "Vorschau anzeigen",
+      "hidePreview": "Vorschau ausblenden",
+      "truncatedNotice": "Ältere Runden wurden auf das ~16k-Token-Budget gekürzt; ursprüngliche Anfrage und letzter Fortschritt bleiben erhalten.",
+      "sourceBusyWarning": "Diese Sitzung generiert gerade eine Antwort. Warte auf das Ende oder stoppe sie vor der Übergabe.",
+      "emptyConversationWarning": "Diese Sitzung enthält noch keine gespeicherten Nachrichten für eine Übergabe.",
+      "instructionLabel": "Fortsetzungsanweisung (optional)",
+      "defaultPrompt": "Setze die Arbeit auf Basis des obigen Übergabekontexts fort. Prüfe geänderte Dateien im Arbeitsbereich vor weiteren Bearbeitungen.",
+      "cancel": "Abbrechen",
+      "startHandoff": "Übergabe starten",
+      "starting": "Wird gestartet…",
+      "handoffFailed": "Übergabe fehlgeschlagen: {error}",
+      "handedOffTo": "Übergeben an",
+      "handedOffFrom": "Übergeben von",
+      "lineageHeading": "Agenten-Übergaben",
+      "untitled": "Unbenannte Unterhaltung"
     }
   },
   "ProjectBoot": {

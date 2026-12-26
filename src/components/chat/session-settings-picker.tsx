@@ -10,6 +10,7 @@ import {
   type RefObject,
 } from "react"
 import {
+  ArrowRightLeft,
   Bot,
   Check,
   ChevronDown,
@@ -658,8 +659,28 @@ function SettingsChip({
                 className="flex flex-col gap-0.5 p-1.5"
               >
                 {agentPicker && agentType && !empty ? (
-                  <div className="truncate px-2 pt-1 pb-1.5 text-sm font-medium">
-                    {getAgentLabel(agentType)}
+                  <div className="flex items-center justify-between gap-2 px-2 pt-1 pb-1.5">
+                    <div className="min-w-0 truncate text-sm font-medium">
+                      {getAgentLabel(agentType)}
+                    </div>
+                    {agentPicker.locked && agentPicker.onHandoff ? (
+                      <button
+                        type="button"
+                        data-testid="session-settings-handoff-button"
+                        disabled={agentPicker.handoffDisabled}
+                        onClick={() => {
+                          handleOpenChange(false)
+                          agentPicker.onHandoff?.()
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-xs font-medium text-foreground/85 transition-colors hover:border-primary/40 hover:bg-accent hover:text-primary disabled:pointer-events-none disabled:opacity-50"
+                      >
+                        <ArrowRightLeft
+                          className="size-3 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>{t("handoffToAnotherAgent")}</span>
+                      </button>
+                    ) : null}
                   </div>
                 ) : null}
                 {agentPicker && empty ? (

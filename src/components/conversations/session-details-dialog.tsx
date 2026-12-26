@@ -57,6 +57,7 @@ export function SessionDetailsDialog({
           stats={stats}
           model={model}
           active={open}
+          onNavigated={() => onOpenChange(false)}
         />
       </DialogContent>
     </Dialog>

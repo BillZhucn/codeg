@@ -4008,7 +4008,8 @@
         "commentPlaceholder": "Add optional comment...",
         "saveQuoteComment": "Save",
         "quotePinLabel": "Comment {index}",
-        "moreQuotes": "{count} more"
+        "moreQuotes": "{count} more",
+        "handoffToAnotherAgent": "Hand off…"
       },
       "messageQueue": {
         "addToQueue": "Queue message",
@@ -4403,7 +4404,10 @@
         "jumpToPreviousUserMessage": "Jump to user message",
         "showMore": "Show more",
         "showLess": "Show less",
-        "resizeWidth": "Drag to resize the chat width · double-click to reset"
+        "resizeWidth": "Drag to resize the chat width · double-click to reset",
+        "handoffFromSession": "Handed off from",
+        "showHandoffContext": "Show handoff context",
+        "hideHandoffContext": "Hide handoff context"
       },
       "liveTurnStats": {
         "elapsedHours": "{value}h",
@@ -5120,6 +5124,34 @@
     },
     "toasts": {
       "cloneFailed": "Failed to clone repository"
+    },
+    "portableHandoff": {
+      "menuLabel": "Hand off to another agent…",
+      "dialogTitle": "Hand off to another agent",
+      "dialogDescription": "Create a linked continuation session in the same workspace with a compacted handoff summary (~16k token budget), stripping raw reasoning traces and verbose tool logs.",
+      "sourceLabel": "From",
+      "targetAgentLabel": "Target agent",
+      "noEnabledAgents": "No enabled and installed agents are available.",
+      "loadingPreview": "Building compacted handoff summary…",
+      "contextSummaryHeading": "Handoff summary",
+      "turnsBadge": "{included}/{total} turns",
+      "filesBadge": "{count} files",
+      "tokensBadge": "~{tokens} tokens",
+      "showPreview": "Preview packet",
+      "hidePreview": "Hide preview",
+      "truncatedNotice": "Older turns were trimmed to fit the ~16k token handoff budget while retaining the original request and recent progress.",
+      "sourceBusyWarning": "This session is currently generating a reply. Wait for the turn to finish or stop it before handing off.",
+      "emptyConversationWarning": "This session has no persisted messages to hand off yet.",
+      "instructionLabel": "Continuation instruction (optional)",
+      "defaultPrompt": "Continue working on this task based on the handoff context above. Inspect any modified files in the workspace before making edits.",
+      "cancel": "Cancel",
+      "startHandoff": "Start handoff",
+      "starting": "Starting…",
+      "handoffFailed": "Couldn't hand off conversation: {error}",
+      "handedOffTo": "Handed off to",
+      "handedOffFrom": "Handed off from",
+      "lineageHeading": "Portable handoffs",
+      "untitled": "Untitled conversation"
     }
   },
   "ProjectBoot": {

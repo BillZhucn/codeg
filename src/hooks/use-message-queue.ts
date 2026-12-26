@@ -383,6 +383,30 @@ export function discardRetainedMessageQueue(key: string): void {
   retainedPersistedKeys.delete(key)
 }
 
+/**
+ * Pre-seed an initial queued prompt for a freshly created persisted
+ * conversation tab (`retainKey = tabId`, `storageKey = "conv:<id>"`) before its
+ * `ConversationTabView` mounts, so the tab's auto-flush dispatches it as soon
+ * as its ACP connection reaches `connectionReady`.
+ */
+export function seedRetainedMessageQueue(
+  retainKey: string,
+  storageKey: string | undefined,
+  item: { draft: PromptDraft; modeId: string | null }
+): QueuedMessage {
+  const queued: QueuedMessage = {
+    id: randomUUID(),
+    draft: item.draft,
+    modeId: item.modeId,
+  }
+  const ownerId = getWindowQueueOwnerId()
+  const existing = retainedQueues.get(retainKey) ?? []
+  const next = [...existing, queued]
+  const persistedKey = writePersistedQueue(storageKey, next, ownerId)
+  retainQueue(retainKey, next, persistedKey)
+  return queued
+}
+
 function resolveInitialQueue(
   retainKey: string | undefined,
   storageKey: string | undefined,

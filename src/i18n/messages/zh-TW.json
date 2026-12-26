@@ -4008,7 +4008,8 @@
         "commentPlaceholder": "新增選填評論...",
         "saveQuoteComment": "儲存",
         "quotePinLabel": "評論 {index}",
-        "moreQuotes": "另外 {count} 則引用"
+        "moreQuotes": "另外 {count} 則引用",
+        "handoffToAnotherAgent": "交接換帥…"
       },
       "messageQueue": {
         "addToQueue": "加入佇列",
@@ -4403,7 +4404,10 @@
         "jumpToPreviousUserMessage": "跳轉到上一條使用者訊息",
         "showMore": "展開",
         "showLess": "收合",
-        "resizeWidth": "拖曳調整聊天區域寬度 · 雙擊恢復預設"
+        "resizeWidth": "拖曳調整聊天區域寬度 · 雙擊恢復預設",
+        "handoffFromSession": "承接自會話",
+        "showHandoffContext": "查看交接上下文摘要",
+        "hideHandoffContext": "收起交接上下文摘要"
       },
       "liveTurnStats": {
         "elapsedHours": "{value} 小時",
@@ -5120,6 +5124,34 @@
     },
     "toasts": {
       "cloneFailed": "複製儲存庫失敗"
+    },
+    "portableHandoff": {
+      "menuLabel": "交接給其他智慧體…",
+      "dialogTitle": "交接給其他智慧體",
+      "dialogDescription": "在同一工作區建立關聯續接會話，按約 16k token 預算自動提煉原始需求、已改檔案、最近報錯與對話結論，剝離推理軌跡與冗長工具日誌。",
+      "sourceLabel": "來源會話",
+      "targetAgentLabel": "目標智慧體",
+      "noEnabledAgents": "目前沒有已啟用且已安裝的可用智慧體。",
+      "loadingPreview": "正在整理交接上下文摘要…",
+      "contextSummaryHeading": "交接上下文摘要",
+      "turnsBadge": "{included}/{total} 輪對話",
+      "filesBadge": "{count} 個檔案",
+      "tokensBadge": "約 {tokens} tokens",
+      "showPreview": "預覽交接包",
+      "hidePreview": "收起預覽",
+      "truncatedNotice": "較早輪次已按約 16k token 預算自動裁剪，保留了原始需求與最近進展。",
+      "sourceBusyWarning": "目前會話正在產生回覆，請等待本輪結束或先停止目前回合後再交接。",
+      "emptyConversationWarning": "目前會話尚無已儲存的訊息可供交接。",
+      "instructionLabel": "續接指令（選填）",
+      "defaultPrompt": "請基於以上交接上下文繼續推進未完成的工作；修改程式碼前請先核查工作區內的相關已改檔案。",
+      "cancel": "取消",
+      "startHandoff": "開始交接",
+      "starting": "正在交接…",
+      "handoffFailed": "交接會話失敗：{error}",
+      "handedOffTo": "已交接至",
+      "handedOffFrom": "承接自",
+      "lineageHeading": "跨智慧體交接",
+      "untitled": "未命名會話"
     }
   },
   "ProjectBoot": {
