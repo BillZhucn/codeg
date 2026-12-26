@@ -11,6 +11,7 @@ import { disposeTauriListener } from "@/lib/tauri-listener"
 import { isDesktop } from "@/lib/transport"
 
 export interface PetMenuProps {
+  scale?: number
   onScaleChange: (scale: number) => void
   onOpenSettings: () => void
 }
@@ -27,7 +28,11 @@ type MenuAction =
  * and were unclosable when they overflowed; the OS-level menu sidesteps
  * both problems and gives us free Escape/click-outside dismiss.
  */
-export function PetMenu({ onScaleChange, onOpenSettings }: PetMenuProps) {
+export function PetMenu({
+  scale,
+  onScaleChange,
+  onOpenSettings,
+}: PetMenuProps) {
   const t = useTranslations("Pet")
 
   // Stash the latest callbacks in a ref so the menu-action listener (set up
@@ -40,6 +45,11 @@ export function PetMenu({ onScaleChange, onOpenSettings }: PetMenuProps) {
   useEffect(() => {
     callbacksRef.current = { onScaleChange, onOpenSettings }
   }, [onScaleChange, onOpenSettings])
+
+  const scaleRef = useRef(scale)
+  useEffect(() => {
+    scaleRef.current = scale
+  }, [scale])
 
   // Stash translations the same way: the right-click listener pulls fresh
   // labels at popup time without needing to rebind.
@@ -63,7 +73,8 @@ export function PetMenu({ onScaleChange, onOpenSettings }: PetMenuProps) {
           close: tNow("menu.close"),
         },
         x,
-        y
+        y,
+        scaleRef.current
       ).catch((err) => {
         console.warn("[Pet] failed to show context menu:", err)
       })

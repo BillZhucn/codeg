@@ -342,7 +342,11 @@ export function PetWindow({ petId }: PetWindowProps) {
         label={pet.displayName}
       />
       <PetBadge />
-      <PetMenu onScaleChange={setScale} onOpenSettings={openManager} />
+      <PetMenu
+        scale={scale}
+        onScaleChange={setScale}
+        onOpenSettings={openManager}
+      />
     </div>
   )
 }

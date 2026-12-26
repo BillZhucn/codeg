@@ -128,20 +128,31 @@ function PicturePreview({
   )
   const lastTapRef = useRef(-Infinity)
   const sawClickRef = useRef(false)
+  const menuOpenAtPressRef = useRef(false)
   const closeTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined)
   useEffect(() => {
     lastTapRef.current = -Infinity
     sawClickRef.current = false
+    menuOpenAtPressRef.current = false
     clearTimeout(closeTimerRef.current)
     return () => clearTimeout(closeTimerRef.current)
   }, [src])
 
+  const hasOpenContextMenu = () =>
+    typeof document !== "undefined" &&
+    document.querySelector(
+      '[data-slot="context-menu-content"][data-state="open"]'
+    ) !== null
+
   const onClick = (event: MouseEvent<HTMLDivElement>) => {
     const forMenu =
       pressedOverlayRef.current ||
+      menuOpenAtPressRef.current ||
       // The click that ends the long press which opened the menu.
-      event.currentTarget.style.pointerEvents === "none"
+      event.currentTarget.style.pointerEvents === "none" ||
+      hasOpenContextMenu()
     pressedOverlayRef.current = false
+    menuOpenAtPressRef.current = false
     if (forMenu || wasDragged()) return
     // Ignore the trailing click of a double-click on a thumbnail that just
     // opened this preview so it does not immediately dismiss it.
@@ -213,6 +224,7 @@ function PicturePreview({
       {...frameProps}
       onPointerDownCapture={(event) => {
         pressedOverlayRef.current = false
+        menuOpenAtPressRef.current = hasOpenContextMenu()
         // Perhaps the second tap, or a drag: its own click decides.
         clearTimeout(closeTimerRef.current)
         frameProps.onPointerDownCapture(event)
