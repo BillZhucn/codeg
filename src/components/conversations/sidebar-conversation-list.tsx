@@ -1,6 +1,7 @@
 "use client"
 
 import { useFolderTabsStore } from "@/stores/folder-tabs-store"
+import { useSessionViewModeStore } from "@/stores/session-view-mode-store"
 import { createPortal } from "react-dom"
 import {
   memo,
@@ -1289,6 +1290,7 @@ export function SidebarConversationList({
 
   const activeTabId = useTabStore((s) => s.activeTabId)
   const tabs = useTabStore((s) => s.tabs)
+  const showOpenTabHighlight = useSessionViewModeStore((s) => s.mode === "tabs")
   const {
     openTab,
     closeConversationTab,
@@ -1345,15 +1347,17 @@ export function SidebarConversationList({
   /* eslint-disable react-hooks/refs -- render-time identity cache: reuses the previous value when equal so memoised children skip work */
   const openTabKeys = useMemo(() => {
     const next = new Set<string>()
-    for (const tab of tabs) {
-      if (tab.conversationId != null) {
-        next.add(`${tab.agentType}:${tab.conversationId}`)
+    if (showOpenTabHighlight) {
+      for (const tab of tabs) {
+        if (tab.conversationId != null) {
+          next.add(`${tab.agentType}:${tab.conversationId}`)
+        }
       }
     }
     const reused = reuseSet(openTabKeysRef.current, next)
     openTabKeysRef.current = reused
     return reused
-  }, [tabs])
+  }, [showOpenTabHighlight, tabs])
   /* eslint-enable react-hooks/refs */
 
   const { sortedTypes: availableAgents, fresh: availableAgentsFresh } =

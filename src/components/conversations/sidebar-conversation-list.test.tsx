@@ -45,6 +45,10 @@ import {
   resetFolderTabsStore,
   useFolderTabsStore,
 } from "@/stores/folder-tabs-store"
+import {
+  resetSessionViewModeStore,
+  useSessionViewModeStore,
+} from "@/stores/session-view-mode-store"
 
 // ── Probes ────────────────────────────────────────────────────────────────
 // AgentIcon renders once per card body → counts card re-renders. The Folder /
@@ -464,6 +468,7 @@ beforeEach(() => {
   harness.listMode = undefined
   harness.showCompleted = undefined
   resetAppWorkspaceStore()
+  resetSessionViewModeStore()
   useAppWorkspaceStore.setState({
     conversationsLoading: false,
     conversationsError: null,
@@ -4501,5 +4506,79 @@ describe("SidebarConversationList — Activity mode pinned group", () => {
       stableTabFns.openTab = origOpenTab
       listSpy.mockRestore()
     }
+  })
+})
+
+describe("SidebarConversationList — open-tab title highlight gating", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: FIXED })
+    probes.card = 0
+    probes.folder = 0
+    const folders = [folder(1, "Folder 1")]
+    useAppWorkspaceStore.setState({
+      folders,
+      allFolders: folders,
+      conversations: [conv(11, 1), conv(12, 1)],
+    })
+    store.activeTabId = "tab-11"
+    store.tabSpec = [
+      {
+        id: "tab-11",
+        conversationId: 11,
+        agentType: "claude_code",
+        folderId: 1,
+        title: "conv-11",
+        isPinned: true,
+      },
+    ]
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it("suppresses open-tab title styling in focus mode and applies it only in tabs mode", () => {
+    render(tree())
+
+    // Default mode is "focus": even though conv-11 is open in tabStore,
+    // neither title gets the open-tab highlight class.
+    expect(useSessionViewModeStore.getState().mode).toBe("focus")
+    expect(screen.getByText("conv-11").className).not.toContain(
+      "sidebar-conv-open-tab"
+    )
+    expect(screen.getByText("conv-12").className).not.toContain(
+      "sidebar-conv-open-tab"
+    )
+
+    // Switching to multi-tab mode highlights only open tabs.
+    act(() => {
+      useSessionViewModeStore.getState().setMode("tabs")
+    })
+    expect(screen.getByText("conv-11").className).toContain(
+      "sidebar-conv-open-tab"
+    )
+    expect(screen.getByText("conv-12").className).not.toContain(
+      "sidebar-conv-open-tab"
+    )
+
+    // Unrelated status updates in multi-tab mode still preserve memo reuse.
+    probes.card = 0
+    const prev = useAppWorkspaceStore.getState().conversations
+    act(() => {
+      useAppWorkspaceStore.setState({
+        conversations: prev.map((c) =>
+          c.id === 12 ? { ...c, status: "completed" } : c
+        ),
+      })
+    })
+    expect(probes.card).toBe(1)
+
+    // Returning to focus mode removes the open-tab class again.
+    act(() => {
+      useSessionViewModeStore.getState().setMode("focus")
+    })
+    expect(screen.getByText("conv-11").className).not.toContain(
+      "sidebar-conv-open-tab"
+    )
   })
 })

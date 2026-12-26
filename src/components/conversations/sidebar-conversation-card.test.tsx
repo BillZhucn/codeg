@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import { type ReactElement } from "react"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
@@ -1228,5 +1230,65 @@ describe("SidebarConversationCard unread icon", () => {
     running.unmount()
     const child = renderCard({ ...done(2, null), parent_id: 1 })
     expect(child.queryByTitle("Unread")).toBeNull()
+  })
+})
+
+describe("SidebarConversationCard open-tab title highlight", () => {
+  function renderCard(opts: { isOpenInTab?: boolean; unchecked?: boolean }) {
+    return renderWithIntl(
+      <SidebarConversationCard
+        conversation={conv(42)}
+        isSelected={false}
+        isOpenInTab={opts.isOpenInTab}
+        unchecked={opts.unchecked}
+        timeLabel="1m"
+        onSelect={onSelect}
+        onDoubleClick={onDoubleClick}
+        onRename={onRename}
+        onDelete={onDelete}
+        onStatusChange={onStatusChange}
+      />
+    )
+  }
+
+  it("uses sidebar-conv-open-tab instead of text-primary when open in tab", () => {
+    const open = renderCard({ isOpenInTab: true })
+    const openTitle = open.getByText("conv-42")
+    expect(openTitle.className).toContain("sidebar-conv-open-tab")
+    expect(openTitle.className).not.toContain("text-primary")
+    open.unmount()
+
+    const closed = renderCard({ isOpenInTab: false })
+    const closedTitle = closed.getByText("conv-42")
+    expect(closedTitle.className).not.toContain("sidebar-conv-open-tab")
+    expect(closedTitle.className).not.toContain("text-primary")
+  })
+
+  it("prioritizes unchecked emphasis over open-tab styling", () => {
+    const view = renderCard({ isOpenInTab: true, unchecked: true })
+    const title = view.getByText("conv-42")
+    expect(title.className).toContain("font-medium")
+    expect(title.className).toContain("text-sidebar-foreground")
+    expect(title.className).not.toContain("sidebar-conv-open-tab")
+  })
+
+  it("keeps monochrome presets at --sidebar-foreground in globals.css unless --activity-accent is overridden", () => {
+    const globalsCss = readFileSync(
+      resolve(__dirname, "../../app/globals.css"),
+      "utf8"
+    )
+    expect(globalsCss).toMatch(
+      /\.sidebar-conv-open-tab\s*\{\s*color:\s*var\(--activity-accent\);\s*\}/
+    )
+    const monoGuardMatch = globalsCss.match(
+      /:root:not\(\[data-theme\]\):not\(\[style\*="--activity-accent:"\]\)[\s\S]*?\.sidebar-conv-open-tab\s*\{\s*color:\s*var\(--sidebar-foreground\);\s*\}/
+    )
+    expect(monoGuardMatch).not.toBeNull()
+    const monoRule = monoGuardMatch![0]
+    for (const preset of ["neutral", "zinc", "slate", "stone", "gray"]) {
+      expect(monoRule).toContain(
+        `[data-theme="${preset}"]:not([style*="--activity-accent:"])`
+      )
+    }
   })
 })

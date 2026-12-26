@@ -2013,6 +2013,27 @@
      a saturated primary's hue (blue came out pink). */
   background-color: color-mix(in srgb, var(--primary) 11%, transparent);
 }
+/* Multi-tab open-conversation title hint in the sidebar (only applied while
+   sessionViewMode === "tabs"). Chromatic presets and custom themes that set
+   --primary tint the title with the contrast-tuned --activity-accent.
+   Monochrome presets (neutral/zinc/slate/stone/gray and the no-data-theme
+   fallback) define --primary/--activity-accent dimmer than --sidebar-foreground
+   (notably oklch(0.87 0 0) vs 0.985 in neutral dark), which would otherwise
+   invert open tabs to gray; keep full --sidebar-foreground unless an inline
+   custom --activity-accent override is active. */
+.sidebar-conv-open-tab {
+  color: var(--activity-accent);
+}
+:root:not([data-theme]):not([style*="--activity-accent:"])
+  .sidebar-conv-open-tab,
+[data-theme="neutral"]:not([style*="--activity-accent:"])
+  .sidebar-conv-open-tab,
+[data-theme="zinc"]:not([style*="--activity-accent:"]) .sidebar-conv-open-tab,
+[data-theme="slate"]:not([style*="--activity-accent:"]) .sidebar-conv-open-tab,
+[data-theme="stone"]:not([style*="--activity-accent:"]) .sidebar-conv-open-tab,
+[data-theme="gray"]:not([style*="--activity-accent:"]) .sidebar-conv-open-tab {
+  color: var(--sidebar-foreground);
+}
 /* Over a background image the island is see-through, so the sidebar is too:
    hovers become a light foreground wash, and the selected row's tint deepens
    a little to hold up over the image. */
